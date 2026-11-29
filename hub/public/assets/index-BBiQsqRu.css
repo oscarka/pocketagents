@@ -5941,6 +5941,119 @@
       opacity: 0.45;
     }
 
+    .walk-compat-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 10px 13px;
+      border-radius: 14px;
+      text-align: left;
+      font-size: 12.5px;
+      line-height: 1.4;
+      cursor: pointer;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.34);
+      color: #b45309;
+      transition: transform 0.12s ease;
+    }
+
+    .walk-compat-banner.level-error {
+      background: rgba(239, 68, 68, 0.11);
+      border-color: rgba(239, 68, 68, 0.34);
+      color: #b91c1c;
+    }
+
+    .walk-compat-banner:active {
+      transform: scale(0.985);
+    }
+
+    .walk-compat-text {
+      flex: 1;
+      min-width: 0;
+      font-weight: 500;
+    }
+
+    .walk-compat-cta {
+      flex-shrink: 0;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    :root[data-theme="dark"] .walk-compat-banner {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(251, 191, 36, 0.34);
+      color: #fcd34d;
+    }
+
+    :root[data-theme="dark"] .walk-compat-banner.level-error {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(248, 113, 113, 0.38);
+      color: #fca5a5;
+    }
+
+    .vp-slot-badge {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      vertical-align: middle;
+    }
+
+    .vp-slot-badge.ok {
+      background: rgba(16, 185, 129, 0.12);
+      color: #059669;
+    }
+
+    .vp-slot-badge.warn {
+      background: rgba(245, 158, 11, 0.15);
+      color: #b45309;
+    }
+
+    :root[data-theme="dark"] .vp-slot-badge.ok {
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+    }
+
+    :root[data-theme="dark"] .vp-slot-badge.warn {
+      background: rgba(245, 158, 11, 0.2);
+      color: #fcd34d;
+    }
+
+    .vp-cap-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+
+    .vp-cap-chip {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.11);
+      color: #047857;
+    }
+
+    .vp-cap-chip.warn {
+      background: rgba(245, 158, 11, 0.14);
+      color: #b45309;
+    }
+
+    :root[data-theme="dark"] .vp-cap-chip {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+    }
+
+    :root[data-theme="dark"] .vp-cap-chip.warn {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+    }
+
     .walk-pin-card {
       border-radius: 20px;
       padding: 14px 16px;

@@ -5105,6 +5105,262 @@ function resolveClientStreamCapability(voiceCfg) {
 		reason: ""
 	};
 }
+/**
+* Plain-language capability tags for each Provider card in "AI 模型与供应商".
+*/
+function getCredentialCapabilityBadges(cred) {
+	if (!cred) return [];
+	const badges = [];
+	if (cred.provider === "volcengine_asr") {
+		if (isCredentialStreamingStt(cred)) badges.push({
+			key: "stream_stt",
+			label: "⚡ 流式听写",
+			tone: "ok"
+		});
+		else badges.push({
+			key: "batch_stt",
+			label: "🎙️ 旧录音听写",
+			tone: "warn"
+		});
+		return badges;
+	}
+	if (cred.provider === "volcengine_tts") {
+		badges.push({
+			key: "tts",
+			label: "🔊 播报",
+			tone: "ok"
+		});
+		return badges;
+	}
+	if (cred.provider === "dashscope") {
+		badges.push({
+			key: "stream_stt",
+			label: "⚡ 流式听写",
+			tone: "ok"
+		});
+		badges.push({
+			key: "realtime",
+			label: "⚡ 一键全包",
+			tone: "ok"
+		});
+		badges.push({
+			key: "brain",
+			label: "🧠 大脑",
+			tone: "ok"
+		});
+		return badges;
+	}
+	if (cred.provider === "deepgram") {
+		badges.push({
+			key: "stream_stt",
+			label: "⚡ 全球流式听写",
+			tone: "ok"
+		});
+		return badges;
+	}
+	if (cred.provider === "gemini") {
+		badges.push({
+			key: "brain",
+			label: "🧠 大脑",
+			tone: "ok"
+		});
+		badges.push({
+			key: "batch_stt",
+			label: "🎙️ 录音听写",
+			tone: "warn"
+		});
+		badges.push({
+			key: "tts",
+			label: "🔊 播报",
+			tone: "ok"
+		});
+		return badges;
+	}
+	if (cred.provider === "openai_compat") {
+		badges.push({
+			key: "brain",
+			label: "🧠 大脑",
+			tone: "ok"
+		});
+		if (isCredentialRealtimeCapable(cred)) {
+			badges.push({
+				key: "stream_stt",
+				label: "⚡ 流式听写",
+				tone: "ok"
+			});
+			badges.push({
+				key: "realtime",
+				label: "⚡ 一键全包",
+				tone: "ok"
+			});
+			badges.push({
+				key: "tts",
+				label: "🔊 播报",
+				tone: "ok"
+			});
+		}
+		return badges;
+	}
+	return badges;
+}
+/**
+* Full human-readable combination diagnostic used by BOTH AI Hub main screen and Settings.
+* Explicitly tells the user which slots are compatible, which slot blocks live streaming,
+* whether a slow reasoning brain model is selected, and gives a 1-click fix target.
+*/
+function diagnoseVoiceCombination(voiceCfg) {
+	const prefs = voiceCfg?.prefs || {};
+	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
+	const prof = voiceCfg?.activeProfile || null;
+	if ((String(prefs.voiceMode || "pipeline").toLowerCase() === "realtime" ? "realtime" : "pipeline") === "realtime") {
+		const rtCred = prefs.realtimeCredId && creds.find((c) => c.id === prefs.realtimeCredId) || creds.find((c) => isCredentialRealtimeCapable(c)) || null;
+		if (!rtCred) return {
+			mode: "realtime",
+			streamReady: false,
+			level: "error",
+			headline: "当前密钥池没有支持「一键全包」的模型",
+			detail: "现有的豆包 / DeepSeek / 方舟密钥不支持一键全包通话；请添加「阿里云百炼」或「OpenAI 官方」Key，或切回「自由混搭」复用现有大脑与播报。",
+			shortBanner: "⚠️ 尚未配置支持「一键全包」的百炼或 OpenAI Key",
+			actionLabel: "去添加百炼 / OpenAI Key ›",
+			actionTarget: "add_realtime",
+			editCredId: "",
+			slots: null
+		};
+		const modelName = prefs.realtimeModel || (rtCred.provider === "dashscope" ? "qwen3.8-omni-flash-realtime" : "gpt-realtime-mini");
+		return {
+			mode: "realtime",
+			streamReady: true,
+			level: "ok",
+			headline: `一键全包实时通话已就绪（${rtCred.label} · ${modelName}）`,
+			detail: "1 把 Key 全包听+想+说，边说边出字幕、随时插嘴打断；写代码依然用你电脑上的 Agent。",
+			shortBanner: "",
+			actionLabel: "",
+			actionTarget: "",
+			editCredId: "",
+			slots: null
+		};
+	}
+	const sttCred = resolveStageCred(prof?.stt, creds);
+	const brainCred = resolveStageCred(prof?.brain, creds);
+	const ttsCred = resolveStageCred(prof?.tts, creds);
+	const brainModel = String(prof?.brain?.model || brainCred?.defaultModel || "").trim();
+	const isSlowBrain = Boolean(brainCred && /(?:reasoner|-r1\b|\bo1\b|\bo3\b|thinking)/i.test(brainModel));
+	const brainSlot = !brainCred ? {
+		ok: true,
+		slowWarning: false,
+		badge: "本机基础口令",
+		note: "仅支持基础口令；选任意大模型即可自然对话"
+	} : isSlowBrain ? {
+		ok: true,
+		slowWarning: true,
+		badge: "⚠️ 思考模型较慢",
+		note: `${brainCred.label} (${brainModel}) 可混搭，但语音回复会慢几秒，建议换 Flash / Chat`
+	} : {
+		ok: true,
+		slowWarning: false,
+		badge: "✅ 可混搭",
+		note: `${brainCred.label}${brainModel ? ` (${brainModel})` : ""} 已就绪`
+	};
+	const ttsSlot = !ttsCred ? {
+		ok: true,
+		badge: "手机自带播报",
+		note: "可正常搭配，选豆包/OpenAI 配音更自然"
+	} : {
+		ok: true,
+		badge: "✅ 可混搭",
+		note: `${ttsCred.label} 已就绪`
+	};
+	if (!sttCred) return {
+		mode: "pipeline",
+		streamReady: false,
+		level: "warn",
+		headline: "当前听写为「手机自带」，未开启云端实时流式",
+		detail: `大脑（${brainCred ? brainCred.label : "本地口令"}）和播报（${ttsCred ? ttsCred.label : "手机自带"}）都可以正常组合；把「听写」换成豆包流式 2.0、阿里云百炼或 Deepgram 即可边说边出字幕。`,
+		shortBanner: "未开启云端实时流式：听写目前是手机自带",
+		actionLabel: "去配置实时听写 ›",
+		actionTarget: "open_walk",
+		editCredId: "",
+		slots: {
+			stt: {
+				ok: false,
+				streaming: false,
+				badge: "手机自带",
+				note: "不支持云端流式连续对话"
+			},
+			brain: brainSlot,
+			tts: ttsSlot
+		}
+	};
+	if (isCredentialStreamingStt(sttCred, prof?.stt)) {
+		const earLabel = sttCred.provider === "volcengine_asr" ? "豆包流式 2.0" : sttCred.provider === "dashscope" ? "千问实时听写" : sttCred.provider === "deepgram" ? "Deepgram 流式" : "OpenAI 实时听写";
+		return {
+			mode: "pipeline",
+			streamReady: true,
+			level: isSlowBrain ? "warn" : "ok",
+			headline: `实时流式免提已就绪（${earLabel}）`,
+			detail: isSlowBrain ? `听写（${sttCred.label}）✅ 和播报 ✅ 已就绪，但大脑（${brainModel}）是深度思考模型，回复可能偏慢，建议换 Flash/Chat。` : `听写（${sttCred.label}）+ 大脑（${brainCred ? brainCred.label : "本地口令"}）+ 播报（${ttsCred ? ttsCred.label : "手机自带"}）组合兼容，边说边出字幕、随时插嘴打断。`,
+			shortBanner: isSlowBrain ? `大脑（${brainModel}）是思考模型，回复会偏慢` : "",
+			actionLabel: isSlowBrain ? "去换快模型 ›" : "",
+			actionTarget: isSlowBrain ? "open_walk" : "",
+			editCredId: "",
+			slots: {
+				stt: {
+					ok: true,
+					streaming: true,
+					badge: "⚡ 流式实时",
+					note: `${earLabel} 已就绪`
+				},
+				brain: brainSlot,
+				tts: ttsSlot
+			}
+		};
+	}
+	if (sttCred.provider === "volcengine_asr") {
+		const curRes = String(prof?.stt?.model || sttCred.resourceId || "volc.seedasr.auc");
+		return {
+			mode: "pipeline",
+			streamReady: false,
+			level: "warn",
+			headline: "当前还是旧录音模式（未开启实时流式）",
+			detail: `你的大脑（${brainCred ? brainCred.label : "本地"}）✅ 和播报（${ttsCred ? ttsCred.label : "手机"}）✅ 都可以直接组合不用换！唯独听写「${sttCred.label}」还是旧录音版（${curRes}），把它改成流式 2.0（volc.seedasr.sauc.duration）就能实时通话。`,
+			shortBanner: `听写「${sttCred.label}」仍是旧录音版（${curRes}），暂未开启实时流式`,
+			actionLabel: `把「${sttCred.label}」改流式 2.0 ›`,
+			actionTarget: "edit_stt",
+			editCredId: sttCred.id,
+			slots: {
+				stt: {
+					ok: false,
+					streaming: false,
+					badge: "⚠️ 旧录音版",
+					note: `当前为 ${curRes}，需切到 volc.seedasr.sauc.duration`
+				},
+				brain: brainSlot,
+				tts: ttsSlot
+			}
+		};
+	}
+	return {
+		mode: "pipeline",
+		streamReady: false,
+		level: "warn",
+		headline: `听写「${sttCred.label}」仅支持录音上传，不支持实时流式`,
+		detail: `大脑（${brainCred ? brainCred.label : "本地"}）✅ 和播报（${ttsCred ? ttsCred.label : "手机"}）✅ 都能继续复用；如需边说边出字幕的免提通话，请把「听写」换成豆包流式 2.0、阿里云百炼、Deepgram 或 OpenAI 官方。`,
+		shortBanner: `听写「${sttCred.label}」仅支持旧录音模式，未开启实时流式`,
+		actionLabel: "去更换流式听写 ›",
+		actionTarget: "open_walk",
+		editCredId: "",
+		slots: {
+			stt: {
+				ok: false,
+				streaming: false,
+				badge: "⚠️ 仅录音版",
+				note: "不支持实时流式协议"
+			},
+			brain: brainSlot,
+			tts: ttsSlot
+		}
+	};
+}
 // hub/web/src/components/VoiceProviderSheet.tsx
 var BackChevronSvg = () => /* @__PURE__ */ k$1("svg", {
 	width: "18",
@@ -5173,7 +5429,7 @@ function makeDraftFromCredential(cred) {
 	};
 }
 function VoiceProviderSheet(props) {
-	const { open, onClose, config, loadingCfg, initialView = "list", onConfigChange, onUpdatePrefs, onSoundCheck, onUnlockAudio, onPlayTestAudio, soundChecking, soundCheckMsg, onClearSoundCheckMsg, onRunBenchTurn, onToggleBenchVoice, benchDryRun, onSetBenchDryRun, benchText, onSetBenchText, benchRunning, benchRecording, benchReport, apiCall, toast } = props;
+	const { open, onClose, config, loadingCfg, initialView = "list", initialEditCredId = "", onConfigChange, onUpdatePrefs, onSoundCheck, onUnlockAudio, onPlayTestAudio, soundChecking, soundCheckMsg, onClearSoundCheckMsg, onRunBenchTurn, onToggleBenchVoice, benchDryRun, onSetBenchDryRun, benchText, onSetBenchText, benchRunning, benchRecording, benchReport, apiCall, toast } = props;
 	const [viewMode, setViewMode] = d("walk");
 	const [returnView, setReturnView] = d("models");
 	const [chatTestingTts, setChatTestingTts] = d(false);
@@ -5205,6 +5461,17 @@ function VoiceProviderSheet(props) {
 		setRoutingMsg(null);
 		setChatTtsMsg(null);
 		setEditorError("");
+		if (initialEditCredId) {
+			const targetCred = (config.credentials || []).find((c) => c.id === initialEditCredId);
+			if (targetCred) {
+				setDraft(makeDraftFromCredential(targetCred));
+				setEditingCredSummary(targetCred.authSummary || "");
+				setDraftTestRes(null);
+				setReturnView("walk");
+				setViewMode("editor");
+				return;
+			}
+		}
 		if (initialView === "add") {
 			setDraft(makeBlankDraft());
 			setEditingCredSummary("");
@@ -5223,7 +5490,11 @@ function VoiceProviderSheet(props) {
 			setViewMode("walk");
 			setGeekOpen(initialView === "bench");
 		}
-	}, [open, initialView]);
+	}, [
+		open,
+		initialView,
+		initialEditCredId
+	]);
 	if (!open) return null;
 	const activeProf = config.activeProfile;
 	const creds = config.credentials || [];
@@ -5235,7 +5506,8 @@ function VoiceProviderSheet(props) {
 	const ttsCreds = creds.filter((c) => providerSupportsStage(c.provider, "tts"));
 	const realtimeCreds = creds.filter((c) => isCredentialRealtimeCapable(c));
 	const voiceMode = config.prefs.voiceMode === "realtime" ? "realtime" : "pipeline";
-	const streamCap = resolveClientStreamCapability(config);
+	resolveClientStreamCapability(config);
+	const comboDiag = diagnoseVoiceCombination(config);
 	const activeRealtimeCred = config.prefs.realtimeCredId && realtimeCreds.find((c) => c.id === config.prefs.realtimeCredId) || realtimeCreds[0] || null;
 	const missingStages = [];
 	if (sttVal.startsWith("missing:")) missingStages.push("听写");
@@ -5812,7 +6084,10 @@ function VoiceProviderSheet(props) {
 			modelOrRes,
 			cred.defaultVoice && cred.provider !== "volcengine_asr" ? cred.defaultVoice : "",
 			cred.authSummary
-		].filter(Boolean).join(" · ")), testRes && /* @__PURE__ */ k$1("div", {
+		].filter(Boolean).join(" · ")), /* @__PURE__ */ k$1("div", { class: "vp-cap-row" }, getCredentialCapabilityBadges(cred).map((b) => /* @__PURE__ */ k$1("span", {
+			key: b.key,
+			class: `vp-cap-chip ${b.tone}`
+		}, b.label))), testRes && /* @__PURE__ */ k$1("div", {
 			class: `vp-inline-notice ${testRes.ok ? "ok" : "err"}`,
 			style: "margin-top:6px;"
 		}, testRes.summary), /* @__PURE__ */ k$1("div", { class: "vp-ios-item-actions" }, /* @__PURE__ */ k$1("button", {
@@ -5935,9 +6210,39 @@ function VoiceProviderSheet(props) {
 		}
 	}, "一键全包（1 Key 实时）")), /* @__PURE__ */ k$1("div", {
 		id: "walkStreamCapabilityNotice",
-		class: `vp-inline-notice ${streamCap.supported ? "ok" : "warn"}`,
+		class: `vp-inline-notice ${comboDiag.level === "ok" ? "ok" : comboDiag.level === "error" ? "err" : "warn"}`,
 		style: "margin-top:8px;"
-	}, streamCap.supported ? `⚡ 已启用实时流式免提：${streamCap.label}（边说边出字幕，随时插嘴打断）` : `🎙️ ${streamCap.reason}`)), voiceMode === "realtime" ? /* @__PURE__ */ k$1("div", {
+	}, /* @__PURE__ */ k$1("div", { style: "font-weight:600;margin-bottom:3px;" }, comboDiag.level === "ok" ? `⚡ ${comboDiag.headline}` : `⚠️ ${comboDiag.headline}`), /* @__PURE__ */ k$1("div", { style: "opacity:0.92;line-height:1.45;" }, comboDiag.detail), comboDiag.actionLabel && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		id: "walkCompatFixBtn",
+		class: "vp-inline-fix-btn",
+		style: "margin-top:6px;",
+		onClick: () => {
+			if (comboDiag.actionTarget === "edit_stt" && comboDiag.editCredId) {
+				const targetCred = creds.find((c) => c.id === comboDiag.editCredId);
+				if (targetCred) {
+					openEditEditor(targetCred);
+					return;
+				}
+			}
+			if (comboDiag.actionTarget === "add_realtime") {
+				setDraft({
+					...makeBlankDraft(),
+					provider: "dashscope",
+					baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+					defaultModel: "qwen3.8-omni-flash-realtime",
+					defaultVoice: "Tina"
+				});
+				setEditingCredSummary("");
+				setEditorError("");
+				setDraftTestRes(null);
+				setReturnView("walk");
+				setViewMode("editor");
+				return;
+			}
+			openModelsPoolFromFeature("walk");
+		}
+	}, comboDiag.actionLabel))), voiceMode === "realtime" ? /* @__PURE__ */ k$1("div", {
 		class: "vp-ios-card",
 		id: "walkRealtimeConfigCard"
 	}, /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "实时服务商"), /* @__PURE__ */ k$1("select", {
@@ -5978,7 +6283,7 @@ function VoiceProviderSheet(props) {
 		class: "vp-sec-link",
 		disabled: routingSaving,
 		onClick: () => void persistRouting("native", "native", "native")
-	}, "恢复免费本机")), /* @__PURE__ */ k$1("div", { class: "vp-ios-card" }, /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "听写（耳朵）"), /* @__PURE__ */ k$1("select", {
+	}, "恢复免费本机")), /* @__PURE__ */ k$1("div", { class: "vp-ios-card" }, /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "听写（耳朵）", comboDiag.slots?.stt && /* @__PURE__ */ k$1("span", { class: `vp-slot-badge ${comboDiag.slots.stt.streaming ? "ok" : "warn"}` }, comboDiag.slots.stt.badge)), /* @__PURE__ */ k$1("select", {
 		id: "voiceStageSttSelect",
 		class: "vp-select-ctrl",
 		disabled: routingSaving,
@@ -5987,7 +6292,7 @@ function VoiceProviderSheet(props) {
 	}, /* @__PURE__ */ k$1("option", { value: "native" }, "手机自带免费"), sttVal.startsWith("missing:") && /* @__PURE__ */ k$1("option", { value: sttVal }, "密钥缺失"), sttCreds.map((c) => /* @__PURE__ */ k$1("option", {
 		key: c.id,
 		value: `cred:${c.id}`
-	}, c.label)))), /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "大脑（思考）"), /* @__PURE__ */ k$1("select", {
+	}, c.label)))), /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "大脑（思考）", comboDiag.slots?.brain && /* @__PURE__ */ k$1("span", { class: `vp-slot-badge ${comboDiag.slots.brain.slowWarning ? "warn" : "ok"}` }, comboDiag.slots.brain.badge)), /* @__PURE__ */ k$1("select", {
 		id: "voiceStageBrainSelect",
 		class: "vp-select-ctrl",
 		disabled: routingSaving,
@@ -5996,7 +6301,7 @@ function VoiceProviderSheet(props) {
 	}, /* @__PURE__ */ k$1("option", { value: "native" }, "本地基础口令"), brainVal.startsWith("missing:") && /* @__PURE__ */ k$1("option", { value: brainVal }, "密钥缺失"), brainCreds.map((c) => /* @__PURE__ */ k$1("option", {
 		key: c.id,
 		value: `cred:${c.id}`
-	}, c.label, " (", c.defaultModel || inferDefaultBrainModel(c), ")")))), /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "播报（嘴巴）"), /* @__PURE__ */ k$1("select", {
+	}, c.label, " (", c.defaultModel || inferDefaultBrainModel(c), ")")))), /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "播报（嘴巴）", comboDiag.slots?.tts && /* @__PURE__ */ k$1("span", { class: "vp-slot-badge ok" }, comboDiag.slots.tts.badge)), /* @__PURE__ */ k$1("select", {
 		id: "voiceStageTtsSelect",
 		class: "vp-select-ctrl",
 		disabled: routingSaving,
@@ -6549,6 +6854,7 @@ function VoiceCopilotSheets() {
 	const [chatScreenOpen, setChatScreenOpen] = d(false);
 	const [labOpen, setLabOpen] = d(false);
 	const [labInitialView, setLabInitialView] = d("walk");
+	const [labEditCredId, setLabEditCredId] = d("");
 	const [config, setConfig] = d(DEFAULT_CONFIG);
 	const [loadingCfg, setLoadingCfg] = d(false);
 	const [soundChecking, setSoundChecking] = d(false);
@@ -6772,6 +7078,7 @@ function VoiceCopilotSheets() {
 		};
 		window.openVoiceLab = (tab) => {
 			setSoundCheckMsg(null);
+			setLabEditCredId("");
 			setLabInitialView(tab === "models" || tab === "keys" ? "models" : tab === "chat" ? "chat" : tab === "bench" ? "bench" : tab === "add" ? "add" : "walk");
 			setLabOpen(true);
 			refreshConfig(false);
@@ -8509,10 +8816,12 @@ function VoiceCopilotSheets() {
 		}
 	};
 	const activeProf = config.activeProfile || DEFAULT_CONFIG.activeProfile;
+	const comboDiag = diagnoseVoiceCombination(config);
 	const nativeShell = isNativeIosShell();
-	const openLabFromWalk = () => {
+	const openLabFromWalk = (opts) => {
 		setSoundCheckMsg(null);
-		setLabInitialView("walk");
+		setLabEditCredId(opts?.editCredId || "");
+		setLabInitialView(opts?.view || "walk");
 		setLabOpen(true);
 		refreshConfig(false);
 	};
@@ -8595,7 +8904,7 @@ function VoiceCopilotSheets() {
 	}, /* @__PURE__ */ k$1("path", { d: "M6 9l6 6 6-6" }))), /* @__PURE__ */ k$1("button", {
 		type: "button",
 		class: "walk-profile-trigger",
-		onClick: openLabFromWalk,
+		onClick: () => openLabFromWalk(),
 		title: "点击切换语音配置"
 	}, /* @__PURE__ */ k$1("span", { class: "walk-profile-title-row" }, /* @__PURE__ */ k$1("span", { class: "walk-profile-name" }, activeProf.name), /* @__PURE__ */ k$1("svg", {
 		width: "13",
@@ -8611,7 +8920,7 @@ function VoiceCopilotSheets() {
 		id: "walkOpenLabBtn",
 		"aria-label": "语音配置",
 		title: "语音配置",
-		onClick: openLabFromWalk
+		onClick: () => openLabFromWalk()
 	}, /* @__PURE__ */ k$1("svg", {
 		width: "17",
 		height: "17",
@@ -8702,7 +9011,21 @@ function VoiceCopilotSheets() {
 			setWalkPrefsOpen(false);
 			runBriefingTurn();
 		}
-	}, /* @__PURE__ */ k$1("span", { class: hubSummary.approvals.length > 0 ? "walk-strip-amber" : "" }, `${hubSummary.approvals.length} 项待审批`), /* @__PURE__ */ k$1("span", { class: "walk-strip-sep" }, "·"), /* @__PURE__ */ k$1("span", null, `${hubSummary.runningCount} 个任务运行中`)), activeDraft && /* @__PURE__ */ k$1("div", {
+	}, /* @__PURE__ */ k$1("span", { class: hubSummary.approvals.length > 0 ? "walk-strip-amber" : "" }, `${hubSummary.approvals.length} 项待审批`), /* @__PURE__ */ k$1("span", { class: "walk-strip-sep" }, "·"), /* @__PURE__ */ k$1("span", null, `${hubSummary.runningCount} 个任务运行中`)), !activeDraft && !activePin && comboDiag.shortBanner && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		id: "walkCompatBanner",
+		class: `walk-compat-banner level-${comboDiag.level}`,
+		onClick: (e) => {
+			e.stopPropagation();
+			setWalkPrefsOpen(false);
+			if (comboDiag.actionTarget === "edit_stt" && comboDiag.editCredId) openLabFromWalk({
+				view: "walk",
+				editCredId: comboDiag.editCredId
+			});
+			else if (comboDiag.actionTarget === "add_realtime") openLabFromWalk({ view: "add" });
+			else openLabFromWalk({ view: "walk" });
+		}
+	}, /* @__PURE__ */ k$1("span", { class: "walk-compat-text" }, `⚠️ ${comboDiag.shortBanner}`), comboDiag.actionLabel && /* @__PURE__ */ k$1("span", { class: "walk-compat-cta" }, comboDiag.actionLabel)), activeDraft && /* @__PURE__ */ k$1("div", {
 		class: `walk-draft-card ${activeDraft.status === "awaiting_confirm" ? "is-ready" : ""}`,
 		id: "walkDraftCard",
 		onClick: (e) => e.stopPropagation()
@@ -9110,10 +9433,14 @@ function VoiceCopilotSheets() {
 		"stroke-linecap": "round"
 	}, /* @__PURE__ */ k$1("path", { d: "M18 6L6 18M6 6l12 12" }))))), /* @__PURE__ */ k$1(VoiceProviderSheet, {
 		open: labOpen,
-		onClose: () => setLabOpen(false),
+		onClose: () => {
+			setLabOpen(false);
+			setLabEditCredId("");
+		},
 		config,
 		loadingCfg,
 		initialView: labInitialView,
+		initialEditCredId: labEditCredId,
 		onConfigChange: handleConfigChange,
 		onUpdatePrefs: updatePrefPatch,
 		onSoundCheck: handleQuickSoundCheck,

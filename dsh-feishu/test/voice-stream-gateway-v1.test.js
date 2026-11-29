@@ -14,7 +14,11 @@ import {
   resolveVoiceStreamPlan,
 } from '../../hub/voice-stream-gateway.js'
 import { acceptWebSocketUpgrade, connectWebSocket } from '../../hub/ws-lite.js'
-import { resolveClientStreamCapability } from '../../hub/web/src/voice/provider-routing.js'
+import {
+  diagnoseVoiceCombination,
+  getCredentialCapabilityBadges,
+  resolveClientStreamCapability,
+} from '../../hub/web/src/voice/provider-routing.js'
 
 function buildMockVolcSaucServerResponse(payloadObj, { flags = 0x01, sequence = 1, compress = true } = {}) {
   const raw = Buffer.from(JSON.stringify(payloadObj), 'utf8')
@@ -606,4 +610,65 @@ test('End-to-end /api/voice/stream Route B with Deepgram Nova-3 + Qwen ASR Realt
     await closeHttpServer(server)
     await mockDg.close()
   }
+})
+
+test('diagnoseVoiceCombination & getCredentialCapabilityBadges surface clear incompatibility & slow-brain hints', () => {
+  // 1. User's exact live combo: volc.seedasr.auc + deepseek-v4-1-flash + doubao-seed-tts-3.0
+  const aucCred = { id: 'c_asr', provider: 'volcengine_asr', label: '火山豆包', resourceId: 'volc.seedasr.auc' }
+  const brainCred = { id: 'c_brain', provider: 'openai_compat', label: '火山deepseek', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', defaultModel: 'deepseek-v4-1-flash-261017' }
+  const ttsCred = { id: 'c_tts', provider: 'volcengine_tts', label: '火山tts', resourceId: 'doubao-seed-tts-3.0' }
+
+  const d1 = diagnoseVoiceCombination({
+    credentials: [aucCred, brainCred, ttsCred],
+    prefs: { voiceMode: 'pipeline' },
+    activeProfile: {
+      id: 'p1',
+      stt: { provider: 'volcengine_asr', credId: 'c_asr', model: 'volc.seedasr.auc' },
+      brain: { provider: 'openai_compat', credId: 'c_brain', model: 'deepseek-v4-1-flash-261017' },
+      tts: { provider: 'volcengine_tts', credId: 'c_tts', model: 'doubao-seed-tts-3.0' },
+    },
+  })
+  assert.equal(d1.streamReady, false)
+  assert.equal(d1.level, 'warn')
+  assert.equal(d1.actionTarget, 'edit_stt')
+  assert.equal(d1.editCredId, 'c_asr')
+  assert.match(d1.detail, /volc\.seedasr\.sauc\.duration/)
+  assert.equal(d1.slots.brain.ok, true)
+  assert.equal(d1.slots.brain.slowWarning, false)
+  assert.equal(d1.slots.tts.ok, true)
+  assert.equal(d1.slots.stt.streaming, false)
+
+  // 2. Switching to realtime without DashScope/OpenAI key -> explicit error + add_realtime action
+  const d2 = diagnoseVoiceCombination({
+    credentials: [aucCred, brainCred, ttsCred],
+    prefs: { voiceMode: 'realtime' },
+    activeProfile: { id: 'p1' },
+  })
+  assert.equal(d2.streamReady, false)
+  assert.equal(d2.level, 'error')
+  assert.equal(d2.actionTarget, 'add_realtime')
+  assert.match(d2.headline, /一键全包/)
+
+  // 3. Slow reasoning model brain warning (deepseek-reasoner) even when STT is streaming
+  const saucCred = { ...aucCred, resourceId: 'volc.seedasr.sauc.duration' }
+  const r1Cred = { ...brainCred, defaultModel: 'deepseek-reasoner' }
+  const d3 = diagnoseVoiceCombination({
+    credentials: [saucCred, r1Cred, ttsCred],
+    prefs: { voiceMode: 'pipeline' },
+    activeProfile: {
+      id: 'p1',
+      stt: { provider: 'volcengine_asr', credId: 'c_asr', model: 'volc.seedasr.sauc.duration' },
+      brain: { provider: 'openai_compat', credId: 'c_brain', model: 'deepseek-reasoner' },
+      tts: { provider: 'volcengine_tts', credId: 'c_tts', model: 'doubao-seed-tts-3.0' },
+    },
+  })
+  assert.equal(d3.streamReady, true)
+  assert.equal(d3.slots.brain.slowWarning, true)
+  assert.match(d3.shortBanner, /思考模型/)
+
+  // 4. Capability badges distinguish batch AUC vs streaming SAUC vs DashScope
+  assert.ok(getCredentialCapabilityBadges(aucCred).some(b => b.tone === 'warn' && /旧录音/.test(b.label)))
+  assert.ok(getCredentialCapabilityBadges(saucCred).some(b => b.tone === 'ok' && /流式听写/.test(b.label)))
+  const dsBadges = getCredentialCapabilityBadges({ provider: 'dashscope' })
+  assert.ok(dsBadges.some(b => /流式听写/.test(b.label)) && dsBadges.some(b => /一键全包/.test(b.label)))
 })

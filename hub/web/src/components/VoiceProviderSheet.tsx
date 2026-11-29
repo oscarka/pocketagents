@@ -7,9 +7,11 @@ import {
   buildRoutingProfilePayload,
   computeSelectionAfterDelete,
   computeSmartDefaultSelection,
+  diagnoseVoiceCombination,
   extractHostFromUrl,
   formatVoiceCompactValue,
   getCredentialActiveRoles,
+  getCredentialCapabilityBadges,
   getCredentialFeatureUsages,
   getStageSelectValue,
   inferDefaultBrainModel,
@@ -119,6 +121,7 @@ export interface VoiceProviderSheetProps {
   config: VoiceConfigState;
   loadingCfg: boolean;
   initialView?: 'models' | 'walk' | 'chat' | 'list' | 'add' | 'bench';
+  initialEditCredId?: string;
   onConfigChange: (next: VoiceConfigState) => void;
   onUpdatePrefs: (patch: Partial<VoicePrefs>) => Promise<void>;
   onSoundCheck: () => Promise<void>;
@@ -205,6 +208,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
     config,
     loadingCfg,
     initialView = 'list',
+    initialEditCredId = '',
     onConfigChange,
     onUpdatePrefs,
     onSoundCheck,
@@ -262,6 +266,17 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
     setRoutingMsg(null);
     setChatTtsMsg(null);
     setEditorError('');
+    if (initialEditCredId) {
+      const targetCred = (config.credentials || []).find(c => c.id === initialEditCredId);
+      if (targetCred) {
+        setDraft(makeDraftFromCredential(targetCred));
+        setEditingCredSummary(targetCred.authSummary || '');
+        setDraftTestRes(null);
+        setReturnView('walk');
+        setViewMode('editor');
+        return;
+      }
+    }
     if (initialView === 'add') {
       setDraft(makeBlankDraft());
       setEditingCredSummary('');
@@ -280,7 +295,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
       setViewMode('walk');
       setGeekOpen(initialView === 'bench');
     }
-  }, [open, initialView]);
+  }, [open, initialView, initialEditCredId]);
 
   if (!open) return null;
 
@@ -296,6 +311,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
   const realtimeCreds = creds.filter(c => isCredentialRealtimeCapable(c));
   const voiceMode: 'pipeline' | 'realtime' = config.prefs.voiceMode === 'realtime' ? 'realtime' : 'pipeline';
   const streamCap = resolveClientStreamCapability(config);
+  const comboDiag = diagnoseVoiceCombination(config);
   const activeRealtimeCred = (config.prefs.realtimeCredId && realtimeCreds.find(c => c.id === config.prefs.realtimeCredId))
     || realtimeCreds[0]
     || null;
@@ -1026,6 +1042,12 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                         ].filter(Boolean).join(' · ')}
                       </div>
 
+                      <div class="vp-cap-row">
+                        {getCredentialCapabilityBadges(cred).map(b => (
+                          <span key={b.key} class={`vp-cap-chip ${b.tone}`}>{b.label}</span>
+                        ))}
+                      </div>
+
                       {testRes && (
                         <div class={`vp-inline-notice ${testRes.ok ? 'ok' : 'err'}`} style="margin-top:6px;">
                           {testRes.summary}
@@ -1255,12 +1277,48 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
               </div>
               <div
                 id="walkStreamCapabilityNotice"
-                class={`vp-inline-notice ${streamCap.supported ? 'ok' : 'warn'}`}
+                class={`vp-inline-notice ${comboDiag.level === 'ok' ? 'ok' : comboDiag.level === 'error' ? 'err' : 'warn'}`}
                 style="margin-top:8px;"
               >
-                {streamCap.supported
-                  ? `⚡ 已启用实时流式免提：${streamCap.label}（边说边出字幕，随时插嘴打断）`
-                  : `🎙️ ${streamCap.reason}`}
+                <div style="font-weight:600;margin-bottom:3px;">
+                  {comboDiag.level === 'ok' ? `⚡ ${comboDiag.headline}` : `⚠️ ${comboDiag.headline}`}
+                </div>
+                <div style="opacity:0.92;line-height:1.45;">{comboDiag.detail}</div>
+                {comboDiag.actionLabel && (
+                  <button
+                    type="button"
+                    id="walkCompatFixBtn"
+                    class="vp-inline-fix-btn"
+                    style="margin-top:6px;"
+                    onClick={() => {
+                      if (comboDiag.actionTarget === 'edit_stt' && comboDiag.editCredId) {
+                        const targetCred = creds.find(c => c.id === comboDiag.editCredId);
+                        if (targetCred) {
+                          openEditEditor(targetCred);
+                          return;
+                        }
+                      }
+                      if (comboDiag.actionTarget === 'add_realtime') {
+                        setDraft({
+                          ...makeBlankDraft(),
+                          provider: 'dashscope',
+                          baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                          defaultModel: 'qwen3.8-omni-flash-realtime',
+                          defaultVoice: 'Tina',
+                        });
+                        setEditingCredSummary('');
+                        setEditorError('');
+                        setDraftTestRes(null);
+                        setReturnView('walk');
+                        setViewMode('editor');
+                        return;
+                      }
+                      openModelsPoolFromFeature('walk');
+                    }}
+                  >
+                    {comboDiag.actionLabel}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1359,7 +1417,14 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                 </div>
                 <div class="vp-ios-card">
                   <div class="vp-select-row">
-                    <span class="vp-select-label">听写（耳朵）</span>
+                    <span class="vp-select-label">
+                      听写（耳朵）
+                      {comboDiag.slots?.stt && (
+                        <span class={`vp-slot-badge ${comboDiag.slots.stt.streaming ? 'ok' : 'warn'}`}>
+                          {comboDiag.slots.stt.badge}
+                        </span>
+                      )}
+                    </span>
                     <select
                       id="voiceStageSttSelect"
                       class="vp-select-ctrl"
@@ -1380,7 +1445,14 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   </div>
 
                   <div class="vp-select-row">
-                    <span class="vp-select-label">大脑（思考）</span>
+                    <span class="vp-select-label">
+                      大脑（思考）
+                      {comboDiag.slots?.brain && (
+                        <span class={`vp-slot-badge ${comboDiag.slots.brain.slowWarning ? 'warn' : 'ok'}`}>
+                          {comboDiag.slots.brain.badge}
+                        </span>
+                      )}
+                    </span>
                     <select
                       id="voiceStageBrainSelect"
                       class="vp-select-ctrl"
@@ -1401,7 +1473,12 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   </div>
 
                   <div class="vp-select-row">
-                    <span class="vp-select-label">播报（嘴巴）</span>
+                    <span class="vp-select-label">
+                      播报（嘴巴）
+                      {comboDiag.slots?.tts && (
+                        <span class="vp-slot-badge ok">{comboDiag.slots.tts.badge}</span>
+                      )}
+                    </span>
                     <select
                       id="voiceStageTtsSelect"
                       class="vp-select-ctrl"

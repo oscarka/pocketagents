@@ -28,7 +28,11 @@ import {
   type VoiceConfigState,
   type VoicePrefs,
 } from './VoiceProviderSheet';
-import { resolveClientStreamCapability, resolveFeatureStageConfig } from '../voice/provider-routing.js';
+import {
+  diagnoseVoiceCombination,
+  resolveClientStreamCapability,
+  resolveFeatureStageConfig,
+} from '../voice/provider-routing.js';
 
 interface PinChallenge {
   id: string;
@@ -211,6 +215,7 @@ export function VoiceCopilotSheets() {
   const [chatScreenOpen, setChatScreenOpen] = useState(false);
   const [labOpen, setLabOpen] = useState(false);
   const [labInitialView, setLabInitialView] = useState<'models' | 'walk' | 'chat' | 'add' | 'bench'>('walk');
+  const [labEditCredId, setLabEditCredId] = useState('');
   const [config, setConfig] = useState<VoiceConfigState>(DEFAULT_CONFIG);
   const [loadingCfg, setLoadingCfg] = useState(false);
   const [soundChecking, setSoundChecking] = useState(false);
@@ -466,6 +471,7 @@ export function VoiceCopilotSheets() {
     };
     (window as any).openVoiceLab = (tab?: 'models' | 'walk' | 'chat' | 'simple' | 'profiles' | 'keys' | 'bench' | 'add' | 'list') => {
       setSoundCheckMsg(null);
+      setLabEditCredId('');
       const nextView =
         tab === 'models' || tab === 'keys'
           ? 'models'
@@ -2547,10 +2553,12 @@ export function VoiceCopilotSheets() {
   };
 
   const activeProf = config.activeProfile || DEFAULT_CONFIG.activeProfile;
+  const comboDiag = diagnoseVoiceCombination(config);
   const nativeShell = isNativeIosShell();
-  const openLabFromWalk = () => {
+  const openLabFromWalk = (opts?: { view?: 'walk' | 'models' | 'add'; editCredId?: string }) => {
     setSoundCheckMsg(null);
-    setLabInitialView('walk');
+    setLabEditCredId(opts?.editCredId || '');
+    setLabInitialView(opts?.view || 'walk');
     setLabOpen(true);
     void refreshConfig(false);
   };
@@ -2660,7 +2668,7 @@ export function VoiceCopilotSheets() {
             <button
               type="button"
               class="walk-profile-trigger"
-              onClick={openLabFromWalk}
+              onClick={() => openLabFromWalk()}
               title="点击切换语音配置"
             >
               <span class="walk-profile-title-row">
@@ -2682,7 +2690,7 @@ export function VoiceCopilotSheets() {
                 id="walkOpenLabBtn"
                 aria-label="语音配置"
                 title="语音配置"
-                onClick={openLabFromWalk}
+                onClick={() => openLabFromWalk()}
               >
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
                   <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
@@ -2818,6 +2826,28 @@ export function VoiceCopilotSheets() {
                 </span>
                 <span class="walk-strip-sep">·</span>
                 <span>{`${hubSummary.runningCount} 个任务运行中`}</span>
+              </button>
+            )}
+
+            {!activeDraft && !activePin && comboDiag.shortBanner && (
+              <button
+                type="button"
+                id="walkCompatBanner"
+                class={`walk-compat-banner level-${comboDiag.level}`}
+                onClick={e => {
+                  e.stopPropagation();
+                  setWalkPrefsOpen(false);
+                  if (comboDiag.actionTarget === 'edit_stt' && comboDiag.editCredId) {
+                    openLabFromWalk({ view: 'walk', editCredId: comboDiag.editCredId });
+                  } else if (comboDiag.actionTarget === 'add_realtime') {
+                    openLabFromWalk({ view: 'add' });
+                  } else {
+                    openLabFromWalk({ view: 'walk' });
+                  }
+                }}
+              >
+                <span class="walk-compat-text">{`⚠️ ${comboDiag.shortBanner}`}</span>
+                {comboDiag.actionLabel && <span class="walk-compat-cta">{comboDiag.actionLabel}</span>}
               </button>
             )}
 
@@ -3306,10 +3336,14 @@ export function VoiceCopilotSheets() {
       {/* 2. 独立拆出的 DeepSeek-Harness 风格 Provider 列表与默认路由配置抽屉 */}
       <VoiceProviderSheet
         open={labOpen}
-        onClose={() => setLabOpen(false)}
+        onClose={() => {
+          setLabOpen(false);
+          setLabEditCredId('');
+        }}
         config={config}
         loadingCfg={loadingCfg}
         initialView={labInitialView}
+        initialEditCredId={labEditCredId}
         onConfigChange={handleConfigChange}
         onUpdatePrefs={updatePrefPatch}
         onSoundCheck={handleQuickSoundCheck}

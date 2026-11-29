@@ -793,3 +793,196 @@ export function resolveClientStreamCapability(voiceCfg) {
         : 'OpenAI 实时听写';
   return { supported: true, mode: 'pipeline', label: `实时流式 · ${earLabel}`, credId: sttCred.id, reason: '' };
 }
+
+/**
+ * Plain-language capability tags for each Provider card in "AI 模型与供应商".
+ */
+export function getCredentialCapabilityBadges(cred) {
+  if (!cred) return [];
+  const badges = [];
+  if (cred.provider === 'volcengine_asr') {
+    if (isCredentialStreamingStt(cred)) {
+      badges.push({ key: 'stream_stt', label: '⚡ 流式听写', tone: 'ok' });
+    } else {
+      badges.push({ key: 'batch_stt', label: '🎙️ 旧录音听写', tone: 'warn' });
+    }
+    return badges;
+  }
+  if (cred.provider === 'volcengine_tts') {
+    badges.push({ key: 'tts', label: '🔊 播报', tone: 'ok' });
+    return badges;
+  }
+  if (cred.provider === 'dashscope') {
+    badges.push({ key: 'stream_stt', label: '⚡ 流式听写', tone: 'ok' });
+    badges.push({ key: 'realtime', label: '⚡ 一键全包', tone: 'ok' });
+    badges.push({ key: 'brain', label: '🧠 大脑', tone: 'ok' });
+    return badges;
+  }
+  if (cred.provider === 'deepgram') {
+    badges.push({ key: 'stream_stt', label: '⚡ 全球流式听写', tone: 'ok' });
+    return badges;
+  }
+  if (cred.provider === 'gemini') {
+    badges.push({ key: 'brain', label: '🧠 大脑', tone: 'ok' });
+    badges.push({ key: 'batch_stt', label: '🎙️ 录音听写', tone: 'warn' });
+    badges.push({ key: 'tts', label: '🔊 播报', tone: 'ok' });
+    return badges;
+  }
+  if (cred.provider === 'openai_compat') {
+    badges.push({ key: 'brain', label: '🧠 大脑', tone: 'ok' });
+    if (isCredentialRealtimeCapable(cred)) {
+      badges.push({ key: 'stream_stt', label: '⚡ 流式听写', tone: 'ok' });
+      badges.push({ key: 'realtime', label: '⚡ 一键全包', tone: 'ok' });
+      badges.push({ key: 'tts', label: '🔊 播报', tone: 'ok' });
+    }
+    return badges;
+  }
+  return badges;
+}
+
+/**
+ * Full human-readable combination diagnostic used by BOTH AI Hub main screen and Settings.
+ * Explicitly tells the user which slots are compatible, which slot blocks live streaming,
+ * whether a slow reasoning brain model is selected, and gives a 1-click fix target.
+ */
+export function diagnoseVoiceCombination(voiceCfg) {
+  const prefs = voiceCfg?.prefs || {};
+  const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
+  const prof = voiceCfg?.activeProfile || null;
+  const mode = String(prefs.voiceMode || 'pipeline').toLowerCase() === 'realtime' ? 'realtime' : 'pipeline';
+
+  if (mode === 'realtime') {
+    const rtCred = (prefs.realtimeCredId && creds.find(c => c.id === prefs.realtimeCredId))
+      || creds.find(c => isCredentialRealtimeCapable(c))
+      || null;
+    if (!rtCred) {
+      return {
+        mode: 'realtime',
+        streamReady: false,
+        level: 'error',
+        headline: '当前密钥池没有支持「一键全包」的模型',
+        detail: '现有的豆包 / DeepSeek / 方舟密钥不支持一键全包通话；请添加「阿里云百炼」或「OpenAI 官方」Key，或切回「自由混搭」复用现有大脑与播报。',
+        shortBanner: '⚠️ 尚未配置支持「一键全包」的百炼或 OpenAI Key',
+        actionLabel: '去添加百炼 / OpenAI Key ›',
+        actionTarget: 'add_realtime',
+        editCredId: '',
+        slots: null,
+      };
+    }
+    const modelName = prefs.realtimeModel || (rtCred.provider === 'dashscope' ? 'qwen3.8-omni-flash-realtime' : 'gpt-realtime-mini');
+    return {
+      mode: 'realtime',
+      streamReady: true,
+      level: 'ok',
+      headline: `一键全包实时通话已就绪（${rtCred.label} · ${modelName}）`,
+      detail: '1 把 Key 全包听+想+说，边说边出字幕、随时插嘴打断；写代码依然用你电脑上的 Agent。',
+      shortBanner: '',
+      actionLabel: '',
+      actionTarget: '',
+      editCredId: '',
+      slots: null,
+    };
+  }
+
+  const sttCred = resolveStageCred(prof?.stt, creds);
+  const brainCred = resolveStageCred(prof?.brain, creds);
+  const ttsCred = resolveStageCred(prof?.tts, creds);
+
+  const brainModel = String(prof?.brain?.model || brainCred?.defaultModel || '').trim();
+  const isSlowBrain = Boolean(brainCred && /(?:reasoner|-r1\b|\bo1\b|\bo3\b|thinking)/i.test(brainModel));
+
+  const brainSlot = !brainCred
+    ? { ok: true, slowWarning: false, badge: '本机基础口令', note: '仅支持基础口令；选任意大模型即可自然对话' }
+    : isSlowBrain
+      ? { ok: true, slowWarning: true, badge: '⚠️ 思考模型较慢', note: `${brainCred.label} (${brainModel}) 可混搭，但语音回复会慢几秒，建议换 Flash / Chat` }
+      : { ok: true, slowWarning: false, badge: '✅ 可混搭', note: `${brainCred.label}${brainModel ? ` (${brainModel})` : ''} 已就绪` };
+
+  const ttsSlot = !ttsCred
+    ? { ok: true, badge: '手机自带播报', note: '可正常搭配，选豆包/OpenAI 配音更自然' }
+    : { ok: true, badge: '✅ 可混搭', note: `${ttsCred.label} 已就绪` };
+
+  if (!sttCred) {
+    return {
+      mode: 'pipeline',
+      streamReady: false,
+      level: 'warn',
+      headline: '当前听写为「手机自带」，未开启云端实时流式',
+      detail: `大脑（${brainCred ? brainCred.label : '本地口令'}）和播报（${ttsCred ? ttsCred.label : '手机自带'}）都可以正常组合；把「听写」换成豆包流式 2.0、阿里云百炼或 Deepgram 即可边说边出字幕。`,
+      shortBanner: '未开启云端实时流式：听写目前是手机自带',
+      actionLabel: '去配置实时听写 ›',
+      actionTarget: 'open_walk',
+      editCredId: '',
+      slots: {
+        stt: { ok: false, streaming: false, badge: '手机自带', note: '不支持云端流式连续对话' },
+        brain: brainSlot,
+        tts: ttsSlot,
+      },
+    };
+  }
+
+  if (isCredentialStreamingStt(sttCred, prof?.stt)) {
+    const earLabel = sttCred.provider === 'volcengine_asr'
+      ? '豆包流式 2.0'
+      : sttCred.provider === 'dashscope'
+        ? '千问实时听写'
+        : sttCred.provider === 'deepgram'
+          ? 'Deepgram 流式'
+          : 'OpenAI 实时听写';
+    return {
+      mode: 'pipeline',
+      streamReady: true,
+      level: isSlowBrain ? 'warn' : 'ok',
+      headline: `实时流式免提已就绪（${earLabel}）`,
+      detail: isSlowBrain
+        ? `听写（${sttCred.label}）✅ 和播报 ✅ 已就绪，但大脑（${brainModel}）是深度思考模型，回复可能偏慢，建议换 Flash/Chat。`
+        : `听写（${sttCred.label}）+ 大脑（${brainCred ? brainCred.label : '本地口令'}）+ 播报（${ttsCred ? ttsCred.label : '手机自带'}）组合兼容，边说边出字幕、随时插嘴打断。`,
+      shortBanner: isSlowBrain ? `大脑（${brainModel}）是思考模型，回复会偏慢` : '',
+      actionLabel: isSlowBrain ? '去换快模型 ›' : '',
+      actionTarget: isSlowBrain ? 'open_walk' : '',
+      editCredId: '',
+      slots: {
+        stt: { ok: true, streaming: true, badge: '⚡ 流式实时', note: `${earLabel} 已就绪` },
+        brain: brainSlot,
+        tts: ttsSlot,
+      },
+    };
+  }
+
+  // Non-streaming cloud STT (e.g. volc.seedasr.auc, gemini, or custom openai_compat)
+  if (sttCred.provider === 'volcengine_asr') {
+    const curRes = String(prof?.stt?.model || sttCred.resourceId || 'volc.seedasr.auc');
+    return {
+      mode: 'pipeline',
+      streamReady: false,
+      level: 'warn',
+      headline: '当前还是旧录音模式（未开启实时流式）',
+      detail: `你的大脑（${brainCred ? brainCred.label : '本地'}）✅ 和播报（${ttsCred ? ttsCred.label : '手机'}）✅ 都可以直接组合不用换！唯独听写「${sttCred.label}」还是旧录音版（${curRes}），把它改成流式 2.0（volc.seedasr.sauc.duration）就能实时通话。`,
+      shortBanner: `听写「${sttCred.label}」仍是旧录音版（${curRes}），暂未开启实时流式`,
+      actionLabel: `把「${sttCred.label}」改流式 2.0 ›`,
+      actionTarget: 'edit_stt',
+      editCredId: sttCred.id,
+      slots: {
+        stt: { ok: false, streaming: false, badge: '⚠️ 旧录音版', note: `当前为 ${curRes}，需切到 volc.seedasr.sauc.duration` },
+        brain: brainSlot,
+        tts: ttsSlot,
+      },
+    };
+  }
+
+  return {
+    mode: 'pipeline',
+    streamReady: false,
+    level: 'warn',
+    headline: `听写「${sttCred.label}」仅支持录音上传，不支持实时流式`,
+    detail: `大脑（${brainCred ? brainCred.label : '本地'}）✅ 和播报（${ttsCred ? ttsCred.label : '手机'}）✅ 都能继续复用；如需边说边出字幕的免提通话，请把「听写」换成豆包流式 2.0、阿里云百炼、Deepgram 或 OpenAI 官方。`,
+    shortBanner: `听写「${sttCred.label}」仅支持旧录音模式，未开启实时流式`,
+    actionLabel: '去更换流式听写 ›',
+    actionTarget: 'open_walk',
+    editCredId: '',
+    slots: {
+      stt: { ok: false, streaming: false, badge: '⚠️ 仅录音版', note: '不支持实时流式协议' },
+      brain: brainSlot,
+      tts: ttsSlot,
+    },
+  };
+}
