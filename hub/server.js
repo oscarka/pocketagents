@@ -1602,6 +1602,7 @@ export function createHubServer({
         const rangeHeader = String(headers.range ?? headers.Range ?? '').trim()
         const ifNoneMatch = String(headers['if-none-match'] ?? headers['If-None-Match'] ?? '').trim()
         const isVideoPath = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(reqPath)
+        const isAudioPath = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i.test(reqPath)
         const isImagePath = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i.test(reqPath)
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const hasMediaTicket = Boolean(mtParam && hub.verifyMediaTicket(mtParam))
@@ -1663,7 +1664,7 @@ export function createHubServer({
             download,
             raw,
           },
-          { timeoutMs: transcode || fastPreview || download || isVideoPath ? 60_000 : 30_000, signal },
+          { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath ? 60_000 : 30_000, signal },
         )
         if (out.status === 304) {
           out.stream?.resume?.()
@@ -1690,7 +1691,23 @@ export function createHubServer({
             json: out.meta || { ok: false, error: 'File stream failed' },
           }
         }
-        const rawStreamMime = String(out.meta?.mime || 'application/octet-stream')
+        let rawStreamMime = String(out.meta?.mime || 'application/octet-stream')
+        if (isAudioPath && (!rawStreamMime || rawStreamMime === 'application/octet-stream')) {
+          const extMatch = /\.([a-z0-9]+)$/i.exec(reqPath)
+          const extKey = extMatch ? extMatch[1].toLowerCase() : ''
+          const audioMimeMap = {
+            mp3: 'audio/mpeg',
+            wav: 'audio/wav',
+            m4a: 'audio/mp4',
+            aac: 'audio/aac',
+            ogg: 'audio/ogg',
+            oga: 'audio/ogg',
+            flac: 'audio/flac',
+            opus: 'audio/opus',
+            weba: 'audio/webm',
+          }
+          if (audioMimeMap[extKey]) rawStreamMime = audioMimeMap[extKey]
+        }
         const isActiveHtmlMime = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)\b/i.test(rawStreamMime)
         const safeStreamMime = !download && isActiveHtmlMime ? 'text/plain; charset=utf-8' : rawStreamMime
         const commonMediaHeaders = {

@@ -301,6 +301,41 @@ function getKindMeta(kind: string): { text: string; cls: string } {
   return { text: '语言', cls: 'llm' };
 }
 
+interface ProviderBrandMeta {
+  code: string;
+  tone: string;
+  shortDesc: string;
+}
+
+const PROVIDER_BRAND_MAP: Record<string, ProviderBrandMeta> = {
+  volcengine_voice: { code: '豆', tone: 'blue', shortDesc: '流式识别 · 语音合成' },
+  volcengine_asr: { code: '豆', tone: 'blue', shortDesc: '流式 / 录音识别' },
+  volcengine_tts: { code: '豆', tone: 'sky', shortDesc: '豆包人声合成' },
+  ark: { code: '方', tone: 'indigo', shortDesc: 'DeepSeek · 豆包大脑' },
+  deepseek: { code: 'DS', tone: 'navy', shortDesc: '高性价比语言大脑' },
+  openai: { code: 'OA', tone: 'emerald', shortDesc: '全能 · Realtime 实时' },
+  dashscope: { code: '千', tone: 'violet', shortDesc: '千问听写 · Omni 实时' },
+  deepgram: { code: 'DG', tone: 'cyan', shortDesc: '全球流式 · Nova-3' },
+  gemini: { code: 'G', tone: 'purple', shortDesc: '语言 · 识别 · 合成' },
+  siliconflow: { code: '硅', tone: 'sky', shortDesc: '国内多模型聚合' },
+  openrouter: { code: 'OR', tone: 'slate', shortDesc: '全球多模型聚合' },
+};
+
+function getProviderBrandMeta(presetOrProvider: string, baseUrl = ''): ProviderBrandMeta {
+  const key = String(presetOrProvider || '').toLowerCase();
+  if (PROVIDER_BRAND_MAP[key]) return PROVIDER_BRAND_MAP[key];
+  const url = String(baseUrl || '').toLowerCase();
+  if (url.includes('volces.com') || url.includes('bytedance.com')) return PROVIDER_BRAND_MAP.ark;
+  if (url.includes('deepseek.com')) return PROVIDER_BRAND_MAP.deepseek;
+  if (url.includes('openai.com')) return PROVIDER_BRAND_MAP.openai;
+  if (url.includes('dashscope') || url.includes('aliyuncs.com')) return PROVIDER_BRAND_MAP.dashscope;
+  if (url.includes('deepgram.com')) return PROVIDER_BRAND_MAP.deepgram;
+  if (url.includes('generativelanguage.googleapis.com')) return PROVIDER_BRAND_MAP.gemini;
+  if (url.includes('siliconflow')) return PROVIDER_BRAND_MAP.siliconflow;
+  if (url.includes('openrouter.ai')) return PROVIDER_BRAND_MAP.openrouter;
+  return { code: 'API', tone: 'slate', shortDesc: 'OpenAI 兼容接口' };
+}
+
 function cloneModels(models: ModelCatalogEntry[] = []): ModelCatalogEntry[] {
   return models.map((m, idx) => ({
     id: String(m.id || `m_${Date.now()}_${idx}`),
@@ -473,6 +508,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
   // Quick-add inline panel state on Model Library home
   const [quickTab, setQuickTab] = useState<'builtin' | 'custom'>('builtin');
   const [quickPresetKey, setQuickPresetKey] = useState('volcengine_voice');
+  const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [quickApiKey, setQuickApiKey] = useState('');
   const [quickCustomUrl, setQuickCustomUrl] = useState('');
   const [quickCustomLabel, setQuickCustomLabel] = useState('');
@@ -1456,6 +1492,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   const sttModels = credModels.filter(m => m.kind === 'stt');
                   const hasStreamStt = sttModels.some(m => isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
                   const hasBatchStt = sttModels.some(m => !isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
+                  const brand = getProviderBrandMeta(cred.provider, cred.baseUrl);
                   const subLeft = credModels.length > 1
                     ? `${credModels.length} 个模型`
                     : (credModels[0]?.model || cred.defaultModel || cred.resourceId || PROTOCOL_LABELS[cred.provider as keyof typeof PROTOCOL_LABELS] || cred.provider);
@@ -1466,10 +1503,13 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                       onClick={() => openEditEditor(cred)}
                     >
                       <div class="vp-dsh-prov-left">
-                        <span class={`vp-status-dot ${cred.enabled !== false ? 'ok' : 'off'}`} />
+                        <span class={`vp-brand-avatar tone-${brand.tone}`}>
+                          {brand.code}
+                          <span class={`vp-avatar-dot ${cred.enabled !== false ? 'ok' : 'off'}`} />
+                        </span>
                         <div class="vp-dsh-prov-text">
                           <div class="vp-dsh-prov-name">
-                            <span>{cred.label}</span>
+                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{cred.label}</span>
                             {hasStreamStt && <span class="vp-stream-tag stream">流式</span>}
                             {hasBatchStt && <span class="vp-stream-tag batch">录音</span>}
                           </div>
@@ -1522,6 +1562,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   class={`vp-seg-tab ${quickTab === 'custom' ? 'active' : ''}`}
                   onClick={() => {
                     setQuickTab('custom');
+                    setQuickPickerOpen(false);
                     setQuickHelpOpen(false);
                   }}
                 >
@@ -1538,20 +1579,66 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
               {quickTab === 'builtin' ? (
                 <Fragment>
                   <div class="vp-field">
-                    <label class="vp-field-label" for="vpQuickPresetSelect">提供商</label>
-                    <select
-                      id="vpQuickPresetSelect"
-                      class="vp-input"
-                      value={quickPresetKey}
-                      onChange={(e: any) => {
-                        setQuickPresetKey(e.target.value);
-                        setQuickHelpOpen(false);
-                      }}
-                    >
-                      {BUILTIN_PROVIDER_DIRECTORY.map(item => (
-                        <option key={item.key} value={item.key}>{item.name}</option>
-                      ))}
-                    </select>
+                    <label class="vp-field-label">提供商</label>
+                    {(() => {
+                      const activeBrand = getProviderBrandMeta(activePresetMeta.key, activePresetMeta.baseUrl);
+                      return (
+                        <Fragment>
+                          <button
+                            type="button"
+                            id="vpQuickPresetSelect"
+                            class={`vp-preset-trigger ${quickPickerOpen ? 'open' : ''}`}
+                            aria-expanded={quickPickerOpen}
+                            onClick={() => {
+                              setQuickPickerOpen(v => !v);
+                              setQuickHelpOpen(false);
+                            }}
+                          >
+                            <span class="vp-preset-trigger-left">
+                              <span class={`vp-brand-avatar sm tone-${activeBrand.tone}`}>{activeBrand.code}</span>
+                              <span class="vp-preset-trigger-copy">
+                                <div class="vp-preset-trigger-name">{activePresetMeta.label}</div>
+                                <div class="vp-preset-trigger-sub">{activeBrand.shortDesc}</div>
+                              </span>
+                            </span>
+                            <span class="vp-preset-trigger-chev">
+                              <span>{quickPickerOpen ? '收起' : '切换'}</span>
+                              <span style={`display:inline-block;transition:transform 0.16s ease;transform:rotate(${quickPickerOpen ? 180 : 0}deg);`}>▾</span>
+                            </span>
+                          </button>
+
+                          {quickPickerOpen && (
+                            <div class="vp-preset-grid" id="vpQuickPresetGrid" role="listbox" aria-label="选择内置提供商">
+                              {BUILTIN_PROVIDER_DIRECTORY.map(item => {
+                                const b = getProviderBrandMeta(item.key, item.baseUrl);
+                                const selected = item.key === quickPresetKey;
+                                return (
+                                  <button
+                                    key={item.key}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={selected}
+                                    class={`vp-preset-tile ${selected ? 'active' : ''}`}
+                                    onClick={() => {
+                                      setQuickPresetKey(item.key);
+                                      setQuickPickerOpen(false);
+                                      setQuickHelpOpen(false);
+                                    }}
+                                  >
+                                    <div class="vp-preset-tile-head">
+                                      <span class={`vp-brand-avatar sm tone-${b.tone}`}>{b.code}</span>
+                                      {selected && <span class="vp-preset-tile-check">✓</span>}
+                                    </div>
+                                    <div class="vp-preset-tile-name">{item.label}</div>
+                                    <div class="vp-preset-tile-sub">{b.shortDesc}</div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </Fragment>
+                      );
+                    })()}
                   </div>
                   <div class="vp-field">
                     <label class="vp-field-label" for="vpQuickApiKeyInput">

@@ -1,9 +1,14 @@
 import { esc } from './format.ts';
 
 export const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i;
+export const AUDIO_FILE_EXT_RE = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i;
 
 export function isImageFileName(nameOrPath: string): boolean {
   return IMAGE_FILE_EXT_RE.test(String(nameOrPath || '').trim());
+}
+
+export function isAudioFileName(nameOrPath: string): boolean {
+  return AUDIO_FILE_EXT_RE.test(String(nameOrPath || '').trim());
 }
 
 export interface FilePreviewRetryContext {
@@ -97,10 +102,10 @@ export function buildFastStreamUrl(
   return appendMediaAuth(raw, opts.mediaTicket || '');
 }
 
-// 文件预览统一按 kind 分流：错误给原位重试，图片走 <img>，视频走 <video>，文本才逐行编号，二进制给提示
+// 文件预览统一按 kind 分流：错误给原位重试，图片走 <img>，视频走 <video>，音频走 <audio>，文本才逐行编号，二进制给提示
 export function previewKind(
   preview: FilePreviewData | null | undefined
-): 'none' | 'error' | 'image' | 'video' | 'binary' | 'text' {
+): 'none' | 'error' | 'image' | 'video' | 'audio' | 'binary' | 'text' {
   if (!preview) return 'none';
   if (preview._loadError || preview.kind === 'error') return 'error';
   if (
@@ -108,6 +113,12 @@ export function previewKind(
     /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(preview.name || preview.relPath || '')
   ) {
     return 'video';
+  }
+  if (
+    preview.kind === 'audio' ||
+    isAudioFileName(preview.name || preview.relPath || '')
+  ) {
+    return 'audio';
   }
   if (
     preview.kind === 'image' &&
@@ -172,6 +183,12 @@ export function videoHlsSrc(preview: FilePreviewData, mediaTicket = ''): string 
   const sep = hlsBase.includes('?') ? '&' : '?';
   const withMode = preview._rawVideo ? `${hlsBase}${sep}raw=1` : hlsBase;
   return appendMediaAuth(withMode, mediaTicket);
+}
+
+export function audioPreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {
+  const raw = preview?.streamUrl || preview?.previewUrl || '';
+  if (!raw) return '';
+  return appendMediaAuth(raw, mediaTicket);
 }
 
 // 把 "src/lib/a.ts" 拆成 [{name:'src',path:'src'},{name:'lib',path:'src/lib'},...]

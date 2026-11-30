@@ -985,17 +985,35 @@ export function createTriageDeckController(deps) {
         try { byokSpeechSession.cancel(); } catch { }
         byokSpeechSession = null;
       }
-      const session = byokStt.createSession();
+      const baseText = String(draft.customText || '').trim();
+      const isStream = Boolean(typeof byokStt.isStreaming === 'function' && byokStt.isStreaming());
+      const session = byokStt.createSession({
+        onPartial: liveText => {
+          if (byokSpeechSession !== session) return;
+          const cleanLive = String(liveText || '').trim();
+          if (!cleanLive) return;
+          const combined = baseText ? `${baseText} ${cleanLive}` : cleanLive;
+          draft.customText = combined;
+          const ta = document.getElementById('triageCustomTextarea');
+          if (ta) {
+            ta.value = combined;
+            ta.scrollTop = ta.scrollHeight;
+          }
+          syncActionButtons();
+        },
+      });
       const providerLbl =
         (typeof byokStt.getProviderLabel === 'function' ? byokStt.getProviderLabel() : '') || '云端';
       byokSpeechSession = session;
       byokSpeechMeta = {
         draft,
-        baseText: String(draft.customText || '').trim(),
+        baseText,
         providerLbl,
       };
       deps.showToast?.(
-        isEn() ? `🎙️ Recording (${providerLbl})… release to transcribe` : `🎙️ ${providerLbl}录音中…松手转文字`
+        isStream
+          ? (isEn() ? `⚡ Live streaming (${providerLbl})… speak now` : `⚡ ${providerLbl}实时听写中…边说边出字`)
+          : (isEn() ? `🎙️ Recording (${providerLbl})… release to transcribe` : `🎙️ ${providerLbl}录音中…松手转文字`)
       );
       void session.start().catch(err => {
         if (byokSpeechSession !== session) return;

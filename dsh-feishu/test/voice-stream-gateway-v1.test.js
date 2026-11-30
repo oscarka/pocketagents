@@ -951,3 +951,95 @@ test('Walk Mode streaming auto-standby, background yield, and bg/fg routing cont
   assert.match(walkSrc, /stream_idle_standby/, 'Walk Mode must handle streaming auto-silence standby cleanly')
   assert.match(walkSrc, /streamCap\.supported && !isHiddenBg/, 'Background/lock-screen follow-up must route to native Swift recorder instead of blocked WebKit getUserMedia')
 })
+
+test('End-to-end /api/voice/stream mode=stt_only streams live partial + finish -> stt_done for Chat Hold-to-Talk without running Brain/TTS', async () => {
+  let receivedFinishLastFlag = false
+  const mockSauc = await startMockWsServer(ws => {
+    let frameCount = 0
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return
+      frameCount += 1
+      const flags = data[1] & 0x0f
+      if (frameCount === 2) {
+        ws.sendBinary(buildMockVolcSaucServerResponse({
+          result: { utterances: [{ text: '帮我看看这个音频', definite: false, start_time: 0, end_time: 500 }] },
+        }, { flags: 0x01, sequence: 1 }))
+      } else if ((flags & 0x02) !== 0) {
+        receivedFinishLastFlag = true
+        ws.sendBinary(buildMockVolcSaucServerResponse({
+          result: { text: '帮我看看这个音频文件。', utterances: [{ text: '帮我看看这个音频文件。', definite: true, start_time: 0, end_time: 900 }] },
+        }, { flags: 0x03, sequence: -2 }))
+      }
+    })
+  })
+
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  const { server, voiceVault } = createHubServer({
+    hub,
+    token: 'secret-hub-tok-123456',
+    requireToken: true,
+    voiceConnectWs: (_url, opts) => connectWebSocket(`${mockSauc.wsUrl}/sauc`, opts),
+  })
+  await voiceVault.init()
+  const asrCred = await voiceVault.upsertCredential({
+    provider: 'volcengine_asr',
+    label: '豆包流式',
+    apiKey: 'volc-k-chat',
+    resourceId: 'volc.seedasr.sauc.duration',
+  })
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+
+  try {
+    const client = await connectWebSocket(`ws://127.0.0.1:${port}/api/voice/stream?token=secret-hub-tok-123456`)
+    const received = []
+    client.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        try { received.push(JSON.parse(data)) } catch { }
+      }
+    })
+
+    const readyP = waitForJsonMessage(client, m => m.type === 'ready')
+    client.sendJson({
+      type: 'start',
+      mode: 'stt_only',
+      sttOverride: { provider: 'volcengine_asr', credId: asrCred.credential.id, model: 'volc.seedasr.sauc.duration' },
+    })
+    const ready = await readyP
+    assert.equal(ready.mode, 'stt_only')
+    assert.equal(ready.adapter, 'volcengine_sauc')
+
+    const partialP = waitForJsonMessage(client, m => m.type === 'transcript_partial')
+    client.sendBinary(Buffer.alloc(3200, 3))
+    const partial = await partialP
+    assert.equal(partial.text, '帮我看看这个音频')
+
+    const doneP = waitForJsonMessage(client, m => m.type === 'stt_done')
+    client.sendJson({ type: 'finish' })
+    const done = await doneP
+    assert.equal(receivedFinishLastFlag, true)
+    assert.equal(done.text, '帮我看看这个音频文件。')
+    assert.equal(received.some(m => m.type === 'turn_thinking' || m.type === 'turn_result'), false, 'stt_only must not trigger Brain/TTS turns')
+
+    client.close(1000, 'done')
+  } finally {
+    await closeHttpServer(server)
+    await mockSauc.close()
+  }
+})
+
+test('Audio file preview contracts: previewKind recognizes MP3/WAV/M4A/FLAC and controller renders inline <audio> player', async () => {
+  const { readFileSync } = await import('node:fs')
+  const fpSrc = readFileSync(new URL('../../hub/web/src/utils/filePreview.ts', import.meta.url), 'utf8')
+  const ctrlSrc = readFileSync(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8')
+  const srvSrc = readFileSync(new URL('../../hub/server.js', import.meta.url), 'utf8')
+
+  assert.match(fpSrc, /AUDIO_FILE_EXT_RE\s*=.*mp3.*wav.*m4a/i)
+  assert.match(fpSrc, /export function audioPreviewSrc/)
+  assert.match(ctrlSrc, /buildPreviewAudioBodyHtml/)
+  assert.match(ctrlSrc, /<audio class="file-preview-audio" controls playsinline preload="metadata"/)
+  assert.match(ctrlSrc, /if \(!isDemoMode && isAudioFileName\(cleanRelPath\)\)/)
+  assert.match(srvSrc, /mp3:\s*'audio\/mpeg'/)
+})

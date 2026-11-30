@@ -237,12 +237,14 @@ export function buildVolcSaucHeaders(cred, resourceId = '') {
  * - Route B (`mode: 'pipeline'`): Streaming ASR (Volc SAUC / Qwen ASR Realtime / Deepgram / OpenAI Realtime STT)
  *                                  + ANY Brain (`voiceCopilot.runBrainTurn`) + ANY TTS (`voiceCopilot.runTts`)
  */
-export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileId = '' } = {}) {
+export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileId = '', sttOverride = null } = {}) {
   const prefs = vault?.state?.prefs || {}
   const profile = vault?.getProfileById ? vault.getProfileById(profileId) : null
   const wantMode = requestedMode && requestedMode !== 'auto'
     ? String(requestedMode).toLowerCase()
     : String(prefs.voiceMode || 'pipeline').toLowerCase()
+  const isSttOnly = wantMode === 'stt_only'
+  const outMode = isSttOnly ? 'stt_only' : 'pipeline'
 
   // Route A: 1-Key All-in-One Realtime S2S
   if (wantMode === 'realtime') {
@@ -300,35 +302,37 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
     }
   }
 
-  // Route B: Mix-and-Match Streaming Ear + Arbitrary Brain + Arbitrary TTS
-  if (prefs.streamingSttEnabled === false) {
-    return { supported: false, mode: 'pipeline', reason: '流式实时听写已在设置中关闭' }
+  // Route B (or Chat Hold-to-Talk `stt_only`): Streaming Ear (+ optional Brain + TTS)
+  if (!isSttOnly && prefs.streamingSttEnabled === false) {
+    return { supported: false, mode: outMode, reason: '流式实时听写已在设置中关闭' }
   }
-  const sttStage = profile?.stt || {}
+  const sttStage = (sttOverride && typeof sttOverride === 'object' && sttOverride.provider)
+    ? sttOverride
+    : (profile?.stt || {})
   const sttProv = String(sttStage.provider || 'native').toLowerCase()
   if (sttProv === 'native') {
-    return { supported: false, mode: 'pipeline', reason: '当前听写为手机自带原生模式' }
+    return { supported: false, mode: outMode, reason: '当前听写为手机自带原生模式' }
   }
   const cred = vault.resolveCredential({ provider: sttProv, credId: sttStage.credId })
   if (!cred) {
-    return { supported: false, mode: 'pipeline', reason: `未找到可用的 ${sttProv} 听写密钥` }
+    return { supported: false, mode: outMode, reason: `未找到可用的 ${sttProv} 听写密钥` }
   }
 
   if (sttProv === 'volcengine_asr' || sttProv === 'volcengine_voice') {
     const sttModelFromCatalog = Array.isArray(cred.models)
       ? cred.models.find(m => m && m.kind === 'stt' && m.model)?.model || ''
       : ''
-    const resId = String(sttStage.model || sttModelFromCatalog || cred.resourceId || '').trim()
+    const resId = String(sttStage.model || sttStage.resourceId || sttModelFromCatalog || cred.resourceId || '').trim()
     if (!isVolcengineStreamingResource(resId, cred.baseUrl)) {
       return {
         supported: false,
-        mode: 'pipeline',
+        mode: outMode,
         reason: '当前火山听写为录音文件版（auc），如需边说边出字幕请将模型 ID 切为 volc.seedasr.sauc.duration',
       }
     }
     return {
       supported: true,
-      mode: 'pipeline',
+      mode: outMode,
       adapter: 'volcengine_sauc',
       providerLabel: '豆包流式实时听写 2.0',
       cred,
@@ -343,7 +347,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
     const model = /asr/i.test(rawModel) ? rawModel : 'qwen3-asr-flash-realtime'
     return {
       supported: true,
-      mode: 'pipeline',
+      mode: outMode,
       adapter: 'qwen_asr_realtime',
       providerLabel: '千问流式实时听写',
       cred,
@@ -357,7 +361,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
     const model = String(sttStage.model || cred.defaultModel || 'nova-3').trim() || 'nova-3'
     return {
       supported: true,
-      mode: 'pipeline',
+      mode: outMode,
       adapter: 'deepgram',
       providerLabel: 'Deepgram Nova-3 实时听写',
       cred,
@@ -372,7 +376,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
     const model = /transcribe/i.test(rawModel) ? rawModel : 'gpt-4o-mini-transcribe'
     return {
       supported: true,
-      mode: 'pipeline',
+      mode: outMode,
       adapter: 'openai_realtime_stt',
       providerLabel: 'OpenAI 实时听写',
       cred,
@@ -384,7 +388,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
 
   return {
     supported: false,
-    mode: 'pipeline',
+    mode: outMode,
     reason: `当前听写服务商（${sttProv}）走标准录音识别模式`,
   }
 }
@@ -419,7 +423,7 @@ class VolcengineSaucAdapter {
         this.cb.onError?.(new Error(frame.errorMessage || `豆包流式听写错误 (${frame.errorCode})`))
         return
       }
-      this._handleResultPayload(frame.payload)
+      this._handleResultPayload(frame.payload, Boolean(frame.isLast))
     })
     this.ws.on('error', err => {
       if (!this.closed) this.cb.onError?.(err)
@@ -457,8 +461,11 @@ class VolcengineSaucAdapter {
     this.ws.sendBinary(fullReq)
   }
 
-  _handleResultPayload(payload) {
-    if (!payload || typeof payload !== 'object') return
+  _handleResultPayload(payload, isLastFrame = false) {
+    if (!payload || typeof payload !== 'object') {
+      if (isLastFrame) this.cb.onFinished?.('')
+      return
+    }
     const result = payload.result || payload
     const utterances = Array.isArray(result?.utterances) ? result.utterances : []
     if (utterances.length > 0) {
@@ -467,7 +474,7 @@ class VolcengineSaucAdapter {
         const u = utterances[i]
         const text = String(u?.text || '').trim()
         if (!text) continue
-        if (u?.definite === true) {
+        if (u?.definite === true || isLastFrame) {
           const uKey = (u.start_time !== undefined && u.end_time !== undefined)
             ? `${u.start_time}:${u.end_time}`
             : `${i}:${text}`
@@ -490,6 +497,9 @@ class VolcengineSaucAdapter {
         this.lastPartial = liveTail
         this.cb.onPartial?.(liveTail)
       }
+      if (isLastFrame) {
+        this.cb.onFinished?.(String(result?.text || '').trim())
+      }
       return
     }
 
@@ -498,6 +508,9 @@ class VolcengineSaucAdapter {
       if (!this.lastPartial) this.cb.onSpeechStarted?.()
       this.lastPartial = fallbackText
       this.cb.onPartial?.(fallbackText)
+    }
+    if (isLastFrame) {
+      this.cb.onFinished?.(fallbackText)
     }
   }
 
@@ -1767,6 +1780,7 @@ export class VoiceStreamGateway {
       const plan = resolveVoiceStreamPlan(this.vault, {
         requestedMode: startMsg?.mode || 'auto',
         profileId: session.profileId,
+        sttOverride: startMsg?.sttOverride && typeof startMsg.sttOverride === 'object' ? startMsg.sttOverride : null,
       })
       if (!plan.supported) {
         sendClient({
@@ -1935,6 +1949,10 @@ export class VoiceStreamGateway {
             session.lastActivityAt = this.now()
             const sttMs = speechStartedAt > 0 ? Math.max(0, this.now() - speechStartedAt) : 0
             speechStartedAt = 0
+            if (plan.mode === 'stt_only') {
+              sendClient({ type: 'transcript_final', text: String(text || '').trim(), sttMs, epoch: session.epoch })
+              return
+            }
             const speakingOrTail = isAiSpeakingNow()
               || (session.lastSpeakingEndedAt > 0 && this.now() - session.lastSpeakingEndedAt < 1500)
             const recentlyBargedIn = session.bargeInAt > 0 && this.now() - session.bargeInAt < 2500
@@ -1973,6 +1991,11 @@ export class VoiceStreamGateway {
             session.activeTurnPromise = session.activeTurnPromise
               .catch(() => { })
               .then(() => runPipelineUtterance(text, sttMs))
+          },
+          onFinished: fullText => {
+            if (plan.mode === 'stt_only') {
+              sendClient({ type: 'stt_done', text: String(fullText || '').trim(), epoch: session.epoch })
+            }
           },
           onError: err => {
             sendClient({ type: 'error', code: 'upstream_asr_error', message: err?.message || '流式听写异常', fatal: false })
@@ -2126,6 +2149,10 @@ export class VoiceStreamGateway {
             .catch(() => { })
             .then(() => runPipelineUtterance(msg.text, 0))
         }
+        return
+      }
+      if (msg.type === 'finish') {
+        try { session.adapter?.finish?.() } catch { }
         return
       }
       if (msg.type === 'stop') {

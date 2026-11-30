@@ -22,7 +22,7 @@ import {
   setWalkBackgroundKeepAlive,
 } from '../voice/walkAudio';
 import { evaluateBargeInUtterance } from '../voice/bargeInGate.js';
-import { WalkVoiceStreamClient } from '../voice/streamAudio';
+import { WalkStreamDictationSession, WalkVoiceStreamClient } from '../voice/streamAudio';
 import {
   VoiceProviderSheet,
   type VoiceConfigState,
@@ -30,6 +30,7 @@ import {
 } from './VoiceProviderSheet';
 import {
   diagnoseVoiceCombination,
+  isModelIdStreamingStt,
   resolveClientStreamCapability,
   resolveFeatureStageConfig,
 } from '../voice/provider-routing.js';
@@ -823,22 +824,109 @@ export function VoiceCopilotSheets() {
       return lastRes;
     };
 
+    const isChatSttStreamingModel = (stageOverride: any) => {
+      if (!stageOverride || !stageOverride.provider) return false;
+      const cfg = configRef.current;
+      const cred = (cfg?.credentials || []).find((c: any) => c.id === stageOverride.credId)
+        || (cfg?.credentials || []).find((c: any) => c.provider === stageOverride.provider);
+      const modelId = String(stageOverride.model || stageOverride.resourceId || cred?.resourceId || cred?.defaultModel || '').trim();
+      return isModelIdStreamingStt(stageOverride.provider, modelId, cred?.baseUrl || '');
+    };
+
     (window as any).__dshVoiceByokStt = {
       canUse: () => Boolean(resolveChatSttStageOverride()),
+      isStreaming: () => {
+        const st = resolveChatSttStageOverride();
+        if (!st) return false;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+        return isChatSttStreamingModel(st);
+      },
       getProviderLabel: () => {
         const st = resolveChatSttStageOverride();
         if (!st) return '';
-        if (st.provider === 'volcengine_asr') return '豆包';
+        if (st.provider === 'volcengine_asr' || st.provider === 'volcengine_voice') return '豆包';
+        if (st.provider === 'dashscope') return '千问';
+        if (st.provider === 'deepgram') return 'Deepgram';
         if (st.provider === 'gemini') return 'Gemini';
         return '云端';
       },
-      createSession: ({ onLevel }: { onLevel?: (lvl: number) => void } = {}) => {
+      createSession: ({
+        onLevel,
+        onPartial,
+      }: {
+        onLevel?: (lvl: number) => void;
+        onPartial?: (text: string) => void;
+      } = {}) => {
         const stageOverride = resolveChatSttStageOverride();
+        const useStreaming = Boolean(
+          stageOverride
+          && isChatSttStreamingModel(stageOverride)
+          && (typeof document === 'undefined' || document.visibilityState !== 'hidden'),
+        );
+
+        if (useStreaming && stageOverride) {
+          const cfg = configRef.current;
+          const restoreAmbientAndKeepAlive = () => {
+            if (configRef.current?.prefs?.duckMusicMode !== false) {
+              setWalkAudioSessionMode('ambient');
+            }
+            if (walkOpenRef.current && walkPhaseRef.current === 'idle' && isNativeIosShell()) {
+              lastKeepAliveSigRef.current = '';
+              const c = configRef.current;
+              const duckMusic = c?.prefs?.duckMusicMode !== false;
+              const keepMicWarm = Boolean(c?.prefs?.autoListenAfterBriefing);
+              const proactiveBriefing = c?.prefs?.proactiveBriefing || 'approvals';
+              const walkUsesCloudTts = (c?.activeProfile?.tts?.provider || 'native') !== 'native';
+              keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(
+                true,
+                duckMusic,
+                keepMicWarm,
+                proactiveBriefing,
+                walkUsesCloudTts,
+                buildWalkNativeExtraOpts(c),
+              );
+            }
+          };
+          const streamSess = new WalkStreamDictationSession({
+            authToken: getVoiceAuthToken(),
+            profileId: cfg?.activeProfile?.id || '',
+            sttOverride: stageOverride,
+            beforeMicStart: isNativeIosShell()
+              ? async () => {
+                  if (keepAlivePromiseRef.current) {
+                    await keepAlivePromiseRef.current.catch(() => {});
+                  }
+                  lastKeepAliveSigRef.current = '';
+                  await setWalkBackgroundKeepAlive(false, false, false, 'manual').catch(() => {});
+                }
+              : undefined,
+            onLevel,
+            onPartial,
+          });
+          return {
+            isStreaming: true,
+            start: async () => {
+              setWalkAudioSessionMode('play-and-record');
+              await streamSess.start();
+            },
+            cancel: () => {
+              streamSess.cancel();
+              restoreAmbientAndKeepAlive();
+            },
+            stopAndTranscribe: async ({ tailGraceMs = 180 }: { tailGraceMs?: number } = {}) => {
+              const res = await streamSess.stopAndTranscribe({ tailGraceMs });
+              restoreAmbientAndKeepAlive();
+              return res;
+            },
+          };
+        }
+
         const rec = new WalkWavRecorder();
         let cancelled = false;
         let started = false;
         let stopped = false;
         return {
+          isStreaming: false,
           start: async () => {
             if (!stageOverride) throw new Error('未配置云端语音听写');
             if (cancelled || stopped) return;
@@ -880,6 +968,8 @@ export function VoiceCopilotSheets() {
     };
 
     let chatDictRecorder: WalkWavRecorder | null = null;
+    let chatDictStreamSess: any = null;
+    let chatDictBaseDraft = '';
     let chatDictBtnId = '';
     (window as any).__dshVoiceByokToggleDictation = (
       targetInputId: string,
@@ -894,6 +984,31 @@ export function VoiceCopilotSheets() {
       const btn = document.getElementById(btnId);
       const input = document.getElementById(targetInputId) as HTMLTextAreaElement | HTMLInputElement | null;
       if (!input) return false;
+
+      if (chatDictStreamSess) {
+        const prevBtn = document.getElementById(chatDictBtnId || btnId);
+        prevBtn?.classList.remove('recording');
+        const activeSess = chatDictStreamSess;
+        const baseVal = chatDictBaseDraft;
+        chatDictStreamSess = null;
+        chatDictBtnId = '';
+        void activeSess
+          .stopAndTranscribe({ tailGraceMs: 160 })
+          .then((data: any) => {
+            if (data?.ok && String(data.text || '').trim()) {
+              const sep = baseVal && !/\s$/.test(baseVal) ? ' ' : '';
+              input.value = `${baseVal}${sep}${String(data.text).trim()}`;
+              onComposerInputFn();
+              showToastFn(`⚡ 实时识别完成`);
+            } else if (data?.silence) {
+              showToastFn('未检测到清晰人声');
+            } else if (data?.error) {
+              showToastFn(`⚠️ 实时识别失败：${data.error}`);
+            }
+          })
+          .catch(() => showToastFn('⚠️ 网络异常，实时识别失败'));
+        return true;
+      }
 
       if (chatDictRecorder?.isRecording()) {
         const prevBtn = document.getElementById(chatDictBtnId || btnId);
@@ -923,6 +1038,30 @@ export function VoiceCopilotSheets() {
             });
           })
           .catch(() => showToastFn('⚠️ 网络异常，云端识别失败'));
+        return true;
+      }
+
+      if (isChatSttStreamingModel(stageOverride)) {
+        chatDictBaseDraft = String(input.value || '');
+        chatDictBtnId = btnId;
+        btn?.classList.add('recording');
+        const sess = (window as any).__dshVoiceByokStt.createSession({
+          onPartial: (liveText: string) => {
+            if (chatDictStreamSess !== sess) return;
+            const sep = chatDictBaseDraft && !/\s$/.test(chatDictBaseDraft) ? ' ' : '';
+            input.value = `${chatDictBaseDraft}${sep}${liveText}`;
+            onComposerInputFn();
+          },
+        });
+        chatDictStreamSess = sess;
+        showToastFn('⚡ 实时流式听写中…边说边出字，再点结束');
+        void sess.start().catch((err: any) => {
+          if (chatDictStreamSess !== sess) return;
+          btn?.classList.remove('recording');
+          chatDictStreamSess = null;
+          chatDictBtnId = '';
+          showToastFn(err?.message || '无法打开麦克风');
+        });
         return true;
       }
 

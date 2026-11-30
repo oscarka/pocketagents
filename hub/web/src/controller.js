@@ -25,10 +25,12 @@ import {
 import {
   previewKind,
   isImageFileName,
+  isAudioFileName,
   imagePreviewSrc,
   backupImagePreviewSrc,
   videoPreviewSrc,
   videoHlsSrc,
+  audioPreviewSrc,
   buildFastStreamUrl,
   appendMediaAuth,
   buildBreadcrumbSegments,
@@ -5803,6 +5805,48 @@ export function initHubController() {
       </div>`;
   }
 
+  function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
+    const audioSrc = audioPreviewSrc(preview, mt);
+    const bodyMinHeight = inDrawer ? 'min-height:300px;' : 'min-height:calc(100% - 44px);';
+    const extBadge = String(preview.ext || (preview.name || '').split('.').pop() || 'AUDIO').replace(/^\./, '').toUpperCase();
+    const sizeText = preview.size > 0 ? `${extBadge} · ${formatBytes(preview.size)} · 流式在线播放` : `${extBadge} · 流式在线播放`;
+    return `<div class="file-preview-body" style="padding:24px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
+        <div class="file-preview-audio-card">
+          <div class="file-preview-audio-art" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+          </div>
+          <div class="file-preview-audio-name">${esc(preview.name || 'audio.mp3')}</div>
+          <div class="file-preview-audio-meta">${esc(sizeText)}</div>
+          <audio class="file-preview-audio" controls playsinline preload="metadata" src="${esc(audioSrc)}"></audio>
+          <div class="audio-speed-row">
+            <button type="button" class="audio-speed-btn active" onclick="setPreviewAudioRate(this, 1)">1.0x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.25)">1.25x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.5)">1.5x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 2)">2.0x</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'audio.mp3')}', this)">⬇️ 保存/分享音频</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function setPreviewAudioRate(btn, rate) {
+    const card = btn?.closest?.('.file-preview-audio-card');
+    const audioEl = card?.querySelector?.('audio.file-preview-audio');
+    if (audioEl) {
+      try { audioEl.playbackRate = Number(rate) || 1; } catch {}
+    }
+    if (card) {
+      card.querySelectorAll('.audio-speed-btn').forEach(b => b.classList.remove('active'));
+    }
+    btn?.classList?.add('active');
+  }
+
   function buildPreviewErrorBodyHtml(preview, hostId, inDrawer) {
     const bodyMinHeight = inDrawer ? 'min-height:300px;' : 'min-height:calc(100% - 44px);';
     const reason = String(preview._loadError || '文件加载超时或电脑暂未响应');
@@ -5993,7 +6037,9 @@ export function initHubController() {
              </div>`
         : kind === 'image'
           ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg)
-          : kind === 'binary'
+          : kind === 'audio'
+            ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true)
+            : kind === 'binary'
             ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
                    <div style="font-size:32px;">📦</div>
                    <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
@@ -6687,6 +6733,30 @@ export function initHubController() {
         streamUrl: buildRawStream(cleanRelPath),
         ...(backupRelPath ? { backupStreamUrl: buildRawStream(backupRelPath) } : {}),
         _imgStatus: 'loading',
+        _retryContext: retryContext,
+        _showInDrawer: Boolean(inDrawer),
+        _showInMain: !inDrawer,
+      });
+      return;
+    }
+
+    // 音频文件（MP3/WAV/M4A/AAC/OGG/FLAC）直接 0-RTT 挂出 HTTP Range 流式在线播放，无需整包下载等待
+    if (!isDemoMode && isAudioFileName(cleanRelPath)) {
+      const sq = new URLSearchParams({
+        path: String(cleanRelPath || ''),
+        ...(cwd ? { cwd: String(cwd) } : {}),
+        ...(agentId ? { agentId: String(agentId) } : {}),
+      }).toString();
+      const ext = baseName.includes('.') ? '.' + (baseName.split('.').pop() || '').toLowerCase() : '';
+      pinPreviewBox({
+        at: Date.now(),
+        agentId: agentId || '',
+        relPath: cleanRelPath,
+        name: baseName,
+        ext,
+        kind: 'audio',
+        size: knownSize,
+        streamUrl: `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`,
         _retryContext: retryContext,
         _showInDrawer: Boolean(inDrawer),
         _showInMain: !inDrawer,
@@ -7727,7 +7797,9 @@ export function initHubController() {
              </div>`
         : kind === 'image'
           ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg)
-          : kind === 'binary'
+          : kind === 'audio'
+            ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false)
+            : kind === 'binary'
             ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
                    <div style="font-size:36px;">📦</div>
                    <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
@@ -12312,6 +12384,7 @@ export function initHubController() {
     onPreviewImageError,
     retryFilePreview,
     switchVideoTranscodeMode,
+    setPreviewAudioRate,
     mountSmartVideoElement,
     maybeAccelerateVideoViaP2p,
     onSmartVideoLoadedMeta,

@@ -1001,3 +1001,441 @@ export class WalkVoiceStreamClient {
     this.cb.onSpeakingChange?.(false);
   }
 }
+
+export interface StreamDictationOptions {
+  authToken: string;
+  profileId?: string;
+  sttOverride?: { provider: string; credId?: string; model?: string; resourceId?: string; language?: string } | null;
+  beforeMicStart?: () => Promise<void>;
+  onLevel?: (level: number) => void;
+  onPartial?: (fullText: string) => void;
+  onError?: (err: string) => void;
+}
+
+/**
+ * Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
+ * Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture, buffers early
+ * PCM frames while connecting, streams live words into `onPartial` as you speak, and flushes
+ * the final punctuated sentence cleanly when you release your finger.
+ */
+export class WalkStreamDictationSession {
+  private opts: StreamDictationOptions;
+  private ws: WebSocket | null = null;
+  private micStream: MediaStream | null = null;
+  private inputCtx: AudioContext | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private scriptNode: ScriptProcessorNode | null = null;
+  private active = false;
+  private cancelled = false;
+  private stopped = false;
+  private ready = false;
+  private readyPromise: Promise<void> | null = null;
+  private preReadyQueue: ArrayBuffer[] = [];
+  private sentAudioFrames = 0;
+  private committedParts: string[] = [];
+  private livePartial = '';
+  private sttDoneFullText = '';
+  private lastError = '';
+  private finishResolver: (() => void) | null = null;
+  private finishSettleTimer: any = null;
+  private startedAt = 0;
+
+  constructor(opts: StreamDictationOptions) {
+    this.opts = opts;
+  }
+
+  private _composeText(): string {
+    const joined = this.committedParts.join('').trim();
+    const tail = this.livePartial.trim();
+    if (!joined) return tail;
+    if (!tail) return joined;
+    if (joined.endsWith(tail)) return joined;
+    const needSpace = /[a-zA-Z0-9]$/.test(joined) && /^[a-zA-Z0-9]/.test(tail);
+    return `${joined}${needSpace ? ' ' : ''}${tail}`;
+  }
+
+  private _emitLive(): void {
+    if (this.cancelled) return;
+    const text = this._composeText();
+    if (text) this.opts.onPartial?.(text);
+  }
+
+  private _flushPreReady(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyQueue.length === 0) return;
+    const list = this.preReadyQueue;
+    this.preReadyQueue = [];
+    for (const buf of list) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(buf);
+        this.sentAudioFrames += 1;
+      }
+    }
+  }
+
+  private _stopMicOnly(): void {
+    if (this.workletNode) {
+      try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch {}
+      this.workletNode = null;
+    }
+    if (this.scriptNode) {
+      try { this.scriptNode.onaudioprocess = null; this.scriptNode.disconnect(); } catch {}
+      this.scriptNode = null;
+    }
+    if (this.inputCtx) {
+      try { this.inputCtx.onstatechange = null; void this.inputCtx.close(); } catch {}
+      this.inputCtx = null;
+    }
+    if (this.micStream) {
+      for (const t of this.micStream.getTracks()) {
+        try { t.stop(); } catch {}
+      }
+      this.micStream = null;
+    }
+  }
+
+  private _teardownAll(): void {
+    this.active = false;
+    this.ready = false;
+    if (this.finishSettleTimer) {
+      clearTimeout(this.finishSettleTimer);
+      this.finishSettleTimer = null;
+    }
+    this._stopMicOnly();
+    this.preReadyQueue = [];
+    setWalkStreamAudioActive(false);
+    if (this.ws) {
+      try {
+        if (this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'stop' }));
+        }
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.cancelled || this.stopped || this.active) return;
+    if (!navigator?.mediaDevices?.getUserMedia) {
+      throw new Error('当前浏览器不支持麦克风流式采集（需要 HTTPS）');
+    }
+    this.active = true;
+    this.startedAt = Date.now();
+    this.committedParts = [];
+    this.livePartial = '';
+    this.sttDoneFullText = '';
+    this.lastError = '';
+    this.preReadyQueue = [];
+    this.sentAudioFrames = 0;
+
+    setWalkStreamAudioActive(true);
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const tok = encodeURIComponent(String(this.opts.authToken || '').trim());
+    const wsUrl = `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ''}`;
+
+    // Branch A: connect `/api/voice/stream` in `stt_only` mode immediately
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.lastError = '连接实时语音听写超时';
+          reject(new Error(this.lastError));
+        }
+      }, 12_000);
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({
+          type: 'start',
+          mode: 'stt_only',
+          profileId: this.opts.profileId || '',
+          sttOverride: this.opts.sttOverride || null,
+        }));
+      };
+
+      ws.onmessage = ev => {
+        if (typeof ev.data !== 'string') return;
+        let msg: any;
+        try { msg = JSON.parse(ev.data); } catch { return }
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.type === 'ready') {
+          this.ready = true;
+          this._flushPreReady();
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          }
+          return;
+        }
+        if (msg.type === 'transcript_partial') {
+          const t = String(msg.text || '').trim();
+          if (t) {
+            this.livePartial = t;
+            this._emitLive();
+          }
+          return;
+        }
+        if (msg.type === 'transcript_final') {
+          const t = String(msg.text || '').trim();
+          if (t) {
+            const last = this.committedParts[this.committedParts.length - 1] || '';
+            if (t !== last) this.committedParts.push(t);
+            this.livePartial = '';
+            this._emitLive();
+          }
+          if (this.stopped && this.finishResolver) {
+            if (this.finishSettleTimer) clearTimeout(this.finishSettleTimer);
+            this.finishSettleTimer = setTimeout(() => {
+              this.finishSettleTimer = null;
+              const r = this.finishResolver;
+              this.finishResolver = null;
+              r?.();
+            }, 160);
+          }
+          return;
+        }
+        if (msg.type === 'stt_done') {
+          const full = String(msg.text || '').trim();
+          if (full) this.sttDoneFullText = full;
+          if (this.finishResolver) {
+            if (this.finishSettleTimer) {
+              clearTimeout(this.finishSettleTimer);
+              this.finishSettleTimer = null;
+            }
+            const r = this.finishResolver;
+            this.finishResolver = null;
+            r();
+          }
+          return;
+        }
+        if (msg.type === 'error') {
+          const errText = String(msg.message || '实时听写连接异常');
+          this.lastError = errText;
+          this.opts.onError?.(errText);
+          if (!settled && msg.fatal) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(errText));
+          } else if (msg.fatal && this.finishResolver) {
+            const r = this.finishResolver;
+            this.finishResolver = null;
+            r();
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this.lastError = '无法建立实时语音听写连接';
+          reject(new Error(this.lastError));
+        }
+      };
+
+      ws.onclose = () => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          this.lastError = this.lastError || '实时听写连接已断开';
+          reject(new Error(this.lastError));
+          return;
+        }
+        if (this.finishResolver) {
+          const r = this.finishResolver;
+          this.finishResolver = null;
+          r();
+        }
+      };
+    });
+    // Prevent unhandled rejection if WS fails while user cancels early
+    this.readyPromise.catch(() => {});
+
+    // Branch B: release competing iOS AVAudioEngine -> open mic -> start PCM16 streaming in parallel!
+    if (this.opts.beforeMicStart) {
+      try { await this.opts.beforeMicStart(); } catch {}
+    }
+    if (this.cancelled || this.stopped) {
+      this._teardownAll();
+      return;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    if (this.cancelled || this.stopped) {
+      stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+      this._teardownAll();
+      return;
+    }
+    this.micStream = stream;
+
+    const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!Ctor) {
+      this._teardownAll();
+      throw new Error('浏览器不支持 Web Audio');
+    }
+    const ctx: AudioContext = new Ctor();
+    this.inputCtx = ctx;
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    const source = ctx.createMediaStreamSource(stream);
+    const muteGain = ctx.createGain();
+    muteGain.gain.value = 0;
+
+    const pushFrame = (buf: ArrayBuffer, level: number) => {
+      if (!this.active || this.cancelled) return;
+      this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+        if (this.preReadyQueue.length > 0) this._flushPreReady();
+        this.ws.send(buf);
+        this.sentAudioFrames += 1;
+      } else {
+        this.preReadyQueue.push(buf);
+        if (this.preReadyQueue.length > MAX_PRE_READY_PCM_FRAMES) {
+          this.preReadyQueue.shift();
+        }
+      }
+    };
+
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        await ctx.audioWorklet.addModule(getWorkletBlobUrl());
+        if (this.cancelled || this.stopped) {
+          this._teardownAll();
+          return;
+        }
+        const node = new AudioWorkletNode(ctx, 'pocketagents-pcm16-input');
+        this.workletNode = node;
+        node.port.onmessage = ev => {
+          const payload = ev.data;
+          if (payload?.pcm16 instanceof ArrayBuffer) {
+            pushFrame(payload.pcm16, Number(payload.level) || 0);
+          }
+        };
+        source.connect(node);
+        node.connect(muteGain);
+        muteGain.connect(ctx.destination);
+        return;
+      } catch {
+        // fallback cleanly to ScriptProcessorNode
+      }
+    }
+
+    const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
+    this.scriptNode = scriptNode;
+    scriptNode.onaudioprocess = ev => {
+      if (!this.active || this.cancelled) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const { pcm, level } = downsampleFloat32ToPcm16(input, ctx.sampleRate, 16000);
+      if (pcm.byteLength > 0) pushFrame(pcm.buffer, level);
+    };
+    source.connect(scriptNode);
+    scriptNode.connect(muteGain);
+    muteGain.connect(ctx.destination);
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+    this.stopped = true;
+    if (this.finishResolver) {
+      const r = this.finishResolver;
+      this.finishResolver = null;
+      r();
+    }
+    this._teardownAll();
+  }
+
+  async stopAndTranscribe({ tailGraceMs = 180 }: { tailGraceMs?: number } = {}): Promise<{
+    ok: boolean;
+    text?: string;
+    silence?: boolean;
+    cancelled?: boolean;
+    error?: string;
+    latencyMs?: number;
+    streaming?: boolean;
+  }> {
+    if (this.cancelled) {
+      this._teardownAll();
+      return { ok: true, text: '', silence: true, cancelled: true, streaming: true };
+    }
+    if (this.stopped) {
+      return { ok: true, text: this._composeText(), silence: !this._composeText(), streaming: true };
+    }
+    this.stopped = true;
+    const stopT0 = Date.now();
+
+    if (tailGraceMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, tailGraceMs));
+    }
+    if (this.cancelled) {
+      this._teardownAll();
+      return { ok: true, text: '', silence: true, cancelled: true, streaming: true };
+    }
+
+    // Stop mic capture cleanly right after tail grace
+    this._stopMicOnly();
+
+    // If user spoke very quickly while WS handshake was still finishing, wait up to 2.5s for ready + flush!
+    if (!this.ready && this.readyPromise) {
+      await Promise.race([
+        this.readyPromise.catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 2500)),
+      ]);
+    }
+    this._flushPreReady();
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready && this.sentAudioFrames > 0) {
+      await new Promise<void>(resolve => {
+        const hardTimer = setTimeout(() => {
+          this.finishResolver = null;
+          resolve();
+        }, 1200);
+        this.finishResolver = () => {
+          clearTimeout(hardTimer);
+          resolve();
+        };
+        try {
+          this.ws!.send(JSON.stringify({ type: 'finish' }));
+        } catch {
+          clearTimeout(hardTimer);
+          this.finishResolver = null;
+          resolve();
+        }
+      });
+    }
+
+    const composed = this._composeText();
+    const finalText = (this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
+    const err = this.lastError;
+    this._teardownAll();
+
+    if (!finalText && err) {
+      return { ok: false, error: err, streaming: true };
+    }
+    return {
+      ok: true,
+      text: finalText,
+      silence: !finalText,
+      latencyMs: Math.max(0, Date.now() - stopT0),
+      streaming: true,
+    };
+  }
+}

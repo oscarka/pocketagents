@@ -44,6 +44,7 @@ let dictationFinalizeTimer: any = null;
 let dictationSettleTimer: any = null;
 let activeByokHoldSession: any = null;
 let byokHoldMode = false;
+let byokHoldIsStreaming = false;
 let byokHoldProviderLabel = '云端';
 
 const CJK_CHAR_RE = /[\u4e00-\u9fa5]/;
@@ -526,10 +527,12 @@ function updateWechatOverlayUI(): void {
           trEl.classList.remove('is-placeholder');
         } else if (byokHoldMode) {
           trEl.textContent = holdStopping
-            ? `👂 ${byokHoldProviderLabel}正在精准转写…`
+            ? (byokHoldIsStreaming ? `⚡ ${byokHoldProviderLabel}正在收尾…` : `👂 ${byokHoldProviderLabel}正在精准转写…`)
             : holdZone === 'cancel'
               ? '松开手指，取消录音'
-              : `🎙️ ${byokHoldProviderLabel}云端听写中…`;
+              : byokHoldIsStreaming
+                ? `⚡ ${byokHoldProviderLabel}实时听写中…`
+                : `🎙️ ${byokHoldProviderLabel}录音中…松手转写`;
           trEl.classList.add('is-placeholder');
         } else {
           trEl.textContent = '正在听你说话…';
@@ -541,14 +544,18 @@ function updateWechatOverlayUI(): void {
       if (statusEl) {
         if (holdStopping) {
           statusEl.textContent = byokHoldMode
-            ? (holdZone === 'edit' ? `${byokHoldProviderLabel}识别后填入输入框…` : `${byokHoldProviderLabel}识别完成后发送…`)
+            ? (byokHoldIsStreaming
+              ? (holdZone === 'edit' ? '正在填入输入框…' : '正在发送…')
+              : (holdZone === 'edit' ? `${byokHoldProviderLabel}识别后填入输入框…` : `${byokHoldProviderLabel}识别完成后发送…`))
             : (holdZone === 'edit' ? '正在转文字…' : '正在发送…');
         } else if (holdZone === 'cancel') {
           statusEl.textContent = '松开手指，取消发送';
         } else if (holdZone === 'edit') {
           statusEl.textContent = '松开手指，填入输入框修改';
         } else {
-          statusEl.textContent = byokHoldMode ? `松开 ${byokHoldProviderLabel}识别发送` : '松开 立即发送';
+          statusEl.textContent = byokHoldMode
+            ? (byokHoldIsStreaming ? '松开 立即发送' : `松开 ${byokHoldProviderLabel}识别发送`)
+            : '松开 立即发送';
         }
       }
     }
@@ -757,6 +764,7 @@ export function stopVoiceInput(): void {
   const byokSess = activeByokHoldSession;
   activeByokHoldSession = null;
   byokHoldMode = false;
+  byokHoldIsStreaming = false;
   if (byokSess) {
     try { byokSess.cancel(); } catch { }
   }
@@ -958,9 +966,21 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
 
   if (useByokHold) {
     byokHoldMode = true;
+    byokHoldIsStreaming = Boolean(typeof byokStt.isStreaming === 'function' && byokStt.isStreaming());
     byokHoldProviderLabel =
       (typeof byokStt.getProviderLabel === 'function' ? byokStt.getProviderLabel() : '') || '云端';
-    const session = byokStt.createSession();
+    const session = byokStt.createSession({
+      onPartial: (liveText: string) => {
+        if (activeByokHoldSession !== session || !holdActive) return;
+        const cleanLive = String(liveText || '').trim();
+        if (!cleanLive) return;
+        holdSpokenText = cleanLive;
+        updateWechatOverlayUI();
+      },
+    });
+    if (typeof session?.isStreaming === 'boolean') {
+      byokHoldIsStreaming = session.isStreaming;
+    }
     activeByokHoldSession = session;
     attachHoldWindowListeners();
     updateWechatOverlayUI();
@@ -979,6 +999,7 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
   }
 
   byokHoldMode = false;
+  byokHoldIsStreaming = false;
   attachHoldWindowListeners();
   updateWechatOverlayUI();
 
@@ -1251,12 +1272,14 @@ export function endHoldVoice(deps?: VoiceControllerDeps): void {
     voiceSessionActive = false;
     updateWechatOverlayUI();
 
+    const liveSpokenSnap = String(holdSpokenText || '').trim();
     void session
       .stopAndTranscribe({ tailGraceMs: 150 })
       .then((res: any) => {
         if (holdFinalized) return;
         holdStopping = false;
         byokHoldMode = false;
+        byokHoldIsStreaming = false;
         holdFinalized = true;
         activeHoldDeps = null;
         updateWechatOverlayUI();
@@ -1272,13 +1295,13 @@ export function endHoldVoice(deps?: VoiceControllerDeps): void {
             ? document.getElementById('globalPromptInput')
             : null;
 
-        if (!res?.ok) {
+        const spoken = String(res?.text || liveSpokenSnap || '').trim();
+        if (!res?.ok && !spoken) {
           if (input) input.value = baseDraft;
           showToast(`⚠️ ${providerLbl}识别失败：${res?.error || '请检查网络与密钥'}`);
           return;
         }
-        const spoken = String(res.text || '').trim();
-        if (!spoken || res.silence) {
+        if (!spoken || (res?.silence && !liveSpokenSnap)) {
           if (input) input.value = baseDraft;
           showToast('🎙️ 未听到清晰人声，请按住重试');
           return;

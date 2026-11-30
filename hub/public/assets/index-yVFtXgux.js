@@ -5076,6 +5076,394 @@ var WalkVoiceStreamClient = class {
 		this.cb.onSpeakingChange?.(false);
 	}
 };
+/**
+* Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
+* Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture, buffers early
+* PCM frames while connecting, streams live words into `onPartial` as you speak, and flushes
+* the final punctuated sentence cleanly when you release your finger.
+*/
+var WalkStreamDictationSession = class {
+	opts;
+	ws = null;
+	micStream = null;
+	inputCtx = null;
+	workletNode = null;
+	scriptNode = null;
+	active = false;
+	cancelled = false;
+	stopped = false;
+	ready = false;
+	readyPromise = null;
+	preReadyQueue = [];
+	sentAudioFrames = 0;
+	committedParts = [];
+	livePartial = "";
+	sttDoneFullText = "";
+	lastError = "";
+	finishResolver = null;
+	finishSettleTimer = null;
+	startedAt = 0;
+	constructor(opts) {
+		this.opts = opts;
+	}
+	_composeText() {
+		const joined = this.committedParts.join("").trim();
+		const tail = this.livePartial.trim();
+		if (!joined) return tail;
+		if (!tail) return joined;
+		if (joined.endsWith(tail)) return joined;
+		return `${joined}${/[a-zA-Z0-9]$/.test(joined) && /^[a-zA-Z0-9]/.test(tail) ? " " : ""}${tail}`;
+	}
+	_emitLive() {
+		if (this.cancelled) return;
+		const text = this._composeText();
+		if (text) this.opts.onPartial?.(text);
+	}
+	_flushPreReady() {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyQueue.length === 0) return;
+		const list = this.preReadyQueue;
+		this.preReadyQueue = [];
+		for (const buf of list) if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+			this.ws.send(buf);
+			this.sentAudioFrames += 1;
+		}
+	}
+	_stopMicOnly() {
+		if (this.workletNode) {
+			try {
+				this.workletNode.port.onmessage = null;
+				this.workletNode.disconnect();
+			} catch {}
+			this.workletNode = null;
+		}
+		if (this.scriptNode) {
+			try {
+				this.scriptNode.onaudioprocess = null;
+				this.scriptNode.disconnect();
+			} catch {}
+			this.scriptNode = null;
+		}
+		if (this.inputCtx) {
+			try {
+				this.inputCtx.onstatechange = null;
+				this.inputCtx.close();
+			} catch {}
+			this.inputCtx = null;
+		}
+		if (this.micStream) {
+			for (const t of this.micStream.getTracks()) try {
+				t.stop();
+			} catch {}
+			this.micStream = null;
+		}
+	}
+	_teardownAll() {
+		this.active = false;
+		this.ready = false;
+		if (this.finishSettleTimer) {
+			clearTimeout(this.finishSettleTimer);
+			this.finishSettleTimer = null;
+		}
+		this._stopMicOnly();
+		this.preReadyQueue = [];
+		setWalkStreamAudioActive(false);
+		if (this.ws) {
+			try {
+				if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "stop" }));
+				this.ws.onopen = null;
+				this.ws.onmessage = null;
+				this.ws.onerror = null;
+				this.ws.onclose = null;
+				this.ws.close();
+			} catch {}
+			this.ws = null;
+		}
+	}
+	async start() {
+		if (this.cancelled || this.stopped || this.active) return;
+		if (!navigator?.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
+		this.active = true;
+		this.startedAt = Date.now();
+		this.committedParts = [];
+		this.livePartial = "";
+		this.sttDoneFullText = "";
+		this.lastError = "";
+		this.preReadyQueue = [];
+		this.sentAudioFrames = 0;
+		setWalkStreamAudioActive(true);
+		const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+		const tok = encodeURIComponent(String(this.opts.authToken || "").trim());
+		const wsUrl = `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
+		this.readyPromise = new Promise((resolve, reject) => {
+			let settled = false;
+			const ws = new WebSocket(wsUrl);
+			ws.binaryType = "arraybuffer";
+			this.ws = ws;
+			const timer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					this.lastError = "连接实时语音听写超时";
+					reject(new Error(this.lastError));
+				}
+			}, 12e3);
+			ws.onopen = () => {
+				ws.send(JSON.stringify({
+					type: "start",
+					mode: "stt_only",
+					profileId: this.opts.profileId || "",
+					sttOverride: this.opts.sttOverride || null
+				}));
+			};
+			ws.onmessage = (ev) => {
+				if (typeof ev.data !== "string") return;
+				let msg;
+				try {
+					msg = JSON.parse(ev.data);
+				} catch {
+					return;
+				}
+				if (!msg || typeof msg !== "object") return;
+				if (msg.type === "ready") {
+					this.ready = true;
+					this._flushPreReady();
+					if (!settled) {
+						settled = true;
+						clearTimeout(timer);
+						resolve();
+					}
+					return;
+				}
+				if (msg.type === "transcript_partial") {
+					const t = String(msg.text || "").trim();
+					if (t) {
+						this.livePartial = t;
+						this._emitLive();
+					}
+					return;
+				}
+				if (msg.type === "transcript_final") {
+					const t = String(msg.text || "").trim();
+					if (t) {
+						if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
+						this.livePartial = "";
+						this._emitLive();
+					}
+					if (this.stopped && this.finishResolver) {
+						if (this.finishSettleTimer) clearTimeout(this.finishSettleTimer);
+						this.finishSettleTimer = setTimeout(() => {
+							this.finishSettleTimer = null;
+							const r = this.finishResolver;
+							this.finishResolver = null;
+							r?.();
+						}, 160);
+					}
+					return;
+				}
+				if (msg.type === "stt_done") {
+					const full = String(msg.text || "").trim();
+					if (full) this.sttDoneFullText = full;
+					if (this.finishResolver) {
+						if (this.finishSettleTimer) {
+							clearTimeout(this.finishSettleTimer);
+							this.finishSettleTimer = null;
+						}
+						const r = this.finishResolver;
+						this.finishResolver = null;
+						r();
+					}
+					return;
+				}
+				if (msg.type === "error") {
+					const errText = String(msg.message || "实时听写连接异常");
+					this.lastError = errText;
+					this.opts.onError?.(errText);
+					if (!settled && msg.fatal) {
+						settled = true;
+						clearTimeout(timer);
+						reject(new Error(errText));
+					} else if (msg.fatal && this.finishResolver) {
+						const r = this.finishResolver;
+						this.finishResolver = null;
+						r();
+					}
+				}
+			};
+			ws.onerror = () => {
+				if (!settled) {
+					settled = true;
+					clearTimeout(timer);
+					this.lastError = "无法建立实时语音听写连接";
+					reject(new Error(this.lastError));
+				}
+			};
+			ws.onclose = () => {
+				clearTimeout(timer);
+				if (!settled) {
+					settled = true;
+					this.lastError = this.lastError || "实时听写连接已断开";
+					reject(new Error(this.lastError));
+					return;
+				}
+				if (this.finishResolver) {
+					const r = this.finishResolver;
+					this.finishResolver = null;
+					r();
+				}
+			};
+		});
+		this.readyPromise.catch(() => {});
+		if (this.opts.beforeMicStart) try {
+			await this.opts.beforeMicStart();
+		} catch {}
+		if (this.cancelled || this.stopped) {
+			this._teardownAll();
+			return;
+		}
+		const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+			channelCount: 1,
+			echoCancellation: true,
+			noiseSuppression: true,
+			autoGainControl: true
+		} });
+		if (this.cancelled || this.stopped) {
+			stream.getTracks().forEach((t) => {
+				try {
+					t.stop();
+				} catch {}
+			});
+			this._teardownAll();
+			return;
+		}
+		this.micStream = stream;
+		const Ctor = window.AudioContext || window.webkitAudioContext;
+		if (!Ctor) {
+			this._teardownAll();
+			throw new Error("浏览器不支持 Web Audio");
+		}
+		const ctx = new Ctor();
+		this.inputCtx = ctx;
+		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+		const source = ctx.createMediaStreamSource(stream);
+		const muteGain = ctx.createGain();
+		muteGain.gain.value = 0;
+		const pushFrame = (buf, level) => {
+			if (!this.active || this.cancelled) return;
+			this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
+			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+				if (this.preReadyQueue.length > 0) this._flushPreReady();
+				this.ws.send(buf);
+				this.sentAudioFrames += 1;
+			} else {
+				this.preReadyQueue.push(buf);
+				if (this.preReadyQueue.length > MAX_PRE_READY_PCM_FRAMES) this.preReadyQueue.shift();
+			}
+		};
+		if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
+			await ctx.audioWorklet.addModule(getWorkletBlobUrl());
+			if (this.cancelled || this.stopped) {
+				this._teardownAll();
+				return;
+			}
+			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
+			this.workletNode = node;
+			node.port.onmessage = (ev) => {
+				const payload = ev.data;
+				if (payload?.pcm16 instanceof ArrayBuffer) pushFrame(payload.pcm16, Number(payload.level) || 0);
+			};
+			source.connect(node);
+			node.connect(muteGain);
+			muteGain.connect(ctx.destination);
+			return;
+		} catch {}
+		const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
+		this.scriptNode = scriptNode;
+		scriptNode.onaudioprocess = (ev) => {
+			if (!this.active || this.cancelled) return;
+			const { pcm, level } = downsampleFloat32ToPcm16(ev.inputBuffer.getChannelData(0), ctx.sampleRate, 16e3);
+			if (pcm.byteLength > 0) pushFrame(pcm.buffer, level);
+		};
+		source.connect(scriptNode);
+		scriptNode.connect(muteGain);
+		muteGain.connect(ctx.destination);
+	}
+	cancel() {
+		this.cancelled = true;
+		this.stopped = true;
+		if (this.finishResolver) {
+			const r = this.finishResolver;
+			this.finishResolver = null;
+			r();
+		}
+		this._teardownAll();
+	}
+	async stopAndTranscribe({ tailGraceMs = 180 } = {}) {
+		if (this.cancelled) {
+			this._teardownAll();
+			return {
+				ok: true,
+				text: "",
+				silence: true,
+				cancelled: true,
+				streaming: true
+			};
+		}
+		if (this.stopped) return {
+			ok: true,
+			text: this._composeText(),
+			silence: !this._composeText(),
+			streaming: true
+		};
+		this.stopped = true;
+		const stopT0 = Date.now();
+		if (tailGraceMs > 0) await new Promise((resolve) => setTimeout(resolve, tailGraceMs));
+		if (this.cancelled) {
+			this._teardownAll();
+			return {
+				ok: true,
+				text: "",
+				silence: true,
+				cancelled: true,
+				streaming: true
+			};
+		}
+		this._stopMicOnly();
+		if (!this.ready && this.readyPromise) await Promise.race([this.readyPromise.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2500))]);
+		this._flushPreReady();
+		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready && this.sentAudioFrames > 0) await new Promise((resolve) => {
+			const hardTimer = setTimeout(() => {
+				this.finishResolver = null;
+				resolve();
+			}, 1200);
+			this.finishResolver = () => {
+				clearTimeout(hardTimer);
+				resolve();
+			};
+			try {
+				this.ws.send(JSON.stringify({ type: "finish" }));
+			} catch {
+				clearTimeout(hardTimer);
+				this.finishResolver = null;
+				resolve();
+			}
+		});
+		const composed = this._composeText();
+		const finalText = (this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
+		const err = this.lastError;
+		this._teardownAll();
+		if (!finalText && err) return {
+			ok: false,
+			error: err,
+			streaming: true
+		};
+		return {
+			ok: true,
+			text: finalText,
+			silence: !finalText,
+			latencyMs: Math.max(0, Date.now() - stopT0),
+			streaming: true
+		};
+	}
+};
 // hub/web/src/voice/provider-routing.js
 var PROTOCOL_LABELS = {
 	native: "手机自带免费",
@@ -6680,6 +7068,81 @@ function getKindMeta(kind) {
 		cls: "llm"
 	};
 }
+var PROVIDER_BRAND_MAP = {
+	volcengine_voice: {
+		code: "豆",
+		tone: "blue",
+		shortDesc: "流式识别 · 语音合成"
+	},
+	volcengine_asr: {
+		code: "豆",
+		tone: "blue",
+		shortDesc: "流式 / 录音识别"
+	},
+	volcengine_tts: {
+		code: "豆",
+		tone: "sky",
+		shortDesc: "豆包人声合成"
+	},
+	ark: {
+		code: "方",
+		tone: "indigo",
+		shortDesc: "DeepSeek · 豆包大脑"
+	},
+	deepseek: {
+		code: "DS",
+		tone: "navy",
+		shortDesc: "高性价比语言大脑"
+	},
+	openai: {
+		code: "OA",
+		tone: "emerald",
+		shortDesc: "全能 · Realtime 实时"
+	},
+	dashscope: {
+		code: "千",
+		tone: "violet",
+		shortDesc: "千问听写 · Omni 实时"
+	},
+	deepgram: {
+		code: "DG",
+		tone: "cyan",
+		shortDesc: "全球流式 · Nova-3"
+	},
+	gemini: {
+		code: "G",
+		tone: "purple",
+		shortDesc: "语言 · 识别 · 合成"
+	},
+	siliconflow: {
+		code: "硅",
+		tone: "sky",
+		shortDesc: "国内多模型聚合"
+	},
+	openrouter: {
+		code: "OR",
+		tone: "slate",
+		shortDesc: "全球多模型聚合"
+	}
+};
+function getProviderBrandMeta(presetOrProvider, baseUrl = "") {
+	const key = String(presetOrProvider || "").toLowerCase();
+	if (PROVIDER_BRAND_MAP[key]) return PROVIDER_BRAND_MAP[key];
+	const url = String(baseUrl || "").toLowerCase();
+	if (url.includes("volces.com") || url.includes("bytedance.com")) return PROVIDER_BRAND_MAP.ark;
+	if (url.includes("deepseek.com")) return PROVIDER_BRAND_MAP.deepseek;
+	if (url.includes("openai.com")) return PROVIDER_BRAND_MAP.openai;
+	if (url.includes("dashscope") || url.includes("aliyuncs.com")) return PROVIDER_BRAND_MAP.dashscope;
+	if (url.includes("deepgram.com")) return PROVIDER_BRAND_MAP.deepgram;
+	if (url.includes("generativelanguage.googleapis.com")) return PROVIDER_BRAND_MAP.gemini;
+	if (url.includes("siliconflow")) return PROVIDER_BRAND_MAP.siliconflow;
+	if (url.includes("openrouter.ai")) return PROVIDER_BRAND_MAP.openrouter;
+	return {
+		code: "API",
+		tone: "slate",
+		shortDesc: "OpenAI 兼容接口"
+	};
+}
 function cloneModels(models = []) {
 	return models.map((m, idx) => ({
 		id: String(m.id || `m_${Date.now()}_${idx}`),
@@ -6842,6 +7305,7 @@ function VoiceProviderSheet(props) {
 	const [capFilter, setCapFilter] = d("all");
 	const [quickTab, setQuickTab] = d("builtin");
 	const [quickPresetKey, setQuickPresetKey] = d("volcengine_voice");
+	const [quickPickerOpen, setQuickPickerOpen] = d(false);
 	const [quickApiKey, setQuickApiKey] = d("");
 	const [quickCustomUrl, setQuickCustomUrl] = d("");
 	const [quickCustomLabel, setQuickCustomLabel] = d("");
@@ -7734,12 +8198,13 @@ function VoiceProviderSheet(props) {
 		const sttModels = credModels.filter((m) => m.kind === "stt");
 		const hasStreamStt = sttModels.some((m) => isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
 		const hasBatchStt = sttModels.some((m) => !isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
+		const brand = getProviderBrandMeta(cred.provider, cred.baseUrl);
 		const subLeft = credModels.length > 1 ? `${credModels.length} 个模型` : credModels[0]?.model || cred.defaultModel || cred.resourceId || PROTOCOL_LABELS[cred.provider] || cred.provider;
 		return /* @__PURE__ */ k$1("div", {
 			key: cred.id,
 			class: "vp-dsh-prov-row",
 			onClick: () => openEditEditor(cred)
-		}, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-left" }, /* @__PURE__ */ k$1("span", { class: `vp-status-dot ${cred.enabled !== false ? "ok" : "off"}` }), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-text" }, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-name" }, /* @__PURE__ */ k$1("span", null, cred.label), hasStreamStt && /* @__PURE__ */ k$1("span", { class: "vp-stream-tag stream" }, "流式"), hasBatchStt && /* @__PURE__ */ k$1("span", { class: "vp-stream-tag batch" }, "录音")), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-sub" }, `${subLeft} · ${cred.authSummary}`))), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-right" }, caps.length > 0 && /* @__PURE__ */ k$1("span", { class: "vp-dsh-cap-pill" }, caps.map((k) => /* @__PURE__ */ k$1("span", {
+		}, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-left" }, /* @__PURE__ */ k$1("span", { class: `vp-brand-avatar tone-${brand.tone}` }, brand.code, /* @__PURE__ */ k$1("span", { class: `vp-avatar-dot ${cred.enabled !== false ? "ok" : "off"}` })), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-text" }, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-name" }, /* @__PURE__ */ k$1("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" }, cred.label), hasStreamStt && /* @__PURE__ */ k$1("span", { class: "vp-stream-tag stream" }, "流式"), hasBatchStt && /* @__PURE__ */ k$1("span", { class: "vp-stream-tag batch" }, "录音")), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-sub" }, `${subLeft} · ${cred.authSummary}`))), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-right" }, caps.length > 0 && /* @__PURE__ */ k$1("span", { class: "vp-dsh-cap-pill" }, caps.map((k) => /* @__PURE__ */ k$1("span", {
 			key: k,
 			class: "vp-dsh-cap-ico"
 		}, renderCapIcon(k, 12)))), /* @__PURE__ */ k$1("button", {
@@ -7771,26 +8236,45 @@ function VoiceProviderSheet(props) {
 		class: `vp-seg-tab ${quickTab === "custom" ? "active" : ""}`,
 		onClick: () => {
 			setQuickTab("custom");
+			setQuickPickerOpen(false);
 			setQuickHelpOpen(false);
 		}
 	}, "自定义模型 API")), /* @__PURE__ */ k$1("div", {
 		class: "vp-field-hint",
 		style: "margin-top:8px;"
-	}, quickTab === "builtin" ? "选择常用厂商自动预填地址与推荐模型（仍可随时修改或新增），或切右侧接任意兼容接口。" : "接入任意 OpenAI 兼容中转站、智谱、Ollama 或私有模型网关，完全自由填写模型 ID。"), quickTab === "builtin" ? /* @__PURE__ */ k$1(M, null, /* @__PURE__ */ k$1("div", { class: "vp-field" }, /* @__PURE__ */ k$1("label", {
-		class: "vp-field-label",
-		for: "vpQuickPresetSelect"
-	}, "提供商"), /* @__PURE__ */ k$1("select", {
-		id: "vpQuickPresetSelect",
-		class: "vp-input",
-		value: quickPresetKey,
-		onChange: (e) => {
-			setQuickPresetKey(e.target.value);
-			setQuickHelpOpen(false);
-		}
-	}, BUILTIN_PROVIDER_DIRECTORY.map((item) => /* @__PURE__ */ k$1("option", {
-		key: item.key,
-		value: item.key
-	}, item.name)))), /* @__PURE__ */ k$1("div", { class: "vp-field" }, /* @__PURE__ */ k$1("label", {
+	}, quickTab === "builtin" ? "选择常用厂商自动预填地址与推荐模型（仍可随时修改或新增），或切右侧接任意兼容接口。" : "接入任意 OpenAI 兼容中转站、智谱、Ollama 或私有模型网关，完全自由填写模型 ID。"), quickTab === "builtin" ? /* @__PURE__ */ k$1(M, null, /* @__PURE__ */ k$1("div", { class: "vp-field" }, /* @__PURE__ */ k$1("label", { class: "vp-field-label" }, "提供商"), (() => {
+		const activeBrand = getProviderBrandMeta(activePresetMeta.key, activePresetMeta.baseUrl);
+		return /* @__PURE__ */ k$1(M, null, /* @__PURE__ */ k$1("button", {
+			type: "button",
+			id: "vpQuickPresetSelect",
+			class: `vp-preset-trigger ${quickPickerOpen ? "open" : ""}`,
+			"aria-expanded": quickPickerOpen,
+			onClick: () => {
+				setQuickPickerOpen((v) => !v);
+				setQuickHelpOpen(false);
+			}
+		}, /* @__PURE__ */ k$1("span", { class: "vp-preset-trigger-left" }, /* @__PURE__ */ k$1("span", { class: `vp-brand-avatar sm tone-${activeBrand.tone}` }, activeBrand.code), /* @__PURE__ */ k$1("span", { class: "vp-preset-trigger-copy" }, /* @__PURE__ */ k$1("div", { class: "vp-preset-trigger-name" }, activePresetMeta.label), /* @__PURE__ */ k$1("div", { class: "vp-preset-trigger-sub" }, activeBrand.shortDesc))), /* @__PURE__ */ k$1("span", { class: "vp-preset-trigger-chev" }, /* @__PURE__ */ k$1("span", null, quickPickerOpen ? "收起" : "切换"), /* @__PURE__ */ k$1("span", { style: `display:inline-block;transition:transform 0.16s ease;transform:rotate(${quickPickerOpen ? 180 : 0}deg);` }, "▾"))), quickPickerOpen && /* @__PURE__ */ k$1("div", {
+			class: "vp-preset-grid",
+			id: "vpQuickPresetGrid",
+			role: "listbox",
+			"aria-label": "选择内置提供商"
+		}, BUILTIN_PROVIDER_DIRECTORY.map((item) => {
+			const b = getProviderBrandMeta(item.key, item.baseUrl);
+			const selected = item.key === quickPresetKey;
+			return /* @__PURE__ */ k$1("button", {
+				key: item.key,
+				type: "button",
+				role: "option",
+				"aria-selected": selected,
+				class: `vp-preset-tile ${selected ? "active" : ""}`,
+				onClick: () => {
+					setQuickPresetKey(item.key);
+					setQuickPickerOpen(false);
+					setQuickHelpOpen(false);
+				}
+			}, /* @__PURE__ */ k$1("div", { class: "vp-preset-tile-head" }, /* @__PURE__ */ k$1("span", { class: `vp-brand-avatar sm tone-${b.tone}` }, b.code), selected && /* @__PURE__ */ k$1("span", { class: "vp-preset-tile-check" }, "✓")), /* @__PURE__ */ k$1("div", { class: "vp-preset-tile-name" }, item.label), /* @__PURE__ */ k$1("div", { class: "vp-preset-tile-sub" }, b.shortDesc));
+		})));
+	})()), /* @__PURE__ */ k$1("div", { class: "vp-field" }, /* @__PURE__ */ k$1("label", {
 		class: "vp-field-label",
 		for: "vpQuickApiKeyInput"
 	}, /* @__PURE__ */ k$1("span", null, "API 密钥"), /* @__PURE__ */ k$1("button", {
@@ -9081,22 +9565,81 @@ function VoiceCopilotSheets() {
 			}
 			return lastRes;
 		};
+		const isChatSttStreamingModel = (stageOverride) => {
+			if (!stageOverride || !stageOverride.provider) return false;
+			const cfg = configRef.current;
+			const cred = (cfg?.credentials || []).find((c) => c.id === stageOverride.credId) || (cfg?.credentials || []).find((c) => c.provider === stageOverride.provider);
+			const modelId = String(stageOverride.model || stageOverride.resourceId || cred?.resourceId || cred?.defaultModel || "").trim();
+			return isModelIdStreamingStt(stageOverride.provider, modelId, cred?.baseUrl || "");
+		};
 		window.__dshVoiceByokStt = {
 			canUse: () => Boolean(resolveChatSttStageOverride()),
+			isStreaming: () => {
+				const st = resolveChatSttStageOverride();
+				if (!st) return false;
+				if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
+				return isChatSttStreamingModel(st);
+			},
 			getProviderLabel: () => {
 				const st = resolveChatSttStageOverride();
 				if (!st) return "";
-				if (st.provider === "volcengine_asr") return "豆包";
+				if (st.provider === "volcengine_asr" || st.provider === "volcengine_voice") return "豆包";
+				if (st.provider === "dashscope") return "千问";
+				if (st.provider === "deepgram") return "Deepgram";
 				if (st.provider === "gemini") return "Gemini";
 				return "云端";
 			},
-			createSession: ({ onLevel } = {}) => {
+			createSession: ({ onLevel, onPartial } = {}) => {
 				const stageOverride = resolveChatSttStageOverride();
+				if (Boolean(stageOverride && isChatSttStreamingModel(stageOverride) && (typeof document === "undefined" || document.visibilityState !== "hidden")) && stageOverride) {
+					const cfg = configRef.current;
+					const restoreAmbientAndKeepAlive = () => {
+						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+						if (walkOpenRef.current && walkPhaseRef.current === "idle" && isNativeIosShell()) {
+							lastKeepAliveSigRef.current = "";
+							const c = configRef.current;
+							const duckMusic = c?.prefs?.duckMusicMode !== false;
+							const keepMicWarm = Boolean(c?.prefs?.autoListenAfterBriefing);
+							const proactiveBriefing = c?.prefs?.proactiveBriefing || "approvals";
+							const walkUsesCloudTts = (c?.activeProfile?.tts?.provider || "native") !== "native";
+							keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, buildWalkNativeExtraOpts(c));
+						}
+					};
+					const streamSess = new WalkStreamDictationSession({
+						authToken: getVoiceAuthToken(),
+						profileId: cfg?.activeProfile?.id || "",
+						sttOverride: stageOverride,
+						beforeMicStart: isNativeIosShell() ? async () => {
+							if (keepAlivePromiseRef.current) await keepAlivePromiseRef.current.catch(() => {});
+							lastKeepAliveSigRef.current = "";
+							await setWalkBackgroundKeepAlive(false, false, false, "manual").catch(() => {});
+						} : void 0,
+						onLevel,
+						onPartial
+					});
+					return {
+						isStreaming: true,
+						start: async () => {
+							setWalkAudioSessionMode("play-and-record");
+							await streamSess.start();
+						},
+						cancel: () => {
+							streamSess.cancel();
+							restoreAmbientAndKeepAlive();
+						},
+						stopAndTranscribe: async ({ tailGraceMs = 180 } = {}) => {
+							const res = await streamSess.stopAndTranscribe({ tailGraceMs });
+							restoreAmbientAndKeepAlive();
+							return res;
+						}
+					};
+				}
 				const rec = new WalkWavRecorder();
 				let cancelled = false;
 				let started = false;
 				let stopped = false;
 				return {
+					isStreaming: false,
 					start: async () => {
 						if (!stageOverride) throw new Error("未配置云端语音听写");
 						if (cancelled || stopped) return;
@@ -9150,6 +9693,8 @@ function VoiceCopilotSheets() {
 			}
 		};
 		let chatDictRecorder = null;
+		let chatDictStreamSess = null;
+		let chatDictBaseDraft = "";
 		let chatDictBtnId = "";
 		window.__dshVoiceByokToggleDictation = (targetInputId, btnId, showToastFn, onComposerInputFn) => {
 			const stageOverride = resolveChatSttStageOverride();
@@ -9157,6 +9702,23 @@ function VoiceCopilotSheets() {
 			const btn = document.getElementById(btnId);
 			const input = document.getElementById(targetInputId);
 			if (!input) return false;
+			if (chatDictStreamSess) {
+				document.getElementById(chatDictBtnId || btnId)?.classList.remove("recording");
+				const activeSess = chatDictStreamSess;
+				const baseVal = chatDictBaseDraft;
+				chatDictStreamSess = null;
+				chatDictBtnId = "";
+				activeSess.stopAndTranscribe({ tailGraceMs: 160 }).then((data) => {
+					if (data?.ok && String(data.text || "").trim()) {
+						const sep = baseVal && !/\s$/.test(baseVal) ? " " : "";
+						input.value = `${baseVal}${sep}${String(data.text).trim()}`;
+						onComposerInputFn();
+						showToastFn(`⚡ 实时识别完成`);
+					} else if (data?.silence) showToastFn("未检测到清晰人声");
+					else if (data?.error) showToastFn(`⚠️ 实时识别失败：${data.error}`);
+				}).catch(() => showToastFn("⚠️ 网络异常，实时识别失败"));
+				return true;
+			}
 			if (chatDictRecorder?.isRecording()) {
 				document.getElementById(chatDictBtnId || btnId)?.classList.remove("recording");
 				const activeRec = chatDictRecorder;
@@ -9178,6 +9740,27 @@ function VoiceCopilotSheets() {
 						else showToastFn(`⚠️ 云端识别失败：${data?.error || "请检查密钥"}`);
 					});
 				}).catch(() => showToastFn("⚠️ 网络异常，云端识别失败"));
+				return true;
+			}
+			if (isChatSttStreamingModel(stageOverride)) {
+				chatDictBaseDraft = String(input.value || "");
+				chatDictBtnId = btnId;
+				btn?.classList.add("recording");
+				const sess = window.__dshVoiceByokStt.createSession({ onPartial: (liveText) => {
+					if (chatDictStreamSess !== sess) return;
+					const sep = chatDictBaseDraft && !/\s$/.test(chatDictBaseDraft) ? " " : "";
+					input.value = `${chatDictBaseDraft}${sep}${liveText}`;
+					onComposerInputFn();
+				} });
+				chatDictStreamSess = sess;
+				showToastFn("⚡ 实时流式听写中…边说边出字，再点结束");
+				sess.start().catch((err) => {
+					if (chatDictStreamSess !== sess) return;
+					btn?.classList.remove("recording");
+					chatDictStreamSess = null;
+					chatDictBtnId = "";
+					showToastFn(err?.message || "无法打开麦克风");
+				});
 				return true;
 			}
 			chatDictRecorder = new WalkWavRecorder();
@@ -13594,8 +14177,12 @@ function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
 }
 // hub/web/src/utils/filePreview.ts
 var IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i;
+var AUDIO_FILE_EXT_RE = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i;
 function isImageFileName(nameOrPath) {
 	return IMAGE_FILE_EXT_RE.test(String(nameOrPath || "").trim());
+}
+function isAudioFileName(nameOrPath) {
+	return AUDIO_FILE_EXT_RE.test(String(nameOrPath || "").trim());
 }
 function appendMediaAuth(rawUrl, mediaTicket = "") {
 	if (!rawUrl) return "";
@@ -13623,6 +14210,7 @@ function previewKind(preview) {
 	if (!preview) return "none";
 	if (preview._loadError || preview.kind === "error") return "error";
 	if (preview.kind === "video" || /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(preview.name || preview.relPath || "")) return "video";
+	if (preview.kind === "audio" || isAudioFileName(preview.name || preview.relPath || "")) return "audio";
 	if (preview.kind === "image" && (preview.dataBase64 || preview.streamUrl || preview.previewUrl || preview.hasBlob)) return "image";
 	if (preview.kind === "binary") return "binary";
 	return "text";
@@ -13664,6 +14252,11 @@ function videoHlsSrc(preview, mediaTicket = "") {
 	const hlsBase = raw.replace("/fs/stream", "/fs/hls/index.m3u8");
 	const sep = hlsBase.includes("?") ? "&" : "?";
 	return appendMediaAuth(preview._rawVideo ? `${hlsBase}${sep}raw=1` : hlsBase, mediaTicket);
+}
+function audioPreviewSrc(preview, mediaTicket = "") {
+	const raw = preview?.streamUrl || preview?.previewUrl || "";
+	if (!raw) return "";
+	return appendMediaAuth(raw, mediaTicket);
 }
 function buildBreadcrumbSegments(subDir) {
 	const clean = String(subDir || "").replace(/^\/+|\/+$/g, "");
@@ -14712,6 +15305,7 @@ var dictationFinalizeTimer = null;
 var dictationSettleTimer = null;
 var activeByokHoldSession = null;
 var byokHoldMode = false;
+var byokHoldIsStreaming = false;
 var byokHoldProviderLabel = "云端";
 var CJK_CHAR_RE = /[\u4e00-\u9fa5]/;
 var PUNCT_OR_SPACE_RE = /[，。！？、；：,.!?;:\s…~～—\-()（）[\]【】"'“”‘’]/;
@@ -15038,7 +15632,7 @@ function updateWechatOverlayUI() {
 					trEl.textContent = liveText;
 					trEl.classList.remove("is-placeholder");
 				} else if (byokHoldMode) {
-					trEl.textContent = holdStopping ? `👂 ${byokHoldProviderLabel}正在精准转写…` : holdZone === "cancel" ? "松开手指，取消录音" : `🎙️ ${byokHoldProviderLabel}云端听写中…`;
+					trEl.textContent = holdStopping ? byokHoldIsStreaming ? `⚡ ${byokHoldProviderLabel}正在收尾…` : `👂 ${byokHoldProviderLabel}正在精准转写…` : holdZone === "cancel" ? "松开手指，取消录音" : byokHoldIsStreaming ? `⚡ ${byokHoldProviderLabel}实时听写中…` : `🎙️ ${byokHoldProviderLabel}录音中…松手转写`;
 					trEl.classList.add("is-placeholder");
 				} else {
 					trEl.textContent = "正在听你说话…";
@@ -15047,10 +15641,10 @@ function updateWechatOverlayUI() {
 			}
 			const statusEl = document.getElementById("wechatOverlayStatus");
 			if (statusEl) {
-				if (holdStopping) statusEl.textContent = byokHoldMode ? holdZone === "edit" ? `${byokHoldProviderLabel}识别后填入输入框…` : `${byokHoldProviderLabel}识别完成后发送…` : holdZone === "edit" ? "正在转文字…" : "正在发送…";
+				if (holdStopping) statusEl.textContent = byokHoldMode ? byokHoldIsStreaming ? holdZone === "edit" ? "正在填入输入框…" : "正在发送…" : holdZone === "edit" ? `${byokHoldProviderLabel}识别后填入输入框…` : `${byokHoldProviderLabel}识别完成后发送…` : holdZone === "edit" ? "正在转文字…" : "正在发送…";
 				else if (holdZone === "cancel") statusEl.textContent = "松开手指，取消发送";
 				else if (holdZone === "edit") statusEl.textContent = "松开手指，填入输入框修改";
-				else statusEl.textContent = byokHoldMode ? `松开 ${byokHoldProviderLabel}识别发送` : "松开 立即发送";
+				else statusEl.textContent = byokHoldMode ? byokHoldIsStreaming ? "松开 立即发送" : `松开 ${byokHoldProviderLabel}识别发送` : "松开 立即发送";
 			}
 		}
 	}
@@ -15197,6 +15791,7 @@ function stopVoiceInput() {
 	const byokSess = activeByokHoldSession;
 	activeByokHoldSession = null;
 	byokHoldMode = false;
+	byokHoldIsStreaming = false;
 	if (byokSess) try {
 		byokSess.cancel();
 	} catch {}
@@ -15345,8 +15940,16 @@ function startHoldVoice(startX, startY, deps) {
 	} catch {}
 	if (useByokHold) {
 		byokHoldMode = true;
+		byokHoldIsStreaming = Boolean(typeof byokStt.isStreaming === "function" && byokStt.isStreaming());
 		byokHoldProviderLabel = (typeof byokStt.getProviderLabel === "function" ? byokStt.getProviderLabel() : "") || "云端";
-		const session = byokStt.createSession();
+		const session = byokStt.createSession({ onPartial: (liveText) => {
+			if (activeByokHoldSession !== session || !holdActive) return;
+			const cleanLive = String(liveText || "").trim();
+			if (!cleanLive) return;
+			holdSpokenText = cleanLive;
+			updateWechatOverlayUI();
+		} });
+		if (typeof session?.isStreaming === "boolean") byokHoldIsStreaming = session.isStreaming;
 		activeByokHoldSession = session;
 		attachHoldWindowListeners();
 		updateWechatOverlayUI();
@@ -15362,6 +15965,7 @@ function startHoldVoice(startX, startY, deps) {
 		return true;
 	}
 	byokHoldMode = false;
+	byokHoldIsStreaming = false;
 	attachHoldWindowListeners();
 	updateWechatOverlayUI();
 	const resolvedLang = resolveSpeechLang();
@@ -15558,10 +16162,12 @@ function endHoldVoice(deps) {
 		holdStopping = true;
 		voiceSessionActive = false;
 		updateWechatOverlayUI();
+		const liveSpokenSnap = String(holdSpokenText || "").trim();
 		session.stopAndTranscribe({ tailGraceMs: 150 }).then((res) => {
 			if (holdFinalized) return;
 			holdStopping = false;
 			byokHoldMode = false;
+			byokHoldIsStreaming = false;
 			holdFinalized = true;
 			activeHoldDeps = null;
 			updateWechatOverlayUI();
@@ -15569,13 +16175,13 @@ function endHoldVoice(deps) {
 			const onComposerInput = depsSnap?.onComposerInput || (win && win.onComposerInput ? win.onComposerInput : () => {});
 			const sendPrompt = depsSnap?.sendPrompt || (win && win.sendPromptToActiveSession ? win.sendPromptToActiveSession : () => {});
 			const input = typeof document !== "undefined" && document ? document.getElementById("globalPromptInput") : null;
-			if (!res?.ok) {
+			const spoken = String(res?.text || liveSpokenSnap || "").trim();
+			if (!res?.ok && !spoken) {
 				if (input) input.value = baseDraft;
 				showToast(`⚠️ ${providerLbl}识别失败：${res?.error || "请检查网络与密钥"}`);
 				return;
 			}
-			const spoken = String(res.text || "").trim();
-			if (!spoken || res.silence) {
+			if (!spoken || res?.silence && !liveSpokenSnap) {
 				if (input) input.value = baseDraft;
 				showToast("🎙️ 未听到清晰人声，请按住重试");
 				return;
@@ -18354,15 +18960,29 @@ function createTriageDeckController(deps) {
 				} catch {}
 				byokSpeechSession = null;
 			}
-			const session = byokStt.createSession();
+			const baseText = String(draft.customText || "").trim();
+			const isStream = Boolean(typeof byokStt.isStreaming === "function" && byokStt.isStreaming());
+			const session = byokStt.createSession({ onPartial: (liveText) => {
+				if (byokSpeechSession !== session) return;
+				const cleanLive = String(liveText || "").trim();
+				if (!cleanLive) return;
+				const combined = baseText ? `${baseText} ${cleanLive}` : cleanLive;
+				draft.customText = combined;
+				const ta = document.getElementById("triageCustomTextarea");
+				if (ta) {
+					ta.value = combined;
+					ta.scrollTop = ta.scrollHeight;
+				}
+				syncActionButtons();
+			} });
 			const providerLbl = (typeof byokStt.getProviderLabel === "function" ? byokStt.getProviderLabel() : "") || "云端";
 			byokSpeechSession = session;
 			byokSpeechMeta = {
 				draft,
-				baseText: String(draft.customText || "").trim(),
+				baseText,
 				providerLbl
 			};
-			deps.showToast?.(isEn() ? `🎙️ Recording (${providerLbl})… release to transcribe` : `🎙️ ${providerLbl}录音中…松手转文字`);
+			deps.showToast?.(isStream ? isEn() ? `⚡ Live streaming (${providerLbl})… speak now` : `⚡ ${providerLbl}实时听写中…边说边出字` : isEn() ? `🎙️ Recording (${providerLbl})… release to transcribe` : `🎙️ ${providerLbl}录音中…松手转文字`);
 			session.start().catch((err) => {
 				if (byokSpeechSession !== session) return;
 				byokSpeechSession = null;
@@ -24927,6 +25547,44 @@ function initHubController() {
         </div>
       </div>`;
 	}
+	function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
+		const audioSrc = audioPreviewSrc(preview, mt);
+		const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
+		const extBadge = String(preview.ext || (preview.name || "").split(".").pop() || "AUDIO").replace(/^\./, "").toUpperCase();
+		const sizeText = preview.size > 0 ? `${extBadge} · ${formatBytes(preview.size)} · 流式在线播放` : `${extBadge} · 流式在线播放`;
+		return `<div class="file-preview-body" style="padding:24px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
+        <div class="file-preview-audio-card">
+          <div class="file-preview-audio-art" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+          </div>
+          <div class="file-preview-audio-name">${esc$1(preview.name || "audio.mp3")}</div>
+          <div class="file-preview-audio-meta">${esc$1(sizeText)}</div>
+          <audio class="file-preview-audio" controls playsinline preload="metadata" src="${esc$1(audioSrc)}"></audio>
+          <div class="audio-speed-row">
+            <button type="button" class="audio-speed-btn active" onclick="setPreviewAudioRate(this, 1)">1.0x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.25)">1.25x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.5)">1.5x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 2)">2.0x</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "audio.mp3")}', this)">⬇️ 保存/分享音频</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+	}
+	function setPreviewAudioRate(btn, rate) {
+		const card = btn?.closest?.(".file-preview-audio-card");
+		const audioEl = card?.querySelector?.("audio.file-preview-audio");
+		if (audioEl) try {
+			audioEl.playbackRate = Number(rate) || 1;
+		} catch {}
+		if (card) card.querySelectorAll(".audio-speed-btn").forEach((b) => b.classList.remove("active"));
+		btn?.classList?.add("active");
+	}
 	function buildPreviewErrorBodyHtml(preview, hostId, inDrawer) {
 		const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
 		const reason = String(preview._loadError || "文件加载超时或电脑暂未响应");
@@ -25074,7 +25732,7 @@ function initHubController() {
                  <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', true)">${esc$1(videoMetaUi.toggleLabel)}</button>
                  ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
                </div>
-             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg) : kind === "binary" ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true) : kind === "binary" ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
                    <div style="font-size:32px;">📦</div>
                    <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
                    <div style="font-size:12.5px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
@@ -25628,6 +26286,28 @@ function initHubController() {
 				streamUrl: buildRawStream(cleanRelPath),
 				...backupRelPath ? { backupStreamUrl: buildRawStream(backupRelPath) } : {},
 				_imgStatus: "loading",
+				_retryContext: retryContext,
+				_showInDrawer: Boolean(inDrawer),
+				_showInMain: !inDrawer
+			});
+			return;
+		}
+		if (!isDemoMode && isAudioFileName(cleanRelPath)) {
+			const sq = new URLSearchParams({
+				path: String(cleanRelPath || ""),
+				...cwd ? { cwd: String(cwd) } : {},
+				...agentId ? { agentId: String(agentId) } : {}
+			}).toString();
+			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
+			pinPreviewBox({
+				at: Date.now(),
+				agentId: agentId || "",
+				relPath: cleanRelPath,
+				name: baseName,
+				ext,
+				kind: "audio",
+				size: knownSize,
+				streamUrl: `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`,
 				_retryContext: retryContext,
 				_showInDrawer: Boolean(inDrawer),
 				_showInMain: !inDrawer
@@ -26480,7 +27160,7 @@ function initHubController() {
                  <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', false)">${esc$1(videoMetaUi.toggleLabel)}</button>
                  ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
                </div>
-             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg) : kind === "binary" ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false) : kind === "binary" ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
                    <div style="font-size:36px;">📦</div>
                    <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
                    <div style="font-size:13px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
@@ -30538,6 +31218,7 @@ function initHubController() {
 		onPreviewImageError,
 		retryFilePreview,
 		switchVideoTranscodeMode,
+		setPreviewAudioRate,
 		mountSmartVideoElement,
 		maybeAccelerateVideoViaP2p,
 		onSmartVideoLoadedMeta,
