@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { buildDynamicVoiceContext, resamplePcm16Mono } from './voice-copilot.js'
 import { assertSafeVoiceWsUrl } from './voice-vault.js'
-import { evaluateStreamingBargeIn } from './web/src/voice/bargeInGate.js'
+import { evaluateStreamingBargeIn } from './voice-bargein-gate.js'
 import { WS_OPEN, acceptWebSocketUpgrade, connectWebSocket, rejectUpgradeSocket } from './ws-lite.js'
 
 const MAX_ACTIVE_STREAM_SESSIONS = 16
