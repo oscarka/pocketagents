@@ -5,6 +5,7 @@ export const PROTOCOL_LABELS = {
   native: '手机自带免费',
   openai_compat: 'OpenAI 兼容',
   gemini: 'Gemini 原生',
+  volcengine_voice: '火山豆包语音',
   volcengine_asr: '火山听写',
   volcengine_tts: '火山播报',
   dashscope: '阿里云百炼',
@@ -14,11 +15,173 @@ export const PROTOCOL_LABELS = {
 export const STAGE_CAPABILITIES = {
   openai_compat: ['stt', 'brain', 'tts', 'realtime'],
   gemini: ['stt', 'brain', 'tts'],
+  volcengine_voice: ['stt', 'tts', 'realtime'],
   volcengine_asr: ['stt'],
   volcengine_tts: ['tts'],
   dashscope: ['stt', 'brain', 'realtime'],
   deepgram: ['stt'],
 };
+
+export const BUILTIN_PROVIDER_DIRECTORY = [
+  {
+    key: 'volcengine_voice',
+    name: '火山豆包语音（识别 / 合成 / Seeduplex）',
+    label: '火山豆包语音',
+    provider: 'volcengine_voice',
+    baseUrl: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash',
+    keyPlaceholder: '粘贴火山「豆包语音」API Key（同一把 Key 管听和说）',
+    keyHelp: '在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。',
+    defaultModels: [
+      { id: 'm_volc_asr2', model: 'volc.seedasr.sauc.duration', label: '豆包流式识别 2.0', kind: 'stt', voice: '' },
+      { id: 'm_volc_tts3', model: 'doubao-seed-tts-3.0', label: '豆包团子 3.0', kind: 'tts', voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+    ],
+    presetHints: [
+      { label: '+ 流式识别 2.0', model: 'volc.seedasr.sauc.duration', displayName: '豆包流式识别 2.0', kind: 'stt', voice: '' },
+      { label: '+ 豆包合成 3.0', model: 'doubao-seed-tts-3.0', displayName: '豆包团子 3.0', kind: 'tts', voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+      { label: '+ 豆包合成 2.0', model: 'seed-tts-2.0', displayName: '豆包合成 2.0', kind: 'tts', voice: 'zh_female_vv_uranus_bigtts' },
+      { label: '+ 录音识别 2.0', model: 'volc.seedasr.auc', displayName: '豆包录音识别 2.0', kind: 'stt', voice: '' },
+      { label: '+ Seeduplex (预留)', model: 'doubao-seeduplex', displayName: '豆包 Seeduplex', kind: 'realtime', voice: '' },
+    ],
+  },
+  {
+    key: 'ark',
+    name: '火山方舟 Ark（DeepSeek / 豆包语言模型）',
+    label: '火山方舟 Ark',
+    provider: 'openai_compat',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    keyPlaceholder: '粘贴火山方舟 API Key',
+    keyHelp: '在火山方舟控制台创建 API Key，适合充当「组合模式」里的极速大脑（Flash / Lite）。',
+    defaultModels: [
+      { id: 'm_ark_flash', model: 'deepseek-v4-1-flash-261017', label: 'DeepSeek Flash', kind: 'brain', voice: '' },
+    ],
+    presetHints: [
+      { label: '+ DeepSeek Flash', model: 'deepseek-v4-1-flash-261017', displayName: 'DeepSeek Flash', kind: 'brain', voice: '' },
+      { label: '+ 豆包 2.0 Lite', model: 'doubao-seed-2-0-lite-260215', displayName: '豆包 2.0 Lite', kind: 'brain', voice: '' },
+      { label: '+ DeepSeek V3', model: 'deepseek-v3-250324', displayName: 'DeepSeek V3', kind: 'brain', voice: '' },
+    ],
+  },
+  {
+    key: 'deepseek',
+    name: 'DeepSeek 官方（语言模型）',
+    label: 'DeepSeek 官方',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.deepseek.com/v1',
+    keyPlaceholder: '粘贴 DeepSeek API Key（sk-...）',
+    keyHelp: '从 platform.deepseek.com 获取，性价比极高的语音大脑。',
+    defaultModels: [
+      { id: 'm_ds_chat', model: 'deepseek-chat', label: 'DeepSeek Chat', kind: 'brain', voice: '' },
+    ],
+    presetHints: [
+      { label: '+ deepseek-chat', model: 'deepseek-chat', displayName: 'DeepSeek Chat', kind: 'brain', voice: '' },
+      { label: '+ deepseek-reasoner', model: 'deepseek-reasoner', displayName: 'DeepSeek Reasoner', kind: 'brain', voice: '' },
+    ],
+  },
+  {
+    key: 'openai',
+    name: 'OpenAI 官方（语言 / 识别 / 合成 / Realtime）',
+    label: 'OpenAI 官方',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.openai.com/v1',
+    keyPlaceholder: '粘贴 OpenAI API Key（sk-proj-...）',
+    keyHelp: '1 把 OpenAI 官方 Key 即可按需用于组合模式（听/想/说）或端到端 Realtime 极速通话。',
+    defaultModels: [
+      { id: 'm_oai_brain', model: 'gpt-4o-mini', label: 'GPT-4o Mini', kind: 'brain', voice: '' },
+      { id: 'm_oai_stt', model: 'gpt-4o-mini-transcribe', label: 'OpenAI 实时听写', kind: 'stt', voice: '' },
+      { id: 'm_oai_tts', model: 'gpt-4o-mini-tts', label: 'OpenAI 语音合成', kind: 'tts', voice: 'shimmer' },
+      { id: 'm_oai_rt', model: 'gpt-realtime-mini', label: 'OpenAI Realtime', kind: 'realtime', voice: 'shimmer' },
+    ],
+    presetHints: [
+      { label: '+ gpt-4o-mini', model: 'gpt-4o-mini', displayName: 'GPT-4o Mini', kind: 'brain', voice: '' },
+      { label: '+ 实时听写', model: 'gpt-4o-mini-transcribe', displayName: 'OpenAI 实时听写', kind: 'stt', voice: '' },
+      { label: '+ 语音合成', model: 'gpt-4o-mini-tts', displayName: 'OpenAI 语音合成', kind: 'tts', voice: 'shimmer' },
+      { label: '+ Realtime 实时', model: 'gpt-realtime-mini', displayName: 'OpenAI Realtime', kind: 'realtime', voice: 'shimmer' },
+    ],
+  },
+  {
+    key: 'dashscope',
+    name: '阿里云百炼（千问实时听写 / Omni / 语言）',
+    label: '阿里云百炼',
+    provider: 'dashscope',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    keyPlaceholder: '粘贴阿里云百炼 API Key（sk-...）',
+    keyHelp: '1 把百炼 Key 既可只当「流式听写」，也可一键开启「Qwen Omni 端到端实时通话」。',
+    defaultModels: [
+      { id: 'm_qwen_stt', model: 'qwen3-asr-flash-realtime', label: '千问实时听写', kind: 'stt', voice: '' },
+      { id: 'm_qwen_rt', model: 'qwen3.8-omni-flash-realtime', label: '千问 Omni 实时', kind: 'realtime', voice: 'Tina' },
+      { id: 'm_qwen_llm', model: 'qwen-flash', label: '千问 Flash', kind: 'brain', voice: '' },
+    ],
+    presetHints: [
+      { label: '+ 千问实时听写', model: 'qwen3-asr-flash-realtime', displayName: '千问实时听写', kind: 'stt', voice: '' },
+      { label: '+ 千问 Omni 实时', model: 'qwen3.8-omni-flash-realtime', displayName: '千问 Omni 实时', kind: 'realtime', voice: 'Tina' },
+      { label: '+ 千问 Flash', model: 'qwen-flash', displayName: '千问 Flash', kind: 'brain', voice: '' },
+    ],
+  },
+  {
+    key: 'deepgram',
+    name: 'Deepgram（全球流式听写 · Nova-3）',
+    label: 'Deepgram',
+    provider: 'deepgram',
+    baseUrl: 'https://api.deepgram.com/v1',
+    keyPlaceholder: '粘贴 Deepgram API Key',
+    keyHelp: '全球首选流式实时听写，新账号送 $200 额度，中英混杂与编程术语极准。',
+    defaultModels: [
+      { id: 'm_dg_nova3', model: 'nova-3', label: 'Nova-3 多语种流式', kind: 'stt', voice: '' },
+    ],
+    presetHints: [
+      { label: '+ nova-3', model: 'nova-3', displayName: 'Nova-3 多语种流式', kind: 'stt', voice: '' },
+      { label: '+ nova-2', model: 'nova-2', displayName: 'Nova-2 流式', kind: 'stt', voice: '' },
+    ],
+  },
+  {
+    key: 'gemini',
+    name: 'Google Gemini（语言 / 识别 / 合成）',
+    label: 'Google Gemini',
+    provider: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    keyPlaceholder: '粘贴 Gemini API Key（AIza...）',
+    keyHelp: '支持语言模型思考、录音听写和 Gemini 语音合成。',
+    defaultModels: [
+      { id: 'm_gem_llm', model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'brain', voice: '' },
+      { id: 'm_gem_tts', model: 'gemini-2.5-flash-preview-tts', label: 'Gemini 语音合成', kind: 'tts', voice: 'Kore' },
+    ],
+    presetHints: [
+      { label: '+ gemini-2.5-flash', model: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', kind: 'brain', voice: '' },
+      { label: '+ gemini-2.5-tts', model: 'gemini-2.5-flash-preview-tts', displayName: 'Gemini 语音合成', kind: 'tts', voice: 'Kore' },
+    ],
+  },
+  {
+    key: 'siliconflow',
+    name: '硅基流动（OpenAI 兼容）',
+    label: '硅基流动',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    keyPlaceholder: '粘贴 SiliconFlow API Key（sk-...）',
+    keyHelp: '国内高速聚合接口，支持点「获取可用模型」自动拉取。',
+    defaultModels: [
+      { id: 'm_sf_ds', model: 'deepseek-ai/DeepSeek-V3', label: 'DeepSeek-V3', kind: 'brain', voice: '' },
+    ],
+    presetHints: [
+      { label: '+ DeepSeek-V3', model: 'deepseek-ai/DeepSeek-V3', displayName: 'DeepSeek-V3', kind: 'brain', voice: '' },
+      { label: '+ Qwen2.5-72B', model: 'Qwen/Qwen2.5-72B-Instruct', displayName: 'Qwen2.5-72B', kind: 'brain', voice: '' },
+    ],
+  },
+  {
+    key: 'openrouter',
+    name: 'OpenRouter（全球多模型聚合）',
+    label: 'OpenRouter',
+    provider: 'openai_compat',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    keyPlaceholder: '粘贴 OpenRouter API Key（sk-or-...）',
+    keyHelp: '一把 Key 路由 Claude / GPT / DeepSeek / Gemini 等主流大脑。',
+    defaultModels: [
+      { id: 'm_or_mini', model: 'openai/gpt-4o-mini', label: 'GPT-4o Mini', kind: 'brain', voice: '' },
+    ],
+    presetHints: [
+      { label: '+ openai/gpt-4o-mini', model: 'openai/gpt-4o-mini', displayName: 'GPT-4o Mini', kind: 'brain', voice: '' },
+      { label: '+ anthropic/claude-3.5-haiku', model: 'anthropic/claude-3.5-haiku', displayName: 'Claude 3.5 Haiku', kind: 'brain', voice: '' },
+    ],
+  },
+];
 
 export const VOICE_PROVIDER_PRESETS = [
   {
@@ -191,6 +354,12 @@ export const VOICE_PROVIDER_PRESETS = [
 ];
 
 export const TTS_VOICE_OPTIONS = {
+  volcengine_voice: [
+    { label: '团子 3.0 女声', value: 'multi_female_tuanzi_v3_uranus_bigtts' },
+    { label: 'vv 自然女声 (2.0)', value: 'zh_female_vv_uranus_bigtts' },
+    { label: '小荷 温柔女声 (2.0)', value: 'zh_female_xiaohe_uranus_bigtts' },
+    { label: '阳光男声 (2.0)', value: 'zh_male_m191_uranus_bigtts' },
+  ],
   volcengine_tts: [
     { label: 'vv 自然女声', value: 'zh_female_vv_uranus_bigtts' },
     { label: '小荷 温柔女声', value: 'zh_female_xiaohe_uranus_bigtts' },
@@ -220,6 +389,196 @@ export const TTS_VOICE_OPTIONS = {
 export function providerSupportsStage(provider, stage) {
   const caps = STAGE_CAPABILITIES[String(provider || '')] || [];
   return caps.includes(stage);
+}
+
+/**
+ * Returns the effective editable model entries for a credential.
+ * Honors explicit `cred.models` if present, otherwise synthesizes clean entries from legacy fields.
+ */
+export function getCredentialModels(cred) {
+  if (!cred) return [];
+  if (Array.isArray(cred.models) && cred.models.length > 0) {
+    return cred.models
+      .filter(m => m && m.model)
+      .map((m, idx) => ({
+        id: String(m.id || `m_${idx + 1}`),
+        model: String(m.model).trim(),
+        label: String(m.label || m.model).trim(),
+        kind: String(m.kind || 'brain').toLowerCase(),
+        voice: String(m.voice || '').trim(),
+      }));
+  }
+  const p = String(cred.provider || '').toLowerCase();
+  if (p === 'volcengine_voice') {
+    const res = String(cred.resourceId || 'volc.seedasr.sauc.duration').trim();
+    const list = [
+      { id: 'legacy_stt', model: res, label: res.includes('.sauc') ? '豆包流式识别 2.0' : res, kind: 'stt', voice: '' },
+    ];
+    if (cred.defaultVoice || /3\.0|seed-tts/i.test(String(cred.defaultModel || ''))) {
+      const tm = String(cred.defaultModel || 'doubao-seed-tts-3.0').trim();
+      list.push({
+        id: 'legacy_tts',
+        model: tm,
+        label: /3\.0/i.test(tm) ? '豆包合成 3.0' : '豆包合成 2.0',
+        kind: 'tts',
+        voice: String(cred.defaultVoice || 'multi_female_tuanzi_v3_uranus_bigtts'),
+      });
+    }
+    return list;
+  }
+  if (p === 'volcengine_asr') {
+    const res = String(cred.resourceId || 'volc.bigasr.auc_turbo').trim();
+    return [{ id: 'legacy_asr', model: res, label: res.includes('.sauc') ? '豆包流式识别 2.0' : res, kind: 'stt', voice: '' }];
+  }
+  if (p === 'volcengine_tts') {
+    const res = String(cred.resourceId || 'seed-tts-2.0').trim();
+    return [{
+      id: 'legacy_tts',
+      model: res,
+      label: /3\.0/i.test(res) ? '豆包合成 3.0' : res,
+      kind: 'tts',
+      voice: String(cred.defaultVoice || (/3\.0/i.test(res) ? 'multi_female_tuanzi_v3_uranus_bigtts' : 'zh_female_vv_uranus_bigtts')),
+    }];
+  }
+  if (p === 'deepgram') {
+    const m = String(cred.defaultModel || 'nova-3').trim();
+    return [{ id: 'legacy_dg', model: m, label: m, kind: 'stt', voice: '' }];
+  }
+  if (p === 'dashscope') {
+    const m = String(cred.defaultModel || 'qwen3-asr-flash-realtime').trim();
+    const list = [
+      { id: 'legacy_ds_stt', model: /asr/i.test(m) ? m : 'qwen3-asr-flash-realtime', label: '千问实时听写', kind: 'stt', voice: '' },
+      { id: 'legacy_ds_rt', model: /omni/i.test(m) ? m : 'qwen3.8-omni-flash-realtime', label: '千问 Omni 实时', kind: 'realtime', voice: String(cred.defaultVoice || 'Tina') },
+      { id: 'legacy_ds_llm', model: !/asr|omni|realtime/i.test(m) ? m : 'qwen-flash', label: '千问 Flash', kind: 'brain', voice: '' },
+    ];
+    return list;
+  }
+  if (p === 'gemini') {
+    const m = String(cred.defaultModel || 'gemini-2.5-flash').trim();
+    return [
+      { id: 'legacy_gem_llm', model: m, label: m, kind: 'brain', voice: '' },
+      { id: 'legacy_gem_stt', model: m, label: `${m} (听写)`, kind: 'stt', voice: '' },
+      { id: 'legacy_gem_tts', model: /tts/i.test(m) ? m : 'gemini-2.5-flash-preview-tts', label: 'Gemini 合成', kind: 'tts', voice: String(cred.defaultVoice || 'Kore') },
+    ];
+  }
+  // openai_compat
+  const host = extractHostFromUrl(cred.baseUrl).toLowerCase();
+  const m = String(cred.defaultModel || '').trim();
+  if (host === 'api.openai.com') {
+    return [
+      { id: 'legacy_oai_llm', model: m || 'gpt-4o-mini', label: m || 'gpt-4o-mini', kind: 'brain', voice: '' },
+      { id: 'legacy_oai_stt', model: 'gpt-4o-mini-transcribe', label: 'OpenAI 实时听写', kind: 'stt', voice: '' },
+      { id: 'legacy_oai_tts', model: 'gpt-4o-mini-tts', label: 'OpenAI 合成', kind: 'tts', voice: String(cred.defaultVoice || 'shimmer') },
+      { id: 'legacy_oai_rt', model: 'gpt-realtime-mini', label: 'OpenAI Realtime', kind: 'realtime', voice: String(cred.defaultVoice || 'shimmer') },
+    ];
+  }
+  const inferredKind = /whisper|transcribe|\basr\b|sensevoice/i.test(m)
+    ? 'stt'
+    : /\btts\b|speech|cosyvoice/i.test(m)
+      ? 'tts'
+      : /realtime|omni/i.test(m)
+        ? 'realtime'
+        : 'brain';
+  return [{
+    id: 'legacy_oai_single',
+    model: m || inferDefaultBrainModel(cred),
+    label: m || inferDefaultBrainModel(cred),
+    kind: inferredKind,
+    voice: inferredKind === 'tts' ? String(cred.defaultVoice || 'alloy') : '',
+  }];
+}
+
+/**
+ * Returns the distinct capability kinds supported by a concrete credential: subset of ['brain', 'stt', 'tts', 'realtime'].
+ */
+export function getCredentialCapabilities(cred) {
+  if (!cred) return [];
+  const models = getCredentialModels(cred);
+  const kinds = new Set(models.map(m => m.kind));
+  const order = ['brain', 'stt', 'tts', 'realtime'];
+  return order.filter(k => kinds.has(k));
+}
+
+export function credentialSupportsStage(cred, stage) {
+  if (!cred) return false;
+  if (Array.isArray(cred.models) && cred.models.length > 0) {
+    return cred.models.some(m => m && String(m.kind || '').toLowerCase() === stage);
+  }
+  const caps = getCredentialCapabilities(cred);
+  if (caps.includes(stage)) return true;
+  // Keep legacy openai_compat custom relays usable as stt/tts if explicitly configured that way
+  return false;
+}
+
+export function findBuiltinPresetForCredential(cred) {
+  if (!cred) return null;
+  const p = String(cred.provider || '').toLowerCase();
+  const host = extractHostFromUrl(cred.baseUrl).toLowerCase();
+  if (p === 'volcengine_voice') return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'volcengine_voice') || null;
+  if (p === 'dashscope') return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'dashscope') || null;
+  if (p === 'deepgram') return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'deepgram') || null;
+  if (p === 'gemini') return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'gemini') || null;
+  if (p === 'openai_compat') {
+    if (host === 'api.openai.com') return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'openai') || null;
+    if (host.includes('deepseek.com')) return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'deepseek') || null;
+    if (host.includes('volces.com') || host.includes('ark.')) return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'ark') || null;
+    if (host.includes('siliconflow')) return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'siliconflow') || null;
+    if (host.includes('openrouter.ai')) return BUILTIN_PROVIDER_DIRECTORY.find(d => d.key === 'openrouter') || null;
+  }
+  return null;
+}
+
+/**
+ * Builds clean dropdown options for a given Control Center stage ('stt' | 'brain' | 'tts' | 'realtime').
+ * Value is `'cred:<id>'` when a provider has 1 model of that kind, or `'cred:<id>::<model>'` when multiple exist.
+ */
+export function getStageModelOptions(stage, credentials = []) {
+  const options = [];
+  for (const cred of (credentials || [])) {
+    if (!cred || cred.enabled === false) continue;
+    const matchedModels = getCredentialModels(cred).filter(m => m.kind === stage);
+    if (matchedModels.length === 0) continue;
+    if (matchedModels.length === 1) {
+      const m = matchedModels[0];
+      const display = m.label && m.label !== m.model
+        ? m.label
+        : cred.label;
+      options.push({
+        value: `cred:${cred.id}`,
+        credId: cred.id,
+        model: m.model,
+        voice: m.voice || cred.defaultVoice || '',
+        label: display,
+        shortLabel: m.label || cred.label,
+        cred,
+      });
+    } else {
+      for (const m of matchedModels) {
+        options.push({
+          value: `cred:${cred.id}::${m.model}`,
+          credId: cred.id,
+          model: m.model,
+          voice: m.voice || cred.defaultVoice || '',
+          label: m.label && m.label !== m.model ? m.label : `${cred.label} · ${m.model}`,
+          shortLabel: m.label || m.model,
+          cred,
+        });
+      }
+    }
+  }
+  return options;
+}
+
+export function getStageModelSelectValue(stageCfg, stage, credentials = []) {
+  if (!stageCfg || !stageCfg.provider || stageCfg.provider === 'native') return 'native';
+  const matched = resolveStageCred(stageCfg, credentials);
+  if (!matched) return `missing:${stageCfg.provider}`;
+  const kindModels = getCredentialModels(matched).filter(m => m.kind === stage);
+  if (kindModels.length > 1) {
+    const exact = kindModels.find(m => m.model === stageCfg.model);
+    return `cred:${matched.id}::${(exact || kindModels[0]).model}`;
+  }
+  return `cred:${matched.id}`;
 }
 
 export function extractHostFromUrl(rawUrl = '') {
@@ -257,7 +616,16 @@ export function inferStageModelForCred(cred, stage) {
     if (stage === 'brain') return 'rule-router';
     return 'browser-speech-synthesis';
   }
+  if (Array.isArray(cred.models) && cred.models.length > 0) {
+    const exact = cred.models.find(item => item && item.kind === stage && item.model);
+    if (exact) return String(exact.model).trim();
+  }
   const m = String(cred.defaultModel || '').trim();
+  if (cred.provider === 'volcengine_voice') {
+    if (stage === 'tts') return String(cred.defaultModel || 'doubao-seed-tts-3.0').trim() || 'doubao-seed-tts-3.0';
+    if (stage === 'realtime') return 'doubao-seeduplex';
+    return String(cred.resourceId || '').trim() || 'volc.seedasr.sauc.duration';
+  }
   if (cred.provider === 'volcengine_asr') {
     return String(cred.resourceId || '').trim() || 'volc.bigasr.auc_turbo';
   }
@@ -293,13 +661,18 @@ export function inferStageModelForCred(cred, stage) {
   return inferDefaultBrainModel(cred);
 }
 
-export function inferStageVoiceForCred(cred, prevVoice = '') {
+export function inferStageVoiceForCred(cred, prevVoice = '', modelId = '') {
   if (!cred) return 'system-default';
+  if (Array.isArray(cred.models) && cred.models.length > 0) {
+    const match = (modelId && cred.models.find(item => item && item.kind === 'tts' && item.model === modelId && item.voice))
+      || cred.models.find(item => item && item.kind === 'tts' && item.voice);
+    if (match?.voice) return String(match.voice).trim();
+  }
   const v = String(cred.defaultVoice || '').trim();
   if (v) return v;
   const pv = String(prevVoice || '').trim();
-  if (cred.provider === 'volcengine_tts') {
-    const isV3 = /3\.0/i.test(String(cred.resourceId || '')) || /voice\.cn-beijing\.volces\.com|text-to-speech/i.test(String(cred.baseUrl || ''));
+  if (cred.provider === 'volcengine_tts' || cred.provider === 'volcengine_voice') {
+    const isV3 = /3\.0/i.test(String(modelId || cred.resourceId || cred.defaultModel || '')) || /voice\.cn-beijing\.volces\.com|text-to-speech/i.test(String(cred.baseUrl || ''));
     if (isV3) {
       return pv && pv.includes('_v3_') ? pv : 'multi_female_tuanzi_v3_uranus_bigtts';
     }
@@ -386,13 +759,19 @@ export function buildStageConfigFromSelectValue(selectVal, stage, credentials = 
     };
   }
 
-  const credId = val.slice(5);
+  const rawRest = val.slice(5);
+  const sepIdx = rawRest.indexOf('::');
+  const credId = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
+  const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : '';
   const cred = (credentials || []).find(c => c.id === credId);
   if (!cred) {
     return buildStageConfigFromSelectValue('native', stage, credentials, prevStage);
   }
 
-  const model = inferStageModelForCred(cred, stage);
+  const matchedEntry = explicitModel
+    ? getCredentialModels(cred).find(m => m.kind === stage && m.model === explicitModel) || null
+    : null;
+  const model = explicitModel || inferStageModelForCred(cred, stage);
   if (stage === 'stt') {
     return {
       provider: cred.provider,
@@ -416,7 +795,7 @@ export function buildStageConfigFromSelectValue(selectVal, stage, credentials = 
     provider: cred.provider,
     credId: cred.id,
     model,
-    voice: inferStageVoiceForCred(cred, prevStage?.voice),
+    voice: matchedEntry?.voice || inferStageVoiceForCred(cred, prevStage?.voice, model),
     format: 'mp3',
     speed: prevStage?.speed || 1.0,
   };
@@ -505,6 +884,12 @@ export function computeSmartDefaultSelection(cred, currentSelection, extraPaired
   if (!cred) return next;
 
   const val = `cred:${cred.id}`;
+  if (cred.provider === 'volcengine_voice') {
+    const caps = getCredentialCapabilities(cred);
+    if (caps.includes('stt')) next.sttVal = val;
+    if (caps.includes('tts')) next.ttsVal = val;
+    return next;
+  }
   if (cred.provider === 'gemini') {
     next.sttVal = val;
     next.brainVal = val;
@@ -727,7 +1112,8 @@ export function isCredentialRealtimeCapable(cred) {
   if (!cred) return false;
   if (cred.provider === 'dashscope') return true;
   if (cred.provider === 'openai_compat') {
-    return extractHostFromUrl(cred.baseUrl).toLowerCase() === 'api.openai.com';
+    if (extractHostFromUrl(cred.baseUrl).toLowerCase() === 'api.openai.com') return true;
+    return Array.isArray(cred.models) && cred.models.some(m => m && m.kind === 'realtime');
   }
   return false;
 }
@@ -735,8 +1121,9 @@ export function isCredentialRealtimeCapable(cred) {
 export function isCredentialStreamingStt(cred, stageCfg = null) {
   if (!cred) return false;
   if (cred.provider === 'dashscope' || cred.provider === 'deepgram') return true;
-  if (cred.provider === 'volcengine_asr') {
-    const resId = String(stageCfg?.model || cred.resourceId || '').toLowerCase();
+  if (cred.provider === 'volcengine_asr' || cred.provider === 'volcengine_voice') {
+    const catalogStt = Array.isArray(cred.models) ? cred.models.find(m => m && m.kind === 'stt')?.model || '' : '';
+    const resId = String(stageCfg?.model || catalogStt || cred.resourceId || '').toLowerCase();
     const url = String(cred.baseUrl || '').toLowerCase();
     return resId.includes('.sauc') || url.includes('/sauc/');
   }
@@ -779,12 +1166,12 @@ export function resolveClientStreamCapability(voiceCfg) {
       supported: false,
       mode: 'pipeline',
       label: '',
-      reason: sttCred?.provider === 'volcengine_asr'
-        ? '当前为火山录音版（auc），把 Resource ID 切为 volc.seedasr.sauc.duration 即可开启实时流式免提'
+      reason: (sttCred?.provider === 'volcengine_asr' || sttCred?.provider === 'volcengine_voice')
+        ? '当前为火山录音版（auc），把模型 ID 切为 volc.seedasr.sauc.duration 即可开启实时流式免提'
         : '配置豆包流式 2.0 / 阿里云百炼 / Deepgram / OpenAI 即可开启实时流式免提',
     };
   }
-  const earLabel = sttCred.provider === 'volcengine_asr'
+  const earLabel = (sttCred.provider === 'volcengine_asr' || sttCred.provider === 'volcengine_voice')
     ? '豆包流式 2.0'
     : sttCred.provider === 'dashscope'
       ? '千问实时听写'
@@ -795,11 +1182,26 @@ export function resolveClientStreamCapability(voiceCfg) {
 }
 
 /**
- * Plain-language capability tags for each Provider card in "AI 模型与供应商".
+ * Plain-language capability tags for each Provider card in "AI 模型库".
  */
 export function getCredentialCapabilityBadges(cred) {
   if (!cred) return [];
   const badges = [];
+  if (cred.provider === 'volcengine_voice') {
+    const caps = getCredentialCapabilities(cred);
+    if (caps.includes('stt')) {
+      badges.push(isCredentialStreamingStt(cred)
+        ? { key: 'stream_stt', label: '⚡ 流式听写', tone: 'ok' }
+        : { key: 'batch_stt', label: '🎙️ 录音听写', tone: 'warn' });
+    }
+    if (caps.includes('tts')) {
+      badges.push({ key: 'tts', label: '🔊 播报', tone: 'ok' });
+    }
+    if (caps.includes('realtime')) {
+      badges.push({ key: 'realtime', label: '⚡ 端到端', tone: 'ok' });
+    }
+    return badges;
+  }
   if (cred.provider === 'volcengine_asr') {
     if (isCredentialStreamingStt(cred)) {
       badges.push({ key: 'stream_stt', label: '⚡ 流式听写', tone: 'ok' });
@@ -921,7 +1323,7 @@ export function diagnoseVoiceCombination(voiceCfg) {
   }
 
   if (isCredentialStreamingStt(sttCred, prof?.stt)) {
-    const earLabel = sttCred.provider === 'volcengine_asr'
+    const earLabel = (sttCred.provider === 'volcengine_asr' || sttCred.provider === 'volcengine_voice')
       ? '豆包流式 2.0'
       : sttCred.provider === 'dashscope'
         ? '千问实时听写'
@@ -949,7 +1351,7 @@ export function diagnoseVoiceCombination(voiceCfg) {
   }
 
   // Non-streaming cloud STT (e.g. volc.seedasr.auc, gemini, or custom openai_compat)
-  if (sttCred.provider === 'volcengine_asr') {
+  if (sttCred.provider === 'volcengine_asr' || sttCred.provider === 'volcengine_voice') {
     const curRes = String(prof?.stt?.model || sttCred.resourceId || 'volc.seedasr.auc');
     return {
       mode: 'pipeline',

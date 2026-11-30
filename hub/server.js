@@ -1989,6 +1989,16 @@ export function createHubServer({
           return { status: outcome.ok ? 200 : 502, json: outcome }
         }
 
+        if (method === 'POST' && pathname === '/api/voice/models/fetch') {
+          const outcome = await voiceCopilot.fetchProviderModels(body || {})
+          return { status: outcome.ok ? 200 : 502, json: outcome }
+        }
+
+        if (method === 'POST' && pathname === '/api/voice/health-check') {
+          const outcome = await voiceCopilot.runPipelineHealthCheck(body || {})
+          return { status: 200, json: outcome }
+        }
+
         if (method === 'POST' && pathname === '/api/voice/stt') {
           const outcome = await voiceCopilot.runStt(body || {})
           if (!outcome.ok) {

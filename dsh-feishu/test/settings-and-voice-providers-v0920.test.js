@@ -340,8 +340,8 @@ test('v0.9.20 settings-panel: renders 4 grouped sections ("模型与偏好") and
   assert.match(mockViewport.innerHTML, /设置/);
   assert.match(mockViewport.innerHTML, /添加电脑/);
   assert.match(mockViewport.innerHTML, /AI 与功能/);
-  assert.match(mockViewport.innerHTML, /AI 模型与供应商/);
-  assert.match(mockViewport.innerHTML, /边走边听 \(Beta\)/);
+  assert.match(mockViewport.innerHTML, /AI 模型库/);
+  assert.match(mockViewport.innerHTML, /AI 语音中控台/);
   assert.match(mockViewport.innerHTML, /聊天语音/);
   assert.match(mockViewport.innerHTML, /目标副驾插件 \(Beta\)/);
   assert.match(mockViewport.innerHTML, /通知与通用/);
@@ -1159,4 +1159,215 @@ test('Settings tab hides global top-bar cleanly and supports left-edge swipe-bac
   assert.match(vpSrc, /onTouchStart=\{onVoiceSheetTouchStart\}/);
   assert.match(vpSrc, /onTouchMove=\{onVoiceSheetTouchMove\}/);
   assert.match(vpSrc, /onTouchEnd=\{onVoiceSheetTouchEnd\}/);
+});
+
+test('v0.9.45 open editable model catalog under 1 API key, volcengine_voice unified provider, models/fetch, health-check, and EN i18n', async () => {
+  const {
+    buildStageConfigFromSelectValue,
+    getCredentialCapabilities,
+    getCredentialModels,
+    getStageModelOptions,
+    getStageModelSelectValue,
+    isCredentialStreamingStt,
+  } = await import('../../hub/web/src/voice/provider-routing.js');
+  const { translateZhStringToEn } = await import('../../hub/web/src/utils/i18n.js');
+
+  // 1. VoiceVault stores open editable models[] under ONE Volcengine Doubao Voice API key (no duplicate key!)
+  const vault = new VoiceVault({ vaultFile: '' });
+  await vault.init();
+  const volcSaved = await vault.upsertCredential({
+    provider: 'volcengine_voice',
+    label: '火山豆包语音',
+    apiKey: 'volc-unified-key-1234',
+    models: [
+      { id: 'm1', model: 'volc.seedasr.sauc.duration', label: '豆包流式识别 2.0', kind: 'stt', voice: '' },
+      { id: 'm2', model: 'doubao-seed-tts-3.0', label: '豆包团子 3.0', kind: 'tts', voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+      { id: 'm3', model: 'doubao-seed-tts-4.0-future', label: '豆包合成 4.0', kind: 'tts', voice: 'future_voice_v4' },
+    ],
+  });
+  assert.equal(volcSaved.ok, true);
+  assert.equal(volcSaved.credential.models.length, 3);
+  assert.deepEqual(getCredentialCapabilities(volcSaved.credential), ['stt', 'tts']);
+  assert.equal(isCredentialStreamingStt(volcSaved.credential), true);
+
+  // 2. Multi-model dropdown options emit `cred:<id>::<model>` when >1 model of same kind exists, and resolve exact model + voice
+  const arkSaved = await vault.upsertCredential({
+    provider: 'openai_compat',
+    label: '火山方舟 Ark',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    apiKey: 'ark-secret-5678',
+    models: [
+      { id: 'mb1', model: 'deepseek-v4-1-flash-261017', label: 'DeepSeek Flash', kind: 'brain', voice: '' },
+      { id: 'mb2', model: 'doubao-seed-2-0-lite-260215', label: '豆包 2.0 Lite', kind: 'brain', voice: '' },
+    ],
+  });
+  assert.equal(arkSaved.ok, true);
+  assert.deepEqual(getCredentialCapabilities(arkSaved.credential), ['brain'], 'LLM-only provider must NOT mix into STT/TTS slots');
+
+  const pub = vault.toPublicState();
+  const ttsOpts = getStageModelOptions('tts', pub.credentials);
+  assert.equal(ttsOpts.length, 2);
+  assert.equal(ttsOpts[1].value, `cred:${volcSaved.credential.id}::doubao-seed-tts-4.0-future`);
+  const builtTts = buildStageConfigFromSelectValue(ttsOpts[1].value, 'tts', pub.credentials);
+  assert.equal(builtTts.model, 'doubao-seed-tts-4.0-future');
+  assert.equal(builtTts.voice, 'future_voice_v4');
+  assert.equal(getStageModelSelectValue(builtTts, 'tts', pub.credentials), ttsOpts[1].value);
+
+  // 3. Activate unified profile using 1 Volcengine key for Ear+Mouth + Ark for Brain
+  await vault.upsertProfile({
+    name: '豆包语音 + 方舟',
+    activate: true,
+    stt: buildStageConfigFromSelectValue(`cred:${volcSaved.credential.id}`, 'stt', pub.credentials),
+    brain: buildStageConfigFromSelectValue(`cred:${arkSaved.credential.id}::deepseek-v4-1-flash-261017`, 'brain', pub.credentials),
+    tts: buildStageConfigFromSelectValue(ttsOpts[0].value, 'tts', pub.credentials),
+  });
+
+  // 4. fetchProviderModels classifies OpenAI-compat /models list & enforces SSRF guard
+  const mockFetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/models')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          data: [
+            { id: 'gpt-4o-mini' },
+            { id: 'gpt-4o-mini-transcribe' },
+            { id: 'gpt-4o-mini-tts' },
+            { id: 'gpt-realtime-mini' },
+          ],
+        }),
+      };
+    }
+    if (u.includes('chat/completions')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ choices: [{ message: { content: '{"ok":true,"spokenReply":"ok"}' } }] }),
+      };
+    }
+    if (u.includes('text-to-speech')) {
+      const audioLine = JSON.stringify({ event: 'audio', audio: Buffer.from('mp3test').toString('base64') });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/plain' },
+        text: async () => `${audioLine}\n`,
+      };
+    }
+    throw new Error(`Unexpected mock URL: ${u}`);
+  };
+
+  // Mock WebSocket handshake for SAUC probe inside runPipelineHealthCheck
+  const mockConnectWs = async () => {
+    const handlers = {};
+    const fakeWs = {
+      on: (ev, fn) => { handlers[ev] = fn; },
+      sendBinary: () => {
+        setTimeout(() => {
+          handlers.close?.(1000, 'ok');
+        }, 5);
+      },
+      close: () => {},
+    };
+    return fakeWs;
+  };
+
+  const copilot = new VoiceCopilotEngine({
+    vault,
+    hub: { getFullState: () => ({ hosts: [] }) },
+    fetchImpl: mockFetch,
+    connectWs: mockConnectWs,
+  });
+
+  const fetchedOai = await copilot.fetchProviderModels({
+    draft: {
+      provider: 'openai_compat',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test-models',
+    },
+  });
+  assert.equal(fetchedOai.ok, true);
+  assert.equal(fetchedOai.models.find(m => m.model === 'gpt-4o-mini')?.kind, 'brain');
+  assert.equal(fetchedOai.models.find(m => m.model === 'gpt-4o-mini-transcribe')?.kind, 'stt');
+  assert.equal(fetchedOai.models.find(m => m.model === 'gpt-4o-mini-tts')?.kind, 'tts');
+  assert.equal(fetchedOai.models.find(m => m.model === 'gpt-realtime-mini')?.kind, 'realtime');
+
+  const blockedFetch = await copilot.fetchProviderModels({
+    draft: { provider: 'openai_compat', baseUrl: 'http://169.254.169.254/latest', apiKey: 'sk-x' },
+  });
+  assert.equal(blockedFetch.ok, false);
+
+  // 5. Fixed Pipeline Health Check probes all 3 hops safely and returns audio sample
+  const hcPipe = await copilot.runPipelineHealthCheck();
+  assert.equal(hcPipe.ok, true);
+  assert.equal(hcPipe.mode, 'pipeline');
+  assert.equal(hcPipe.steps.length, 3);
+  assert.equal(hcPipe.steps[0].key, 'stt');
+  assert.equal(hcPipe.steps[0].ok, true);
+  assert.equal(hcPipe.steps[1].key, 'brain');
+  assert.equal(hcPipe.steps[1].ok, true);
+  assert.equal(hcPipe.steps[2].key, 'tts');
+  assert.equal(hcPipe.steps[2].ok, true);
+  assert.ok(hcPipe.audioBase64.length > 0);
+
+  // 6. Realtime Health Check probes WS channel + verifies L2 safety guard is mounted
+  const oaiCred = await vault.upsertCredential({
+    provider: 'openai_compat',
+    label: 'OpenAI 官方',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-oai-rt',
+  });
+  await vault.updatePrefs({ voiceMode: 'realtime', realtimeCredId: oaiCred.credential.id, realtimeModel: 'gpt-realtime-mini' });
+  const rtCopilot = new VoiceCopilotEngine({
+    vault,
+    hub: { getFullState: () => ({ hosts: [] }) },
+    fetchImpl: mockFetch,
+    connectWs: async () => {
+      const handlers = {};
+      setTimeout(() => handlers.message?.(JSON.stringify({ type: 'session.created' })), 5);
+      return { on: (ev, fn) => { handlers[ev] = fn; }, close: () => {} };
+    },
+  });
+  const hcRt = await rtCopilot.runPipelineHealthCheck();
+  assert.equal(hcRt.ok, true);
+  assert.equal(hcRt.mode, 'realtime');
+  assert.equal(hcRt.steps.length, 2);
+  assert.equal(hcRt.steps[0].key, 'realtime');
+  assert.equal(hcRt.steps[1].key, 'guard');
+  assert.equal(hcRt.steps[1].badgeText, '已保护');
+
+  // 7. Full English i18n check on new Model Library & Voice Control Center strings
+  for (const zh of [
+    'AI 模型库',
+    'AI 语音中控台',
+    '全部 (3)',
+    '已配置提供商',
+    '快速添加新提供商',
+    '内置提供商目录',
+    '自定义模型 API',
+    '模型目录',
+    '恢复默认',
+    '获取可用模型',
+    '添加模型（不限未来新版本）',
+    '选择对话引擎架构',
+    '区别与示例',
+    '组合模式',
+    '端到端模式',
+    '听说思考一体',
+    '固定链路体检',
+    '一键测试',
+    '中控台规则',
+    '两种语音模式怎么选？',
+    '明白了，去配置',
+    '2 个模型 · Key f3d0••••62ff',
+    '编辑 · OpenAI',
+  ]) {
+    const en = translateZhStringToEn(zh);
+    assert.notEqual(en, zh, `expected English translation for: ${zh}`);
+    assert.doesNotMatch(en, /[\u4e00-\u9fa5]/, `leftover Chinese in "${zh}" -> "${en}"`);
+  }
+  assert.ok(getCredentialModels(oaiCred.credential).length >= 4);
 });

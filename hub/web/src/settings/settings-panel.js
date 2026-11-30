@@ -377,7 +377,7 @@ export function createSettingsPanel(deps) {
               onclick="openVoiceLab('models')"
             >
               <span class="ios-ico violet">${SVG_ICONS.models}</span>
-              <span class="ios-row-title">AI 模型与供应商</span>
+              <span class="ios-row-title">AI 模型库</span>
               <span class="ios-row-val" id="settingsModelsSummaryText">${deps.esc(modelsCompact)}</span>
               <span class="ios-chev">${SVG_ICONS.chev}</span>
             </button>
@@ -389,7 +389,7 @@ export function createSettingsPanel(deps) {
               onclick="openVoiceLab('walk')"
             >
               <span class="ios-ico indigo">${SVG_ICONS.headphones}</span>
-              <span class="ios-row-title">边走边听 (Beta)</span>
+              <span class="ios-row-title">AI 语音中控台</span>
               <span class="ios-row-val${voiceCompact === '已开启' ? ' tone-green' : ''}" id="settingsVoiceSummaryText">${deps.esc(voiceCompact)}</span>
               <span class="ios-chev">${SVG_ICONS.chev}</span>
             </button>

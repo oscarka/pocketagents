@@ -48,6 +48,28 @@ export const VOICE_PROVIDER_CATALOG = [
     hint: '支持 AIza... 与新版 AQ.Ab... 密钥；可单独控制思考档位（2.5 系列支持关闭思考，3.x/4.x 最低为 low）',
   },
   {
+    id: 'volcengine_voice',
+    name: '火山豆包语音（识别 / 合成 / Seeduplex）',
+    shortName: '火山豆包语音',
+    capabilities: ['stt', 'tts', 'realtime'],
+    authMode: 'volcengine',
+    defaultBaseUrl: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash',
+    defaultResourceId: 'volc.seedasr.sauc.duration',
+    sampleModels: {
+      stt: ['volc.seedasr.sauc.duration', 'volc.seedasr.sauc.concurrent', 'volc.seedasr.auc', 'volc.bigasr.auc_turbo'],
+      tts: ['doubao-seed-tts-3.0', 'seed-tts-2.0', 'volc.service_type.10029'],
+      realtime: ['doubao-seeduplex'],
+    },
+    sampleVoices: [
+      'multi_female_tuanzi_v3_uranus_bigtts',
+      'zh_female_vv_uranus_bigtts',
+      'zh_female_xiaohe_uranus_bigtts',
+      'zh_male_m191_uranus_bigtts',
+      'zh_male_taocheng_uranus_bigtts',
+    ],
+    hint: '同一把火山「豆包语音」API Key 即可同时管流式识别 2.0、语音合成 3.0/2.0 与未来新模型，无需填两遍',
+  },
+  {
     id: 'volcengine_asr',
     name: '火山豆包语音识别 (流式 2.0 / 录音 ASR)',
     shortName: '火山 ASR',
@@ -169,13 +191,43 @@ export const DEFAULT_VOICE_PREFS = Object.freeze({
   speechRate: 1.0,
 })
 
-const ALLOWED_PROVIDERS = new Set(['openai_compat', 'gemini', 'volcengine_asr', 'volcengine_tts', 'dashscope', 'deepgram'])
+const ALLOWED_PROVIDERS = new Set(['openai_compat', 'gemini', 'volcengine_voice', 'volcengine_asr', 'volcengine_tts', 'dashscope', 'deepgram'])
 const ALLOWED_STAGE_PROVIDERS = new Set(['native', ...ALLOWED_PROVIDERS])
+const ALLOWED_MODEL_KINDS = new Set(['brain', 'stt', 'tts', 'realtime'])
 const ALLOWED_VOICE_MODES = new Set(['pipeline', 'realtime'])
 const ALLOWED_THINKING = new Set(['off', 'low', 'medium', 'high', 'default'])
 const ALLOWED_L2_POLICIES = new Set(['pin', 'screen_only'])
 const ALLOWED_BRIEFING = new Set(['approvals', 'all', 'manual'])
 const ALLOWED_BRIEFING_DETAIL = new Set(['detailed', 'verbatim', 'concise'])
+
+export function normalizeCredentialModels(rawModels = [], provider = 'openai_compat') {
+  if (!Array.isArray(rawModels)) return []
+  const seen = new Set()
+  const out = []
+  const defaultKind = provider === 'volcengine_asr' || provider === 'deepgram'
+    ? 'stt'
+    : provider === 'volcengine_tts'
+      ? 'tts'
+      : 'brain'
+  for (const item of rawModels) {
+    if (!item || typeof item !== 'object') continue
+    const model = String(item.model ?? item.modelId ?? '').trim().slice(0, 120)
+    if (!model) continue
+    const rawKind = String(item.kind ?? defaultKind).trim().toLowerCase()
+    const kind = ALLOWED_MODEL_KINDS.has(rawKind) ? rawKind : defaultKind
+    const dedupKey = `${kind}:${model.toLowerCase()}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    const id = String(item.id || '').trim().slice(0, 64) || `m_${out.length + 1}_${randomBytes(2).toString('hex')}`
+    const label = String(item.label || '').trim().slice(0, 80) || model
+    const voice = (kind === 'tts' || kind === 'realtime')
+      ? String(item.voice || '').trim().slice(0, 120)
+      : ''
+    out.push({ id, model, label, kind, voice })
+    if (out.length >= 24) break
+  }
+  return out
+}
 
 export function maskSecret(value = '') {
   const s = String(value ?? '').trim()
@@ -554,6 +606,7 @@ export class VoiceVault {
           resourceId: String(c.resourceId || '').trim().slice(0, 80),
           defaultModel: String(c.defaultModel || '').trim().slice(0, 120),
           defaultVoice: String(c.defaultVoice || '').trim().slice(0, 120),
+          models: normalizeCredentialModels(c.models, String(c.provider)),
           enabled: c.enabled !== false,
           active: Boolean(c.active),
           createdAt: Number(c.createdAt) || this.now(),
@@ -656,6 +709,7 @@ export class VoiceVault {
       resourceId: cred.resourceId,
       defaultModel: cred.defaultModel,
       defaultVoice: cred.defaultVoice,
+      models: Array.isArray(cred.models) ? cred.models.map(m => ({ ...m })) : [],
       enabled: cred.enabled !== false,
       active: Boolean(cred.active),
       hasApiKey,
@@ -742,7 +796,7 @@ export class VoiceVault {
     const appId = rawAppId || (input?.appId === undefined ? existing?.appId || '' : '') || (canCloneVolcSecret ? cloneSource.appId || '' : '')
     const accessToken = rawAccessToken || (input?.accessToken === undefined ? existing?.accessToken || '' : '') || (canCloneVolcSecret ? cloneSource.accessToken || '' : '')
 
-    if (provider === 'volcengine_asr' || provider === 'volcengine_tts') {
+    if (provider === 'volcengine_voice' || provider === 'volcengine_asr' || provider === 'volcengine_tts') {
       if (!apiKey && !(appId && accessToken)) {
         return { ok: false, error: '请填写 API Key，或同时填写 AppID 与 Access Token' }
       }
@@ -756,9 +810,29 @@ export class VoiceVault {
     }
     const baseUrl = sanitizeUrl(baseUrlRaw) || catalogMeta?.defaultBaseUrl || ''
     const label = String(input?.label ?? '').trim().slice(0, 80) || existing?.label || `${catalogMeta?.shortName || provider} 密钥`
-    const resourceId = String(input?.resourceId ?? existing?.resourceId ?? catalogMeta?.defaultResourceId ?? '').trim().slice(0, 80)
-    const defaultModel = String(input?.defaultModel ?? existing?.defaultModel ?? '').trim().slice(0, 120)
-    const defaultVoice = String(input?.defaultVoice ?? existing?.defaultVoice ?? '').trim().slice(0, 120)
+    const models = input?.models !== undefined
+      ? normalizeCredentialModels(input.models, provider)
+      : (Array.isArray(existing?.models) ? existing.models.map(m => ({ ...m })) : [])
+    const primaryBrainEntry = models.find(m => m.kind === 'brain') || null
+    const primarySttEntry = models.find(m => m.kind === 'stt') || null
+    const primaryTtsEntry = models.find(m => m.kind === 'tts') || null
+    const primaryRtEntry = models.find(m => m.kind === 'realtime') || null
+    const inferredResourceId =
+      (provider === 'volcengine_asr' || provider === 'volcengine_voice')
+        ? (primarySttEntry?.model || primaryTtsEntry?.model || '')
+        : provider === 'volcengine_tts'
+          ? (primaryTtsEntry?.model || '')
+          : ''
+    const inferredDefaultModel =
+      provider === 'deepgram'
+        ? (primarySttEntry?.model || '')
+        : provider === 'dashscope'
+          ? (primarySttEntry?.model || primaryRtEntry?.model || primaryBrainEntry?.model || '')
+          : (primaryBrainEntry?.model || primarySttEntry?.model || primaryTtsEntry?.model || primaryRtEntry?.model || '')
+    const inferredDefaultVoice = primaryTtsEntry?.voice || primaryRtEntry?.voice || ''
+    const resourceId = String(input?.resourceId ?? (inferredResourceId || existing?.resourceId || catalogMeta?.defaultResourceId || '')).trim().slice(0, 80)
+    const defaultModel = String(input?.defaultModel ?? (inferredDefaultModel || existing?.defaultModel || '')).trim().slice(0, 120)
+    const defaultVoice = String(input?.defaultVoice ?? (inferredDefaultVoice || existing?.defaultVoice || '')).trim().slice(0, 120)
 
     const hasSameProviderActive = this.state.credentials.some(c => c.provider === provider && c.active && c.id !== existing?.id)
     const shouldActivate = input?.active !== undefined ? Boolean(input.active) : (!existing && !hasSameProviderActive) || Boolean(existing?.active)
@@ -779,6 +853,7 @@ export class VoiceVault {
       existing.resourceId = resourceId
       existing.defaultModel = defaultModel
       existing.defaultVoice = defaultVoice
+      existing.models = models
       existing.enabled = input?.enabled !== undefined ? Boolean(input.enabled) : existing.enabled !== false
       existing.active = shouldActivate
       existing.updatedAt = now
@@ -795,6 +870,7 @@ export class VoiceVault {
         resourceId,
         defaultModel,
         defaultVoice,
+        models,
         enabled: input?.enabled !== false,
         active: shouldActivate,
         createdAt: now,

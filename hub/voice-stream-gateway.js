@@ -313,13 +313,16 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
     return { supported: false, mode: 'pipeline', reason: `未找到可用的 ${sttProv} 听写密钥` }
   }
 
-  if (sttProv === 'volcengine_asr') {
-    const resId = String(sttStage.model || cred.resourceId || '').trim()
+  if (sttProv === 'volcengine_asr' || sttProv === 'volcengine_voice') {
+    const sttModelFromCatalog = Array.isArray(cred.models)
+      ? cred.models.find(m => m && m.kind === 'stt' && m.model)?.model || ''
+      : ''
+    const resId = String(sttStage.model || sttModelFromCatalog || cred.resourceId || '').trim()
     if (!isVolcengineStreamingResource(resId, cred.baseUrl)) {
       return {
         supported: false,
         mode: 'pipeline',
-        reason: '当前火山听写为录音文件版（auc），如需边说边出字幕请将 Resource ID 切为 volc.seedasr.sauc.duration',
+        reason: '当前火山听写为录音文件版（auc），如需边说边出字幕请将模型 ID 切为 volc.seedasr.sauc.duration',
       }
     }
     return {
@@ -1169,12 +1172,21 @@ class RealtimeS2SAdapter {
 
 // ── 5. Connectivity Probe & One-Shot Batch Fallback for Streaming Credentials ─
 
-export async function probeStreamingCredential(cred, { connectWs = connectWebSocket, now = () => Date.now() } = {}) {
+export async function probeStreamingCredential(
+  cred,
+  { connectWs = connectWebSocket, now = () => Date.now(), modelOverride = '' } = {},
+) {
   const t0 = now()
   const provider = String(cred?.provider || '').toLowerCase()
+  const catalogSttModel = Array.isArray(cred?.models)
+    ? cred.models.find(m => m && m.kind === 'stt' && m.model)?.model || ''
+    : ''
+  const catalogRtModel = Array.isArray(cred?.models)
+    ? cred.models.find(m => m && m.kind === 'realtime' && m.model)?.model || ''
+    : ''
 
-  if (provider === 'volcengine_asr') {
-    const resId = String(cred?.resourceId || 'volc.seedasr.sauc.duration').trim() || 'volc.seedasr.sauc.duration'
+  if (provider === 'volcengine_asr' || provider === 'volcengine_voice') {
+    const resId = String(modelOverride || catalogSttModel || cred?.resourceId || 'volc.seedasr.sauc.duration').trim() || 'volc.seedasr.sauc.duration'
     const wsUrl = resolveVolcSaucWsUrl(cred?.baseUrl)
     await assertSafeVoiceWsUrl(wsUrl, { resolveDns: connectWs === connectWebSocket })
     let ws = null
@@ -1246,7 +1258,7 @@ export async function probeStreamingCredential(cred, { connectWs = connectWebSoc
   }
 
   if (provider === 'dashscope') {
-    const model = String(cred?.defaultModel || 'qwen3-asr-flash-realtime').trim() || 'qwen3-asr-flash-realtime'
+    const model = String(modelOverride || catalogRtModel || catalogSttModel || cred?.defaultModel || 'qwen3-asr-flash-realtime').trim() || 'qwen3-asr-flash-realtime'
     const wsUrl = resolveDashScopeRealtimeWsUrl(cred?.baseUrl, model)
     await assertSafeVoiceWsUrl(wsUrl, { resolveDns: connectWs === connectWebSocket })
     let ws = null
@@ -1297,8 +1309,61 @@ export async function probeStreamingCredential(cred, { connectWs = connectWebSoc
     }
   }
 
+  if (provider === 'openai_compat') {
+    const model = String(modelOverride || catalogRtModel || cred?.defaultModel || 'gpt-realtime-mini').trim() || 'gpt-realtime-mini'
+    const query = /^intent=|^model=/i.test(model) ? model : `model=${encodeURIComponent(model)}`
+    const wsUrl = resolveOpenAiRealtimeWsUrl(cred?.baseUrl, query)
+    await assertSafeVoiceWsUrl(wsUrl, { resolveDns: connectWs === connectWebSocket })
+    let ws = null
+    try {
+      ws = await connectWs(wsUrl, {
+        headers: {
+          Authorization: `Bearer ${cred.apiKey}`,
+          'OpenAI-Beta': 'realtime=v1',
+        },
+        timeoutMs: 12_000,
+      })
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve({ ok: true }), 2200)
+        timer.unref?.()
+        ws.on('message', data => {
+          let ev
+          try { ev = JSON.parse(String(data || '')) } catch { return }
+          if (ev?.type === 'error') {
+            clearTimeout(timer)
+            reject(new Error(ev.error?.message || ev.message || 'OpenAI Realtime error'))
+          } else if (ev?.type === 'session.created' || ev?.type === 'session.updated') {
+            clearTimeout(timer)
+            resolve({ ok: true })
+          }
+        })
+        ws.on('error', err => { clearTimeout(timer); reject(err) })
+      })
+      const latencyMs = now() - t0
+      return {
+        ok: true,
+        provider,
+        model,
+        latencyMs,
+        summary: `OpenAI 实时通道握手正常 (${latencyMs}ms · ${model})`,
+      }
+    } catch (err) {
+      const msg = String(err?.message || 'OpenAI 实时连接失败')
+      return {
+        ok: false,
+        provider,
+        model,
+        latencyMs: now() - t0,
+        error: msg,
+        summary: `OpenAI 实时连接失败：${msg}`,
+      }
+    } finally {
+      try { ws?.close(1000, 'probe_done') } catch { }
+    }
+  }
+
   if (provider === 'deepgram') {
-    const model = String(cred?.defaultModel || 'nova-3').trim() || 'nova-3'
+    const model = String(modelOverride || catalogSttModel || cred?.defaultModel || 'nova-3').trim() || 'nova-3'
     const wsUrl = resolveDeepgramWsUrl(cred?.baseUrl, { model, language: 'multi' })
     await assertSafeVoiceWsUrl(wsUrl, { resolveDns: connectWs === connectWebSocket })
     let ws = null
