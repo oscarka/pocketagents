@@ -4332,7 +4332,7 @@ function getWorkletBlobUrl() {
 	}
 	return cachedWorkletBlobUrl;
 }
-var MAX_PRE_READY_PCM_FRAMES = 30;
+var MAX_PRE_READY_PCM_FRAMES = 80;
 var MAX_DICTATION_PRE_READY_FRAMES = 80;
 var sharedDictationCtx = null;
 var sharedDictationWorkletMap = /* @__PURE__ */ new WeakMap();
@@ -4608,6 +4608,9 @@ var WalkVoiceStreamClient = class {
 	ws = null;
 	micStream = null;
 	inputCtx = null;
+	usingSharedCtx = false;
+	sourceNode = null;
+	muteGain = null;
 	workletNode = null;
 	scriptNode = null;
 	outputPlayer = null;
@@ -4712,6 +4715,9 @@ var WalkVoiceStreamClient = class {
 		});
 		this.outputPlayer.setPlaybackRate(this.speechRate);
 		this.outputPlayer.unlock();
+		const warmCtx = acquireWarmDictationContext();
+		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
+		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
 		let readyInfo = null;
 		let wsMs = 0;
 		let micMs = 0;
@@ -4805,22 +4811,30 @@ var WalkVoiceStreamClient = class {
 			};
 		});
 		const micReadyPromise = (async () => {
+			if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+				this.active = false;
+				return;
+			}
 			if (opts.beforeMicStart) try {
 				await opts.beforeMicStart();
 			} catch {}
-			if (!this.active) return;
+			if (!this.active || typeof document !== "undefined" && document.visibilityState === "hidden") {
+				this.active = false;
+				return;
+			}
 			const stream = await navigator.mediaDevices.getUserMedia({ audio: {
 				channelCount: 1,
 				echoCancellation: true,
 				noiseSuppression: true,
 				autoGainControl: true
 			} });
-			if (!this.active) {
+			if (!this.active || typeof document !== "undefined" && document.visibilityState === "hidden") {
 				stream.getTracks().forEach((t) => {
 					try {
 						t.stop();
 					} catch {}
 				});
+				this.active = false;
 				return;
 			}
 			this.micStream = stream;
@@ -4837,7 +4851,7 @@ var WalkVoiceStreamClient = class {
 					this.cb.onDiag?.("stream_mic_ended", `active=${this.active ? 1 : 0}`);
 				};
 			}
-			await this._startPcmCapture();
+			await this._startPcmCapture(warmCtx, resumeWarmP, workletReadyP);
 			micMs = Math.max(0, Date.now() - startT0);
 			if (this.ready) flushedEarlyFrames += this._flushPreReadyQueue();
 		})();
@@ -4861,19 +4875,35 @@ var WalkVoiceStreamClient = class {
 			bufferedFrames: flushedEarlyFrames
 		});
 	}
-	async _startPcmCapture() {
+	async _startPcmCapture(warmCtx, resumeWarmP, workletReadyP) {
 		if (!this.micStream || !this.active) return;
-		const Ctor = window.AudioContext || window.webkitAudioContext;
-		if (!Ctor) throw new Error("浏览器不支持 Web Audio");
-		const ctx = new Ctor();
+		await resumeWarmP;
+		let workletLoaded = await workletReadyP;
+		if (!this.micStream || !this.active) return;
+		let ctx = warmCtx;
+		let isShared = Boolean(ctx);
+		const st = ctx ? String(ctx.state || "") : "";
+		if (!ctx || st === "closed" || st === "interrupted") {
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (!Ctor) throw new Error("浏览器不支持 Web Audio");
+			ctx = new Ctor();
+			sharedDictationCtx = ctx;
+			isShared = true;
+			workletLoaded = await ensureDictationWorkletLoaded(ctx);
+		}
+		if (!this.micStream || !this.active) return;
 		this.inputCtx = ctx;
+		this.usingSharedCtx = isShared;
 		ctx.onstatechange = () => {
 			if (this.active && this.inputCtx === ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
 		};
 		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+		if (!this.micStream || !this.active) return;
 		const source = ctx.createMediaStreamSource(this.micStream);
 		const muteGain = ctx.createGain();
 		muteGain.gain.value = 0;
+		this.sourceNode = source;
+		this.muteGain = muteGain;
 		const sendPcmBuffer = (buf, level) => {
 			if (!this.active) return;
 			this.cb.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
@@ -4885,10 +4915,7 @@ var WalkVoiceStreamClient = class {
 				if (this.preReadyPcmQueue.length > MAX_PRE_READY_PCM_FRAMES) this.preReadyPcmQueue.shift();
 			}
 		};
-		if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
-			const workletUrl = getWorkletBlobUrl();
-			await ctx.audioWorklet.addModule(workletUrl);
-			if (!this.active) return;
+		if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
 			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
 			this.workletNode = node;
 			node.port.onmessage = (ev) => {
@@ -5059,6 +5086,12 @@ var WalkVoiceStreamClient = class {
 		setWalkStreamAudioActive(false);
 		this.outputPlayer?.dispose();
 		this.outputPlayer = null;
+		if (this.sourceNode) {
+			try {
+				this.sourceNode.disconnect();
+			} catch {}
+			this.sourceNode = null;
+		}
 		if (this.workletNode) {
 			try {
 				this.workletNode.port.onmessage = null;
@@ -5073,12 +5106,22 @@ var WalkVoiceStreamClient = class {
 			} catch {}
 			this.scriptNode = null;
 		}
-		if (this.inputCtx) {
+		if (this.muteGain) {
 			try {
-				this.inputCtx.onstatechange = null;
-				this.inputCtx.close();
+				this.muteGain.disconnect();
 			} catch {}
+			this.muteGain = null;
+		}
+		if (this.inputCtx) {
+			const ctx = this.inputCtx;
+			const isShared = this.usingSharedCtx;
 			this.inputCtx = null;
+			this.usingSharedCtx = false;
+			try {
+				ctx.onstatechange = null;
+				if (isShared && ctx.state !== "closed") ctx.suspend().catch(() => {});
+				else if (ctx.state !== "closed") ctx.close().catch(() => {});
+			} catch {}
 		}
 		if (this.micStream) {
 			for (const t of this.micStream.getTracks()) try {
@@ -9292,6 +9335,7 @@ function VoiceCopilotSheets() {
 	const walkTextInputOpenRef = T(false);
 	const userPausedHandsFreeRef = T(false);
 	const lastKeepAliveSigRef = T("");
+	const keepAliveEpochRef = T(0);
 	const keepAlivePromiseRef = T(null);
 	const configRef = T(config);
 	const configLoadedRef = T(false);
@@ -9354,6 +9398,47 @@ function VoiceCopilotSheets() {
 		} catch {} finally {
 			if (!silent) setLoadingCfg(false);
 		}
+	};
+	const syncNativeWalkKeepAlive = (active, reason, { force = false } = {}) => {
+		if (!isNativeIosShell()) return Promise.resolve(false);
+		const epoch = ++keepAliveEpochRef.current;
+		if (!active) {
+			if (!force && walkOpenRef.current && typeof document !== "undefined" && document.visibilityState === "hidden") return Promise.resolve(false);
+			if (!force && !lastKeepAliveSigRef.current) return Promise.resolve(false);
+			const prev = keepAlivePromiseRef.current;
+			const p = (async () => {
+				if (prev) await prev.catch(() => {});
+				if (keepAliveEpochRef.current !== epoch) return false;
+				if (!force && walkOpenRef.current && typeof document !== "undefined" && document.visibilityState === "hidden") return false;
+				lastKeepAliveSigRef.current = "";
+				await setWalkBackgroundKeepAlive(false, false, false, "manual").catch(() => {});
+				return true;
+			})();
+			keepAlivePromiseRef.current = p;
+			return p;
+		}
+		if (!walkOpenRef.current) return Promise.resolve(false);
+		if (!force && (streamClientRef.current?.isActive() || walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking")) return Promise.resolve(false);
+		const cfg = configRef.current;
+		const duckMusic = cfg?.prefs?.duckMusicMode !== false;
+		const keepMicWarm = Boolean(cfg?.prefs?.autoListenAfterBriefing);
+		const proactiveBriefing = cfg?.prefs?.proactiveBriefing || "approvals";
+		const walkUsesCloudTts = (cfg?.activeProfile?.tts?.provider || "native") !== "native";
+		const extraOpts = buildWalkNativeExtraOpts(cfg);
+		const sig = JSON.stringify([
+			true,
+			duckMusic,
+			keepMicWarm,
+			proactiveBriefing,
+			walkUsesCloudTts,
+			extraOpts
+		]);
+		if (!force && sig === lastKeepAliveSigRef.current) return Promise.resolve(true);
+		lastKeepAliveSigRef.current = sig;
+		if (reason === "app_background" || reason.startsWith("stop_") || reason.startsWith("stream_")) postNativeVoiceDiag("bg_keepalive_armed", `reason=${reason} mode=${proactiveBriefing} warm=${keepMicWarm ? 1 : 0}`);
+		const p = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts).catch(() => false);
+		keepAlivePromiseRef.current = p;
+		return p;
 	};
 	A(() => {
 		const onTabChange = (ev) => {
@@ -9467,34 +9552,24 @@ function VoiceCopilotSheets() {
 				}
 			}
 			const isFresh = latestFreshSpokenAt > 0 && Math.abs(Date.now() - latestFreshSpokenAt) < 4500;
-			if (triggerAutoListen && isFresh && latestFreshSpokenKind && walkOpenRef.current && walkPhaseRef.current === "idle" && configRef.current?.prefs?.autoListenAfterBriefing) startWalkListening({ isAutoFollowUp: true });
+			if (triggerAutoListen && isFresh && latestFreshSpokenKind && walkOpenRef.current && walkPhaseRef.current === "idle" && configRef.current?.prefs?.autoListenAfterBriefing) startWalkListening({
+				isAutoFollowUp: true,
+				preferNativeFastReply: true
+			});
 			return true;
 		};
 		window.__dshOnNativeBackgroundBriefingsSynced = (items) => applyNativeSpokenBriefings(items, { triggerAutoListen: true });
 		const onVisSyncNative = () => {
 			if (typeof document === "undefined") return;
 			if (document.visibilityState === "hidden") {
-				if (walkOpenRef.current && streamClientRef.current?.isActive()) {
-					postNativeVoiceDiag("stream_bg_auto_standby", `phase=${walkPhaseRef.current}`);
-					stopAllListening("app_background");
-					const cfg = configRef.current;
-					const duckMusic = cfg?.prefs?.duckMusicMode !== false;
-					const keepMicWarm = Boolean(cfg?.prefs?.autoListenAfterBriefing);
-					const proactiveBriefing = cfg?.prefs?.proactiveBriefing || "approvals";
-					const walkUsesCloudTts = (cfg?.activeProfile?.tts?.provider || "native") !== "native";
-					if (duckMusic) setWalkAudioSessionMode("ambient");
-					const extraOpts = buildWalkNativeExtraOpts(cfg);
-					const sig = JSON.stringify([
-						true,
-						duckMusic,
-						keepMicWarm,
-						proactiveBriefing,
-						walkUsesCloudTts,
-						extraOpts
-					]);
-					lastKeepAliveSigRef.current = sig;
-					keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts);
-					setLastActionBadge("⏸️ 切后台已自动静音待命");
+				if (walkOpenRef.current) {
+					if (streamClientRef.current?.isActive()) {
+						postNativeVoiceDiag("stream_bg_auto_standby", `phase=${walkPhaseRef.current}`);
+						stopAllListening("app_background", { skipRearmKeepAlive: true });
+						setLastActionBadge("⏸️ 切后台已自动静音待命");
+					}
+					if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+					syncNativeWalkKeepAlive(true, "app_background", { force: true });
 				}
 				return;
 			}
@@ -9710,24 +9785,14 @@ function VoiceCopilotSheets() {
 					const needsNativeKeepAliveRelease = isNativeIosShell() && Boolean(walkOpenRef.current || lastKeepAliveSigRef.current);
 					const restoreAmbientAndKeepAlive = () => {
 						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-						if (walkOpenRef.current && walkPhaseRef.current === "idle" && isNativeIosShell()) {
-							lastKeepAliveSigRef.current = "";
-							const c = configRef.current;
-							const duckMusic = c?.prefs?.duckMusicMode !== false;
-							const keepMicWarm = Boolean(c?.prefs?.autoListenAfterBriefing);
-							const proactiveBriefing = c?.prefs?.proactiveBriefing || "approvals";
-							const walkUsesCloudTts = (c?.activeProfile?.tts?.provider || "native") !== "native";
-							keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, buildWalkNativeExtraOpts(c));
-						}
+						if (walkOpenRef.current && walkPhaseRef.current === "idle" && isNativeIosShell()) syncNativeWalkKeepAlive(true, "chat_stt_done", { force: true });
 					};
 					const streamSess = new WalkStreamDictationSession({
 						authToken: getVoiceAuthToken(),
 						profileId: cfg?.activeProfile?.id || "",
 						sttOverride: stageOverride,
 						beforeMicStart: needsNativeKeepAliveRelease ? async () => {
-							if (keepAlivePromiseRef.current) await keepAlivePromiseRef.current.catch(() => {});
-							lastKeepAliveSigRef.current = "";
-							await setWalkBackgroundKeepAlive(false, false, false, "manual").catch(() => {});
+							await syncNativeWalkKeepAlive(false, "chat_stt_start");
 						} : void 0,
 						onLevel,
 						onMicReady,
@@ -9937,13 +10002,12 @@ function VoiceCopilotSheets() {
 		window.__dshWalkModeOpen = walkOpen;
 		if (!walkOpen) {
 			playerRef.current?.stop();
-			stopAllListening();
+			stopAllListening("walk_close", { skipRearmKeepAlive: true });
 			briefingQueueRef.current = [];
 			drainingBriefingRef.current = false;
 			focusedApprovalRef.current = null;
 			focusedSessionRef.current = null;
-			lastKeepAliveSigRef.current = "";
-			keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(false, false, false, "manual");
+			syncNativeWalkKeepAlive(false, "walk_close", { force: true });
 			setWalkAudioSessionMode("auto");
 			wakeRef.current?.disable();
 			setWakeLocked(false);
@@ -9954,24 +10018,8 @@ function VoiceCopilotSheets() {
 		setHubSummary(snap);
 		seenApprovalsRef.current = new Set(snap.approvals.map((a) => `${a.hostId}:${a.code}`));
 		seenCompletedRef.current = new Set(snap.completedKeys.map((c) => c.key));
-		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
-		const keepMicWarm = Boolean(configRef.current?.prefs?.autoListenAfterBriefing);
-		const proactiveBriefing = configRef.current?.prefs?.proactiveBriefing || "approvals";
-		const walkUsesCloudTts = (configRef.current?.activeProfile?.tts?.provider || "native") !== "native";
-		if (duckMusic) setWalkAudioSessionMode("ambient");
-		const extraOpts = buildWalkNativeExtraOpts(configRef.current);
-		const keepAliveSig = JSON.stringify([
-			true,
-			duckMusic,
-			keepMicWarm,
-			proactiveBriefing,
-			walkUsesCloudTts,
-			extraOpts
-		]);
-		if (!Boolean(aiTabActiveRef.current && configRef.current?.prefs?.autoVad && !userPausedHandsFreeRef.current && resolveClientStreamCapability(configRef.current).supported) && !streamClientRef.current?.isActive() && walkPhaseRef.current !== "listening" && walkPhaseRef.current !== "speaking") {
-			lastKeepAliveSigRef.current = keepAliveSig;
-			keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts);
-		}
+		if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+		if (!Boolean(aiTabActiveRef.current && configRef.current?.prefs?.autoVad && !userPausedHandsFreeRef.current && resolveClientStreamCapability(configRef.current).supported)) syncNativeWalkKeepAlive(true, "walk_open");
 		drainNativeSpokenBriefings().then((items) => {
 			if (items.length > 0 && typeof window.__dshOnNativeBackgroundBriefingsSynced === "function") window.__dshOnNativeBackgroundBriefingsSynced(items);
 		});
@@ -9996,22 +10044,7 @@ function VoiceCopilotSheets() {
 	A(() => {
 		if (!walkOpen) return;
 		if (streamClientRef.current?.isActive() || walkPhase === "listening" || walkPhase === "speaking" || walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") return;
-		const duckMusic = config.prefs.duckMusicMode !== false;
-		const keepMicWarm = Boolean(config.prefs.autoListenAfterBriefing);
-		const proactiveBriefing = config.prefs.proactiveBriefing || "approvals";
-		const walkUsesCloudTts = (config.activeProfile?.tts?.provider || "native") !== "native";
-		const extraOpts = buildWalkNativeExtraOpts(config);
-		const sig = JSON.stringify([
-			true,
-			duckMusic,
-			keepMicWarm,
-			proactiveBriefing,
-			walkUsesCloudTts,
-			extraOpts
-		]);
-		if (sig === lastKeepAliveSigRef.current) return;
-		lastKeepAliveSigRef.current = sig;
-		keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts);
+		syncNativeWalkKeepAlive(true, "pref_sync");
 	}, [
 		walkOpen,
 		walkPhase,
@@ -10109,9 +10142,7 @@ function VoiceCopilotSheets() {
 		}
 		if (ctrl.kind === "handsfree_pause") {
 			playerRef.current?.stop();
-			streamClientRef.current?.stop();
-			setStreamActiveLabel("");
-			setLivePartialText("");
+			stopAllListening("handsfree_pause");
 			setWalkPhase("idle");
 			toast("⏸️ 已静音待命，轻点圆麦可继续对话");
 			return;
@@ -10316,7 +10347,10 @@ function VoiceCopilotSheets() {
 			if (canListenAfterSpeak && walkOpenRef.current && walkPhaseRef.current === "idle") {
 				startedAutoListen = true;
 				postNativeVoiceDiag("auto_listen_after_briefing", `kind=${nextItem.kind} phase=${walkPhaseRef.current}`);
-				startWalkListening({ isAutoFollowUp: true });
+				startWalkListening({
+					isAutoFollowUp: true,
+					preferNativeFastReply: true
+				});
 			} else if (wantsAutoListen) postNativeVoiceDiag("auto_listen_skipped", `kind=${nextItem.kind} can=${canListenAfterSpeak ? 1 : 0} open=${walkOpenRef.current ? 1 : 0} phase=${walkPhaseRef.current}`);
 		} catch {
 			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
@@ -10409,9 +10443,11 @@ function VoiceCopilotSheets() {
 		window.addEventListener("dsh:hub-state", onHubState);
 		return () => window.removeEventListener("dsh:hub-state", onHubState);
 	}, []);
-	const stopAllListening = (reason = "abort") => {
+	const stopAllListening = (reason = "abort", { skipRearmKeepAlive = false } = {}) => {
 		bargeInMonitorRef.current?.stop();
+		let stoppedStream = false;
 		if (streamClientRef.current?.isActive()) {
+			stoppedStream = true;
 			postNativeVoiceDiag("stream_stopped", `reason=${reason}`);
 			streamClientRef.current.stop();
 			setStreamConnecting(false);
@@ -10432,6 +10468,7 @@ function VoiceCopilotSheets() {
 		}
 		setMicLevel(0);
 		if (walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") setWalkPhase("idle");
+		if (stoppedStream && !skipRearmKeepAlive && walkOpenRef.current) syncNativeWalkKeepAlive(true, `stop_${reason}`, { force: true });
 	};
 	const handleVerifiedBargeInCandidate = async (rec) => {
 		if (!walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current || bargeInVerifyingRef.current) return;
@@ -10692,6 +10729,7 @@ function VoiceCopilotSheets() {
 				postNativeVoiceDiag("auto_listen_after_turn", `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0}`);
 				startWalkListening({
 					isAutoFollowUp: true,
+					preferNativeFastReply: true,
 					noSpeechTimeoutMs: aiTabActiveRef.current ? 14e3 : 7e3,
 					silentOnNoMic: true
 				});
@@ -10941,9 +10979,7 @@ function VoiceCopilotSheets() {
 				idleStandbyMs,
 				speechPlayer: playerRef.current,
 				beforeMicStart: isNativeIosShell() ? async () => {
-					if (keepAlivePromiseRef.current) await keepAlivePromiseRef.current.catch(() => {});
-					lastKeepAliveSigRef.current = "";
-					await setWalkBackgroundKeepAlive(false, false, false, "manual").catch(() => {});
+					await syncNativeWalkKeepAlive(false, "stream_start");
 				} : void 0,
 				callbacks: {
 					onReady: (info) => {
@@ -11006,6 +11042,7 @@ function VoiceCopilotSheets() {
 						setWalkPhase("idle");
 						setLastActionBadge("⏸️ 暂未说话 · 已自动静音待命");
 						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+						if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_idle_standby", { force: true });
 						if (walkOpenRef.current && briefingQueueRef.current.length > 0) setTimeout(() => {
 							drainBriefingQueue();
 						}, 300);
@@ -11023,6 +11060,7 @@ function VoiceCopilotSheets() {
 							setLivePartialText("");
 							lastKeepAliveSigRef.current = "";
 							setWalkPhase("idle");
+							if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_fatal_error", { force: true });
 							if (!silentOnError) toast(`⚠️ ${msg}`);
 						}
 					},
@@ -11034,6 +11072,7 @@ function VoiceCopilotSheets() {
 						lastKeepAliveSigRef.current = "";
 						if (walkPhaseRef.current !== "idle") setWalkPhase("idle");
 						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+						if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_close", { force: true });
 					}
 				}
 			});
@@ -11045,15 +11084,17 @@ function VoiceCopilotSheets() {
 			setWalkPhase("idle");
 			postNativeVoiceDiag("stream_start_error", `err=${String(err?.message || "unknown").slice(0, 120)}`);
 			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+			if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_start_error", { force: true });
 			if (!silentOnError) toast(err?.message || "无法开启实时流式通话");
 		}
 	};
-	const startWalkListening = async ({ isAutoFollowUp = false, noSpeechTimeoutMs, silentOnNoMic = false } = {}) => {
+	const startWalkListening = async ({ isAutoFollowUp = false, preferNativeFastReply = false, noSpeechTimeoutMs, silentOnNoMic = false } = {}) => {
 		if (!walkOpenRef.current) return;
 		if (walkPhaseRef.current === "transcribing" || walkPhaseRef.current === "thinking" || walkPhaseRef.current === "listening") return;
 		const streamCap = resolveClientStreamCapability(configRef.current);
 		const isHiddenBg = typeof document !== "undefined" && document.visibilityState === "hidden";
-		if (streamCap.supported && !isHiddenBg) {
+		const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell());
+		if (streamCap.supported && !isHiddenBg && !useFastNativeReply) {
 			await startWalkVoiceStream({
 				silentOnError: Boolean(isAutoFollowUp || silentOnNoMic),
 				idleStandbyMs: typeof noSpeechTimeoutMs === "number" && noSpeechTimeoutMs >= 3e3 ? noSpeechTimeoutMs : isAutoFollowUp ? 12e3 : 2e4

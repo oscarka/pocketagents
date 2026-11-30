@@ -81,7 +81,7 @@ function getWorkletBlobUrl(): string {
   return cachedWorkletBlobUrl;
 }
 
-const MAX_PRE_READY_PCM_FRAMES = 30; // ~3.0 seconds @ 100ms per frame
+const MAX_PRE_READY_PCM_FRAMES = 80; // ~8.0 seconds @ 100ms per frame so early speech while WS shakes hands is never dropped
 const MAX_DICTATION_PRE_READY_FRAMES = 80; // ~8.0 seconds @ 100ms per frame so Sentence 1 is never dropped on slow connects
 
 // Reusable warm AudioContext + compiled AudioWorklet for Chat/Triage dictation so iOS WKWebView
@@ -452,6 +452,9 @@ export class WalkVoiceStreamClient {
   private ws: WebSocket | null = null;
   private micStream: MediaStream | null = null;
   private inputCtx: AudioContext | null = null;
+  private usingSharedCtx = false;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private muteGain: GainNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
   private outputPlayer: StreamAudioOutputPlayer | null = null;
@@ -576,12 +579,19 @@ export class WalkVoiceStreamClient {
     // Protect WebKit getUserMedia from Swift AVAudioSession .playback hijacks while streaming
     setWalkStreamAudioActive(true);
 
-    // Synchronously unlock Web Audio output inside the user tap gesture (critical on iOS!)
+    // Synchronously unlock Web Audio output & pre-warm capture AudioContext + AudioWorklet inside
+    // the user tap gesture so iOS WKWebView compiles the worklet in parallel with WS + getUserMedia!
     this.outputPlayer = new StreamAudioOutputPlayer(speaking => {
       this._syncSpeakingState(speaking);
     });
     this.outputPlayer.setPlaybackRate(this.speechRate);
     this.outputPlayer.unlock();
+
+    const warmCtx = acquireWarmDictationContext();
+    const resumeWarmP = warmCtx
+      ? (warmCtx.state === 'suspended' ? warmCtx.resume().catch(() => {}) : Promise.resolve())
+      : Promise.resolve();
+    const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
 
     let readyInfo: WalkStreamReadyInfo | null = null;
     let wsMs = 0;
@@ -685,12 +695,19 @@ export class WalkVoiceStreamClient {
 
     // Branch B: Release competing native iOS AVAudioEngine -> open mic -> start AudioWorklet capture in parallel!
     const micReadyPromise = (async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        this.active = false;
+        return;
+      }
       if (opts.beforeMicStart) {
         try {
           await opts.beforeMicStart();
         } catch {}
       }
-      if (!this.active) return;
+      if (!this.active || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        this.active = false;
+        return;
+      }
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -700,8 +717,9 @@ export class WalkVoiceStreamClient {
           autoGainControl: true,
         },
       });
-      if (!this.active) {
+      if (!this.active || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
         stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+        this.active = false;
         return;
       }
       this.micStream = stream;
@@ -722,7 +740,7 @@ export class WalkVoiceStreamClient {
         };
       }
 
-      await this._startPcmCapture();
+      await this._startPcmCapture(warmCtx, resumeWarmP, workletReadyP);
       micMs = Math.max(0, Date.now() - startT0);
       if (this.ready) {
         flushedEarlyFrames += this._flushPreReadyQueue();
@@ -754,12 +772,30 @@ export class WalkVoiceStreamClient {
     }
   }
 
-  private async _startPcmCapture(): Promise<void> {
+  private async _startPcmCapture(
+    warmCtx: AudioContext | null,
+    resumeWarmP: Promise<void>,
+    workletReadyP: Promise<boolean>,
+  ): Promise<void> {
     if (!this.micStream || !this.active) return;
-    const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
-    if (!Ctor) throw new Error('浏览器不支持 Web Audio');
-    const ctx: AudioContext = new Ctor();
+    await resumeWarmP;
+    let workletLoaded = await workletReadyP;
+    if (!this.micStream || !this.active) return;
+
+    let ctx = warmCtx;
+    let isShared = Boolean(ctx);
+    const st = ctx ? String(ctx.state || '') : '';
+    if (!ctx || st === 'closed' || st === 'interrupted') {
+      const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+      if (!Ctor) throw new Error('浏览器不支持 Web Audio');
+      ctx = new Ctor();
+      sharedDictationCtx = ctx;
+      isShared = true;
+      workletLoaded = await ensureDictationWorkletLoaded(ctx);
+    }
+    if (!this.micStream || !this.active) return;
     this.inputCtx = ctx;
+    this.usingSharedCtx = isShared;
     ctx.onstatechange = () => {
       if (this.active && this.inputCtx === ctx && ctx.state === 'suspended') {
         void ctx.resume().catch(() => {});
@@ -768,10 +804,13 @@ export class WalkVoiceStreamClient {
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
+    if (!this.micStream || !this.active) return;
     const source = ctx.createMediaStreamSource(this.micStream);
     // Route through a zero-gain node so Safari/WKWebView keeps pulling audio frames without speaker feedback!
     const muteGain = ctx.createGain();
     muteGain.gain.value = 0;
+    this.sourceNode = source;
+    this.muteGain = muteGain;
 
     const sendPcmBuffer = (buf: ArrayBuffer, level: number) => {
       if (!this.active) return;
@@ -790,11 +829,8 @@ export class WalkVoiceStreamClient {
       }
     };
 
-    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
-        const workletUrl = getWorkletBlobUrl();
-        await ctx.audioWorklet.addModule(workletUrl);
-        if (!this.active) return;
         const node = new AudioWorkletNode(ctx, 'pocketagents-pcm16-input');
         this.workletNode = node;
         node.port.onmessage = ev => {
@@ -998,6 +1034,10 @@ export class WalkVoiceStreamClient {
     setWalkStreamAudioActive(false);
     this.outputPlayer?.dispose();
     this.outputPlayer = null;
+    if (this.sourceNode) {
+      try { this.sourceNode.disconnect(); } catch {}
+      this.sourceNode = null;
+    }
     if (this.workletNode) {
       try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch {}
       this.workletNode = null;
@@ -1006,9 +1046,23 @@ export class WalkVoiceStreamClient {
       try { this.scriptNode.onaudioprocess = null; this.scriptNode.disconnect(); } catch {}
       this.scriptNode = null;
     }
+    if (this.muteGain) {
+      try { this.muteGain.disconnect(); } catch {}
+      this.muteGain = null;
+    }
     if (this.inputCtx) {
-      try { this.inputCtx.onstatechange = null; void this.inputCtx.close(); } catch {}
+      const ctx = this.inputCtx;
+      const isShared = this.usingSharedCtx;
       this.inputCtx = null;
+      this.usingSharedCtx = false;
+      try {
+        ctx.onstatechange = null;
+        if (isShared && ctx.state !== 'closed') {
+          void ctx.suspend().catch(() => {});
+        } else if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => {});
+        }
+      } catch {}
     }
     if (this.micStream) {
       for (const t of this.micStream.getTracks()) {

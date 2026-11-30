@@ -939,7 +939,7 @@ test('End-to-end /api/voice/stream Route B supports mid-playback barge-in after 
   }
 })
 
-test('Walk Mode streaming auto-standby, background yield, and bg/fg routing contracts', async () => {
+test('Walk Mode streaming auto-standby, background yield, fast iOS post-briefing reply, and monotonic keep-alive contracts', async () => {
   const { readFileSync } = await import('node:fs')
   const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
   const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
@@ -947,9 +947,15 @@ test('Walk Mode streaming auto-standby, background yield, and bg/fg routing cont
   assert.match(streamSrc, /idleStandbyMs/, 'streamAudio must support auto-silence standby timer')
   assert.match(streamSrc, /onIdleStandby/, 'streamAudio must invoke onIdleStandby callback on silence timeout')
   assert.match(streamSrc, /speakChunks\(/, 'streamAudio must expose speakChunks for live proactive briefings')
+  assert.match(streamSrc, /MAX_PRE_READY_PCM_FRAMES\s*=\s*80/, 'Walk streaming must buffer up to 8s before WS ready')
+  assert.match(streamSrc, /document\.visibilityState === 'hidden'/, 'WalkVoiceStreamClient must abort mic open if app backgrounded during beforeMicStart')
   assert.match(walkSrc, /stream_bg_auto_standby/, 'Walk Mode must auto-standby streaming and restore native keepalive when backgrounded')
   assert.match(walkSrc, /stream_idle_standby/, 'Walk Mode must handle streaming auto-silence standby cleanly')
   assert.match(walkSrc, /streamCap\.supported && !isHiddenBg/, 'Background/lock-screen follow-up must route to native Swift recorder instead of blocked WebKit getUserMedia')
+  assert.match(walkSrc, /syncNativeWalkKeepAlive/, 'Walk Mode must serialize Swift keep-alive calls with monotonic epoch guard')
+  assert.match(walkSrc, /keepAliveEpochRef/, 'Walk Mode must prevent stale beforeMicStart=false from clobbering newer app_background=true')
+  assert.match(walkSrc, /bg_keepalive_armed/, 'Walk Mode must emit bg_keepalive_armed diagnostic when arming Swift background briefings')
+  assert.match(walkSrc, /preferNativeFastReply:\s*true/, 'Post-briefing approval follow-up on iOS must route to warm native Swift recorder (~150ms) instead of 4s WebKit teardown')
 })
 
 test('End-to-end /api/voice/stream mode=stt_only uses cumulative result_type=full so Sentence 1 + Sentence 2 are never dropped', async () => {
