@@ -22,7 +22,13 @@ import {
   setWalkBackgroundKeepAlive,
 } from '../voice/walkAudio';
 import { evaluateBargeInUtterance } from '../voice/bargeInGate.js';
-import { WalkStreamDictationSession, WalkVoiceStreamClient } from '../voice/streamAudio';
+import {
+  WalkStreamDictationSession,
+  WalkVoiceStreamClient,
+  closePrewarmedVoiceStreamSocket,
+  prewarmVoiceStreamSocket,
+  releaseWarmDictationMic,
+} from '../voice/streamAudio';
 import {
   VoiceProviderSheet,
   type VoiceConfigState,
@@ -482,6 +488,7 @@ export function VoiceCopilotSheets() {
       if (nextTab === 'ai') {
         aiTabActiveRef.current = true;
         userPausedHandsFreeRef.current = false;
+        releaseWarmDictationMic();
         playerRef.current?.unlockAudio();
         setAiTabActive(true);
         setWalkOpen(true);
@@ -902,6 +909,14 @@ export function VoiceCopilotSheets() {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
         return isChatSttStreamingModel(st);
       },
+      prewarm: () => {
+        const st = resolveChatSttStageOverride();
+        if (!st || !isChatSttStreamingModel(st)) return;
+        prewarmVoiceStreamSocket(getVoiceAuthToken());
+      },
+      releaseWarmMic: () => {
+        releaseWarmDictationMic();
+      },
       getProviderLabel: () => {
         const st = resolveChatSttStageOverride();
         if (!st) return '';
@@ -931,9 +946,15 @@ export function VoiceCopilotSheets() {
           const cfg = configRef.current;
           const needsNativeKeepAliveRelease = isNativeIosShell()
             && Boolean(walkOpenRef.current || lastKeepAliveSigRef.current);
-          const restoreAmbientAndKeepAlive = () => {
+          const keepWarmMicAfterTurn = !walkOpenRef.current;
+          const restoreAmbient = () => {
             if (configRef.current?.prefs?.duckMusicMode !== false) {
               setWalkAudioSessionMode('ambient');
+            }
+          };
+          const restoreAmbientAndKeepAlive = (deferredAmbient = false) => {
+            if (!deferredAmbient) {
+              restoreAmbient();
             }
             if (walkOpenRef.current && walkPhaseRef.current === 'idle' && isNativeIosShell()) {
               void syncNativeWalkKeepAlive(true, 'chat_stt_done', { force: true });
@@ -943,6 +964,8 @@ export function VoiceCopilotSheets() {
             authToken: getVoiceAuthToken(),
             profileId: cfg?.activeProfile?.id || '',
             sttOverride: stageOverride,
+            keepWarmMic: keepWarmMicAfterTurn,
+            onWarmMicReleased: restoreAmbient,
             // Only tear down native Swift keep-alive when Walk Mode keep-alive is actually active;
             // calling `setWalkBackgroundKeepAlive(false)` unconditionally executes `AVAudioSession.setActive(false)`
             // right before `getUserMedia()`, forcing iOS to cold-boot the mic and swallow Sentence 1!
@@ -964,11 +987,11 @@ export function VoiceCopilotSheets() {
             },
             cancel: () => {
               streamSess.cancel();
-              restoreAmbientAndKeepAlive();
+              restoreAmbientAndKeepAlive(false);
             },
             stopAndTranscribe: async ({ tailGraceMs = 180 }: { tailGraceMs?: number } = {}) => {
               const res = await streamSess.stopAndTranscribe({ tailGraceMs });
-              restoreAmbientAndKeepAlive();
+              restoreAmbientAndKeepAlive(keepWarmMicAfterTurn);
               return res;
             },
           };
@@ -1153,6 +1176,8 @@ export function VoiceCopilotSheets() {
       playerRef.current?.stop();
       streamClientRef.current?.stop();
       bargeInMonitorRef.current?.stop();
+      releaseWarmDictationMic();
+      closePrewarmedVoiceStreamSocket();
       recorderRef.current?.stop();
       void setWalkBackgroundKeepAlive(false, false, false);
       void wakeRef.current?.disable();

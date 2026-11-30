@@ -580,6 +580,14 @@ export function setWechatVoiceMode(enabled: boolean, persist = true, focusText =
   if (wechatVoiceMode && voiceSessionActive && !holdActive) {
     stopVoiceInput();
   }
+  if (wechatVoiceMode) {
+    try {
+      const win: any = typeof window !== 'undefined' ? window : null;
+      if (win?.__dshVoiceByokStt?.isStreaming?.()) {
+        win.__dshVoiceByokStt.prewarm?.();
+      }
+    } catch { }
+  }
 
   if (typeof document !== 'undefined' && document) {
     const card = document.getElementById('composerUnifiedCard');

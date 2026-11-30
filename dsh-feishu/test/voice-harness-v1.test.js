@@ -227,3 +227,185 @@ test('Voice Harness v1 UI contracts: center AI hero icon without text label, doc
   assert.match(walkAudioSrc, /js_vad_agc_plateau/)
   assert.match(ctrlSrc, /tab-ai-active/)
 })
+
+test('Workspace matching beyond top-8/top-4, spoken Chinese digits (CC 幺二九 -> CC1129), and cross-host auto-resolve', async () => {
+  const { matchExistingWorkspaceInText } = await import('../../hub/voice-harness.js')
+  const { buildDynamicVoiceContext } = await import('../../hub/voice-copilot.js')
+
+  const manyWorkspaces = Array.from({ length: 14 }, (_, i) => `/Users/cc/project-${i + 1}`)
+  manyWorkspaces.push('/Users/cc/CC1129')
+  const presentedTop4 = manyWorkspaces.slice(0, 4).map((cwd, idx) => ({
+    slot: idx + 1,
+    cwd,
+    label: `project-${idx + 1}`,
+  }))
+
+  // 1. Folder #15 (CC1129) must still match even when presentedWorkspaces only contains top 4!
+  const hitExact = matchExistingWorkspaceInText('在 CC1129 里面', manyWorkspaces, presentedTop4)
+  assert.deepEqual(hitExact, { cwd: '/Users/cc/CC1129', label: 'CC1129' })
+
+  // 2. Spoken Chinese digits & ASR 1-char slip ("是 CC 幺二九" / "CC 幺幺二九") match CC1129
+  const hitSpokenFull = matchExistingWorkspaceInText('叫 CC 幺幺二九 里面', manyWorkspaces, presentedTop4)
+  assert.deepEqual(hitSpokenFull, { cwd: '/Users/cc/CC1129', label: 'CC1129' })
+
+  const hitSpokenSlip = matchExistingWorkspaceInText('是 CC 幺二九', manyWorkspaces, presentedTop4)
+  assert.deepEqual(hitSpokenSlip, { cwd: '/Users/cc/CC1129', label: 'CC1129' })
+
+  // 3. buildDynamicVoiceContext preserves workspaces past index 8 (up to 60)
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  hub.handleHeartbeat({
+    hostId: 'ccdemacbook-air',
+    hostName: "CC's MacBook Air",
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      workspaces: ['/Users/cc/deepseekharness-remote', '/Users/cc/mini-health'],
+      tasks: [],
+      approvals: [],
+    },
+  })
+  hub.handleHeartbeat({
+    hostId: 'no2demac-mini',
+    hostName: 'no2的Mac mini',
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      workspaces: manyWorkspaces,
+      tasks: [],
+      approvals: [],
+    },
+  })
+
+  const ctx = buildDynamicVoiceContext(hub)
+  const miniCtx = ctx.hosts.find(h => h.hostId === 'no2demac-mini')
+  assert.ok(miniCtx.workspaces.includes('/Users/cc/CC1129'), 'buildDynamicVoiceContext must NOT truncate folder #15')
+
+  // 4. Cross-host unique workspace auto-resolution fills host + cwd + prompt in one turn!
+  const vault = new VoiceVault({ vaultFile: '', secret: 'test-cross-secret' })
+  await vault.init()
+  const engine = new VoiceCopilotEngine({ hub, vault })
+  const res = await engine.runBrainTurn({
+    text: '在 CC1129 里面新建一个任务，分析一下公司问题',
+    voiceSessionId: 'vh_cross',
+  })
+  assert.equal(res.fastPath, 'draft_start')
+  assert.equal(res.draftCard.status, 'awaiting_confirm')
+  assert.equal(res.draftCard.hostId, 'no2demac-mini')
+  assert.equal(res.draftCard.cwd, '/Users/cc/CC1129')
+  assert.match(res.spokenReply, /CC1129/)
+})
+
+test('Universal anti-false-claim guard blocks hallucinated new-task claims, normalizes action aliases, and reports queueCommand failures honestly', async () => {
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  hub.handleHeartbeat({
+    hostId: 'ccdemacbook-air',
+    hostName: "CC's MacBook Air",
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      workspaces: ['/Users/cc/deepseekharness-remote', '/Users/cc/CC1129'],
+      tasks: [{ id: 's1', title: '常规对话', status: 'idle', updatedAt: Date.now() }],
+      approvals: [],
+    },
+  })
+
+  const vault = new VoiceVault({ vaultFile: '', secret: 'test-fc-secret' })
+  await vault.init()
+  const credRes = await vault.upsertCredential({
+    provider: 'openai_compat',
+    label: 'Mock Brain',
+    apiKey: 'sk-mock',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    defaultModel: 'deepseek-v4-1-flash-261017',
+  })
+  const profRes = await vault.upsertProfile({
+    name: 'Mock Brain Prof',
+    brain: { provider: 'openai_compat', credId: credRes.credential.id, model: 'deepseek-v4-1-flash-261017' },
+  })
+
+  let mockReplyPayload = {
+    spokenReply: '好的，已经为您在 CC1129 目录下新建了任务，正在分析这个公司目前遇到的问题。',
+    action: { type: 'none' },
+  }
+  const engine = new VoiceCopilotEngine({
+    hub,
+    vault,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify(mockReplyPayload) } }],
+      }),
+    }),
+  })
+
+  // 1. Hallucinated "已新建任务" with action.type='none' and ZERO pending approvals MUST be blocked!
+  const blocked = await engine.runBrainTurn({
+    text: '分析一下这个公司现在还有遇到的哪些问题',
+    voiceSessionId: 'vh_fc1',
+    profileId: profRes.profile.id,
+  })
+  assert.equal(blocked.execution.executed, false)
+  assert.equal(blocked.execution.falseClaimBlocked, true)
+  assert.equal(blocked.expectReply, true)
+  assert.match(blocked.spokenReply, /实际还没有向电脑下发新建任务/)
+  assert.doesNotMatch(blocked.spokenReply, /已经为您.*新建了任务/)
+
+  // 2. LLM action alias `new_session` normalizes to `create_task` and stages draft instead of silently dropping!
+  mockReplyPayload = {
+    spokenReply: '好的，马上帮你在 CC1129 启动分析。',
+    action: { type: 'new_session', hostId: 'ccdemacbook-air', cwd: '/Users/cc/CC1129', prompt: '分析公司问题' },
+  }
+  const aliased = await engine.runBrainTurn({
+    text: '帮我在 CC1129 跑一下公司问题分析',
+    voiceSessionId: 'vh_fc2',
+    profileId: profRes.profile.id,
+  })
+  assert.equal(aliased.fastPath, 'draft_staged_from_brain')
+  assert.equal(aliased.draftCard.status, 'awaiting_confirm')
+  assert.equal(aliased.draftCard.cwd, '/Users/cc/CC1129')
+
+  // 3. Legitimate query_status summary ("最近已完成代码分析") is NOT falsely blocked!
+  mockReplyPayload = {
+    spokenReply: '当前没有待审批，常规对话最近已完成代码分析。',
+    action: { type: 'query_status' },
+  }
+  const legit = await engine.runBrainTurn({
+    text: '现在什么情况',
+    voiceSessionId: 'vh_fc3',
+    profileId: profRes.profile.id,
+  })
+  assert.equal(Boolean(legit.execution.falseClaimBlocked), false)
+  assert.match(legit.spokenReply, /最近已完成代码分析/)
+
+  // 4. When queueCommand fails on draft_commit OR resolveDraftAction, NEVER falsely claim "已创建！"
+  const origQueue = hub.queueCommand.bind(hub)
+  hub.queueCommand = () => ({ ok: false, error: 'host_offline' })
+  try {
+    const failedCommit = await engine.runBrainTurn({
+      text: '确认创建',
+      voiceSessionId: 'vh_fc2',
+      profileId: profRes.profile.id,
+    })
+    assert.equal(failedCommit.fastPath, 'draft_commit_failed')
+    assert.equal(failedCommit.execution.executed, false)
+    assert.equal(failedCommit.execution.failed, true)
+    assert.match(failedCommit.spokenReply, /下发失败.*实际并没有创建/)
+    assert.doesNotMatch(failedCommit.spokenReply, /^已创建/)
+
+    // Re-stage and test card-click resolveDraftAction failure
+    await engine.runBrainTurn({
+      text: '在 Air 上 CC1129 新建任务，检查构建日志',
+      voiceSessionId: 'vh_fc4',
+      profileId: profRes.profile.id,
+    })
+    const cardFail = engine.resolveDraftAction({ voiceSessionId: 'vh_fc4', action: 'confirm' })
+    assert.equal(cardFail.ok, false)
+    assert.equal(cardFail.execution.executed, false)
+    assert.match(cardFail.spokenReply, /下发失败.*实际并没有创建/)
+  } finally {
+    hub.queueCommand = origQueue
+  }
+})

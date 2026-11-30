@@ -5,7 +5,7 @@ import { assertSafeVoiceWsUrl } from './voice-vault.js'
 import { evaluateStreamingBargeIn } from './voice-bargein-gate.js'
 import { WS_OPEN, acceptWebSocketUpgrade, connectWebSocket, rejectUpgradeSocket } from './ws-lite.js'
 
-const MAX_ACTIVE_STREAM_SESSIONS = 16
+const MAX_ACTIVE_STREAM_SESSIONS = 32
 const STREAM_IDLE_TIMEOUT_MS = 10 * 60_000
 const PING_INTERVAL_MS = 25_000
 
@@ -1798,6 +1798,10 @@ export class VoiceStreamGateway {
           : (reply ? [reply] : [])
         session.lastSpokenReply = chunks.join(' ') || reply
 
+        this.logger?.info?.(
+          `[voice-stream] turn sid=${session.id} text=${JSON.stringify(clean.slice(0, 48))} fastPath=${turnRes?.fastPath || '-'} action=${turnRes?.action?.type || 'none'} exec=${turnRes?.execution?.executed ? 1 : 0} falseClaim=${turnRes?.execution?.falseClaimBlocked ? 1 : 0} draft=${turnRes?.draftCard?.status || '-'} host=${turnRes?.execution?.hostId || turnRes?.action?.hostId || '-'} ms=${turnRes?.latencyMs ?? 0}`,
+        )
+
         sendClient({ type: 'turn_result', turn: turnRes, epoch: turnEpoch })
 
         await streamTtsChunks(chunks, turnEpoch, reply)
@@ -1936,6 +1940,9 @@ export class VoiceStreamGateway {
                 } else if (turnRes?.execution?.executed) {
                   session.focusedApproval = null
                 }
+                this.logger?.info?.(
+                  `[voice-stream] realtime_tool sid=${session.id} text=${JSON.stringify(spokenCommand.slice(0, 48))} fastPath=${turnRes?.fastPath || '-'} action=${turnRes?.action?.type || 'none'} exec=${turnRes?.execution?.executed ? 1 : 0} falseClaim=${turnRes?.execution?.falseClaimBlocked ? 1 : 0} draft=${turnRes?.draftCard?.status || '-'} host=${turnRes?.execution?.hostId || turnRes?.action?.hostId || '-'}`,
+                )
                 sendClient({ type: 'turn_result', turn: turnRes, fromRealtimeTool: true, epoch: session.epoch })
                 return {
                   ok: Boolean(turnRes?.ok),
@@ -2157,6 +2164,10 @@ export class VoiceStreamGateway {
       try { msg = JSON.parse(String(data || '')) } catch { return }
       if (!msg || typeof msg !== 'object') return
 
+      if (msg.type === 'ping') {
+        sendClient({ type: 'pong', ts: this.now() })
+        return
+      }
       if (msg.type === 'start') {
         void startUpstream(msg).catch(err => {
           this.logger?.warn?.(`[voice-stream] start failed sid=${session.id} err=${err?.message || err}`)

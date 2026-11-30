@@ -1100,3 +1100,99 @@ test('Audio file preview contracts: previewKind recognizes MP3/WAV/M4A/FLAC and 
   assert.match(ctrlSrc, /if \(!isDemoMode && isAudioFileName\(cleanRelPath\)\)/)
   assert.match(srvSrc, /mp3:\s*'audio\/mpeg'/)
 })
+
+test('Pre-warmed /api/voice/stream WebSocket handles ping/pong cleanly before start(stt_only) without consuming upstream early', async () => {
+  let upstreamConnectCount = 0
+  const mockSauc = await startMockWsServer(ws => {
+    upstreamConnectCount += 1
+    let frames = 0
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return
+      frames += 1
+      if (frames === 1) return
+      const flags = data[1] & 0x0f
+      if ((flags & 0x02) !== 0) {
+        ws.sendBinary(buildMockVolcSaucServerResponse({
+          result: { text: '预热连接秒开成功' },
+        }, { flags: 0x03, sequence: -2 }))
+      }
+    })
+  })
+
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  const { server, voiceVault } = createHubServer({
+    hub,
+    token: 'secret-hub-tok-123456',
+    requireToken: true,
+    voiceConnectWs: (_url, opts) => connectWebSocket(`${mockSauc.wsUrl}/sauc`, opts),
+  })
+  await voiceVault.init()
+  const asrCred = await voiceVault.upsertCredential({
+    provider: 'volcengine_asr',
+    label: '豆包流式',
+    apiKey: 'volc-k-prewarm',
+    resourceId: 'volc.seedasr.sauc.duration',
+  })
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+
+  try {
+    // 1. Open standby WebSocket & keep alive via ping/pong: upstream Volcengine MUST NOT connect yet!
+    const client = await connectWebSocket(`ws://127.0.0.1:${port}/api/voice/stream?token=secret-hub-tok-123456`)
+    const pongP = waitForJsonMessage(client, m => m.type === 'pong')
+    client.sendJson({ type: 'ping' })
+    const pong = await pongP
+    assert.equal(pong.type, 'pong')
+    assert.equal(upstreamConnectCount, 0, 'Pre-warmed idle WebSocket must consume ZERO upstream ASR connections before start')
+
+    // 2. User presses voice button -> sends `start` over already-OPEN socket -> connects upstream and transcribes!
+    const readyP = waitForJsonMessage(client, m => m.type === 'ready')
+    client.sendJson({
+      type: 'start',
+      mode: 'stt_only',
+      sttOverride: { provider: 'volcengine_asr', credId: asrCred.credential.id, model: 'volc.seedasr.sauc.duration' },
+    })
+    const ready = await readyP
+    assert.equal(ready.mode, 'stt_only')
+    assert.equal(upstreamConnectCount, 1)
+
+    client.sendBinary(Buffer.alloc(3200, 2))
+    const doneP = waitForJsonMessage(client, m => m.type === 'stt_done')
+    client.sendJson({ type: 'finish' })
+    const done = await doneP
+    assert.equal(done.text, '预热连接秒开成功')
+
+    client.close(1000, 'done')
+  } finally {
+    await closeHttpServer(server)
+    await mockSauc.close()
+  }
+})
+
+test('Option 1 dictation speed-up contracts: WS pre-warm pool, 15s warm mic reuse, visibility/close release, and strictly ZERO chime', async () => {
+  const { readFileSync } = await import('node:fs')
+  const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
+  const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
+  const ctrlSrc = readFileSync(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8')
+  const holdSrc = readFileSync(new URL('../../hub/web/src/hooks/useVoiceInput.ts', import.meta.url), 'utf8')
+  const gwSrc = readFileSync(new URL('../../hub/voice-stream-gateway.js', import.meta.url), 'utf8')
+
+  assert.match(streamSrc, /export const WARM_DICTATION_MIC_TTL_MS\s*=\s*15_000/)
+  assert.match(streamSrc, /export function prewarmVoiceStreamSocket/)
+  assert.match(streamSrc, /export function releaseWarmDictationMic/)
+  assert.match(streamSrc, /takePrewarmedVoiceStreamSocket/)
+  assert.match(streamSrc, /takeWarmDictationMic/)
+  assert.match(streamSrc, /stashWarmDictationMic/)
+  assert.match(streamSrc, /warmMic=\$\{this\.usedWarmMic \? 1 : 0\} warmWs=\$\{this\.usedWarmWs \? 1 : 0\}/)
+  assert.doesNotMatch(streamSrc, /playEarcon/, 'Dictation streamAudio must have ZERO chime/earcon per user requirement')
+  assert.doesNotMatch(holdSrc, /playEarcon/, 'Hold-to-talk dictation must have ZERO chime/earcon per user requirement')
+  assert.match(walkSrc, /prewarm:\s*\(\)\s*=>/)
+  assert.match(walkSrc, /releaseWarmMic:\s*\(\)\s*=>/)
+  assert.match(ctrlSrc, /__dshVoiceByokStt\.prewarm\?\.\(\)/)
+  assert.match(ctrlSrc, /__dshVoiceByokStt\?\.releaseWarmMic\?\.\(\)/)
+  assert.match(holdSrc, /__dshVoiceByokStt\.prewarm\?\.\(\)/)
+  assert.match(gwSrc, /MAX_ACTIVE_STREAM_SESSIONS\s*=\s*32/)
+  assert.match(gwSrc, /\[voice-stream\] turn sid=/)
+})

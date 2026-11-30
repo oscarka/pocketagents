@@ -711,7 +711,7 @@ test('v0.9.29 native iOS shell audio bridge hooks and background SSE keepalive e
   assert.match(walkAudioSrc, /nativeBridge\.playBase64Audio/);
   assert.match(walkAudioSrc, /nativeBridge\.speakSystemText/);
   assert.match(walkAudioSrc, /nativeBridge\.startRecording/);
-  assert.match(voiceSheetsSrc, /setWalkBackgroundKeepAlive\(true,/);
+  assert.match(voiceSheetsSrc, /(?:setWalkBackgroundKeepAlive|syncNativeWalkKeepAlive)\(true,/);
   assert.match(voiceSheetsSrc, /setWalkBackgroundKeepAlive\(false, false, false\)/);
   assert.match(voiceSheetsSrc, /后台常驻/);
   assert.match(controllerSrc, /__dshWalkKeepAliveActive/);

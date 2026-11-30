@@ -2405,6 +2405,12 @@ export function initHubController() {
     const nextSessions = getNormalizedSessions();
     renderProjectStrip(nextSessions);
     renderSessionList(nextSessions);
+    // Pre-warm standby `/api/voice/stream` WebSocket when entering a chat with streaming STT enabled
+    try {
+      if (window.__dshVoiceByokStt?.isStreaming?.()) {
+        window.__dshVoiceByokStt.prewarm?.();
+      }
+    } catch {}
   }
 
   function rawCloseChat() {
@@ -2412,6 +2418,7 @@ export function initHubController() {
       captureLeavingSessionReadingState(activeSessionId);
     }
     stopVoiceInput();
+    try { window.__dshVoiceByokStt?.releaseWarmMic?.(); } catch {}
     stopAssistantSpeech();
     artifactsExpandedSessionIds.clear();
     filesExpandedSessionIds.clear();
@@ -8298,6 +8305,11 @@ export function initHubController() {
     renderNewTaskForm();
     renderAttachmentStrip('newTask');
     openSheet('newTaskSheet');
+    try {
+      if (window.__dshVoiceByokStt?.isStreaming?.()) {
+        window.__dshVoiceByokStt.prewarm?.();
+      }
+    } catch {}
     if (!window.matchMedia?.('(max-width: 768px)')?.matches) {
       setTimeout(() => document.getElementById('newTaskInput')?.focus(), 100);
     }

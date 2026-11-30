@@ -4338,8 +4338,198 @@ function getWorkletBlobUrl() {
 }
 var MAX_PRE_READY_PCM_FRAMES = 80;
 var MAX_DICTATION_PRE_READY_FRAMES = 80;
+var PREWARM_WS_IDLE_TTL_MS = 45e3;
+var PREWARM_WS_PING_INTERVAL_MS = 2e4;
+var WARM_DICTATION_MIC_TTL_MS = 15e3;
 var sharedDictationCtx = null;
 var sharedDictationWorkletMap = /* @__PURE__ */ new WeakMap();
+var prewarmedWs = null;
+var prewarmedWsUrl = "";
+var prewarmedWsIdleTimer = null;
+var prewarmedWsPingTimer = null;
+var warmDictationStream = null;
+var warmDictationReleaseTimer = null;
+var warmDictationReleaseHook = null;
+var streamLifecycleBound = false;
+function buildVoiceStreamWsUrl(authToken) {
+	const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+	const tok = encodeURIComponent(String(authToken || "").trim());
+	return `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
+}
+function clearPrewarmWsTimers() {
+	if (prewarmedWsIdleTimer) {
+		clearTimeout(prewarmedWsIdleTimer);
+		prewarmedWsIdleTimer = null;
+	}
+	if (prewarmedWsPingTimer) {
+		clearInterval(prewarmedWsPingTimer);
+		prewarmedWsPingTimer = null;
+	}
+}
+function closePrewarmedVoiceStreamSocket() {
+	clearPrewarmWsTimers();
+	const ws = prewarmedWs;
+	prewarmedWs = null;
+	prewarmedWsUrl = "";
+	if (ws) try {
+		ws.onopen = null;
+		ws.onmessage = null;
+		ws.onerror = null;
+		ws.onclose = null;
+		if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(1e3, "prewarm_close");
+	} catch {}
+}
+function releaseWarmDictationMic() {
+	if (warmDictationReleaseTimer) {
+		clearTimeout(warmDictationReleaseTimer);
+		warmDictationReleaseTimer = null;
+	}
+	const stream = warmDictationStream;
+	warmDictationStream = null;
+	const hook = warmDictationReleaseHook;
+	warmDictationReleaseHook = null;
+	if (stream) for (const t of stream.getTracks()) try {
+		t.onended = null;
+		t.stop();
+	} catch {}
+	if (hook) try {
+		hook();
+	} catch {}
+}
+function ensureStreamLifecycleListeners() {
+	if (streamLifecycleBound || typeof document === "undefined" || typeof window === "undefined") return;
+	streamLifecycleBound = true;
+	document.addEventListener("visibilitychange", () => {
+		if (document.visibilityState === "hidden") {
+			releaseWarmDictationMic();
+			closePrewarmedVoiceStreamSocket();
+		}
+	});
+	window.addEventListener("pagehide", () => {
+		releaseWarmDictationMic();
+		closePrewarmedVoiceStreamSocket();
+	});
+}
+function prewarmVoiceStreamSocket(authToken) {
+	if (typeof window === "undefined" || typeof WebSocket === "undefined") return;
+	if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+	ensureStreamLifecycleListeners();
+	const wsUrl = buildVoiceStreamWsUrl(authToken);
+	if (prewarmedWs && prewarmedWsUrl === wsUrl && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)) {
+		if (prewarmedWsIdleTimer) clearTimeout(prewarmedWsIdleTimer);
+		prewarmedWsIdleTimer = setTimeout(() => closePrewarmedVoiceStreamSocket(), PREWARM_WS_IDLE_TTL_MS);
+		return;
+	}
+	closePrewarmedVoiceStreamSocket();
+	let ws;
+	try {
+		ws = new WebSocket(wsUrl);
+	} catch {
+		return;
+	}
+	ws.binaryType = "arraybuffer";
+	prewarmedWs = ws;
+	prewarmedWsUrl = wsUrl;
+	ws.onopen = () => {
+		if (prewarmedWs !== ws) return;
+		if (prewarmedWsPingTimer) clearInterval(prewarmedWsPingTimer);
+		prewarmedWsPingTimer = setInterval(() => {
+			if (prewarmedWs !== ws || ws.readyState !== WebSocket.OPEN) {
+				clearPrewarmWsTimers();
+				return;
+			}
+			try {
+				ws.send(JSON.stringify({ type: "ping" }));
+			} catch {}
+		}, PREWARM_WS_PING_INTERVAL_MS);
+	};
+	ws.onerror = () => {
+		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
+	};
+	ws.onclose = () => {
+		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
+	};
+	prewarmedWsIdleTimer = setTimeout(() => {
+		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
+	}, PREWARM_WS_IDLE_TTL_MS);
+}
+function takePrewarmedVoiceStreamSocket(wsUrl) {
+	ensureStreamLifecycleListeners();
+	if (prewarmedWs && prewarmedWsUrl === wsUrl && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)) {
+		const ws = prewarmedWs;
+		prewarmedWs = null;
+		prewarmedWsUrl = "";
+		clearPrewarmWsTimers();
+		ws.onopen = null;
+		ws.onmessage = null;
+		ws.onerror = null;
+		ws.onclose = null;
+		ws.binaryType = "arraybuffer";
+		return {
+			ws,
+			reused: true
+		};
+	}
+	closePrewarmedVoiceStreamSocket();
+	const ws = new WebSocket(wsUrl);
+	ws.binaryType = "arraybuffer";
+	return {
+		ws,
+		reused: false
+	};
+}
+function takeWarmDictationMic() {
+	if (warmDictationReleaseTimer) {
+		clearTimeout(warmDictationReleaseTimer);
+		warmDictationReleaseTimer = null;
+	}
+	const stream = warmDictationStream;
+	warmDictationStream = null;
+	warmDictationReleaseHook = null;
+	if (!stream) return null;
+	const tracks = stream.getAudioTracks();
+	if (tracks.length === 0 || tracks.every((t) => t.readyState !== "live")) {
+		for (const t of stream.getTracks()) try {
+			t.onended = null;
+			t.stop();
+		} catch {}
+		return null;
+	}
+	for (const t of tracks) try {
+		t.onended = null;
+		t.enabled = true;
+	} catch {}
+	return stream;
+}
+function stashWarmDictationMic(stream, onRelease) {
+	if (!stream) return;
+	const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+	const liveTracks = stream.getAudioTracks().filter((t) => t.readyState === "live");
+	if (isHidden || liveTracks.length === 0) {
+		for (const t of stream.getTracks()) try {
+			t.onended = null;
+			t.stop();
+		} catch {}
+		if (onRelease) try {
+			onRelease();
+		} catch {}
+		return;
+	}
+	if (warmDictationStream && warmDictationStream !== stream) releaseWarmDictationMic();
+	ensureStreamLifecycleListeners();
+	for (const t of liveTracks) try {
+		t.enabled = false;
+		t.onended = () => {
+			if (warmDictationStream === stream) releaseWarmDictationMic();
+		};
+	} catch {}
+	warmDictationStream = stream;
+	warmDictationReleaseHook = onRelease || null;
+	if (warmDictationReleaseTimer) clearTimeout(warmDictationReleaseTimer);
+	warmDictationReleaseTimer = setTimeout(() => {
+		if (warmDictationStream === stream) releaseWarmDictationMic();
+	}, WARM_DICTATION_MIC_TTL_MS);
+}
 function acquireWarmDictationContext() {
 	const Ctor = window.AudioContext || window.webkitAudioContext;
 	if (!Ctor) return null;
@@ -4713,6 +4903,7 @@ var WalkVoiceStreamClient = class {
 			this.active = false;
 			throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
 		}
+		releaseWarmDictationMic();
 		setWalkStreamAudioActive(true);
 		this.outputPlayer = new StreamAudioOutputPlayer((speaking) => {
 			this._syncSpeakingState(speaking);
@@ -4726,93 +4917,113 @@ var WalkVoiceStreamClient = class {
 		let wsMs = 0;
 		let micMs = 0;
 		let flushedEarlyFrames = 0;
-		const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-		const tok = encodeURIComponent(String(opts.authToken || "").trim());
-		const wsUrl = `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
+		const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
 		const wsReadyPromise = new Promise((resolve, reject) => {
 			let settled = false;
-			const ws = new WebSocket(wsUrl);
-			ws.binaryType = "arraybuffer";
-			this.ws = ws;
+			const startPayload = JSON.stringify({
+				type: "start",
+				voiceSessionId: opts.voiceSessionId,
+				profileId: opts.profileId || "",
+				mode: opts.mode || "auto",
+				activeHostId: opts.activeHostId || "",
+				activeSessionId: opts.activeSessionId || "",
+				focusedApproval: opts.focusedApproval || null
+			});
 			const timer = setTimeout(() => {
 				if (!settled) {
 					settled = true;
 					reject(/* @__PURE__ */ new Error("连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理"));
 				}
 			}, 15e3);
-			ws.onopen = () => {
-				ws.send(JSON.stringify({
-					type: "start",
-					voiceSessionId: opts.voiceSessionId,
-					profileId: opts.profileId || "",
-					mode: opts.mode || "auto",
-					activeHostId: opts.activeHostId || "",
-					activeSessionId: opts.activeSessionId || "",
-					focusedApproval: opts.focusedApproval || null
-				}));
-			};
-			ws.onmessage = (ev) => {
-				if (typeof ev.data !== "string") return;
-				let msg;
-				try {
-					msg = JSON.parse(ev.data);
-				} catch {
-					return;
-				}
-				if (!msg || typeof msg !== "object") return;
-				if (msg.type === "ready") {
-					this.ready = true;
-					wsMs = Math.max(0, Date.now() - startT0);
-					this.mode = msg.mode === "realtime" ? "realtime" : "pipeline";
-					if (typeof msg.epoch === "number") this.currentEpoch = msg.epoch;
-					flushedEarlyFrames += this._flushPreReadyQueue();
-					readyInfo = {
-						mode: this.mode,
-						adapter: String(msg.adapter || ""),
-						providerLabel: String(msg.providerLabel || ""),
-						model: String(msg.model || ""),
-						voice: String(msg.voice || ""),
-						connectMs: Number(msg.connectMs) || 0
-					};
-					if (!settled) {
-						settled = true;
-						clearTimeout(timer);
-						resolve();
-					}
-					return;
-				}
-				if (msg.type === "error") {
-					const errText = String(msg.message || "实时语音通道异常");
-					if (!settled && msg.fatal) {
-						settled = true;
-						clearTimeout(timer);
-						reject(new Error(errText));
+			const attachSocket = (ws, allowFreshRetry) => {
+				this.ws = ws;
+				ws.onmessage = (ev) => {
+					if (typeof ev.data !== "string") return;
+					let msg;
+					try {
+						msg = JSON.parse(ev.data);
+					} catch {
 						return;
 					}
-					this.cb.onError?.(errText, Boolean(msg.fatal));
-					if (msg.fatal) this.stop();
-					return;
-				}
-				this._handleServerEvent(msg);
-			};
-			ws.onerror = () => {
-				if (!settled) {
+					if (!msg || typeof msg !== "object") return;
+					if (msg.type === "pong") return;
+					if (msg.type === "ready") {
+						this.ready = true;
+						wsMs = Math.max(0, Date.now() - startT0);
+						this.mode = msg.mode === "realtime" ? "realtime" : "pipeline";
+						if (typeof msg.epoch === "number") this.currentEpoch = msg.epoch;
+						flushedEarlyFrames += this._flushPreReadyQueue();
+						readyInfo = {
+							mode: this.mode,
+							adapter: String(msg.adapter || ""),
+							providerLabel: String(msg.providerLabel || ""),
+							model: String(msg.model || ""),
+							voice: String(msg.voice || ""),
+							connectMs: Number(msg.connectMs) || 0
+						};
+						if (!settled) {
+							settled = true;
+							clearTimeout(timer);
+							resolve();
+						}
+						return;
+					}
+					if (msg.type === "error") {
+						const errText = String(msg.message || "实时语音通道异常");
+						if (!settled && msg.fatal) {
+							settled = true;
+							clearTimeout(timer);
+							reject(new Error(errText));
+							return;
+						}
+						this.cb.onError?.(errText, Boolean(msg.fatal));
+						if (msg.fatal) this.stop();
+						return;
+					}
+					this._handleServerEvent(msg);
+				};
+				const retryOrFail = (errMsg) => {
+					if (settled) return;
+					if (allowFreshRetry && this.active) {
+						try {
+							ws.onopen = null;
+							ws.onmessage = null;
+							ws.onerror = null;
+							ws.onclose = null;
+							ws.close();
+						} catch {}
+						const fresh = new WebSocket(wsUrl);
+						fresh.binaryType = "arraybuffer";
+						attachSocket(fresh, false);
+						return;
+					}
 					settled = true;
 					clearTimeout(timer);
-					reject(/* @__PURE__ */ new Error("无法建立实时语音 WebSocket 连接"));
-				}
+					reject(new Error(errMsg));
+				};
+				ws.onerror = () => retryOrFail("无法建立实时语音 WebSocket 连接");
+				ws.onclose = () => {
+					if (!settled) {
+						retryOrFail("实时语音连接已断开");
+						return;
+					}
+					clearTimeout(timer);
+					const wasActive = this.active;
+					this._cleanupMediaAndSocket();
+					if (wasActive) this.cb.onClose?.();
+				};
+				const sendStart = () => {
+					try {
+						ws.send(startPayload);
+					} catch {
+						retryOrFail("实时语音连接发送初始化失败");
+					}
+				};
+				if (ws.readyState === WebSocket.OPEN) sendStart();
+				else ws.onopen = sendStart;
 			};
-			ws.onclose = () => {
-				clearTimeout(timer);
-				if (!settled) {
-					settled = true;
-					reject(/* @__PURE__ */ new Error("实时语音连接已断开"));
-					return;
-				}
-				const wasActive = this.active;
-				this._cleanupMediaAndSocket();
-				if (wasActive) this.cb.onClose?.();
-			};
+			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
+			attachSocket(initialWs, reused);
 		});
 		const micReadyPromise = (async () => {
 			if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -5156,9 +5367,10 @@ var WalkVoiceStreamClient = class {
 };
 /**
 * Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
-* Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture and warm
-* AudioWorklet preparation, buffers early PCM frames while connecting (up to 8s), streams live
-* cumulative words into `onPartial` as you speak, and flushes the final punctuated sentence cleanly.
+* Reuses a pre-warmed standby `/api/voice/stream` WebSocket and a 15-second warm microphone
+* between consecutive turns (with zero earcon/chime), buffers early PCM frames while connecting
+* (up to 8s), streams live cumulative words into `onPartial`, and releases the mic immediately
+* on chat close, app background, Walk Mode, or 15s idle to preserve Hi-Fi music playback.
 */
 var WalkStreamDictationSession = class {
 	opts;
@@ -5176,6 +5388,8 @@ var WalkStreamDictationSession = class {
 	ready = false;
 	cumulativeMode = false;
 	micReadyFired = false;
+	usedWarmMic = false;
+	usedWarmWs = false;
 	readyPromise = null;
 	preReadyQueue = [];
 	preBufferedPeak = 0;
@@ -5230,7 +5444,7 @@ var WalkStreamDictationSession = class {
 			this.sentAudioFrames += 1;
 		}
 	}
-	_stopMicOnly() {
+	_stopMicOnly({ keepWarm = false } = {}) {
 		if (this.sourceNode) {
 			try {
 				this.sourceNode.disconnect();
@@ -5269,20 +5483,28 @@ var WalkStreamDictationSession = class {
 			} catch {}
 		}
 		if (this.micStream) {
-			for (const t of this.micStream.getTracks()) try {
-				t.stop();
-			} catch {}
+			const stream = this.micStream;
 			this.micStream = null;
+			if (keepWarm && this.opts.keepWarmMic !== false && !this.cancelled) stashWarmDictationMic(stream, this.opts.onWarmMicReleased || null);
+			else {
+				for (const t of stream.getTracks()) try {
+					t.onended = null;
+					t.stop();
+				} catch {}
+				try {
+					this.opts.onWarmMicReleased?.();
+				} catch {}
+			}
 		}
 	}
-	_teardownAll() {
+	_teardownAll({ keepWarm = false } = {}) {
 		this.active = false;
 		this.ready = false;
 		if (this.finishSettleTimer) {
 			clearTimeout(this.finishSettleTimer);
 			this.finishSettleTimer = null;
 		}
-		this._stopMicOnly();
+		this._stopMicOnly({ keepWarm });
 		this.preReadyQueue = [];
 		setWalkStreamAudioActive(false);
 		if (this.ws) {
@@ -5307,6 +5529,8 @@ var WalkStreamDictationSession = class {
 		this.wsReadyAt = 0;
 		this.firstPartialAt = 0;
 		this.micReadyFired = false;
+		this.usedWarmMic = false;
+		this.usedWarmWs = false;
 		this.cumulativeMode = false;
 		this.committedParts = [];
 		this.livePartial = "";
@@ -5319,14 +5543,15 @@ var WalkStreamDictationSession = class {
 		const warmCtx = acquireWarmDictationContext();
 		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
 		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
-		const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-		const tok = encodeURIComponent(String(this.opts.authToken || "").trim());
-		const wsUrl = `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
+		const wsUrl = buildVoiceStreamWsUrl(this.opts.authToken);
+		const startPayload = JSON.stringify({
+			type: "start",
+			mode: "stt_only",
+			profileId: this.opts.profileId || "",
+			sttOverride: this.opts.sttOverride || null
+		});
 		this.readyPromise = new Promise((resolve, reject) => {
 			let settled = false;
-			const ws = new WebSocket(wsUrl);
-			ws.binaryType = "arraybuffer";
-			this.ws = ws;
 			const timer = setTimeout(() => {
 				if (!settled) {
 					settled = true;
@@ -5334,145 +5559,182 @@ var WalkStreamDictationSession = class {
 					reject(new Error(this.lastError));
 				}
 			}, 12e3);
-			ws.onopen = () => {
-				ws.send(JSON.stringify({
-					type: "start",
-					mode: "stt_only",
-					profileId: this.opts.profileId || "",
-					sttOverride: this.opts.sttOverride || null
-				}));
-			};
-			ws.onmessage = (ev) => {
-				if (typeof ev.data !== "string") return;
-				let msg;
-				try {
-					msg = JSON.parse(ev.data);
-				} catch {
-					return;
-				}
-				if (!msg || typeof msg !== "object") return;
-				if (msg.type === "ready") {
-					this.ready = true;
-					this.cumulativeMode = Boolean(msg.cumulative);
-					this.wsReadyAt = Date.now();
-					this._flushPreReady();
-					if (!settled) {
-						settled = true;
-						clearTimeout(timer);
-						resolve();
+			const attachSocket = (ws, allowFreshRetry) => {
+				this.ws = ws;
+				ws.onmessage = (ev) => {
+					if (typeof ev.data !== "string") return;
+					let msg;
+					try {
+						msg = JSON.parse(ev.data);
+					} catch {
+						return;
 					}
-					return;
-				}
-				if (msg.type === "transcript_partial") {
-					const t = String(msg.text || "").trim();
-					if (t) {
-						this.livePartial = t;
-						this._emitLive();
-					}
-					return;
-				}
-				if (msg.type === "transcript_final") {
-					const t = String(msg.text || "").trim();
-					if (t) {
-						if (this.cumulativeMode) this.livePartial = t;
-						else {
-							if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
-							this.livePartial = "";
+					if (!msg || typeof msg !== "object") return;
+					if (msg.type === "pong") return;
+					if (msg.type === "ready") {
+						this.ready = true;
+						this.cumulativeMode = Boolean(msg.cumulative);
+						this.wsReadyAt = Date.now();
+						this._flushPreReady();
+						if (!settled) {
+							settled = true;
+							clearTimeout(timer);
+							resolve();
 						}
-						this._emitLive();
+						return;
 					}
-					if (this.stopped && this.finishResolver) {
-						if (this.finishSettleTimer) clearTimeout(this.finishSettleTimer);
-						this.finishSettleTimer = setTimeout(() => {
-							this.finishSettleTimer = null;
+					if (msg.type === "transcript_partial") {
+						const t = String(msg.text || "").trim();
+						if (t) {
+							this.livePartial = t;
+							this._emitLive();
+						}
+						return;
+					}
+					if (msg.type === "transcript_final") {
+						const t = String(msg.text || "").trim();
+						if (t) {
+							if (this.cumulativeMode) this.livePartial = t;
+							else {
+								if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
+								this.livePartial = "";
+							}
+							this._emitLive();
+						}
+						if (this.stopped && this.finishResolver) {
+							if (this.finishSettleTimer) clearTimeout(this.finishSettleTimer);
+							this.finishSettleTimer = setTimeout(() => {
+								this.finishSettleTimer = null;
+								const r = this.finishResolver;
+								this.finishResolver = null;
+								r?.();
+							}, 160);
+						}
+						return;
+					}
+					if (msg.type === "stt_done") {
+						const full = String(msg.text || "").trim();
+						if (full) this.sttDoneFullText = full;
+						if (this.finishResolver) {
+							if (this.finishSettleTimer) {
+								clearTimeout(this.finishSettleTimer);
+								this.finishSettleTimer = null;
+							}
 							const r = this.finishResolver;
 							this.finishResolver = null;
-							r?.();
-						}, 160);
-					}
-					return;
-				}
-				if (msg.type === "stt_done") {
-					const full = String(msg.text || "").trim();
-					if (full) this.sttDoneFullText = full;
-					if (this.finishResolver) {
-						if (this.finishSettleTimer) {
-							clearTimeout(this.finishSettleTimer);
-							this.finishSettleTimer = null;
+							r();
 						}
-						const r = this.finishResolver;
-						this.finishResolver = null;
-						r();
+						return;
 					}
-					return;
-				}
-				if (msg.type === "error") {
-					const errText = String(msg.message || "实时听写连接异常");
-					this.lastError = errText;
-					this.opts.onError?.(errText);
-					if (!settled && msg.fatal) {
-						settled = true;
-						clearTimeout(timer);
-						reject(new Error(errText));
-					} else if (msg.fatal && this.finishResolver) {
-						const r = this.finishResolver;
-						this.finishResolver = null;
-						r();
+					if (msg.type === "error") {
+						const errText = String(msg.message || "实时听写连接异常");
+						this.lastError = errText;
+						this.opts.onError?.(errText);
+						if (!settled && msg.fatal) {
+							settled = true;
+							clearTimeout(timer);
+							reject(new Error(errText));
+						} else if (msg.fatal && this.finishResolver) {
+							const r = this.finishResolver;
+							this.finishResolver = null;
+							r();
+						}
 					}
-				}
-			};
-			ws.onerror = () => {
-				if (!settled) {
+				};
+				const retryOrFail = (errMsg) => {
+					if (settled) return;
+					if (allowFreshRetry && this.active && !this.cancelled) {
+						this.usedWarmWs = false;
+						try {
+							ws.onopen = null;
+							ws.onmessage = null;
+							ws.onerror = null;
+							ws.onclose = null;
+							ws.close();
+						} catch {}
+						const fresh = new WebSocket(wsUrl);
+						fresh.binaryType = "arraybuffer";
+						attachSocket(fresh, false);
+						return;
+					}
 					settled = true;
 					clearTimeout(timer);
-					this.lastError = "无法建立实时语音听写连接";
+					this.lastError = this.lastError || errMsg;
 					reject(new Error(this.lastError));
-				}
+				};
+				ws.onerror = () => retryOrFail("无法建立实时语音听写连接");
+				ws.onclose = () => {
+					if (!settled) {
+						retryOrFail("实时听写连接已断开");
+						return;
+					}
+					clearTimeout(timer);
+					if (this.finishResolver) {
+						const r = this.finishResolver;
+						this.finishResolver = null;
+						r();
+					}
+				};
+				const sendStart = () => {
+					try {
+						ws.send(startPayload);
+					} catch {
+						retryOrFail("实时听写连接发送初始化失败");
+					}
+				};
+				if (ws.readyState === WebSocket.OPEN) sendStart();
+				else ws.onopen = sendStart;
 			};
-			ws.onclose = () => {
-				clearTimeout(timer);
-				if (!settled) {
-					settled = true;
-					this.lastError = this.lastError || "实时听写连接已断开";
-					reject(new Error(this.lastError));
-					return;
-				}
-				if (this.finishResolver) {
-					const r = this.finishResolver;
-					this.finishResolver = null;
-					r();
-				}
-			};
+			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
+			this.usedWarmWs = reused;
+			attachSocket(initialWs, reused);
 		});
 		this.readyPromise.catch(() => {});
-		if (this.opts.beforeMicStart) try {
-			await this.opts.beforeMicStart();
-		} catch {}
+		let stream = null;
+		if (this.opts.beforeMicStart) {
+			releaseWarmDictationMic();
+			try {
+				await this.opts.beforeMicStart();
+			} catch {}
+		} else {
+			stream = takeWarmDictationMic();
+			if (stream) {
+				this.usedWarmMic = true;
+				this.micOpenedAt = Date.now();
+			}
+		}
 		if (this.cancelled || this.stopped) {
-			this._teardownAll();
+			if (stream) stream.getTracks().forEach((t) => {
+				try {
+					t.stop();
+				} catch {}
+			});
+			this._teardownAll({ keepWarm: false });
 			return;
 		}
-		const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-			channelCount: 1,
-			echoCancellation: false,
-			noiseSuppression: true,
-			autoGainControl: true
-		} });
-		this.micOpenedAt = Date.now();
+		if (!stream) {
+			stream = await navigator.mediaDevices.getUserMedia({ audio: {
+				channelCount: 1,
+				echoCancellation: false,
+				noiseSuppression: true,
+				autoGainControl: true
+			} });
+			this.micOpenedAt = Date.now();
+		}
 		if (this.cancelled || this.stopped) {
 			stream.getTracks().forEach((t) => {
 				try {
 					t.stop();
 				} catch {}
 			});
-			this._teardownAll();
+			this._teardownAll({ keepWarm: false });
 			return;
 		}
 		this.micStream = stream;
 		await resumeWarmP;
 		let workletLoaded = await workletReadyP;
 		if (this.cancelled || this.stopped) {
-			this._teardownAll();
+			this._teardownAll({ keepWarm: false });
 			return;
 		}
 		let ctx = warmCtx;
@@ -5481,7 +5743,7 @@ var WalkStreamDictationSession = class {
 		if (!ctx || ctxState === "closed" || ctxState === "interrupted") {
 			const Ctor = window.AudioContext || window.webkitAudioContext;
 			if (!Ctor) {
-				this._teardownAll();
+				this._teardownAll({ keepWarm: false });
 				throw new Error("浏览器不支持 Web Audio");
 			}
 			ctx = new Ctor();
@@ -5491,7 +5753,7 @@ var WalkStreamDictationSession = class {
 		}
 		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
 		if (this.cancelled || this.stopped) {
-			this._teardownAll();
+			this._teardownAll({ keepWarm: false });
 			return;
 		}
 		this.inputCtx = ctx;
@@ -5548,11 +5810,11 @@ var WalkStreamDictationSession = class {
 			this.finishResolver = null;
 			r();
 		}
-		this._teardownAll();
+		this._teardownAll({ keepWarm: false });
 	}
 	async stopAndTranscribe({ tailGraceMs = 180 } = {}) {
 		if (this.cancelled) {
-			this._teardownAll();
+			this._teardownAll({ keepWarm: false });
 			return {
 				ok: true,
 				text: "",
@@ -5571,7 +5833,7 @@ var WalkStreamDictationSession = class {
 		const stopT0 = Date.now();
 		if (tailGraceMs > 0) await new Promise((resolve) => setTimeout(resolve, tailGraceMs));
 		if (this.cancelled) {
-			this._teardownAll();
+			this._teardownAll({ keepWarm: false });
 			return {
 				ok: true,
 				text: "",
@@ -5580,7 +5842,7 @@ var WalkStreamDictationSession = class {
 				streaming: true
 			};
 		}
-		this._stopMicOnly();
+		this._stopMicOnly({ keepWarm: true });
 		if (!this.ready && this.readyPromise) await Promise.race([this.readyPromise.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2500))]);
 		this._flushPreReady();
 		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready && this.sentAudioFrames > 0) await new Promise((resolve) => {
@@ -5608,9 +5870,10 @@ var WalkStreamDictationSession = class {
 		const wsMs = this.wsReadyAt > 0 ? Math.max(0, this.wsReadyAt - this.startedAt) : -1;
 		const firstPartialMs = this.firstPartialAt > 0 ? Math.max(0, this.firstPartialAt - this.startedAt) : -1;
 		try {
-			this.opts.onDiag?.("dictation_metrics", `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`);
+			this.opts.onDiag?.("dictation_metrics", `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} warmMic=${this.usedWarmMic ? 1 : 0} warmWs=${this.usedWarmWs ? 1 : 0} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`);
 		} catch {}
-		this._teardownAll();
+		this._teardownAll({ keepWarm: true });
+		if (!this.cancelled && (typeof document === "undefined" || document.visibilityState !== "hidden")) prewarmVoiceStreamSocket(this.opts.authToken);
 		if (!finalText && err) return {
 			ok: false,
 			error: err,
@@ -9449,6 +9712,7 @@ function VoiceCopilotSheets() {
 			if (String(ev?.detail?.tab || "") === "ai") {
 				aiTabActiveRef.current = true;
 				userPausedHandsFreeRef.current = false;
+				releaseWarmDictationMic();
 				playerRef.current?.unlockAudio();
 				setAiTabActive(true);
 				setWalkOpen(true);
@@ -9773,6 +10037,14 @@ function VoiceCopilotSheets() {
 				if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
 				return isChatSttStreamingModel(st);
 			},
+			prewarm: () => {
+				const st = resolveChatSttStageOverride();
+				if (!st || !isChatSttStreamingModel(st)) return;
+				prewarmVoiceStreamSocket(getVoiceAuthToken());
+			},
+			releaseWarmMic: () => {
+				releaseWarmDictationMic();
+			},
 			getProviderLabel: () => {
 				const st = resolveChatSttStageOverride();
 				if (!st) return "";
@@ -9787,14 +10059,20 @@ function VoiceCopilotSheets() {
 				if (Boolean(stageOverride && isChatSttStreamingModel(stageOverride) && (typeof document === "undefined" || document.visibilityState !== "hidden")) && stageOverride) {
 					const cfg = configRef.current;
 					const needsNativeKeepAliveRelease = isNativeIosShell() && Boolean(walkOpenRef.current || lastKeepAliveSigRef.current);
-					const restoreAmbientAndKeepAlive = () => {
+					const keepWarmMicAfterTurn = !walkOpenRef.current;
+					const restoreAmbient = () => {
 						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+					};
+					const restoreAmbientAndKeepAlive = (deferredAmbient = false) => {
+						if (!deferredAmbient) restoreAmbient();
 						if (walkOpenRef.current && walkPhaseRef.current === "idle" && isNativeIosShell()) syncNativeWalkKeepAlive(true, "chat_stt_done", { force: true });
 					};
 					const streamSess = new WalkStreamDictationSession({
 						authToken: getVoiceAuthToken(),
 						profileId: cfg?.activeProfile?.id || "",
 						sttOverride: stageOverride,
+						keepWarmMic: keepWarmMicAfterTurn,
+						onWarmMicReleased: restoreAmbient,
 						beforeMicStart: needsNativeKeepAliveRelease ? async () => {
 							await syncNativeWalkKeepAlive(false, "chat_stt_start");
 						} : void 0,
@@ -9811,11 +10089,11 @@ function VoiceCopilotSheets() {
 						},
 						cancel: () => {
 							streamSess.cancel();
-							restoreAmbientAndKeepAlive();
+							restoreAmbientAndKeepAlive(false);
 						},
 						stopAndTranscribe: async ({ tailGraceMs = 180 } = {}) => {
 							const res = await streamSess.stopAndTranscribe({ tailGraceMs });
-							restoreAmbientAndKeepAlive();
+							restoreAmbientAndKeepAlive(keepWarmMicAfterTurn);
 							return res;
 						}
 					};
@@ -9983,6 +10261,8 @@ function VoiceCopilotSheets() {
 			playerRef.current?.stop();
 			streamClientRef.current?.stop();
 			bargeInMonitorRef.current?.stop();
+			releaseWarmDictationMic();
+			closePrewarmedVoiceStreamSocket();
 			recorderRef.current?.stop();
 			setWalkBackgroundKeepAlive(false, false, false);
 			wakeRef.current?.disable();
@@ -15836,6 +16116,10 @@ function setWechatVoiceMode(enabled, persist = true, focusText = false) {
 	}
 	if (!wechatVoiceMode && (holdActive || holdStopping)) cancelHoldVoice();
 	if (wechatVoiceMode && voiceSessionActive && !holdActive) stopVoiceInput();
+	if (wechatVoiceMode) try {
+		const win = typeof window !== "undefined" ? window : null;
+		if (win?.__dshVoiceByokStt?.isStreaming?.()) win.__dshVoiceByokStt.prewarm?.();
+	} catch {}
 	if (typeof document !== "undefined" && document) {
 		const card = document.getElementById("composerUnifiedCard");
 		if (card && card.classList) card.classList.toggle("wechat-voice-mode", wechatVoiceMode);
@@ -23396,10 +23680,16 @@ function initHubController() {
 		const nextSessions = getNormalizedSessions();
 		renderProjectStrip(nextSessions);
 		renderSessionList(nextSessions);
+		try {
+			if (window.__dshVoiceByokStt?.isStreaming?.()) window.__dshVoiceByokStt.prewarm?.();
+		} catch {}
 	}
 	function rawCloseChat() {
 		if (activeSessionId) captureLeavingSessionReadingState(activeSessionId);
 		stopVoiceInput();
+		try {
+			window.__dshVoiceByokStt?.releaseWarmMic?.();
+		} catch {}
 		stopAssistantSpeech();
 		artifactsExpandedSessionIds.clear();
 		filesExpandedSessionIds.clear();
@@ -28085,6 +28375,9 @@ function initHubController() {
 		renderNewTaskForm();
 		renderAttachmentStrip("newTask");
 		openSheet("newTaskSheet");
+		try {
+			if (window.__dshVoiceByokStt?.isStreaming?.()) window.__dshVoiceByokStt.prewarm?.();
+		} catch {}
 		if (!window.matchMedia?.("(max-width: 768px)")?.matches) setTimeout(() => document.getElementById("newTaskInput")?.focus(), 100);
 	}
 	function renderNewTaskForm() {

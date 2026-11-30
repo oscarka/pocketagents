@@ -1055,7 +1055,7 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
       online: Boolean(h.online),
       runningCount: Number(h.runningCount) || 0,
       taskCount: Number(h.taskCount) || 0,
-      workspaces: Array.isArray(h.bridgeState?.workspaces) ? h.bridgeState.workspaces.slice(0, 8) : [],
+      workspaces: Array.isArray(h.bridgeState?.workspaces) ? h.bridgeState.workspaces.slice(0, 60) : [],
     })),
     pendingApprovals,
     tasks: tasks.slice(0, 12),
@@ -1204,13 +1204,17 @@ function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = null) {
     `4. 高危审批策略当前为 ${l2Policy === 'pin' ? '「念出随机 3 位确认码放行」' : '「仅允许在手机屏幕点按确认」'}；若用户想批准风险标记为 L2 的审批，你仍然输出 action.type="approve" 与对应 code，后端安全闸门会自动生成 3 位确认码拦截，绝不要在 spokenReply 中声称“已直接放行高危操作”。`,
     '5. 如果用户问进度、汇总、某任务结论，使用 type="query_status" 或 "inspect_session"，把关键结论用自然口语念出来；若有待审批，按 1号、2号 简短念出要点和选项。',
     '6. 如果用户追问当前待审批「到底要干嘛 / 具体改了哪 / 原命令是什么 / 有没有风险」，使用 type="inspect_session" 或 "none"，严格对照 pendingApprovals 里的 fullCommand、riskLevel 和 riskReason 用大白话如实解释，绝不隐瞒或淡化删除、强制覆盖、管理员权限或远程部署。',
+    '7. 如果用户要新建任务、新建对话或在新/旧项目目录里启动任务，必须把 action.type 设为 "create_task"（填入尽可能提取到的 hostId、cwd、prompt、harness），由后端走多轮确认与真实下发流程；严禁在 action.type="none" 时口头声称「已新建 / 已创建 / 已建立 / 已启动 / 已发给电脑」。',
     '',
     '当前实时电脑与任务上下文：',
     JSON.stringify({
       activeHostId: ctx.activeHostId,
       activeSessionId: ctx.activeSessionId,
       focusedApproval: focusedApproval || null,
-      hosts: ctx.hosts,
+      hosts: (ctx.hosts || []).map(h => ({
+        ...h,
+        workspaces: Array.isArray(h.workspaces) ? h.workspaces.slice(0, 15) : [],
+      })),
       pendingApprovals: ctx.pendingApprovals,
       tasks: ctx.tasks,
     }),
@@ -1471,6 +1475,27 @@ export class VoiceCopilotEngine {
       }
     }
     const outcome = dryRun ? null : this.hub.queueCommand(res.hostId, res.payload)
+    if (!dryRun && !outcome?.ok) {
+      const failMsg = `新建任务下发失败（${outcome?.error || '目标电脑暂未连接'}），实际并没有创建，请检查电脑是否在线后重试。`
+      return {
+        ok: false,
+        error: failMsg,
+        spokenReply: failMsg,
+        spokenChunks: splitIntoProgressiveTtsChunks(failMsg),
+        draftCard: null,
+        action: { type: 'create_task', hostId: res.hostId, ...res.payload },
+        execution: {
+          executed: false,
+          failed: true,
+          error: outcome?.error || 'queue_failed',
+          dryRun: false,
+          type: 'create_task',
+          hostId: res.hostId,
+          commandPayload: res.payload,
+          outcome,
+        },
+      }
+    }
     return {
       ok: true,
       spokenReply: res.spokenReply,
@@ -2641,18 +2666,23 @@ export class VoiceCopilotEngine {
         if (dRes.handled) {
           if (dRes.commit) {
             const outcome = this.hub.queueCommand(dRes.hostId, dRes.payload)
+            const okQueued = Boolean(outcome?.ok)
+            const finalReply = okQueued
+              ? dRes.spokenReply
+              : `新建任务下发失败（${outcome?.error || '目标电脑暂未连接'}），实际并没有创建，请检查电脑是否在线后重试。`
             return {
               ok: true,
-              fastPath: 'draft_commit',
+              fastPath: okQueued ? 'draft_commit' : 'draft_commit_failed',
               provider: 'voice_harness',
               model: 'deterministic-0ms',
               latencyMs: this.now() - t0,
               userText,
-              spokenReply: dRes.spokenReply,
-              spokenChunks: splitIntoProgressiveTtsChunks(dRes.spokenReply),
+              spokenReply: finalReply,
+              spokenChunks: splitIntoProgressiveTtsChunks(finalReply),
               action: { type: 'create_task', hostId: dRes.hostId, ...dRes.payload },
               execution: {
-                executed: Boolean(outcome?.ok),
+                executed: okQueued,
+                ...(okQueued ? {} : { failed: true, error: outcome?.error || 'queue_failed' }),
                 dryRun: false,
                 type: 'create_task',
                 hostId: dRes.hostId,
@@ -2738,7 +2768,27 @@ export class VoiceCopilotEngine {
       }
     }
 
-    const action = parsed?.action && typeof parsed.action === 'object' ? parsed.action : { type: 'none' }
+    const ACTION_TYPE_ALIASES = {
+      new_session: 'create_task',
+      new_task: 'create_task',
+      create_session: 'create_task',
+      start_task: 'create_task',
+      start_session: 'create_task',
+      open_task: 'create_task',
+      prompt: 'send_prompt',
+      reply: 'send_prompt',
+      follow_up: 'send_prompt',
+      followup: 'send_prompt',
+      deny: 'reject',
+      stop: 'stop_session',
+      cancel_session: 'stop_session',
+    }
+    const rawAction = parsed?.action && typeof parsed.action === 'object' ? parsed.action : { type: 'none' }
+    const rawActionType = String(rawAction.type || 'none').trim().toLowerCase()
+    const action = {
+      ...rawAction,
+      type: ACTION_TYPE_ALIASES[rawActionType] || rawActionType || 'none',
+    }
 
     // Harness Guardrail: NEVER let the LLM blind-create a task without host + workspace (existing or new) confirmation!
     if (!skipTaskConfirm && !dryRun && action.type === 'create_task') {
@@ -2787,19 +2837,36 @@ export class VoiceCopilotEngine {
       }
     }
 
-    // Hard anti-false-claim guard: NEVER let the LLM claim "已放行/已执行/已拒绝" when execution.executed is false!
+    // Hard universal anti-false-claim guard: NEVER let the LLM claim a task was created / sent / stopped / approved
+    // when execution.executed is false (whether due to hallucinated `action.type='none'` or failed `queueCommand`)!
     if (
       !execution.executed
       && !execution.dryRun
       && !execution.requiresPin
       && !execution.blockedByPolicy
       && !execution.overrideReply
-      && (!action?.type || action.type === 'none')
-      && ctx.pendingApprovals.length > 0
     ) {
-      if (/(?:已|已经)(?:为你|帮你)?(?:放行|批准|同意|允许|执行|拒绝|驳回|提交)/.test(spokenReply)) {
+      if (execution.outcome && execution.outcome.ok === false) {
+        spokenReply = `指令下发失败（${execution.outcome.error || '目标电脑暂未连接'}），刚才的操作实际没有执行。`
+        execution.failed = true
+      } else if (
+        (!action?.type || action.type === 'none')
+        && ctx.pendingApprovals.length > 0
+        && /(?:已|已经)(?:为你|帮你|给你|为您)?(?:放行|批准|同意|允许|执行|拒绝|驳回|提交)/.test(spokenReply)
+      ) {
         spokenReply = '我刚才没完全确认你的意思，这条待审批目前还没执行。确认放行请说可以，不需要请说拒绝。'
         shouldReopenFocusMic = true
+        execution.falseClaimBlocked = true
+      } else {
+        const FALSE_MUTATION_CLAIM_RE = /(?<![没未不])(?:已|已经|这就)(?:为你|帮你|给你|为您)?(?:在[^，。！？!?]{0,24})?(?:新建|创建|建立|建好|开好|启动|发起|下发|发送|发给|停止|中断|重命名|改名|置顶|取消置顶|切换模型|删除)|(?<![没未不])(?:为你|帮你|给你|为您)(?:在[^，。！？!?]{0,24})?(?:新建了|创建了|建立了|建好了|开好了|启动了|发起了|发送了|发给了|停止了|重命名了|置顶了|删除了)/
+        if (FALSE_MUTATION_CLAIM_RE.test(spokenReply)) {
+          const isCreateClaim = /(?:新建|创建|建立|建好|开好)/.test(spokenReply)
+          spokenReply = isCreateClaim
+            ? '抱歉，刚才只是口头回复，系统实际还没有向电脑下发新建任务。请直接说「在某某电脑的某某项目新建任务，内容是……」，我核对完就会真正发给电脑创建。'
+            : '抱歉，刚才只是口头回复，系统实际还没有向电脑下发执行指令。你可以再明确说一遍要操作哪台电脑和具体指令。'
+          shouldReopenFocusMic = true
+          execution.falseClaimBlocked = true
+        }
       }
     }
 

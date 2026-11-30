@@ -302,19 +302,77 @@ export function extractNewWorkspaceRequest(utter = '') {
   return null
 }
 
+function normalizeSpokenWorkspaceKey(str = '') {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[零〇]/g, '0')
+    .replace(/[幺一]/g, '1')
+    .replace(/[二两]/g, '2')
+    .replace(/三/g, '3')
+    .replace(/四/g, '4')
+    .replace(/五/g, '5')
+    .replace(/六/g, '6')
+    .replace(/七/g, '7')
+    .replace(/八/g, '8')
+    .replace(/九/g, '9')
+    .replace(/[\s_\-/\\·.,，。！？!?「」『』“”"'‘’（）()]+/g, '')
+}
+
+function boundedEditDistance(a = '', b = '', maxDist = 1) {
+  if (a === b) return 0
+  const m = a.length
+  const n = b.length
+  if (Math.abs(m - n) > maxDist) return maxDist + 1
+  let prev = new Array(n + 1)
+  let curr = new Array(n + 1)
+  for (let j = 0; j <= n; j += 1) prev[j] = j
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i
+    let rowMin = curr[0]
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+      if (curr[j] < rowMin) rowMin = curr[j]
+    }
+    if (rowMin > maxDist) return maxDist + 1
+    const tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  return prev[n]
+}
+
 export function matchExistingWorkspaceInText(utter = '', hostWorkspaces = [], presentedWorkspaces = []) {
   const text = String(utter || '').trim()
   const lower = text.toLowerCase()
   if (!lower) return null
 
-  const pool = Array.isArray(presentedWorkspaces) && presentedWorkspaces.length > 0
-    ? presentedWorkspaces
-    : (Array.isArray(hostWorkspaces) ? hostWorkspaces : []).map(cwd => ({
-        cwd: String(cwd || ''),
-        label: basename(String(cwd || '')) || String(cwd || ''),
-      }))
+  // Always search the deduplicated union of presentedWorkspaces + ALL hostWorkspaces
+  // so folders outside the top-4 read-aloud list (e.g. #12 `CC1129`) are still matched!
+  const seenCwd = new Set()
+  const pool = []
+  for (const item of Array.isArray(presentedWorkspaces) ? presentedWorkspaces : []) {
+    const cwd = String(item?.cwd || '').trim()
+    if (!cwd || seenCwd.has(cwd)) continue
+    seenCwd.add(cwd)
+    pool.push({
+      cwd,
+      label: String(item?.label || basename(cwd) || cwd),
+    })
+  }
+  for (const rawCwd of Array.isArray(hostWorkspaces) ? hostWorkspaces : []) {
+    const cwd = String(rawCwd || '').trim()
+    if (!cwd || seenCwd.has(cwd)) continue
+    seenCwd.add(cwd)
+    pool.push({
+      cwd,
+      label: basename(cwd) || cwd,
+    })
+  }
 
-  // 1. Direct match by folder basename or alias
+  const spokenKey = normalizeSpokenWorkspaceKey(text)
+
+  // 1. Direct match by folder basename, spoken-digit/compact key, or common alias
   let best = null
   let bestLen = 0
   for (const item of pool) {
@@ -325,6 +383,13 @@ export function matchExistingWorkspaceInText(utter = '', hostWorkspaces = [], pr
     if (lower.includes(lLower) && lLower.length > bestLen) {
       best = { cwd, label }
       bestLen = lLower.length
+      continue
+    }
+    const lKey = normalizeSpokenWorkspaceKey(label)
+    const minCompactLen = /^\d+$/.test(lKey) ? 3 : 2
+    if (lKey.length >= minCompactLen && spokenKey.includes(lKey) && lKey.length > bestLen) {
+      best = { cwd, label }
+      bestLen = lKey.length
       continue
     }
     // Common short aliases: pocketagents -> deepseekharness-remote
@@ -338,7 +403,42 @@ export function matchExistingWorkspaceInText(utter = '', hostWorkspaces = [], pr
   }
   if (best) return best
 
-  // 2. Ordinal match from presented workspace list ("1号", "第一个项目", "用2号")
+  // 2. Conservative 1-edit fuzzy fallback for alphanumeric ASR slips (e.g. "CC 幺二九" -> "CC1129").
+  // Safe because VoiceNewTaskDraftManager ALWAYS reads back the matched folder name for confirmation!
+  const digitFolded = lower
+    .replace(/[零〇]/g, '0')
+    .replace(/[幺一]/g, '1')
+    .replace(/[二两]/g, '2')
+    .replace(/三/g, '3')
+    .replace(/四/g, '4')
+    .replace(/五/g, '5')
+    .replace(/六/g, '6')
+    .replace(/七/g, '7')
+    .replace(/八/g, '8')
+    .replace(/九/g, '9')
+  const rawTokens = digitFolded.match(/[a-z0-9][a-z0-9\s_\-]{2,30}/g) || []
+  const compactTokens = rawTokens
+    .map(tok => tok.replace(/[\s_\-]+/g, ''))
+    .filter(tok => tok.length >= 4 && ((/[a-z]/.test(tok) && /\d/.test(tok)) || tok.length >= 5))
+  if (compactTokens.length > 0) {
+    const fuzzyHits = []
+    for (const item of pool) {
+      const lKey = normalizeSpokenWorkspaceKey(item.label)
+      if (lKey.length < 4 || !/^[a-z0-9]+$/.test(lKey)) continue
+      for (const tok of compactTokens) {
+        if (tok.slice(0, 2) !== lKey.slice(0, 2)) continue
+        if (boundedEditDistance(tok, lKey, 1) <= 1) {
+          fuzzyHits.push({ cwd: item.cwd, label: item.label })
+          break
+        }
+      }
+    }
+    if (fuzzyHits.length === 1) {
+      return fuzzyHits[0]
+    }
+  }
+
+  // 3. Ordinal match from presented workspace list ("1号", "第一个项目", "用2号")
   if (Array.isArray(presentedWorkspaces) && presentedWorkspaces.length > 0) {
     const ord = extractSpokenOrdinal(text)
     if (ord >= 1 && ord <= presentedWorkspaces.length) {
@@ -354,7 +454,7 @@ export function detectNewTaskIntent(utter = '') {
   const s = String(utter || '').trim()
   if (!s) return false
   if (/[？?]$|吗[？?]?$/.test(s)) return false
-  return /(?:^|(?:请|麻烦|帮我|给我|我要|我想|先|现在|去|在.{1,16}))(?:新建|新开|建个|建一个|开个|开一个|创建|起一个|发起)(?:一?个)?(?:新)?(?:任务|对话|会话)|(?:新建|新开|建个|建一个)(?:一?个)?(?:工作区|目录|文件夹).*(?:做|写|跑|查|开发|任务|项目)/i.test(s)
+  return /(?:^|(?:请|麻烦|帮我|给我|我要|我想|先|现在|去|在.{1,24}))(?:新建|新开|建个|建一个|开个|开一个|创建|起一个|发起)(?:一?个)?(?:新)?(?:任务|对话|会话)|(?:新建|新开|建个|建一个)(?:一?个)?(?:工作区|目录|文件夹).*(?:做|写|跑|查|开发|任务|项目)/i.test(s)
 }
 
 export function extractInitialTaskPrompt(utter = '') {
@@ -540,6 +640,31 @@ export class VoiceNewTaskDraftManager {
         draft.cwd = existingWs.cwd
         draft.workspaceLabel = existingWs.label
         changed = true
+      } else if ((!draft.hostId || (!matchedHost && !draft.workspaceMode)) && hosts.length > 1) {
+        // Cross-host unique workspace lookup: if the user names a folder that lives uniquely on
+        // one online Mac (e.g. "在 CC1129 里面新建任务"), auto-select that Mac + workspace!
+        const crossHits = []
+        for (const candidateHost of hosts) {
+          if (candidateHost.hostId === draft.hostId) continue
+          const hit = matchExistingWorkspaceInText(utter, candidateHost.workspaces || [], [])
+          if (hit) crossHits.push({ host: candidateHost, ws: hit })
+        }
+        if (crossHits.length === 1) {
+          const picked = crossHits[0]
+          draft.hostId = picked.host.hostId
+          draft.hostName = picked.host.hostName || picked.host.hostId
+          draft.presentedWorkspaces = this._buildWorkspaceOptions(picked.host)
+          if (!draft.harness || draft.harnessAutoDefault) {
+            draft.harness = pickDefaultHarnessForHost(draft.hostId, ctx?.tasks)
+            draft.harnessAutoDefault = true
+          }
+          draft.workspaceMode = 'existing'
+          draft.createDir = false
+          draft.newWorkspaceName = ''
+          draft.cwd = picked.ws.cwd
+          draft.workspaceLabel = picked.ws.label
+          changed = true
+        }
       }
     }
 
