@@ -385,6 +385,7 @@ export interface WalkStreamCallbacks {
   onAssistantDone?: (text: string) => void;
   onSpeakingChange?: (speaking: boolean) => void;
   onBargeIn?: (reason: string, text: string) => void;
+  onIdleStandby?: (idleMs: number) => void;
   onLevel?: (level: number) => void;
   onDiag?: (event: string, detail: string) => void;
   onError?: (msg: string, fatal: boolean) => void;
@@ -400,6 +401,7 @@ export interface WalkStreamStartOptions {
   activeSessionId?: string;
   focusedApproval?: any;
   speechRate?: number;
+  idleStandbyMs?: number;
   speechPlayer?: WalkSpeechPlayer | null;
   beforeMicStart?: () => Promise<void>;
   callbacks?: WalkStreamCallbacks;
@@ -423,6 +425,10 @@ export class WalkVoiceStreamClient {
   private activeReplyText = '';
   private hasPendingApproval = false;
   private lastReportedSpeaking = false;
+  private userSpeaking = false;
+  private thinking = false;
+  private idleStandbyMs = 0;
+  private idleTimer: any = null;
 
   isActive(): boolean {
     return this.active;
@@ -436,6 +442,35 @@ export class WalkVoiceStreamClient {
     return Boolean(this.outputPlayer?.isSpeaking());
   }
 
+  isUserSpeaking(): boolean {
+    return this.userSpeaking;
+  }
+
+  getMode(): 'pipeline' | 'realtime' {
+    return this.mode;
+  }
+
+  private _clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private _armIdleTimer(): void {
+    this._clearIdleTimer();
+    if (!this.active || !this.ready || this.idleStandbyMs < 3000) return;
+    if (this.thinking || this.isSpeaking()) return;
+    const ms = this.idleStandbyMs;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (!this.active || this.thinking || this.isSpeaking()) return;
+      const onIdle = this.cb.onIdleStandby;
+      this.stop();
+      onIdle?.(ms);
+    }, ms);
+  }
+
   setPlaybackRate(rate: number): void {
     this.speechRate = Math.max(0.75, Math.min(2.0, Number(rate) || 1.0));
     this.outputPlayer?.setPlaybackRate(this.speechRate);
@@ -445,6 +480,11 @@ export class WalkVoiceStreamClient {
   private _syncSpeakingState(speaking: boolean): void {
     if (this.lastReportedSpeaking === speaking) return;
     this.lastReportedSpeaking = speaking;
+    if (speaking) {
+      this._clearIdleTimer();
+    } else if (this.active && this.ready && !this.thinking) {
+      this._armIdleTimer();
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
       try {
         this.ws.send(JSON.stringify({ type: 'speaking_state', speaking }));
@@ -479,6 +519,10 @@ export class WalkVoiceStreamClient {
     this.activeReplyText = '';
     this.hasPendingApproval = Boolean(opts.focusedApproval);
     this.lastReportedSpeaking = false;
+    this.userSpeaking = false;
+    this.thinking = false;
+    this.idleStandbyMs = Math.max(0, Number(opts.idleStandbyMs) || 0);
+    this._clearIdleTimer();
     this.cb = opts.callbacks || {};
     this.speechPlayer = opts.speechPlayer || null;
     this.speechRate = Math.max(0.75, Math.min(2.0, Number(opts.speechRate) || 1.0));
@@ -657,6 +701,7 @@ export class WalkVoiceStreamClient {
     }
 
     flushedEarlyFrames += this._flushPreReadyQueue();
+    this._armIdleTimer();
     if (readyInfo) {
       this.cb.onReady?.({
         ...(readyInfo as WalkStreamReadyInfo),
@@ -763,9 +808,13 @@ export class WalkVoiceStreamClient {
         }
         break;
       case 'speech_started':
+        this.userSpeaking = true;
+        this._armIdleTimer();
         this.cb.onSpeechStarted?.();
         break;
       case 'speech_stopped':
+        this.userSpeaking = false;
+        this._armIdleTimer();
         this.cb.onSpeechStopped?.();
         break;
       case 'transcript_partial': {
@@ -782,16 +831,25 @@ export class WalkVoiceStreamClient {
             this.bargeIn({ auto: true, reason: verdict.reason, text: verdict.cleaned });
           }
         }
+        if (text.trim()) {
+          this.userSpeaking = true;
+          this._armIdleTimer();
+        }
         this.cb.onPartial?.(text);
         break;
       }
       case 'transcript_final':
+        this.userSpeaking = false;
+        this._armIdleTimer();
         this.cb.onFinal?.(String(msg.text || ''), Number(msg.sttMs) || 0);
         break;
       case 'turn_thinking':
+        this.thinking = true;
+        this._clearIdleTimer();
         this.cb.onThinking?.(String(msg.text || ''));
         break;
       case 'turn_result': {
+        this.thinking = false;
         const turn = msg.turn;
         const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(' ') : '';
         const spoken = String(chunks || turn?.spokenReply || '').trim();
@@ -800,6 +858,7 @@ export class WalkVoiceStreamClient {
           this.hasPendingApproval = Boolean(turn.nextFocusedApproval);
         }
         this.cb.onTurnResult?.(turn, Boolean(msg.fromRealtimeTool));
+        if (!this.isSpeaking()) this._armIdleTimer();
         break;
       }
       case 'assistant_delta': {
@@ -816,6 +875,8 @@ export class WalkVoiceStreamClient {
       }
       case 'audio_chunk': {
         if (evEpoch < this.currentEpoch) return;
+        this.thinking = false;
+        this._clearIdleTimer();
         if (msg.format === 'pcm16') {
           this.outputPlayer?.enqueuePcm16Base64(String(msg.audioBase64 || ''), Number(msg.sampleRate) || 24000);
         } else if (msg.audioBase64) {
@@ -827,8 +888,10 @@ export class WalkVoiceStreamClient {
         break;
       }
       case 'audio_done':
-        if (msg.useNativeTts) {
+        this.thinking = false;
+        if (msg.useNativeTts || !this.isSpeaking()) {
           this._syncSpeakingState(false);
+          this._armIdleTimer();
         }
         break;
       default:
@@ -839,7 +902,9 @@ export class WalkVoiceStreamClient {
   bargeIn(opts?: { auto?: boolean; reason?: string; text?: string }): void {
     const prevEpoch = this.currentEpoch;
     this.currentEpoch += 1;
+    this.thinking = false;
     this._clearAudioOutput();
+    this._armIdleTimer();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({
         type: 'barge_in',
@@ -859,6 +924,21 @@ export class WalkVoiceStreamClient {
     }
   }
 
+  speakChunks(chunks: string[], spokenReply = ''): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
+    const list = (Array.isArray(chunks) ? chunks : []).map(c => String(c || '').trim()).filter(Boolean);
+    const full = String(spokenReply || list.join(' ')).trim();
+    if (list.length === 0 && !full) return false;
+    this.activeReplyText = full;
+    this._clearIdleTimer();
+    this.ws.send(JSON.stringify({
+      type: 'speak_chunks',
+      chunks: list.length > 0 ? list : [full],
+      spokenReply: full,
+    }));
+    return true;
+  }
+
   sendTextTurn(text: string): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
     this.ws.send(JSON.stringify({ type: 'text_turn', text }));
@@ -866,8 +946,11 @@ export class WalkVoiceStreamClient {
   }
 
   private _cleanupMediaAndSocket(): void {
+    this._clearIdleTimer();
     this.active = false;
     this.ready = false;
+    this.userSpeaking = false;
+    this.thinking = false;
     this.preReadyPcmQueue = [];
     this.activeReplyText = '';
     this.lastReportedSpeaking = false;

@@ -1632,6 +1632,64 @@ export class VoiceStreamGateway {
       sendClient({ type: 'clear_output', epoch: session.epoch, reason })
     }
 
+    const streamTtsChunks = async (chunks, turnEpoch, spokenReply = '') => {
+      const list = (Array.isArray(chunks) ? chunks : [])
+        .map(c => String(c || '').trim())
+        .filter(Boolean)
+      const fullSpoken = String(spokenReply || list.join(' ')).trim()
+      if (fullSpoken) session.lastSpokenReply = fullSpoken
+
+      const profile = this.vault.getProfileById(session.profileId)
+      const useCloudTts = Boolean(profile?.tts?.provider && profile.tts.provider !== 'native')
+
+      if (list.length > 0 && useCloudTts && this.vault.state.prefs.autoPlayWalkReplies !== false) {
+        session.isSpeaking = true
+        // Prefetch 1 chunk ahead for gapless speech while still aborting immediately on barge-in
+        let nextTtsPromise = this.voiceCopilot.runTts({
+          text: list[0],
+          profileId: session.profileId,
+        })
+        let sentAnyAudio = false
+        for (let i = 0; i < list.length; i += 1) {
+          if (session.closed || session.epoch !== turnEpoch) return
+          const ttsRes = await nextTtsPromise
+          if (session.closed || session.epoch !== turnEpoch) return
+          if (i + 1 < list.length) {
+            nextTtsPromise = this.voiceCopilot.runTts({
+              text: list[i + 1],
+              profileId: session.profileId,
+            })
+          } else {
+            nextTtsPromise = null
+          }
+          if (ttsRes?.ok && ttsRes.audioBase64) {
+            sentAnyAudio = true
+            sendClient({
+              type: 'audio_chunk',
+              format: /wav/i.test(ttsRes.mimeType || '') ? 'wav' : 'mp3',
+              mimeType: ttsRes.mimeType || 'audio/mpeg',
+              audioBase64: ttsRes.audioBase64,
+              chunkIndex: i,
+              latencyMs: ttsRes.latencyMs || 0,
+              epoch: turnEpoch,
+            })
+          }
+        }
+        if (!session.closed && session.epoch === turnEpoch) {
+          session.isSpeaking = false
+          // Keep barge-in armed while phone finishes playing buffered TTS audio
+          // (cleared immediately once client reports `{ type: 'speaking_state', speaking: false }`).
+          if (sentAnyAudio && !session.clientSpeaking) {
+            const estMs = Math.min(25_000, Math.max(2_000, session.lastSpokenReply.length * 240))
+            session.estimatedAudioEndAt = this.now() + estMs
+          }
+          sendClient({ type: 'audio_done', epoch: turnEpoch })
+        }
+      } else {
+        sendClient({ type: 'audio_done', epoch: turnEpoch, useNativeTts: !useCloudTts })
+      }
+    }
+
     const runPipelineUtterance = async (spokenText, sttMs = 0) => {
       const clean = String(spokenText || '').trim()
       if (!clean || session.closed) return
@@ -1679,55 +1737,7 @@ export class VoiceStreamGateway {
 
         sendClient({ type: 'turn_result', turn: turnRes, epoch: turnEpoch })
 
-        const profile = this.vault.getProfileById(session.profileId)
-        const useCloudTts = Boolean(profile?.tts?.provider && profile.tts.provider !== 'native')
-
-        if (chunks.length > 0 && useCloudTts && this.vault.state.prefs.autoPlayWalkReplies !== false) {
-          session.isSpeaking = true
-          // Prefetch 1 chunk ahead for gapless speech while still aborting immediately on barge-in
-          let nextTtsPromise = this.voiceCopilot.runTts({
-            text: chunks[0],
-            profileId: session.profileId,
-          })
-          let sentAnyAudio = false
-          for (let i = 0; i < chunks.length; i += 1) {
-            if (session.closed || session.epoch !== turnEpoch) return
-            const ttsRes = await nextTtsPromise
-            if (session.closed || session.epoch !== turnEpoch) return
-            if (i + 1 < chunks.length) {
-              nextTtsPromise = this.voiceCopilot.runTts({
-                text: chunks[i + 1],
-                profileId: session.profileId,
-              })
-            } else {
-              nextTtsPromise = null
-            }
-            if (ttsRes?.ok && ttsRes.audioBase64) {
-              sentAnyAudio = true
-              sendClient({
-                type: 'audio_chunk',
-                format: /wav/i.test(ttsRes.mimeType || '') ? 'wav' : 'mp3',
-                mimeType: ttsRes.mimeType || 'audio/mpeg',
-                audioBase64: ttsRes.audioBase64,
-                chunkIndex: i,
-                latencyMs: ttsRes.latencyMs || 0,
-                epoch: turnEpoch,
-              })
-            }
-          }
-          if (!session.closed && session.epoch === turnEpoch) {
-            session.isSpeaking = false
-            // Keep barge-in armed while phone finishes playing buffered TTS audio
-            // (cleared immediately once client reports `{ type: 'speaking_state', speaking: false }`).
-            if (sentAnyAudio && !session.clientSpeaking) {
-              const estMs = Math.min(25_000, Math.max(2_000, session.lastSpokenReply.length * 240))
-              session.estimatedAudioEndAt = this.now() + estMs
-            }
-            sendClient({ type: 'audio_done', epoch: turnEpoch })
-          }
-        } else {
-          sendClient({ type: 'audio_done', epoch: turnEpoch, useNativeTts: !useCloudTts })
-        }
+        await streamTtsChunks(chunks, turnEpoch, reply)
       } catch (err) {
         if (!session.closed && session.epoch === turnEpoch) {
           session.isThinking = false
@@ -2086,6 +2096,26 @@ export class VoiceStreamGateway {
         if (msg.activeHostId !== undefined) session.activeHostId = String(msg.activeHostId || '').slice(0, 80)
         if (msg.activeSessionId !== undefined) session.activeSessionId = String(msg.activeSessionId || '').slice(0, 80)
         if (msg.focusedApproval !== undefined) session.focusedApproval = msg.focusedApproval || null
+        return
+      }
+      if (msg.type === 'speak_chunks' && (Array.isArray(msg.chunks) || msg.spokenReply)) {
+        const chunks = Array.isArray(msg.chunks) && msg.chunks.length > 0
+          ? msg.chunks
+          : (msg.spokenReply ? [String(msg.spokenReply)] : [])
+        if (chunks.length > 0) {
+          session.activeTurnPromise = session.activeTurnPromise
+            .catch(() => { })
+            .then(async () => {
+              if (session.closed) return
+              session.epoch += 1
+              const speakEpoch = session.epoch
+              session.isSpeaking = false
+              session.clientSpeaking = false
+              session.estimatedAudioEndAt = 0
+              sendClient({ type: 'clear_output', epoch: speakEpoch, reason: 'new_turn' })
+              await streamTtsChunks(chunks, speakEpoch, String(msg.spokenReply || chunks.join(' ')))
+            })
+        }
         return
       }
       if (msg.type === 'text_turn' && msg.text) {

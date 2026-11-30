@@ -911,9 +911,43 @@ test('End-to-end /api/voice/stream Route B supports mid-playback barge-in after 
     assert.equal(stopTurn.turn.spokenReply, '')
     assert.equal(ttsCalls, ttsCountAfterTurn1, 'pure stop-only voice barge-in must not invoke extra TTS')
 
+    // C) Proactive briefing over live stream (`speak_chunks`) streams TTS & supports instant barge-in!
+    const audioChunkP = waitForJsonMessage(client, m => m.type === 'audio_chunk')
+    const audioDone2P = waitForJsonMessage(client, m => m.type === 'audio_done')
+    client.sendJson({
+      type: 'speak_chunks',
+      chunks: ['注意，MacBook Air 收到一条新的审批请求，请说放行或拒绝。'],
+      spokenReply: '注意，MacBook Air 收到一条新的审批请求，请说放行或拒绝。',
+    })
+    const briefChunk = await audioChunkP
+    await audioDone2P
+    assert.equal(briefChunk.audioBase64, fakeMp3)
+
+    // User says "放行" right while phone plays the briefing -> triggers immediate barge-in!
+    client.sendJson({ type: 'speaking_state', speaking: true })
+    await new Promise(r => setTimeout(r, 20))
+    const approveClearP = waitForJsonMessage(client, m => m.type === 'clear_output' && m.reason === 'speech_barge_in')
+    upstreamWs.sendBinary(buildMockVolcSaucServerResponse({
+      result: { utterances: [{ text: '放行', definite: false, start_time: 3000, end_time: 3300 }] },
+    }, { flags: 0x01, sequence: 6 }))
+    await approveClearP
+
     client.close(1000, 'done')
   } finally {
     await closeHttpServer(server)
     await mockSauc.close()
   }
+})
+
+test('Walk Mode streaming auto-standby, background yield, and bg/fg routing contracts', async () => {
+  const { readFileSync } = await import('node:fs')
+  const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
+  const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
+
+  assert.match(streamSrc, /idleStandbyMs/, 'streamAudio must support auto-silence standby timer')
+  assert.match(streamSrc, /onIdleStandby/, 'streamAudio must invoke onIdleStandby callback on silence timeout')
+  assert.match(streamSrc, /speakChunks\(/, 'streamAudio must expose speakChunks for live proactive briefings')
+  assert.match(walkSrc, /stream_bg_auto_standby/, 'Walk Mode must auto-standby streaming and restore native keepalive when backgrounded')
+  assert.match(walkSrc, /stream_idle_standby/, 'Walk Mode must handle streaming auto-silence standby cleanly')
+  assert.match(walkSrc, /streamCap\.supported && !isHiddenBg/, 'Background/lock-screen follow-up must route to native Swift recorder instead of blocked WebKit getUserMedia')
 })

@@ -583,7 +583,38 @@ export function VoiceCopilotSheets() {
     (window as any).__dshOnNativeBackgroundBriefingsSynced = (items: any[]) =>
       applyNativeSpokenBriefings(items, { triggerAutoListen: true });
     const onVisSyncNative = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      if (typeof document === 'undefined') return;
+      if (document.visibilityState === 'hidden') {
+        // User swiped to Douyin / Bilibili / Apple Music / Lock Screen while live streaming was open:
+        // immediately release WebKit getUserMedia so Bluetooth stays Hi-Fi A2DP stereo (no video/music hijack)
+        // and synchronously hand background proactive briefing keepalive back to native Swift!
+        if (walkOpenRef.current && streamClientRef.current?.isActive()) {
+          postNativeVoiceDiag('stream_bg_auto_standby', `phase=${walkPhaseRef.current}`);
+          stopAllListening('app_background');
+          const cfg = configRef.current;
+          const duckMusic = cfg?.prefs?.duckMusicMode !== false;
+          const keepMicWarm = Boolean(cfg?.prefs?.autoListenAfterBriefing);
+          const proactiveBriefing = cfg?.prefs?.proactiveBriefing || 'approvals';
+          const walkUsesCloudTts = (cfg?.activeProfile?.tts?.provider || 'native') !== 'native';
+          if (duckMusic) {
+            setWalkAudioSessionMode('ambient');
+          }
+          const extraOpts = buildWalkNativeExtraOpts(cfg);
+          const sig = JSON.stringify([true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts]);
+          lastKeepAliveSigRef.current = sig;
+          keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(
+            true,
+            duckMusic,
+            keepMicWarm,
+            proactiveBriefing,
+            walkUsesCloudTts,
+            extraOpts,
+          );
+          setLastActionBadge('⏸️ 切后台已自动静音待命');
+        }
+        return;
+      }
+      if (document.visibilityState === 'visible') {
         void drainNativeSpokenBriefings().then(items => {
           if (items.length > 0) applyNativeSpokenBriefings(items, { triggerAutoListen: false });
         });
@@ -652,7 +683,7 @@ export function VoiceCopilotSheets() {
         }
       }
 
-      if (directEnqueued && walkPhaseRef.current === 'idle') {
+      if (directEnqueued && canDrainBriefingNow()) {
         void drainBriefingQueue();
       }
 
@@ -1255,9 +1286,19 @@ export function VoiceCopilotSheets() {
     }
   };
 
+  const canDrainBriefingNow = () => {
+    if (walkPhaseRef.current === 'idle') return true;
+    return Boolean(
+      walkPhaseRef.current === 'listening'
+      && streamClientRef.current?.isReady()
+      && !streamClientRef.current?.isSpeaking()
+      && !streamClientRef.current?.isUserSpeaking(),
+    );
+  };
+
   const drainBriefingQueue = async () => {
     if (drainingBriefingRef.current || !walkOpenRef.current || queuePausedRef.current) return;
-    if (walkPhaseRef.current !== 'idle') return;
+    if (!canDrainBriefingNow()) return;
     const nextItem = briefingQueueRef.current.shift();
     if (!nextItem) return;
     drainingBriefingRef.current = true;
@@ -1344,6 +1385,34 @@ export function VoiceCopilotSheets() {
         };
       }
 
+      const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== 'native');
+      if (
+        !isHidden
+        && streamClientRef.current?.isReady()
+        && streamClientRef.current.getMode() === 'pipeline'
+        && useCloudTts
+        && cfg.prefs.autoPlayWalkReplies !== false
+      ) {
+        // Speak proactive briefing straight over the live full-duplex Web Audio stream so
+        // the user can barge in immediately (e.g. say "放行" / "拒绝" / "停一下" mid-briefing)!
+        streamClientRef.current.sendContext({
+          activeHostId: focusedSessionRef.current?.hostId || nextItem.hostId,
+          activeSessionId: focusedSessionRef.current?.agentId || nextItem.agentId || '',
+          focusedApproval: focusedApprovalRef.current,
+        });
+        playEarcon(nextItem.kind === 'approval' ? 'approval' : 'done');
+        setLastReplyText(spokenText);
+        setLastActionBadge(
+          nextItem.kind === 'approval'
+            ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : '新'}待审批 ${nextItem.code || ''}`
+            : `✅ 任务完成${data?.summarizedByBrain ? ' · AI 摘要' : ''}`,
+        );
+        streamClientRef.current.speakChunks(chunks, spokenText);
+        if (qId) updateQueueItemStatus(qId, { status: 'done' });
+        startedAutoListen = true;
+        return;
+      }
+
       if (duckMusic) {
         setWalkAudioSessionMode('transient');
       }
@@ -1356,7 +1425,7 @@ export function VoiceCopilotSheets() {
       );
 
       // When user turned on `autoListenAfterBriefing`, allow hands-free follow-up after BOTH
-      // approvals and task completions (silent 5.5s auto-exit if user doesn't speak).
+      // approvals and task completions (silent auto-exit if user doesn't speak).
       // Query native iOS shell first: if a foreground video app interrupted the warm mic,
       // skip background mic activation cleanly so foreground video restores to 100% immediately!
       const wantsAutoListen = Boolean(
@@ -1496,7 +1565,7 @@ export function VoiceCopilotSheets() {
       if (briefingQueueRef.current.length > 12) {
         briefingQueueRef.current.splice(0, briefingQueueRef.current.length - 12);
       }
-      if (enqueued && walkPhaseRef.current === 'idle') {
+      if (enqueued && canDrainBriefingNow()) {
         void drainBriefingQueue();
       }
     };
@@ -2164,7 +2233,10 @@ export function VoiceCopilotSheets() {
     }
   };
 
-  const startWalkVoiceStream = async ({ silentOnError = false } = {}) => {
+  const startWalkVoiceStream = async ({
+    silentOnError = false,
+    idleStandbyMs = 20_000,
+  }: { silentOnError?: boolean; idleStandbyMs?: number } = {}) => {
     if (!walkOpenRef.current || streamClientRef.current?.isActive()) return;
     const cfg = configRef.current;
     const snap = summarizeHubState((window as any).__dshLastHubState);
@@ -2188,6 +2260,7 @@ export function VoiceCopilotSheets() {
         activeSessionId: recentFocused?.agentId || snap.activeSessionId,
         focusedApproval: focusedApprovalRef.current,
         speechRate: cfg.prefs.speechRate || 1.0,
+        idleStandbyMs,
         speechPlayer: playerRef.current,
         beforeMicStart: isNativeIosShell()
           ? async () => {
@@ -2210,7 +2283,7 @@ export function VoiceCopilotSheets() {
             playEarcon('listen');
             postNativeVoiceDiag(
               'stream_ready',
-              `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0}`,
+              `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0} idleMs=${idleStandbyMs}`,
               info.totalMs ?? 0,
             );
           },
@@ -2246,6 +2319,9 @@ export function VoiceCopilotSheets() {
               setWalkPhase('speaking');
             } else if (streamClientRef.current?.isActive()) {
               setWalkPhase('listening');
+              if (walkOpenRef.current && briefingQueueRef.current.length > 0) {
+                setTimeout(() => { void drainBriefingQueue(); }, 300);
+              }
             } else {
               setWalkPhase('idle');
             }
@@ -2256,6 +2332,26 @@ export function VoiceCopilotSheets() {
             }
             setLastActionBadge('🎙️ 已打断 · 正在听你说');
             postNativeVoiceDiag('stream_barge_in', `reason=${reason} txt=${String(txt || '').slice(0, 24)}`);
+          },
+          onIdleStandby: idleMs => {
+            // Auto-silence standby after inactivity: release mic so AirPods return to Hi-Fi A2DP
+            // music/video and native Swift background proactive briefings resume automatically!
+            postNativeVoiceDiag('stream_idle_standby', `idleMs=${idleMs}`);
+            setStreamConnecting(false);
+            setStreamActiveLabel('');
+            setLivePartialText('');
+            setMicLevel(0);
+            lastKeepAliveSigRef.current = '';
+            setWalkPhase('idle');
+            setLastActionBadge('⏸️ 暂未说话 · 已自动静音待命');
+            if (configRef.current?.prefs?.duckMusicMode !== false) {
+              setWalkAudioSessionMode('ambient');
+            }
+            if (walkOpenRef.current && briefingQueueRef.current.length > 0) {
+              setTimeout(() => { void drainBriefingQueue(); }, 300);
+            } else {
+              notifyNativeBackgroundWakeDone();
+            }
           },
           onDiag: (ev, detail) => {
             postNativeVoiceDiag(ev, detail);
@@ -2311,8 +2407,18 @@ export function VoiceCopilotSheets() {
       return;
     }
     const streamCap = resolveClientStreamCapability(configRef.current);
-    if (streamCap.supported) {
-      await startWalkVoiceStream({ silentOnError: Boolean(isAutoFollowUp || silentOnNoMic) });
+    const isHiddenBg = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    // Foreground: use full-duplex live streaming (instant barge-in + auto-silence standby).
+    // Background / Lock Screen: fall through to native Swift AVAudioEngine + /api/voice/stt
+    // because iOS blocks WebKit getUserMedia() when backgrounded!
+    if (streamCap.supported && !isHiddenBg) {
+      const idleMs = typeof noSpeechTimeoutMs === 'number' && noSpeechTimeoutMs >= 3000
+        ? noSpeechTimeoutMs
+        : (isAutoFollowUp ? 12_000 : 20_000);
+      await startWalkVoiceStream({
+        silentOnError: Boolean(isAutoFollowUp || silentOnNoMic),
+        idleStandbyMs: idleMs,
+      });
       return;
     }
     if (isAutoFollowUp) {
