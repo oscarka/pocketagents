@@ -919,12 +919,12 @@ class OpenAiRealtimeTranscriptionAdapter {
 // ── 4. Route A All-in-One Realtime S2S Adapter (Qwen Omni + OpenAI Realtime) ─
 
 const REALTIME_BUTLER_INSTRUCTIONS = [
-  '你是 PocketAgents 的随行语音大管家，帮助用户通过自然口语远程控制多台 Mac 上的 AI 编程代理。',
+  '你是 PocketAgents 的随行语音大管家，帮助用户通过自然口语远程控制多台电脑上的 AI 编程代理。',
   '回复原则：',
   '1. 口语化、简短自然，每次回复控制在 1-3 句内；用户用中文就用中文，用英文就用英文。',
   '2. 严禁编造电脑状态、任务进度、工作区路径或 3 位确认码。询问电脑、任务或审批状态时，必须先调用 get_pocketagents_status。',
-  '3. 凡是涉及任何操作（批准/拒绝审批、核验 3 位数字确认码、新建任务/选电脑/选或新建工作区/确认创建、发送追问、停止/重命名/删除会话、调节语速或播报队列），必须调用 execute_pocketagents_command，把用户的原话完整传给 spokenCommand，并忠实转述工具返回的 spokenReply。',
-  '4. 真正写代码的是用户 Mac 上的 Agent，你只负责听懂需求、汇报进度和通过工具安全下发指令。',
+  '3. 凡是涉及任何操作（批准/拒绝审批、核验 3 位数字确认码、新建任务/选电脑/选或新建工作区/确认创建、发送追问、停止/重命名/删除会话、调节语速或播报队列），必须调用 execute_pocketagents_command，把用户的原话原封不动传给 spokenCommand（严禁替用户扩写技术细节、排查清单或擅自加话），并忠实转述工具返回的 spokenReply。',
+  '4. 真正写代码的是用户电脑上的 Agent，你只负责听懂需求、汇报进度和通过工具安全下发指令。',
 ].join('\n')
 
 const REALTIME_BUTLER_TOOLS = [
@@ -1799,7 +1799,7 @@ export class VoiceStreamGateway {
         session.lastSpokenReply = chunks.join(' ') || reply
 
         this.logger?.info?.(
-          `[voice-stream] turn sid=${session.id} text=${JSON.stringify(clean.slice(0, 48))} fastPath=${turnRes?.fastPath || '-'} action=${turnRes?.action?.type || 'none'} exec=${turnRes?.execution?.executed ? 1 : 0} falseClaim=${turnRes?.execution?.falseClaimBlocked ? 1 : 0} draft=${turnRes?.draftCard?.status || '-'} host=${turnRes?.execution?.hostId || turnRes?.action?.hostId || '-'} ms=${turnRes?.latencyMs ?? 0}`,
+          `[voice-stream] turn sid=${session.id} text=${JSON.stringify(clean.slice(0, 48))} fastPath=${turnRes?.fastPath || '-'} action=${turnRes?.action?.type || 'none'} exec=${turnRes?.execution?.executed ? 1 : 0} falseClaim=${turnRes?.execution?.falseClaimBlocked ? 1 : 0} promptGuarded=${turnRes?.execution?.promptGuarded || turnRes?.action?._promptGuarded ? 1 : 0} draft=${turnRes?.draftCard?.status || '-'} host=${turnRes?.execution?.hostId || turnRes?.action?.hostId || '-'} ms=${turnRes?.latencyMs ?? 0}`,
         )
 
         sendClient({ type: 'turn_result', turn: turnRes, epoch: turnEpoch })

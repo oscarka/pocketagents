@@ -409,3 +409,94 @@ test('Universal anti-false-claim guard blocks hallucinated new-task claims, norm
     hub.queueCommand = origQueue
   }
 })
+
+test('Anti-expansion prompt guard blocks LLM from inventing technical checklists on send_prompt/create_task while allowing faithful cleanup & multi-turn anaphora', async () => {
+  const { guardVoiceActionPrompt } = await import('../../hub/voice-copilot.js')
+
+  // 1. Real incident: user spoke 1 plain sentence; LLM invented a long mediaTicket/SSE/CORS/Range checklist -> MUST clamp!
+  const userSpoken = '就是说最近的手机端的图片还有视频打开经常失败，让他查一下。'
+  const bloatedLlmPrompt =
+    '最近手机端打开图片和视频经常失败，请排查原因：检查媒体票据（media ticket）签发与校验、文件流接口、SSE/鉴权链路、跨域与缓存策略，以及大文件/视频 Range 请求处理，定位失败的具体环节并给出修复方案。'
+  const g1 = guardVoiceActionPrompt(bloatedLlmPrompt, userSpoken)
+  assert.equal(g1.guarded, true)
+  assert.equal(g1.reason, 'length_bloat')
+  assert.match(g1.prompt, /图片还有视频打开经常失败/)
+  assert.doesNotMatch(g1.prompt, /media ticket|Range|SSE|跨域/i)
+
+  // 2. Mild faithful cleanup by LLM -> MUST pass untouched!
+  const faithfulClean = '最近手机端图片和视频打开经常失败，请查一下原因。'
+  const g2 = guardVoiceActionPrompt(faithfulClean, userSpoken)
+  assert.equal(g2.guarded, false)
+  assert.equal(g2.prompt, faithfulClean)
+
+  // 3. Invented English technical jargon even under short length -> MUST clamp!
+  const g3 = guardVoiceActionPrompt('查一下图片失败原因，检查 CORS 和 Range 策略', '查一下图片打不开')
+  assert.equal(g3.guarded, true)
+  assert.equal(g3.reason, 'invented_jargon')
+  assert.equal(g3.prompt, '查一下图片打不开')
+
+  // 4. Multi-turn anaphora ("发给它吧") referencing prior user turn -> allowed when faithful, clamped if bloated!
+  const prevHistory = [{ role: 'user', text: '最近手机看图经常加载失败' }]
+  const g4Ok = guardVoiceActionPrompt('最近手机看图经常加载失败，请帮我查一下。', '发给它吧', { recentUserHistory: prevHistory })
+  assert.equal(g4Ok.guarded, false)
+  const g4Bloated = guardVoiceActionPrompt(bloatedLlmPrompt, '发给它吧', { recentUserHistory: prevHistory })
+  assert.equal(g4Bloated.guarded, true)
+  assert.equal(g4Bloated.prompt, '最近手机看图经常加载失败')
+
+  // 5. End-to-end VoiceCopilotEngine.runBrainTurn enforces anti-expansion on send_prompt before queueing to host!
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  hub.handleHeartbeat({
+    hostId: 'ccdemacbook-air',
+    hostName: "CC's MacBook Air",
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      workspaces: ['/Users/cc/deepseekharness-remote'],
+      tasks: [{ id: 'sess-pa', title: 'PocketAgents 优化', status: 'idle', updatedAt: Date.now() }],
+      approvals: [],
+    },
+  })
+  const vault = new VoiceVault({ vaultFile: '', secret: 'test-ae-secret' })
+  await vault.init()
+  const credRes = await vault.upsertCredential({
+    provider: 'openai_compat',
+    label: 'Mock Brain',
+    apiKey: 'sk-mock',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    defaultModel: 'deepseek-v4-1-flash-261017',
+  })
+  const profRes = await vault.upsertProfile({
+    name: 'Mock Brain Prof',
+    brain: { provider: 'openai_compat', credId: credRes.credential.id, model: 'deepseek-v4-1-flash-261017' },
+  })
+  const engine = new VoiceCopilotEngine({
+    hub,
+    vault,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              spokenReply: '好的，已经发给会话去排查了。',
+              action: { type: 'send_prompt', hostId: 'ccdemacbook-air', agentId: 'sess-pa', prompt: bloatedLlmPrompt },
+            }),
+          },
+        }],
+      }),
+    }),
+  })
+  const turn = await engine.runBrainTurn({
+    text: userSpoken,
+    voiceSessionId: 'vh_anti_expand',
+    profileId: profRes.profile.id,
+  })
+  assert.equal(turn.execution.executed, true)
+  assert.equal(turn.execution.promptGuarded, true)
+  const queuedCmd = hub.hosts.get('ccdemacbook-air').commands[0]
+  assert.equal(queuedCmd.type, 'prompt')
+  assert.doesNotMatch(queuedCmd.text, /media ticket|SSE|Range|跨域/i, 'Host must NEVER receive LLM-invented jargon checklist')
+  assert.match(queuedCmd.text, /图片还有视频打开经常失败/)
+})

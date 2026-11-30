@@ -1184,7 +1184,7 @@ function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = null) {
     '    "slot": 1,',
     '    "optionIndex": 1,',
     '    "answers": [],',
-    '    "prompt": "要追问或新建任务的清晰提示词",',
+    '    "prompt": "忠实保留用户原话的简洁指令（仅去除口语停顿词和转达壳子，严禁擅自扩写技术细节、排查清单或添加用户未提的要求）",',
     '    "cwd": "可选工作目录路径（若用户要求新建工作区可填预期路径并设 createDir=true）",',
     '    "createDir": false,',
     '    "title": "重命名会话时的新标题",',
@@ -1205,6 +1205,7 @@ function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = null) {
     '5. 如果用户问进度、汇总、某任务结论，使用 type="query_status" 或 "inspect_session"，把关键结论用自然口语念出来；若有待审批，按 1号、2号 简短念出要点和选项。',
     '6. 如果用户追问当前待审批「到底要干嘛 / 具体改了哪 / 原命令是什么 / 有没有风险」，使用 type="inspect_session" 或 "none"，严格对照 pendingApprovals 里的 fullCommand、riskLevel 和 riskReason 用大白话如实解释，绝不隐瞒或淡化删除、强制覆盖、管理员权限或远程部署。',
     '7. 如果用户要新建任务、新建对话或在新/旧项目目录里启动任务，必须把 action.type 设为 "create_task"（填入尽可能提取到的 hostId、cwd、prompt、harness），由后端走多轮确认与真实下发流程；严禁在 action.type="none" 时口头声称「已新建 / 已创建 / 已建立 / 已启动 / 已发给电脑」。',
+    '8. 忠实转达铁律（严禁替用户加话/擅自扩写）：输出 send_prompt 或 create_task 时，action.prompt 必须忠实按用户刚刚说的原话意图，只允许去掉「嗯、那个、就是说、帮我告诉它、让他…」等口语停顿词与转达壳子，或顺一下明显同音错字，长度原则上不超过用户原话；严禁替用户脑补技术排查清单、专业架构名词、额外步骤或修改要求（例如用户只说「查一下图片和视频打不开」，就只写「查一下图片和视频打开经常失败」，绝不要自行加上 media ticket、SSE、CORS、Range 等用户没说过的内容）。',
     '',
     '当前实时电脑与任务上下文：',
     JSON.stringify({
@@ -1219,6 +1220,90 @@ function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = null) {
       tasks: ctx.tasks,
     }),
   ].join('\n')
+}
+
+function compactSpeechLength(str = '') {
+  return String(str || '')
+    .replace(/[\s，,。！？!?;；:：、\-—()（）[\]【】"'“”‘’`]/g, '')
+    .length
+}
+
+function extractAsciiTechnicalTokens(str = '') {
+  const matches = String(str || '').toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g) || []
+  return [...new Set(matches)]
+}
+
+/**
+ * Clean spoken filler / third-person relay wrappers while keeping the user's real intent verbatim.
+ */
+export function extractFaithfulSpokenInstruction(userText = '') {
+  let s = String(userText || '').trim()
+  if (!s) return ''
+  for (let i = 0; i < 3; i += 1) {
+    const next = s
+      .replace(/^(?:嗯+|呃+|啊+|那个|这个|就是说|就是|其实|然后|麻烦你?|请你?|帮我|给我)[，,、\s]*/i, '')
+      .replace(/^(?:告诉[它他她]|跟[它他她]说|对[它他她]说|给[它他她]发(?:个|一条)?(?:指令|消息)?(?:说|让)?|发给[它他她](?:说)?|转告[它他她]|让[它他她]|叫[它他她])[，,：:\s]*/i, '')
+      .trim()
+    if (next === s) break
+    s = next
+  }
+  s = s.replace(/[，,、\s]*(?:让[它他她]|叫[它他她]|麻烦[它他她]|请[它他她])([^，,。！？!?]{2,20}[。！？!?]?)$/, '，请$1')
+  s = s.replace(/^[，,、：:\s]+/, '').trim()
+  return s || String(userText || '').trim()
+}
+
+/**
+ * Anti-expansion safety guard for voice-relayed `send_prompt` / `create_task` instructions.
+ * Prevents the Voice Brain LLM from silently inflating a short spoken request into a long
+ * invented technical checklist (e.g. injecting unmentioned mediaTicket/SSE/CORS/Range specs).
+ */
+export function guardVoiceActionPrompt(rawPrompt = '', userText = '', { recentUserHistory = [] } = {}) {
+  const candidate = String(rawPrompt || '').trim()
+  const rawUser = String(userText || '').trim()
+  if (!rawUser) return { prompt: candidate, guarded: false, reason: '' }
+
+  const cleanUser = extractFaithfulSpokenInstruction(rawUser)
+  if (!candidate) return { prompt: cleanUser, guarded: false, reason: '' }
+
+  const isShortAnaphora =
+    compactSpeechLength(cleanUser) <= 14
+    && /(?:刚才|上面|前面|那个|这个|把.*发|按.*来|就发|发吧|发给[它他她]|告诉[它他她]吧|就这个|对就发)/.test(rawUser)
+
+  const recentUserTexts = (Array.isArray(recentUserHistory) ? recentUserHistory : [])
+    .filter(m => m && m.role === 'user' && m.text)
+    .slice(-2)
+    .map(m => String(m.text).trim())
+    .filter(Boolean)
+
+  const referenceParts = isShortAnaphora && recentUserTexts.length > 0
+    ? [...recentUserTexts, rawUser]
+    : [rawUser]
+  const referenceBlob = referenceParts.join(' ')
+  const refLen = compactSpeechLength(referenceBlob)
+  const candLen = compactSpeechLength(candidate)
+
+  const maxAllowedLen = Math.max(refLen + 18, Math.ceil(refLen * 1.65))
+  const isLengthBloated = refLen >= 6 && candLen > maxAllowedLen
+
+  const allowedAscii = new Set(extractAsciiTechnicalTokens(referenceBlob))
+  const inventedAscii = extractAsciiTechnicalTokens(candidate).filter(tok => !allowedAscii.has(tok))
+  const isJargonInjected = inventedAscii.length >= 2 && candLen > refLen + 6
+
+  if (!isLengthBloated && !isJargonInjected) {
+    return { prompt: candidate, guarded: false, reason: '' }
+  }
+
+  const fallbackText = isShortAnaphora && recentUserTexts.length > 0
+    ? extractFaithfulSpokenInstruction(recentUserTexts[recentUserTexts.length - 1])
+    : cleanUser
+
+  return {
+    prompt: fallbackText || rawUser,
+    guarded: true,
+    reason: isLengthBloated ? 'length_bloat' : 'invented_jargon',
+    originalCandidateLength: candidate.length,
+    inventedTerms: inventedAscii.slice(0, 6),
+  }
 }
 
 export function runNativeRuleRouter(userText = '', ctx = {}) {
@@ -2790,6 +2875,24 @@ export class VoiceCopilotEngine {
       type: ACTION_TYPE_ALIASES[rawActionType] || rawActionType || 'none',
     }
 
+    // Anti-expansion guard: NEVER let the Voice Brain LLM silently inflate a user's short spoken instruction
+    // into a long invented technical checklist when forwarding `send_prompt` or `create_task`!
+    let promptGuardMeta = null
+    if (action.type === 'send_prompt' || action.type === 'create_task') {
+      const candidatePrompt = String(action.prompt || action.text || '').trim()
+      if (candidatePrompt) {
+        const guarded = guardVoiceActionPrompt(candidatePrompt, userText, {
+          recentUserHistory: this.turnHistory.get(voiceSessionId) || [],
+        })
+        if (guarded.guarded) {
+          action.prompt = guarded.prompt
+          if (action.text !== undefined) action.text = guarded.prompt
+          action._promptGuarded = true
+          promptGuardMeta = guarded
+        }
+      }
+    }
+
     // Harness Guardrail: NEVER let the LLM blind-create a task without host + workspace (existing or new) confirmation!
     if (!skipTaskConfirm && !dryRun && action.type === 'create_task') {
       const staged = this.draftManager.startDraft(voiceSessionId, { userText, seedAction: action, ctx })
@@ -2803,8 +2906,13 @@ export class VoiceCopilotEngine {
         userText,
         spokenReply: replyWithPreface,
         spokenChunks: splitIntoProgressiveTtsChunks(replyWithPreface),
-        action: { type: 'stage_new_task' },
-        execution: { executed: false, dryRun: false, type: 'stage_new_task' },
+        action: { type: 'stage_new_task', ...(promptGuardMeta ? { _promptGuarded: true } : {}) },
+        execution: {
+          executed: false,
+          dryRun: false,
+          type: 'stage_new_task',
+          ...(promptGuardMeta ? { promptGuarded: true, promptGuardReason: promptGuardMeta.reason } : {}),
+        },
         expectReply: true,
         draftCard: staged.draftCard,
         pinChallenge: this.pinStore.getActive(voiceSessionId),
@@ -2817,6 +2925,10 @@ export class VoiceCopilotEngine {
       l2Policy: prefs.l2Policy,
       focusedApproval: activeFocus,
     })
+    if (promptGuardMeta) {
+      execution.promptGuarded = true
+      execution.promptGuardReason = promptGuardMeta.reason
+    }
 
     let spokenReply = String(execution.overrideReply || parsed?.spokenReply || '已处理。').trim()
     if (draftPreface) {
