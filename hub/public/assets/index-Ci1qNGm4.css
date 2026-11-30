@@ -42,7 +42,7 @@
       padding-bottom: var(--safe-bottom);
     }
 
-    :root.ios-native-shell-v1 #htmlPreviewOverlay > div:first-child {
+    :root.ios-native-shell-v1 #htmlPreviewOverlay>div:first-child {
       padding-top: max(10px, var(--safe-top)) !important;
     }
 
@@ -325,6 +325,7 @@
     }
 
     @media (prefers-color-scheme: dark) {
+
       :root:not([data-theme="light"]) body.tab-settings-active .primary-pane,
       :root:not([data-theme="light"]) body.tab-settings-active .main-viewport {
         background: #000000;
@@ -1342,12 +1343,14 @@
       gap: 8px;
       flex-shrink: 0;
     }
+
     .chat-agy-cli-banner .agy-cli-actions {
       display: flex;
       align-items: center;
       gap: 6px;
       flex-shrink: 0;
     }
+
     .chat-agy-cli-btn {
       border: none;
       background: #d97706;
@@ -1359,10 +1362,12 @@
       cursor: pointer;
       white-space: nowrap;
     }
+
     .chat-agy-cli-btn:disabled {
       opacity: 0.65;
       cursor: default;
     }
+
     .chat-agy-cli-close {
       border: none;
       background: transparent;
@@ -1372,6 +1377,7 @@
       padding: 2px 5px;
       cursor: pointer;
     }
+
     .ios-agy-cli-callout {
       margin-top: 10px;
       padding: 11px 12px;
@@ -1382,6 +1388,7 @@
       line-height: 1.5;
       color: var(--text);
     }
+
     .ios-agy-cli-callout.ready {
       background: rgba(16, 185, 129, 0.08);
       border-color: rgba(16, 185, 129, 0.24);
@@ -4272,6 +4279,7 @@
       border-bottom-color: rgba(245, 158, 11, 0.28);
       color: #fde68a;
     }
+
     :root[data-theme="dark"] .chat-agy-cli-close {
       color: #fcd34d;
     }
@@ -4525,6 +4533,7 @@
         border-bottom-color: rgba(245, 158, 11, 0.28);
         color: #fde68a;
       }
+
       :root:not([data-theme="light"]) .chat-agy-cli-close {
         color: #fcd34d;
       }
@@ -5506,9 +5515,10 @@
     }
 
     @media (min-width: 769px) {
-      .walk-mode-overlay > .walk-top-bar,
-      .walk-mode-overlay > .walk-stage,
-      .walk-mode-overlay > .walk-orb-dock {
+
+      .walk-mode-overlay>.walk-top-bar,
+      .walk-mode-overlay>.walk-stage,
+      .walk-mode-overlay>.walk-orb-dock {
         width: 100%;
         max-width: 460px;
         margin-left: auto;
@@ -5663,6 +5673,7 @@
         transform: translateX(-50%);
         width: min(440px, calc(100vw - 32px));
       }
+
       .walk-mini-bar.in-chat {
         top: auto;
         bottom: 18px;
@@ -6662,8 +6673,13 @@
     }
 
     @keyframes walkOrbSpin {
-      from { transform: rotate(0deg); }
-      to { transform: rotate(360deg); }
+      from {
+        transform: rotate(0deg);
+      }
+
+      to {
+        transform: rotate(360deg);
+      }
     }
 
     .walk-mic-caption {
@@ -9162,9 +9178,11 @@
         color: #f8fafc;
         border-color: rgba(255, 255, 255, 0.14);
       }
+
       :root:not([data-theme="light"]) .vp-inline-notice.warn {
         color: #fbbf24;
       }
+
       :root:not([data-theme="light"]) .vp-inline-fix-btn {
         background: rgba(251, 191, 36, 0.18);
         color: #fde68a;
@@ -9441,14 +9459,17 @@
       :root:not([data-theme="light"]) .copilot-status-badge.tone-success {
         color: #34d399;
       }
+
       :root:not([data-theme="light"]) .copilot-status-badge.tone-warning {
         color: #fbbf24;
       }
+
       :root:not([data-theme="light"]) .copilot-status-badge.tone-danger,
       :root:not([data-theme="light"]) .copilot-btn.danger,
       :root:not([data-theme="light"]) .copilot-error-box {
         color: #fca5a5;
       }
+
       :root:not([data-theme="light"]) .copilot-card-inner {
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
       }
@@ -9464,7 +9485,7 @@
       gap: 4px;
     }
 
-    .user-bubble-group > .bubble.user {
+    .user-bubble-group>.bubble.user {
       max-width: 100%;
     }
 
@@ -9710,24 +9731,70 @@
       font-weight: 600;
     }
 
-    :root[data-theme="dark"] .revert-action-chip.modify { color: #fbbf24; }
-    :root[data-theme="dark"] .revert-action-chip.delete { color: #fca5a5; }
-    :root[data-theme="dark"] .revert-action-chip.create { color: #34d399; }
-    :root[data-theme="dark"] .revert-preview-status.clean { color: #34d399; }
-    :root[data-theme="dark"] .revert-preview-status.warn { color: #fbbf24; }
-    :root[data-theme="dark"] .revert-error-banner { color: #fca5a5; }
-    :root[data-theme="dark"] .revert-action-btn.danger { background: #ef4444; }
-    :root[data-theme="dark"] .revert-action-btn.cancel { color: var(--text-secondary); }
+    :root[data-theme="dark"] .revert-action-chip.modify {
+      color: #fbbf24;
+    }
+
+    :root[data-theme="dark"] .revert-action-chip.delete {
+      color: #fca5a5;
+    }
+
+    :root[data-theme="dark"] .revert-action-chip.create {
+      color: #34d399;
+    }
+
+    :root[data-theme="dark"] .revert-preview-status.clean {
+      color: #34d399;
+    }
+
+    :root[data-theme="dark"] .revert-preview-status.warn {
+      color: #fbbf24;
+    }
+
+    :root[data-theme="dark"] .revert-error-banner {
+      color: #fca5a5;
+    }
+
+    :root[data-theme="dark"] .revert-action-btn.danger {
+      background: #ef4444;
+    }
+
+    :root[data-theme="dark"] .revert-action-btn.cancel {
+      color: var(--text-secondary);
+    }
 
     @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) .revert-action-chip.modify { color: #fbbf24; }
-      :root:not([data-theme="light"]) .revert-action-chip.delete { color: #fca5a5; }
-      :root:not([data-theme="light"]) .revert-action-chip.create { color: #34d399; }
-      :root:not([data-theme="light"]) .revert-preview-status.clean { color: #34d399; }
-      :root:not([data-theme="light"]) .revert-preview-status.warn { color: #fbbf24; }
-      :root:not([data-theme="light"]) .revert-error-banner { color: #fca5a5; }
-      :root:not([data-theme="light"]) .revert-action-btn.danger { background: #ef4444; }
-      :root:not([data-theme="light"]) .revert-action-btn.cancel { color: var(--text-secondary); }
+      :root:not([data-theme="light"]) .revert-action-chip.modify {
+        color: #fbbf24;
+      }
+
+      :root:not([data-theme="light"]) .revert-action-chip.delete {
+        color: #fca5a5;
+      }
+
+      :root:not([data-theme="light"]) .revert-action-chip.create {
+        color: #34d399;
+      }
+
+      :root:not([data-theme="light"]) .revert-preview-status.clean {
+        color: #34d399;
+      }
+
+      :root:not([data-theme="light"]) .revert-preview-status.warn {
+        color: #fbbf24;
+      }
+
+      :root:not([data-theme="light"]) .revert-error-banner {
+        color: #fca5a5;
+      }
+
+      :root:not([data-theme="light"]) .revert-action-btn.danger {
+        background: #ef4444;
+      }
+
+      :root:not([data-theme="light"]) .revert-action-btn.cancel {
+        color: var(--text-secondary);
+      }
     }/* ==================== DSH 滑卡批阅模式 (Triage Swipe Deck) — 独立命名空间样式 ==================== */
 
 /* 列表筛选栏最左侧：低调正方形 4 格小方块入口按钮 */

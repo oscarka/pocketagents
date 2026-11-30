@@ -672,3 +672,67 @@ test('diagnoseVoiceCombination & getCredentialCapabilityBadges surface clear inc
   const dsBadges = getCredentialCapabilityBadges({ provider: 'dashscope' })
   assert.ok(dsBadges.some(b => /流式听写/.test(b.label)) && dsBadges.some(b => /一键全包/.test(b.label)))
 })
+
+test('Volcengine SAUC 2026 doc alignment: sends X-Api-Request-Id, enable_nonstream, force_to_speech_time, and powers one-shot /api/voice/stt', async () => {
+  const { gunzipSync } = await import('node:zlib')
+  let capturedHeaders = null
+  let capturedFullPayload = null
+  const mockSauc = await startMockWsServer((ws, req) => {
+    capturedHeaders = req.headers
+    let gotFirst = false
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return
+      if (!gotFirst) {
+        gotFirst = true
+        const len = data.readUInt32BE(4)
+        capturedFullPayload = JSON.parse(gunzipSync(data.subarray(8, 8 + len)).toString('utf8'))
+        return
+      }
+      const flags = data[1] & 0x0f
+      if ((flags & 0x02) !== 0) {
+        ws.sendBinary(buildMockVolcSaucServerResponse({
+          result: { text: '你好，测试一下聊天框语音输入。' },
+        }, { flags: 0x03, sequence: -2 }))
+      }
+    })
+  })
+
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  const { voiceVault, voiceCopilot } = createHubServer({
+    hub,
+    token: 'secret-hub-tok-123456',
+    voiceConnectWs: (_url, opts) => connectWebSocket(`${mockSauc.wsUrl}/sauc`, opts),
+  })
+  await voiceVault.init()
+  const cred = await voiceVault.upsertCredential({
+    provider: 'volcengine_asr',
+    label: '火山豆包流式',
+    apiKey: 'volc-api-key-2026',
+    resourceId: 'volc.seedasr.sauc.duration',
+  })
+  await voiceVault.upsertProfile({
+    name: '豆包流式',
+    stt: { provider: 'volcengine_asr', credId: cred.credential.id, model: 'volc.seedasr.sauc.duration' },
+    brain: { provider: 'native' },
+    tts: { provider: 'native' },
+    activate: true,
+  })
+
+  try {
+    const fakeWav = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(40), Buffer.alloc(3200, 1)])
+    const sttRes = await voiceCopilot.runStt({
+      audioBase64: fakeWav.toString('base64'),
+      mimeType: 'audio/wav',
+    })
+    assert.equal(sttRes.ok, true)
+    assert.equal(sttRes.text, '你好，测试一下聊天框语音输入。')
+    assert.ok(capturedHeaders['x-api-request-id'], 'X-Api-Request-Id header is required by 2026 Volcengine doc')
+    assert.equal(capturedHeaders['x-api-key'], 'volc-api-key-2026')
+    assert.equal(capturedHeaders['x-api-resource-id'], 'volc.seedasr.sauc.duration')
+    assert.equal(capturedFullPayload.audio.codec, 'raw')
+    assert.equal(capturedFullPayload.request.enable_nonstream, true)
+  } finally {
+    await mockSauc.close()
+  }
+})

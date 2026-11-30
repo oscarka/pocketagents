@@ -1572,6 +1572,16 @@ export class VoiceCopilotEngine {
     if (provider === 'volcengine_asr') {
       const rawUrl = cred.baseUrl || 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash'
       const resourceId = String(stageCfg?.model || cred.resourceId || 'volc.bigasr.auc_turbo').trim() || 'volc.bigasr.auc_turbo'
+      if (resourceId.toLowerCase().includes('.sauc') || rawUrl.toLowerCase().includes('/sauc/')) {
+        const { transcribeWavViaVolcSauc } = await import('./voice-stream-gateway.js')
+        return transcribeWavViaVolcSauc(cred, Buffer.from(cleanB64, 'base64'), {
+          resourceId,
+          mimeType,
+          hotwords,
+          ...(this.connectWs ? { connectWs: this.connectWs } : {}),
+          now: this.now,
+        })
+      }
       const audioFormat = /mp4|m4a/i.test(mimeType)
         ? 'mp4'
         : /mp3|mpeg/i.test(mimeType)
@@ -2233,12 +2243,12 @@ export class VoiceCopilotEngine {
           ? { type: 'deny', code: approval.code, agentId: approval.agentId, optionIndex: Number(action?.optionIndex) || denyIdx }
           : type === 'answer_question'
             ? {
-                type: 'approve',
-                code: approval.code,
-                agentId: approval.agentId,
-                optionIndex: Number(action?.optionIndex) || 1,
-                ...(Array.isArray(action?.answers) ? { answers: action.answers } : {}),
-              }
+              type: 'approve',
+              code: approval.code,
+              agentId: approval.agentId,
+              optionIndex: Number(action?.optionIndex) || 1,
+              ...(Array.isArray(action?.answers) ? { answers: action.answers } : {}),
+            }
             : { type: 'approve', code: approval.code, agentId: approval.agentId, optionIndex: Number(action?.optionIndex) || 1 }
 
       if (dryRun) {
@@ -2422,7 +2432,7 @@ export class VoiceCopilotEngine {
     const playbackCtrl = parsePlaybackControlFastPath(userText, prefs.speechRate || 1.0)
     if (playbackCtrl) {
       if (playbackCtrl.kind === 'set_speed' && !dryRun) {
-        await this.vault.updatePrefs({ speechRate: playbackCtrl.speechRate }).catch(() => {})
+        await this.vault.updatePrefs({ speechRate: playbackCtrl.speechRate }).catch(() => { })
       }
       return {
         ok: true,
@@ -3039,17 +3049,17 @@ export class VoiceCopilotEngine {
           const isConcise = effectiveDetail === 'concise'
           const sumSystemPrompt = isConcise
             ? [
-                '你是 PocketAgents 语音播报编辑。请把 AI 刚完成的工作结论，压缩成 1 到 2 句给耳朵听的自然口语中文摘要（总字数不超过 80 字）。',
-                '要求：说清完成了什么、结果成没成；如果 AI 最后给出了选项或需要用户拍板，简短说出选项要点。',
-                '严禁输出 JSON、Markdown、文件路径、代码、哈希或括号备注，只输出最终要念出来的纯中文句子。',
-              ].join('\n')
+              '你是 PocketAgents 语音播报编辑。请把 AI 刚完成的工作结论，压缩成 1 到 2 句给耳朵听的自然口语中文摘要（总字数不超过 80 字）。',
+              '要求：说清完成了什么、结果成没成；如果 AI 最后给出了选项或需要用户拍板，简短说出选项要点。',
+              '严禁输出 JSON、Markdown、文件路径、代码、哈希或括号备注，只输出最终要念出来的纯中文句子。',
+            ].join('\n')
             : [
-                '你是 PocketAgents 语音播报助手。请把 AI 刚完成的回复整理成自然流畅、适合耳朵听的中文口语播报（约 140 到 280 字）。',
-                '要求：',
-                '1. 不要过度压缩成一句空话，务必讲清具体完成了哪些事、查出的关键原因/数据/改动点；',
-                '2. 如果 AI 给出了多个方案、对比结论或需要用户拍板/下一步指令，完整讲清核心要点和选项；',
-                '3. 去掉 Markdown 符号、代码块、长文件路径、哈希和网址，只输出直接朗读的纯中文口语段落。',
-              ].join('\n')
+              '你是 PocketAgents 语音播报助手。请把 AI 刚完成的回复整理成自然流畅、适合耳朵听的中文口语播报（约 140 到 280 字）。',
+              '要求：',
+              '1. 不要过度压缩成一句空话，务必讲清具体完成了哪些事、查出的关键原因/数据/改动点；',
+              '2. 如果 AI 给出了多个方案、对比结论或需要用户拍板/下一步指令，完整讲清核心要点和选项；',
+              '3. 去掉 Markdown 符号、代码块、长文件路径、哈希和网址，只输出直接朗读的纯中文口语段落。',
+            ].join('\n')
           // Preserve both beginning and tail of long replies so final conclusions & options are never lost
           const brainInput = rawConclusion.length > 2400
             ? `${rawConclusion.slice(0, 1450)}\n……\n${rawConclusion.slice(-900)}`

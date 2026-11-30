@@ -6584,8 +6584,12 @@ function VoiceProviderSheet(props) {
 		style: "margin-top:6px;"
 	}, [
 		{
-			label: "⚡ 2.0 流式实时 (volc.seedasr.sauc.duration)",
+			label: "⚡ 2.0 流式小时版 (volc.seedasr.sauc.duration)",
 			value: "volc.seedasr.sauc.duration"
+		},
+		{
+			label: "2.0 流式并发版 (volc.seedasr.sauc.concurrent)",
+			value: "volc.seedasr.sauc.concurrent"
 		},
 		{
 			label: "2.0 录音标准版 (volc.seedasr.auc)",

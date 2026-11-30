@@ -215,9 +215,11 @@ export function resolveOpenAiRealtimeWsUrl(baseUrl = '', query = '') {
 
 export function buildVolcSaucHeaders(cred, resourceId = '') {
   const resId = String(resourceId || cred?.resourceId || 'volc.seedasr.sauc.duration').trim() || 'volc.seedasr.sauc.duration'
+  const reqId = randomUUID()
   const headers = {
     'X-Api-Resource-Id': resId,
-    'X-Api-Connect-Id': randomUUID(),
+    'X-Api-Request-Id': reqId,
+    'X-Api-Connect-Id': reqId,
   }
   if (cred?.apiKey) {
     headers['X-Api-Key'] = cred.apiKey
@@ -425,21 +427,23 @@ class VolcengineSaucAdapter {
     const formattedHotwords = [...new Set(
       (Array.isArray(this.hotwords) ? this.hotwords : [])
         .map(w => String(w || '').trim())
-        .filter(w => w.length >= 2 && w.length <= 24),
+        .filter(w => w.length >= 2 && w.length <= 20),
     )]
-      .slice(0, 30)
+      .slice(0, 15) // Volcengine SAUC caps corpus.context at 100 tokens
       .map(word => ({ word }))
 
     const fullReq = buildVolcSaucFullRequest({
       user: { uid: 'pocketagents-stream' },
-      audio: { format: 'pcm', rate: 16000, bits: 16, channel: 1 },
+      audio: { format: 'pcm', codec: 'raw', rate: 16000, bits: 16, channel: 1 },
       request: {
         model_name: 'bigmodel',
+        enable_nonstream: true,
         enable_itn: true,
         enable_punc: true,
         enable_ddc: true,
         show_utterances: true,
         end_window_size: 800,
+        force_to_speech_time: 1000,
         result_type: 'single',
         ...(formattedHotwords.length > 0
           ? { corpus: { context: JSON.stringify({ hotwords: formattedHotwords }) } }
@@ -460,7 +464,9 @@ class VolcengineSaucAdapter {
         const text = String(u?.text || '').trim()
         if (!text) continue
         if (u?.definite === true) {
-          const uKey = `${u.start_time ?? i}:${u.end_time ?? ''}:${text}`
+          const uKey = (u.start_time !== undefined && u.end_time !== undefined)
+            ? `${u.start_time}:${u.end_time}`
+            : `${i}:${text}`
           if (!this.emittedUtterances.has(uKey)) {
             this.emittedUtterances.add(uKey)
             if (this.emittedUtterances.size > 200) {
@@ -1205,8 +1211,14 @@ export async function probeStreamingCredential(cred, { connectWs = connectWebSoc
         })
         ws.sendBinary(buildVolcSaucFullRequest({
           user: { uid: 'pocketagents-probe' },
-          audio: { format: 'pcm', rate: 16000, bits: 16, channel: 1 },
-          request: { model_name: 'bigmodel', enable_itn: true, enable_punc: true, show_utterances: true },
+          audio: { format: 'pcm', codec: 'raw', rate: 16000, bits: 16, channel: 1 },
+          request: {
+            model_name: 'bigmodel',
+            enable_nonstream: true,
+            enable_itn: true,
+            enable_punc: true,
+            show_utterances: true,
+          },
         }))
         ws.sendBinary(buildVolcSaucAudioPacket(Buffer.alloc(3200), { isLast: true, compress: false }))
       })
@@ -1319,6 +1331,132 @@ export async function probeStreamingCredential(cred, { connectWs = connectWebSoc
   }
 
   return { ok: false, provider, latencyMs: now() - t0, error: `不支持的流式服务商：${provider}` }
+}
+
+/**
+ * One-shot transcription helper so Chat Hold-to-Talk (`/api/voice/stt`) also works seamlessly
+ * when the user switches their `volcengine_asr` credential to `volc.seedasr.sauc.duration`.
+ */
+export async function transcribeWavViaVolcSauc(
+  cred,
+  audioBuffer,
+  { resourceId = '', mimeType = 'audio/wav', hotwords = [], connectWs = connectWebSocket, now = () => Date.now() } = {},
+) {
+  const t0 = now()
+  const resId = String(resourceId || cred?.resourceId || 'volc.seedasr.sauc.duration').trim() || 'volc.seedasr.sauc.duration'
+  const wsUrl = resolveVolcSaucWsUrl(cred?.baseUrl)
+  await assertSafeVoiceWsUrl(wsUrl, { resolveDns: connectWs === connectWebSocket })
+
+  const rawBuf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || [])
+  const isWav = rawBuf.length > 44 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF'
+  const audioFormat = isWav
+    ? 'wav'
+    : /mp3|mpeg/i.test(mimeType)
+      ? 'mp3'
+      : /ogg/i.test(mimeType)
+        ? 'ogg'
+        : 'pcm'
+
+  const formattedHotwords = [...new Set(
+    (Array.isArray(hotwords) ? hotwords : [])
+      .map(w => String(w || '').trim())
+      .filter(w => w.length >= 2 && w.length <= 20),
+  )]
+    .slice(0, 15)
+    .map(word => ({ word }))
+
+  let ws = null
+  try {
+    ws = await connectWs(wsUrl, {
+      headers: buildVolcSaucHeaders(cred, resId),
+      timeoutMs: 12_000,
+    })
+
+    const text = await new Promise((resolve, reject) => {
+      let bestText = ''
+      let settled = false
+      const done = (err, val = '') => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) reject(err)
+        else resolve(val)
+      }
+      const timer = setTimeout(() => done(null, bestText), 15_000)
+      timer.unref?.()
+
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) return
+        const frame = parseVolcSaucServerFrame(data)
+        if (!frame) return
+        if (frame.isError) {
+          done(new Error(frame.errorMessage || `豆包流式听写错误 (${frame.errorCode})`))
+          return
+        }
+        const candidate = String(frame.payload?.result?.text || frame.payload?.text || '').trim()
+        if (candidate) bestText = candidate
+        if (frame.isLast) {
+          done(null, bestText)
+        }
+      })
+      ws.on('error', err => done(err))
+      ws.on('close', () => done(null, bestText))
+
+      ws.sendBinary(buildVolcSaucFullRequest({
+        user: { uid: 'pocketagents-stt' },
+        audio: {
+          format: audioFormat,
+          ...(audioFormat === 'pcm' || audioFormat === 'wav' ? { codec: 'raw', rate: 16000, bits: 16, channel: 1 } : {}),
+        },
+        request: {
+          model_name: 'bigmodel',
+          enable_nonstream: true,
+          enable_itn: true,
+          enable_punc: true,
+          enable_ddc: true,
+          show_utterances: true,
+          result_type: 'full',
+          ...(formattedHotwords.length > 0
+            ? { corpus: { context: JSON.stringify({ hotwords: formattedHotwords }) } }
+            : {}),
+        },
+      }))
+
+      // Stream chunks (~200ms = 6400B for 16kHz PCM16) and mark final chunk with isLast=true
+      const chunkSize = 6400
+      if (rawBuf.length === 0) {
+        ws.sendBinary(buildVolcSaucAudioPacket(Buffer.alloc(0), { isLast: true, compress: false }))
+      } else {
+        for (let offset = 0; offset < rawBuf.length; offset += chunkSize) {
+          const end = Math.min(rawBuf.length, offset + chunkSize)
+          const isLast = end >= rawBuf.length
+          ws.sendBinary(buildVolcSaucAudioPacket(rawBuf.subarray(offset, end), { isLast, compress: false }))
+        }
+      }
+    })
+
+    const latencyMs = now() - t0
+    return {
+      ok: true,
+      text: String(text || '').trim(),
+      silence: !String(text || '').trim(),
+      provider: 'volcengine_asr',
+      model: resId,
+      credId: cred.id,
+      latencyMs,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      provider: 'volcengine_asr',
+      model: resId,
+      credId: cred.id,
+      latencyMs: now() - t0,
+      error: err?.message || '豆包流式识别失败',
+    }
+  } finally {
+    try { ws?.close(1000, 'stt_done') } catch { }
+  }
 }
 
 // ── 6. Unified Voice Stream Session Controller ────────────────────────────────
