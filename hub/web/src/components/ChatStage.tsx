@@ -56,6 +56,7 @@ export function ChatStage() {
       </div>
 
       <div class="chat-switch-alert" id="chatSwitchAlert" style="display:none;"></div>
+      <div class="chat-return-banner" id="chatReturnBanner" style="display:none;"></div>
       <div class="chat-offline-banner" id="chatOfflineBanner" style="display:none;"></div>
       <div class="chat-agy-cli-banner" id="chatAgyCliBanner" style="display:none;"></div>
 

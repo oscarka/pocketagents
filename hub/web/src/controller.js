@@ -116,6 +116,20 @@ import {
   createTriageDeckController,
 } from './triage-deck.js';
 import {
+  loadReadingBookmarks,
+  saveReadingBookmarks,
+  getReadingBookmark,
+  getReadingBookmarkMode,
+  captureReadingLeaveState,
+  toggleManualReadingBookmark,
+  clearAutoReadingBookmark,
+  clearReadingBookmark,
+  pickOtherPendingApprovals,
+  createApprovalReturnContext,
+  markApprovalReturnSettled,
+  shouldShowApprovalReturnBanner,
+} from './utils/readingBookmarks.js';
+import {
   createDemoHubState,
   createDemoSandbox,
 } from './demo-sandbox.js';
@@ -844,6 +858,120 @@ export function initHubController() {
   try { if (!isDemoMode) pinnedMap = JSON.parse(localStorage.getItem('dsh_pinned_v4') || '{}'); } catch { }
   try { if (!isDemoMode) seenMap = JSON.parse(localStorage.getItem('dsh_seen_v4') || '{}'); } catch { }
   try { if (!isDemoMode) seenSigMap = JSON.parse(localStorage.getItem('dsh_seen_sig_v1') || '{}'); } catch { }
+
+  // ---- 阅读进度续读、待读标记与审批一键返回状态 ----
+  let readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
+  let approvalReturnCtx = null;
+  let lastClosedReadingSnapshot = null;
+  const pendingRestoreScrollBySession = new Map();
+
+  function persistReadingBookmarks() {
+    if (isDemoMode) return;
+    saveReadingBookmarks(readingBookmarks);
+  }
+
+  function isChatStageCurrentlyOpen() {
+    const chatEl = document.getElementById('chatFullscreen');
+    return Boolean(chatEl?.classList.contains('open') || isDesktopSplitLayout());
+  }
+
+  function snapshotCurrentChatMetrics() {
+    const box = document.getElementById('chatMessages');
+    if (!box || !isChatStageCurrentlyOpen()) {
+      return { scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+    }
+    return {
+      scrollTop: Math.max(0, Math.round(box.scrollTop || 0)),
+      scrollHeight: Math.max(0, Math.round(box.scrollHeight || 0)),
+      clientHeight: Math.max(0, Math.round(box.clientHeight || 0)),
+    };
+  }
+
+  function captureLeavingSessionReadingState(sessionId, metricsArg = null) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    const metrics = metricsArg || snapshotCurrentChatMetrics();
+    const res = captureReadingLeaveState(readingBookmarks, sid, metrics);
+    if (res.changed) {
+      persistReadingBookmarks();
+    }
+    const found = findSessionGlobal(sid);
+    const title = found?.session
+      ? stripRedundantProjectPrefix(found.session.title, found.session.project)
+      : '刚才的会话';
+    if (metrics.clientHeight > 0 && metrics.scrollHeight > 0) {
+      lastClosedReadingSnapshot = {
+        sessionId: sid,
+        title: title || '刚才的会话',
+        scrollTop: metrics.scrollTop,
+        scrollHeight: metrics.scrollHeight,
+        clientHeight: metrics.clientHeight,
+        at: Date.now(),
+      };
+    }
+    return { metrics, title, res };
+  }
+
+  function renderChatReturnBanner(currentSessionId = activeSessionId) {
+    const banner = document.getElementById('chatReturnBanner');
+    if (!banner) return;
+    const show = shouldShowApprovalReturnBanner(approvalReturnCtx, currentSessionId);
+    if (!show || !approvalReturnCtx) {
+      banner.style.display = 'none';
+      banner.dataset.returnSig = '';
+      banner.classList.remove('settled');
+      return;
+    }
+    const settled = Boolean(approvalReturnCtx.approvalSettled);
+    const titleText = String(approvalReturnCtx.fromTitle || '刚才的会话').trim();
+    const pctText = approvalReturnCtx.fromPercent > 0 && approvalReturnCtx.fromPercent < 98
+      ? `（上次看到 ${approvalReturnCtx.fromPercent}%）`
+      : '';
+    const html = `
+      <div class="chat-return-left" onclick="returnToInterruptedReading()">
+        <span class="chat-return-icon">${settled ? '✅' : '📖'}</span>
+        <span class="chat-return-text">${settled ? '审批已提交 · 回到刚才在看的' : '刚才在看'}「${esc(titleText)}」${esc(pctText)}</span>
+      </div>
+      <div class="chat-return-actions">
+        <button type="button" class="chat-return-btn ${settled ? 'settled' : ''}" onclick="returnToInterruptedReading()">↩ ${settled ? '立即返回' : '返回原位'}</button>
+        <button type="button" class="chat-return-dismiss" title="关闭提示" aria-label="关闭提示" onclick="dismissApprovalReturnBanner()">✕</button>
+      </div>
+    `;
+    banner.classList.toggle('settled', settled);
+    banner.style.display = 'flex';
+    const sig = `${langPref}:${settled ? 1 : 0}:${approvalReturnCtx.fromSessionId}:${approvalReturnCtx.fromPercent}:${titleText}`;
+    if (banner.dataset.returnSig !== sig) {
+      banner.dataset.returnSig = sig;
+      banner.innerHTML = html;
+      if (langPref === 'en') applyLangToDom(banner, langPref);
+    }
+  }
+
+  function jumpToApprovalSession(targetSessionId) {
+    const targetId = String(targetSessionId || '').trim();
+    if (!targetId) return;
+    openChat(targetId, { fromApprovalJump: true });
+  }
+
+  function returnToInterruptedReading() {
+    const ctx = approvalReturnCtx;
+    if (!ctx || !ctx.fromSessionId) {
+      dismissApprovalReturnBanner();
+      return;
+    }
+    const targetId = ctx.fromSessionId;
+    const targetTitle = ctx.fromTitle || '刚才的会话';
+    const restoreTop = Math.max(0, Number(ctx.fromScrollTop) || 0);
+    approvalReturnCtx = null;
+    renderChatReturnBanner('');
+    openChat(targetId, { restoreScrollTop: restoreTop, fromReturnJump: true });
+    showToast(`↩ 已回到「${targetTitle.slice(0, 18)}」上次阅读位置`);
+  }
+
+  function dismissApprovalReturnBanner() {
+    approvalReturnCtx = null;
+    renderChatReturnBanner('');
+  }
 
   function syncSessionReadToServer(sessionId, sig, at) {
     if (!sessionId) return;
@@ -1624,6 +1752,7 @@ export function initHubController() {
     const triageCount = sessions.filter(isTriageEligibleSession).length;
     const activeCount = sessions.filter(s => s.hostOnline !== false && (s.status === 'running' || s.status === 'approval')).length;
     const unreadCount = sessions.filter(s => s.hasUnreadConclusion || s.isUnreadInterrupted).length;
+    const readingCount = sessions.filter(s => Boolean(getReadingBookmarkMode(readingBookmarks, s.id))).length;
     const agyCount = sessions.filter(s => s.harness === 'antigravity-ide').length;
     const codexCount = sessions.filter(s => s.harness === 'codex').length;
     const workbuddyCount = sessions.filter(s => s.harness === 'workbuddy').length;
@@ -1639,7 +1768,7 @@ export function initHubController() {
     const strip = document.getElementById('projectStrip');
     const nowDate = new Date();
     const todayKey = `${nowDate.getFullYear()}-${nowDate.getMonth() + 1}-${nowDate.getDate()}`;
-    const stripKey = `${todayKey}:${currentProject}:${sessions.length}:${triageCount}:${activeCount}:${unreadCount}:${agyCount}:${codexCount}:${workbuddyCount}:${doubaoCount}:${claudeCount}:${dshCount}:${projects.map(p => `${p}:${counts[p]}`).join(',')}`;
+    const stripKey = `${todayKey}:${currentProject}:${sessions.length}:${triageCount}:${activeCount}:${unreadCount}:${readingCount}:${agyCount}:${codexCount}:${workbuddyCount}:${doubaoCount}:${claudeCount}:${dshCount}:${projects.map(p => `${p}:${counts[p]}`).join(',')}`;
     if (stripKey === lastRenderedStripKey && strip.children.length > 0) return;
     lastRenderedStripKey = stripKey;
     const prevScrollLeft = strip.scrollLeft;
@@ -1648,6 +1777,9 @@ export function initHubController() {
       `<button class="filter-pill smart-pill ${currentProject === 'SMART_ACTIVE' ? 'active' : ''}" onclick="selectProject('SMART_ACTIVE')">🟢 运行中 <span class="count">${activeCount}</span></button>`,
       `<button class="filter-pill smart-pill ${currentProject === 'SMART_UNREAD' ? 'active' : ''}" onclick="selectProject('SMART_UNREAD')">🔵 已出结论 <span class="count">${unreadCount}</span></button>`
     ];
+    if (readingCount > 0 || currentProject === 'SMART_READING') {
+      smartPills.push(`<button class="filter-pill smart-pill reading-smart-pill ${currentProject === 'SMART_READING' ? 'active' : ''}" onclick="selectProject('SMART_READING')">📖 待读 <span class="count">${readingCount}</span></button>`);
+    }
     if (agyCount > 0) {
       smartPills.push(`<button class="filter-pill smart-pill ${currentProject === 'HARNESS_AGY_IDE' ? 'active' : ''}" onclick="selectProject('HARNESS_AGY_IDE')">${renderHarnessBadgeHtml('antigravity-ide', 'pill')} IDE <span class="count">${agyCount}</span></button>`);
     }
@@ -1705,13 +1837,14 @@ export function initHubController() {
     const filtered = allSessions.filter(s => {
       if (currentProject === 'SMART_ACTIVE' && (s.hostOnline === false || (s.status !== 'running' && s.status !== 'approval'))) return false;
       if (currentProject === 'SMART_UNREAD' && !s.hasUnreadConclusion && !s.isUnreadInterrupted) return false;
+      if (currentProject === 'SMART_READING' && !getReadingBookmarkMode(readingBookmarks, s.id)) return false;
       if (currentProject === 'HARNESS_DSH' && s.harness !== 'dsh') return false;
       if (currentProject === 'HARNESS_AGY_IDE' && s.harness !== 'antigravity-ide') return false;
       if (currentProject === 'HARNESS_CODEX' && s.harness !== 'codex') return false;
       if (currentProject === 'HARNESS_WORKBUDDY' && s.harness !== 'workbuddy') return false;
       if (currentProject === 'HARNESS_DOUBAO' && s.harness !== 'doubao') return false;
       if (currentProject === 'HARNESS_CLAUDE' && s.harness !== 'claude') return false;
-      if (!['ALL', 'SMART_ACTIVE', 'SMART_UNREAD', 'HARNESS_DSH', 'HARNESS_AGY_IDE', 'HARNESS_CODEX', 'HARNESS_WORKBUDDY', 'HARNESS_DOUBAO', 'HARNESS_CLAUDE'].includes(currentProject) && s.project !== currentProject) return false;
+      if (!['ALL', 'SMART_ACTIVE', 'SMART_UNREAD', 'SMART_READING', 'HARNESS_DSH', 'HARNESS_AGY_IDE', 'HARNESS_CODEX', 'HARNESS_WORKBUDDY', 'HARNESS_DOUBAO', 'HARNESS_CLAUDE'].includes(currentProject) && s.project !== currentProject) return false;
       if (!q) return true;
       const compactProj = formatCompactProjectLabel(s.project, nowDate).toLowerCase();
       return s.title.toLowerCase().includes(q) || s.project.toLowerCase().includes(q) || compactProj.includes(q) || s.lastPreview.toLowerCase().includes(q);
@@ -1733,7 +1866,10 @@ export function initHubController() {
       : '';
     const hostsSig = (hubState.hosts || []).map(h => `${h.hostId}:${h.hostName || ''}:${isHostLiveOnline(h) ? 1 : 0}:${formatTime(h.lastSeen)}`).join(',');
     const rowsSig = filtered
-      .map(s => `${s.id}:${s.harness}:${s.hostOnline !== false ? 1 : 0}:${s.status}:${s.approvalObj?.kind || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${s.queuedCount || 0}:${s.hasUnreadConclusion ? 1 : 0}:${s.isUnreadInterrupted ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.pinned ? 1 : 0}:${s.id === activeSessionId ? 1 : 0}:${s.title}:${s.project}:${s.lastRole}:${s.lastPreview}:${s.timeLabel}`)
+      .map(s => {
+        const bm = getReadingBookmark(readingBookmarks, s.id);
+        return `${s.id}:${s.harness}:${s.hostOnline !== false ? 1 : 0}:${s.status}:${s.approvalObj?.kind || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${s.queuedCount || 0}:${s.hasUnreadConclusion ? 1 : 0}:${s.isUnreadInterrupted ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.pinned ? 1 : 0}:${bm ? `${bm.mode}:${bm.percent}` : ''}:${s.id === activeSessionId ? 1 : 0}:${s.title}:${s.project}:${s.lastRole}:${s.lastPreview}:${s.timeLabel}`;
+      })
       .join('|');
     const isInitialSyncPending = Boolean(getToken()) && !authLockConfirmed && !hasLoadedInitialState && (hubState.hosts || []).length === 0;
     const enrollSig = `${hubState.enrollment?.code || ''}:${hubState.enrollment?.joinedCount || 0}:${isInitialSyncPending ? 'sync' : 'ready'}`;
@@ -1814,22 +1950,30 @@ export function initHubController() {
         }
       }
       const isRowOffline = s.hostOnline === false;
+      const readingBm = getReadingBookmark(readingBookmarks, s.id);
       let rowStateClass = isRowOffline ? 'row-host-offline' : '';
       let statusHtml = `<span class="session-time">${esc(s.timeLabel)}</span>`;
+      let statusHasPrimaryBadge = false;
       if (isRowOffline) {
         if (s.queuedCount > 0) {
           statusHtml = `<span class="badge-approval" style="background:var(--amber-soft);color:#b45309;">⏳ ${s.queuedCount} 条排队</span>`;
+          statusHasPrimaryBadge = true;
         } else if (s.status === 'running') {
           statusHtml = `<span class="badge-offline">⚪ 离线 · 上次运行中</span>`;
+          statusHasPrimaryBadge = true;
         } else if (s.status === 'approval') {
           statusHtml = `<span class="badge-offline">⚪ 离线 · 待上线审批</span>`;
+          statusHasPrimaryBadge = true;
         } else if (s.hasUnreadConclusion) {
           statusHtml = `<span class="badge-conclusion" style="opacity:0.75;">🔵 已出结论</span>`;
+          statusHasPrimaryBadge = true;
         } else if (s.isUnreadInterrupted) {
           statusHtml = `<span class="badge-offline">⚪ 离线 · 中断</span>`;
+          statusHasPrimaryBadge = true;
         }
       } else if (s.status === 'approval') {
         rowStateClass = 'row-state-approval';
+        statusHasPrimaryBadge = true;
         const isRowQuestion = Boolean(
           s.approvalObj && (s.approvalObj.kind === 'question' || Array.isArray(s.approvalObj.questions))
         );
@@ -1839,19 +1983,32 @@ export function initHubController() {
             ? `<span class="badge-interrupted">⚠️ ${isRowQuestion ? '选择待重试' : '审批待重试'}</span>`
             : `<span class="badge-approval">⏳ ${isRowQuestion ? '待你选择' : '待你授权'}</span>`;
       } else if (s.queuedCount > 0) {
+        statusHasPrimaryBadge = true;
         statusHtml = `<span class="badge-approval" style="background:var(--amber-soft);color:#b45309;">⏳ ${s.queuedCount} 条排队</span>`;
       } else if (s.status === 'running') {
         rowStateClass = 'row-state-running';
+        statusHasPrimaryBadge = true;
         statusHtml = `<span class="badge-running">● 运行中</span>`;
       } else if (s.hasUnreadConclusion) {
         rowStateClass = 'row-state-conclusion';
+        statusHasPrimaryBadge = true;
         statusHtml = `<span class="badge-conclusion">🔵 已出结论</span>`;
       } else if (s.isUnreadInterrupted) {
         rowStateClass = 'row-state-interrupted';
+        statusHasPrimaryBadge = true;
         statusHtml = `<span class="badge-interrupted">⚠️ 中断待继续</span>`;
+      }
+      if (readingBm && !statusHasPrimaryBadge) {
+        rowStateClass = rowStateClass || (readingBm.mode === 'manual' ? 'row-state-reading-manual' : 'row-state-reading-auto');
+        statusHtml = readingBm.mode === 'manual'
+          ? `<span class="badge-reading manual">📌 待读</span>`
+          : `<span class="badge-reading auto">📖 待续读${readingBm.percent > 0 && readingBm.percent < 98 ? ` ${readingBm.percent}%` : ''}</span>`;
       }
 
       const pinHtml = s.pinned ? `<span class="pin-tag" title="已置顶">📌 置顶</span>` : '';
+      const readingInlineTagHtml = (readingBm && statusHasPrimaryBadge)
+        ? `<span class="reading-mini-tag ${readingBm.mode}" title="${readingBm.mode === 'manual' ? '已标为待读' : `上次读到 ${readingBm.percent}%`}">${readingBm.mode === 'manual' ? '📌 待读' : '📖 待续读'}</span>`
+        : '';
       const shortHostLabel = shortHostMap[s.hostId] || s.hostName;
       const hostBadgeHtml = showHostTag
         ? `<span class="host-mini-tag${isRowOffline ? ' offline' : ''}" title="${esc(s.hostName)}${isRowOffline ? ' (已离线)' : ''}">${isRowOffline ? '⚪ ' : ''}${esc(shortHostLabel)}</span>`
@@ -1873,6 +2030,7 @@ export function initHubController() {
               <div class="session-top-line">
                 <div class="session-title-wrap">
                   ${pinHtml}
+                  ${readingInlineTagHtml}
                   <div class="session-title">${esc(displayTitle)}</div>
                 </div>
                 <div class="session-right-meta">${statusHtml}</div>
@@ -2037,11 +2195,28 @@ export function initHubController() {
     setScrollBottomVisible(false);
   }
 
+  function restoreChatScrollImmediate(boxEl, targetTop) {
+    const box = boxEl || document.getElementById('chatMessages');
+    if (!box) return;
+    programmaticChatScrollUntil = Date.now() + 220;
+    const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+    const clamped = Math.max(0, Math.min(maxTop, Math.round(Number(targetTop) || 0)));
+    box.scrollTop = clamped;
+    lastChatScrollTop = box.scrollTop;
+    const remaining = box.scrollHeight - box.scrollTop - box.clientHeight;
+    setScrollBottomVisible(remaining >= 96);
+  }
+
   function scheduleChatPaintAndScrollSync(targetSessionId) {
     const flushOnce = () => {
-      if (activeSessionId !== targetSessionId || !chatPinnedToBottom) return;
+      if (activeSessionId !== targetSessionId) return;
       const box = document.getElementById('chatMessages');
       if (!box) return;
+      if (pendingRestoreScrollBySession.has(targetSessionId)) {
+        restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(targetSessionId));
+        return;
+      }
+      if (!chatPinnedToBottom) return;
       pinChatToBottomImmediate(box);
     };
     if (typeof requestAnimationFrame === 'function') {
@@ -2054,6 +2229,7 @@ export function initHubController() {
     chatPaintSyncTimer = setTimeout(() => {
       chatPaintSyncTimer = null;
       flushOnce();
+      pendingRestoreScrollBySession.delete(targetSessionId);
     }, 265);
   }
 
@@ -2067,9 +2243,50 @@ export function initHubController() {
     );
   }
 
-  function openChat(sessionId) {
+  function openChat(sessionId, opts = {}) {
     const found = findSessionGlobal(sessionId);
     if (!found) return;
+    const prevSessionId = activeSessionId;
+    const wasChatOpen = isChatStageCurrentlyOpen();
+    if (wasChatOpen && prevSessionId && prevSessionId !== found.session.id) {
+      const left = captureLeavingSessionReadingState(prevSessionId);
+      if (
+        !opts.fromReturnJump
+        && (opts.fromApprovalJump || found.session.status === 'approval')
+      ) {
+        approvalReturnCtx = createApprovalReturnContext({
+          fromSessionId: prevSessionId,
+          fromTitle: left?.title || '刚才的会话',
+          fromScrollTop: left?.metrics?.scrollTop || 0,
+          fromScrollHeight: left?.metrics?.scrollHeight || 0,
+          fromClientHeight: left?.metrics?.clientHeight || 0,
+          toSessionId: found.session.id,
+        });
+      }
+    } else if (
+      !wasChatOpen
+      && !opts.fromReturnJump
+      && found.session.status === 'approval'
+      && lastClosedReadingSnapshot
+      && lastClosedReadingSnapshot.sessionId !== found.session.id
+      && Date.now() - (lastClosedReadingSnapshot.at || 0) < 120_000
+    ) {
+      const snapBm = getReadingBookmark(readingBookmarks, lastClosedReadingSnapshot.sessionId);
+      if (snapBm || (lastClosedReadingSnapshot.scrollHeight - lastClosedReadingSnapshot.scrollTop - lastClosedReadingSnapshot.clientHeight >= 140)) {
+        approvalReturnCtx = createApprovalReturnContext({
+          fromSessionId: lastClosedReadingSnapshot.sessionId,
+          fromTitle: lastClosedReadingSnapshot.title,
+          fromScrollTop: lastClosedReadingSnapshot.scrollTop,
+          fromScrollHeight: lastClosedReadingSnapshot.scrollHeight,
+          fromClientHeight: lastClosedReadingSnapshot.clientHeight,
+          toSessionId: found.session.id,
+        });
+      }
+    }
+    if (approvalReturnCtx && found.session.id === approvalReturnCtx.fromSessionId) {
+      approvalReturnCtx = null;
+    }
+
     activeSessionId = found.session.id;
     activeSessionHostId = found.session.hostId;
     const isRunningOrApprovalOpen = found.session.status === 'running' || found.session.status === 'approval';
@@ -2110,7 +2327,24 @@ export function initHubController() {
     document.body.classList.add('mobile-chat-open');
     artifactsExpandedSessionIds.delete(found.session.id);
     filesExpandedSessionIds.delete(found.session.id);
-    chatPinnedToBottom = true;
+
+    let restoreTop = null;
+    if (typeof opts.restoreScrollTop === 'number' && opts.restoreScrollTop >= 0) {
+      restoreTop = opts.restoreScrollTop;
+    } else if (found.session.status !== 'approval') {
+      const savedBm = getReadingBookmark(readingBookmarks, found.session.id);
+      if (savedBm && savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) {
+        restoreTop = savedBm.scrollTop;
+      }
+    }
+    if (restoreTop !== null) {
+      pendingRestoreScrollBySession.set(found.session.id, restoreTop);
+      chatPinnedToBottom = false;
+    } else {
+      pendingRestoreScrollBySession.delete(found.session.id);
+      chatPinnedToBottom = true;
+    }
+
     lastRenderedChatKey = ''; // 切换会话时强制渲染
     renderActiveChatStage(found);
     scheduleChatPaintAndScrollSync(found.session.id);
@@ -2132,6 +2366,9 @@ export function initHubController() {
   }
 
   function rawCloseChat() {
+    if (activeSessionId) {
+      captureLeavingSessionReadingState(activeSessionId);
+    }
     stopVoiceInput();
     stopAssistantSpeech();
     artifactsExpandedSessionIds.clear();
@@ -2858,33 +3095,57 @@ export function initHubController() {
       }
     }
 
-    // 检查其他在线电脑的会话是否有待确认审批
-    let otherApproval = null;
-    for (const h of hubState.hosts || []) {
-      if (!isHostLiveOnline(h)) continue;
-      const app = (h.bridgeState?.approvals || []).find(a => a.agentId !== s.id);
-      if (app) { otherApproval = { app, host: h }; break; }
-    }
+    // 检查其他在线电脑的会话是否有待确认审批（A: 聊天内顶部就地审批浮条，不离开当前阅读位置即可放行/拒绝）
+    const otherApprovalsInfo = pickOtherPendingApprovals(
+      hubState.hosts || [],
+      s.id,
+      window.__dshSettlingApprovals || {},
+      { isHostOnline: isHostLiveOnline },
+    );
+    const otherApproval = otherApprovalsInfo.primary;
     const alertBar = document.getElementById('chatSwitchAlert');
-    if (otherApproval) {
-      const isOtherQuestion = Boolean(
-        otherApproval.app.kind === 'question' || Array.isArray(otherApproval.app.questions)
-      );
-      const otherProj = otherApproval.app.project ? `${formatCompactProjectLabel(otherApproval.app.project)} / ` : '';
+    if (otherApproval && alertBar) {
+      const app = otherApproval.app;
+      const isOtherQuestion = Boolean(app.kind === 'question' || Array.isArray(app.questions));
+      const otherProj = app.project ? `${formatCompactProjectLabel(app.project)} / ` : '';
+      const rawReason = String(app.lastError ? `⚠️ ${app.lastError}` : (app.promptTitle || app.reason || app.toolName || '')).trim();
+      const countTagHtml = otherApprovalsInfo.totalCount > 1
+        ? `<span class="chat-alert-count">+${otherApprovalsInfo.totalCount - 1}</span>`
+        : '';
+      const actionsHtml = app.settling
+        ? `<button type="button" class="chat-alert-btn primary" disabled>⏳ 处理中…</button>`
+        : isOtherQuestion
+          ? `
+              <button type="button" class="chat-alert-btn primary" onclick="jumpToApprovalSession('${escJsStr(app.agentId)}')">去选择 ›</button>
+              <button type="button" class="chat-alert-btn ghost" onclick="sendApprovalDecision('${escJsStr(otherApproval.host.hostId)}', '${escJsStr(app.code)}', false, 4, '${escJsStr(app.agentId || '')}')">跳过</button>
+            `
+          : `
+              <button type="button" class="chat-alert-btn approve" onclick="sendApprovalDecision('${escJsStr(otherApproval.host.hostId)}', '${escJsStr(app.code)}', true, 1, '${escJsStr(app.agentId || '')}')">✓ 允许</button>
+              <button type="button" class="chat-alert-btn deny" onclick="sendApprovalDecision('${escJsStr(otherApproval.host.hostId)}', '${escJsStr(app.code)}', false, 4, '${escJsStr(app.agentId || '')}')">拒绝</button>
+              <button type="button" class="chat-alert-btn inspect" onclick="jumpToApprovalSession('${escJsStr(app.agentId)}')">进去看</button>
+            `;
       const nextAlertHtml = `
-          <span>${isOtherQuestion ? '💬' : '⏳'} [${esc(otherApproval.host.hostName)}]「${esc(otherProj)}${esc(otherApproval.app.title || otherApproval.app.toolName)}」${isOtherQuestion ? '待你选择' : '待你审批'}</span>
-          <button style="border:none;background:#d97706;color:#fff;border-radius:999px;padding:3px 10px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0;" onclick="openChat('${escJsStr(otherApproval.app.agentId)}')">立即切换 ›</button>
+          <div class="chat-alert-main" onclick="jumpToApprovalSession('${escJsStr(app.agentId)}')">
+            <div class="chat-alert-title-row">
+              <span class="chat-alert-title">${isOtherQuestion ? '💬' : '⚡'} [${esc(otherApproval.host.hostName)}] ${esc(otherProj)}${esc(app.title || app.toolName || (isOtherQuestion ? '待你选择' : '待你审批'))}</span>
+              ${countTagHtml}
+            </div>
+            ${rawReason ? `<div class="chat-alert-desc${app.lastError ? ' is-error' : ''}">${esc(rawReason)}</div>` : ''}
+          </div>
+          <div class="chat-alert-actions">${actionsHtml}</div>
         `;
       alertBar.style.display = 'flex';
-      const nextAlertSig = `${langPref}:${nextAlertHtml}`;
+      const nextAlertSig = `${langPref}:${otherApprovalsInfo.totalCount}:${app.code}:${app.settling ? 1 : 0}:${app.lastError || ''}:${nextAlertHtml}`;
       if (alertBar.dataset.alertSig !== nextAlertSig) {
         alertBar.dataset.alertSig = nextAlertSig;
         alertBar.innerHTML = nextAlertHtml;
+        if (langPref === 'en') applyLangToDom(alertBar, langPref);
       }
-    } else {
+    } else if (alertBar) {
       alertBar.style.display = 'none';
       alertBar.dataset.alertSig = '';
     }
+    renderChatReturnBanner(s.id);
 
     // 先对齐清理已送达的陈旧草稿（如 5G 切后台假失败回填、跨端已发或历史残留），再切换草稿
     reconcileDeliveredComposerDraft(s, found.host);
@@ -3524,7 +3785,9 @@ export function initHubController() {
     box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
     void hydrateInlineChatImages(s, box);
     hydrateAntigravityPluginCards(found.host, box);
-    if (sessionSwitched || chatPinnedToBottom) {
+    if (pendingRestoreScrollBySession.has(s.id)) {
+      restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(s.id));
+    } else if (sessionSwitched || chatPinnedToBottom) {
       pinChatToBottomImmediate(box);
     } else {
       programmaticChatScrollUntil = Date.now() + 150;
@@ -3670,6 +3933,15 @@ export function initHubController() {
 
   function scrollToChatBottom() {
     chatPinnedToBottom = true;
+    if (activeSessionId) {
+      pendingRestoreScrollBySession.delete(activeSessionId);
+      if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+        persistReadingBookmarks();
+        const nextSessions = getNormalizedSessions();
+        renderProjectStrip(nextSessions);
+        renderSessionList(nextSessions);
+      }
+    }
     const box = document.getElementById('chatMessages');
     if (box) {
       programmaticChatScrollUntil = Date.now() + 450;
@@ -3720,6 +3992,12 @@ export function initHubController() {
       if (dist < 48) {
         chatPinnedToBottom = true;
         setScrollBottomVisible(false);
+        if (activeSessionId && clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+          persistReadingBookmarks();
+          const nextSessions = getNormalizedSessions();
+          renderProjectStrip(nextSessions);
+          renderSessionList(nextSessions);
+        }
       } else if (
         Date.now() >= programmaticChatScrollUntil &&
         Date.now() - lastUserUpwardGestureAt < 1600 &&
@@ -3731,6 +4009,14 @@ export function initHubController() {
       }
       lastChatScrollTop = box.scrollTop;
     }, { passive: true });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden' && activeSessionId && isChatStageCurrentlyOpen()) {
+          captureLeavingSessionReadingState(activeSessionId);
+        }
+      });
+    }
 
     // 捕获阶段监听消息流内所有 <img> / <iframe> 异步解码完成：
     // 只要用户当前处于底部阅读状态（未手动上滑翻历史），前序图片撑高布局时立即同步贴底，彻底根治跳回早期消息！
@@ -4398,6 +4684,10 @@ export function initHubController() {
     }
     clearChatAttachmentList(s.id);
     clearComposerDraft(s.id);
+    if (clearAutoReadingBookmark(readingBookmarks, s.id)) {
+      persistReadingBookmarks();
+    }
+    pendingRestoreScrollBySession.delete(s.id);
     if (composerSessionId && composerSessionId !== s.id) {
       clearChatAttachmentList(composerSessionId);
       clearComposerDraft(composerSessionId);
@@ -4685,6 +4975,11 @@ export function initHubController() {
       showToast('❌ 审批发送异常：' + (err?.message || err));
       return;
     }
+    const settledTargetId = explicitAgentId || activeSessionId || '';
+    if (approvalReturnCtx) {
+      approvalReturnCtx = markApprovalReturnSettled(approvalReturnCtx, settledTargetId);
+      renderChatReturnBanner(activeSessionId);
+    }
     scheduleFallbackStateSync();
   }
 
@@ -4813,6 +5108,10 @@ export function initHubController() {
       renderAll();
       showToast('❌ 提交选择异常：' + (err?.message || err));
       return;
+    }
+    if (approvalReturnCtx) {
+      approvalReturnCtx = markApprovalReturnSettled(approvalReturnCtx, targetSessionId);
+      renderChatReturnBanner(activeSessionId);
     }
     scheduleFallbackStateSync();
   }
@@ -8463,6 +8762,14 @@ export function initHubController() {
   function renderActionSheet() {
     const s = actionTargetSession;
     if (!s) return;
+    const readingMode = getReadingBookmarkMode(readingBookmarks, s.id);
+    const readingBm = getReadingBookmark(readingBookmarks, s.id);
+    const readingToggleLabel = readingMode === 'manual'
+      ? '✅ 取消「待读」标记'
+      : '📖 标为待读（稍后继续看）';
+    const clearAutoBtnHtml = readingMode === 'auto'
+      ? `<button class="action-item" onclick="markTargetSessionReadFinished()">✓ 标记为已看完（清除「待续读${readingBm?.percent ? ` ${readingBm.percent}%` : ''}」）</button>`
+      : '';
     document.getElementById('actionSheetTitle').innerHTML = `
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.title)}</span>
         <button style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;" onclick="closeSheet('taskActionSheet')">✕</button>
@@ -8475,12 +8782,40 @@ export function initHubController() {
         <button class="action-item" onclick="togglePinTargetSession()">
           ${s.pinned ? '📌 取消置顶此对话' : '📌 置顶此对话（固定在列表最顶部）'}
         </button>
+        <button class="action-item" onclick="toggleReadingTargetSession()">
+          ${readingToggleLabel}
+        </button>
+        ${clearAutoBtnHtml}
         <button class="action-item" onclick="shareTargetSession()">🔗 生成 AES-256 端到端加密回放链接</button>
         <button class="action-item" onclick="jumpToSessionFiles('${escJsStr(s.hostId)}', '${escJsStr(s.id)}', '${escJsStr(s.cwd)}')">📂 查看【${esc(s.project)}】项目文件夹</button>
         <button class="action-item danger" onclick="deleteTargetSession()">
           ${confirmSheetDelete ? '⚠️ 再次点击确认彻底删除' : '🗑️ 删除此条会话记录'}
         </button>
       `;
+  }
+
+  function toggleReadingTargetSession() {
+    if (!actionTargetSession) return;
+    const id = actionTargetSession.id;
+    const metrics = (activeSessionId === id && isChatStageCurrentlyOpen())
+      ? snapshotCurrentChatMetrics()
+      : {};
+    const res = toggleManualReadingBookmark(readingBookmarks, id, metrics);
+    persistReadingBookmarks();
+    closeSheet('taskActionSheet');
+    showToast(res.marked ? '📖 已标为待读，可在列表「📖 待读」一键找回' : '✅ 已取消待读标记');
+    renderAll();
+  }
+
+  function markTargetSessionReadFinished() {
+    if (!actionTargetSession) return;
+    const id = actionTargetSession.id;
+    clearReadingBookmark(readingBookmarks, id);
+    pendingRestoreScrollBySession.delete(id);
+    persistReadingBookmarks();
+    closeSheet('taskActionSheet');
+    showToast('✅ 已标记为看完');
+    renderAll();
   }
 
   function togglePinTargetSession() {
@@ -12282,6 +12617,11 @@ export function initHubController() {
     openSessionActions,
     renderActionSheet,
     togglePinTargetSession,
+    toggleReadingTargetSession,
+    markTargetSessionReadFinished,
+    jumpToApprovalSession,
+    returnToInterruptedReading,
+    dismissApprovalReturnBanner,
     saveInlineRename,
     shareTargetSession,
     openShareResultSheet,
@@ -12321,8 +12661,9 @@ export function initHubController() {
     __dshHandleNativePushTap: (payload = {}) => {
       try {
         const targetAgentId = String(payload?.agentId || '').trim();
+        const isApprovalPush = payload?.type === 'approval' || payload?.type === 'question';
         if (targetAgentId) {
-          openChat(targetAgentId);
+          openChat(targetAgentId, { fromApprovalJump: isApprovalPush });
         } else {
           fetchState({ silent: true, forceFresh: true });
         }
