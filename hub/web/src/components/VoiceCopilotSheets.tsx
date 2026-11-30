@@ -228,6 +228,7 @@ export function VoiceCopilotSheets() {
   const [lastUserText, setLastUserText] = useState('');
   const [livePartialText, setLivePartialText] = useState('');
   const [streamActiveLabel, setStreamActiveLabel] = useState('');
+  const [streamConnecting, setStreamConnecting] = useState(false);
   const [lastReplyText, setLastReplyText] = useState('我在听，直接说话就行：可核对新建任务、审批放行、查进度或操控任意电脑会话。');
   const [lastActionBadge, setLastActionBadge] = useState('');
   const [lastLatencyBadge, setLastLatencyBadge] = useState('');
@@ -413,13 +414,33 @@ export function VoiceCopilotSheets() {
         setWalkOpen(true);
         setWalkExpanded(true);
         void (async () => {
-          await refreshConfig(true);
-          // Let React commit `[walkOpen]` keepalive effect, then await its native bridge promise
-          await new Promise(resolve => setTimeout(resolve, 120));
-          if (keepAlivePromiseRef.current) {
-            await keepAlivePromiseRef.current.catch(() => {});
+          const alreadyHydrated = Boolean(configRef.current?.credentials?.length);
+          const preStreamCap = alreadyHydrated ? resolveClientStreamCapability(configRef.current) : { supported: false };
+          if (preStreamCap.supported && configRef.current?.prefs?.autoVad) {
+            // Fast path for live streaming: kick off WebSocket + mic immediately in parallel
+            // without stalling on HTTP config refresh or Swift AVAudioEngine warm-up!
+            void refreshConfig(true);
+            if (
+              aiTabActiveRef.current
+              && walkOpenRef.current
+              && walkPhaseRef.current === 'idle'
+              && !userPausedHandsFreeRef.current
+              && !walkTextInputOpenRef.current
+            ) {
+              void startWalkListening({ isAutoFollowUp: true, noSpeechTimeoutMs: 14000, silentOnNoMic: true });
+            }
+            return;
           }
-          await new Promise(resolve => setTimeout(resolve, 60));
+          await refreshConfig(true);
+          const postStreamCap = resolveClientStreamCapability(configRef.current);
+          if (!postStreamCap.supported) {
+            // Let React commit `[walkOpen]` keepalive effect, then await its native bridge promise
+            await new Promise(resolve => setTimeout(resolve, 120));
+            if (keepAlivePromiseRef.current) {
+              await keepAlivePromiseRef.current.catch(() => {});
+            }
+            await new Promise(resolve => setTimeout(resolve, 60));
+          }
           if (
             aiTabActiveRef.current
             && walkOpenRef.current
@@ -956,8 +977,19 @@ export function VoiceCopilotSheets() {
     }
     const extraOpts = buildWalkNativeExtraOpts(configRef.current);
     const keepAliveSig = JSON.stringify([true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts]);
-    lastKeepAliveSigRef.current = keepAliveSig;
-    if (walkPhaseRef.current !== 'listening' && walkPhaseRef.current !== 'speaking') {
+    const willAutoStreamNow = Boolean(
+      aiTabActiveRef.current
+      && configRef.current?.prefs?.autoVad
+      && !userPausedHandsFreeRef.current
+      && resolveClientStreamCapability(configRef.current).supported,
+    );
+    if (
+      !willAutoStreamNow
+      && !streamClientRef.current?.isActive()
+      && walkPhaseRef.current !== 'listening'
+      && walkPhaseRef.current !== 'speaking'
+    ) {
+      lastKeepAliveSigRef.current = keepAliveSig;
       keepAlivePromiseRef.current = setWalkBackgroundKeepAlive(true, duckMusic, keepMicWarm, proactiveBriefing, walkUsesCloudTts, extraOpts);
     }
     void drainNativeSpokenBriefings().then(items => {
@@ -984,11 +1016,17 @@ export function VoiceCopilotSheets() {
   }, [walkOpen]);
 
   // Keep native iOS background keepalive options in sync when user toggles footer switches or config hydrates.
-  // CRITICAL: NEVER invoke setBackgroundKeepAlive while `listening` or `speaking` — on iOS PocketAgentsShell v1.1.6,
-  // setBackgroundKeepAlive resets AVAudioSession to idle A2DP mix mode and freezes an active AVAudioEngine recording tap!
+  // CRITICAL: NEVER invoke setBackgroundKeepAlive while `listening`, `speaking`, or live streaming is active —
+  // on iOS PocketAgentsShell, setBackgroundKeepAlive resets AVAudioSession and freezes active mic capture!
   useEffect(() => {
     if (!walkOpen) return;
-    if (walkPhase === 'listening' || walkPhase === 'speaking' || walkPhaseRef.current === 'listening' || walkPhaseRef.current === 'speaking') {
+    if (
+      streamClientRef.current?.isActive()
+      || walkPhase === 'listening'
+      || walkPhase === 'speaking'
+      || walkPhaseRef.current === 'listening'
+      || walkPhaseRef.current === 'speaking'
+    ) {
       return;
     }
     const duckMusic = config.prefs.duckMusicMode !== false;
@@ -1471,8 +1509,12 @@ export function VoiceCopilotSheets() {
     if (streamClientRef.current?.isActive()) {
       postNativeVoiceDiag('stream_stopped', `reason=${reason}`);
       streamClientRef.current.stop();
+      setStreamConnecting(false);
       setStreamActiveLabel('');
       setLivePartialText('');
+      lastKeepAliveSigRef.current = '';
+    } else {
+      setStreamConnecting(false);
     }
     if (recorderRef.current?.isRecording()) {
       const st = recorderRef.current.getLastStats();
@@ -2063,6 +2105,16 @@ export function VoiceCopilotSheets() {
 
     if (data.playbackControl && data.playbackControl.kind) {
       const pc = data.playbackControl;
+      if (pc.kind === 'barge_in_stop') {
+        const b = '🔇 已语音打断播报';
+        setLastActionBadge(b);
+        pushReceipt(clean, b, true);
+        playEarcon('done');
+        if (streamClientRef.current?.isActive()) {
+          setWalkPhase('listening');
+        }
+        return;
+      }
       const pcBadge =
         pc.kind === 'set_speed'
           ? `⏩ 语速 ${pc.speechRate}x`
@@ -2122,8 +2174,8 @@ export function VoiceCopilotSheets() {
         : null;
     try {
       setWalkAudioSessionMode('play-and-record');
-      setWalkPhase('listening');
-      playEarcon('listen');
+      setStreamConnecting(true);
+      setLastActionBadge('⏳ 正在连接实时通道…');
       assistantStreamBufRef.current = '';
       setLivePartialText('');
 
@@ -2137,12 +2189,30 @@ export function VoiceCopilotSheets() {
         focusedApproval: focusedApprovalRef.current,
         speechRate: cfg.prefs.speechRate || 1.0,
         speechPlayer: playerRef.current,
+        beforeMicStart: isNativeIosShell()
+          ? async () => {
+              // Release Swift's competing AVAudioEngine cleanly BEFORE WebKit getUserMedia acquires
+              // full-duplex .playAndRecord, eliminating the iOS audio_interruption_began startup stall!
+              if (keepAlivePromiseRef.current) {
+                await keepAlivePromiseRef.current.catch(() => {});
+              }
+              lastKeepAliveSigRef.current = '';
+              await setWalkBackgroundKeepAlive(false, false, false, 'manual').catch(() => {});
+            }
+          : undefined,
         callbacks: {
           onReady: info => {
             const label = info.providerLabel || (info.mode === 'realtime' ? '一键实时通话' : '实时流式听写');
+            setStreamConnecting(false);
             setStreamActiveLabel(label);
+            setWalkPhase('listening');
             setLastActionBadge(`⚡ ${label} 已连通`);
-            postNativeVoiceDiag('stream_ready', `mode=${info.mode} adapter=${info.adapter} model=${info.model}`);
+            playEarcon('listen');
+            postNativeVoiceDiag(
+              'stream_ready',
+              `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0}`,
+              info.totalMs ?? 0,
+            );
           },
           onLevel: lvl => setMicLevel(lvl),
           onSpeechStarted: () => {
@@ -2180,20 +2250,34 @@ export function VoiceCopilotSheets() {
               setWalkPhase('idle');
             }
           },
+          onBargeIn: (reason, txt) => {
+            if (streamClientRef.current?.isActive()) {
+              setWalkPhase('listening');
+            }
+            setLastActionBadge('🎙️ 已打断 · 正在听你说');
+            postNativeVoiceDiag('stream_barge_in', `reason=${reason} txt=${String(txt || '').slice(0, 24)}`);
+          },
+          onDiag: (ev, detail) => {
+            postNativeVoiceDiag(ev, detail);
+          },
           onError: (msg, fatal) => {
             postNativeVoiceDiag('stream_error', `fatal=${fatal ? 1 : 0} msg=${msg.slice(0, 120)}`);
             setLastActionBadge(`⚠️ ${msg.slice(0, 32)}`);
             if (fatal) {
+              setStreamConnecting(false);
               setStreamActiveLabel('');
               setLivePartialText('');
+              lastKeepAliveSigRef.current = '';
               setWalkPhase('idle');
               if (!silentOnError) toast(`⚠️ ${msg}`);
             }
           },
           onClose: () => {
+            setStreamConnecting(false);
             setStreamActiveLabel('');
             setLivePartialText('');
             setMicLevel(0);
+            lastKeepAliveSigRef.current = '';
             if (walkPhaseRef.current !== 'idle') setWalkPhase('idle');
             if (configRef.current?.prefs?.duckMusicMode !== false) {
               setWalkAudioSessionMode('ambient');
@@ -2202,8 +2286,10 @@ export function VoiceCopilotSheets() {
         },
       });
     } catch (err: any) {
+      setStreamConnecting(false);
       setStreamActiveLabel('');
       setLivePartialText('');
+      lastKeepAliveSigRef.current = '';
       setWalkPhase('idle');
       postNativeVoiceDiag('stream_start_error', `err=${String(err?.message || 'unknown').slice(0, 120)}`);
       if (configRef.current?.prefs?.duckMusicMode !== false) {
@@ -2297,8 +2383,12 @@ export function VoiceCopilotSheets() {
   const toggleWalkMic = async () => {
     playerRef.current?.unlockAudio();
     if (streamClientRef.current?.isActive()) {
-      if (walkPhaseRef.current === 'speaking') {
-        streamClientRef.current.bargeIn();
+      if (
+        walkPhaseRef.current === 'speaking'
+        || walkPhaseRef.current === 'thinking'
+        || streamClientRef.current.isSpeaking()
+      ) {
+        streamClientRef.current.bargeIn({ reason: 'manual_orb' });
         setWalkPhase('listening');
         toast('🎙️ 已打断，请直接说话');
         return;
@@ -3027,7 +3117,11 @@ export function VoiceCopilotSheets() {
                     void toggleWalkMic();
                   }}
                 >
-                  {walkPhase === 'listening' ? (
+                  {streamConnecting ? (
+                    <svg class="walk-orb-spinner" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                      <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                    </svg>
+                  ) : walkPhase === 'listening' ? (
                     <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
                       <rect x="6" y="6" width="12" height="12" rx="3" />
                     </svg>
@@ -3070,7 +3164,9 @@ export function VoiceCopilotSheets() {
             </div>
 
             <div class={`walk-mic-caption phase-${walkPhase}`}>
-              {streamActiveLabel
+              {streamConnecting
+                ? '⏳ 正在并行连接实时语音通道与麦克风…'
+                : streamActiveLabel
                 ? (walkPhase === 'speaking'
                     ? `⚡ ${streamActiveLabel} · 开口即可随时插嘴打断`
                     : `⚡ ${streamActiveLabel} · 直接说话，边说边出字幕`)

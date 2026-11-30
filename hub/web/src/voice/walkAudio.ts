@@ -254,6 +254,21 @@ export function supportsWalkAudioSession(): boolean {
 }
 
 let sharedAudioCtx: AudioContext | null = null;
+let walkStreamAudioActive = false;
+
+/**
+ * Mark whether full-duplex WebSocket streaming audio (`getUserMedia` + Web Audio output)
+ * is currently active. While active inside the native iOS shell, we MUST NOT call Swift's
+ * `nativeBridge.playEarcon` / `stopPlayback(true)` because they reconfigure `AVAudioSession`
+ * to `.playback`, which immediately mutes/interrupts WebKit's live `getUserMedia` microphone!
+ */
+export function setWalkStreamAudioActive(active: boolean): void {
+  walkStreamAudioActive = Boolean(active);
+}
+
+export function isWalkStreamAudioActive(): boolean {
+  return walkStreamAudioActive;
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -274,7 +289,7 @@ function getAudioContext(): AudioContext | null {
 
 export function playEarcon(kind: EarconKind): void {
   const nativeBridge = getNativeAudioBridge();
-  if (nativeBridge?.playEarcon) {
+  if (nativeBridge?.playEarcon && !walkStreamAudioActive) {
     void nativeBridge.playEarcon(kind).catch(() => {});
     return;
   }
@@ -1236,7 +1251,7 @@ export class WalkSpeechPlayer {
       }
     } catch {}
     const nativeBridge = getNativeAudioBridge();
-    if (nativeBridge?.stopPlayback) {
+    if (nativeBridge?.stopPlayback && !walkStreamAudioActive) {
       void nativeBridge.stopPlayback(true).catch(() => {});
     }
   }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { buildDynamicVoiceContext, resamplePcm16Mono } from './voice-copilot.js'
 import { assertSafeVoiceWsUrl } from './voice-vault.js'
+import { evaluateStreamingBargeIn } from './web/src/voice/bargeInGate.js'
 import { WS_OPEN, acceptWebSocketUpgrade, connectWebSocket, rejectUpgradeSocket } from './ws-lite.js'
 
 const MAX_ACTIVE_STREAM_SESSIONS = 16
@@ -445,7 +446,7 @@ class VolcengineSaucAdapter {
         enable_punc: true,
         enable_ddc: true,
         show_utterances: true,
-        end_window_size: 800,
+        end_window_size: 700,
         force_to_speech_time: 1000,
         result_type: 'single',
         ...(formattedHotwords.length > 0
@@ -1568,6 +1569,12 @@ export class VoiceStreamGateway {
       profileId: '',
       epoch: 1,
       isSpeaking: false,
+      clientSpeaking: false,
+      isThinking: false,
+      lastSpokenReply: '',
+      lastSpeakingEndedAt: 0,
+      estimatedAudioEndAt: 0,
+      bargeInAt: 0,
       activeTurnPromise: Promise.resolve(),
       lastActivityAt: this.now(),
       closed: false,
@@ -1578,6 +1585,12 @@ export class VoiceStreamGateway {
       if (!session.closed && clientWs.readyState === WS_OPEN) {
         clientWs.sendJson(obj)
       }
+    }
+
+    const isAiSpeakingNow = () => {
+      if (session.isSpeaking || session.clientSpeaking) return true
+      if (session.estimatedAudioEndAt > 0 && this.now() < session.estimatedAudioEndAt) return true
+      return false
     }
 
     const cleanup = () => {
@@ -1605,8 +1618,14 @@ export class VoiceStreamGateway {
     heartbeat.unref?.()
 
     const bumpOutputEpoch = (reason = 'barge_in') => {
+      const wasSpeaking = isAiSpeakingNow()
       session.epoch += 1
       session.isSpeaking = false
+      session.clientSpeaking = false
+      session.isThinking = false
+      session.estimatedAudioEndAt = 0
+      session.bargeInAt = this.now()
+      if (wasSpeaking) session.lastSpeakingEndedAt = this.now()
       if (session.plan?.mode === 'realtime' && session.adapter?.cancelActiveResponse) {
         session.adapter.cancelActiveResponse(reason, false)
       }
@@ -1620,6 +1639,9 @@ export class VoiceStreamGateway {
       session.epoch += 1
       const turnEpoch = session.epoch
       session.isSpeaking = false
+      session.clientSpeaking = false
+      session.estimatedAudioEndAt = 0
+      session.isThinking = true
       sendClient({ type: 'clear_output', epoch: turnEpoch, reason: 'new_turn' })
       sendClient({ type: 'transcript_final', text: clean, sttMs, epoch: turnEpoch })
       sendClient({ type: 'turn_thinking', text: clean, epoch: turnEpoch })
@@ -1635,6 +1657,7 @@ export class VoiceStreamGateway {
           dryRun: false,
         })
         if (session.closed || session.epoch !== turnEpoch) return
+        session.isThinking = false
 
         if (turnRes?.nextFocusedApproval !== undefined) {
           session.focusedApproval = turnRes.nextFocusedApproval || null
@@ -1648,25 +1671,39 @@ export class VoiceStreamGateway {
           }
         }
 
-        sendClient({ type: 'turn_result', turn: turnRes, epoch: turnEpoch })
-
         const reply = String(turnRes?.spokenReply || '').trim()
         const chunks = Array.isArray(turnRes?.spokenChunks) && turnRes.spokenChunks.length > 0
           ? turnRes.spokenChunks
           : (reply ? [reply] : [])
+        session.lastSpokenReply = chunks.join(' ') || reply
+
+        sendClient({ type: 'turn_result', turn: turnRes, epoch: turnEpoch })
+
         const profile = this.vault.getProfileById(session.profileId)
         const useCloudTts = Boolean(profile?.tts?.provider && profile.tts.provider !== 'native')
 
         if (chunks.length > 0 && useCloudTts && this.vault.state.prefs.autoPlayWalkReplies !== false) {
           session.isSpeaking = true
+          // Prefetch 1 chunk ahead for gapless speech while still aborting immediately on barge-in
+          let nextTtsPromise = this.voiceCopilot.runTts({
+            text: chunks[0],
+            profileId: session.profileId,
+          })
+          let sentAnyAudio = false
           for (let i = 0; i < chunks.length; i += 1) {
             if (session.closed || session.epoch !== turnEpoch) return
-            const ttsRes = await this.voiceCopilot.runTts({
-              text: chunks[i],
-              profileId: session.profileId,
-            })
+            const ttsRes = await nextTtsPromise
             if (session.closed || session.epoch !== turnEpoch) return
+            if (i + 1 < chunks.length) {
+              nextTtsPromise = this.voiceCopilot.runTts({
+                text: chunks[i + 1],
+                profileId: session.profileId,
+              })
+            } else {
+              nextTtsPromise = null
+            }
             if (ttsRes?.ok && ttsRes.audioBase64) {
+              sentAnyAudio = true
               sendClient({
                 type: 'audio_chunk',
                 format: /wav/i.test(ttsRes.mimeType || '') ? 'wav' : 'mp3',
@@ -1680,6 +1717,12 @@ export class VoiceStreamGateway {
           }
           if (!session.closed && session.epoch === turnEpoch) {
             session.isSpeaking = false
+            // Keep barge-in armed while phone finishes playing buffered TTS audio
+            // (cleared immediately once client reports `{ type: 'speaking_state', speaking: false }`).
+            if (sentAnyAudio && !session.clientSpeaking) {
+              const estMs = Math.min(25_000, Math.max(2_000, session.lastSpokenReply.length * 240))
+              session.estimatedAudioEndAt = this.now() + estMs
+            }
             sendClient({ type: 'audio_done', epoch: turnEpoch })
           }
         } else {
@@ -1687,6 +1730,7 @@ export class VoiceStreamGateway {
         }
       } catch (err) {
         if (!session.closed && session.epoch === turnEpoch) {
+          session.isThinking = false
           session.isSpeaking = false
           sendClient({
             type: 'error',
@@ -1699,6 +1743,7 @@ export class VoiceStreamGateway {
     }
 
     const startUpstream = async startMsg => {
+      const connectStartedAt = this.now()
       await this.vault.init()
       try { session.adapter?.close?.() } catch { }
       session.adapter = null
@@ -1858,9 +1903,21 @@ export class VoiceStreamGateway {
           },
           onPartial: text => {
             session.lastActivityAt = this.now()
-            if (session.isSpeaking && String(text || '').trim().length >= 3) {
-              // Real user speech started while AI was speaking -> instant barge-in!
-              bumpOutputEpoch('speech_barge_in')
+            const speakingNow = isAiSpeakingNow()
+            if (speakingNow || session.isThinking) {
+              const verdict = evaluateStreamingBargeIn(text, session.lastSpokenReply, {
+                isFinal: false,
+                hasPendingApproval: Boolean(session.focusedApproval),
+              })
+              if (verdict.isEcho) {
+                return
+              }
+              if (verdict.interrupt && (speakingNow || verdict.stopOnly)) {
+                this.logger?.info?.(
+                  `[voice-stream] barge_in sid=${session.id} reason=${verdict.reason} speaking=${speakingNow ? 1 : 0} text=${JSON.stringify(verdict.cleaned.slice(0, 30))}`,
+                )
+                bumpOutputEpoch('speech_barge_in')
+              }
             }
             sendClient({ type: 'transcript_partial', text, epoch: session.epoch })
           },
@@ -1868,6 +1925,41 @@ export class VoiceStreamGateway {
             session.lastActivityAt = this.now()
             const sttMs = speechStartedAt > 0 ? Math.max(0, this.now() - speechStartedAt) : 0
             speechStartedAt = 0
+            const speakingOrTail = isAiSpeakingNow()
+              || (session.lastSpeakingEndedAt > 0 && this.now() - session.lastSpeakingEndedAt < 1500)
+            const recentlyBargedIn = session.bargeInAt > 0 && this.now() - session.bargeInAt < 2500
+            if (speakingOrTail || recentlyBargedIn) {
+              const verdict = evaluateStreamingBargeIn(text, session.lastSpokenReply, {
+                isFinal: true,
+                hasPendingApproval: Boolean(session.focusedApproval),
+              })
+              if (verdict.isEcho && speakingOrTail) {
+                this.logger?.info?.(
+                  `[voice-stream] drop_echo_final sid=${session.id} text=${JSON.stringify(verdict.cleaned.slice(0, 40))}`,
+                )
+                return
+              }
+              if (verdict.stopOnly) {
+                this.logger?.info?.(
+                  `[voice-stream] voice_stop_only sid=${session.id} text=${JSON.stringify(verdict.cleaned.slice(0, 30))}`,
+                )
+                bumpOutputEpoch('voice_stop_only')
+                sendClient({ type: 'transcript_final', text: verdict.cleaned, sttMs, epoch: session.epoch })
+                sendClient({
+                  type: 'turn_result',
+                  turn: {
+                    ok: true,
+                    userText: verdict.cleaned,
+                    spokenReply: '',
+                    playbackControl: { kind: 'barge_in_stop' },
+                    latencyMs: 0,
+                  },
+                  epoch: session.epoch,
+                })
+                sendClient({ type: 'audio_done', epoch: session.epoch })
+                return
+              }
+            }
             session.activeTurnPromise = session.activeTurnPromise
               .catch(() => { })
               .then(() => runPipelineUtterance(text, sttMs))
@@ -1925,8 +2017,9 @@ export class VoiceStreamGateway {
         session.adapter = adapter
       }
 
+      const connectMs = Math.max(0, this.now() - connectStartedAt)
       this.logger?.info?.(
-        `[voice-stream] ready sid=${session.id} mode=${plan.mode} adapter=${plan.adapter} model=${plan.model}`,
+        `[voice-stream] ready sid=${session.id} mode=${plan.mode} adapter=${plan.adapter} model=${plan.model} connectMs=${connectMs}`,
       )
       sendClient({
         type: 'ready',
@@ -1937,6 +2030,7 @@ export class VoiceStreamGateway {
         voice: plan.voice || '',
         sampleRateIn: 16000,
         sampleRateOut: 24000,
+        connectMs,
         epoch: session.epoch,
       })
     }
@@ -1971,7 +2065,20 @@ export class VoiceStreamGateway {
         } catch { }
         return
       }
+      if (msg.type === 'speaking_state') {
+        const speaking = Boolean(msg.speaking)
+        const wasSpeaking = session.clientSpeaking
+        session.clientSpeaking = speaking
+        session.estimatedAudioEndAt = 0
+        if (!speaking && wasSpeaking) {
+          session.lastSpeakingEndedAt = this.now()
+        }
+        return
+      }
       if (msg.type === 'barge_in') {
+        if (msg.auto === true && typeof msg.epoch === 'number' && msg.epoch < session.epoch && !isAiSpeakingNow() && !session.isThinking) {
+          return
+        }
         bumpOutputEpoch('client_barge_in')
         return
       }

@@ -16,6 +16,15 @@ const EXPLICIT_COMMAND_RE =
 const STOP_ONLY_RE =
   /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|知道了|stop|skip|pause)$/i
 
+const STREAM_INTERRUPT_CUE_RE =
+  /^(?:停|停下|停止|停一下|停下来|等等|等一下|等会|等会儿|打断|打断一下|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|好了|够了|行了|换一个|不对|不是|取消|不用了|stop|wait|holdon|cancel|skip|pause|shutup)/i
+
+const STREAM_PURE_STOP_RE =
+  /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|不用说了|好了|够了|行了|不用了|打断|打断一下|stop|skip|pause|shutup)$/i
+
+const STREAM_ECHO_EXEMPT_CMD_RE =
+  /^(?:[一二三四1234]号)?(?:放行|批准|同意|允许|通过|拒绝|驳回|不同意|取消|approve|allow|deny|reject)$/i
+
 function normalizeForEchoCompare(raw = '') {
   return String(raw || '')
     .toLowerCase()
@@ -106,4 +115,77 @@ export function evaluateBargeInUtterance(transcript = '', currentlySpokenText = 
   }
 
   return { accept: false, reason: 'too_short_non_command', cleaned }
+}
+
+/**
+ * Low-latency streaming barge-in evaluator shared by client (`streamAudio.ts`) and server
+ * (`voice-stream-gateway.js`) during full-duplex live streaming (Route B / Route A).
+ *
+ * Balances two goals:
+ * 1. Instant cut-off (<300ms) when user genuinely speaks or says an interrupt cue ("停", "等一下", "不对", "帮我...")
+ * 2. Echo-bleed immunity when using phone speaker (rejects partials/finals that match the AI's currently spoken reply).
+ *
+ * Returns `{ interrupt: boolean, isEcho: boolean, stopOnly: boolean, reason: string, cleaned: string }`.
+ */
+export function evaluateStreamingBargeIn(transcript = '', currentlySpokenText = '', opts = {}) {
+  const cleaned = String(transcript || '').trim()
+  const norm = normalizeForEchoCompare(cleaned)
+  const isFinal = Boolean(opts?.isFinal)
+  const hasPendingApproval = Boolean(opts?.hasPendingApproval)
+
+  if (!norm) {
+    return { interrupt: false, isEcho: false, stopOnly: false, reason: 'empty', cleaned: '' }
+  }
+
+  // 1. Pure vocal fillers never trigger barge-in
+  if (PURE_VOCAL_FILLER_RE.test(norm)) {
+    return { interrupt: false, isEcho: false, stopOnly: false, reason: 'filler', cleaned }
+  }
+
+  // 2. Explicit interrupt / stop cues ("停", "停一下", "等等", "打断", "别说了", "换一个", "不对", "stop", "wait")
+  //    trigger IMMEDIATELY even on 1-2 chars!
+  if (STREAM_PURE_STOP_RE.test(norm)) {
+    return { interrupt: true, isEcho: false, stopOnly: true, reason: 'stream_stop_cue', cleaned }
+  }
+  if (STREAM_INTERRUPT_CUE_RE.test(norm)) {
+    return { interrupt: true, isEcho: false, stopOnly: false, reason: 'stream_interrupt_cue', cleaned }
+  }
+
+  // 3. Semantic approval answers when an approval is active
+  if (hasPendingApproval && !/[吗呢？?]$/.test(cleaned) && SEMANTIC_APPROVAL_DECISION_RE.test(norm)) {
+    return { interrupt: true, isEcho: false, stopOnly: false, reason: 'semantic_approval_decision', cleaned }
+  }
+
+  const isExplicitCommand = EXPLICIT_COMMAND_RE.test(cleaned)
+  const spokenNorm = normalizeForEchoCompare(currentlySpokenText)
+
+  // 4. Speaker echo-bleed rejection against currently spoken AI reply.
+  //    Only exempt ultra-short approval/rejection verbs ("放行", "拒绝", "一号放行")
+  //    because briefings often end with "请说放行或拒绝".
+  if (spokenNorm && !STREAM_ECHO_EXEMPT_CMD_RE.test(norm)) {
+    if (norm.length >= 2 && spokenNorm.includes(norm)) {
+      return { interrupt: false, isEcho: true, stopOnly: false, reason: 'tts_echo_substring', cleaned }
+    }
+    if (norm.length >= 4 && computeBigramOverlap(norm, spokenNorm) >= 0.6) {
+      return { interrupt: false, isEcho: true, stopOnly: false, reason: 'tts_echo_overlap', cleaned }
+    }
+  }
+
+  // 5. Explicit commands interrupt immediately
+  if (isExplicitCommand) {
+    return { interrupt: true, isEcho: false, stopOnly: false, reason: 'explicit_command', cleaned }
+  }
+
+  // 6. Casual non-approval fillers ("好吧", "行吧", "ok") stay ignored on partial
+  if (!isFinal && CASUAL_NON_APPROVAL_FILLER_RE.test(norm)) {
+    return { interrupt: false, isEcho: false, stopOnly: false, reason: 'filler', cleaned }
+  }
+
+  // 7. Real non-echo user speech: >= 2 CJK chars OR >= 4 Latin/alphanumeric chars interrupts immediately!
+  const hasCjk = /[\u3400-\u9fff\uf900-\ufaff]/.test(norm)
+  if ((hasCjk && norm.length >= 2) || norm.length >= 4) {
+    return { interrupt: true, isEcho: false, stopOnly: false, reason: 'stream_user_speech', cleaned }
+  }
+
+  return { interrupt: false, isEcho: false, stopOnly: false, reason: 'too_short', cleaned }
 }

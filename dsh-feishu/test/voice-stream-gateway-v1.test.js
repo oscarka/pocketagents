@@ -736,3 +736,184 @@ test('Volcengine SAUC 2026 doc alignment: sends X-Api-Request-Id, enable_nonstre
     await mockSauc.close()
   }
 })
+
+test('evaluateStreamingBargeIn triggers instantly on interrupt cues & real speech while rejecting TTS speaker echo and fillers', async () => {
+  const { evaluateStreamingBargeIn } = await import('../../hub/web/src/voice/bargeInGate.js')
+  const spoken = '好的，已为你锁定 MacBook Air 电脑，目前有三个任务正在运行，需要我逐条汇报吗？'
+
+  // 1. Instant interrupt cues (even 1-2 chars!)
+  for (const cue of ['停', '停一下', '等等', '打断', '别说了', '换一个', '不对', 'stop', 'wait']) {
+    const v = evaluateStreamingBargeIn(cue, spoken)
+    assert.equal(v.interrupt, true, `expected cue "${cue}" to interrupt`)
+    assert.equal(v.isEcho, false)
+  }
+  assert.equal(evaluateStreamingBargeIn('停一下', spoken).stopOnly, true)
+  assert.equal(evaluateStreamingBargeIn('别说了', spoken).stopOnly, true)
+  assert.equal(evaluateStreamingBargeIn('等等我问一下', spoken).stopOnly, false)
+
+  // 2. Real non-echo user speech (>= 2 CJK chars or >= 4 Latin chars) interrupts quickly
+  assert.equal(evaluateStreamingBargeIn('先查', spoken).interrupt, true)
+  assert.equal(evaluateStreamingBargeIn('帮我看一下', spoken).interrupt, true)
+  assert.equal(evaluateStreamingBargeIn('check status', spoken).interrupt, true)
+
+  // 3. Speaker echo bleed matching AI's spoken reply is rejected safely
+  const echoSub = evaluateStreamingBargeIn('目前有三个任务正在运行', spoken)
+  assert.equal(echoSub.interrupt, false)
+  assert.equal(echoSub.isEcho, true)
+
+  const echoShort = evaluateStreamingBargeIn('逐条汇报', spoken)
+  assert.equal(echoShort.interrupt, false)
+  assert.equal(echoShort.isEcho, true)
+
+  // 4. Fillers never trigger false barge-in
+  for (const f of ['嗯', '啊', '哦', '呃', '哈哈']) {
+    const v = evaluateStreamingBargeIn(f, spoken)
+    assert.equal(v.interrupt, false, `filler "${f}" should not interrupt`)
+  }
+})
+
+test('End-to-end /api/voice/stream Route B supports mid-playback barge-in after audio_done, echo suppression, and quiet stop-only interruption', async () => {
+  let upstreamWs = null
+  const mockSauc = await startMockWsServer(ws => {
+    upstreamWs = ws
+    let audioFrames = 0
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return
+      audioFrames += 1
+      if (audioFrames === 2) {
+        // Turn 1: trigger a spoken reply
+        ws.sendBinary(buildMockVolcSaucServerResponse({
+          result: { utterances: [{ text: '帮我新建个任务', definite: true, start_time: 0, end_time: 800 }] },
+        }, { flags: 0x01, sequence: 1 }))
+      }
+    })
+  })
+
+  const hub = new HubCore({ stateFile: '' })
+  await hub.init()
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'MacBook Air',
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      workspaces: ['/Users/cc/deepseekharness-remote'],
+      tasks: [],
+      approvals: [],
+    },
+  })
+
+  const fakeMp3 = Buffer.from('ID3-mock-mp3-bargein').toString('base64')
+  let ttsCalls = 0
+  const { server, voiceVault } = createHubServer({
+    hub,
+    token: 'secret-hub-tok-123456',
+    requireToken: true,
+    voiceFetch: async url => {
+      if (String(url).includes('audio/speech')) {
+        ttsCalls += 1
+        return new Response(Buffer.from(fakeMp3, 'base64'), {
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg' },
+        })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    voiceConnectWs: (_url, opts) => connectWebSocket(`${mockSauc.wsUrl}/sauc`, opts),
+  })
+  await voiceVault.init()
+  const asrCred = await voiceVault.upsertCredential({
+    provider: 'volcengine_asr',
+    label: '豆包流式',
+    apiKey: 'volc-key',
+    resourceId: 'volc.seedasr.sauc.duration',
+  })
+  const ttsCred = await voiceVault.upsertCredential({
+    provider: 'openai_compat',
+    label: 'Mock TTS',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-tts',
+  })
+  await voiceVault.upsertProfile({
+    name: '豆包流式 + TTS',
+    stt: { provider: 'volcengine_asr', credId: asrCred.credential.id, model: 'volc.seedasr.sauc.duration' },
+    brain: { provider: 'native' },
+    tts: { provider: 'openai_compat', credId: ttsCred.credential.id, model: 'gpt-4o-mini-tts', voice: 'alloy' },
+    activate: true,
+  })
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+
+  try {
+    const client = await connectWebSocket(`ws://127.0.0.1:${port}/api/voice/stream?token=secret-hub-tok-123456`)
+    const received = []
+    client.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        try { received.push(JSON.parse(data)) } catch { }
+      }
+    })
+
+    const readyP = waitForJsonMessage(client, m => m.type === 'ready')
+    client.sendJson({ type: 'start', voiceSessionId: 'vs_bargein', activeHostId: 'mac-air' })
+    const ready = await readyP
+    assert.equal(typeof ready.connectMs, 'number')
+
+    // Turn 1 completes TTS generation (audio_done sent -> server isSpeaking=false)
+    const turn1ResP = waitForJsonMessage(client, m => m.type === 'turn_result')
+    const audioDone1P = waitForJsonMessage(client, m => m.type === 'audio_done')
+    client.sendBinary(Buffer.alloc(3200, 7))
+    const turn1Res = await turn1ResP
+    await audioDone1P
+    const spokenSnippet = String(turn1Res.turn?.spokenReply || '').slice(0, 12)
+    assert.ok(spokenSnippet.length >= 4)
+    const ttsCountAfterTurn1 = ttsCalls
+
+    // Phone reports it is STILL playing Turn 1 audio via Web Audio
+    client.sendJson({ type: 'speaking_state', speaking: true })
+    await new Promise(r => setTimeout(r, 30))
+
+    // A) Speaker echo matching AI's spoken reply MUST NOT trigger barge-in or a ghost turn!
+    const eventsBeforeEcho = received.length
+    upstreamWs.sendBinary(buildMockVolcSaucServerResponse({
+      result: { utterances: [{ text: spokenSnippet, definite: false, start_time: 1000, end_time: 1400 }] },
+    }, { flags: 0x01, sequence: 2 }))
+    upstreamWs.sendBinary(buildMockVolcSaucServerResponse({
+      result: { utterances: [{ text: spokenSnippet, definite: true, start_time: 1000, end_time: 1600 }] },
+    }, { flags: 0x01, sequence: 3 }))
+    await new Promise(r => setTimeout(r, 60))
+    const afterEchoEvents = received.slice(eventsBeforeEcho)
+    assert.equal(
+      afterEchoEvents.some(m => m.type === 'clear_output' && m.reason === 'speech_barge_in'),
+      false,
+      'TTS speaker echo must not false-trigger barge-in',
+    )
+    assert.equal(
+      afterEchoEvents.some(m => m.type === 'turn_thinking'),
+      false,
+      'TTS speaker echo final must not spawn a ghost AI turn',
+    )
+
+    // B) Real user interruption ("停一下") AFTER audio_done while clientSpeaking=true
+    //    MUST immediately trigger clear_output (speech_barge_in) AND finish quietly with barge_in_stop (no extra TTS)!
+    const bargeClearP = waitForJsonMessage(client, m => m.type === 'clear_output' && m.reason === 'speech_barge_in')
+    upstreamWs.sendBinary(buildMockVolcSaucServerResponse({
+      result: { utterances: [{ text: '停一下', definite: false, start_time: 2000, end_time: 2300 }] },
+    }, { flags: 0x01, sequence: 4 }))
+    const bargeClear = await bargeClearP
+    assert.ok(bargeClear.epoch > turn1Res.epoch)
+
+    const stopTurnP = waitForJsonMessage(client, m => m.type === 'turn_result' && m.turn?.playbackControl?.kind === 'barge_in_stop')
+    upstreamWs.sendBinary(buildMockVolcSaucServerResponse({
+      result: { utterances: [{ text: '停一下', definite: true, start_time: 2000, end_time: 2500 }] },
+    }, { flags: 0x01, sequence: 5 }))
+    const stopTurn = await stopTurnP
+    assert.equal(stopTurn.turn.spokenReply, '')
+    assert.equal(ttsCalls, ttsCountAfterTurn1, 'pure stop-only voice barge-in must not invoke extra TTS')
+
+    client.close(1000, 'done')
+  } finally {
+    await closeHttpServer(server)
+    await mockSauc.close()
+  }
+})

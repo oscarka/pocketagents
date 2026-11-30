@@ -1,11 +1,12 @@
 // Unified WebSocket Streaming Voice Client for PocketAgents Voice AI Hub.
 // Captures continuous 16kHz mono PCM16 via AudioWorklet (with ScriptProcessorNode fallback),
 // streams raw binary frames over single-port `/api/voice/stream`, renders live subtitles,
-// and plays either 24kHz streaming PCM16 (Route A: Qwen Omni / OpenAI Realtime)
-// or sequential MP3/WAV TTS chunks (Route B: Streaming ASR + ANY Brain + ANY TTS)
-// with instant barge-in cancellation.
+// and plays BOTH 24kHz streaming PCM16 (Route A: Qwen Omni / OpenAI Realtime)
+// AND decoded MP3/WAV TTS chunks (Route B: Streaming ASR + ANY Brain + ANY TTS)
+// inside Web Audio API so iOS WKWebView stays 100% full-duplex with hardware AEC & <1ms barge-in.
 
-import type { WalkSpeechPlayer } from './walkAudio';
+import { evaluateStreamingBargeIn } from './bargeInGate.js';
+import { isNativeIosShell, setWalkStreamAudioActive, type WalkSpeechPlayer } from './walkAudio';
 
 const PCM16_WORKLET_CODE = `
 class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
@@ -65,6 +66,18 @@ class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
 registerProcessor('pocketagents-pcm16-input', PocketAgentsPcm16Processor);
 `;
 
+// Cache worklet Blob URL across streaming sessions to avoid repeated Blob allocation on reconnect
+let cachedWorkletBlobUrl = '';
+function getWorkletBlobUrl(): string {
+  if (!cachedWorkletBlobUrl && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+    const blob = new Blob([PCM16_WORKLET_CODE], { type: 'application/javascript' });
+    cachedWorkletBlobUrl = URL.createObjectURL(blob);
+  }
+  return cachedWorkletBlobUrl;
+}
+
+const MAX_PRE_READY_PCM_FRAMES = 30; // ~3.0 seconds @ 100ms per frame
+
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const clean = String(b64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
   const bin = atob(clean);
@@ -92,15 +105,40 @@ function downsampleFloat32ToPcm16(input: Float32Array, inRate: number, outRate =
   return { pcm, level: peak };
 }
 
-class Pcm24kStreamPlayer {
+/**
+ * Unified full-duplex Web Audio output queue for BOTH:
+ * - Route A: raw 24kHz PCM16 frames (Qwen Omni / OpenAI Realtime)
+ * - Route B: encoded MP3/WAV TTS chunks decoded via `AudioContext.decodeAudioData`
+ *
+ * Playing exclusively inside WebKit's Web Audio `AudioContext` avoids calling Swift's
+ * `nativeBridge.playBase64Audio` (which switches `AVAudioSession` to `.playback` and kills
+ * WKWebView's live `getUserMedia` mic stream), preserving hardware AEC and <1ms synchronous barge-in!
+ */
+class StreamAudioOutputPlayer {
   private ctx: AudioContext | null = null;
   private nextTime = 0;
   private activeNodes: Set<AudioBufferSourceNode> = new Set();
+  private encodedQueue: Array<{ audioBase64: string; mimeType: string; gen: number }> = [];
+  private drainingEncoded = false;
+  private fallbackAudio: HTMLAudioElement | null = null;
+  private fallbackUrl = '';
+  private playGen = 0;
   private playbackRate = 1.0;
+  private speaking = false;
   private onSpeakingChange?: (speaking: boolean) => void;
 
   constructor(onSpeakingChange?: (speaking: boolean) => void) {
     this.onSpeakingChange = onSpeakingChange;
+  }
+
+  private emitSpeaking(next: boolean): void {
+    if (this.speaking === next) return;
+    this.speaking = next;
+    this.onSpeakingChange?.(next);
+  }
+
+  isSpeaking(): boolean {
+    return this.speaking || this.activeNodes.size > 0 || this.drainingEncoded || this.encodedQueue.length > 0 || Boolean(this.fallbackAudio);
   }
 
   private ensureContext(): AudioContext | null {
@@ -108,7 +146,13 @@ class Pcm24kStreamPlayer {
     const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
     if (!Ctor) return null;
     if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new Ctor();
+      const ctx: AudioContext = new Ctor();
+      ctx.onstatechange = () => {
+        if (this.ctx === ctx && ctx.state === 'suspended' && this.activeNodes.size > 0) {
+          void ctx.resume().catch(() => {});
+        }
+      };
+      this.ctx = ctx;
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
@@ -116,8 +160,62 @@ class Pcm24kStreamPlayer {
     return this.ctx;
   }
 
+  /**
+   * Call synchronously inside user tap handler so iOS Safari / WKWebView unlocks audio output.
+   */
+  unlock(): void {
+    try {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const buf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      // ignore unlock errors
+    }
+  }
+
   setPlaybackRate(rate: number): void {
     this.playbackRate = Math.max(0.75, Math.min(2.0, Number(rate) || 1.0));
+    for (const node of this.activeNodes) {
+      try { node.playbackRate.value = this.playbackRate; } catch {}
+    }
+    if (this.fallbackAudio) {
+      try { this.fallbackAudio.playbackRate = this.playbackRate; } catch {}
+    }
+  }
+
+  private scheduleAudioBuffer(ctx: AudioContext, audioBuf: AudioBuffer, gen: number): void {
+    if (gen !== this.playGen) return;
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    try { src.playbackRate.value = this.playbackRate; } catch {}
+    src.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    const startAt = Math.max(now + 0.015, this.nextTime);
+    const dur = audioBuf.duration / this.playbackRate;
+    this.nextTime = startAt + dur;
+
+    this.activeNodes.add(src);
+    this.emitSpeaking(true);
+
+    src.onended = () => {
+      this.activeNodes.delete(src);
+      if (this.activeNodes.size === 0 && !this.drainingEncoded && this.encodedQueue.length === 0 && !this.fallbackAudio) {
+        this.emitSpeaking(false);
+      }
+    };
+    try {
+      src.start(startAt);
+    } catch {
+      this.activeNodes.delete(src);
+      if (this.activeNodes.size === 0 && !this.drainingEncoded && this.encodedQueue.length === 0 && !this.fallbackAudio) {
+        this.emitSpeaking(false);
+      }
+    }
   }
 
   enqueuePcm16Base64(b64: string, sampleRate = 24000): void {
@@ -133,45 +231,124 @@ class Pcm24kStreamPlayer {
     }
     const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
     audioBuf.copyToChannel(floats, 0);
+    this.scheduleAudioBuffer(ctx, audioBuf, this.playGen);
+  }
 
-    const src = ctx.createBufferSource();
-    src.buffer = audioBuf;
-    try { src.playbackRate.value = this.playbackRate; } catch {}
-    src.connect(ctx.destination);
+  enqueueEncodedBase64(b64: string, mimeType = 'audio/mpeg'): void {
+    if (!b64) return;
+    this.encodedQueue.push({ audioBase64: b64, mimeType, gen: this.playGen });
+    this.emitSpeaking(true);
+    void this._drainEncodedQueue();
+  }
 
-    const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.015, this.nextTime);
-    const dur = audioBuf.duration / this.playbackRate;
-    this.nextTime = startAt + dur;
+  private async _playHtmlAudioFallback(bytes: Uint8Array, mimeType: string, gen: number): Promise<void> {
+    if (gen !== this.playGen) return;
+    const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
+      type: mimeType || 'audio/mpeg',
+    });
+    const url = URL.createObjectURL(blob);
+    if (gen !== this.playGen) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    this.fallbackUrl = url;
+    const audio = new Audio(url);
+    (audio as any).playsInline = true;
+    try { audio.playbackRate = this.playbackRate; } catch {}
+    this.fallbackAudio = audio;
+    await new Promise<void>(resolve => {
+      const done = () => {
+        if (this.fallbackAudio === audio) this.fallbackAudio = null;
+        if (this.fallbackUrl === url) {
+          URL.revokeObjectURL(url);
+          this.fallbackUrl = '';
+        }
+        resolve();
+      };
+      audio.onended = done;
+      audio.onerror = done;
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') p.catch(done);
+    });
+  }
 
-    const wasEmpty = this.activeNodes.size === 0;
-    this.activeNodes.add(src);
-    if (wasEmpty) this.onSpeakingChange?.(true);
-
-    src.onended = () => {
-      this.activeNodes.delete(src);
-      if (this.activeNodes.size === 0) {
-        this.onSpeakingChange?.(false);
-      }
-    };
+  private async _drainEncodedQueue(): Promise<void> {
+    if (this.drainingEncoded) return;
+    this.drainingEncoded = true;
     try {
-      src.start(startAt);
-    } catch {
-      this.activeNodes.delete(src);
+      while (this.encodedQueue.length > 0) {
+        const item = this.encodedQueue.shift()!;
+        if (item.gen !== this.playGen) continue;
+        const bytes = decodeBase64ToBytes(item.audioBase64);
+        if (!bytes.byteLength) continue;
+
+        const ctx = this.ensureContext();
+        let scheduled = false;
+        if (ctx && ctx.state !== 'closed') {
+          try {
+            if (ctx.state === 'suspended') {
+              await ctx.resume().catch(() => {});
+            }
+            const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            const decoded = await new Promise<AudioBuffer>((resolve, reject) => {
+              const maybePromise = ctx.decodeAudioData(
+                arrayBuf,
+                b => resolve(b),
+                err => reject(err || new Error('decode failed')),
+              );
+              if (maybePromise && typeof (maybePromise as any).then === 'function') {
+                (maybePromise as Promise<AudioBuffer>).then(resolve, reject);
+              }
+            });
+            if (item.gen !== this.playGen) continue;
+            this.scheduleAudioBuffer(ctx, decoded, item.gen);
+            scheduled = true;
+          } catch {
+            // Codec decode failed; fall through to in-WebView HTMLAudioElement (never Swift AVAudioSession!)
+          }
+        }
+        if (!scheduled && item.gen === this.playGen) {
+          await this._playHtmlAudioFallback(bytes, item.mimeType, item.gen);
+        }
+      }
+    } finally {
+      this.drainingEncoded = false;
+      if (this.activeNodes.size === 0 && this.encodedQueue.length === 0 && !this.fallbackAudio) {
+        this.emitSpeaking(false);
+      }
     }
   }
 
   clear(): void {
+    this.playGen += 1;
+    this.encodedQueue = [];
     for (const node of this.activeNodes) {
-      try { node.onended = null; node.stop(); } catch {}
+      try {
+        node.onended = null;
+        node.stop();
+        node.disconnect();
+      } catch {}
     }
     this.activeNodes.clear();
+    if (this.fallbackAudio) {
+      try {
+        this.fallbackAudio.onended = null;
+        this.fallbackAudio.onerror = null;
+        this.fallbackAudio.pause();
+        this.fallbackAudio.src = '';
+      } catch {}
+      this.fallbackAudio = null;
+    }
+    if (this.fallbackUrl) {
+      try { URL.revokeObjectURL(this.fallbackUrl); } catch {}
+      this.fallbackUrl = '';
+    }
     if (this.ctx) {
       this.nextTime = this.ctx.currentTime;
     } else {
       this.nextTime = 0;
     }
-    this.onSpeakingChange?.(false);
+    this.emitSpeaking(false);
   }
 
   dispose(): void {
@@ -183,8 +360,21 @@ class Pcm24kStreamPlayer {
   }
 }
 
+export interface WalkStreamReadyInfo {
+  mode: string;
+  adapter: string;
+  providerLabel: string;
+  model: string;
+  voice?: string;
+  micMs?: number;
+  wsMs?: number;
+  connectMs?: number;
+  totalMs?: number;
+  bufferedFrames?: number;
+}
+
 export interface WalkStreamCallbacks {
-  onReady?: (info: { mode: string; adapter: string; providerLabel: string; model: string; voice?: string }) => void;
+  onReady?: (info: WalkStreamReadyInfo) => void;
   onSpeechStarted?: () => void;
   onSpeechStopped?: () => void;
   onPartial?: (text: string) => void;
@@ -194,7 +384,9 @@ export interface WalkStreamCallbacks {
   onAssistantDelta?: (delta: string) => void;
   onAssistantDone?: (text: string) => void;
   onSpeakingChange?: (speaking: boolean) => void;
+  onBargeIn?: (reason: string, text: string) => void;
   onLevel?: (level: number) => void;
+  onDiag?: (event: string, detail: string) => void;
   onError?: (msg: string, fatal: boolean) => void;
   onClose?: () => void;
 }
@@ -209,6 +401,7 @@ export interface WalkStreamStartOptions {
   focusedApproval?: any;
   speechRate?: number;
   speechPlayer?: WalkSpeechPlayer | null;
+  beforeMicStart?: () => Promise<void>;
   callbacks?: WalkStreamCallbacks;
 }
 
@@ -218,8 +411,7 @@ export class WalkVoiceStreamClient {
   private inputCtx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
-  private workletBlobUrl = '';
-  private pcmPlayer: Pcm24kStreamPlayer | null = null;
+  private outputPlayer: StreamAudioOutputPlayer | null = null;
   private speechPlayer: WalkSpeechPlayer | null = null;
   private cb: WalkStreamCallbacks = {};
   private active = false;
@@ -227,8 +419,10 @@ export class WalkVoiceStreamClient {
   private currentEpoch = 1;
   private mode: 'pipeline' | 'realtime' = 'pipeline';
   private speechRate = 1.0;
-  private chunkQueue: Array<{ audioBase64: string; mimeType: string; epoch: number }> = [];
-  private drainingChunks = false;
+  private preReadyPcmQueue: ArrayBuffer[] = [];
+  private activeReplyText = '';
+  private hasPendingApproval = false;
+  private lastReportedSpeaking = false;
 
   isActive(): boolean {
     return this.active;
@@ -238,48 +432,83 @@ export class WalkVoiceStreamClient {
     return this.active && this.ready;
   }
 
+  isSpeaking(): boolean {
+    return Boolean(this.outputPlayer?.isSpeaking());
+  }
+
   setPlaybackRate(rate: number): void {
     this.speechRate = Math.max(0.75, Math.min(2.0, Number(rate) || 1.0));
-    this.pcmPlayer?.setPlaybackRate(this.speechRate);
+    this.outputPlayer?.setPlaybackRate(this.speechRate);
     this.speechPlayer?.setPlaybackRate(this.speechRate);
+  }
+
+  private _syncSpeakingState(speaking: boolean): void {
+    if (this.lastReportedSpeaking === speaking) return;
+    this.lastReportedSpeaking = speaking;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'speaking_state', speaking }));
+      } catch {}
+    }
+    if (this.active) {
+      this.cb.onSpeakingChange?.(speaking);
+    }
+  }
+
+  private _flushPreReadyQueue(): number {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyPcmQueue.length === 0) {
+      return 0;
+    }
+    const count = this.preReadyPcmQueue.length;
+    const frames = this.preReadyPcmQueue;
+    this.preReadyPcmQueue = [];
+    for (const buf of frames) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(buf);
+      }
+    }
+    return count;
   }
 
   async start(opts: WalkStreamStartOptions): Promise<void> {
     this.stop();
+    const startT0 = Date.now();
     this.active = true;
     this.ready = false;
+    this.preReadyPcmQueue = [];
+    this.activeReplyText = '';
+    this.hasPendingApproval = Boolean(opts.focusedApproval);
+    this.lastReportedSpeaking = false;
     this.cb = opts.callbacks || {};
     this.speechPlayer = opts.speechPlayer || null;
     this.speechRate = Math.max(0.75, Math.min(2.0, Number(opts.speechRate) || 1.0));
-    this.pcmPlayer = new Pcm24kStreamPlayer(speaking => {
-      if (this.active) this.cb.onSpeakingChange?.(speaking);
-    });
-    this.pcmPlayer.setPlaybackRate(this.speechRate);
 
-    // 1. Open browser microphone (hardware AEC + NS + AGC ON; ZERO client volume threshold!)
     if (!navigator?.mediaDevices?.getUserMedia) {
       this.active = false;
       throw new Error('当前浏览器不支持麦克风流式采集（需要 HTTPS）');
     }
-    this.micStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    });
-    if (!this.active) {
-      this.stop();
-      return;
-    }
 
-    // 2. Connect single-port `/api/voice/stream` WebSocket
+    // Protect WebKit getUserMedia from Swift AVAudioSession .playback hijacks while streaming
+    setWalkStreamAudioActive(true);
+
+    // Synchronously unlock Web Audio output inside the user tap gesture (critical on iOS!)
+    this.outputPlayer = new StreamAudioOutputPlayer(speaking => {
+      this._syncSpeakingState(speaking);
+    });
+    this.outputPlayer.setPlaybackRate(this.speechRate);
+    this.outputPlayer.unlock();
+
+    let readyInfo: WalkStreamReadyInfo | null = null;
+    let wsMs = 0;
+    let micMs = 0;
+    let flushedEarlyFrames = 0;
+
+    // Branch A: Open `/api/voice/stream` WebSocket & upstream SAUC/Realtime handshake immediately (in parallel with mic!)
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tok = encodeURIComponent(String(opts.authToken || '').trim());
     const wsUrl = `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ''}`;
 
-    await new Promise<void>((resolve, reject) => {
+    const wsReadyPromise = new Promise<void>((resolve, reject) => {
       let settled = false;
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
@@ -312,20 +541,23 @@ export class WalkVoiceStreamClient {
 
         if (msg.type === 'ready') {
           this.ready = true;
+          wsMs = Math.max(0, Date.now() - startT0);
           this.mode = msg.mode === 'realtime' ? 'realtime' : 'pipeline';
           if (typeof msg.epoch === 'number') this.currentEpoch = msg.epoch;
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve();
-          }
-          this.cb.onReady?.({
+          flushedEarlyFrames += this._flushPreReadyQueue();
+          readyInfo = {
             mode: this.mode,
             adapter: String(msg.adapter || ''),
             providerLabel: String(msg.providerLabel || ''),
             model: String(msg.model || ''),
             voice: String(msg.voice || ''),
-          });
+            connectMs: Number(msg.connectMs) || 0,
+          };
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          }
           return;
         }
 
@@ -366,13 +598,74 @@ export class WalkVoiceStreamClient {
       };
     });
 
+    // Branch B: Release competing native iOS AVAudioEngine -> open mic -> start AudioWorklet capture in parallel!
+    const micReadyPromise = (async () => {
+      if (opts.beforeMicStart) {
+        try {
+          await opts.beforeMicStart();
+        } catch {}
+      }
+      if (!this.active) return;
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!this.active) {
+        stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+        return;
+      }
+      this.micStream = stream;
+
+      const audioTrack = stream.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.onmute = () => {
+          this.cb.onDiag?.('stream_mic_muted', `ios=${isNativeIosShell() ? 1 : 0}`);
+        };
+        audioTrack.onunmute = () => {
+          this.cb.onDiag?.('stream_mic_unmuted', `ios=${isNativeIosShell() ? 1 : 0}`);
+          if (this.inputCtx && this.inputCtx.state === 'suspended') {
+            void this.inputCtx.resume().catch(() => {});
+          }
+        };
+        audioTrack.onended = () => {
+          this.cb.onDiag?.('stream_mic_ended', `active=${this.active ? 1 : 0}`);
+        };
+      }
+
+      await this._startPcmCapture();
+      micMs = Math.max(0, Date.now() - startT0);
+      if (this.ready) {
+        flushedEarlyFrames += this._flushPreReadyQueue();
+      }
+    })();
+
+    try {
+      await Promise.all([wsReadyPromise, micReadyPromise]);
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+
     if (!this.active) {
       this.stop();
       return;
     }
 
-    // 3. Start AudioWorklet (or ScriptProcessorNode fallback) streaming 16kHz PCM16 binary frames
-    await this._startPcmCapture();
+    flushedEarlyFrames += this._flushPreReadyQueue();
+    if (readyInfo) {
+      this.cb.onReady?.({
+        ...(readyInfo as WalkStreamReadyInfo),
+        micMs,
+        wsMs,
+        totalMs: Math.max(0, Date.now() - startT0),
+        bufferedFrames: flushedEarlyFrames,
+      });
+    }
   }
 
   private async _startPcmCapture(): Promise<void> {
@@ -381,6 +674,11 @@ export class WalkVoiceStreamClient {
     if (!Ctor) throw new Error('浏览器不支持 Web Audio');
     const ctx: AudioContext = new Ctor();
     this.inputCtx = ctx;
+    ctx.onstatechange = () => {
+      if (this.active && this.inputCtx === ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+    };
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
@@ -393,15 +691,23 @@ export class WalkVoiceStreamClient {
       if (!this.active) return;
       this.cb.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+        if (this.preReadyPcmQueue.length > 0) {
+          this._flushPreReadyQueue();
+        }
         this.ws.send(buf);
+      } else {
+        // Buffer early speech while upstream WS handshake completes so first words are never dropped!
+        this.preReadyPcmQueue.push(buf);
+        if (this.preReadyPcmQueue.length > MAX_PRE_READY_PCM_FRAMES) {
+          this.preReadyPcmQueue.shift();
+        }
       }
     };
 
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
-        const blob = new Blob([PCM16_WORKLET_CODE], { type: 'application/javascript' });
-        this.workletBlobUrl = URL.createObjectURL(blob);
-        await ctx.audioWorklet.addModule(this.workletBlobUrl);
+        const workletUrl = getWorkletBlobUrl();
+        await ctx.audioWorklet.addModule(workletUrl);
         if (!this.active) return;
         const node = new AudioWorkletNode(ctx, 'pocketagents-pcm16-input');
         this.workletNode = node;
@@ -436,31 +742,9 @@ export class WalkVoiceStreamClient {
   }
 
   private _clearAudioOutput(): void {
-    this.chunkQueue = [];
-    this.pcmPlayer?.clear();
+    this.outputPlayer?.clear();
     this.speechPlayer?.stop();
-    this.cb.onSpeakingChange?.(false);
-  }
-
-  private async _drainEncodedAudioQueue(): Promise<void> {
-    if (this.drainingChunks) return;
-    this.drainingChunks = true;
-    this.cb.onSpeakingChange?.(true);
-    try {
-      while (this.active && this.chunkQueue.length > 0) {
-        const next = this.chunkQueue.shift()!;
-        if (next.epoch !== this.currentEpoch) continue;
-        if (this.speechPlayer) {
-          this.speechPlayer.setPlaybackRate(this.speechRate);
-          await this.speechPlayer.playAudioBase64(next.audioBase64, next.mimeType);
-        }
-      }
-    } finally {
-      this.drainingChunks = false;
-      if (this.chunkQueue.length === 0) {
-        this.cb.onSpeakingChange?.(false);
-      }
-    }
+    this._syncSpeakingState(false);
   }
 
   private _handleServerEvent(msg: any): void {
@@ -468,8 +752,15 @@ export class WalkVoiceStreamClient {
 
     switch (msg.type) {
       case 'clear_output':
-        if (typeof msg.epoch === 'number') this.currentEpoch = msg.epoch;
+        if (typeof msg.epoch === 'number') {
+          if (msg.reason === 'new_turn' || msg.epoch >= this.currentEpoch) {
+            this.currentEpoch = msg.epoch;
+          }
+        }
         this._clearAudioOutput();
+        if (msg.reason === 'speech_barge_in' || msg.reason === 'vad_speech_started') {
+          this.cb.onBargeIn?.(String(msg.reason || 'server_barge_in'), '');
+        }
         break;
       case 'speech_started':
         this.cb.onSpeechStarted?.();
@@ -477,41 +768,67 @@ export class WalkVoiceStreamClient {
       case 'speech_stopped':
         this.cb.onSpeechStopped?.();
         break;
-      case 'transcript_partial':
-        this.cb.onPartial?.(String(msg.text || ''));
+      case 'transcript_partial': {
+        const text = String(msg.text || '');
+        if (this.isSpeaking() && text.trim()) {
+          const verdict = evaluateStreamingBargeIn(text, this.activeReplyText, {
+            isFinal: false,
+            hasPendingApproval: this.hasPendingApproval,
+          });
+          if (verdict.isEcho) {
+            return;
+          }
+          if (verdict.interrupt) {
+            this.bargeIn({ auto: true, reason: verdict.reason, text: verdict.cleaned });
+          }
+        }
+        this.cb.onPartial?.(text);
         break;
+      }
       case 'transcript_final':
         this.cb.onFinal?.(String(msg.text || ''), Number(msg.sttMs) || 0);
         break;
       case 'turn_thinking':
         this.cb.onThinking?.(String(msg.text || ''));
         break;
-      case 'turn_result':
-        this.cb.onTurnResult?.(msg.turn, Boolean(msg.fromRealtimeTool));
+      case 'turn_result': {
+        const turn = msg.turn;
+        const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(' ') : '';
+        const spoken = String(chunks || turn?.spokenReply || '').trim();
+        if (spoken) this.activeReplyText = spoken;
+        if (turn?.nextFocusedApproval !== undefined) {
+          this.hasPendingApproval = Boolean(turn.nextFocusedApproval);
+        }
+        this.cb.onTurnResult?.(turn, Boolean(msg.fromRealtimeTool));
         break;
-      case 'assistant_delta':
-        this.cb.onAssistantDelta?.(String(msg.delta || ''));
+      }
+      case 'assistant_delta': {
+        const delta = String(msg.delta || '');
+        if (delta) this.activeReplyText += delta;
+        this.cb.onAssistantDelta?.(delta);
         break;
-      case 'assistant_done':
-        this.cb.onAssistantDone?.(String(msg.text || ''));
+      }
+      case 'assistant_done': {
+        const full = String(msg.text || '');
+        if (full) this.activeReplyText = full;
+        this.cb.onAssistantDone?.(full);
         break;
+      }
       case 'audio_chunk': {
         if (evEpoch < this.currentEpoch) return;
         if (msg.format === 'pcm16') {
-          this.pcmPlayer?.enqueuePcm16Base64(String(msg.audioBase64 || ''), Number(msg.sampleRate) || 24000);
+          this.outputPlayer?.enqueuePcm16Base64(String(msg.audioBase64 || ''), Number(msg.sampleRate) || 24000);
         } else if (msg.audioBase64) {
-          this.chunkQueue.push({
-            audioBase64: String(msg.audioBase64),
-            mimeType: String(msg.mimeType || 'audio/mpeg'),
-            epoch: evEpoch,
-          });
-          void this._drainEncodedAudioQueue();
+          this.outputPlayer?.enqueueEncodedBase64(
+            String(msg.audioBase64),
+            String(msg.mimeType || 'audio/mpeg'),
+          );
         }
         break;
       }
       case 'audio_done':
         if (msg.useNativeTts) {
-          this.cb.onSpeakingChange?.(false);
+          this._syncSpeakingState(false);
         }
         break;
       default:
@@ -519,15 +836,24 @@ export class WalkVoiceStreamClient {
     }
   }
 
-  bargeIn(): void {
+  bargeIn(opts?: { auto?: boolean; reason?: string; text?: string }): void {
+    const prevEpoch = this.currentEpoch;
     this.currentEpoch += 1;
     this._clearAudioOutput();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'barge_in' }));
+      this.ws.send(JSON.stringify({
+        type: 'barge_in',
+        epoch: prevEpoch,
+        auto: Boolean(opts?.auto),
+      }));
     }
+    this.cb.onBargeIn?.(opts?.reason || 'manual', opts?.text || '');
   }
 
   sendContext(ctx: { activeHostId?: string; activeSessionId?: string; focusedApproval?: any }): void {
+    if (ctx.focusedApproval !== undefined) {
+      this.hasPendingApproval = Boolean(ctx.focusedApproval);
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
       this.ws.send(JSON.stringify({ type: 'context', ...ctx }));
     }
@@ -542,9 +868,12 @@ export class WalkVoiceStreamClient {
   private _cleanupMediaAndSocket(): void {
     this.active = false;
     this.ready = false;
-    this.chunkQueue = [];
-    this.pcmPlayer?.dispose();
-    this.pcmPlayer = null;
+    this.preReadyPcmQueue = [];
+    this.activeReplyText = '';
+    this.lastReportedSpeaking = false;
+    setWalkStreamAudioActive(false);
+    this.outputPlayer?.dispose();
+    this.outputPlayer = null;
     if (this.workletNode) {
       try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch {}
       this.workletNode = null;
@@ -553,17 +882,18 @@ export class WalkVoiceStreamClient {
       try { this.scriptNode.onaudioprocess = null; this.scriptNode.disconnect(); } catch {}
       this.scriptNode = null;
     }
-    if (this.workletBlobUrl) {
-      try { URL.revokeObjectURL(this.workletBlobUrl); } catch {}
-      this.workletBlobUrl = '';
-    }
     if (this.inputCtx) {
-      try { void this.inputCtx.close(); } catch {}
+      try { this.inputCtx.onstatechange = null; void this.inputCtx.close(); } catch {}
       this.inputCtx = null;
     }
     if (this.micStream) {
       for (const t of this.micStream.getTracks()) {
-        try { t.stop(); } catch {}
+        try {
+          t.onmute = null;
+          t.onunmute = null;
+          t.onended = null;
+          t.stop();
+        } catch {}
       }
       this.micStream = null;
     }
