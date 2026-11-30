@@ -1164,11 +1164,13 @@ test('Settings tab hides global top-bar cleanly and supports left-edge swipe-bac
 test('v0.9.45 open editable model catalog under 1 API key, volcengine_voice unified provider, models/fetch, health-check, and EN i18n', async () => {
   const {
     buildStageConfigFromSelectValue,
+    formatChatStageOptionLabel,
     getCredentialCapabilities,
     getCredentialModels,
     getStageModelOptions,
     getStageModelSelectValue,
     isCredentialStreamingStt,
+    isModelIdStreamingStt,
   } = await import('../../hub/web/src/voice/provider-routing.js');
   const { translateZhStringToEn } = await import('../../hub/web/src/utils/i18n.js');
 
@@ -1189,6 +1191,10 @@ test('v0.9.45 open editable model catalog under 1 API key, volcengine_voice unif
   assert.equal(volcSaved.credential.models.length, 3);
   assert.deepEqual(getCredentialCapabilities(volcSaved.credential), ['stt', 'tts']);
   assert.equal(isCredentialStreamingStt(volcSaved.credential), true);
+  assert.equal(isModelIdStreamingStt('volcengine_asr', 'volc.seedasr.sauc.duration'), true);
+  assert.equal(isModelIdStreamingStt('volcengine_asr', 'volc.seedasr.auc'), false);
+  assert.match(formatChatStageOptionLabel(volcSaved.credential, 'stt'), /流式/);
+  assert.match(formatChatStageOptionLabel({ provider: 'volcengine_asr', label: '火山豆包', resourceId: 'volc.seedasr.auc' }, 'stt'), /录音/);
 
   // 2. Multi-model dropdown options emit `cred:<id>::<model>` when >1 model of same kind exists, and resolve exact model + voice
   const arkSaved = await vault.upsertCredential({

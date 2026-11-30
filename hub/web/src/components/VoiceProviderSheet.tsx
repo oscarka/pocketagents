@@ -11,6 +11,7 @@ import {
   diagnoseVoiceCombination,
   extractHostFromUrl,
   findBuiltinPresetForCredential,
+  formatChatStageOptionLabel,
   getCredentialActiveRoles,
   getCredentialCapabilities,
   getCredentialModels,
@@ -18,6 +19,8 @@ import {
   getStageModelSelectValue,
   getStageSelectValue,
   isCredentialRealtimeCapable,
+  isCredentialStreamingStt,
+  isModelIdStreamingStt,
   resolveFeatureStageConfig,
 } from '../voice/provider-routing.js';
 
@@ -1448,6 +1451,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                 filteredCreds.map(cred => {
                   const credModels = getCredentialModels(cred);
                   const caps = getCredentialCapabilities(cred);
+                  const hasStreamStt = caps.includes('stt') && isCredentialStreamingStt(cred);
                   const subLeft = credModels.length > 1
                     ? `${credModels.length} 个模型`
                     : (credModels[0]?.model || cred.defaultModel || cred.resourceId || PROTOCOL_LABELS[cred.provider as keyof typeof PROTOCOL_LABELS] || cred.provider);
@@ -1460,7 +1464,14 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                       <div class="vp-dsh-prov-left">
                         <span class={`vp-status-dot ${cred.enabled !== false ? 'ok' : 'off'}`} />
                         <div class="vp-dsh-prov-text">
-                          <div class="vp-dsh-prov-name">{cred.label}</div>
+                          <div class="vp-dsh-prov-name">
+                            <span>{cred.label}</span>
+                            {caps.includes('stt') && (
+                              <span class={`vp-stream-tag ${hasStreamStt ? 'stream' : 'batch'}`}>
+                                {hasStreamStt ? '流式' : '录音'}
+                              </span>
+                            )}
+                          </div>
                           <div class="vp-dsh-prov-sub">{`${subLeft} · ${cred.authSummary}`}</div>
                         </div>
                       </div>
@@ -1639,7 +1650,19 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
               <div class="vp-select-row">
                 <div class="vp-slot-l">
                   <span class="vp-slot-ico asr"><MicSvg size={15} /></span>
-                  <span class="vp-select-label">语音输入（听写）</span>
+                  <span class="vp-select-label">
+                    语音输入（听写）
+                    {chatSttTargetVal.startsWith('cred:') && (() => {
+                      const picked = chatSttCreds.find(c => `cred:${c.id}` === chatSttTargetVal);
+                      if (!picked) return null;
+                      const isStream = isCredentialStreamingStt(picked);
+                      return (
+                        <span class={`vp-stream-tag ${isStream ? 'stream' : 'batch'}`}>
+                          {isStream ? '流式' : '录音'}
+                        </span>
+                      );
+                    })()}
+                  </span>
                 </div>
                 <select
                   id="chatVoiceSttSelect"
@@ -1650,7 +1673,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   <option value="native">手机自带免费</option>
                   {chatSttCreds.map(c => (
                     <option key={c.id} value={`cred:${c.id}`}>
-                      {c.label}
+                      {formatChatStageOptionLabel(c, 'stt')}
                     </option>
                   ))}
                 </select>
@@ -1670,10 +1693,13 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   <option value="native">手机自带免费</option>
                   {chatTtsCreds.map(c => (
                     <option key={c.id} value={`cred:${c.id}`}>
-                      {c.label}
+                      {formatChatStageOptionLabel(c, 'tts')}
                     </option>
                   ))}
                 </select>
+              </div>
+              <div class="vp-field-hint" style="padding:8px 14px 11px;margin:0;border-top:0.5px solid rgba(15,23,42,0.06);">
+                聊天页「按住说话」同样兼容流式识别模型（松手即出文字），可与中控台共用同一把 Key。
               </div>
             </div>
 
@@ -1906,7 +1932,18 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                 <div class="vp-select-row">
                   <div class="vp-slot-l">
                     <span class="vp-slot-ico asr"><MicSvg size={15} /></span>
-                    <span class="vp-select-label">听（语音识别）</span>
+                    <span class="vp-select-label">
+                      听（语音识别）
+                      {sttVal.startsWith('cred:') && (() => {
+                        const matched = sttOptions.find(opt => opt.value === sttVal);
+                        if (!matched) return null;
+                        return (
+                          <span class={`vp-stream-tag ${matched.streaming ? 'stream' : 'batch'}`}>
+                            {matched.streaming ? '流式' : '录音'}
+                          </span>
+                        );
+                      })()}
+                    </span>
                   </div>
                   <select
                     id="voiceStageSttSelect"
@@ -2484,6 +2521,9 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                 {draft.models.map(entry => {
                   const isExp = expandedModelId === entry.id;
                   const meta = getKindMeta(entry.kind);
+                  const isSttStream = entry.kind === 'stt' && isModelIdStreamingStt(draft.provider, entry.model, draft.baseUrl);
+                  const badgeLabel = entry.kind === 'stt' ? (isSttStream ? '流式识别' : '录音识别') : meta.text;
+                  const badgeCls = entry.kind === 'stt' ? (isSttStream ? 'asr' : 'asr-batch') : meta.cls;
                   const voiceOptions =
                     (draft.provider === 'volcengine_voice' || draft.provider === 'volcengine_tts')
                       ? TTS_VOICE_OPTIONS.volcengine_voice
@@ -2492,9 +2532,9 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   return (
                     <div key={entry.id} class={`vp-model-entry ${isExp ? 'expanded' : ''}`}>
                       <div class="vp-model-row-top">
-                        <span class={`vp-m-type ${meta.cls}`}>
+                        <span class={`vp-m-type ${badgeCls}`}>
                           {renderCapIcon(entry.kind, 11)}
-                          <span>{meta.text}</span>
+                          <span>{badgeLabel}</span>
                         </span>
                         <input
                           class="vp-m-id-input"
@@ -2523,7 +2563,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
 
                       {!isExp && (
                         <div class="vp-m-collapsed-sub">
-                          {`显示名：${entry.label || entry.model || '未命名'}${entry.voice ? ` · 音色：${entry.voice}` : ''}`}
+                          {`显示名：${entry.label || entry.model || '未命名'}${entry.kind === 'stt' ? (isSttStream ? ' · 实时流式 WS' : ' · 录音文件上传') : ''}${entry.voice ? ` · 音色：${entry.voice}` : ''}`}
                         </div>
                       )}
 

@@ -528,6 +528,43 @@ export function findBuiltinPresetForCredential(cred) {
   return null;
 }
 
+export function isModelIdStreamingStt(provider = '', modelId = '', baseUrl = '') {
+  const p = String(provider || '').toLowerCase();
+  const m = String(modelId || '').toLowerCase();
+  const u = String(baseUrl || '').toLowerCase();
+  if (p === 'dashscope' || p === 'deepgram') return true;
+  if (p === 'volcengine_asr' || p === 'volcengine_voice') {
+    return m.includes('.sauc') || u.includes('/sauc/');
+  }
+  if (p === 'openai_compat') {
+    return extractHostFromUrl(baseUrl).toLowerCase() === 'api.openai.com' || /realtime|stream/i.test(m);
+  }
+  return false;
+}
+
+export function formatChatStageOptionLabel(cred, stage) {
+  if (!cred) return '手机自带免费';
+  const models = getCredentialModels(cred).filter(m => m.kind === stage);
+  const primary = models[0] || null;
+  if (stage === 'stt') {
+    const isStream = primary
+      ? isModelIdStreamingStt(cred.provider, primary.model, cred.baseUrl)
+      : isCredentialStreamingStt(cred);
+    const tag = isStream ? '流式' : '录音';
+    const base = primary?.label && primary.label !== primary.model
+      ? primary.label
+      : cred.label;
+    return base.includes(tag) ? base : `${base} (${tag})`;
+  }
+  if (stage === 'tts') {
+    if (primary?.label && primary.label !== primary.model) {
+      return primary.label;
+    }
+    return cred.label;
+  }
+  return cred.label;
+}
+
 /**
  * Builds clean dropdown options for a given Control Center stage ('stt' | 'brain' | 'tts' | 'realtime').
  * Value is `'cred:<id>'` when a provider has 1 model of that kind, or `'cred:<id>::<model>'` when multiple exist.
@@ -538,28 +575,37 @@ export function getStageModelOptions(stage, credentials = []) {
     if (!cred || cred.enabled === false) continue;
     const matchedModels = getCredentialModels(cred).filter(m => m.kind === stage);
     if (matchedModels.length === 0) continue;
+    const decorateStt = (text, modelId) => {
+      if (stage !== 'stt') return text;
+      const tag = isModelIdStreamingStt(cred.provider, modelId, cred.baseUrl) ? '流式' : '录音';
+      return text.includes(tag) ? text : `${text} (${tag})`;
+    };
     if (matchedModels.length === 1) {
       const m = matchedModels[0];
-      const display = m.label && m.label !== m.model
+      const rawDisplay = m.label && m.label !== m.model
         ? m.label
         : cred.label;
+      const display = decorateStt(rawDisplay, m.model);
       options.push({
         value: `cred:${cred.id}`,
         credId: cred.id,
         model: m.model,
         voice: m.voice || cred.defaultVoice || '',
+        streaming: stage === 'stt' ? isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl) : false,
         label: display,
         shortLabel: m.label || cred.label,
         cred,
       });
     } else {
       for (const m of matchedModels) {
+        const rawDisplay = m.label && m.label !== m.model ? m.label : `${cred.label} · ${m.model}`;
         options.push({
           value: `cred:${cred.id}::${m.model}`,
           credId: cred.id,
           model: m.model,
           voice: m.voice || cred.defaultVoice || '',
-          label: m.label && m.label !== m.model ? m.label : `${cred.label} · ${m.model}`,
+          streaming: stage === 'stt' ? isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl) : false,
+          label: decorateStt(rawDisplay, m.model),
           shortLabel: m.label || m.model,
           cred,
         });
