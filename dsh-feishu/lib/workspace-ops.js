@@ -59,6 +59,43 @@ const VIDEO_MIME = {
   '.avi': 'video/x-msvideo',
 }
 
+const AUDIO_MIME = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.opus': 'audio/opus',
+  '.weba': 'audio/webm',
+}
+
+// Safe display/media/document extensions allowed for Zone 2 (system temp) and Zone 3 (session-referenced external files).
+// Explicitly excludes dotfiles, .env, keys, databases (.db/.sqlite), shell scripts, and binary configs.
+const SAFE_EXTERNAL_MEDIA_OR_DOC_EXT = new Set([
+  ...Object.keys(IMAGE_MIME),
+  ...Object.keys(VIDEO_MIME),
+  ...Object.keys(AUDIO_MIME),
+  '.pdf',
+  '.html',
+  '.htm',
+  '.md',
+  '.markdown',
+  '.mdx',
+  '.txt',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.pptx',
+  '.ppt',
+  '.docx',
+  '.doc',
+  '.xlsx',
+  '.xls',
+  '.rtf',
+])
+
 const DOCUMENT_MIME = {
   '.md': 'text/markdown',
   '.markdown': 'text/markdown',
@@ -99,6 +136,7 @@ function resolveStreamMime(ext, { download = false, isText = false } = {}) {
   const lower = String(ext || '').toLowerCase()
   if (VIDEO_MIME[lower]) return VIDEO_MIME[lower]
   if (IMAGE_MIME[lower]) return IMAGE_MIME[lower]
+  if (AUDIO_MIME[lower]) return AUDIO_MIME[lower]
   const docMime = DOCUMENT_MIME[lower]
   if (isText) {
     // Keep .html/.htm/.xml as text/plain on inline stream requests to prevent same-origin active content execution;
@@ -2088,16 +2126,156 @@ export async function deleteAgentSession(agents, agentId, dshHome = '') {
   return { ok: true, id, removedLive, removedDisk }
 }
 
-const SENSITIVE_HOST_SYSTEM_ROOT_RE = /^(?:\/(?:private\/)?etc|\/proc|\/sys|\/(?:private\/)?var\/lib\/dsh-hub)(?:\/|$)/i
+const SENSITIVE_HOST_SYSTEM_ROOT_RE = /^(?:\/(?:private\/)?etc|\/proc|\/sys|\/(?:private\/)?var\/lib\/dsh-hub|[A-Za-z]:\/Windows\/System32\/config)(?:\/|$)/i
 const SENSITIVE_HOST_DIR_SEGMENT_RE =
-  /(?:^|\/)(?:\.ssh|\.aws|\.azure|\.gnupg|\.kube|Library\/Keychains|Library\/LaunchAgents|Library\/Cookies|\.config\/(?:gcloud|gh|op|1password|stripe|vercel|railway|rclone)|\.docker\/config\.json|\.cargo\/credentials\.toml|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.gemini\/oauth_creds\.json|CodeBuddyExtension\/.*\/workbuddy-cli\.info)(?:\/|$)/i
+  /(?:^|\/)(?:\.ssh|\.aws|\.azure|\.gnupg|\.kube|Library\/Keychains|Library\/LaunchAgents|Library\/Cookies|Library\/Application Support\/(?:Google\/Chrome|BraveSoftware|Microsoft Edge|Firefox|Chromium|Arc)\/.*(?:Cookies|Login Data|Local State|key4\.db|logins\.json)|AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Microsoft\/Edge|Mozilla\/Firefox)\/.*(?:Cookies|Login Data|Local State|key4\.db|logins\.json)|\.config\/(?:gcloud|gh|op|1password|stripe|vercel|railway|rclone)|\.docker\/config\.json|\.cargo\/credentials\.toml|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.gemini\/oauth_creds\.json|CodeBuddyExtension\/.*\/workbuddy-cli\.info)(?:\/|$)/i
 const SENSITIVE_HOST_DSH_RE = /(?:^|\/)\.dsh(?:\/|$)/i
 const SENSITIVE_HOST_BASENAME_RE =
-  /^(?:\.credentials\.yaml|\.credentials\.json|feishu\.env|feishu-host\.json|local-hub\.token|local-hub-info\.json|hub-state\.json|dsh-hub-state\.json|voice-vault\.enc\.json|\.voice-vault\.key|\.claude\.json|oauth_creds\.json|workbuddy-cli\.info|session\.v\d+\.jsonl\.zstd|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|id_dsa(?:\.pub)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|\.my\.cnf)$/i
+  /^(?:\.credentials\.yaml|\.credentials\.json|feishu\.env|feishu-host\.json|local-hub\.token|local-hub-info\.json|hub-state\.json|dsh-hub-state\.json|voice-vault\.enc\.json|\.voice-vault\.key|\.claude\.json|oauth_creds\.json|workbuddy-cli\.info|session\.v\d+\.jsonl\.zstd|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|id_dsa(?:\.pub)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|\.my\.cnf|key4\.db|logins\.json|Login Data)$/i
 const SENSITIVE_HOME_REL_RE =
   /^\.(?:zshenv|zshrc|zprofile|zlogin|zlogout|zsh_history|bashrc|bash_profile|bash_history|profile|local\/bin\/env)$/i
 const SENSITIVE_RAW_STREAM_BASENAME_RE =
   /^(?:\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?|\.envrc|[^/]+\.env|.*\.(?:pem|key|p8|p12|pfx|ppk|kdbx|ovpn|jks|keystore)|credentials\.json|service-account[^/]*\.json|auth\.json)$/i
+
+export function normalizeComparableFilePath(rawPath = '', home = homedir()) {
+  let s = String(rawPath || '').trim().replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim()
+  if (!s) return ''
+  for (let i = 0; i < 2; i += 1) {
+    if (!/%[0-9a-fA-F]{2}/.test(s)) break
+    try {
+      const dec = decodeURIComponent(s)
+      if (dec === s) break
+      s = dec
+    } catch {
+      break
+    }
+  }
+  if (/^\/[A-Za-z]:[/\\]/.test(s)) {
+    s = s.slice(1)
+  }
+  if (s === '~') {
+    s = home
+  } else if (s.startsWith('~/') || s.startsWith('~\\')) {
+    s = join(home, s.slice(2))
+  }
+  let norm = s.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  norm = norm.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, '') || '/'
+  if (norm.length > 1 && !/^[A-Za-z]:\/$/.test(norm)) {
+    norm = norm.replace(/\/+$/, '')
+  }
+  if (/^[A-Za-z]:/.test(norm)) {
+    norm = norm[0].toLowerCase() + norm.slice(1)
+  }
+  return norm
+}
+
+/**
+ * Returns true for overbroad roots (/, ~, /Users, /home, C:\, C:\Users, raw /tmp or os.tmpdir())
+ * that must NEVER be promoted into blanket workspace allowlists.
+ */
+export function isOverbroadWorkspaceRoot(targetPath = '', { homeRoot = homedir(), tempRoot = tmpdir() } = {}) {
+  const norm = normalizeComparableFilePath(targetPath, homeRoot)
+  if (!norm) return true
+  if (
+    norm === '/' ||
+    norm === '/Users' ||
+    norm === '/home' ||
+    norm === '/root' ||
+    norm === '/tmp' ||
+    norm === '/private/tmp' ||
+    norm === '/var' ||
+    norm === '/private/var' ||
+    /^[a-z]:\/?$/i.test(norm) ||
+    /^[a-z]:\/users$/i.test(norm)
+  ) {
+    return true
+  }
+  const normHome = normalizeComparableFilePath(homeRoot, homeRoot)
+  if (normHome && norm.toLowerCase() === normHome.toLowerCase()) {
+    return true
+  }
+  const normTemp = normalizeComparableFilePath(tempRoot, homeRoot)
+  if (normTemp && norm.toLowerCase() === normTemp.toLowerCase()) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Cross-platform built-in agent artifact / workspace-less playground / temp zones (Zone 2).
+ * Zero third-party media app names hardcoded; resolved dynamically from homedir().
+ */
+export function getBuiltinAgentTempRoots(home = homedir()) {
+  const baseHome = home || homedir()
+  return [
+    join(baseHome, '.gemini', 'antigravity', 'brain'),
+    join(baseHome, '.gemini', 'antigravity-ide', 'brain'),
+    join(baseHome, '.gemini', 'antigravity', 'playground'),
+    join(baseHome, '.gemini', 'antigravity-ide', 'playground'),
+    join(baseHome, '.gemini', 'antigravity', 'scratch'),
+    join(baseHome, '.gemini', 'antigravity-ide', 'scratch'),
+    join(baseHome, '.gemini', 'antigravity', 'browser_recordings'),
+    join(baseHome, '.gemini', 'antigravity', 'html_artifacts'),
+    join(baseHome, 'Documents', 'deepseek-harness', 'default-workspace'),
+    join(baseHome, 'WorkBuddy'),
+  ]
+}
+
+/**
+ * Extract absolute local file paths explicitly mentioned in a session's authentic local transcript/tool logs
+ * for Zone 3 (Session Provenance Verification). Supports POSIX, tilde (~), and Windows drive paths.
+ */
+export function extractLocalFilePathsFromText(rawText = '', home = homedir()) {
+  const text = String(rawText || '')
+  if (!text || text.length < 4) return []
+  const found = new Set()
+  const addCandidate = raw => {
+    let cand = String(raw || '').trim()
+    if (!cand) return
+    cand = cand.replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim()
+    // Strip trailing prose punctuation (keep closing paren if balanced inside filename like "(39s).mp4")
+    while (/[。，、；：）】」"'`<>|,;:\s]$/.test(cand)) {
+      if (cand.endsWith(')')) {
+        const opens = (cand.match(/\(/g) || []).length
+        const closes = (cand.match(/\)/g) || []).length
+        if (closes <= opens) break
+      }
+      cand = cand.slice(0, -1).trim()
+    }
+    if (!cand || cand.length > 512) return
+    if (/^\\\\|^\/\/[^/]/.test(cand)) return // never UNC
+    const norm = normalizeComparableFilePath(cand, home)
+    if (!norm || norm === '/' || !/^(?:\/|[a-z]:\/)/i.test(norm)) return
+    found.add(norm)
+  }
+
+  // 1. Markdown links/images: [label](target) or ![alt](target) — preserves spaces & balanced parens like "(39s).mp4"
+  const mdLinkRe = /!?\[[^\]]*\]\((file:\/\/\/?(?:[^()\r\n]|\([^()\r\n]*\))+|(?:\/|~\/|[A-Za-z]:[/\\])(?:[^()\r\n]|\([^()\r\n]*\))+)\)/g
+  let m
+  while ((m = mdLinkRe.exec(text)) !== null) {
+    addCandidate(m[1])
+  }
+
+  // 2. Backticked paths: `/path/to/file.mp4` or `~/path/file.pptx` or `C:\path\file.png`
+  const codePathRe = /`((?:file:\/\/\/?|\/|~\/|[A-Za-z]:[/\\])[^`\r\n]{2,500})`/g
+  while ((m = codePathRe.exec(text)) !== null) {
+    addCandidate(m[1])
+  }
+
+  // 3. Explicit file:// URIs outside markdown parens
+  const fileUriRe = /file:\/\/\/[^\s"'<>`\]}]+/gi
+  while ((m = fileUriRe.exec(text)) !== null) {
+    addCandidate(m[0])
+  }
+
+  // 4. Bare POSIX / home / Windows paths with an extension
+  const barePathRe = /(?:^|[\s(["'：:,])((?:\/(?:Users|home|tmp|private\/tmp|var\/folders|opt|mnt|Volumes|srv|data)\/|~\/|[A-Za-z]:[/\\])[^\s"'<>`\]}]{2,400}\.[A-Za-z0-9]{1,8})(?=$|[\s)"'\]}。，、；：,;])/g
+  while ((m = barePathRe.exec(text)) !== null) {
+    addCandidate(m[1])
+  }
+
+  return [...found]
+}
 
 export function isSensitiveHostPath(targetPath = '', { isStream = false, homeRoot = '' } = {}) {
   let norm = String(targetPath || '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
@@ -2199,36 +2377,74 @@ export async function listWorkspaceFiles(workspaceRoot, subDir = '') {
   }
 }
 
-async function resolveWorkspaceOrArtifactFile(workspaceRoot, relPath = '', { extraRoots = [], isStream = false } = {}) {
+function matchesSessionReferencedSet(candidatePaths = [], sessionReferencedFiles = null, homeRoot = homedir()) {
+  if (!sessionReferencedFiles || sessionReferencedFiles.size === 0) return false
+  const isCaseInsensitiveFs = process.platform === 'darwin' || process.platform === 'win32'
+  for (const raw of candidatePaths) {
+    if (!raw) continue
+    const norm = normalizeComparableFilePath(raw, homeRoot)
+    if (!norm) continue
+    if (sessionReferencedFiles.has(norm)) return true
+    if (isCaseInsensitiveFs && sessionReferencedFiles.has(norm.toLowerCase())) return true
+  }
+  return false
+}
+
+async function resolveWorkspaceOrArtifactFile(
+  workspaceRoot,
+  relPath = '',
+  { extraRoots = [], sessionReferencedFiles = null, isStream = false, strictRootDenied = false } = {},
+) {
   const originalRel = String(relPath || '').trim()
   let cleanedInput = originalRel.replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim()
-  try {
-    if (cleanedInput.includes('%')) cleanedInput = decodeURIComponent(cleanedInput)
-  } catch { }
-  if (cleanedInput.startsWith('~/')) {
+  // Decode up to 2 passes to cure double-percent-encoded filenames (e.g. %2520 from markdown file:// links)
+  for (let i = 0; i < 2; i += 1) {
+    if (!/%[0-9a-fA-F]{2}/.test(cleanedInput)) break
+    try {
+      const dec = decodeURIComponent(cleanedInput)
+      if (dec === cleanedInput) break
+      cleanedInput = dec
+    } catch {
+      break
+    }
+  }
+  if (/^\/[A-Za-z]:[/\\]/.test(cleanedInput)) {
+    cleanedInput = cleanedInput.slice(1)
+  }
+  // Reject UNC network paths (\\server\share or //server/share) to prevent SMB credential leakage
+  if (/^\\\\|^\/\/[^/]/.test(cleanedInput)) {
+    return { ok: false, status: 403, error: '安全策略拦截：禁止访问远程网络共享路径' }
+  }
+  if (cleanedInput.startsWith('~/') || cleanedInput.startsWith('~\\')) {
     cleanedInput = join(homedir(), cleanedInput.slice(2))
   }
 
   const rawRel = cleanedInput.replace(/^([/\\])+/, '').trim()
-  if (!rawRel || rawRel.startsWith('..') || rawRel.includes(`..${sep}`) || rawRel.includes('../') || cleanedInput.includes('../')) {
-    return { ok: false, error: '拒绝越界访问工作区外部文件' }
+  const normCheck = cleanedInput.replace(/\\/g, '/')
+  if (!rawRel || rawRel.startsWith('..') || rawRel.includes(`..${sep}`) || normCheck.includes('../') || normCheck.endsWith('/..')) {
+    return { ok: false, status: 403, error: '拒绝越界访问工作区外部文件' }
   }
 
   const homeRoot = await resolveRealRoot(homedir())
   const root = workspaceRoot ? await resolveRealRoot(workspaceRoot) : ''
+  const isAbsPath = cleanedInput.startsWith('/') || /^[A-Za-z]:[/\\]/.test(cleanedInput)
   let realFile = ''
-  if (cleanedInput.startsWith('/')) {
+  if (isAbsPath) {
     const candidateAbs = resolve(cleanedInput)
     const candidateReal = await realpath(candidateAbs).catch(() => candidateAbs)
     const extraResolved = []
     for (const r of extraRoots || []) {
-      if (r) extraResolved.push(await resolveRealRoot(r))
+      if (!r || isOverbroadWorkspaceRoot(r, { homeRoot })) continue
+      extraResolved.push(await resolveRealRoot(r))
+    }
+    const builtinTempResolved = []
+    for (const br of getBuiltinAgentTempRoots(homeRoot)) {
+      builtinTempResolved.push(await resolveRealRoot(br))
     }
     const allowedArtifactRoots = [
-      root,
+      root && !isOverbroadWorkspaceRoot(root, { homeRoot }) ? root : '',
       ...extraResolved,
-      await resolveRealRoot(join(homedir(), '.gemini', 'antigravity', 'brain')),
-      await resolveRealRoot(join(homedir(), '.gemini', 'antigravity-ide', 'brain')),
+      ...builtinTempResolved,
     ].filter(Boolean)
     let matchedRoot = null
     for (const ar of allowedArtifactRoots) {
@@ -2239,8 +2455,14 @@ async function resolveWorkspaceOrArtifactFile(workspaceRoot, relPath = '', { ext
     }
     if (!matchedRoot) {
       const extCand = extname(candidateReal).toLowerCase()
+      const baseCand = basename(candidateReal)
+      const isHiddenDotfile = baseCand.startsWith('.')
       const isSafeTempMedia = Boolean(
-        VIDEO_MIME[extCand] || IMAGE_MIME[extCand] || extCand === '.html' || extCand === '.pdf',
+        !isHiddenDotfile &&
+        (VIDEO_MIME[extCand] || IMAGE_MIME[extCand] || AUDIO_MIME[extCand] || extCand === '.html' || extCand === '.htm' || extCand === '.pdf'),
+      )
+      const isSafeSessionMediaOrDoc = Boolean(
+        !isHiddenDotfile && SAFE_EXTERNAL_MEDIA_OR_DOC_EXT.has(extCand),
       )
       if (isSafeTempMedia) {
         const tempRoots = [
@@ -2257,25 +2479,53 @@ async function resolveWorkspaceOrArtifactFile(workspaceRoot, relPath = '', { ext
       // Also allow reading mobile-uploaded images inside any `<workspace>/.dsh-uploads/` under user home
       // even if a historical message belongs to a session whose workspace root moved or wasn't bound yet.
       if (!matchedRoot && IMAGE_MIME[extCand] && candidateReal.includes(`${sep}.dsh-uploads${sep}`)) {
-        const homeRoot = await resolveRealRoot(homedir())
         if (homeRoot && candidateReal.startsWith(homeRoot + sep)) {
           matchedRoot = dirname(candidateReal)
         }
       }
+      // Zone 3 (Plan A): Session-referenced external media/documents (verified against authentic local session logs)
+      if (
+        !matchedRoot &&
+        isSafeSessionMediaOrDoc &&
+        !isSensitiveHostPath(candidateReal, { isStream, homeRoot }) &&
+        matchesSessionReferencedSet([candidateReal, candidateAbs, cleanedInput], sessionReferencedFiles, homeRoot)
+      ) {
+        matchedRoot = dirname(candidateReal)
+      }
     }
     if (matchedRoot) {
       realFile = await resolveSafeTarget(matchedRoot, candidateReal)
-    } else if (root) {
-      const targetFile = resolve(root, rawRel)
-      realFile = await resolveSafeTarget(root, targetFile)
+    } else if (root && !isOverbroadWorkspaceRoot(root, { homeRoot })) {
+      // Check if an antigravity brain fallback inside workspace root matches (handled below if stat fails),
+      // otherwise explicitly reject disallowed external absolute paths with 403.
+      if (/\/\.gemini\/antigravity(?:-ide)?\/brain\//.test(normCheck)) {
+        const targetFile = resolve(root, rawRel)
+        realFile = await resolveSafeTarget(root, targetFile)
+      } else {
+        return {
+          ok: false,
+          status: 403,
+          error: '安全策略拦截：该外部文件未在当前会话中引用或不在允许目录内',
+        }
+      }
     } else {
-      return { ok: false, error: '该任务未关联工作区目录' }
+      return {
+        ok: false,
+        status: strictRootDenied ? 403 : 403,
+        error: strictRootDenied
+          ? '安全策略拦截：请求目录不在已授权工作区范围内'
+          : '安全策略拦截：该外部文件未在当前会话中引用或不在允许目录内',
+      }
     }
   } else if (root) {
     const targetFile = resolve(root, rawRel)
     realFile = await resolveSafeTarget(root, targetFile)
   } else {
-    return { ok: false, error: '该任务未关联工作区目录' }
+    return {
+      ok: false,
+      status: strictRootDenied ? 403 : 404,
+      error: strictRootDenied ? '安全策略拦截：请求目录不在已授权工作区范围内' : '该任务未关联工作区目录',
+    }
   }
 
   const returnRelPath = originalRel.startsWith('/') || originalRel.startsWith('file://')
@@ -2323,9 +2573,9 @@ async function resolveWorkspaceOrArtifactFile(workspaceRoot, relPath = '', { ext
 /**
  * Read-only workspace file preview (strictly confined inside workspace root or AI artifact roots, with secret redaction).
  */
-export async function readWorkspaceFile(workspaceRoot, relPath = '') {
+export async function readWorkspaceFile(workspaceRoot, relPath = '', options = {}) {
   try {
-    const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath)
+    const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, options)
     if (!resolved.ok) return resolved
     const { realFile, info, returnRelPath, ext, name } = resolved
 
@@ -3193,10 +3443,14 @@ export function parseHttpByteRange(rangeHeader, totalSize, maxChunkBytes = DEFAU
 export async function readWorkspaceFileFastMeta(
   workspaceRoot,
   relPath = '',
-  { extraRoots = [], execImpl = execFileAsync } = {},
+  { extraRoots = [], sessionReferencedFiles = null, strictRootDenied = false, execImpl = execFileAsync } = {},
 ) {
   try {
-    const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, { extraRoots })
+    const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
+      extraRoots,
+      sessionReferencedFiles,
+      strictRootDenied,
+    })
     if (!resolved.ok) return resolved
     const { realFile, info, returnRelPath, ext, name } = resolved
     const mtimeMs = Math.round(info.mtimeMs)
@@ -3296,12 +3550,19 @@ export async function prepareWorkspaceFileStream(
     skipChunkCap = false,
     dshHome = '',
     extraRoots = [],
+    sessionReferencedFiles = null,
+    strictRootDenied = false,
     maxChunkBytes = DEFAULT_STREAM_CHUNK_BYTES,
     execImpl = execFileAsync,
     platform = process.platform,
   } = {},
 ) {
-  const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, { extraRoots, isStream: true })
+  const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
+    extraRoots,
+    sessionReferencedFiles,
+    strictRootDenied,
+    isStream: true,
+  })
   if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
   const { realFile, info, ext, name } = resolved
 
@@ -3671,14 +3932,20 @@ export async function prepareWorkspaceHlsRequest(
     raw = false,
     dshHome = '',
     extraRoots = [],
+    sessionReferencedFiles = null,
+    strictRootDenied = false,
     execImpl = execFileAsync,
     spawnImpl = undefined,
     platform = process.platform,
   } = {},
 ) {
   try {
-    const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, { extraRoots })
-    if (!resolved.ok) return { ok: false, status: 404, error: resolved.error }
+    const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
+      extraRoots,
+      sessionReferencedFiles,
+      strictRootDenied,
+    })
+    if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
     const { realFile, info, ext } = resolved
     if (!VIDEO_MIME[ext]) {
       return { ok: false, status: 400, error: 'Not a supported video file' }

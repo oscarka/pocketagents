@@ -33,6 +33,7 @@ import {
   audioPreviewSrc,
   buildFastStreamUrl,
   appendMediaAuth,
+  refreshMediaUrlAuth,
   buildBreadcrumbSegments,
   fileLoadingSpinnerHtml,
   isHtmlFileName,
@@ -5306,9 +5307,16 @@ export function initHubController() {
 
   async function openChatFileLink(encodedPath, opts = {}) {
     let rawPath = String(encodedPath || '').trim();
-    try {
-      rawPath = decodeURIComponent(rawPath);
-    } catch { }
+    for (let i = 0; i < 2; i += 1) {
+      if (!/%[0-9a-fA-F]{2}/.test(rawPath)) break;
+      try {
+        const dec = decodeURIComponent(rawPath);
+        if (dec === rawPath) break;
+        rawPath = dec;
+      } catch {
+        break;
+      }
+    }
     if (!rawPath) return;
     const effectiveSid =
       (!document.getElementById('chatFullscreen')?.classList.contains('open') &&
@@ -5926,13 +5934,44 @@ export function initHubController() {
     showToast(`💬 未在当前在线列表中找到对话 (${cleanId.slice(0, 8)}…)`);
   }
 
+  function retryInlineMediaImage(imgEl, { hideOnFail = false } = {}) {
+    if (!imgEl || !imgEl.isConnected) return;
+    const freshMt = hubState.mediaTicket || '';
+    const rawFallback = imgEl.dataset?.fallbackSrc || '';
+    if (rawFallback && imgEl.dataset.usedFallback !== '1') {
+      imgEl.dataset.usedFallback = '1';
+      const card = imgEl.closest('.user-msg-img-card');
+      if (card && imgEl.dataset.backupPath) {
+        card.dataset.activeImgPath = imgEl.dataset.backupPath;
+      }
+      imgEl.src = refreshMediaUrlAuth(rawFallback, freshMt);
+      return;
+    }
+    const rtCount = Number(imgEl.dataset?.rtTried || '0');
+    if (rtCount < 1 && imgEl.src && !imgEl.src.startsWith('data:')) {
+      imgEl.dataset.rtTried = String(rtCount + 1);
+      const curSrc = imgEl.src;
+      setTimeout(() => {
+        if (!imgEl.isConnected) return;
+        const latestMt = hubState.mediaTicket || '';
+        const refreshed = refreshMediaUrlAuth(curSrc, latestMt);
+        const sep = refreshed.includes('?') ? '&' : '?';
+        imgEl.src = `${refreshed}${sep}_rt=${rtCount + 1}`;
+      }, 800);
+      return;
+    }
+    if (hideOnFail) {
+      imgEl.style.display = 'none';
+    }
+  }
+
   async function hydrateInlineChatImages(session, containerEl) {
     if (!session || !containerEl) return;
     const mt = hubState.mediaTicket || '';
     const sessionArts = Array.isArray(session.artifacts) ? session.artifacts : [];
     const resolveLocalRelPath = rawLocalPath => {
       let target = String(rawLocalPath || '').trim();
-      if (!target.startsWith('/') && sessionArts.length > 0) {
+      if (!target.startsWith('/') && !/^[A-Za-z]:[/\\]/.test(target) && sessionArts.length > 0) {
         const matched = sessionArts.find(
           a => a?.path && (a.name?.toLowerCase() === target.toLowerCase() || a.path.endsWith('/' + target))
         );
@@ -5948,7 +5987,7 @@ export function initHubController() {
         const vPath = vNode.getAttribute('data-local-video-path') || '';
         if (!vPath) continue;
         const relPath = resolveLocalRelPath(vPath);
-        const baseName = relPath.split('/').filter(Boolean).pop() || 'video.mp4';
+        const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || 'video.mp4';
         const encodedPath = encodeURIComponent(vPath).replace(/'/g, '%27');
         const vFallbackSrc = buildFastStreamUrl(session.hostId, relPath, {
           cwd: session.cwd || '',
@@ -5959,7 +5998,8 @@ export function initHubController() {
         window.__dshInlineVideoCache[vPath] = vFallbackSrc;
         vNode.classList.remove('md-local-video-pending');
         vNode.removeAttribute('onclick');
-        vNode.innerHTML = `<video class="md-inline-video" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc(baseName)} · 点此打开大屏预览</span>`;
+        // Set `src` directly (with preload="none") so iOS WebKit native controls stay tappable even before onplay upgrades to HLS
+        vNode.innerHTML = `<video class="md-inline-video" src="${vFallbackSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc(baseName)} · 点此打开大屏预览</span>`;
       }
     }
 
@@ -5987,7 +6027,7 @@ export function initHubController() {
         : '';
       uNode.classList.remove('md-user-img-pending');
       uNode.dataset.activeImgPath = primaryPath;
-      uNode.innerHTML = `<img class="user-msg-thumb saveable-preview-img" src="${primarySrc}" data-fallback-src="${backupSrc}" data-backup-path="${esc(backupPath)}" alt="${esc(label)}" loading="lazy" decoding="async" onerror="if(this.dataset.fallbackSrc && this.src !== this.dataset.fallbackSrc){const card=this.closest('.user-msg-img-card');if(card&&this.dataset.backupPath)card.dataset.activeImgPath=this.dataset.backupPath;this.src=this.dataset.fallbackSrc;}else if(!this.dataset.rtTried){this.dataset.rtTried='1';const sep=this.src.includes('?')?'&':'?';setTimeout(()=>{if(this.isConnected)this.src=this.src+sep+'_rt=1';},800);}else{this.style.display='none';}" /><span class="user-msg-img-badge">🔍 ${esc(label)}</span>`;
+      uNode.innerHTML = `<img class="user-msg-thumb saveable-preview-img" src="${primarySrc}" data-fallback-src="${backupSrc}" data-backup-path="${esc(backupPath)}" alt="${esc(label)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this, { hideOnFail: true })" /><span class="user-msg-img-badge">🔍 ${esc(label)}</span>`;
     }
 
     const pendingNodes = Array.from(containerEl.querySelectorAll('.md-local-img-pending[data-local-img-path]'));
@@ -5998,7 +6038,7 @@ export function initHubController() {
       const imgPath = node.getAttribute('data-local-img-path') || '';
       if (!imgPath) continue;
       const relPath = resolveLocalRelPath(imgPath);
-      const baseName = relPath.split('/').filter(Boolean).pop() || 'image';
+      const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || 'image';
       const isLosslessAnim = /\.(svg|gif)$/i.test(baseName);
       const srcUrl = buildFastStreamUrl(session.hostId, relPath, {
         cwd: session.cwd || '',
@@ -6008,7 +6048,7 @@ export function initHubController() {
       });
       window.__dshInlineImgCache[imgPath] = srcUrl;
       node.classList.remove('md-local-img-pending');
-      node.innerHTML = `<img class="md-inline-img" src="${srcUrl}" alt="${esc(baseName)}" loading="lazy" decoding="async" onerror="if(!this.dataset.rtTried){this.dataset.rtTried='1';const sep=this.src.includes('?')?'&':'?';setTimeout(()=>{if(this.isConnected)this.src=this.src+sep+'_rt=1';},850);}" />`;
+      node.innerHTML = `<img class="md-inline-img" src="${srcUrl}" alt="${esc(baseName)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this)" />`;
     }
   }
 
@@ -6663,8 +6703,12 @@ export function initHubController() {
   async function mountSmartVideoElement(videoEl) {
     if (!videoEl || videoEl.dataset?.dshMounted === '1') return;
     videoEl.dataset.dshMounted = '1';
-    const hlsSrc = videoEl.dataset?.hlsSrc || '';
-    const fallbackSrc = videoEl.dataset?.fallbackSrc || videoEl.getAttribute('src') || '';
+    const freshMt = hubState.mediaTicket || '';
+    const hlsSrc = videoEl.dataset?.hlsSrc ? refreshMediaUrlAuth(videoEl.dataset.hlsSrc, freshMt) : '';
+    const rawFallback = videoEl.dataset?.fallbackSrc || videoEl.getAttribute('src') || '';
+    const fallbackSrc = rawFallback ? refreshMediaUrlAuth(rawFallback, freshMt) : '';
+    if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
+    if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
     const videoBytes = Number(videoEl.dataset?.videoBytes || 0);
 
     await attachSmartHlsPlayer(videoEl, {
@@ -12783,6 +12827,7 @@ export function initHubController() {
     toggleOriginalPreviewImage,
     onPreviewImageLoad,
     onPreviewImageError,
+    retryInlineMediaImage,
     retryFilePreview,
     switchVideoTranscodeMode,
     setPreviewAudioRate,

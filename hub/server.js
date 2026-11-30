@@ -97,7 +97,8 @@ export function isBlockedHubFsPath({ cwd = '', path = '', op = 'read', isAdmin =
     return true
   }
   if (op === 'stream') {
-    if (!isAdmin && (HOME_ROOT_RE.test(normCwd) || normCwd === '/') && normPath.replace(/^\.\/+/, '').startsWith('.')) {
+    // Non-admin mediaTicket requests must NEVER browse/stream relative files directly out of ~ or /
+    if (!isAdmin && (HOME_ROOT_RE.test(normCwd) || normCwd === '/') && !normPath.startsWith('/')) {
       return true
     }
   }
@@ -1168,8 +1169,9 @@ export function createHubServer({
 
       // mediaTicket is strictly limited to read-only media/preview streaming endpoints;
       // directory listing (/fs/list), text/meta reads (/fs/read), and WebRTC P2P (/fs/rtc-offer) always require Admin auth.
+      const isReadMethod = method === 'GET' || method === 'HEAD'
       const isReadOnlyMediaEndpoint =
-        method === 'GET' &&
+        isReadMethod &&
         (/^\/api\/hosts\/([^/]+)\/file-preview$/.test(pathname) ||
           /^\/api\/hosts\/([^/]+)\/fs\/stream$/.test(pathname) ||
           /^\/api\/hosts\/([^/]+)\/fs\/hls\/(?:index\.m3u8|seg_\d{5}\.ts)$/.test(pathname))
@@ -1339,7 +1341,7 @@ export function createHubServer({
         if (method === 'DELETE') {
           return { status: 200, json: hub.clearFilePreview(hostId) }
         }
-        if (method === 'GET') {
+        if (isReadMethod) {
           const expectedAt = urlObj.searchParams.get('at')
           const expectedPath = urlObj.searchParams.get('path')
           const format = urlObj.searchParams.get('format')
@@ -1405,7 +1407,7 @@ export function createHubServer({
       }
 
       const hostHlsMatch = /^\/api\/hosts\/([^/]+)\/fs\/hls\/(index\.m3u8|seg_\d{5}\.ts)$/.exec(pathname)
-      if (method === 'GET' && hostHlsMatch) {
+      if (isReadMethod && hostHlsMatch) {
         const hostId = decodeURIComponent(hostHlsMatch[1])
         const hlsItem = hostHlsMatch[2]
         const reqPath = urlObj.searchParams.get('path') || ''
@@ -1517,7 +1519,7 @@ export function createHubServer({
       }
 
       const hostFsMatch = /^\/api\/hosts\/([^/]+)\/fs\/(list|read|stream)$/.exec(pathname)
-      if (method === 'GET' && hostFsMatch) {
+      if ((method === 'GET' || (method === 'HEAD' && hostFsMatch?.[2] === 'stream')) && hostFsMatch) {
         const hostId = decodeURIComponent(hostFsMatch[1])
         const fsOp = hostFsMatch[2]
         const reqPath = urlObj.searchParams.get('path') || ''
@@ -2811,6 +2813,7 @@ export function createHubServer({
         res.removeListener('close', abortOnClientClose)
       })
       const baseSecHeaders = buildSecurityResponseHeaders(req.headers)
+      const isHeadReq = req.method === 'HEAD'
       if (result.json !== undefined) {
         await sendJson(res, result.status, result.json, req.headers)
       } else if (result.stream) {
@@ -2820,6 +2823,12 @@ export function createHubServer({
           return
         }
         res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
+        if (isHeadReq) {
+          result.stream.destroy?.()
+          result.onStreamDone?.()
+          res.end()
+          return
+        }
         try {
           if (typeof result.onCompleteBuffer === 'function') {
             const cacheTee = createImageCacheTransform(
@@ -2841,7 +2850,7 @@ export function createHubServer({
         }
       } else if (result.precompressed) {
         const acceptEncoding = String(req.headers?.['accept-encoding'] ?? req.headers?.['Accept-Encoding'] ?? '')
-        const isHead = req.method === 'HEAD'
+        const isHead = isHeadReq
         const pre = result.precompressed
         if (pre.brBuf && /\bbr\b/i.test(acceptEncoding)) {
           res.writeHead(result.status, {
@@ -2869,11 +2878,11 @@ export function createHubServer({
         }
       } else if (result.buffer !== undefined) {
         res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
-        res.end(result.buffer)
+        res.end(isHeadReq ? Buffer.alloc(0) : result.buffer)
       } else {
         const rawBody = String(result.body ?? '')
         const acceptEncoding = String(req.headers?.['accept-encoding'] ?? req.headers?.['Accept-Encoding'] ?? '')
-        if (rawBody.length > 1024 && /\bgzip\b/i.test(acceptEncoding)) {
+        if (!isHeadReq && rawBody.length > 1024 && /\bgzip\b/i.test(acceptEncoding)) {
           try {
             const gz = await gzipAsync(Buffer.from(rawBody, 'utf8'))
             res.writeHead(result.status, {
@@ -2889,7 +2898,7 @@ export function createHubServer({
           }
         }
         res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
-        res.end(rawBody)
+        res.end(isHeadReq ? '' : rawBody)
       }
     } catch (error) {
       logger?.warn?.(`dsh-hub error: ${error?.message ?? error}`)
@@ -2991,28 +3000,38 @@ export function createHubServer({
         rawStream,
         remoteAddress: init.remoteAddress || '',
       })
+      const isHeadReq = method === 'HEAD'
       if (out.stream) {
-        const chunks = []
-        try {
-          for await (const chunk of out.stream) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-          }
-        } finally {
+        if (isHeadReq) {
+          out.stream.destroy?.()
           out.onStreamDone?.()
-        }
-        out.buffer = Buffer.concat(chunks)
-        if (
-          typeof out.onCompleteBuffer === 'function' &&
-          out.buffer.length > 0 &&
-          out.buffer.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES &&
-          (!out.expectedBytes || out.buffer.length === out.expectedBytes)
-        ) {
+          out.buffer = Buffer.alloc(0)
+        } else {
+          const chunks = []
           try {
-            out.onCompleteBuffer(out.buffer)
-          } catch {
-            // ignore cache populate failure
+            for await (const chunk of out.stream) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+            }
+          } finally {
+            out.onStreamDone?.()
+          }
+          out.buffer = Buffer.concat(chunks)
+          if (
+            typeof out.onCompleteBuffer === 'function' &&
+            out.buffer.length > 0 &&
+            out.buffer.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES &&
+            (!out.expectedBytes || out.buffer.length === out.expectedBytes)
+          ) {
+            try {
+              out.onCompleteBuffer(out.buffer)
+            } catch {
+              // ignore cache populate failure
+            }
           }
         }
+      } else if (isHeadReq) {
+        out.buffer = Buffer.alloc(0)
+        if (out.body !== undefined) out.body = ''
       }
       return {
         status: out.status,

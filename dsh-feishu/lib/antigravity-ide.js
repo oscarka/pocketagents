@@ -285,15 +285,38 @@ export function toRawConversationId(id) {
 
 /**
  * Infer a human-readable workspace/project name and directory path from a file/folder path.
+ * Preserves Antigravity's workspace-less Playground (`~/.gemini/antigravity/playground/<slug>`)
+ * and Scratch (`~/.gemini/antigravity/scratch/...`) roots across POSIX & Windows, while ignoring
+ * internal brain/config/app-bundle paths so they never pollute project names.
  */
 export function inferWorkspaceFromPath(rawPath) {
   if (!rawPath || typeof rawPath !== 'string') return null
-  const cleaned = rawPath.replace(/^file:\/\//, '').trim()
-  if (!cleaned.startsWith('/')) return null
-  if (cleaned.includes('/.gemini/') || cleaned.includes('/Antigravity IDE.app/')) return null
+  let cleaned = rawPath.replace(/^file:\/\//i, '').trim()
+  if (/^\/[A-Za-z]:[/\\]/.test(cleaned)) {
+    cleaned = cleaned.slice(1)
+  }
+  const norm = cleaned.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const isPosixAbs = norm.startsWith('/')
+  const isWinAbs = /^[A-Za-z]:\//.test(norm)
+  if (!isPosixAbs && !isWinAbs) return null
+  if (norm.includes('/Antigravity IDE.app/')) return null
 
-  const parts = cleaned.split('/').filter(Boolean)
-  // Match /Users/<user>/<project> or /home/<user>/<project>
+  const playgroundMatch = /^(.*?\/\.gemini\/antigravity(?:-ide)?\/playground\/([^/]+))(?:\/|$)/i.exec(norm)
+  if (playgroundMatch) {
+    return { cwd: playgroundMatch[1], project: playgroundMatch[2] }
+  }
+  const scratchMatch = /^(.*?\/\.gemini\/antigravity(?:-ide)?\/scratch)(?:\/([^/]+))?(?:\/|$)/i.exec(norm)
+  if (scratchMatch) {
+    const sub = scratchMatch[2] || ''
+    if (sub && !/\.[a-z0-9]{1,8}$/i.test(sub)) {
+      return { cwd: `${scratchMatch[1]}/${sub}`, project: sub }
+    }
+    return { cwd: scratchMatch[1], project: 'scratch' }
+  }
+  if (norm.includes('/.gemini/')) return null
+
+  const parts = norm.split('/').filter(Boolean)
+  // Match /Users/<user>/<project>, /home/<user>/<project>, or C:/Users/<user>/<project>
   if ((parts[0] === 'Users' || parts[0] === 'home') && parts.length >= 3) {
     const userDir = parts[1]
     const topFolder = parts[2]
@@ -304,10 +327,16 @@ export function inferWorkspaceFromPath(rawPath) {
     if (topFolder === 'temp' && parts.length >= 3) {
       return { cwd: `/${parts[0]}/${userDir}/temp`, project: 'temp' }
     }
+  } else if (/^[A-Za-z]:$/.test(parts[0] || '') && /^Users$/i.test(parts[1] || '') && parts.length >= 4) {
+    const topFolder = parts[3]
+    if (!SYSTEM_DIRS.has(topFolder)) {
+      const cwd = `${parts[0]}/${parts[1]}/${parts[2]}/${topFolder}`
+      return { cwd, project: topFolder }
+    }
   }
-  const dir = cleaned.endsWith('.docx') || cleaned.endsWith('.py') || cleaned.endsWith('.js') || cleaned.endsWith('.md') || cleaned.endsWith('.json') || cleaned.endsWith('.html')
-    ? dirname(cleaned)
-    : cleaned
+  const dir = norm.endsWith('.docx') || norm.endsWith('.py') || norm.endsWith('.js') || norm.endsWith('.md') || norm.endsWith('.json') || norm.endsWith('.html')
+    ? dirname(norm)
+    : norm
   const proj = basename(dir)
   if (!proj || SYSTEM_DIRS.has(proj)) return null
   return { cwd: dir, project: proj }

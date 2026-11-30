@@ -29,6 +29,16 @@ const DEFAULTS = {
   autoLocalHub: true,
   localWebPort: 0,
   dshHome: '~/.dsh',
+  extraMediaDirs: [],
+}
+
+function parseExtraMediaDirs(raw) {
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map(v => expandHome(String(v || '').trim())).filter(Boolean))]
+  }
+  const str = String(raw || '').trim()
+  if (!str) return []
+  return [...new Set(str.split(/[,;\n]+/).map(v => expandHome(v.trim())).filter(Boolean))]
 }
 
 export function expandHome(value) {
@@ -97,6 +107,7 @@ export function resolveConfig(raw = {}) {
     config.autoLocalHub !== false &&
     String(process.env.FEISHU_AUTO_LOCAL_HUB || '').toLowerCase() !== 'false'
   config.localWebPort = clampInt(process.env.FEISHU_WEB_PORT || config.localWebPort, 0, 65535, 0)
+  config.extraMediaDirs = parseExtraMediaDirs(process.env.FEISHU_EXTRA_MEDIA_DIRS || config.extraMediaDirs)
   return config
 }
 
@@ -189,6 +200,10 @@ export async function loadSettings(config, env = process.env, { allowZeroConfig 
       '',
   ).trim()
 
+  const extraMediaDirs = parseExtraMediaDirs(
+    env.FEISHU_EXTRA_MEDIA_DIRS || fileValues.FEISHU_EXTRA_MEDIA_DIRS || config.extraMediaDirs || [],
+  )
+
   const autoLocalHub =
     config.autoLocalHub !== false &&
     String(env.FEISHU_AUTO_LOCAL_HUB || fileValues.FEISHU_AUTO_LOCAL_HUB || '').toLowerCase() !== 'false'
@@ -210,6 +225,7 @@ export async function loadSettings(config, env = process.env, { allowZeroConfig 
     autoLocalHub,
     localWebPort,
     dshHome,
+    ...(extraMediaDirs.length > 0 ? { extraMediaDirs } : {}),
     ...(enabledHarnesses ? { enabledHarnesses } : {}),
     ...(codexHome ? { codexHome } : {}),
     ...(claudeHome ? { claudeHome } : {}),

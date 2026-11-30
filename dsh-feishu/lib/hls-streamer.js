@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -427,6 +427,48 @@ async function getHighestGeneratedSeg(dirPath, fromSeg = 0) {
   }
 }
 
+export async function parseLiveM3u8ToVod(liveListPath) {
+  try {
+    const raw = await readFile(liveListPath, 'utf8')
+    if (!/#EXT-X-ENDLIST\b/.test(raw)) return null
+    const rawLines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    const segments = []
+    let pendingInf = ''
+    let maxDur = HLS_SEG_SECONDS
+    for (const line of rawLines) {
+      if (line.startsWith('#EXTINF:')) {
+        pendingInf = line
+        const durVal = Number.parseFloat(line.slice('#EXTINF:'.length))
+        if (Number.isFinite(durVal) && durVal > maxDur) maxDur = durVal
+      } else if (/^seg_\d{5}\.ts$/.test(line)) {
+        segments.push({
+          inf: pendingInf || `#EXTINF:${HLS_SEG_SECONDS.toFixed(6)},`,
+          name: line,
+        })
+        pendingInf = ''
+      }
+    }
+    if (segments.length === 0) return null
+    const targetDur = Math.max(1, Math.ceil(maxDur))
+    const out = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXT-X-INDEPENDENT-SEGMENTS',
+      `#EXT-X-TARGETDURATION:${targetDur}`,
+      '#EXT-X-MEDIA-SEQUENCE:0',
+    ]
+    for (const seg of segments) {
+      out.push(seg.inf)
+      out.push(seg.name)
+    }
+    out.push('#EXT-X-ENDLIST')
+    return { m3u8: out.join('\n') + '\n', segCount: segments.length }
+  } catch {
+    return null
+  }
+}
+
 function startSessionEncoder(session, startSeg = 0, { spawnImpl = spawn, platform = process.platform } = {}) {
   stopSessionEncoder(session)
   const encoderKind = session.preferVideotoolbox && platform === 'darwin' ? 'videotoolbox' : 'libx264'
@@ -441,6 +483,7 @@ function startSessionEncoder(session, startSeg = 0, { spawnImpl = spawn, platfor
   session.proc = proc
   session.procStartSeg = startSeg
   session.procFailed = false
+  session.procFinished = false
   let stderrTail = ''
   proc.stderr?.on?.('data', chunk => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-600)
@@ -454,6 +497,8 @@ function startSessionEncoder(session, startSeg = 0, { spawnImpl = spawn, platfor
         if (encoderKind === 'libx264' && platform === 'darwin' && !session.preferVideotoolbox) {
           session.preferVideotoolbox = true
         }
+      } else {
+        session.procFinished = true
       }
     }
   })
@@ -490,7 +535,7 @@ async function ensureSegmentFileOnDisk(
   }
 
   // Decide whether an existing running ffmpeg will reach `clampedIdx` within ~1-2s or if we must spawn/seek
-  let needSpawn = !session.proc
+  let needSpawn = !session.proc && !(session.procFinished && session.procStartSeg <= clampedIdx)
   if (session.proc && session.mode !== 'copy') {
     if (clampedIdx < session.procStartSeg) {
       needSpawn = true
@@ -525,6 +570,12 @@ async function ensureSegmentFileOnDisk(
       const lastCheck = await checkExisting()
       if (lastCheck) return { ok: true, filePath: targetPath, size: lastCheck.size }
       return { ok: false, status: 502, error: session.lastError || 'HLS segment encode failed' }
+    } else if (!session.proc && session.procFinished) {
+      // ffmpeg already exited cleanly (code 0) covering up to the real end of the video;
+      // do not stall 18s waiting for a phantom segment index beyond the last keyframe segment!
+      const lastCheck = await checkExisting()
+      if (lastCheck) return { ok: true, filePath: targetPath, size: lastCheck.size }
+      return { ok: false, status: 404, error: 'HLS segment beyond end of stream' }
     }
     await new Promise(r => setTimeout(r, 45))
   }
@@ -567,6 +618,8 @@ async function getOrCreateHlsSession(
       proc: null,
       procStartSeg: 0,
       procFailed: false,
+      procFinished: false,
+      exactPlaylistReady: false,
       preferVideotoolbox: false,
       lastError: '',
       idleTimer: null,
@@ -605,8 +658,37 @@ export async function prepareWorkspaceHlsPlaylist(
     execImpl,
   })
 
-  // Pre-warm segment 0 (~150-350ms) so the player's very first .ts fetch hits warm disk in 0ms!
-  if (prewarmFirstSegmentMs > 0) {
+  const liveListPath = join(session.dirPath, 'live.m3u8')
+  if (session.mode === 'copy') {
+    // Lossless copy mode cuts on existing GOP keyframes (often >4s apart), so predicted duration/4s playlists
+    // can declare phantom trailing segments that cause 504s. Copy mode finishes a whole MP4 in ~100-400ms,
+    // so wait briefly for ffmpeg's exact live.m3u8 with #EXT-X-ENDLIST to get true segment count & durations.
+    let exactVod = session.exactPlaylistReady ? { m3u8: session.m3u8, segCount: session.segCount } : await parseLiveM3u8ToVod(liveListPath)
+    if (!exactVod) {
+      if (!session.proc && !session.procFinished) {
+        startSessionEncoder(session, 0, { spawnImpl, platform })
+      } else {
+        bumpSessionActivity(session)
+      }
+      const copyDeadline = Date.now() + Math.max(prewarmFirstSegmentMs, 1800)
+      while (Date.now() < copyDeadline) {
+        exactVod = await parseLiveM3u8ToVod(liveListPath)
+        if (exactVod) break
+        if (!session.proc && (session.procFailed || session.procFinished)) {
+          exactVod = await parseLiveM3u8ToVod(liveListPath)
+          break
+        }
+        await new Promise(r => setTimeout(r, 35))
+      }
+    }
+    if (exactVod) {
+      session.m3u8 = exactVod.m3u8
+      session.segCount = exactVod.segCount
+      session.exactPlaylistReady = true
+      await writeFile(join(session.dirPath, 'vod.m3u8'), exactVod.m3u8, 'utf8').catch(() => {})
+    }
+  } else if (prewarmFirstSegmentMs > 0) {
+    // Pre-warm segment 0 (~150-350ms) so the player's very first .ts fetch hits warm disk in 0ms!
     await ensureSegmentFileOnDisk(session, 0, {
       timeoutMs: prewarmFirstSegmentMs,
       spawnImpl,

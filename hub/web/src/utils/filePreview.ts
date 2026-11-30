@@ -57,23 +57,42 @@ export interface FilePreviewData {
   _retryContext?: FilePreviewRetryContext | null;
 }
 
-export function appendMediaAuth(rawUrl: string, mediaTicket = ''): string {
+export function refreshMediaUrlAuth(rawUrl: string, mediaTicket = ''): string {
   if (!rawUrl) return '';
+  if (/^(?:data:|blob:)/i.test(rawUrl)) return rawUrl;
   const mt =
     mediaTicket ||
     (typeof window !== 'undefined' && (window as any).getHubState?.()?.mediaTicket) ||
     '';
-  if (mt) {
-    const sep = rawUrl.includes('?') ? '&' : '?';
-    return `${rawUrl}${sep}mt=${encodeURIComponent(mt)}`;
-  }
   let tk = '';
+  if (!mt) {
+    try {
+      tk = localStorage.getItem('dsh_hub_token') || '';
+    } catch { }
+  }
+  const authKey = mt ? 'mt' : tk ? 'token' : '';
+  const authVal = mt || tk;
+  if (!authKey || !authVal) return rawUrl;
   try {
-    tk = localStorage.getItem('dsh_hub_token') || '';
-  } catch { }
-  if (!tk) return rawUrl;
-  const sep = rawUrl.includes('?') ? '&' : '?';
-  return `${rawUrl}${sep}token=${encodeURIComponent(tk)}`;
+    const isAbs = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl);
+    const u = new URL(rawUrl, isAbs ? undefined : 'http://dsh.local');
+    u.searchParams.delete('mt');
+    u.searchParams.delete('token');
+    u.searchParams.set(authKey, authVal);
+    return isAbs ? u.toString() : `${u.pathname}${u.search}${u.hash}`;
+  } catch {
+    const stripped = rawUrl
+      .replace(/([?&])(?:mt|token)=[^&#]*/g, '$1')
+      .replace(/\?&/, '?')
+      .replace(/&&+/g, '&')
+      .replace(/[?&]$/, '');
+    const sep = stripped.includes('?') ? '&' : '?';
+    return `${stripped}${sep}${authKey}=${encodeURIComponent(authVal)}`;
+  }
+}
+
+export function appendMediaAuth(rawUrl: string, mediaTicket = ''): string {
+  return refreshMediaUrlAuth(rawUrl, mediaTicket);
 }
 
 export function buildFastStreamUrl(

@@ -1,8 +1,8 @@
 import { execFile, spawn } from 'node:child_process'
 import { createCipheriv, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
@@ -114,12 +114,16 @@ function redactOutboundBridgeState(state) {
 import {
   clearCustomSessionTitle,
   collectHostSystemTelemetry,
+  extractLocalFilePathsFromText,
   extractSessionTranscript,
   formatUserQuestionReplyText,
+  getBuiltinAgentTempRoots,
   invalidateDshSessionParseCache,
+  isOverbroadWorkspaceRoot,
   listWorkspaceFiles,
   loadDiskSessionsFromDshHome,
   loadOrCreateHostIdentity,
+  normalizeComparableFilePath,
   openWorkspaceFileStream,
   persistCommandAttachments,
   prepareWorkspaceFileStream,
@@ -283,6 +287,7 @@ export class HubAgent {
     this.deletedAgyIds = new Set()
     this.pendingUserPrompts = new Map()
     this.sessionModelOverrides = new Map()
+    this.sessionRefPathCache = new Map()
     this.lastStatsAt = 0
     this.lastAckedBridgeStateSig = ''
     this.lastFullHeartbeatAt = 0
@@ -691,6 +696,57 @@ export class HubAgent {
     return trimmed
   }
 
+  findSessionByAgentId(agentId = '') {
+    const targetId = String(agentId || '').trim()
+    if (!targetId) return null
+    const liveAgent = this.bridge?.agents?.get?.(targetId)
+    if (liveAgent) return { kind: 'live', liveAgent, session: liveAgent.session || null }
+    const cachedSess =
+      (this.cachedDiskSessions || []).find(s => s.id === targetId) ||
+      (this.cachedAgySessions || []).find(s => s.id === targetId) ||
+      (this.cachedExternalSessions || []).find(s => s.id === targetId)
+    if (cachedSess) return { kind: 'cached', session: cachedSess }
+    const snap = this.bridge?.getSnapshotState?.() || this.bridge?.collectState?.() || null
+    const snapTask = Array.isArray(snap?.tasks) ? snap.tasks.find(t => t?.id === targetId) : null
+    if (snapTask) return { kind: 'snapshot', session: snapTask }
+    return null
+  }
+
+  collectTrustedWorkspaceRoots() {
+    const out = new Set()
+    const home = homedir()
+    const addIfSafe = raw => {
+      const expanded = this.expandUserPath(raw)
+      if (!expanded) return
+      const resolvedPath = resolve(expanded)
+      if (isOverbroadWorkspaceRoot(resolvedPath, { homeRoot: home })) return
+      out.add(resolvedPath)
+    }
+    addIfSafe(this.config?.defaultWorkspace)
+    addIfSafe(this.config?.defaultCwd)
+    for (const extra of Array.isArray(this.config?.extraMediaDirs) ? this.config.extraMediaDirs : []) {
+      addIfSafe(extra)
+    }
+    for (const live of this.bridge?.agents?.list?.() || []) {
+      addIfSafe(live?.session?.header?.cwd || live?.session?.cwd || live?.cwd)
+    }
+    const snap = this.bridge?.getSnapshotState?.() || this.bridge?.collectState?.() || null
+    for (const w of Array.isArray(snap?.workspaces) ? snap.workspaces : []) {
+      addIfSafe(typeof w === 'string' ? w : w?.cwd)
+    }
+    for (const t of Array.isArray(snap?.tasks) ? snap.tasks : []) {
+      addIfSafe(t?.cwd)
+    }
+    for (const s of [
+      ...(this.cachedDiskSessions || []),
+      ...(this.cachedAgySessions || []),
+      ...(this.cachedExternalSessions || []),
+    ]) {
+      addIfSafe(s?.cwd)
+    }
+    return [...out]
+  }
+
   resolveFsRootCwd(cwd = '', agentId = '') {
     const explicit = this.expandUserPath(cwd)
     if (explicit) return explicit
@@ -706,6 +762,7 @@ export class HubAgent {
       if (cachedSess?.cwd) return String(cachedSess.cwd).trim()
     }
     if (this.config?.defaultWorkspace) return String(this.config.defaultWorkspace).trim()
+    if (this.config?.defaultCwd) return String(this.config.defaultCwd).trim()
     const firstLive = this.bridge?.agents?.list?.()?.[0]
     const firstCwd = firstLive?.session?.header?.cwd || firstLive?.session?.cwd || firstLive?.cwd
     if (firstCwd) return String(firstCwd).trim()
@@ -713,11 +770,254 @@ export class HubAgent {
   }
 
   resolveExtraArtifactRoots() {
-    return [
+    const roots = new Set([
+      ...this.collectTrustedWorkspaceRoots(),
+      ...getBuiltinAgentTempRoots(),
       ...discoverDoubaoSessionRoots(getDoubaoDataRoot(this.config?.doubaoHome || '')),
       getDoubaoChatsDir(),
       ...(Array.isArray(this.config?.antigravityBrainDirs) ? this.config.antigravityBrainDirs : []),
-    ].filter(Boolean)
+      ...(Array.isArray(this.config?.extraMediaDirs) ? this.config.extraMediaDirs : []),
+    ].filter(Boolean))
+    return [...roots]
+  }
+
+  /**
+   * Security boundary for file read/stream/HLS requests:
+   * - Never blindly trusts arbitrary client-supplied `cwd` (closes mediaTicket cwd=~/Documents escape).
+   * - Never promotes overbroad roots (`~`, `/`, `/Users`, `C:\`) into blanket readable roots.
+   * - Admin `op === 'list'` explicitly sets `allowBrowseOutsideWorkspaces: true` for the new-task directory picker.
+   */
+  async resolveTrustedFsRootCwd(cwd = '', agentId = '', { allowBrowseOutsideWorkspaces = false } = {}) {
+    if (allowBrowseOutsideWorkspaces) {
+      return { rootCwd: this.resolveFsRootCwd(cwd, agentId), denied: false }
+    }
+    const home = homedir()
+    const homeReal = await realpath(home).catch(() => resolve(home))
+    const found = this.findSessionByAgentId(agentId)
+    const rawSessionCwd =
+      found?.liveAgent?.session?.header?.cwd ||
+      found?.liveAgent?.session?.cwd ||
+      found?.liveAgent?.cwd ||
+      found?.session?.cwd ||
+      ''
+    const safeSessionCwd =
+      rawSessionCwd && !isOverbroadWorkspaceRoot(rawSessionCwd, { homeRoot: homeReal })
+        ? resolve(this.expandUserPath(rawSessionCwd))
+        : ''
+
+    const explicit = this.expandUserPath(cwd)
+    if (!explicit) {
+      if (safeSessionCwd) return { rootCwd: safeSessionCwd, denied: false }
+      const trusted = this.collectTrustedWorkspaceRoots()
+      if (trusted.length > 0) return { rootCwd: trusted[0], denied: false }
+      const fallback = this.resolveFsRootCwd('', agentId)
+      if (fallback && !isOverbroadWorkspaceRoot(fallback, { homeRoot: homeReal })) {
+        return { rootCwd: fallback, denied: false }
+      }
+      return { rootCwd: '', denied: false }
+    }
+
+    const explicitResolved = resolve(explicit)
+    const explicitReal = await realpath(explicitResolved).catch(() => explicitResolved)
+    if (isOverbroadWorkspaceRoot(explicitReal, { homeRoot: homeReal })) {
+      return { rootCwd: safeSessionCwd, denied: true }
+    }
+
+    const trustedRoots = [...this.collectTrustedWorkspaceRoots(), ...this.resolveExtraArtifactRoots()]
+    const isCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32'
+    const normCand = normalizeComparableFilePath(explicitReal, homeReal)
+    const candKey = isCaseInsensitive ? normCand.toLowerCase() : normCand
+
+    for (const tr of trustedRoots) {
+      if (!tr || isOverbroadWorkspaceRoot(tr, { homeRoot: homeReal })) continue
+      const trReal = await realpath(tr).catch(() => resolve(tr))
+      const normTr = normalizeComparableFilePath(trReal, homeReal)
+      const trKey = isCaseInsensitive ? normTr.toLowerCase() : normTr
+      if (candKey === trKey || candKey.startsWith(`${trKey}/`)) {
+        return { rootCwd: explicitReal, denied: false }
+      }
+    }
+
+    // Client supplied a `cwd` outside every registered workspace & agent temp zone:
+    // drop untrusted `cwd` so relative paths fail 403, while absolute paths can still pass Zone 1/2/3 verification.
+    return { rootCwd: safeSessionCwd, denied: true }
+  }
+
+  async _scanAntigravityConvReferencedPaths(rawConvId) {
+    const cleanId = String(rawConvId || '').trim()
+    if (!cleanId || cleanId.includes('..') || cleanId.includes('/') || cleanId.includes('\\')) return []
+    const brainDirs = Array.isArray(this.config?.antigravityBrainDirs) && this.config.antigravityBrainDirs.length > 0
+      ? this.config.antigravityBrainDirs
+      : getDefaultAntigravityBrainDirs()
+    const home = homedir()
+
+    for (const brainDir of brainDirs) {
+      if (!brainDir) continue
+      const convDir = join(brainDir, cleanId)
+      const logCandidates = [
+        join(convDir, '.system_generated', 'logs', 'transcript.jsonl'),
+        join(convDir, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      ]
+      let transcriptFile = ''
+      let transcriptStat = null
+      for (const cand of logCandidates) {
+        try {
+          const st = await stat(cand)
+          if (st.isFile() && st.size > 0) {
+            transcriptFile = cand
+            transcriptStat = st
+            break
+          }
+        } catch { }
+      }
+      if (!transcriptFile && !existsSync(convDir)) continue
+
+      const cacheKey = `${convDir}:${transcriptStat ? `${Math.round(transcriptStat.mtimeMs)}:${transcriptStat.size}` : 'no-log'}`
+      const cached = this.sessionRefPathCache.get(cacheKey)
+      if (cached) return cached
+
+      const extracted = new Set()
+      const scanText = txt => {
+        for (const p of extractLocalFilePathsFromText(txt, home)) {
+          extracted.add(p)
+        }
+      }
+
+      if (transcriptFile && transcriptStat && transcriptStat.size <= 16 * 1024 * 1024) {
+        try {
+          const raw = await readFile(transcriptFile, 'utf8')
+          for (const line of raw.split(/\r?\n/)) {
+            if (!line) continue
+            try {
+              const obj = JSON.parse(line)
+              if (typeof obj.content === 'string') scanText(obj.content)
+              if (Array.isArray(obj.media)) {
+                for (const m of obj.media) {
+                  if (m?.uri) scanText(String(m.uri))
+                }
+              }
+              if (Array.isArray(obj.tool_calls)) {
+                scanText(JSON.stringify(obj.tool_calls))
+              }
+            } catch {
+              scanText(line)
+            }
+          }
+        } catch { }
+      }
+
+      // Also scan top-level markdown artifacts (e.g. walkthrough.md / implementation_plan.md) in this conversation
+      try {
+        const entries = await readdir(convDir, { withFileTypes: true })
+        for (const ent of entries) {
+          if (!ent.isFile() || !/\.(md|markdown|html)$/i.test(ent.name)) continue
+          const fp = join(convDir, ent.name)
+          try {
+            const st = await stat(fp)
+            if (st.size <= 512 * 1024) {
+              scanText(await readFile(fp, 'utf8'))
+            }
+          } catch { }
+        }
+      } catch { }
+
+      const list = [...extracted]
+      this.sessionRefPathCache.set(cacheKey, list)
+      while (this.sessionRefPathCache.size > 40) {
+        const oldest = this.sessionRefPathCache.keys().next().value
+        this.sessionRefPathCache.delete(oldest)
+      }
+      return list
+    }
+    return []
+  }
+
+  /**
+   * Zone 3 (Plan A): Collect canonical local file paths authentically mentioned in this session's
+   * local transcript / artifacts / tool outputs. Never trusts client-supplied strings.
+   */
+  async collectSessionReferencedFiles(agentId = '') {
+    const targetId = String(agentId || '').trim()
+    const result = new Set()
+    if (!targetId) return result
+
+    const home = homedir()
+    const isCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32'
+    const rawCandidates = new Set()
+    const addText = text => {
+      for (const p of extractLocalFilePathsFromText(text, home)) {
+        rawCandidates.add(p)
+      }
+    }
+    const addPath = p => {
+      const norm = normalizeComparableFilePath(p, home)
+      if (norm && /^(?:\/|[a-z]:\/)/i.test(norm)) rawCandidates.add(norm)
+    }
+
+    const found = this.findSessionByAgentId(targetId)
+    const sess = found?.session || null
+    if (sess) {
+      if (Array.isArray(sess.artifacts)) {
+        for (const a of sess.artifacts) {
+          if (a?.path) addPath(a.path)
+        }
+      }
+      if (Array.isArray(sess.changedFiles)) {
+        for (const cf of sess.changedFiles) {
+          if (cf?.path) addPath(cf.path)
+        }
+      }
+      if (typeof sess.lastOutput === 'string') addText(sess.lastOutput)
+      if (Array.isArray(sess.transcript)) {
+        for (const m of sess.transcript) {
+          if (!m || typeof m !== 'object') continue
+          if (typeof m.text === 'string') addText(m.text)
+          if (Array.isArray(m.artifacts)) {
+            for (const a of m.artifacts) {
+              if (a?.path) addPath(a.path)
+            }
+          }
+          if (Array.isArray(m.tools)) {
+            for (const tl of m.tools) {
+              if (tl?.commandLine) addText(tl.commandLine)
+              if (tl?.summary) addText(tl.summary)
+            }
+          }
+        }
+      }
+      if (Array.isArray(sess.log)) {
+        for (const entry of sess.log) {
+          if (!entry || typeof entry !== 'object') continue
+          const d = entry.data
+          if (typeof d === 'string') addText(d)
+          else if (d && typeof d === 'object') {
+            if (typeof d.text === 'string') addText(d.text)
+            if (typeof d.content === 'string') addText(d.content)
+            if (typeof d.output === 'string') addText(d.output)
+          }
+        }
+      }
+    }
+
+    if (isAntigravityIdeSessionId(targetId)) {
+      const rawConvId = toRawConversationId(targetId)
+      const diskRefs = await this._scanAntigravityConvReferencedPaths(rawConvId)
+      for (const p of diskRefs) rawCandidates.add(p)
+    }
+
+    for (const p of rawCandidates) {
+      result.add(p)
+      if (isCaseInsensitive) result.add(p.toLowerCase())
+      try {
+        const rp = await realpath(p)
+        const normReal = normalizeComparableFilePath(rp, home)
+        if (normReal) {
+          result.add(normReal)
+          if (isCaseInsensitive) result.add(normReal.toLowerCase())
+        }
+      } catch { }
+    }
+    return result
   }
 
   async collectPrewarmedWalkthroughs(tasks = []) {
@@ -780,7 +1080,8 @@ export class HubAgent {
     // Lock WebRTC P2P file stream strictly to the workspace cwd/agentId bound when the authenticated offer was created
     const lockedCwd = ctx.cwd || req.cwd || ''
     const lockedAgentId = ctx.agentId || req.agentId || ''
-    const rootCwd = this.resolveFsRootCwd(lockedCwd, lockedAgentId)
+    const { rootCwd, denied } = await this.resolveTrustedFsRootCwd(lockedCwd, lockedAgentId)
+    const sessionReferencedFiles = await this.collectSessionReferencedFiles(lockedAgentId)
     return prepareWorkspaceFileStream(rootCwd, String(req.path || ''), {
       rangeHeader: String(req.rangeHeader || ''),
       thumb: Boolean(req.thumb),
@@ -791,6 +1092,8 @@ export class HubAgent {
       skipChunkCap: true,
       dshHome: this.config?.dshHome || '',
       extraRoots: this.resolveExtraArtifactRoots(),
+      sessionReferencedFiles,
+      strictRootDenied: denied,
       execImpl: this.execImpl,
     })
   }
@@ -825,7 +1128,9 @@ export class HubAgent {
       this.handledFsReqIds.delete(oldest)
     }
     const op = String(fsReq.op || 'read')
-    const rootCwd = this.resolveFsRootCwd(fsReq.cwd, fsReq.agentId)
+    const { rootCwd, denied: strictRootDenied } = await this.resolveTrustedFsRootCwd(fsReq.cwd, fsReq.agentId, {
+      allowBrowseOutsideWorkspaces: op === 'list',
+    })
     const targetUrl = `${this.config.hubUrl.replace(/\/+$/, '')}/api/fs-tunnel/${encodeURIComponent(reqId)}`
 
     try {
@@ -866,9 +1171,14 @@ export class HubAgent {
         return
       }
 
+      const extraRoots = this.resolveExtraArtifactRoots()
+      const sessionReferencedFiles = await this.collectSessionReferencedFiles(fsReq.agentId || '')
+
       if (op === 'read') {
         const readMeta = await readWorkspaceFileFastMeta(rootCwd, String(fsReq.path || ''), {
-          extraRoots: this.resolveExtraArtifactRoots(),
+          extraRoots,
+          sessionReferencedFiles,
+          strictRootDenied,
           execImpl: this.execImpl,
         })
         await this.fetch(targetUrl, {
@@ -891,7 +1201,9 @@ export class HubAgent {
           item: 'index.m3u8',
           raw: Boolean(fsReq.raw),
           dshHome: this.config?.dshHome || '',
-          extraRoots: this.resolveExtraArtifactRoots(),
+          extraRoots,
+          sessionReferencedFiles,
+          strictRootDenied,
           execImpl: this.execImpl,
         })
         if (this.abortedFsReqIds.has(reqId)) return
@@ -916,7 +1228,9 @@ export class HubAgent {
             item: String(fsReq.segment || ''),
             raw: Boolean(fsReq.raw),
             dshHome: this.config?.dshHome || '',
-            extraRoots: this.resolveExtraArtifactRoots(),
+            extraRoots,
+            sessionReferencedFiles,
+            strictRootDenied,
             execImpl: this.execImpl,
           })
           : await openWorkspaceFileStream(rootCwd, String(fsReq.path || ''), {
@@ -928,7 +1242,9 @@ export class HubAgent {
             download: Boolean(fsReq.download),
             raw: Boolean(fsReq.raw),
             dshHome: this.config?.dshHome || '',
-            extraRoots: this.resolveExtraArtifactRoots(),
+            extraRoots,
+            sessionReferencedFiles,
+            strictRootDenied,
             execImpl: this.execImpl,
           })
       if (this.abortedFsReqIds.has(reqId)) return

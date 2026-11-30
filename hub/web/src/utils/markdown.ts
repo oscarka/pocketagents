@@ -1,4 +1,23 @@
 import { esc } from './format.ts';
+import { refreshMediaUrlAuth } from './filePreview.ts';
+
+function normalizeMarkdownLocalPath(raw: string): string {
+  let clean = String(raw || '').replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
+  for (let i = 0; i < 2; i += 1) {
+    if (!/%[0-9a-fA-F]{2}/.test(clean)) break;
+    try {
+      const dec = decodeURIComponent(clean);
+      if (dec === clean) break;
+      clean = dec;
+    } catch {
+      break;
+    }
+  }
+  if (/^\/[A-Za-z]:[/\\]/.test(clean)) {
+    clean = clean.slice(1);
+  }
+  return clean;
+}
 
 const KNOWN_PLUGIN_DISPLAY_NAMES = {
   cloudflare: 'Cloudflare',
@@ -72,10 +91,10 @@ export function renderInlineMarkdown(rawLine: string): string {
   };
 
   // 1. Markdown 图片 / 视频：![alt](url 或 /Users/... 或 file:///...)
-  safe = safe.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\n]+)\)/g, (_m, alt, rawSrc) => {
+  safe = safe.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_m, alt, rawSrc) => {
     const cleanAlt = String(alt || '').trim();
     const trimmedSrc = String(rawSrc || '').trim();
-    const cleanPath = trimmedSrc.replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
+    const cleanPath = normalizeMarkdownLocalPath(trimmedSrc);
     const pathNoQuery = cleanPath.split('?')[0] || cleanPath;
     const isVideoMedia = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(pathNoQuery) || /^data:video\//i.test(trimmedSrc);
     if (/^(https?:\/\/|data:(?:image|video)\/)/i.test(trimmedSrc)) {
@@ -90,52 +109,54 @@ export function renderInlineMarkdown(rawLine: string): string {
         }</span>`
       );
     }
-    const baseName = cleanPath.split('/').filter(Boolean).pop() || cleanPath || (isVideoMedia ? 'video' : 'image');
+    const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || cleanPath || (isVideoMedia ? 'video' : 'image');
     const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, '%27');
     if (isVideoMedia) {
-      const cachedVideoSrc =
+      const rawCachedVideoSrc =
         typeof window !== 'undefined' && (window as any).__dshInlineVideoCache
           ? (window as any).__dshInlineVideoCache[cleanPath]
           : '';
-      if (cachedVideoSrc) {
-        const cachedHlsSrc = String(cachedVideoSrc).includes('/fs/stream?')
-          ? String(cachedVideoSrc).replace('/fs/stream?', '/fs/hls/index.m3u8?')
+      if (rawCachedVideoSrc) {
+        const cachedVideoSrc = refreshMediaUrlAuth(String(rawCachedVideoSrc));
+        const cachedHlsSrc = cachedVideoSrc.includes('/fs/stream?')
+          ? cachedVideoSrc.replace('/fs/stream?', '/fs/hls/index.m3u8?')
           : '';
         return stash(
-          `<span class="md-inline-video-card"><video class="md-inline-video" data-hls-src="${cachedHlsSrc}" data-fallback-src="${cachedVideoSrc}" controls playsinline webkit-playsinline preload="none" onplay="window.mountSmartVideoElement && window.mountSmartVideoElement(this)" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${cleanAlt || esc(baseName)
+          `<span class="md-inline-video-card"><video class="md-inline-video" src="${cachedVideoSrc}" data-hls-src="${cachedHlsSrc}" data-fallback-src="${cachedVideoSrc}" controls playsinline webkit-playsinline preload="none" onplay="window.mountSmartVideoElement && window.mountSmartVideoElement(this)" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${cleanAlt || esc(baseName)
           } · 点此打开大屏预览</span></span>`
         );
       }
       return stash(
-        `<span class="md-inline-video-card md-local-video-pending" data-local-video-path="${cleanPath}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🎬 ${cleanAlt || esc(baseName)
+        `<span class="md-inline-video-card md-local-video-pending" data-local-video-path="${esc(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🎬 ${cleanAlt || esc(baseName)
         } · 正在连接视频流…（点此打开播放器）</span></span>`
       );
     }
-    const cachedSrc =
+    const rawCachedSrc =
       typeof window !== 'undefined' && (window as any).__dshInlineImgCache
         ? (window as any).__dshInlineImgCache[cleanPath]
         : '';
-    if (cachedSrc) {
+    if (rawCachedSrc) {
+      const cachedSrc = refreshMediaUrlAuth(String(rawCachedSrc));
       return stash(
-        `<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc(baseName)}" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ''
+        `<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc(baseName)}" onerror="window.retryInlineMediaImage && window.retryInlineMediaImage(this)" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ''
         }</span>`
       );
     }
     return stash(
-      `<span class="md-inline-img-card md-local-img-pending" data-local-img-path="${cleanPath}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🖼️ ${cleanAlt || esc(baseName)
+      `<span class="md-inline-img-card md-local-img-pending" data-local-img-path="${esc(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🖼️ ${cleanAlt || esc(baseName)
       } · 正在从电脑加载图片…（点此直接查看）</span></span>`
     );
   });
 
-  // 2. 本地文件链接：[label](file:///... 或 /Users/... 或 /home/... 或 相对路径文件如 walkthrough.md / src/index.ts#L10) -> 渲染为可点击文件胶囊
+  // 2. 本地文件链接：[label](file:///... 或 /Users/... 或 /home/... 或 C:\... 或 相对路径文件) -> 渲染为可点击文件胶囊
   safe = safe.replace(
-    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:file:\/\/\/?|\/Users\/|\/home\/|(?!https?:\/\/|mailto:|javascript:|customization:\/\/|sidecar:\/\/|conversation:\/\/)[a-zA-Z0-9_.\-/~]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)[^)\n]*)\)/g,
+    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:file:\/\/\/?|\/Users\/|\/home\/|[A-Za-z]:[/\\]|(?!https?:\/\/|mailto:|javascript:|customization:\/\/|sidecar:\/\/|conversation:\/\/)[a-zA-Z0-9_.\-/~]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)(?:[^()\n]|\([^()\n]*\))*)\)/g,
     (_m, rawLabel, rawUrl) => {
       let cleanLabel = String(rawLabel || '').replace(/^`+|`+$/g, '').trim();
       const lineAnchorMatch = /#(L\d+(?:-L?\d+)?)$/i.exec(rawUrl);
       const lineSuffix = lineAnchorMatch ? ` (${lineAnchorMatch[1]})` : '';
-      const cleanPath = String(rawUrl || '').replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
-      const baseName = cleanPath.split('/').filter(Boolean).pop() || '';
+      const cleanPath = normalizeMarkdownLocalPath(String(rawUrl || ''));
+      const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || '';
       const stem = baseName.replace(/\.[a-z0-9]+$/i, '');
       // 消除旧版 "final_report: final_report.md" / "Walkthrough: walkthrough.md" 重复前缀
       const dupMatch = /^([^:：]+)[:：]\s*(.+)$/.exec(cleanLabel);
@@ -173,7 +194,7 @@ export function renderInlineMarkdown(rawLine: string): string {
                   : '📄';
       const extraClass = isWalkthrough || isPlan || isHtml ? ' md-artifact-chip' : '';
       return stash(
-        `<button type="button" class="md-file-chip${extraClass}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${cleanPath}"><span class="md-file-chip-icon">${icon}</span><span class="md-file-chip-label">${cleanLabel}${lineSuffix}</span></button>`
+        `<button type="button" class="md-file-chip${extraClass}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${esc(cleanPath)}"><span class="md-file-chip-icon">${icon}</span><span class="md-file-chip-label">${cleanLabel}${lineSuffix}</span></button>`
       );
     }
   );
@@ -184,14 +205,14 @@ export function renderInlineMarkdown(rawLine: string): string {
   safe = safe.replace(/`([^`\n]+)`/g, (_m, code) => {
     const trimmedCode = String(code || '').trim();
     if (
-      /^(?:file:\/\/\/?[^\s`]+|\/Users\/[^\s`]+|\/home\/[^\s`]+|~\/[^\s`]+|[a-zA-Z0-9_.\-]+(?:\/[a-zA-Z0-9_.\-]+)*)\.(?:html?|xhtml)$/i.test(
+      /^(?:file:\/\/\/?[^\s`]+|\/Users\/[^\s`]+|\/home\/[^\s`]+|[A-Za-z]:[/\\][^\s`]+|~\/[^\s`]+|[a-zA-Z0-9_.\-]+(?:\/[a-zA-Z0-9_.\-]+)*)\.(?:html?|xhtml)$/i.test(
         trimmedCode
       )
     ) {
-      const cleanPath = trimmedCode.replace(/^file:\/\//i, '');
+      const cleanPath = normalizeMarkdownLocalPath(trimmedCode);
       const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, '%27');
       return stash(
-        `<button type="button" class="md-file-chip md-artifact-chip" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${cleanPath}"><span class="md-file-chip-icon">🌐</span><span class="md-file-chip-label">${code}</span></button>`
+        `<button type="button" class="md-file-chip md-artifact-chip" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${esc(cleanPath)}"><span class="md-file-chip-icon">🌐</span><span class="md-file-chip-label">${code}</span></button>`
       );
     }
     return stash(`<code>${code}</code>`);

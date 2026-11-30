@@ -14283,7 +14283,182 @@ function createGoalCopilotUi(deps) {
 		renderSettingsSubpageHtml
 	};
 }
+// hub/web/src/utils/html-sandbox.js
+function isHtmlFileName(nameOrPath = "") {
+	const clean = String(nameOrPath || "").split("?")[0].split("#")[0].trim();
+	return /\.(html?|xhtml)$/i.test(clean);
+}
+function escapeSrcdocAttr(rawHtml) {
+	return String(rawHtml ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function resolveRelativeAssetPath(baseFilePath, assetRef) {
+	const cleanRef = String(assetRef || "").split("#")[0].split("?")[0].trim();
+	if (!cleanRef) return "";
+	const normBase = String(baseFilePath || "").replace(/\\/g, "/").trim();
+	const isAbs = normBase.startsWith("/");
+	const baseParts = normBase.split("/").filter(Boolean);
+	if (baseParts.length > 0) baseParts.pop();
+	for (const seg of cleanRef.replace(/\\/g, "/").split("/")) {
+		if (!seg || seg === ".") continue;
+		if (seg === "..") {
+			if (baseParts.length > 0) baseParts.pop();
+		} else baseParts.push(seg);
+	}
+	return (isAbs ? "/" : "") + baseParts.join("/");
+}
+function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
+	let html = String(rawHtml || "");
+	if (!html.trim()) return "<!doctype html><html><body></body></html>";
+	const originPrefixForCsp = opts.hostId && opts.mediaTicket ? String(opts.origin || "").replace(/\/+$/, "").replace(/[^a-zA-Z0-9:/.%-]/g, "") : "";
+	const injectedHead = `${`<meta http-equiv="Content-Security-Policy" content="default-src 'self'${originPrefixForCsp ? ` ${originPrefixForCsp}` : ""} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src * data: blob:; font-src * data: blob:; connect-src 'none'; form-action 'none';">`}${/<meta[^>]+name=["']viewport["']/i.test(html) ? "" : "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"}`;
+	if (/<head[^>]*>/i.test(html)) html = html.replace(/<head([^>]*)>/i, `<head$1>${injectedHead}`);
+	else if (/<html[^>]*>/i.test(html)) html = html.replace(/<html([^>]*)>/i, `<html$1><head>${injectedHead}</head>`);
+	else html = `<!doctype html><html><head><meta charset="utf-8">${injectedHead}</head><body>${html}</body></html>`;
+	if (opts.hostId && opts.mediaTicket) {
+		const originPrefix = String(opts.origin || "").replace(/\/+$/, "");
+		html = html.replace(/\b(src|href)\s*=\s*(["'])([^"']+)\2/gi, (fullMatch, attrName, quote, rawVal) => {
+			const trimmed = String(rawVal || "").trim();
+			if (!trimmed || /^(?:https?:|\/\/|data:|blob:|mailto:|tel:|javascript:|#|\/)/i.test(trimmed)) return fullMatch;
+			const resolvedPath = resolveRelativeAssetPath(opts.relPath || "", trimmed);
+			if (!resolvedPath) return fullMatch;
+			const qp = new URLSearchParams({ path: resolvedPath });
+			if (opts.cwd) qp.set("cwd", opts.cwd);
+			if (opts.agentId) qp.set("agentId", opts.agentId);
+			qp.set("mt", opts.mediaTicket);
+			return `${attrName}=${quote}${`${originPrefix}/api/hosts/${encodeURIComponent(opts.hostId)}/fs/stream?${qp.toString()}`}${quote}`;
+		});
+	}
+	return html;
+}
+// hub/web/src/utils/filePreview.ts
+var IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i;
+var AUDIO_FILE_EXT_RE = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i;
+function isImageFileName(nameOrPath) {
+	return IMAGE_FILE_EXT_RE.test(String(nameOrPath || "").trim());
+}
+function isAudioFileName(nameOrPath) {
+	return AUDIO_FILE_EXT_RE.test(String(nameOrPath || "").trim());
+}
+function refreshMediaUrlAuth(rawUrl, mediaTicket = "") {
+	if (!rawUrl) return "";
+	if (/^(?:data:|blob:)/i.test(rawUrl)) return rawUrl;
+	const mt = mediaTicket || typeof window !== "undefined" && window.getHubState?.()?.mediaTicket || "";
+	let tk = "";
+	if (!mt) try {
+		tk = localStorage.getItem("dsh_hub_token") || "";
+	} catch {}
+	const authKey = mt ? "mt" : tk ? "token" : "";
+	const authVal = mt || tk;
+	if (!authKey || !authVal) return rawUrl;
+	try {
+		const isAbs = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl);
+		const u = new URL(rawUrl, isAbs ? void 0 : "http://dsh.local");
+		u.searchParams.delete("mt");
+		u.searchParams.delete("token");
+		u.searchParams.set(authKey, authVal);
+		return isAbs ? u.toString() : `${u.pathname}${u.search}${u.hash}`;
+	} catch {
+		const stripped = rawUrl.replace(/([?&])(?:mt|token)=[^&#]*/g, "$1").replace(/\?&/, "?").replace(/&&+/g, "&").replace(/[?&]$/, "");
+		return `${stripped}${stripped.includes("?") ? "&" : "?"}${authKey}=${encodeURIComponent(authVal)}`;
+	}
+}
+function appendMediaAuth(rawUrl, mediaTicket = "") {
+	return refreshMediaUrlAuth(rawUrl, mediaTicket);
+}
+function buildFastStreamUrl(hostId, relPath, opts = {}) {
+	const qp = new URLSearchParams({ path: String(relPath || "") });
+	if (opts.cwd) qp.set("cwd", opts.cwd);
+	if (opts.agentId) qp.set("agentId", opts.agentId);
+	if (opts.thumb) qp.set("thumb", "1");
+	if (opts.transcode) qp.set("transcode", "1");
+	if (opts.preview) qp.set("preview", "1");
+	if (opts.download) qp.set("download", "1");
+	if (opts.raw) qp.set("raw", "1");
+	return appendMediaAuth(`/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${qp.toString()}`, opts.mediaTicket || "");
+}
+function previewKind(preview) {
+	if (!preview) return "none";
+	if (preview._loadError || preview.kind === "error") return "error";
+	if (preview.kind === "video" || /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(preview.name || preview.relPath || "")) return "video";
+	if (preview.kind === "audio" || isAudioFileName(preview.name || preview.relPath || "")) return "audio";
+	if (preview.kind === "image" && (preview.dataBase64 || preview.streamUrl || preview.previewUrl || preview.hasBlob)) return "image";
+	if (preview.kind === "binary") return "binary";
+	return "text";
+}
+function buildPreviewImageStreamHref(rawStreamUrl, preview, mediaTicket = "") {
+	const extLower = String(preview.ext || preview.name || preview.relPath || "").toLowerCase();
+	const canThumb = !preview._origImage && !/\.(svg|gif)$/i.test(extLower);
+	let url = rawStreamUrl;
+	if (canThumb) {
+		const sep = url.includes("?") ? "&" : "?";
+		url = `${url}${sep}thumb=1`;
+	}
+	if (preview._reloadNonce) {
+		const sep = url.includes("?") ? "&" : "?";
+		url = `${url}${sep}_r=${encodeURIComponent(String(preview._reloadNonce))}`;
+	}
+	return appendMediaAuth(url, mediaTicket);
+}
+function imagePreviewSrc(preview, mediaTicket = "") {
+	if (preview.dataBase64) return `data:${preview.mime || "image/png"};base64,${preview.dataBase64}`;
+	if (preview.streamUrl) return buildPreviewImageStreamHref(preview.streamUrl, preview, mediaTicket);
+	if (preview.previewUrl) return appendMediaAuth(preview.previewUrl, mediaTicket);
+	return "";
+}
+function backupImagePreviewSrc(preview, mediaTicket = "") {
+	if (!preview?.backupStreamUrl) return "";
+	return buildPreviewImageStreamHref(preview.backupStreamUrl, preview, mediaTicket);
+}
+function videoPreviewSrc(preview, mediaTicket = "") {
+	const raw = preview.streamUrl || preview.previewUrl || "";
+	if (!raw) return "";
+	const sep = raw.includes("?") ? "&" : "?";
+	return appendMediaAuth(preview._rawVideo ? `${raw}${sep}raw=1` : preview._transcodeVideo ? `${raw}${sep}transcode=1` : raw, mediaTicket);
+}
+function videoHlsSrc(preview, mediaTicket = "") {
+	if (!preview || preview.hlsAvailable === false || preview._transcodeVideo) return "";
+	const raw = preview.streamUrl || "";
+	if (!raw || !raw.includes("/fs/stream")) return "";
+	const hlsBase = raw.replace("/fs/stream", "/fs/hls/index.m3u8");
+	const sep = hlsBase.includes("?") ? "&" : "?";
+	return appendMediaAuth(preview._rawVideo ? `${hlsBase}${sep}raw=1` : hlsBase, mediaTicket);
+}
+function audioPreviewSrc(preview, mediaTicket = "") {
+	const raw = preview?.streamUrl || preview?.previewUrl || "";
+	if (!raw) return "";
+	return appendMediaAuth(raw, mediaTicket);
+}
+function buildBreadcrumbSegments(subDir) {
+	const clean = String(subDir || "").replace(/^\/+|\/+$/g, "");
+	if (!clean) return [];
+	const parts = clean.split("/").filter(Boolean);
+	return parts.map((name, index) => ({
+		name,
+		path: parts.slice(0, index + 1).join("/")
+	}));
+}
+function fileLoadingSpinnerHtml(text) {
+	return `<div style="padding:40px 20px;display:flex;flex-direction:column;align-items:center;gap:10px;color:#94a3b8;font-size:13.5px;">
+    <div class="file-loading-dot"></div>
+    <div>${esc$1(text)}</div>
+  </div>`;
+}
 // hub/web/src/utils/markdown.ts
+function normalizeMarkdownLocalPath(raw) {
+	let clean = String(raw || "").replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
+	for (let i = 0; i < 2; i += 1) {
+		if (!/%[0-9a-fA-F]{2}/.test(clean)) break;
+		try {
+			const dec = decodeURIComponent(clean);
+			if (dec === clean) break;
+			clean = dec;
+		} catch {
+			break;
+		}
+	}
+	if (/^\/[A-Za-z]:[/\\]/.test(clean)) clean = clean.slice(1);
+	return clean;
+}
 var KNOWN_PLUGIN_DISPLAY_NAMES = {
 	cloudflare: "Cloudflare",
 	railway: "Railway",
@@ -14334,36 +14509,40 @@ function renderInlineMarkdown(rawLine) {
 		htmlBits.push(html);
 		return `\u0000PH${htmlBits.length - 1}\u0000`;
 	};
-	safe = safe.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\n]+)\)/g, (_m, alt, rawSrc) => {
+	safe = safe.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_m, alt, rawSrc) => {
 		const cleanAlt = String(alt || "").trim();
 		const trimmedSrc = String(rawSrc || "").trim();
-		const cleanPath = trimmedSrc.replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
+		const cleanPath = normalizeMarkdownLocalPath(trimmedSrc);
 		const pathNoQuery = cleanPath.split("?")[0] || cleanPath;
 		const isVideoMedia = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(pathNoQuery) || /^data:video\//i.test(trimmedSrc);
 		if (/^(https?:\/\/|data:(?:image|video)\/)/i.test(trimmedSrc)) {
 			if (isVideoMedia) return stash(`<span class="md-inline-video-card"><video class="md-inline-video" src="${trimmedSrc}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video>${cleanAlt ? `<span class="md-inline-img-cap">🎬 ${cleanAlt}</span>` : ""}</span>`);
 			return stash(`<span class="md-inline-img-card"><img class="md-inline-img" src="${trimmedSrc}" alt="${cleanAlt}" loading="lazy" />${cleanAlt ? `<span class="md-inline-img-cap">${cleanAlt}</span>` : ""}</span>`);
 		}
-		const baseName = cleanPath.split("/").filter(Boolean).pop() || cleanPath || (isVideoMedia ? "video" : "image");
+		const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || cleanPath || (isVideoMedia ? "video" : "image");
 		const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, "%27");
 		if (isVideoMedia) {
-			const cachedVideoSrc = typeof window !== "undefined" && window.__dshInlineVideoCache ? window.__dshInlineVideoCache[cleanPath] : "";
-			if (cachedVideoSrc) {
-				const cachedHlsSrc = String(cachedVideoSrc).includes("/fs/stream?") ? String(cachedVideoSrc).replace("/fs/stream?", "/fs/hls/index.m3u8?") : "";
-				return stash(`<span class="md-inline-video-card"><video class="md-inline-video" data-hls-src="${cachedHlsSrc}" data-fallback-src="${cachedVideoSrc}" controls playsinline webkit-playsinline preload="none" onplay="window.mountSmartVideoElement && window.mountSmartVideoElement(this)" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${cleanAlt || esc$1(baseName)} · 点此打开大屏预览</span></span>`);
+			const rawCachedVideoSrc = typeof window !== "undefined" && window.__dshInlineVideoCache ? window.__dshInlineVideoCache[cleanPath] : "";
+			if (rawCachedVideoSrc) {
+				const cachedVideoSrc = refreshMediaUrlAuth(String(rawCachedVideoSrc));
+				const cachedHlsSrc = cachedVideoSrc.includes("/fs/stream?") ? cachedVideoSrc.replace("/fs/stream?", "/fs/hls/index.m3u8?") : "";
+				return stash(`<span class="md-inline-video-card"><video class="md-inline-video" src="${cachedVideoSrc}" data-hls-src="${cachedHlsSrc}" data-fallback-src="${cachedVideoSrc}" controls playsinline webkit-playsinline preload="none" onplay="window.mountSmartVideoElement && window.mountSmartVideoElement(this)" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${cleanAlt || esc$1(baseName)} · 点此打开大屏预览</span></span>`);
 			}
-			return stash(`<span class="md-inline-video-card md-local-video-pending" data-local-video-path="${cleanPath}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🎬 ${cleanAlt || esc$1(baseName)} · 正在连接视频流…（点此打开播放器）</span></span>`);
+			return stash(`<span class="md-inline-video-card md-local-video-pending" data-local-video-path="${esc$1(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🎬 ${cleanAlt || esc$1(baseName)} · 正在连接视频流…（点此打开播放器）</span></span>`);
 		}
-		const cachedSrc = typeof window !== "undefined" && window.__dshInlineImgCache ? window.__dshInlineImgCache[cleanPath] : "";
-		if (cachedSrc) return stash(`<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc$1(baseName)}" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ""}</span>`);
-		return stash(`<span class="md-inline-img-card md-local-img-pending" data-local-img-path="${cleanPath}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🖼️ ${cleanAlt || esc$1(baseName)} · 正在从电脑加载图片…（点此直接查看）</span></span>`);
+		const rawCachedSrc = typeof window !== "undefined" && window.__dshInlineImgCache ? window.__dshInlineImgCache[cleanPath] : "";
+		if (rawCachedSrc) {
+			const cachedSrc = refreshMediaUrlAuth(String(rawCachedSrc));
+			return stash(`<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc$1(baseName)}" onerror="window.retryInlineMediaImage && window.retryInlineMediaImage(this)" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ""}</span>`);
+		}
+		return stash(`<span class="md-inline-img-card md-local-img-pending" data-local-img-path="${esc$1(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🖼️ ${cleanAlt || esc$1(baseName)} · 正在从电脑加载图片…（点此直接查看）</span></span>`);
 	});
-	safe = safe.replace(/\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:file:\/\/\/?|\/Users\/|\/home\/|(?!https?:\/\/|mailto:|javascript:|customization:\/\/|sidecar:\/\/|conversation:\/\/)[a-zA-Z0-9_.\-/~]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)[^)\n]*)\)/g, (_m, rawLabel, rawUrl) => {
+	safe = safe.replace(/\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:file:\/\/\/?|\/Users\/|\/home\/|[A-Za-z]:[/\\]|(?!https?:\/\/|mailto:|javascript:|customization:\/\/|sidecar:\/\/|conversation:\/\/)[a-zA-Z0-9_.\-/~]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)(?:[^()\n]|\([^()\n]*\))*)\)/g, (_m, rawLabel, rawUrl) => {
 		let cleanLabel = String(rawLabel || "").replace(/^`+|`+$/g, "").trim();
 		const lineAnchorMatch = /#(L\d+(?:-L?\d+)?)$/i.exec(rawUrl);
 		const lineSuffix = lineAnchorMatch ? ` (${lineAnchorMatch[1]})` : "";
-		const cleanPath = String(rawUrl || "").replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
-		const baseName = cleanPath.split("/").filter(Boolean).pop() || "";
+		const cleanPath = normalizeMarkdownLocalPath(String(rawUrl || ""));
+		const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || "";
 		const stem = baseName.replace(/\.[a-z0-9]+$/i, "");
 		const dupMatch = /^([^:：]+)[:：]\s*(.+)$/.exec(cleanLabel);
 		if (dupMatch) {
@@ -14379,15 +14558,15 @@ function renderInlineMarkdown(rawLine) {
 		const isVideo = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(cleanPath);
 		const isImg = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i.test(cleanPath);
 		const icon = isWalkthrough ? "📋" : isPlan ? "🗺️" : isHtml ? "🌐" : isVideo ? "🎬" : isImg ? "🖼️" : /\.blend$/i.test(cleanPath) ? "🧊" : "📄";
-		return stash(`<button type="button" class="md-file-chip${isWalkthrough || isPlan || isHtml ? " md-artifact-chip" : ""}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${cleanPath}"><span class="md-file-chip-icon">${icon}</span><span class="md-file-chip-label">${cleanLabel}${lineSuffix}</span></button>`);
+		return stash(`<button type="button" class="md-file-chip${isWalkthrough || isPlan || isHtml ? " md-artifact-chip" : ""}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${esc$1(cleanPath)}"><span class="md-file-chip-icon">${icon}</span><span class="md-file-chip-label">${cleanLabel}${lineSuffix}</span></button>`);
 	});
 	safe = safe.replace(/(^|\s)(?:📋|📄|🗺️)\s*(?=(?:\*\*|__)?\u0000PH\d+\u0000)/g, "$1");
 	safe = safe.replace(/`([^`\n]+)`/g, (_m, code) => {
 		const trimmedCode = String(code || "").trim();
-		if (/^(?:file:\/\/\/?[^\s`]+|\/Users\/[^\s`]+|\/home\/[^\s`]+|~\/[^\s`]+|[a-zA-Z0-9_.\-]+(?:\/[a-zA-Z0-9_.\-]+)*)\.(?:html?|xhtml)$/i.test(trimmedCode)) {
-			const cleanPath = trimmedCode.replace(/^file:\/\//i, "");
+		if (/^(?:file:\/\/\/?[^\s`]+|\/Users\/[^\s`]+|\/home\/[^\s`]+|[A-Za-z]:[/\\][^\s`]+|~\/[^\s`]+|[a-zA-Z0-9_.\-]+(?:\/[a-zA-Z0-9_.\-]+)*)\.(?:html?|xhtml)$/i.test(trimmedCode)) {
+			const cleanPath = normalizeMarkdownLocalPath(trimmedCode);
 			const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, "%27");
-			return stash(`<button type="button" class="md-file-chip md-artifact-chip" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${cleanPath}"><span class="md-file-chip-icon">🌐</span><span class="md-file-chip-label">${code}</span></button>`);
+			return stash(`<button type="button" class="md-file-chip md-artifact-chip" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${esc$1(cleanPath)}"><span class="md-file-chip-icon">🌐</span><span class="md-file-chip-label">${code}</span></button>`);
 		}
 		return stash(`<code>${code}</code>`);
 	});
@@ -14582,151 +14761,6 @@ function stripRedundantInjectedArtifactBlocks(rawText, artifacts = []) {
 }
 function formatAssistantText(rawText, artifacts = []) {
 	return renderMarkdown(stripRedundantInjectedArtifactBlocks(rawText, artifacts));
-}
-// hub/web/src/utils/html-sandbox.js
-function isHtmlFileName(nameOrPath = "") {
-	const clean = String(nameOrPath || "").split("?")[0].split("#")[0].trim();
-	return /\.(html?|xhtml)$/i.test(clean);
-}
-function escapeSrcdocAttr(rawHtml) {
-	return String(rawHtml ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-function resolveRelativeAssetPath(baseFilePath, assetRef) {
-	const cleanRef = String(assetRef || "").split("#")[0].split("?")[0].trim();
-	if (!cleanRef) return "";
-	const normBase = String(baseFilePath || "").replace(/\\/g, "/").trim();
-	const isAbs = normBase.startsWith("/");
-	const baseParts = normBase.split("/").filter(Boolean);
-	if (baseParts.length > 0) baseParts.pop();
-	for (const seg of cleanRef.replace(/\\/g, "/").split("/")) {
-		if (!seg || seg === ".") continue;
-		if (seg === "..") {
-			if (baseParts.length > 0) baseParts.pop();
-		} else baseParts.push(seg);
-	}
-	return (isAbs ? "/" : "") + baseParts.join("/");
-}
-function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
-	let html = String(rawHtml || "");
-	if (!html.trim()) return "<!doctype html><html><body></body></html>";
-	const originPrefixForCsp = opts.hostId && opts.mediaTicket ? String(opts.origin || "").replace(/\/+$/, "").replace(/[^a-zA-Z0-9:/.%-]/g, "") : "";
-	const injectedHead = `${`<meta http-equiv="Content-Security-Policy" content="default-src 'self'${originPrefixForCsp ? ` ${originPrefixForCsp}` : ""} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src * data: blob:; font-src * data: blob:; connect-src 'none'; form-action 'none';">`}${/<meta[^>]+name=["']viewport["']/i.test(html) ? "" : "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"}`;
-	if (/<head[^>]*>/i.test(html)) html = html.replace(/<head([^>]*)>/i, `<head$1>${injectedHead}`);
-	else if (/<html[^>]*>/i.test(html)) html = html.replace(/<html([^>]*)>/i, `<html$1><head>${injectedHead}</head>`);
-	else html = `<!doctype html><html><head><meta charset="utf-8">${injectedHead}</head><body>${html}</body></html>`;
-	if (opts.hostId && opts.mediaTicket) {
-		const originPrefix = String(opts.origin || "").replace(/\/+$/, "");
-		html = html.replace(/\b(src|href)\s*=\s*(["'])([^"']+)\2/gi, (fullMatch, attrName, quote, rawVal) => {
-			const trimmed = String(rawVal || "").trim();
-			if (!trimmed || /^(?:https?:|\/\/|data:|blob:|mailto:|tel:|javascript:|#|\/)/i.test(trimmed)) return fullMatch;
-			const resolvedPath = resolveRelativeAssetPath(opts.relPath || "", trimmed);
-			if (!resolvedPath) return fullMatch;
-			const qp = new URLSearchParams({ path: resolvedPath });
-			if (opts.cwd) qp.set("cwd", opts.cwd);
-			if (opts.agentId) qp.set("agentId", opts.agentId);
-			qp.set("mt", opts.mediaTicket);
-			return `${attrName}=${quote}${`${originPrefix}/api/hosts/${encodeURIComponent(opts.hostId)}/fs/stream?${qp.toString()}`}${quote}`;
-		});
-	}
-	return html;
-}
-// hub/web/src/utils/filePreview.ts
-var IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i;
-var AUDIO_FILE_EXT_RE = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i;
-function isImageFileName(nameOrPath) {
-	return IMAGE_FILE_EXT_RE.test(String(nameOrPath || "").trim());
-}
-function isAudioFileName(nameOrPath) {
-	return AUDIO_FILE_EXT_RE.test(String(nameOrPath || "").trim());
-}
-function appendMediaAuth(rawUrl, mediaTicket = "") {
-	if (!rawUrl) return "";
-	const mt = mediaTicket || typeof window !== "undefined" && window.getHubState?.()?.mediaTicket || "";
-	if (mt) return `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}mt=${encodeURIComponent(mt)}`;
-	let tk = "";
-	try {
-		tk = localStorage.getItem("dsh_hub_token") || "";
-	} catch {}
-	if (!tk) return rawUrl;
-	return `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(tk)}`;
-}
-function buildFastStreamUrl(hostId, relPath, opts = {}) {
-	const qp = new URLSearchParams({ path: String(relPath || "") });
-	if (opts.cwd) qp.set("cwd", opts.cwd);
-	if (opts.agentId) qp.set("agentId", opts.agentId);
-	if (opts.thumb) qp.set("thumb", "1");
-	if (opts.transcode) qp.set("transcode", "1");
-	if (opts.preview) qp.set("preview", "1");
-	if (opts.download) qp.set("download", "1");
-	if (opts.raw) qp.set("raw", "1");
-	return appendMediaAuth(`/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${qp.toString()}`, opts.mediaTicket || "");
-}
-function previewKind(preview) {
-	if (!preview) return "none";
-	if (preview._loadError || preview.kind === "error") return "error";
-	if (preview.kind === "video" || /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(preview.name || preview.relPath || "")) return "video";
-	if (preview.kind === "audio" || isAudioFileName(preview.name || preview.relPath || "")) return "audio";
-	if (preview.kind === "image" && (preview.dataBase64 || preview.streamUrl || preview.previewUrl || preview.hasBlob)) return "image";
-	if (preview.kind === "binary") return "binary";
-	return "text";
-}
-function buildPreviewImageStreamHref(rawStreamUrl, preview, mediaTicket = "") {
-	const extLower = String(preview.ext || preview.name || preview.relPath || "").toLowerCase();
-	const canThumb = !preview._origImage && !/\.(svg|gif)$/i.test(extLower);
-	let url = rawStreamUrl;
-	if (canThumb) {
-		const sep = url.includes("?") ? "&" : "?";
-		url = `${url}${sep}thumb=1`;
-	}
-	if (preview._reloadNonce) {
-		const sep = url.includes("?") ? "&" : "?";
-		url = `${url}${sep}_r=${encodeURIComponent(String(preview._reloadNonce))}`;
-	}
-	return appendMediaAuth(url, mediaTicket);
-}
-function imagePreviewSrc(preview, mediaTicket = "") {
-	if (preview.dataBase64) return `data:${preview.mime || "image/png"};base64,${preview.dataBase64}`;
-	if (preview.streamUrl) return buildPreviewImageStreamHref(preview.streamUrl, preview, mediaTicket);
-	if (preview.previewUrl) return appendMediaAuth(preview.previewUrl, mediaTicket);
-	return "";
-}
-function backupImagePreviewSrc(preview, mediaTicket = "") {
-	if (!preview?.backupStreamUrl) return "";
-	return buildPreviewImageStreamHref(preview.backupStreamUrl, preview, mediaTicket);
-}
-function videoPreviewSrc(preview, mediaTicket = "") {
-	const raw = preview.streamUrl || preview.previewUrl || "";
-	if (!raw) return "";
-	const sep = raw.includes("?") ? "&" : "?";
-	return appendMediaAuth(preview._rawVideo ? `${raw}${sep}raw=1` : preview._transcodeVideo ? `${raw}${sep}transcode=1` : raw, mediaTicket);
-}
-function videoHlsSrc(preview, mediaTicket = "") {
-	if (!preview || preview.hlsAvailable === false || preview._transcodeVideo) return "";
-	const raw = preview.streamUrl || "";
-	if (!raw || !raw.includes("/fs/stream")) return "";
-	const hlsBase = raw.replace("/fs/stream", "/fs/hls/index.m3u8");
-	const sep = hlsBase.includes("?") ? "&" : "?";
-	return appendMediaAuth(preview._rawVideo ? `${hlsBase}${sep}raw=1` : hlsBase, mediaTicket);
-}
-function audioPreviewSrc(preview, mediaTicket = "") {
-	const raw = preview?.streamUrl || preview?.previewUrl || "";
-	if (!raw) return "";
-	return appendMediaAuth(raw, mediaTicket);
-}
-function buildBreadcrumbSegments(subDir) {
-	const clean = String(subDir || "").replace(/^\/+|\/+$/g, "");
-	if (!clean) return [];
-	const parts = clean.split("/").filter(Boolean);
-	return parts.map((name, index) => ({
-		name,
-		path: parts.slice(0, index + 1).join("/")
-	}));
-}
-function fileLoadingSpinnerHtml(text) {
-	return `<div style="padding:40px 20px;display:flex;flex-direction:column;align-items:center;gap:10px;color:#94a3b8;font-size:13.5px;">
-    <div class="file-loading-dot"></div>
-    <div>${esc$1(text)}</div>
-  </div>`;
 }
 // hub/web/src/utils/fileExport.ts
 var MARKDOWN_FILE_EXT_RE = /\.(md|markdown|mdx)$/i;
@@ -25914,9 +25948,16 @@ function initHubController() {
 	}
 	async function openChatFileLink(encodedPath, opts = {}) {
 		let rawPath = String(encodedPath || "").trim();
-		try {
-			rawPath = decodeURIComponent(rawPath);
-		} catch {}
+		for (let i = 0; i < 2; i += 1) {
+			if (!/%[0-9a-fA-F]{2}/.test(rawPath)) break;
+			try {
+				const dec = decodeURIComponent(rawPath);
+				if (dec === rawPath) break;
+				rawPath = dec;
+			} catch {
+				break;
+			}
+		}
 		if (!rawPath) return;
 		const found = findSessionGlobal(!document.getElementById("chatFullscreen")?.classList.contains("open") && triageCtrl?.isOpen() && triageCtrl?.getTopSessionId?.() || activeSessionId);
 		if (!found) return;
@@ -26437,13 +26478,38 @@ function initHubController() {
 		}
 		showToast(`💬 未在当前在线列表中找到对话 (${cleanId.slice(0, 8)}…)`);
 	}
+	function retryInlineMediaImage(imgEl, { hideOnFail = false } = {}) {
+		if (!imgEl || !imgEl.isConnected) return;
+		const freshMt = hubState.mediaTicket || "";
+		const rawFallback = imgEl.dataset?.fallbackSrc || "";
+		if (rawFallback && imgEl.dataset.usedFallback !== "1") {
+			imgEl.dataset.usedFallback = "1";
+			const card = imgEl.closest(".user-msg-img-card");
+			if (card && imgEl.dataset.backupPath) card.dataset.activeImgPath = imgEl.dataset.backupPath;
+			imgEl.src = refreshMediaUrlAuth(rawFallback, freshMt);
+			return;
+		}
+		const rtCount = Number(imgEl.dataset?.rtTried || "0");
+		if (rtCount < 1 && imgEl.src && !imgEl.src.startsWith("data:")) {
+			imgEl.dataset.rtTried = String(rtCount + 1);
+			const curSrc = imgEl.src;
+			setTimeout(() => {
+				if (!imgEl.isConnected) return;
+				const latestMt = hubState.mediaTicket || "";
+				const refreshed = refreshMediaUrlAuth(curSrc, latestMt);
+				imgEl.src = `${refreshed}${refreshed.includes("?") ? "&" : "?"}_rt=${rtCount + 1}`;
+			}, 800);
+			return;
+		}
+		if (hideOnFail) imgEl.style.display = "none";
+	}
 	async function hydrateInlineChatImages(session, containerEl) {
 		if (!session || !containerEl) return;
 		const mt = hubState.mediaTicket || "";
 		const sessionArts = Array.isArray(session.artifacts) ? session.artifacts : [];
 		const resolveLocalRelPath = (rawLocalPath) => {
 			let target = String(rawLocalPath || "").trim();
-			if (!target.startsWith("/") && sessionArts.length > 0) {
+			if (!target.startsWith("/") && !/^[A-Za-z]:[/\\]/.test(target) && sessionArts.length > 0) {
 				const matched = sessionArts.find((a) => a?.path && (a.name?.toLowerCase() === target.toLowerCase() || a.path.endsWith("/" + target)));
 				if (matched?.path) target = matched.path;
 			}
@@ -26456,7 +26522,7 @@ function initHubController() {
 				const vPath = vNode.getAttribute("data-local-video-path") || "";
 				if (!vPath) continue;
 				const relPath = resolveLocalRelPath(vPath);
-				const baseName = relPath.split("/").filter(Boolean).pop() || "video.mp4";
+				const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || "video.mp4";
 				const encodedPath = encodeURIComponent(vPath).replace(/'/g, "%27");
 				const vFallbackSrc = buildFastStreamUrl(session.hostId, relPath, {
 					cwd: session.cwd || "",
@@ -26467,7 +26533,7 @@ function initHubController() {
 				window.__dshInlineVideoCache[vPath] = vFallbackSrc;
 				vNode.classList.remove("md-local-video-pending");
 				vNode.removeAttribute("onclick");
-				vNode.innerHTML = `<video class="md-inline-video" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · 点此打开大屏预览</span>`;
+				vNode.innerHTML = `<video class="md-inline-video" src="${vFallbackSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · 点此打开大屏预览</span>`;
 			}
 		}
 		const pendingUserNodes = Array.from(containerEl.querySelectorAll(".md-user-img-pending[data-local-img-path]"));
@@ -26492,7 +26558,7 @@ function initHubController() {
 			}) : "";
 			uNode.classList.remove("md-user-img-pending");
 			uNode.dataset.activeImgPath = primaryPath;
-			uNode.innerHTML = `<img class="user-msg-thumb saveable-preview-img" src="${primarySrc}" data-fallback-src="${backupSrc}" data-backup-path="${esc$1(backupPath)}" alt="${esc$1(label)}" loading="lazy" decoding="async" onerror="if(this.dataset.fallbackSrc && this.src !== this.dataset.fallbackSrc){const card=this.closest('.user-msg-img-card');if(card&&this.dataset.backupPath)card.dataset.activeImgPath=this.dataset.backupPath;this.src=this.dataset.fallbackSrc;}else if(!this.dataset.rtTried){this.dataset.rtTried='1';const sep=this.src.includes('?')?'&':'?';setTimeout(()=>{if(this.isConnected)this.src=this.src+sep+'_rt=1';},800);}else{this.style.display='none';}" /><span class="user-msg-img-badge">🔍 ${esc$1(label)}</span>`;
+			uNode.innerHTML = `<img class="user-msg-thumb saveable-preview-img" src="${primarySrc}" data-fallback-src="${backupSrc}" data-backup-path="${esc$1(backupPath)}" alt="${esc$1(label)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this, { hideOnFail: true })" /><span class="user-msg-img-badge">🔍 ${esc$1(label)}</span>`;
 		}
 		const pendingNodes = Array.from(containerEl.querySelectorAll(".md-local-img-pending[data-local-img-path]"));
 		if (pendingNodes.length === 0) return;
@@ -26501,7 +26567,7 @@ function initHubController() {
 			const imgPath = node.getAttribute("data-local-img-path") || "";
 			if (!imgPath) continue;
 			const relPath = resolveLocalRelPath(imgPath);
-			const baseName = relPath.split("/").filter(Boolean).pop() || "image";
+			const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || "image";
 			const isLosslessAnim = /\.(svg|gif)$/i.test(baseName);
 			const srcUrl = buildFastStreamUrl(session.hostId, relPath, {
 				cwd: session.cwd || "",
@@ -26511,7 +26577,7 @@ function initHubController() {
 			});
 			window.__dshInlineImgCache[imgPath] = srcUrl;
 			node.classList.remove("md-local-img-pending");
-			node.innerHTML = `<img class="md-inline-img" src="${srcUrl}" alt="${esc$1(baseName)}" loading="lazy" decoding="async" onerror="if(!this.dataset.rtTried){this.dataset.rtTried='1';const sep=this.src.includes('?')?'&':'?';setTimeout(()=>{if(this.isConnected)this.src=this.src+sep+'_rt=1';},850);}" />`;
+			node.innerHTML = `<img class="md-inline-img" src="${srcUrl}" alt="${esc$1(baseName)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this)" />`;
 		}
 	}
 	function openOptimisticImagePreview(optId, idx = 0) {
@@ -27031,8 +27097,12 @@ function initHubController() {
 	async function mountSmartVideoElement(videoEl) {
 		if (!videoEl || videoEl.dataset?.dshMounted === "1") return;
 		videoEl.dataset.dshMounted = "1";
-		const hlsSrc = videoEl.dataset?.hlsSrc || "";
-		const fallbackSrc = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || "";
+		const freshMt = hubState.mediaTicket || "";
+		const hlsSrc = videoEl.dataset?.hlsSrc ? refreshMediaUrlAuth(videoEl.dataset.hlsSrc, freshMt) : "";
+		const rawFallback = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || "";
+		const fallbackSrc = rawFallback ? refreshMediaUrlAuth(rawFallback, freshMt) : "";
+		if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
+		if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
 		const videoBytes = Number(videoEl.dataset?.videoBytes || 0);
 		await attachSmartHlsPlayer(videoEl, {
 			hlsUrl: hlsSrc,
@@ -32344,6 +32414,7 @@ function initHubController() {
 		toggleOriginalPreviewImage,
 		onPreviewImageLoad,
 		onPreviewImageError,
+		retryInlineMediaImage,
 		retryFilePreview,
 		switchVideoTranscodeMode,
 		setPreviewAudioRate,
