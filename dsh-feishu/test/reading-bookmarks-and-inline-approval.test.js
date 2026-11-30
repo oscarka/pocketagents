@@ -3,8 +3,14 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   READING_BOOKMARKS_STORAGE_KEY,
+  READING_COMPLETED_STORAGE_KEY,
+  buildSessionReadingSig,
   loadReadingBookmarks,
   saveReadingBookmarks,
+  loadCompletedReadingSigs,
+  saveCompletedReadingSigs,
+  isSessionReadingCompleted,
+  markSessionReadingCompleted,
   shouldCaptureAutoReadingBookmark,
   computeReadingProgressPercent,
   captureReadingLeaveState,
@@ -135,6 +141,67 @@ test('Feature C: auto unfinished reading bookmark captures >1.35x scroll leave, 
   const pinOff = toggleManualReadingBookmark(map, 's-pin', {}, { now: now + 10_000 })
   assert.equal(pinOff.marked, false)
   assert.equal(clearReadingBookmark(map, 's-pin'), false)
+})
+
+test('Feature C anti-false-positive: already-read session scrolled up & exited NEVER resurrects 90% unread until a brand-new reply arrives', () => {
+  const now = 1_700_000_000_000
+  const map = {}
+  const completed = {}
+
+  // 1. Slight scroll up near bottom (~90% viewed) MUST NOT trigger auto unread even on fresh session
+  assert.equal(
+    shouldCaptureAutoReadingBookmark({ scrollTop: 1200, scrollHeight: 2000, clientHeight: 600 }),
+    false,
+    '90% read (200px left) must NOT trigger auto 待续读',
+  )
+
+  // 2. Fresh session version v1 read to bottom -> stamped completed
+  const v1Sig = buildSessionReadingSig({
+    transcript: [{ role: 'user', text: 'q1' }, { role: 'assistant', text: 'a1' }],
+    conclusionSig: 'c1',
+    lastPreview: '第一版总结',
+    updatedAt: now,
+  })
+  assert.equal(markSessionReadingCompleted(completed, 's-1', v1Sig, { now }), true)
+  assert.equal(isSessionReadingCompleted(completed, 's-1', v1Sig), true)
+
+  // 3. Re-opening SAME already-read session, scrolling halfway up (45%), and exiting -> ZERO false 待续读!
+  const leaveAgain = captureReadingLeaveState(
+    map,
+    's-1',
+    { scrollTop: 300, scrollHeight: 2100, clientHeight: 600 },
+    { now: now + 5000, alreadyCompleted: isSessionReadingCompleted(completed, 's-1', v1Sig) },
+  )
+  assert.equal(leaveAgain.mode, '')
+  assert.equal(getReadingBookmarkMode(map, 's-1'), '')
+
+  // 4. Storage round-trip for completed watermarks
+  const store = new Map()
+  const mockStorage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)) },
+  }
+  saveCompletedReadingSigs(completed, mockStorage, now + 5000)
+  assert.ok(store.has(READING_COMPLETED_STORAGE_KEY))
+  const reloaded = loadCompletedReadingSigs(mockStorage, now + 10_000)
+  assert.equal(isSessionReadingCompleted(reloaded, 's-1', v1Sig), true)
+
+  // 5. Brand-new AI reply arrives (v2Sig != v1Sig) -> auto 待续读 re-arms cleanly!
+  const v2Sig = buildSessionReadingSig({
+    transcript: [{ role: 'user', text: 'q1' }, { role: 'assistant', text: 'a1' }, { role: 'user', text: 'q2' }, { role: 'assistant', text: 'a2' }],
+    conclusionSig: 'c2',
+    lastPreview: '第二版长报告',
+    updatedAt: now + 60_000,
+  })
+  assert.equal(isSessionReadingCompleted(reloaded, 's-1', v2Sig), false)
+  const leaveV2 = captureReadingLeaveState(
+    map,
+    's-1',
+    { scrollTop: 300, scrollHeight: 2100, clientHeight: 600 },
+    { now: now + 65_000, alreadyCompleted: isSessionReadingCompleted(reloaded, 's-1', v2Sig) },
+  )
+  assert.equal(leaveV2.mode, 'auto')
+  assert.equal(getReadingBookmarkMode(map, 's-1'), 'auto')
 })
 
 test('Frontend UI contracts for A+B+C: ChatStage return banner, controller inline approval bar & SMART_READING, and Dark Mode CSS mirror', () => {

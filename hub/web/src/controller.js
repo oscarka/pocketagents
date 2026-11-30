@@ -116,8 +116,13 @@ import {
   createTriageDeckController,
 } from './triage-deck.js';
 import {
+  buildSessionReadingSig,
   loadReadingBookmarks,
   saveReadingBookmarks,
+  loadCompletedReadingSigs,
+  saveCompletedReadingSigs,
+  isSessionReadingCompleted,
+  markSessionReadingCompleted,
   getReadingBookmark,
   getReadingBookmarkMode,
   captureReadingLeaveState,
@@ -861,6 +866,7 @@ export function initHubController() {
 
   // ---- 阅读进度续读、待读标记与审批一键返回状态 ----
   let readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
+  let completedReadingSigs = isDemoMode ? {} : loadCompletedReadingSigs();
   let approvalReturnCtx = null;
   let lastClosedReadingSnapshot = null;
   const pendingRestoreScrollBySession = new Map();
@@ -868,6 +874,25 @@ export function initHubController() {
   function persistReadingBookmarks() {
     if (isDemoMode) return;
     saveReadingBookmarks(readingBookmarks);
+  }
+
+  function persistCompletedReadingSigs() {
+    if (isDemoMode) return;
+    saveCompletedReadingSigs(completedReadingSigs);
+  }
+
+  function markSessionCompletedNow(sessionOrId) {
+    const sess = typeof sessionOrId === 'string'
+      ? findSessionGlobal(sessionOrId)?.session
+      : sessionOrId;
+    if (!sess || !sess.id) return false;
+    const sig = buildSessionReadingSig(sess);
+    if (!sig) return false;
+    if (markSessionReadingCompleted(completedReadingSigs, sess.id, sig)) {
+      persistCompletedReadingSigs();
+      return true;
+    }
+    return false;
   }
 
   function isChatStageCurrentlyOpen() {
@@ -891,11 +916,16 @@ export function initHubController() {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
     const metrics = metricsArg || snapshotCurrentChatMetrics();
-    const res = captureReadingLeaveState(readingBookmarks, sid, metrics);
+    const found = findSessionGlobal(sid);
+    const contentSig = found?.session ? buildSessionReadingSig(found.session) : '';
+    const alreadyCompleted = Boolean(contentSig && isSessionReadingCompleted(completedReadingSigs, sid, contentSig));
+    const res = captureReadingLeaveState(readingBookmarks, sid, metrics, { alreadyCompleted });
     if (res.changed) {
       persistReadingBookmarks();
     }
-    const found = findSessionGlobal(sid);
+    if (res.reachedBottom && found?.session) {
+      markSessionCompletedNow(found.session);
+    }
     const title = found?.session
       ? stripRedundantProjectPrefix(found.session.title, found.session.project)
       : '刚才的会话';
@@ -2291,6 +2321,18 @@ export function initHubController() {
     activeSessionHostId = found.session.hostId;
     const isRunningOrApprovalOpen = found.session.status === 'running' || found.session.status === 'approval';
     const srvReadForOpen = hubState.sessionReadState?.[activeSessionId];
+    const hadUnreadOrActiveBeforeOpen = Boolean(
+      found.session.hasUnreadConclusion
+      || found.session.isUnreadInterrupted
+      || isRunningOrApprovalOpen
+      || srvReadForOpen?.unread
+      || getReadingBookmark(readingBookmarks, activeSessionId)
+    );
+    if (!hadUnreadOrActiveBeforeOpen) {
+      // Already-read session: mark its current content watermark as completed so scrolling up to
+      // re-read an earlier message and leaving NEVER triggers a false "📖 待续读" badge.
+      markSessionCompletedNow(found.session);
+    }
     const shouldMarkSessionReadOnOpen = !isRunningOrApprovalOpen
       || Boolean(found.session.hasUnreadConclusion || found.session.isUnreadInterrupted || srvReadForOpen?.unread);
     if (shouldMarkSessionReadOnOpen) {
@@ -3935,6 +3977,7 @@ export function initHubController() {
     chatPinnedToBottom = true;
     if (activeSessionId) {
       pendingRestoreScrollBySession.delete(activeSessionId);
+      markSessionCompletedNow(activeSessionId);
       if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
         persistReadingBookmarks();
         const nextSessions = getNormalizedSessions();
@@ -3992,11 +4035,14 @@ export function initHubController() {
       if (dist < 48) {
         chatPinnedToBottom = true;
         setScrollBottomVisible(false);
-        if (activeSessionId && clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-          persistReadingBookmarks();
-          const nextSessions = getNormalizedSessions();
-          renderProjectStrip(nextSessions);
-          renderSessionList(nextSessions);
+        if (Date.now() >= programmaticChatScrollUntil && activeSessionId) {
+          markSessionCompletedNow(activeSessionId);
+          if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+            persistReadingBookmarks();
+            const nextSessions = getNormalizedSessions();
+            renderProjectStrip(nextSessions);
+            renderSessionList(nextSessions);
+          }
         }
       } else if (
         Date.now() >= programmaticChatScrollUntil &&
@@ -4684,6 +4730,7 @@ export function initHubController() {
     }
     clearChatAttachmentList(s.id);
     clearComposerDraft(s.id);
+    markSessionCompletedNow(s);
     if (clearAutoReadingBookmark(readingBookmarks, s.id)) {
       persistReadingBookmarks();
     }
@@ -8811,6 +8858,7 @@ export function initHubController() {
     if (!actionTargetSession) return;
     const id = actionTargetSession.id;
     clearReadingBookmark(readingBookmarks, id);
+    markSessionCompletedNow(actionTargetSession);
     pendingRestoreScrollBySession.delete(id);
     persistReadingBookmarks();
     closeSheet('taskActionSheet');

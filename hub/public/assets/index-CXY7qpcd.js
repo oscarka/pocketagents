@@ -20129,10 +20129,71 @@ function createTriageDeckController(deps) {
 }
 // hub/web/src/utils/readingBookmarks.js
 var READING_BOOKMARKS_STORAGE_KEY = "dsh_reading_bookmarks_v1";
+var READING_COMPLETED_STORAGE_KEY = "dsh_reading_completed_v1";
 var AUTO_BOOKMARK_TTL_MS = 6048e5;
 var MANUAL_BOOKMARK_TTL_MS = 2592e6;
+var COMPLETED_SIG_TTL_MS = 2592e6;
 var MAX_READING_BOOKMARKS = 40;
+var MAX_COMPLETED_SIGS = 120;
 var RETURN_CTX_TTL_MS = 6e5;
+function buildSessionReadingSig(session) {
+	if (!session || typeof session !== "object") return "";
+	return `${Array.isArray(session.transcript) ? session.transcript.length : 0}:${String(session.conclusionSig || "").trim()}:${String(session.lastPreview || "").trim().slice(0, 40)}:${Math.floor(Number(session.lastConclusionAt || session.updatedAt || 0) / 1e3)}`;
+}
+function pruneCompletedReadingSigs(rawMap, now = Date.now()) {
+	const out = {};
+	if (!rawMap || typeof rawMap !== "object") return out;
+	const entries = [];
+	for (const [sid, val] of Object.entries(rawMap)) {
+		const id = String(sid || "").trim();
+		if (!id || !val || typeof val !== "object") continue;
+		const sig = String(val.sig || "").trim();
+		if (!sig) continue;
+		const at = Number(val.at) || now;
+		if (now - at > COMPLETED_SIG_TTL_MS) continue;
+		entries.push([id, {
+			sig,
+			at
+		}]);
+	}
+	entries.sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+	for (const [id, item] of entries.slice(0, MAX_COMPLETED_SIGS)) out[id] = item;
+	return out;
+}
+function loadCompletedReadingSigs(storage = typeof localStorage !== "undefined" ? localStorage : null, now = Date.now()) {
+	if (!storage || typeof storage.getItem !== "function") return {};
+	try {
+		const raw = storage.getItem(READING_COMPLETED_STORAGE_KEY);
+		if (!raw) return {};
+		return pruneCompletedReadingSigs(JSON.parse(raw), now);
+	} catch {
+		return {};
+	}
+}
+function saveCompletedReadingSigs(map, storage = typeof localStorage !== "undefined" ? localStorage : null, now = Date.now()) {
+	if (!storage || typeof storage.setItem !== "function") return;
+	try {
+		const cleaned = pruneCompletedReadingSigs(map, now);
+		storage.setItem(READING_COMPLETED_STORAGE_KEY, JSON.stringify(cleaned));
+	} catch {}
+}
+function isSessionReadingCompleted(completedMap, sessionId, contentSig) {
+	const id = String(sessionId || "").trim();
+	const sig = String(contentSig || "").trim();
+	if (!id || !sig || !completedMap || typeof completedMap !== "object") return false;
+	return Boolean(completedMap[id]?.sig && completedMap[id].sig === sig);
+}
+function markSessionReadingCompleted(completedMap, sessionId, contentSig, { now = Date.now() } = {}) {
+	const id = String(sessionId || "").trim();
+	const sig = String(contentSig || "").trim();
+	if (!id || !sig || !completedMap || typeof completedMap !== "object") return false;
+	if (completedMap[id]?.sig === sig) return false;
+	completedMap[id] = {
+		sig,
+		at: now
+	};
+	return true;
+}
 function pruneReadingBookmarks(rawMap, now = Date.now()) {
 	const out = {};
 	if (!rawMap || typeof rawMap !== "object") return out;
@@ -20187,8 +20248,13 @@ function shouldCaptureAutoReadingBookmark({ scrollTop = 0, scrollHeight = 0, cli
 	const sh = Math.max(0, Number(scrollHeight) || 0);
 	const ch = Math.max(0, Number(clientHeight) || 0);
 	const st = Math.max(0, Number(scrollTop) || 0);
-	if (ch <= 0 || sh < ch * 1.35) return false;
-	return sh - st - ch >= 160;
+	if (ch <= 0 || sh < ch * 1.5) return false;
+	if (sh - st - ch < Math.max(240, Math.round(ch * .35))) return false;
+	return computeReadingProgressPercent({
+		scrollTop: st,
+		scrollHeight: sh,
+		clientHeight: ch
+	}) <= 85;
 }
 function getReadingBookmark(map, sessionId) {
 	const id = String(sessionId || "").trim();
@@ -20201,15 +20267,18 @@ function getReadingBookmarkMode(map, sessionId) {
 	const item = getReadingBookmark(map, sessionId);
 	return item ? item.mode : "";
 }
-function captureReadingLeaveState(map, sessionId, metrics = {}, { now = Date.now() } = {}) {
+function captureReadingLeaveState(map, sessionId, metrics = {}, { now = Date.now(), alreadyCompleted = false } = {}) {
 	const id = String(sessionId || "").trim();
 	if (!id || !map || typeof map !== "object") return {
 		changed: false,
-		mode: ""
+		mode: "",
+		reachedBottom: false
 	};
 	const sh = Math.max(0, Math.round(Number(metrics.scrollHeight) || 0));
 	const ch = Math.max(0, Math.round(Number(metrics.clientHeight) || 0));
 	const st = Math.max(0, Math.round(Number(metrics.scrollTop) || 0));
+	const remainingBelow = ch > 0 ? Math.max(0, sh - st - ch) : 0;
+	const reachedBottom = ch > 0 && sh > 0 && remainingBelow < 120;
 	const existing = getReadingBookmark(map, id);
 	if (existing?.mode === "manual") {
 		if (ch > 0 && sh > 0) {
@@ -20227,12 +20296,29 @@ function captureReadingLeaveState(map, sessionId, metrics = {}, { now = Date.now
 			};
 			return {
 				changed: true,
-				mode: "manual"
+				mode: "manual",
+				reachedBottom
 			};
 		}
 		return {
 			changed: false,
-			mode: "manual"
+			mode: "manual",
+			reachedBottom
+		};
+	}
+	if (alreadyCompleted) {
+		if (existing?.mode === "auto") {
+			delete map[id];
+			return {
+				changed: true,
+				mode: "",
+				reachedBottom
+			};
+		}
+		return {
+			changed: false,
+			mode: "",
+			reachedBottom
 		};
 	}
 	if (shouldCaptureAutoReadingBookmark({
@@ -20254,19 +20340,22 @@ function captureReadingLeaveState(map, sessionId, metrics = {}, { now = Date.now
 		};
 		return {
 			changed: true,
-			mode: "auto"
+			mode: "auto",
+			reachedBottom: false
 		};
 	}
-	if (existing?.mode === "auto" && ch > 0 && sh - st - ch < 80) {
+	if (existing?.mode === "auto" && ch > 0 && remainingBelow < 120) {
 		delete map[id];
 		return {
 			changed: true,
-			mode: ""
+			mode: "",
+			reachedBottom: true
 		};
 	}
 	return {
 		changed: false,
-		mode: existing?.mode || ""
+		mode: existing?.mode || "",
+		reachedBottom
 	};
 }
 function toggleManualReadingBookmark(map, sessionId, metrics = {}, { now = Date.now() } = {}) {
@@ -22135,12 +22224,28 @@ function initHubController() {
 		if (!isDemoMode) seenSigMap = JSON.parse(localStorage.getItem("dsh_seen_sig_v1") || "{}");
 	} catch {}
 	let readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
+	let completedReadingSigs = isDemoMode ? {} : loadCompletedReadingSigs();
 	let approvalReturnCtx = null;
 	let lastClosedReadingSnapshot = null;
 	const pendingRestoreScrollBySession = /* @__PURE__ */ new Map();
 	function persistReadingBookmarks() {
 		if (isDemoMode) return;
 		saveReadingBookmarks(readingBookmarks);
+	}
+	function persistCompletedReadingSigs() {
+		if (isDemoMode) return;
+		saveCompletedReadingSigs(completedReadingSigs);
+	}
+	function markSessionCompletedNow(sessionOrId) {
+		const sess = typeof sessionOrId === "string" ? findSessionGlobal(sessionOrId)?.session : sessionOrId;
+		if (!sess || !sess.id) return false;
+		const sig = buildSessionReadingSig(sess);
+		if (!sig) return false;
+		if (markSessionReadingCompleted(completedReadingSigs, sess.id, sig)) {
+			persistCompletedReadingSigs();
+			return true;
+		}
+		return false;
 	}
 	function isChatStageCurrentlyOpen() {
 		const chatEl = document.getElementById("chatFullscreen");
@@ -22163,9 +22268,12 @@ function initHubController() {
 		const sid = String(sessionId || "").trim();
 		if (!sid) return null;
 		const metrics = metricsArg || snapshotCurrentChatMetrics();
-		const res = captureReadingLeaveState(readingBookmarks, sid, metrics);
-		if (res.changed) persistReadingBookmarks();
 		const found = findSessionGlobal(sid);
+		const contentSig = found?.session ? buildSessionReadingSig(found.session) : "";
+		const alreadyCompleted = Boolean(contentSig && isSessionReadingCompleted(completedReadingSigs, sid, contentSig));
+		const res = captureReadingLeaveState(readingBookmarks, sid, metrics, { alreadyCompleted });
+		if (res.changed) persistReadingBookmarks();
+		if (res.reachedBottom && found?.session) markSessionCompletedNow(found.session);
 		const title = found?.session ? stripRedundantProjectPrefix(found.session.title, found.session.project) : "刚才的会话";
 		if (metrics.clientHeight > 0 && metrics.scrollHeight > 0) lastClosedReadingSnapshot = {
 			sessionId: sid,
@@ -23239,6 +23347,7 @@ function initHubController() {
 		found.session.hostId;
 		const isRunningOrApprovalOpen = found.session.status === "running" || found.session.status === "approval";
 		const srvReadForOpen = hubState.sessionReadState?.[activeSessionId];
+		if (!Boolean(found.session.hasUnreadConclusion || found.session.isUnreadInterrupted || isRunningOrApprovalOpen || srvReadForOpen?.unread || getReadingBookmark(readingBookmarks, activeSessionId))) markSessionCompletedNow(found.session);
 		if (!isRunningOrApprovalOpen || Boolean(found.session.hasUnreadConclusion || found.session.isUnreadInterrupted || srvReadForOpen?.unread)) {
 			const readTs = Math.max(found.session.updatedAt || 0, found.session.lastConclusionAt || 0, Date.now());
 			seenMap[activeSessionId] = readTs;
@@ -24488,6 +24597,7 @@ function initHubController() {
 		chatPinnedToBottom = true;
 		if (activeSessionId) {
 			pendingRestoreScrollBySession.delete(activeSessionId);
+			markSessionCompletedNow(activeSessionId);
 			if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
 				persistReadingBookmarks();
 				const nextSessions = getNormalizedSessions();
@@ -24533,11 +24643,14 @@ function initHubController() {
 			if (dist < 48) {
 				chatPinnedToBottom = true;
 				setScrollBottomVisible(false);
-				if (activeSessionId && clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-					persistReadingBookmarks();
-					const nextSessions = getNormalizedSessions();
-					renderProjectStrip(nextSessions);
-					renderSessionList(nextSessions);
+				if (Date.now() >= programmaticChatScrollUntil && activeSessionId) {
+					markSessionCompletedNow(activeSessionId);
+					if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+						persistReadingBookmarks();
+						const nextSessions = getNormalizedSessions();
+						renderProjectStrip(nextSessions);
+						renderSessionList(nextSessions);
+					}
 				}
 			} else if (Date.now() >= programmaticChatScrollUntil && Date.now() - lastUserUpwardGestureAt < 1600 && box.scrollTop < lastChatScrollTop - 4 && dist >= 96) {
 				chatPinnedToBottom = false;
@@ -25047,6 +25160,7 @@ function initHubController() {
 		if (input && (!composerSessionId || composerSessionId === s.id)) input.value = "";
 		clearChatAttachmentList(s.id);
 		clearComposerDraft(s.id);
+		markSessionCompletedNow(s);
 		if (clearAutoReadingBookmark(readingBookmarks, s.id)) persistReadingBookmarks();
 		pendingRestoreScrollBySession.delete(s.id);
 		if (composerSessionId && composerSessionId !== s.id) {
@@ -28442,6 +28556,7 @@ function initHubController() {
 		if (!actionTargetSession) return;
 		const id = actionTargetSession.id;
 		clearReadingBookmark(readingBookmarks, id);
+		markSessionCompletedNow(actionTargetSession);
 		pendingRestoreScrollBySession.delete(id);
 		persistReadingBookmarks();
 		closeSheet("taskActionSheet");

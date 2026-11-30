@@ -4,11 +4,78 @@
 // (C) Auto-capture unfinished long-chat reading progress ("📖 待续读") & manual "📌 待读" bookmarks
 
 export const READING_BOOKMARKS_STORAGE_KEY = 'dsh_reading_bookmarks_v1';
+export const READING_COMPLETED_STORAGE_KEY = 'dsh_reading_completed_v1';
 
 const AUTO_BOOKMARK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MANUAL_BOOKMARK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const COMPLETED_SIG_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_READING_BOOKMARKS = 40;
+const MAX_COMPLETED_SIGS = 120;
 const RETURN_CTX_TTL_MS = 10 * 60 * 1000;
+
+export function buildSessionReadingSig(session) {
+  if (!session || typeof session !== 'object') return '';
+  const msgCount = Array.isArray(session.transcript) ? session.transcript.length : 0;
+  const concSig = String(session.conclusionSig || '').trim();
+  const lastPreview = String(session.lastPreview || '').trim().slice(0, 40);
+  const updatedBucket = Math.floor((Number(session.lastConclusionAt || session.updatedAt || 0)) / 1000);
+  return `${msgCount}:${concSig}:${lastPreview}:${updatedBucket}`;
+}
+
+export function pruneCompletedReadingSigs(rawMap, now = Date.now()) {
+  const out = {};
+  if (!rawMap || typeof rawMap !== 'object') return out;
+  const entries = [];
+  for (const [sid, val] of Object.entries(rawMap)) {
+    const id = String(sid || '').trim();
+    if (!id || !val || typeof val !== 'object') continue;
+    const sig = String(val.sig || '').trim();
+    if (!sig) continue;
+    const at = Number(val.at) || now;
+    if (now - at > COMPLETED_SIG_TTL_MS) continue;
+    entries.push([id, { sig, at }]);
+  }
+  entries.sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+  for (const [id, item] of entries.slice(0, MAX_COMPLETED_SIGS)) {
+    out[id] = item;
+  }
+  return out;
+}
+
+export function loadCompletedReadingSigs(storage = typeof localStorage !== 'undefined' ? localStorage : null, now = Date.now()) {
+  if (!storage || typeof storage.getItem !== 'function') return {};
+  try {
+    const raw = storage.getItem(READING_COMPLETED_STORAGE_KEY);
+    if (!raw) return {};
+    return pruneCompletedReadingSigs(JSON.parse(raw), now);
+  } catch {
+    return {};
+  }
+}
+
+export function saveCompletedReadingSigs(map, storage = typeof localStorage !== 'undefined' ? localStorage : null, now = Date.now()) {
+  if (!storage || typeof storage.setItem !== 'function') return;
+  try {
+    const cleaned = pruneCompletedReadingSigs(map, now);
+    storage.setItem(READING_COMPLETED_STORAGE_KEY, JSON.stringify(cleaned));
+  } catch { }
+}
+
+export function isSessionReadingCompleted(completedMap, sessionId, contentSig) {
+  const id = String(sessionId || '').trim();
+  const sig = String(contentSig || '').trim();
+  if (!id || !sig || !completedMap || typeof completedMap !== 'object') return false;
+  return Boolean(completedMap[id]?.sig && completedMap[id].sig === sig);
+}
+
+export function markSessionReadingCompleted(completedMap, sessionId, contentSig, { now = Date.now() } = {}) {
+  const id = String(sessionId || '').trim();
+  const sig = String(contentSig || '').trim();
+  if (!id || !sig || !completedMap || typeof completedMap !== 'object') return false;
+  if (completedMap[id]?.sig === sig) return false;
+  completedMap[id] = { sig, at: now };
+  return true;
+}
 
 export function pruneReadingBookmarks(rawMap, now = Date.now()) {
   const out = {};
@@ -73,9 +140,12 @@ export function shouldCaptureAutoReadingBookmark({ scrollTop = 0, scrollHeight =
   const sh = Math.max(0, Number(scrollHeight) || 0);
   const ch = Math.max(0, Number(clientHeight) || 0);
   const st = Math.max(0, Number(scrollTop) || 0);
-  if (ch <= 0 || sh < ch * 1.35) return false;
+  if (ch <= 0 || sh < ch * 1.5) return false;
   const remainingBelow = sh - st - ch;
-  return remainingBelow >= 160;
+  const minUnreadPx = Math.max(240, Math.round(ch * 0.35));
+  if (remainingBelow < minUnreadPx) return false;
+  const pct = computeReadingProgressPercent({ scrollTop: st, scrollHeight: sh, clientHeight: ch });
+  return pct <= 85;
 }
 
 export function getReadingBookmark(map, sessionId) {
@@ -91,12 +161,19 @@ export function getReadingBookmarkMode(map, sessionId) {
   return item ? item.mode : '';
 }
 
-export function captureReadingLeaveState(map, sessionId, metrics = {}, { now = Date.now() } = {}) {
+export function captureReadingLeaveState(
+  map,
+  sessionId,
+  metrics = {},
+  { now = Date.now(), alreadyCompleted = false } = {},
+) {
   const id = String(sessionId || '').trim();
-  if (!id || !map || typeof map !== 'object') return { changed: false, mode: '' };
+  if (!id || !map || typeof map !== 'object') return { changed: false, mode: '', reachedBottom: false };
   const sh = Math.max(0, Math.round(Number(metrics.scrollHeight) || 0));
   const ch = Math.max(0, Math.round(Number(metrics.clientHeight) || 0));
   const st = Math.max(0, Math.round(Number(metrics.scrollTop) || 0));
+  const remainingBelow = ch > 0 ? Math.max(0, sh - st - ch) : 0;
+  const reachedBottom = ch > 0 && sh > 0 && remainingBelow < 120;
   const existing = getReadingBookmark(map, id);
 
   if (existing?.mode === 'manual') {
@@ -109,9 +186,19 @@ export function captureReadingLeaveState(map, sessionId, metrics = {}, { now = D
         percent: computeReadingProgressPercent({ scrollTop: st, scrollHeight: sh, clientHeight: ch }),
         updatedAt: now,
       };
-      return { changed: true, mode: 'manual' };
+      return { changed: true, mode: 'manual', reachedBottom };
     }
-    return { changed: false, mode: 'manual' };
+    return { changed: false, mode: 'manual', reachedBottom };
+  }
+
+  // If the user has ALREADY read this latest version of the session to the end,
+  // scrolling back up later to reference an earlier paragraph MUST NOT resurrect "待续读"!
+  if (alreadyCompleted) {
+    if (existing?.mode === 'auto') {
+      delete map[id];
+      return { changed: true, mode: '', reachedBottom };
+    }
+    return { changed: false, mode: '', reachedBottom };
   }
 
   if (shouldCaptureAutoReadingBookmark({ scrollTop: st, scrollHeight: sh, clientHeight: ch })) {
@@ -123,14 +210,14 @@ export function captureReadingLeaveState(map, sessionId, metrics = {}, { now = D
       percent: computeReadingProgressPercent({ scrollTop: st, scrollHeight: sh, clientHeight: ch }),
       updatedAt: now,
     };
-    return { changed: true, mode: 'auto' };
+    return { changed: true, mode: 'auto', reachedBottom: false };
   }
 
-  if (existing?.mode === 'auto' && ch > 0 && sh - st - ch < 80) {
+  if (existing?.mode === 'auto' && ch > 0 && remainingBelow < 120) {
     delete map[id];
-    return { changed: true, mode: '' };
+    return { changed: true, mode: '', reachedBottom: true };
   }
-  return { changed: false, mode: existing?.mode || '' };
+  return { changed: false, mode: existing?.mode || '', reachedBottom };
 }
 
 export function toggleManualReadingBookmark(map, sessionId, metrics = {}, { now = Date.now() } = {}) {
