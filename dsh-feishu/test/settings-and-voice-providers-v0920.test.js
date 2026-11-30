@@ -1196,6 +1196,31 @@ test('v0.9.45 open editable model catalog under 1 API key, volcengine_voice unif
   assert.match(formatChatStageOptionLabel(volcSaved.credential, 'stt'), /流式/);
   assert.match(formatChatStageOptionLabel({ provider: 'volcengine_asr', label: '火山豆包', resourceId: 'volc.seedasr.auc' }, 'stt'), /录音/);
 
+  // 1b. Single Volcengine credential holding BOTH Streaming (sauc) and Batch Recording (auc) models routes independently for Control Center vs Chat Voice!
+  const { resolveFeatureStageConfig } = await import('../../hub/web/src/voice/provider-routing.js');
+  const dualVolc = await vault.upsertCredential({
+    provider: 'volcengine_asr',
+    label: '火山豆包双模',
+    appId: '150090',
+    accessToken: 'tok-dual',
+    models: [
+      { id: 'ms1', model: 'volc.seedasr.sauc.duration', label: '豆包流式识别 2.0', kind: 'stt', voice: '' },
+      { id: 'ms2', model: 'volc.seedasr.auc', label: '豆包录音识别 2.0', kind: 'stt', voice: '' },
+    ],
+  });
+  assert.equal(dualVolc.ok, true);
+  const dualSttOpts = getStageModelOptions('stt', [dualVolc.credential]);
+  assert.equal(dualSttOpts.length, 2, 'Expected BOTH streaming and recording options from single Volcengine cred');
+  assert.equal(dualSttOpts[0].streaming, true);
+  assert.equal(dualSttOpts[1].streaming, false);
+  const chatBatchVal = `cred:${dualVolc.credential.id}::volc.seedasr.auc`;
+  await vault.updatePrefs({ chatSttTarget: chatBatchVal });
+  assert.equal(vault.toPublicState().prefs.chatSttTarget, chatBatchVal, 'VoiceVault must persist cred:<id>::<model> for Chat Voice');
+  const resolvedChatStt = resolveFeatureStageConfig(chatBatchVal, 'stt', vault.getActiveProfile(), [dualVolc.credential]);
+  assert.equal(resolvedChatStt?.model, 'volc.seedasr.auc');
+  await vault.deleteCredential(dualVolc.credential.id);
+  assert.equal(vault.toPublicState().prefs.chatSttTarget, 'native', 'Deleting cred must clear cred:<id>::<model> chat target');
+
   // 2. Multi-model dropdown options emit `cred:<id>::<model>` when >1 model of same kind exists, and resolve exact model + voice
   const arkSaved = await vault.upsertCredential({
     provider: 'openai_compat',

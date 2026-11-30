@@ -1119,16 +1119,18 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
     }
   };
 
+  const resolveChatOptionValue = (rawTarget: string, fallbackWalkVal: string, opts: Array<{ value: string; credId: string }>) => {
+    const clean = rawTarget === 'follow_walk' ? fallbackWalkVal : rawTarget;
+    if (!clean || clean === 'native' || !clean.startsWith('cred:')) return 'native';
+    if (opts.some(o => o.value === clean)) return clean;
+    const baseCredId = clean.slice(5).split('::')[0];
+    const firstForCred = opts.find(o => o.credId === baseCredId);
+    return firstForCred ? firstForCred.value : 'native';
+  };
   const rawChatSttTarget = String(config.prefs.chatSttTarget || 'native');
   const rawChatTtsTarget = String(config.prefs.chatTtsTarget || 'native');
-  const chatSttTargetVal =
-    rawChatSttTarget === 'follow_walk'
-      ? (sttVal.startsWith('cred:') ? sttVal.split('::')[0] : 'native')
-      : rawChatSttTarget;
-  const chatTtsTargetVal =
-    rawChatTtsTarget === 'follow_walk'
-      ? (ttsVal.startsWith('cred:') ? ttsVal.split('::')[0] : 'native')
-      : rawChatTtsTarget;
+  const chatSttTargetVal = resolveChatOptionValue(rawChatSttTarget, sttVal, sttOptions);
+  const chatTtsTargetVal = resolveChatOptionValue(rawChatTtsTarget, ttsVal, ttsOptions);
 
   const navTitle =
     viewMode === 'editor'
@@ -1451,7 +1453,9 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                 filteredCreds.map(cred => {
                   const credModels = getCredentialModels(cred);
                   const caps = getCredentialCapabilities(cred);
-                  const hasStreamStt = caps.includes('stt') && isCredentialStreamingStt(cred);
+                  const sttModels = credModels.filter(m => m.kind === 'stt');
+                  const hasStreamStt = sttModels.some(m => isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
+                  const hasBatchStt = sttModels.some(m => !isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
                   const subLeft = credModels.length > 1
                     ? `${credModels.length} 个模型`
                     : (credModels[0]?.model || cred.defaultModel || cred.resourceId || PROTOCOL_LABELS[cred.provider as keyof typeof PROTOCOL_LABELS] || cred.provider);
@@ -1466,11 +1470,8 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                         <div class="vp-dsh-prov-text">
                           <div class="vp-dsh-prov-name">
                             <span>{cred.label}</span>
-                            {caps.includes('stt') && (
-                              <span class={`vp-stream-tag ${hasStreamStt ? 'stream' : 'batch'}`}>
-                                {hasStreamStt ? '流式' : '录音'}
-                              </span>
-                            )}
+                            {hasStreamStt && <span class="vp-stream-tag stream">流式</span>}
+                            {hasBatchStt && <span class="vp-stream-tag batch">录音</span>}
                           </div>
                           <div class="vp-dsh-prov-sub">{`${subLeft} · ${cred.authSummary}`}</div>
                         </div>
@@ -1653,12 +1654,11 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   <span class="vp-select-label">
                     语音输入（听写）
                     {chatSttTargetVal.startsWith('cred:') && (() => {
-                      const picked = chatSttCreds.find(c => `cred:${c.id}` === chatSttTargetVal);
+                      const picked = sttOptions.find(opt => opt.value === chatSttTargetVal);
                       if (!picked) return null;
-                      const isStream = isCredentialStreamingStt(picked);
                       return (
-                        <span class={`vp-stream-tag ${isStream ? 'stream' : 'batch'}`}>
-                          {isStream ? '流式' : '录音'}
+                        <span class={`vp-stream-tag ${picked.streaming ? 'stream' : 'batch'}`}>
+                          {picked.streaming ? '流式' : '录音'}
                         </span>
                       );
                     })()}
@@ -1671,9 +1671,9 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   onChange={(e: any) => void onUpdatePrefs({ chatSttTarget: e.target.value })}
                 >
                   <option value="native">手机自带免费</option>
-                  {chatSttCreds.map(c => (
-                    <option key={c.id} value={`cred:${c.id}`}>
-                      {formatChatStageOptionLabel(c, 'stt')}
+                  {sttOptions.map(opt => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
@@ -1691,15 +1691,15 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   onChange={(e: any) => void onUpdatePrefs({ chatTtsTarget: e.target.value })}
                 >
                   <option value="native">手机自带免费</option>
-                  {chatTtsCreds.map(c => (
-                    <option key={c.id} value={`cred:${c.id}`}>
-                      {formatChatStageOptionLabel(c, 'tts')}
+                  {ttsOptions.map(opt => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
               </div>
               <div class="vp-field-hint" style="padding:8px 14px 11px;margin:0;border-top:0.5px solid rgba(15,23,42,0.06);">
-                聊天页「按住说话」同样兼容流式识别模型（松手即出文字），可与中控台共用同一把 Key。
+                聊天页「按住说话」同时支持流式与录音识别模型（同一厂商模型目录里添加多个后，此处与中控台均可分别挑选）。
               </div>
             </div>
 
@@ -1709,8 +1709,8 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   type="button"
                   class="vp-btn-ghost"
                   onClick={() => {
-                    const walkStt = sttVal.startsWith('cred:') ? sttVal.split('::')[0] : 'native';
-                    const walkTts = ttsVal.startsWith('cred:') ? ttsVal.split('::')[0] : 'native';
+                    const walkStt = sttVal.startsWith('cred:') ? sttVal : 'native';
+                    const walkTts = ttsVal.startsWith('cred:') ? ttsVal : 'native';
                     void onUpdatePrefs({ chatSttTarget: walkStt, chatTtsTarget: walkTts });
                     toast('已同步中控台的听写与播报模型');
                   }}

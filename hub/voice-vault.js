@@ -449,7 +449,7 @@ function normalizeStageConfig(input = {}, stage = 'stt') {
 
 function normalizeFeatureTarget(rawTarget, legacyBool) {
   const s = String(rawTarget ?? '').trim()
-  if (s === 'native' || s === 'follow_walk' || /^cred:[A-Za-z0-9_-]{1,80}$/.test(s)) {
+  if (s === 'native' || s === 'follow_walk' || /^cred:[A-Za-z0-9_-]{1,80}(?:::[A-Za-z0-9._:/-]{1,120})?$/.test(s)) {
     return s
   }
   return legacyBool ? 'follow_walk' : 'native'
@@ -926,11 +926,17 @@ export class VoiceVault {
         }
       }
     }
-    if (this.state.prefs.chatSttTarget === `cred:${cleanId}`) {
+    if (
+      this.state.prefs.chatSttTarget === `cred:${cleanId}`
+      || String(this.state.prefs.chatSttTarget || '').startsWith(`cred:${cleanId}::`)
+    ) {
       this.state.prefs.chatSttTarget = 'native'
       this.state.prefs.useByokForChatStt = false
     }
-    if (this.state.prefs.chatTtsTarget === `cred:${cleanId}`) {
+    if (
+      this.state.prefs.chatTtsTarget === `cred:${cleanId}`
+      || String(this.state.prefs.chatTtsTarget || '').startsWith(`cred:${cleanId}::`)
+    ) {
       this.state.prefs.chatTtsTarget = 'native'
       this.state.prefs.useByokForChatTts = false
     }

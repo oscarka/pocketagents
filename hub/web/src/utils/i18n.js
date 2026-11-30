@@ -96,6 +96,7 @@ const EXACT_ZH_TO_EN = {
   '流式识别': 'Stream ASR',
   '录音识别': 'Batch ASR',
   '聊天页「按住说话」同样兼容流式识别模型（松手即出文字），可与中控台共用同一把 Key。': 'Hold-to-talk in Chat also works with streaming ASR models (instant text on release) using the same key.',
+  '聊天页「按住说话」同时支持流式与录音识别模型（同一厂商模型目录里添加多个后，此处与中控台均可分别挑选）。': 'Hold-to-talk in Chat supports both streaming & recording ASR models — add multiple models under one provider to pick independently here and in Voice Hub.',
   '合成': 'TTS',
   '端到端': 'Realtime',
   '模型库 ›': 'Models ›',

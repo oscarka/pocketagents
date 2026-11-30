@@ -33,6 +33,7 @@ export const BUILTIN_PROVIDER_DIRECTORY = [
     keyHelp: '在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。',
     defaultModels: [
       { id: 'm_volc_asr2', model: 'volc.seedasr.sauc.duration', label: '豆包流式识别 2.0', kind: 'stt', voice: '' },
+      { id: 'm_volc_auc2', model: 'volc.seedasr.auc', label: '豆包录音识别 2.0', kind: 'stt', voice: '' },
       { id: 'm_volc_tts3', model: 'doubao-seed-tts-3.0', label: '豆包团子 3.0', kind: 'tts', voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
     ],
     presetHints: [
@@ -1080,14 +1081,15 @@ export function formatChatVoiceCompactValue(voiceCfg) {
   const ttsTarget = resolveLegacyTarget(prefs.chatTtsTarget || (prefs.useByokForChatTts ? 'follow_walk' : 'native'), 'tts');
   const hasValidCloudCred = target => {
     if (!target || target === 'native' || !target.startsWith('cred:')) return false;
-    const id = target.slice(5);
+    const raw = target.slice(5);
+    const id = raw.includes('::') ? raw.slice(0, raw.indexOf('::')) : raw;
     return creds.some(c => c.id === id);
   };
   return (hasValidCloudCred(sttTarget) || hasValidCloudCred(ttsTarget)) ? '已配置' : '默认';
 }
 
 /**
- * Resolve a concrete stageOverride config for an independent feature route (`'native' | 'follow_walk' | 'cred:<id>'`).
+ * Resolve a concrete stageOverride config for an independent feature route (`'native' | 'follow_walk' | 'cred:<id>' | 'cred:<id>::<model>'`).
  * Returns `null` when the feature should fall back to free device-native speech.
  */
 export function resolveFeatureStageConfig(target, stage, activeProfile, credentials = []) {
@@ -1099,25 +1101,32 @@ export function resolveFeatureStageConfig(target, stage, activeProfile, credenti
     return { ...st };
   }
   if (clean.startsWith('cred:')) {
-    const cid = clean.slice(5);
+    const rawRest = clean.slice(5);
+    const sepIdx = rawRest.indexOf('::');
+    const cid = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
+    const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : '';
     const cred = (credentials || []).find(c => c.id === cid);
     if (!cred || !providerSupportsStage(cred.provider, stage)) return null;
+    const matchedEntry = explicitModel
+      ? getCredentialModels(cred).find(m => m.kind === stage && m.model === explicitModel) || null
+      : null;
     if (stage === 'stt') {
       return {
         provider: cred.provider,
         credId: cred.id,
-        model: inferStageModelForCred(cred, 'stt'),
+        model: explicitModel || inferStageModelForCred(cred, 'stt'),
         language: 'zh-CN',
         thinkingLevel: 'low',
         fallbackChain: [],
       };
     }
     if (stage === 'tts') {
+      const model = explicitModel || inferStageModelForCred(cred, 'tts');
       return {
         provider: cred.provider,
         credId: cred.id,
-        model: inferStageModelForCred(cred, 'tts'),
-        voice: inferStageVoiceForCred(cred),
+        model,
+        voice: matchedEntry?.voice || inferStageVoiceForCred(cred, '', model),
         format: 'mp3',
         speed: 1.0,
       };
@@ -1125,7 +1134,7 @@ export function resolveFeatureStageConfig(target, stage, activeProfile, credenti
     return {
       provider: cred.provider,
       credId: cred.id,
-      model: inferDefaultBrainModel(cred),
+      model: explicitModel || inferDefaultBrainModel(cred),
       thinkingLevel: 'off',
       maxTokens: 320,
     };
@@ -1142,10 +1151,12 @@ export function getCredentialFeatureUsages(credId, activeProfile, prefs = {}, cr
   if (walkRoles.includes('stt')) tags.push({ key: 'walk_stt', label: '随行·听', tone: 'stt' });
   if (walkRoles.includes('brain')) tags.push({ key: 'walk_brain', label: '随行·想', tone: 'brain' });
   if (walkRoles.includes('tts')) tags.push({ key: 'walk_tts', label: '随行·说', tone: 'tts' });
-  if (String(prefs?.chatSttTarget || '') === `cred:${credId}`) {
+  const chatStt = String(prefs?.chatSttTarget || '');
+  const chatTts = String(prefs?.chatTtsTarget || '');
+  if (chatStt === `cred:${credId}` || chatStt.startsWith(`cred:${credId}::`)) {
     tags.push({ key: 'chat_stt', label: '聊天·听', tone: 'stt' });
   }
-  if (String(prefs?.chatTtsTarget || '') === `cred:${credId}`) {
+  if (chatTts === `cred:${credId}` || chatTts.startsWith(`cred:${credId}::`)) {
     tags.push({ key: 'chat_tts', label: '聊天·说', tone: 'tts' });
   }
   if (prefs?.voiceMode === 'realtime' && String(prefs?.realtimeCredId || '') === credId) {

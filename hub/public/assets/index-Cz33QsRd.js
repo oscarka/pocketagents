@@ -1464,6 +1464,7 @@ var EXACT_ZH_TO_EN = {
 	"流式识别": "Stream ASR",
 	"录音识别": "Batch ASR",
 	"聊天页「按住说话」同样兼容流式识别模型（松手即出文字），可与中控台共用同一把 Key。": "Hold-to-talk in Chat also works with streaming ASR models (instant text on release) using the same key.",
+	"聊天页「按住说话」同时支持流式与录音识别模型（同一厂商模型目录里添加多个后，此处与中控台均可分别挑选）。": "Hold-to-talk in Chat supports both streaming & recording ASR models — add multiple models under one provider to pick independently here and in Voice Hub.",
 	"合成": "TTS",
 	"端到端": "Realtime",
 	"模型库 ›": "Models ›",
@@ -4690,19 +4691,29 @@ var BUILTIN_PROVIDER_DIRECTORY = [
 		baseUrl: "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
 		keyPlaceholder: "粘贴火山「豆包语音」API Key（同一把 Key 管听和说）",
 		keyHelp: "在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。",
-		defaultModels: [{
-			id: "m_volc_asr2",
-			model: "volc.seedasr.sauc.duration",
-			label: "豆包流式识别 2.0",
-			kind: "stt",
-			voice: ""
-		}, {
-			id: "m_volc_tts3",
-			model: "doubao-seed-tts-3.0",
-			label: "豆包团子 3.0",
-			kind: "tts",
-			voice: "multi_female_tuanzi_v3_uranus_bigtts"
-		}],
+		defaultModels: [
+			{
+				id: "m_volc_asr2",
+				model: "volc.seedasr.sauc.duration",
+				label: "豆包流式识别 2.0",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "m_volc_auc2",
+				model: "volc.seedasr.auc",
+				label: "豆包录音识别 2.0",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "m_volc_tts3",
+				model: "doubao-seed-tts-3.0",
+				label: "豆包团子 3.0",
+				kind: "tts",
+				voice: "multi_female_tuanzi_v3_uranus_bigtts"
+			}
+		],
 		presetHints: [
 			{
 				label: "+ 流式识别 2.0",
@@ -5349,20 +5360,6 @@ function isModelIdStreamingStt(provider = "", modelId = "", baseUrl = "") {
 	if (p === "openai_compat") return extractHostFromUrl(baseUrl).toLowerCase() === "api.openai.com" || /realtime|stream/i.test(m);
 	return false;
 }
-function formatChatStageOptionLabel(cred, stage) {
-	if (!cred) return "手机自带免费";
-	const primary = getCredentialModels(cred).filter((m) => m.kind === stage)[0] || null;
-	if (stage === "stt") {
-		const tag = (primary ? isModelIdStreamingStt(cred.provider, primary.model, cred.baseUrl) : isCredentialStreamingStt(cred)) ? "流式" : "录音";
-		const base = primary?.label && primary.label !== primary.model ? primary.label : cred.label;
-		return base.includes(tag) ? base : `${base} (${tag})`;
-	}
-	if (stage === "tts") {
-		if (primary?.label && primary.label !== primary.model) return primary.label;
-		return cred.label;
-	}
-	return cred.label;
-}
 /**
 * Builds clean dropdown options for a given Control Center stage ('stt' | 'brain' | 'tts' | 'realtime').
 * Value is `'cred:<id>'` when a provider has 1 model of that kind, or `'cred:<id>::<model>'` when multiple exist.
@@ -5772,13 +5769,14 @@ function formatChatVoiceCompactValue(voiceCfg) {
 	const ttsTarget = resolveLegacyTarget(prefs.chatTtsTarget || (prefs.useByokForChatTts ? "follow_walk" : "native"), "tts");
 	const hasValidCloudCred = (target) => {
 		if (!target || target === "native" || !target.startsWith("cred:")) return false;
-		const id = target.slice(5);
+		const raw = target.slice(5);
+		const id = raw.includes("::") ? raw.slice(0, raw.indexOf("::")) : raw;
 		return creds.some((c) => c.id === id);
 	};
 	return hasValidCloudCred(sttTarget) || hasValidCloudCred(ttsTarget) ? "已配置" : "默认";
 }
 /**
-* Resolve a concrete stageOverride config for an independent feature route (`'native' | 'follow_walk' | 'cred:<id>'`).
+* Resolve a concrete stageOverride config for an independent feature route (`'native' | 'follow_walk' | 'cred:<id>' | 'cred:<id>::<model>'`).
 * Returns `null` when the feature should fall back to free device-native speech.
 */
 function resolveFeatureStageConfig(target, stage, activeProfile, credentials = []) {
@@ -5790,29 +5788,36 @@ function resolveFeatureStageConfig(target, stage, activeProfile, credentials = [
 		return { ...st };
 	}
 	if (clean.startsWith("cred:")) {
-		const cid = clean.slice(5);
+		const rawRest = clean.slice(5);
+		const sepIdx = rawRest.indexOf("::");
+		const cid = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
+		const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : "";
 		const cred = (credentials || []).find((c) => c.id === cid);
 		if (!cred || !providerSupportsStage(cred.provider, stage)) return null;
+		const matchedEntry = explicitModel ? getCredentialModels(cred).find((m) => m.kind === stage && m.model === explicitModel) || null : null;
 		if (stage === "stt") return {
 			provider: cred.provider,
 			credId: cred.id,
-			model: inferStageModelForCred(cred, "stt"),
+			model: explicitModel || inferStageModelForCred(cred, "stt"),
 			language: "zh-CN",
 			thinkingLevel: "low",
 			fallbackChain: []
 		};
-		if (stage === "tts") return {
-			provider: cred.provider,
-			credId: cred.id,
-			model: inferStageModelForCred(cred, "tts"),
-			voice: inferStageVoiceForCred(cred),
-			format: "mp3",
-			speed: 1
-		};
+		if (stage === "tts") {
+			const model = explicitModel || inferStageModelForCred(cred, "tts");
+			return {
+				provider: cred.provider,
+				credId: cred.id,
+				model,
+				voice: matchedEntry?.voice || inferStageVoiceForCred(cred, "", model),
+				format: "mp3",
+				speed: 1
+			};
+		}
 		return {
 			provider: cred.provider,
 			credId: cred.id,
-			model: inferDefaultBrainModel(cred),
+			model: explicitModel || inferDefaultBrainModel(cred),
 			thinkingLevel: "off",
 			maxTokens: 320
 		};
@@ -7049,10 +7054,18 @@ function VoiceProviderSheet(props) {
 			setChatTestingTts(false);
 		}
 	};
+	const resolveChatOptionValue = (rawTarget, fallbackWalkVal, opts) => {
+		const clean = rawTarget === "follow_walk" ? fallbackWalkVal : rawTarget;
+		if (!clean || clean === "native" || !clean.startsWith("cred:")) return "native";
+		if (opts.some((o) => o.value === clean)) return clean;
+		const baseCredId = clean.slice(5).split("::")[0];
+		const firstForCred = opts.find((o) => o.credId === baseCredId);
+		return firstForCred ? firstForCred.value : "native";
+	};
 	const rawChatSttTarget = String(config.prefs.chatSttTarget || "native");
 	const rawChatTtsTarget = String(config.prefs.chatTtsTarget || "native");
-	const chatSttTargetVal = rawChatSttTarget === "follow_walk" ? sttVal.startsWith("cred:") ? sttVal.split("::")[0] : "native" : rawChatSttTarget;
-	const chatTtsTargetVal = rawChatTtsTarget === "follow_walk" ? ttsVal.startsWith("cred:") ? ttsVal.split("::")[0] : "native" : rawChatTtsTarget;
+	const chatSttTargetVal = resolveChatOptionValue(rawChatSttTarget, sttVal, sttOptions);
+	const chatTtsTargetVal = resolveChatOptionValue(rawChatTtsTarget, ttsVal, ttsOptions);
 	const navTitle = viewMode === "editor" ? draft.id ? `编辑 · ${draft.label || "提供商"}` : "添加提供商" : viewMode === "models" ? "AI 模型库" : viewMode === "chat" ? "聊天语音" : "AI 语音中控台";
 	const showBackBtn = viewMode === "editor" || viewMode === "models" && returnView !== "models";
 	const sheetPanelRef = T(null);
@@ -7208,8 +7221,8 @@ function VoiceProviderSheet(props) {
 			voice: "shimmer"
 		}];
 	})() : [];
-	const chatSttCreds = creds.filter((c) => getCredentialCapabilities(c).includes("stt"));
-	const chatTtsCreds = creds.filter((c) => getCredentialCapabilities(c).includes("tts"));
+	creds.filter((c) => getCredentialCapabilities(c).includes("stt"));
+	creds.filter((c) => getCredentialCapabilities(c).includes("tts"));
 	return /* @__PURE__ */ k$1("div", {
 		id: "voiceLabSheet",
 		class: "sheet-backdrop open voice-lab-backdrop",
@@ -7287,13 +7300,15 @@ function VoiceProviderSheet(props) {
 	}, filteredCreds.length === 0 ? /* @__PURE__ */ k$1("div", { class: "vp-ios-empty" }, /* @__PURE__ */ k$1("div", { class: "vp-empty-title" }, creds.length === 0 ? "暂未配置任何提供商" : "该能力分类下暂无提供商"), /* @__PURE__ */ k$1("div", { class: "vp-empty-desc" }, creds.length === 0 ? "在下方选择常用厂商或自定义 API，填入密钥即可复用给全部功能。" : "可切回「全部」查看，或在下方快速添加具备该能力的提供商。")) : filteredCreds.map((cred) => {
 		const credModels = getCredentialModels(cred);
 		const caps = getCredentialCapabilities(cred);
-		const hasStreamStt = caps.includes("stt") && isCredentialStreamingStt(cred);
+		const sttModels = credModels.filter((m) => m.kind === "stt");
+		const hasStreamStt = sttModels.some((m) => isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
+		const hasBatchStt = sttModels.some((m) => !isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl));
 		const subLeft = credModels.length > 1 ? `${credModels.length} 个模型` : credModels[0]?.model || cred.defaultModel || cred.resourceId || PROTOCOL_LABELS[cred.provider] || cred.provider;
 		return /* @__PURE__ */ k$1("div", {
 			key: cred.id,
 			class: "vp-dsh-prov-row",
 			onClick: () => openEditEditor(cred)
-		}, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-left" }, /* @__PURE__ */ k$1("span", { class: `vp-status-dot ${cred.enabled !== false ? "ok" : "off"}` }), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-text" }, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-name" }, /* @__PURE__ */ k$1("span", null, cred.label), caps.includes("stt") && /* @__PURE__ */ k$1("span", { class: `vp-stream-tag ${hasStreamStt ? "stream" : "batch"}` }, hasStreamStt ? "流式" : "录音")), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-sub" }, `${subLeft} · ${cred.authSummary}`))), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-right" }, caps.length > 0 && /* @__PURE__ */ k$1("span", { class: "vp-dsh-cap-pill" }, caps.map((k) => /* @__PURE__ */ k$1("span", {
+		}, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-left" }, /* @__PURE__ */ k$1("span", { class: `vp-status-dot ${cred.enabled !== false ? "ok" : "off"}` }), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-text" }, /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-name" }, /* @__PURE__ */ k$1("span", null, cred.label), hasStreamStt && /* @__PURE__ */ k$1("span", { class: "vp-stream-tag stream" }, "流式"), hasBatchStt && /* @__PURE__ */ k$1("span", { class: "vp-stream-tag batch" }, "录音")), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-sub" }, `${subLeft} · ${cred.authSummary}`))), /* @__PURE__ */ k$1("div", { class: "vp-dsh-prov-right" }, caps.length > 0 && /* @__PURE__ */ k$1("span", { class: "vp-dsh-cap-pill" }, caps.map((k) => /* @__PURE__ */ k$1("span", {
 			key: k,
 			class: "vp-dsh-cap-ico"
 		}, renderCapIcon(k, 12)))), /* @__PURE__ */ k$1("button", {
@@ -7407,38 +7422,37 @@ function VoiceProviderSheet(props) {
 		class: "vp-sec-link",
 		onClick: () => openModelsPoolFromFeature("chat")
 	}, "打开模型库 ›")), /* @__PURE__ */ k$1("div", { class: "vp-ios-card" }, /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("div", { class: "vp-slot-l" }, /* @__PURE__ */ k$1("span", { class: "vp-slot-ico asr" }, /* @__PURE__ */ k$1(MicSvg, { size: 15 })), /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "语音输入（听写）", chatSttTargetVal.startsWith("cred:") && (() => {
-		const picked = chatSttCreds.find((c) => `cred:${c.id}` === chatSttTargetVal);
+		const picked = sttOptions.find((opt) => opt.value === chatSttTargetVal);
 		if (!picked) return null;
-		const isStream = isCredentialStreamingStt(picked);
-		return /* @__PURE__ */ k$1("span", { class: `vp-stream-tag ${isStream ? "stream" : "batch"}` }, isStream ? "流式" : "录音");
+		return /* @__PURE__ */ k$1("span", { class: `vp-stream-tag ${picked.streaming ? "stream" : "batch"}` }, picked.streaming ? "流式" : "录音");
 	})())), /* @__PURE__ */ k$1("select", {
 		id: "chatVoiceSttSelect",
 		class: "vp-select-ctrl",
 		value: chatSttTargetVal,
 		onChange: (e) => void onUpdatePrefs({ chatSttTarget: e.target.value })
-	}, /* @__PURE__ */ k$1("option", { value: "native" }, "手机自带免费"), chatSttCreds.map((c) => /* @__PURE__ */ k$1("option", {
-		key: c.id,
-		value: `cred:${c.id}`
-	}, formatChatStageOptionLabel(c, "stt"))))), /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("div", { class: "vp-slot-l" }, /* @__PURE__ */ k$1("span", { class: "vp-slot-ico tts" }, /* @__PURE__ */ k$1(SpeakerSvg, { size: 15 })), /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "消息朗读（播报）")), /* @__PURE__ */ k$1("select", {
+	}, /* @__PURE__ */ k$1("option", { value: "native" }, "手机自带免费"), sttOptions.map((opt) => /* @__PURE__ */ k$1("option", {
+		key: opt.value,
+		value: opt.value
+	}, opt.label)))), /* @__PURE__ */ k$1("div", { class: "vp-select-row" }, /* @__PURE__ */ k$1("div", { class: "vp-slot-l" }, /* @__PURE__ */ k$1("span", { class: "vp-slot-ico tts" }, /* @__PURE__ */ k$1(SpeakerSvg, { size: 15 })), /* @__PURE__ */ k$1("span", { class: "vp-select-label" }, "消息朗读（播报）")), /* @__PURE__ */ k$1("select", {
 		id: "chatVoiceTtsSelect",
 		class: "vp-select-ctrl",
 		value: chatTtsTargetVal,
 		onChange: (e) => void onUpdatePrefs({ chatTtsTarget: e.target.value })
-	}, /* @__PURE__ */ k$1("option", { value: "native" }, "手机自带免费"), chatTtsCreds.map((c) => /* @__PURE__ */ k$1("option", {
-		key: c.id,
-		value: `cred:${c.id}`
-	}, formatChatStageOptionLabel(c, "tts"))))), /* @__PURE__ */ k$1("div", {
+	}, /* @__PURE__ */ k$1("option", { value: "native" }, "手机自带免费"), ttsOptions.map((opt) => /* @__PURE__ */ k$1("option", {
+		key: opt.value,
+		value: opt.value
+	}, opt.label)))), /* @__PURE__ */ k$1("div", {
 		class: "vp-field-hint",
 		style: "padding:8px 14px 11px;margin:0;border-top:0.5px solid rgba(15,23,42,0.06);"
-	}, "聊天页「按住说话」同样兼容流式识别模型（松手即出文字），可与中控台共用同一把 Key。")), /* @__PURE__ */ k$1("div", {
+	}, "聊天页「按住说话」同时支持流式与录音识别模型（同一厂商模型目录里添加多个后，此处与中控台均可分别挑选）。")), /* @__PURE__ */ k$1("div", {
 		class: "vp-ios-card",
 		style: "padding:12px 14px;margin-top:12px;"
 	}, /* @__PURE__ */ k$1("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" }, /* @__PURE__ */ k$1("button", {
 		type: "button",
 		class: "vp-btn-ghost",
 		onClick: () => {
-			const walkStt = sttVal.startsWith("cred:") ? sttVal.split("::")[0] : "native";
-			const walkTts = ttsVal.startsWith("cred:") ? ttsVal.split("::")[0] : "native";
+			const walkStt = sttVal.startsWith("cred:") ? sttVal : "native";
+			const walkTts = ttsVal.startsWith("cred:") ? ttsVal : "native";
 			onUpdatePrefs({
 				chatSttTarget: walkStt,
 				chatTtsTarget: walkTts
