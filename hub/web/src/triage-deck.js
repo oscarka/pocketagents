@@ -987,7 +987,17 @@ export function createTriageDeckController(deps) {
       }
       const baseText = String(draft.customText || '').trim();
       const isStream = Boolean(typeof byokStt.isStreaming === 'function' && byokStt.isStreaming());
+      const providerLbl =
+        (typeof byokStt.getProviderLabel === 'function' ? byokStt.getProviderLabel() : '') || '云端';
       const session = byokStt.createSession({
+        onMicReady: () => {
+          if (byokSpeechSession !== session) return;
+          deps.showToast?.(
+            isStream
+              ? (isEn() ? `⚡ Speak now (${providerLbl} live)…` : `⚡ 请说话 · ${providerLbl}实时听写中…`)
+              : (isEn() ? `🎙️ Speak now (${providerLbl})… release to transcribe` : `🎙️ 请说话 · ${providerLbl}录音中…松手转文字`)
+          );
+        },
         onPartial: liveText => {
           if (byokSpeechSession !== session) return;
           const cleanLive = String(liveText || '').trim();
@@ -1002,8 +1012,6 @@ export function createTriageDeckController(deps) {
           syncActionButtons();
         },
       });
-      const providerLbl =
-        (typeof byokStt.getProviderLabel === 'function' ? byokStt.getProviderLabel() : '') || '云端';
       byokSpeechSession = session;
       byokSpeechMeta = {
         draft,
@@ -1011,9 +1019,7 @@ export function createTriageDeckController(deps) {
         providerLbl,
       };
       deps.showToast?.(
-        isStream
-          ? (isEn() ? `⚡ Live streaming (${providerLbl})… speak now` : `⚡ ${providerLbl}实时听写中…边说边出字`)
-          : (isEn() ? `🎙️ Recording (${providerLbl})… release to transcribe` : `🎙️ ${providerLbl}录音中…松手转文字`)
+        isEn() ? '⏳ Opening microphone…' : '⏳ 正在打开麦克风…'
       );
       void session.start().catch(err => {
         if (byokSpeechSession !== session) return;

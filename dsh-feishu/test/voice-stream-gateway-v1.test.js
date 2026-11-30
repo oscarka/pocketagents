@@ -952,7 +952,9 @@ test('Walk Mode streaming auto-standby, background yield, and bg/fg routing cont
   assert.match(walkSrc, /streamCap\.supported && !isHiddenBg/, 'Background/lock-screen follow-up must route to native Swift recorder instead of blocked WebKit getUserMedia')
 })
 
-test('End-to-end /api/voice/stream mode=stt_only streams live partial + finish -> stt_done for Chat Hold-to-Talk without running Brain/TTS', async () => {
+test('End-to-end /api/voice/stream mode=stt_only uses cumulative result_type=full so Sentence 1 + Sentence 2 are never dropped', async () => {
+  const { gunzipSync } = await import('node:zlib')
+  let capturedFullPayload = null
   let receivedFinishLastFlag = false
   const mockSauc = await startMockWsServer(ws => {
     let frameCount = 0
@@ -960,15 +962,41 @@ test('End-to-end /api/voice/stream mode=stt_only streams live partial + finish -
       if (!isBinary) return
       frameCount += 1
       const flags = data[1] & 0x0f
+      if (frameCount === 1) {
+        const len = data.readUInt32BE(4)
+        capturedFullPayload = JSON.parse(gunzipSync(data.subarray(8, 8 + len)).toString('utf8'))
+        return
+      }
       if (frameCount === 2) {
+        // Sentence 1 arrives immediately
         ws.sendBinary(buildMockVolcSaucServerResponse({
-          result: { utterances: [{ text: '帮我看看这个音频', definite: false, start_time: 0, end_time: 500 }] },
+          result: {
+            text: '帮我看看这个音频',
+            utterances: [{ text: '帮我看看这个音频', definite: false, start_time: 0, end_time: 500 }],
+          },
         }, { flags: 0x01, sequence: 1 }))
+      } else if (frameCount === 3) {
+        // Sentence 1 + Sentence 2 cumulative full transcript
+        ws.sendBinary(buildMockVolcSaucServerResponse({
+          result: {
+            text: '帮我看看这个音频，为什么刚才没识别',
+            utterances: [
+              { text: '帮我看看这个音频，', definite: true, start_time: 0, end_time: 700 },
+              { text: '为什么刚才没识别', definite: false, start_time: 900, end_time: 1600 },
+            ],
+          },
+        }, { flags: 0x01, sequence: 2 }))
       } else if ((flags & 0x02) !== 0) {
         receivedFinishLastFlag = true
         ws.sendBinary(buildMockVolcSaucServerResponse({
-          result: { text: '帮我看看这个音频文件。', utterances: [{ text: '帮我看看这个音频文件。', definite: true, start_time: 0, end_time: 900 }] },
-        }, { flags: 0x03, sequence: -2 }))
+          result: {
+            text: '帮我看看这个音频，为什么刚才没识别？',
+            utterances: [
+              { text: '帮我看看这个音频，', definite: true, start_time: 0, end_time: 700 },
+              { text: '为什么刚才没识别？', definite: true, start_time: 900, end_time: 1800 },
+            ],
+          },
+        }, { flags: 0x03, sequence: -3 }))
       }
     })
   })
@@ -1010,17 +1038,25 @@ test('End-to-end /api/voice/stream mode=stt_only streams live partial + finish -
     const ready = await readyP
     assert.equal(ready.mode, 'stt_only')
     assert.equal(ready.adapter, 'volcengine_sauc')
+    assert.equal(ready.cumulative, true, 'Volcengine SAUC stt_only must signal cumulative=true')
+    assert.equal(capturedFullPayload?.request?.result_type, 'full', 'stt_only must use result_type=full')
+    assert.equal(capturedFullPayload?.request?.end_window_size, undefined, 'stt_only must not chop dictation with end_window_size')
 
-    const partialP = waitForJsonMessage(client, m => m.type === 'transcript_partial')
+    const partial1P = waitForJsonMessage(client, m => m.type === 'transcript_partial' && m.text === '帮我看看这个音频')
     client.sendBinary(Buffer.alloc(3200, 3))
-    const partial = await partialP
-    assert.equal(partial.text, '帮我看看这个音频')
+    const partial1 = await partial1P
+    assert.equal(partial1.text, '帮我看看这个音频')
+
+    const partial2P = waitForJsonMessage(client, m => m.type === 'transcript_partial' && m.text.includes('为什么刚才没识别'))
+    client.sendBinary(Buffer.alloc(3200, 4))
+    const partial2 = await partial2P
+    assert.equal(partial2.text, '帮我看看这个音频，为什么刚才没识别', 'cumulative partial must retain Sentence 1 + Sentence 2')
 
     const doneP = waitForJsonMessage(client, m => m.type === 'stt_done')
     client.sendJson({ type: 'finish' })
     const done = await doneP
     assert.equal(receivedFinishLastFlag, true)
-    assert.equal(done.text, '帮我看看这个音频文件。')
+    assert.equal(done.text, '帮我看看这个音频，为什么刚才没识别？')
     assert.equal(received.some(m => m.type === 'turn_thinking' || m.type === 'turn_result'), false, 'stt_only must not trigger Brain/TTS turns')
 
     client.close(1000, 'done')
@@ -1028,6 +1064,21 @@ test('End-to-end /api/voice/stream mode=stt_only streams live partial + finish -
     await closeHttpServer(server)
     await mockSauc.close()
   }
+})
+
+test('Dictation first-sentence capture contracts: echoCancellation=false, warm worklet reuse, conditional iOS keep-alive release, and mic-ready UI', async () => {
+  const { readFileSync } = await import('node:fs')
+  const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
+  const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
+  const holdSrc = readFileSync(new URL('../../hub/web/src/hooks/useVoiceInput.ts', import.meta.url), 'utf8')
+
+  assert.match(streamSrc, /micReady:\s*true/, 'AudioWorklet must signal micReady on first CoreAudio buffer')
+  assert.match(streamSrc, /sharedDictationCtx/, 'streamAudio must reuse warm dictation AudioContext across presses')
+  assert.match(streamSrc, /MAX_DICTATION_PRE_READY_FRAMES\s*=\s*80/, 'dictation must buffer up to 8s before WS ready')
+  assert.match(streamSrc, /echoCancellation:\s*false/, 'WalkStreamDictationSession must disable VPIO echoCancellation to avoid iOS Sentence 1 swallow')
+  assert.match(walkSrc, /needsNativeKeepAliveRelease/, 'Chat dictation must only deactivate Swift keep-alive when Walk Mode keep-alive is active')
+  assert.match(holdSrc, /byokHoldMicReady/, 'Hold-to-talk overlay must track real mic readiness')
+  assert.match(holdSrc, /正在打开麦克风/, 'Hold-to-talk overlay must show opening mic state until first audio buffer arrives')
 })
 
 test('Audio file preview contracts: previewKind recognizes MP3/WAV/M4A/FLAC and controller renders inline <audio> player', async () => {

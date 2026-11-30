@@ -4270,11 +4270,16 @@ class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
     this.cursor = 0;
     this.output = [];
     this.ratio = sampleRate / 16000;
+    this.notifiedReady = false;
   }
 
   process(inputs) {
     const channel = inputs[0]?.[0];
     if (!channel || channel.length === 0) return true;
+    if (!this.notifiedReady) {
+      this.notifiedReady = true;
+      this.port.postMessage({ micReady: true });
+    }
     for (let i = 0; i < channel.length; i += 1) {
       this.pending.push(channel[i]);
     }
@@ -4328,6 +4333,32 @@ function getWorkletBlobUrl() {
 	return cachedWorkletBlobUrl;
 }
 var MAX_PRE_READY_PCM_FRAMES = 30;
+var MAX_DICTATION_PRE_READY_FRAMES = 80;
+var sharedDictationCtx = null;
+var sharedDictationWorkletMap = /* @__PURE__ */ new WeakMap();
+function acquireWarmDictationContext() {
+	const Ctor = window.AudioContext || window.webkitAudioContext;
+	if (!Ctor) return null;
+	const st = sharedDictationCtx ? String(sharedDictationCtx.state || "") : "";
+	if (!sharedDictationCtx || st === "closed" || st === "interrupted") {
+		if (sharedDictationCtx && st !== "closed") try {
+			sharedDictationCtx.close();
+		} catch {}
+		sharedDictationCtx = new Ctor();
+	}
+	return sharedDictationCtx;
+}
+function ensureDictationWorkletLoaded(ctx) {
+	if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") return Promise.resolve(false);
+	const existing = sharedDictationWorkletMap.get(ctx);
+	if (existing) return existing;
+	const p = ctx.audioWorklet.addModule(getWorkletBlobUrl()).then(() => true).catch(() => {
+		sharedDictationWorkletMap.delete(ctx);
+		return false;
+	});
+	sharedDictationWorkletMap.set(ctx, p);
+	return p;
+}
 function decodeBase64ToBytes(b64) {
 	const clean = String(b64 || "").replace(/^data:[^;]+;base64,/i, "").trim();
 	const bin = atob(clean);
@@ -5078,23 +5109,29 @@ var WalkVoiceStreamClient = class {
 };
 /**
 * Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
-* Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture, buffers early
-* PCM frames while connecting, streams live words into `onPartial` as you speak, and flushes
-* the final punctuated sentence cleanly when you release your finger.
+* Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture and warm
+* AudioWorklet preparation, buffers early PCM frames while connecting (up to 8s), streams live
+* cumulative words into `onPartial` as you speak, and flushes the final punctuated sentence cleanly.
 */
 var WalkStreamDictationSession = class {
 	opts;
 	ws = null;
 	micStream = null;
 	inputCtx = null;
+	usingSharedCtx = false;
+	sourceNode = null;
+	muteGain = null;
 	workletNode = null;
 	scriptNode = null;
 	active = false;
 	cancelled = false;
 	stopped = false;
 	ready = false;
+	cumulativeMode = false;
+	micReadyFired = false;
 	readyPromise = null;
 	preReadyQueue = [];
+	preBufferedPeak = 0;
 	sentAudioFrames = 0;
 	committedParts = [];
 	livePartial = "";
@@ -5103,10 +5140,25 @@ var WalkStreamDictationSession = class {
 	finishResolver = null;
 	finishSettleTimer = null;
 	startedAt = 0;
+	micOpenedAt = 0;
+	firstFrameAt = 0;
+	wsReadyAt = 0;
+	firstPartialAt = 0;
 	constructor(opts) {
 		this.opts = opts;
 	}
+	_markMicReady() {
+		if (this.micReadyFired || this.cancelled || !this.active) return;
+		this.micReadyFired = true;
+		const now = Date.now();
+		if (!this.firstFrameAt) this.firstFrameAt = now;
+		const micMs = Math.max(0, now - this.startedAt);
+		try {
+			this.opts.onMicReady?.({ micMs });
+		} catch {}
+	}
 	_composeText() {
+		if (this.cumulativeMode) return (this.livePartial || this.committedParts.join("")).trim();
 		const joined = this.committedParts.join("").trim();
 		const tail = this.livePartial.trim();
 		if (!joined) return tail;
@@ -5117,7 +5169,10 @@ var WalkStreamDictationSession = class {
 	_emitLive() {
 		if (this.cancelled) return;
 		const text = this._composeText();
-		if (text) this.opts.onPartial?.(text);
+		if (text) {
+			if (!this.firstPartialAt) this.firstPartialAt = Date.now();
+			this.opts.onPartial?.(text);
+		}
 	}
 	_flushPreReady() {
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyQueue.length === 0) return;
@@ -5129,6 +5184,12 @@ var WalkStreamDictationSession = class {
 		}
 	}
 	_stopMicOnly() {
+		if (this.sourceNode) {
+			try {
+				this.sourceNode.disconnect();
+			} catch {}
+			this.sourceNode = null;
+		}
 		if (this.workletNode) {
 			try {
 				this.workletNode.port.onmessage = null;
@@ -5143,12 +5204,22 @@ var WalkStreamDictationSession = class {
 			} catch {}
 			this.scriptNode = null;
 		}
-		if (this.inputCtx) {
+		if (this.muteGain) {
 			try {
-				this.inputCtx.onstatechange = null;
-				this.inputCtx.close();
+				this.muteGain.disconnect();
 			} catch {}
+			this.muteGain = null;
+		}
+		if (this.inputCtx) {
+			const ctx = this.inputCtx;
+			const isShared = this.usingSharedCtx;
 			this.inputCtx = null;
+			this.usingSharedCtx = false;
+			try {
+				ctx.onstatechange = null;
+				if (isShared && ctx.state !== "closed") ctx.suspend().catch(() => {});
+				else if (ctx.state !== "closed") ctx.close().catch(() => {});
+			} catch {}
 		}
 		if (this.micStream) {
 			for (const t of this.micStream.getTracks()) try {
@@ -5184,13 +5255,23 @@ var WalkStreamDictationSession = class {
 		if (!navigator?.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
 		this.active = true;
 		this.startedAt = Date.now();
+		this.micOpenedAt = 0;
+		this.firstFrameAt = 0;
+		this.wsReadyAt = 0;
+		this.firstPartialAt = 0;
+		this.micReadyFired = false;
+		this.cumulativeMode = false;
 		this.committedParts = [];
 		this.livePartial = "";
 		this.sttDoneFullText = "";
 		this.lastError = "";
 		this.preReadyQueue = [];
+		this.preBufferedPeak = 0;
 		this.sentAudioFrames = 0;
 		setWalkStreamAudioActive(true);
+		const warmCtx = acquireWarmDictationContext();
+		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
+		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
 		const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
 		const tok = encodeURIComponent(String(this.opts.authToken || "").trim());
 		const wsUrl = `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
@@ -5225,6 +5306,8 @@ var WalkStreamDictationSession = class {
 				if (!msg || typeof msg !== "object") return;
 				if (msg.type === "ready") {
 					this.ready = true;
+					this.cumulativeMode = Boolean(msg.cumulative);
+					this.wsReadyAt = Date.now();
 					this._flushPreReady();
 					if (!settled) {
 						settled = true;
@@ -5244,8 +5327,11 @@ var WalkStreamDictationSession = class {
 				if (msg.type === "transcript_final") {
 					const t = String(msg.text || "").trim();
 					if (t) {
-						if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
-						this.livePartial = "";
+						if (this.cumulativeMode) this.livePartial = t;
+						else {
+							if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
+							this.livePartial = "";
+						}
 						this._emitLive();
 					}
 					if (this.stopped && this.finishResolver) {
@@ -5321,10 +5407,11 @@ var WalkStreamDictationSession = class {
 		}
 		const stream = await navigator.mediaDevices.getUserMedia({ audio: {
 			channelCount: 1,
-			echoCancellation: true,
+			echoCancellation: false,
 			noiseSuppression: true,
 			autoGainControl: true
 		} });
+		this.micOpenedAt = Date.now();
 		if (this.cancelled || this.stopped) {
 			stream.getTracks().forEach((t) => {
 				try {
@@ -5335,19 +5422,42 @@ var WalkStreamDictationSession = class {
 			return;
 		}
 		this.micStream = stream;
-		const Ctor = window.AudioContext || window.webkitAudioContext;
-		if (!Ctor) {
+		await resumeWarmP;
+		let workletLoaded = await workletReadyP;
+		if (this.cancelled || this.stopped) {
 			this._teardownAll();
-			throw new Error("浏览器不支持 Web Audio");
+			return;
 		}
-		const ctx = new Ctor();
-		this.inputCtx = ctx;
+		let ctx = warmCtx;
+		let isShared = Boolean(ctx);
+		const ctxState = ctx ? String(ctx.state || "") : "";
+		if (!ctx || ctxState === "closed" || ctxState === "interrupted") {
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (!Ctor) {
+				this._teardownAll();
+				throw new Error("浏览器不支持 Web Audio");
+			}
+			ctx = new Ctor();
+			sharedDictationCtx = ctx;
+			isShared = true;
+			workletLoaded = await ensureDictationWorkletLoaded(ctx);
+		}
 		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+		if (this.cancelled || this.stopped) {
+			this._teardownAll();
+			return;
+		}
+		this.inputCtx = ctx;
+		this.usingSharedCtx = isShared;
 		const source = ctx.createMediaStreamSource(stream);
 		const muteGain = ctx.createGain();
 		muteGain.gain.value = 0;
+		this.sourceNode = source;
+		this.muteGain = muteGain;
 		const pushFrame = (buf, level) => {
 			if (!this.active || this.cancelled) return;
+			if (!this.firstFrameAt) this.firstFrameAt = Date.now();
+			this._markMicReady();
 			this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
 			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
 				if (this.preReadyQueue.length > 0) this._flushPreReady();
@@ -5355,19 +5465,16 @@ var WalkStreamDictationSession = class {
 				this.sentAudioFrames += 1;
 			} else {
 				this.preReadyQueue.push(buf);
-				if (this.preReadyQueue.length > MAX_PRE_READY_PCM_FRAMES) this.preReadyQueue.shift();
+				if (this.preReadyQueue.length > this.preBufferedPeak) this.preBufferedPeak = this.preReadyQueue.length;
+				if (this.preReadyQueue.length > MAX_DICTATION_PRE_READY_FRAMES) this.preReadyQueue.shift();
 			}
 		};
-		if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
-			await ctx.audioWorklet.addModule(getWorkletBlobUrl());
-			if (this.cancelled || this.stopped) {
-				this._teardownAll();
-				return;
-			}
+		if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
 			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
 			this.workletNode = node;
 			node.port.onmessage = (ev) => {
 				const payload = ev.data;
+				if (payload?.micReady) this._markMicReady();
 				if (payload?.pcm16 instanceof ArrayBuffer) pushFrame(payload.pcm16, Number(payload.level) || 0);
 			};
 			source.connect(node);
@@ -5433,7 +5540,7 @@ var WalkStreamDictationSession = class {
 			const hardTimer = setTimeout(() => {
 				this.finishResolver = null;
 				resolve();
-			}, 1200);
+			}, 2400);
 			this.finishResolver = () => {
 				clearTimeout(hardTimer);
 				resolve();
@@ -5447,8 +5554,15 @@ var WalkStreamDictationSession = class {
 			}
 		});
 		const composed = this._composeText();
-		const finalText = (this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
+		const finalText = (this.cumulativeMode ? this.sttDoneFullText || composed : this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
 		const err = this.lastError;
+		const micMs = this.micOpenedAt > 0 ? Math.max(0, this.micOpenedAt - this.startedAt) : -1;
+		const firstFrameMs = this.firstFrameAt > 0 ? Math.max(0, this.firstFrameAt - this.startedAt) : -1;
+		const wsMs = this.wsReadyAt > 0 ? Math.max(0, this.wsReadyAt - this.startedAt) : -1;
+		const firstPartialMs = this.firstPartialAt > 0 ? Math.max(0, this.firstPartialAt - this.startedAt) : -1;
+		try {
+			this.opts.onDiag?.("dictation_metrics", `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`);
+		} catch {}
 		this._teardownAll();
 		if (!finalText && err) return {
 			ok: false,
@@ -9589,10 +9703,11 @@ function VoiceCopilotSheets() {
 				if (st.provider === "gemini") return "Gemini";
 				return "云端";
 			},
-			createSession: ({ onLevel, onPartial } = {}) => {
+			createSession: ({ onLevel, onMicReady, onPartial } = {}) => {
 				const stageOverride = resolveChatSttStageOverride();
 				if (Boolean(stageOverride && isChatSttStreamingModel(stageOverride) && (typeof document === "undefined" || document.visibilityState !== "hidden")) && stageOverride) {
 					const cfg = configRef.current;
+					const needsNativeKeepAliveRelease = isNativeIosShell() && Boolean(walkOpenRef.current || lastKeepAliveSigRef.current);
 					const restoreAmbientAndKeepAlive = () => {
 						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
 						if (walkOpenRef.current && walkPhaseRef.current === "idle" && isNativeIosShell()) {
@@ -9609,13 +9724,15 @@ function VoiceCopilotSheets() {
 						authToken: getVoiceAuthToken(),
 						profileId: cfg?.activeProfile?.id || "",
 						sttOverride: stageOverride,
-						beforeMicStart: isNativeIosShell() ? async () => {
+						beforeMicStart: needsNativeKeepAliveRelease ? async () => {
 							if (keepAlivePromiseRef.current) await keepAlivePromiseRef.current.catch(() => {});
 							lastKeepAliveSigRef.current = "";
 							await setWalkBackgroundKeepAlive(false, false, false, "manual").catch(() => {});
 						} : void 0,
 						onLevel,
-						onPartial
+						onMicReady,
+						onPartial,
+						onDiag: (ev, detail) => postNativeVoiceDiag(ev, detail)
 					});
 					return {
 						isStreaming: true,
@@ -9643,6 +9760,7 @@ function VoiceCopilotSheets() {
 					start: async () => {
 						if (!stageOverride) throw new Error("未配置云端语音听写");
 						if (cancelled || stopped) return;
+						const t0 = Date.now();
 						setWalkAudioSessionMode("play-and-record");
 						started = true;
 						await rec.start({
@@ -9650,6 +9768,9 @@ function VoiceCopilotSheets() {
 							maxDurationMs: 6e4,
 							onLevel
 						});
+						if (!cancelled && !stopped) try {
+							onMicReady?.({ micMs: Math.max(0, Date.now() - t0) });
+						} catch {}
 					},
 					cancel: () => {
 						cancelled = true;
@@ -9746,14 +9867,23 @@ function VoiceCopilotSheets() {
 				chatDictBaseDraft = String(input.value || "");
 				chatDictBtnId = btnId;
 				btn?.classList.add("recording");
-				const sess = window.__dshVoiceByokStt.createSession({ onPartial: (liveText) => {
-					if (chatDictStreamSess !== sess) return;
-					const sep = chatDictBaseDraft && !/\s$/.test(chatDictBaseDraft) ? " " : "";
-					input.value = `${chatDictBaseDraft}${sep}${liveText}`;
-					onComposerInputFn();
-				} });
+				const sess = window.__dshVoiceByokStt.createSession({
+					onMicReady: () => {
+						if (chatDictStreamSess !== sess) return;
+						try {
+							navigator?.vibrate?.(10);
+						} catch {}
+						showToastFn("⚡ 请说话 · 实时出字中（再点结束）");
+					},
+					onPartial: (liveText) => {
+						if (chatDictStreamSess !== sess) return;
+						const sep = chatDictBaseDraft && !/\s$/.test(chatDictBaseDraft) ? " " : "";
+						input.value = `${chatDictBaseDraft}${sep}${liveText}`;
+						onComposerInputFn();
+					}
+				});
 				chatDictStreamSess = sess;
-				showToastFn("⚡ 实时流式听写中…边说边出字，再点结束");
+				showToastFn("⏳ 正在打开麦克风…");
 				sess.start().catch((err) => {
 					if (chatDictStreamSess !== sess) return;
 					btn?.classList.remove("recording");
@@ -15306,6 +15436,7 @@ var dictationSettleTimer = null;
 var activeByokHoldSession = null;
 var byokHoldMode = false;
 var byokHoldIsStreaming = false;
+var byokHoldMicReady = false;
 var byokHoldProviderLabel = "云端";
 var CJK_CHAR_RE = /[\u4e00-\u9fa5]/;
 var PUNCT_OR_SPACE_RE = /[，。！？、；：,.!?;:\s…~～—\-()（）[\]【】"'“”‘’]/;
@@ -15632,7 +15763,7 @@ function updateWechatOverlayUI() {
 					trEl.textContent = liveText;
 					trEl.classList.remove("is-placeholder");
 				} else if (byokHoldMode) {
-					trEl.textContent = holdStopping ? byokHoldIsStreaming ? `⚡ ${byokHoldProviderLabel}正在收尾…` : `👂 ${byokHoldProviderLabel}正在精准转写…` : holdZone === "cancel" ? "松开手指，取消录音" : byokHoldIsStreaming ? `⚡ ${byokHoldProviderLabel}实时听写中…` : `🎙️ ${byokHoldProviderLabel}录音中…松手转写`;
+					trEl.textContent = holdStopping ? byokHoldIsStreaming ? `⚡ ${byokHoldProviderLabel}正在收尾…` : `👂 ${byokHoldProviderLabel}正在精准转写…` : holdZone === "cancel" ? "松开手指，取消录音" : byokHoldIsStreaming ? byokHoldMicReady ? `⚡ 请说话 · ${byokHoldProviderLabel}实时听写中…` : "⏳ 正在打开麦克风…" : byokHoldMicReady ? `🎙️ ${byokHoldProviderLabel}录音中…松手转写` : "⏳ 正在打开麦克风…";
 					trEl.classList.add("is-placeholder");
 				} else {
 					trEl.textContent = "正在听你说话…";
@@ -15792,6 +15923,7 @@ function stopVoiceInput() {
 	activeByokHoldSession = null;
 	byokHoldMode = false;
 	byokHoldIsStreaming = false;
+	byokHoldMicReady = false;
 	if (byokSess) try {
 		byokSess.cancel();
 	} catch {}
@@ -15941,14 +16073,26 @@ function startHoldVoice(startX, startY, deps) {
 	if (useByokHold) {
 		byokHoldMode = true;
 		byokHoldIsStreaming = Boolean(typeof byokStt.isStreaming === "function" && byokStt.isStreaming());
+		byokHoldMicReady = false;
 		byokHoldProviderLabel = (typeof byokStt.getProviderLabel === "function" ? byokStt.getProviderLabel() : "") || "云端";
-		const session = byokStt.createSession({ onPartial: (liveText) => {
-			if (activeByokHoldSession !== session || !holdActive) return;
-			const cleanLive = String(liveText || "").trim();
-			if (!cleanLive) return;
-			holdSpokenText = cleanLive;
-			updateWechatOverlayUI();
-		} });
+		const session = byokStt.createSession({
+			onMicReady: () => {
+				if (activeByokHoldSession !== session || !holdActive) return;
+				byokHoldMicReady = true;
+				try {
+					if (nav && typeof nav.vibrate === "function") nav.vibrate(10);
+				} catch {}
+				updateWechatOverlayUI();
+			},
+			onPartial: (liveText) => {
+				if (activeByokHoldSession !== session || !holdActive) return;
+				byokHoldMicReady = true;
+				const cleanLive = String(liveText || "").trim();
+				if (!cleanLive) return;
+				holdSpokenText = cleanLive;
+				updateWechatOverlayUI();
+			}
+		});
 		if (typeof session?.isStreaming === "boolean") byokHoldIsStreaming = session.isStreaming;
 		activeByokHoldSession = session;
 		attachHoldWindowListeners();
@@ -15966,6 +16110,7 @@ function startHoldVoice(startX, startY, deps) {
 	}
 	byokHoldMode = false;
 	byokHoldIsStreaming = false;
+	byokHoldMicReady = false;
 	attachHoldWindowListeners();
 	updateWechatOverlayUI();
 	const resolvedLang = resolveSpeechLang();
@@ -16168,6 +16313,7 @@ function endHoldVoice(deps) {
 			holdStopping = false;
 			byokHoldMode = false;
 			byokHoldIsStreaming = false;
+			byokHoldMicReady = false;
 			holdFinalized = true;
 			activeHoldDeps = null;
 			updateWechatOverlayUI();
@@ -16202,6 +16348,8 @@ function endHoldVoice(deps) {
 			if (holdFinalized) return;
 			holdStopping = false;
 			byokHoldMode = false;
+			byokHoldIsStreaming = false;
+			byokHoldMicReady = false;
 			holdFinalized = true;
 			activeHoldDeps = null;
 			updateWechatOverlayUI();
@@ -18962,27 +19110,33 @@ function createTriageDeckController(deps) {
 			}
 			const baseText = String(draft.customText || "").trim();
 			const isStream = Boolean(typeof byokStt.isStreaming === "function" && byokStt.isStreaming());
-			const session = byokStt.createSession({ onPartial: (liveText) => {
-				if (byokSpeechSession !== session) return;
-				const cleanLive = String(liveText || "").trim();
-				if (!cleanLive) return;
-				const combined = baseText ? `${baseText} ${cleanLive}` : cleanLive;
-				draft.customText = combined;
-				const ta = document.getElementById("triageCustomTextarea");
-				if (ta) {
-					ta.value = combined;
-					ta.scrollTop = ta.scrollHeight;
-				}
-				syncActionButtons();
-			} });
 			const providerLbl = (typeof byokStt.getProviderLabel === "function" ? byokStt.getProviderLabel() : "") || "云端";
+			const session = byokStt.createSession({
+				onMicReady: () => {
+					if (byokSpeechSession !== session) return;
+					deps.showToast?.(isStream ? isEn() ? `⚡ Speak now (${providerLbl} live)…` : `⚡ 请说话 · ${providerLbl}实时听写中…` : isEn() ? `🎙️ Speak now (${providerLbl})… release to transcribe` : `🎙️ 请说话 · ${providerLbl}录音中…松手转文字`);
+				},
+				onPartial: (liveText) => {
+					if (byokSpeechSession !== session) return;
+					const cleanLive = String(liveText || "").trim();
+					if (!cleanLive) return;
+					const combined = baseText ? `${baseText} ${cleanLive}` : cleanLive;
+					draft.customText = combined;
+					const ta = document.getElementById("triageCustomTextarea");
+					if (ta) {
+						ta.value = combined;
+						ta.scrollTop = ta.scrollHeight;
+					}
+					syncActionButtons();
+				}
+			});
 			byokSpeechSession = session;
 			byokSpeechMeta = {
 				draft,
 				baseText,
 				providerLbl
 			};
-			deps.showToast?.(isStream ? isEn() ? `⚡ Live streaming (${providerLbl})… speak now` : `⚡ ${providerLbl}实时听写中…边说边出字` : isEn() ? `🎙️ Recording (${providerLbl})… release to transcribe` : `🎙️ ${providerLbl}录音中…松手转文字`);
+			deps.showToast?.(isEn() ? "⏳ Opening microphone…" : "⏳ 正在打开麦克风…");
 			session.start().catch((err) => {
 				if (byokSpeechSession !== session) return;
 				byokSpeechSession = null;

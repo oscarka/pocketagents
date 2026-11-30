@@ -396,10 +396,11 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
 // ── 3. Route B Streaming ASR Adapters ─────────────────────────────────────────
 
 class VolcengineSaucAdapter {
-  constructor({ cred, model, hotwords = [], connectWs = connectWebSocket, callbacks = {} }) {
+  constructor({ cred, model, hotwords = [], cumulativeFull = false, connectWs = connectWebSocket, callbacks = {} }) {
     this.cred = cred
     this.model = model || cred?.resourceId || 'volc.seedasr.sauc.duration'
     this.hotwords = hotwords
+    this.cumulativeFull = Boolean(cumulativeFull)
     this.connectWs = connectWs
     this.cb = callbacks
     this.ws = null
@@ -440,19 +441,33 @@ class VolcengineSaucAdapter {
       .slice(0, 15) // Volcengine SAUC caps corpus.context at 100 tokens
       .map(word => ({ word }))
 
+    const reqOptions = this.cumulativeFull
+      ? {
+          model_name: 'bigmodel',
+          enable_nonstream: true,
+          enable_itn: true,
+          enable_punc: true,
+          enable_ddc: true,
+          show_utterances: true,
+          result_type: 'full',
+        }
+      : {
+          model_name: 'bigmodel',
+          enable_nonstream: true,
+          enable_itn: true,
+          enable_punc: true,
+          enable_ddc: true,
+          show_utterances: true,
+          end_window_size: 700,
+          force_to_speech_time: 1000,
+          result_type: 'single',
+        }
+
     const fullReq = buildVolcSaucFullRequest({
       user: { uid: 'pocketagents-stream' },
       audio: { format: 'pcm', codec: 'raw', rate: 16000, bits: 16, channel: 1 },
       request: {
-        model_name: 'bigmodel',
-        enable_nonstream: true,
-        enable_itn: true,
-        enable_punc: true,
-        enable_ddc: true,
-        show_utterances: true,
-        end_window_size: 700,
-        force_to_speech_time: 1000,
-        result_type: 'single',
+        ...reqOptions,
         ...(formattedHotwords.length > 0
           ? { corpus: { context: JSON.stringify({ hotwords: formattedHotwords }) } }
           : {}),
@@ -463,11 +478,32 @@ class VolcengineSaucAdapter {
 
   _handleResultPayload(payload, isLastFrame = false) {
     if (!payload || typeof payload !== 'object') {
-      if (isLastFrame) this.cb.onFinished?.('')
+      if (isLastFrame) this.cb.onFinished?.(this.cumulativeFull ? this.lastPartial : '')
       return
     }
     const result = payload.result || payload
     const utterances = Array.isArray(result?.utterances) ? result.utterances : []
+
+    // For dictation (`mode: 'stt_only'`), `result_type: 'full'` always returns the complete
+    // cumulative transcript from the very first syllable, preventing Sentence 1 drops across pauses.
+    if (this.cumulativeFull) {
+      const directText = String(result?.text || '').trim()
+      const joinedUtterances = utterances
+        .map(u => String(u?.text || '').trim())
+        .filter(Boolean)
+        .join('')
+      const fullText = directText || joinedUtterances
+      if (fullText && fullText !== this.lastPartial) {
+        if (!this.lastPartial) this.cb.onSpeechStarted?.()
+        this.lastPartial = fullText
+        this.cb.onPartial?.(fullText)
+      }
+      if (isLastFrame) {
+        this.cb.onSpeechStopped?.()
+        this.cb.onFinished?.(fullText || this.lastPartial || '')
+      }
+      return
+    }
     if (utterances.length > 0) {
       let liveTail = ''
       for (let i = 0; i < utterances.length; i += 1) {
@@ -1588,6 +1624,11 @@ export class VoiceStreamGateway {
       lastSpeakingEndedAt: 0,
       estimatedAudioEndAt: 0,
       bargeInAt: 0,
+      sttRxFrames: 0,
+      sttPartials: 0,
+      sttFirstAudioAt: 0,
+      sttFirstPartialAt: 0,
+      sttDoneLogged: false,
       activeTurnPromise: Promise.resolve(),
       lastActivityAt: this.now(),
       closed: false,
@@ -1608,6 +1649,15 @@ export class VoiceStreamGateway {
 
     const cleanup = () => {
       if (session.closed) return
+      if (session.plan?.mode === 'stt_only' && !session.sttDoneLogged) {
+        session.sttDoneLogged = true
+        const firstPartialMs = (session.sttFirstAudioAt > 0 && session.sttFirstPartialAt > 0)
+          ? Math.max(0, session.sttFirstPartialAt - session.sttFirstAudioAt)
+          : -1
+        this.logger?.info?.(
+          `[voice-stream] stt_only_close sid=${session.id} rxFrames=${session.sttRxFrames} partials=${session.sttPartials} firstPartialMs=${firstPartialMs}`,
+        )
+      }
       session.closed = true
       clearInterval(heartbeat)
       try { session.adapter?.close?.() } catch { }
@@ -1927,6 +1977,12 @@ export class VoiceStreamGateway {
           },
           onPartial: text => {
             session.lastActivityAt = this.now()
+            if (plan.mode === 'stt_only') {
+              session.sttPartials += 1
+              if (!session.sttFirstPartialAt) session.sttFirstPartialAt = this.now()
+              sendClient({ type: 'transcript_partial', text, epoch: session.epoch })
+              return
+            }
             const speakingNow = isAiSpeakingNow()
             if (speakingNow || session.isThinking) {
               const verdict = evaluateStreamingBargeIn(text, session.lastSpokenReply, {
@@ -1994,7 +2050,15 @@ export class VoiceStreamGateway {
           },
           onFinished: fullText => {
             if (plan.mode === 'stt_only') {
-              sendClient({ type: 'stt_done', text: String(fullText || '').trim(), epoch: session.epoch })
+              const cleanFinal = String(fullText || '').trim()
+              session.sttDoneLogged = true
+              const firstPartialMs = (session.sttFirstAudioAt > 0 && session.sttFirstPartialAt > 0)
+                ? Math.max(0, session.sttFirstPartialAt - session.sttFirstAudioAt)
+                : -1
+              this.logger?.info?.(
+                `[voice-stream] stt_only_done sid=${session.id} rxFrames=${session.sttRxFrames} partials=${session.sttPartials} firstPartialMs=${firstPartialMs} finalLen=${cleanFinal.length}`,
+              )
+              sendClient({ type: 'stt_done', text: cleanFinal, epoch: session.epoch })
             }
           },
           onError: err => {
@@ -2007,12 +2071,19 @@ export class VoiceStreamGateway {
           },
         }
 
+        session.sttRxFrames = 0
+        session.sttPartials = 0
+        session.sttFirstAudioAt = 0
+        session.sttFirstPartialAt = 0
+        session.sttDoneLogged = false
+
         let adapter = null
         if (plan.adapter === 'volcengine_sauc') {
           adapter = new VolcengineSaucAdapter({
             cred: plan.cred,
             model: plan.model,
             hotwords: ctx.hotwords,
+            cumulativeFull: plan.mode === 'stt_only',
             connectWs: this.connectWs,
             callbacks: asrCallbacks,
           })
@@ -2051,8 +2122,9 @@ export class VoiceStreamGateway {
       }
 
       const connectMs = Math.max(0, this.now() - connectStartedAt)
+      const isCumulative = Boolean(plan.mode === 'stt_only' && plan.adapter === 'volcengine_sauc')
       this.logger?.info?.(
-        `[voice-stream] ready sid=${session.id} mode=${plan.mode} adapter=${plan.adapter} model=${plan.model} connectMs=${connectMs}`,
+        `[voice-stream] ready sid=${session.id} mode=${plan.mode} adapter=${plan.adapter} model=${plan.model} cumulative=${isCumulative ? 1 : 0} connectMs=${connectMs}`,
       )
       sendClient({
         type: 'ready',
@@ -2061,6 +2133,7 @@ export class VoiceStreamGateway {
         providerLabel: plan.providerLabel,
         model: plan.model,
         voice: plan.voice || '',
+        cumulative: isCumulative,
         sampleRateIn: 16000,
         sampleRateOut: 24000,
         connectMs,
@@ -2071,6 +2144,10 @@ export class VoiceStreamGateway {
     clientWs.on('message', (data, isBinary) => {
       session.lastActivityAt = this.now()
       if (isBinary) {
+        if (session.plan?.mode === 'stt_only') {
+          session.sttRxFrames += 1
+          if (!session.sttFirstAudioAt) session.sttFirstAudioAt = this.now()
+        }
         if (session.adapter?.pushPcm16) {
           session.adapter.pushPcm16(data)
         }
@@ -2094,6 +2171,10 @@ export class VoiceStreamGateway {
       }
       if (msg.type === 'audio' && msg.pcmBase64 && session.adapter?.pushPcm16) {
         try {
+          if (session.plan?.mode === 'stt_only') {
+            session.sttRxFrames += 1
+            if (!session.sttFirstAudioAt) session.sttFirstAudioAt = this.now()
+          }
           session.adapter.pushPcm16(Buffer.from(String(msg.pcmBase64), 'base64'))
         } catch { }
         return

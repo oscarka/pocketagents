@@ -852,9 +852,11 @@ export function VoiceCopilotSheets() {
       },
       createSession: ({
         onLevel,
+        onMicReady,
         onPartial,
       }: {
         onLevel?: (lvl: number) => void;
+        onMicReady?: (info: { micMs: number }) => void;
         onPartial?: (text: string) => void;
       } = {}) => {
         const stageOverride = resolveChatSttStageOverride();
@@ -866,6 +868,8 @@ export function VoiceCopilotSheets() {
 
         if (useStreaming && stageOverride) {
           const cfg = configRef.current;
+          const needsNativeKeepAliveRelease = isNativeIosShell()
+            && Boolean(walkOpenRef.current || lastKeepAliveSigRef.current);
           const restoreAmbientAndKeepAlive = () => {
             if (configRef.current?.prefs?.duckMusicMode !== false) {
               setWalkAudioSessionMode('ambient');
@@ -891,7 +895,10 @@ export function VoiceCopilotSheets() {
             authToken: getVoiceAuthToken(),
             profileId: cfg?.activeProfile?.id || '',
             sttOverride: stageOverride,
-            beforeMicStart: isNativeIosShell()
+            // Only tear down native Swift keep-alive when Walk Mode keep-alive is actually active;
+            // calling `setWalkBackgroundKeepAlive(false)` unconditionally executes `AVAudioSession.setActive(false)`
+            // right before `getUserMedia()`, forcing iOS to cold-boot the mic and swallow Sentence 1!
+            beforeMicStart: needsNativeKeepAliveRelease
               ? async () => {
                   if (keepAlivePromiseRef.current) {
                     await keepAlivePromiseRef.current.catch(() => {});
@@ -901,7 +908,9 @@ export function VoiceCopilotSheets() {
                 }
               : undefined,
             onLevel,
+            onMicReady,
             onPartial,
+            onDiag: (ev, detail) => postNativeVoiceDiag(ev, detail),
           });
           return {
             isStreaming: true,
@@ -930,9 +939,13 @@ export function VoiceCopilotSheets() {
           start: async () => {
             if (!stageOverride) throw new Error('未配置云端语音听写');
             if (cancelled || stopped) return;
+            const t0 = Date.now();
             setWalkAudioSessionMode('play-and-record');
             started = true;
             await rec.start({ autoVad: false, maxDurationMs: 60000, onLevel });
+            if (!cancelled && !stopped) {
+              try { onMicReady?.({ micMs: Math.max(0, Date.now() - t0) }); } catch {}
+            }
           },
           cancel: () => {
             cancelled = true;
@@ -1046,6 +1059,11 @@ export function VoiceCopilotSheets() {
         chatDictBtnId = btnId;
         btn?.classList.add('recording');
         const sess = (window as any).__dshVoiceByokStt.createSession({
+          onMicReady: () => {
+            if (chatDictStreamSess !== sess) return;
+            try { navigator?.vibrate?.(10); } catch {}
+            showToastFn('⚡ 请说话 · 实时出字中（再点结束）');
+          },
           onPartial: (liveText: string) => {
             if (chatDictStreamSess !== sess) return;
             const sep = chatDictBaseDraft && !/\s$/.test(chatDictBaseDraft) ? ' ' : '';
@@ -1054,7 +1072,7 @@ export function VoiceCopilotSheets() {
           },
         });
         chatDictStreamSess = sess;
-        showToastFn('⚡ 实时流式听写中…边说边出字，再点结束');
+        showToastFn('⏳ 正在打开麦克风…');
         void sess.start().catch((err: any) => {
           if (chatDictStreamSess !== sess) return;
           btn?.classList.remove('recording');

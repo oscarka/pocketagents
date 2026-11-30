@@ -45,6 +45,7 @@ let dictationSettleTimer: any = null;
 let activeByokHoldSession: any = null;
 let byokHoldMode = false;
 let byokHoldIsStreaming = false;
+let byokHoldMicReady = false;
 let byokHoldProviderLabel = '云端';
 
 const CJK_CHAR_RE = /[\u4e00-\u9fa5]/;
@@ -531,8 +532,8 @@ function updateWechatOverlayUI(): void {
             : holdZone === 'cancel'
               ? '松开手指，取消录音'
               : byokHoldIsStreaming
-                ? `⚡ ${byokHoldProviderLabel}实时听写中…`
-                : `🎙️ ${byokHoldProviderLabel}录音中…松手转写`;
+                ? (byokHoldMicReady ? `⚡ 请说话 · ${byokHoldProviderLabel}实时听写中…` : '⏳ 正在打开麦克风…')
+                : (byokHoldMicReady ? `🎙️ ${byokHoldProviderLabel}录音中…松手转写` : '⏳ 正在打开麦克风…');
           trEl.classList.add('is-placeholder');
         } else {
           trEl.textContent = '正在听你说话…';
@@ -765,6 +766,7 @@ export function stopVoiceInput(): void {
   activeByokHoldSession = null;
   byokHoldMode = false;
   byokHoldIsStreaming = false;
+  byokHoldMicReady = false;
   if (byokSess) {
     try { byokSess.cancel(); } catch { }
   }
@@ -967,11 +969,23 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
   if (useByokHold) {
     byokHoldMode = true;
     byokHoldIsStreaming = Boolean(typeof byokStt.isStreaming === 'function' && byokStt.isStreaming());
+    byokHoldMicReady = false;
     byokHoldProviderLabel =
       (typeof byokStt.getProviderLabel === 'function' ? byokStt.getProviderLabel() : '') || '云端';
     const session = byokStt.createSession({
+      onMicReady: () => {
+        if (activeByokHoldSession !== session || !holdActive) return;
+        byokHoldMicReady = true;
+        try {
+          if (nav && typeof nav.vibrate === 'function') {
+            nav.vibrate(10);
+          }
+        } catch { }
+        updateWechatOverlayUI();
+      },
       onPartial: (liveText: string) => {
         if (activeByokHoldSession !== session || !holdActive) return;
+        byokHoldMicReady = true;
         const cleanLive = String(liveText || '').trim();
         if (!cleanLive) return;
         holdSpokenText = cleanLive;
@@ -1000,6 +1014,7 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
 
   byokHoldMode = false;
   byokHoldIsStreaming = false;
+  byokHoldMicReady = false;
   attachHoldWindowListeners();
   updateWechatOverlayUI();
 
@@ -1280,6 +1295,7 @@ export function endHoldVoice(deps?: VoiceControllerDeps): void {
         holdStopping = false;
         byokHoldMode = false;
         byokHoldIsStreaming = false;
+        byokHoldMicReady = false;
         holdFinalized = true;
         activeHoldDeps = null;
         updateWechatOverlayUI();
@@ -1323,6 +1339,8 @@ export function endHoldVoice(deps?: VoiceControllerDeps): void {
         if (holdFinalized) return;
         holdStopping = false;
         byokHoldMode = false;
+        byokHoldIsStreaming = false;
+        byokHoldMicReady = false;
         holdFinalized = true;
         activeHoldDeps = null;
         updateWechatOverlayUI();

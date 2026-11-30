@@ -16,11 +16,16 @@ class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
     this.cursor = 0;
     this.output = [];
     this.ratio = sampleRate / 16000;
+    this.notifiedReady = false;
   }
 
   process(inputs) {
     const channel = inputs[0]?.[0];
     if (!channel || channel.length === 0) return true;
+    if (!this.notifiedReady) {
+      this.notifiedReady = true;
+      this.port.postMessage({ micReady: true });
+    }
     for (let i = 0; i < channel.length; i += 1) {
       this.pending.push(channel[i]);
     }
@@ -77,6 +82,42 @@ function getWorkletBlobUrl(): string {
 }
 
 const MAX_PRE_READY_PCM_FRAMES = 30; // ~3.0 seconds @ 100ms per frame
+const MAX_DICTATION_PRE_READY_FRAMES = 80; // ~8.0 seconds @ 100ms per frame so Sentence 1 is never dropped on slow connects
+
+// Reusable warm AudioContext + compiled AudioWorklet for Chat/Triage dictation so iOS WKWebView
+// avoids ~250-400ms repeated `addModule()` compilation and unlocks inside the original user gesture.
+let sharedDictationCtx: AudioContext | null = null;
+const sharedDictationWorkletMap = new WeakMap<AudioContext, Promise<boolean>>();
+
+function acquireWarmDictationContext(): AudioContext | null {
+  const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+  if (!Ctor) return null;
+  const st = sharedDictationCtx ? String(sharedDictationCtx.state || '') : '';
+  if (!sharedDictationCtx || st === 'closed' || st === 'interrupted') {
+    if (sharedDictationCtx && st !== 'closed') {
+      try { void sharedDictationCtx.close(); } catch {}
+    }
+    sharedDictationCtx = new Ctor();
+  }
+  return sharedDictationCtx;
+}
+
+function ensureDictationWorkletLoaded(ctx: AudioContext): Promise<boolean> {
+  if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+    return Promise.resolve(false);
+  }
+  const existing = sharedDictationWorkletMap.get(ctx);
+  if (existing) return existing;
+  const p = ctx.audioWorklet
+    .addModule(getWorkletBlobUrl())
+    .then(() => true)
+    .catch(() => {
+      sharedDictationWorkletMap.delete(ctx);
+      return false;
+    });
+  sharedDictationWorkletMap.set(ctx, p);
+  return p;
+}
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const clean = String(b64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
@@ -1008,29 +1049,37 @@ export interface StreamDictationOptions {
   sttOverride?: { provider: string; credId?: string; model?: string; resourceId?: string; language?: string } | null;
   beforeMicStart?: () => Promise<void>;
   onLevel?: (level: number) => void;
+  onMicReady?: (info: { micMs: number }) => void;
   onPartial?: (fullText: string) => void;
   onError?: (err: string) => void;
+  onDiag?: (event: string, detail: string) => void;
 }
 
 /**
  * Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
- * Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture, buffers early
- * PCM frames while connecting, streams live words into `onPartial` as you speak, and flushes
- * the final punctuated sentence cleanly when you release your finger.
+ * Opens `/api/voice/stream` with `mode: 'stt_only'` in parallel with mic capture and warm
+ * AudioWorklet preparation, buffers early PCM frames while connecting (up to 8s), streams live
+ * cumulative words into `onPartial` as you speak, and flushes the final punctuated sentence cleanly.
  */
 export class WalkStreamDictationSession {
   private opts: StreamDictationOptions;
   private ws: WebSocket | null = null;
   private micStream: MediaStream | null = null;
   private inputCtx: AudioContext | null = null;
+  private usingSharedCtx = false;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private muteGain: GainNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
   private active = false;
   private cancelled = false;
   private stopped = false;
   private ready = false;
+  private cumulativeMode = false;
+  private micReadyFired = false;
   private readyPromise: Promise<void> | null = null;
   private preReadyQueue: ArrayBuffer[] = [];
+  private preBufferedPeak = 0;
   private sentAudioFrames = 0;
   private committedParts: string[] = [];
   private livePartial = '';
@@ -1039,12 +1088,30 @@ export class WalkStreamDictationSession {
   private finishResolver: (() => void) | null = null;
   private finishSettleTimer: any = null;
   private startedAt = 0;
+  private micOpenedAt = 0;
+  private firstFrameAt = 0;
+  private wsReadyAt = 0;
+  private firstPartialAt = 0;
 
   constructor(opts: StreamDictationOptions) {
     this.opts = opts;
   }
 
+  private _markMicReady(): void {
+    if (this.micReadyFired || this.cancelled || !this.active) return;
+    this.micReadyFired = true;
+    const now = Date.now();
+    if (!this.firstFrameAt) this.firstFrameAt = now;
+    const micMs = Math.max(0, now - this.startedAt);
+    try {
+      this.opts.onMicReady?.({ micMs });
+    } catch {}
+  }
+
   private _composeText(): string {
+    if (this.cumulativeMode) {
+      return (this.livePartial || this.committedParts.join('')).trim();
+    }
     const joined = this.committedParts.join('').trim();
     const tail = this.livePartial.trim();
     if (!joined) return tail;
@@ -1057,7 +1124,10 @@ export class WalkStreamDictationSession {
   private _emitLive(): void {
     if (this.cancelled) return;
     const text = this._composeText();
-    if (text) this.opts.onPartial?.(text);
+    if (text) {
+      if (!this.firstPartialAt) this.firstPartialAt = Date.now();
+      this.opts.onPartial?.(text);
+    }
   }
 
   private _flushPreReady(): void {
@@ -1073,6 +1143,10 @@ export class WalkStreamDictationSession {
   }
 
   private _stopMicOnly(): void {
+    if (this.sourceNode) {
+      try { this.sourceNode.disconnect(); } catch {}
+      this.sourceNode = null;
+    }
     if (this.workletNode) {
       try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch {}
       this.workletNode = null;
@@ -1081,9 +1155,23 @@ export class WalkStreamDictationSession {
       try { this.scriptNode.onaudioprocess = null; this.scriptNode.disconnect(); } catch {}
       this.scriptNode = null;
     }
+    if (this.muteGain) {
+      try { this.muteGain.disconnect(); } catch {}
+      this.muteGain = null;
+    }
     if (this.inputCtx) {
-      try { this.inputCtx.onstatechange = null; void this.inputCtx.close(); } catch {}
+      const ctx = this.inputCtx;
+      const isShared = this.usingSharedCtx;
       this.inputCtx = null;
+      this.usingSharedCtx = false;
+      try {
+        ctx.onstatechange = null;
+        if (isShared && ctx.state !== 'closed') {
+          void ctx.suspend().catch(() => {});
+        } else if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => {});
+        }
+      } catch {}
     }
     if (this.micStream) {
       for (const t of this.micStream.getTracks()) {
@@ -1125,14 +1213,29 @@ export class WalkStreamDictationSession {
     }
     this.active = true;
     this.startedAt = Date.now();
+    this.micOpenedAt = 0;
+    this.firstFrameAt = 0;
+    this.wsReadyAt = 0;
+    this.firstPartialAt = 0;
+    this.micReadyFired = false;
+    this.cumulativeMode = false;
     this.committedParts = [];
     this.livePartial = '';
     this.sttDoneFullText = '';
     this.lastError = '';
     this.preReadyQueue = [];
+    this.preBufferedPeak = 0;
     this.sentAudioFrames = 0;
 
     setWalkStreamAudioActive(true);
+
+    // Branch 0 (synchronous inside user gesture): acquire/resume reusable AudioContext and compile
+    // AudioWorklet ONCE in parallel with WebSocket + getUserMedia so iOS never blocks on gesture unlock.
+    const warmCtx = acquireWarmDictationContext();
+    const resumeWarmP = warmCtx
+      ? (warmCtx.state === 'suspended' ? warmCtx.resume().catch(() => {}) : Promise.resolve())
+      : Promise.resolve();
+    const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tok = encodeURIComponent(String(this.opts.authToken || '').trim());
@@ -1170,6 +1273,8 @@ export class WalkStreamDictationSession {
 
         if (msg.type === 'ready') {
           this.ready = true;
+          this.cumulativeMode = Boolean(msg.cumulative);
+          this.wsReadyAt = Date.now();
           this._flushPreReady();
           if (!settled) {
             settled = true;
@@ -1189,9 +1294,13 @@ export class WalkStreamDictationSession {
         if (msg.type === 'transcript_final') {
           const t = String(msg.text || '').trim();
           if (t) {
-            const last = this.committedParts[this.committedParts.length - 1] || '';
-            if (t !== last) this.committedParts.push(t);
-            this.livePartial = '';
+            if (this.cumulativeMode) {
+              this.livePartial = t;
+            } else {
+              const last = this.committedParts[this.committedParts.length - 1] || '';
+              if (t !== last) this.committedParts.push(t);
+              this.livePartial = '';
+            }
             this._emitLive();
           }
           if (this.stopped && this.finishResolver) {
@@ -1262,7 +1371,8 @@ export class WalkStreamDictationSession {
     // Prevent unhandled rejection if WS fails while user cancels early
     this.readyPromise.catch(() => {});
 
-    // Branch B: release competing iOS AVAudioEngine -> open mic -> start PCM16 streaming in parallel!
+    // Branch B: only release competing Walk Mode keep-alive when actually active, then open mic
+    // with `echoCancellation: false` to bypass Apple iOS VPIO AEC cold-start & initial-speech muting!
     if (this.opts.beforeMicStart) {
       try { await this.opts.beforeMicStart(); } catch {}
     }
@@ -1274,11 +1384,12 @@ export class WalkStreamDictationSession {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: true,
+        echoCancellation: false,
         noiseSuppression: true,
         autoGainControl: true,
       },
     });
+    this.micOpenedAt = Date.now();
     if (this.cancelled || this.stopped) {
       stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
       this._teardownAll();
@@ -1286,22 +1397,47 @@ export class WalkStreamDictationSession {
     }
     this.micStream = stream;
 
-    const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
-    if (!Ctor) {
+    await resumeWarmP;
+    let workletLoaded = await workletReadyP;
+    if (this.cancelled || this.stopped) {
       this._teardownAll();
-      throw new Error('浏览器不支持 Web Audio');
+      return;
     }
-    const ctx: AudioContext = new Ctor();
-    this.inputCtx = ctx;
+
+    let ctx = warmCtx;
+    let isShared = Boolean(ctx);
+    const ctxState = ctx ? String(ctx.state || '') : '';
+    if (!ctx || ctxState === 'closed' || ctxState === 'interrupted') {
+      const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+      if (!Ctor) {
+        this._teardownAll();
+        throw new Error('浏览器不支持 Web Audio');
+      }
+      ctx = new Ctor();
+      sharedDictationCtx = ctx;
+      isShared = true;
+      workletLoaded = await ensureDictationWorkletLoaded(ctx);
+    }
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
+    if (this.cancelled || this.stopped) {
+      this._teardownAll();
+      return;
+    }
+
+    this.inputCtx = ctx;
+    this.usingSharedCtx = isShared;
     const source = ctx.createMediaStreamSource(stream);
     const muteGain = ctx.createGain();
     muteGain.gain.value = 0;
+    this.sourceNode = source;
+    this.muteGain = muteGain;
 
     const pushFrame = (buf: ArrayBuffer, level: number) => {
       if (!this.active || this.cancelled) return;
+      if (!this.firstFrameAt) this.firstFrameAt = Date.now();
+      this._markMicReady();
       this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
         if (this.preReadyQueue.length > 0) this._flushPreReady();
@@ -1309,23 +1445,24 @@ export class WalkStreamDictationSession {
         this.sentAudioFrames += 1;
       } else {
         this.preReadyQueue.push(buf);
-        if (this.preReadyQueue.length > MAX_PRE_READY_PCM_FRAMES) {
+        if (this.preReadyQueue.length > this.preBufferedPeak) {
+          this.preBufferedPeak = this.preReadyQueue.length;
+        }
+        if (this.preReadyQueue.length > MAX_DICTATION_PRE_READY_FRAMES) {
           this.preReadyQueue.shift();
         }
       }
     };
 
-    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
-        await ctx.audioWorklet.addModule(getWorkletBlobUrl());
-        if (this.cancelled || this.stopped) {
-          this._teardownAll();
-          return;
-        }
         const node = new AudioWorkletNode(ctx, 'pocketagents-pcm16-input');
         this.workletNode = node;
         node.port.onmessage = ev => {
           const payload = ev.data;
+          if (payload?.micReady) {
+            this._markMicReady();
+          }
           if (payload?.pcm16 instanceof ArrayBuffer) {
             pushFrame(payload.pcm16, Number(payload.level) || 0);
           }
@@ -1407,7 +1544,7 @@ export class WalkStreamDictationSession {
         const hardTimer = setTimeout(() => {
           this.finishResolver = null;
           resolve();
-        }, 1200);
+        }, 2400);
         this.finishResolver = () => {
           clearTimeout(hardTimer);
           resolve();
@@ -1423,8 +1560,22 @@ export class WalkStreamDictationSession {
     }
 
     const composed = this._composeText();
-    const finalText = (this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
+    const finalText = (
+      this.cumulativeMode
+        ? (this.sttDoneFullText || composed)
+        : (this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed)
+    ).trim();
     const err = this.lastError;
+    const micMs = this.micOpenedAt > 0 ? Math.max(0, this.micOpenedAt - this.startedAt) : -1;
+    const firstFrameMs = this.firstFrameAt > 0 ? Math.max(0, this.firstFrameAt - this.startedAt) : -1;
+    const wsMs = this.wsReadyAt > 0 ? Math.max(0, this.wsReadyAt - this.startedAt) : -1;
+    const firstPartialMs = this.firstPartialAt > 0 ? Math.max(0, this.firstPartialAt - this.startedAt) : -1;
+    try {
+      this.opts.onDiag?.(
+        'dictation_metrics',
+        `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`,
+      );
+    } catch {}
     this._teardownAll();
 
     if (!finalText && err) {
