@@ -6443,6 +6443,76 @@
       white-space: nowrap;
     }
 
+    /* 智能总管播报请示卡（不抢话、按类点听、一键稍后） */
+    .walk-triage-card {
+      width: 100%;
+      max-width: 440px;
+      margin: 0 auto 10px;
+      padding: 10px 12px;
+      border-radius: 14px;
+      background: var(--walk-drawer-bg);
+      border: 1px solid var(--walk-pill-border);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .walk-triage-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .walk-triage-counts {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--walk-tile-on-bg);
+      color: var(--accent, #2563eb);
+      white-space: nowrap;
+    }
+
+    .walk-triage-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .walk-triage-btn {
+      flex: 1 1 auto;
+      min-height: 32px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--walk-btn-border);
+      background: var(--walk-btn-bg);
+      color: var(--walk-btn-fg);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+
+    .walk-triage-btn.primary {
+      background: var(--accent, #2563eb);
+      border-color: transparent;
+      color: #fff;
+    }
+
+    .walk-triage-btn.ghost {
+      background: transparent;
+      opacity: 0.85;
+    }
+
+    .walk-triage-btn:active {
+      transform: scale(0.96);
+    }
+
     .walk-queue-st {
       font-size: 10.5px;
       color: var(--muted);

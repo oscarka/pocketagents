@@ -3,6 +3,7 @@ import { gzipSync, gunzipSync } from 'node:zlib'
 import { buildDynamicVoiceContext, resamplePcm16Mono } from './voice-copilot.js'
 import { assertSafeVoiceWsUrl } from './voice-vault.js'
 import { evaluateStreamingBargeIn } from './voice-bargein-gate.js'
+import { normalizeVoiceLang, parseTriageDecision } from './voice-briefing-coordinator.js'
 import { WS_OPEN, acceptWebSocketUpgrade, connectWebSocket, rejectUpgradeSocket } from './ws-lite.js'
 
 const MAX_ACTIVE_STREAM_SESSIONS = 32
@@ -237,7 +238,7 @@ export function buildVolcSaucHeaders(cred, resourceId = '') {
  * - Route B (`mode: 'pipeline'`): Streaming ASR (Volc SAUC / Qwen ASR Realtime / Deepgram / OpenAI Realtime STT)
  *                                  + ANY Brain (`voiceCopilot.runBrainTurn`) + ANY TTS (`voiceCopilot.runTts`)
  */
-export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileId = '', sttOverride = null } = {}) {
+export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileId = '', sttOverride = null, lang = '' } = {}) {
   const prefs = vault?.state?.prefs || {}
   const profile = vault?.getProfileById ? vault.getProfileById(profileId) : null
   const wantMode = requestedMode && requestedMode !== 'auto'
@@ -245,6 +246,14 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
     : String(prefs.voiceMode || 'pipeline').toLowerCase()
   const isSttOnly = wantMode === 'stt_only'
   const outMode = isSttOnly ? 'stt_only' : 'pipeline'
+  const effectiveLang = normalizeVoiceLang(lang)
+  const resolveSttLang = (rawLang, defaultVal) => {
+    const raw = String(rawLang || '').trim()
+    if (effectiveLang === 'en' && (!raw || raw.toLowerCase() === 'zh-cn' || raw.toLowerCase() === 'zh')) {
+      return defaultVal === 'zh' ? 'en' : 'en-US'
+    }
+    return raw || defaultVal
+  }
 
   // Route A: 1-Key All-in-One Realtime S2S
   if (wantMode === 'realtime') {
@@ -337,7 +346,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
       providerLabel: '豆包流式实时听写 2.0',
       cred,
       model: resId || 'volc.seedasr.sauc.duration',
-      language: sttStage.language || 'zh-CN',
+      language: resolveSttLang(sttStage.language, 'zh-CN'),
       profile,
     }
   }
@@ -352,7 +361,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
       providerLabel: '千问流式实时听写',
       cred,
       model,
-      language: sttStage.language || 'zh-CN',
+      language: resolveSttLang(sttStage.language, 'zh-CN'),
       profile,
     }
   }
@@ -381,7 +390,7 @@ export function resolveVoiceStreamPlan(vault, { requestedMode = 'auto', profileI
       providerLabel: 'OpenAI 实时听写',
       cred,
       model,
-      language: sttStage.language || 'zh',
+      language: resolveSttLang(sttStage.language, 'zh'),
       profile,
     }
   }
@@ -927,6 +936,19 @@ const REALTIME_BUTLER_INSTRUCTIONS = [
   '4. 真正写代码的是用户电脑上的 Agent，你只负责听懂需求、汇报进度和通过工具安全下发指令。',
 ].join('\n')
 
+const REALTIME_BUTLER_INSTRUCTIONS_EN = [
+  'You are the PocketAgents Voice Chief-of-Staff, helping a developer remotely manage coding agents across their computers using natural speech.',
+  'Response rules:',
+  '1. Keep replies crisp and spoken (1-3 short sentences). Match the user\'s language — reply in natural English when they speak English or their interface is set to English.',
+  '2. NEVER fabricate computer status, task progress, workspace paths, or 3-digit PINs. Call get_pocketagents_status first whenever asked about computers, tasks, or approvals.',
+  '3. For any action (approve/reject, 3-digit PIN verification, creating a task/workspace, sending follow-ups, stopping/renaming/deleting sessions, speed or queue controls), call execute_pocketagents_command passing the user\'s exact spoken words in spokenCommand (never embellish or add unmentioned steps) and faithfully relay the returned spokenReply.',
+  '4. The coding agent on the user\'s computer writes the code; you focus on clear status briefings and safe command dispatch.',
+].join('\n')
+
+function getRealtimeButlerInstructions(lang = 'zh') {
+  return normalizeVoiceLang(lang) === 'en' ? REALTIME_BUTLER_INSTRUCTIONS_EN : REALTIME_BUTLER_INSTRUCTIONS
+}
+
 const REALTIME_BUTLER_TOOLS = [
   {
     type: 'function',
@@ -957,11 +979,12 @@ const REALTIME_BUTLER_TOOLS = [
 ]
 
 class RealtimeS2SAdapter {
-  constructor({ adapter, cred, model, voice, connectWs = connectWebSocket, callbacks = {} }) {
+  constructor({ adapter, cred, model, voice, lang = 'zh', connectWs = connectWebSocket, callbacks = {} }) {
     this.adapter = adapter // 'qwen_omni_realtime' | 'openai_realtime'
     this.cred = cred
     this.model = model
     this.voice = voice
+    this.lang = normalizeVoiceLang(lang)
     this.connectWs = connectWs
     this.cb = callbacks
     this.ws = null
@@ -1018,7 +1041,7 @@ class RealtimeS2SAdapter {
           },
           tools: REALTIME_BUTLER_TOOLS,
           tool_choice: 'auto',
-          instructions: REALTIME_BUTLER_INSTRUCTIONS,
+          instructions: getRealtimeButlerInstructions(this.lang),
         },
       })
     } else {
@@ -1040,7 +1063,7 @@ class RealtimeS2SAdapter {
           },
           tools: REALTIME_BUTLER_TOOLS,
           tool_choice: 'auto',
-          instructions: REALTIME_BUTLER_INSTRUCTIONS,
+          instructions: getRealtimeButlerInstructions(this.lang),
         },
       })
     }
@@ -1616,6 +1639,8 @@ export class VoiceStreamGateway {
       activeSessionId: '',
       focusedApproval: null,
       profileId: '',
+      lang: 'zh',
+      triagePending: false,
       epoch: 1,
       isSpeaking: false,
       clientSpeaking: false,
@@ -1768,6 +1793,32 @@ export class VoiceStreamGateway {
       sendClient({ type: 'turn_thinking', text: clean, epoch: turnEpoch })
 
       try {
+        // 0ms Deterministic Triage Fast-Path when client coordinator is awaiting user's briefing choice
+        if (session.triagePending) {
+          const triageDecision = parseTriageDecision(clean, session.lang)
+          session.triagePending = false
+          if (triageDecision) {
+            session.isThinking = false
+            const triageTurn = {
+              ok: true,
+              fastPath: 'triage_decision',
+              provider: 'voice_coordinator',
+              model: 'deterministic-0ms',
+              latencyMs: 0,
+              userText: clean,
+              spokenReply: '',
+              spokenChunks: [],
+              triageDecision,
+              playbackControl: { kind: 'triage_decision', decision: triageDecision },
+              action: { type: 'triage_decision', ...triageDecision },
+              execution: { executed: true, dryRun: false, type: 'triage_decision' },
+            }
+            sendClient({ type: 'turn_result', turn: triageTurn, epoch: turnEpoch })
+            sendClient({ type: 'audio_done', epoch: turnEpoch })
+            return
+          }
+        }
+
         const turnRes = await this.voiceCopilot.runBrainTurn({
           text: clean,
           voiceSessionId: session.voiceSessionId,
@@ -1775,6 +1826,7 @@ export class VoiceStreamGateway {
           activeSessionId: session.activeSessionId,
           focusedApproval: session.focusedApproval,
           profileId: session.profileId,
+          lang: session.lang,
           dryRun: false,
         })
         if (session.closed || session.epoch !== turnEpoch) return
@@ -1830,11 +1882,14 @@ export class VoiceStreamGateway {
       session.activeHostId = String(startMsg?.activeHostId || '').slice(0, 80)
       session.activeSessionId = String(startMsg?.activeSessionId || '').slice(0, 80)
       session.focusedApproval = startMsg?.focusedApproval || null
+      session.lang = normalizeVoiceLang(startMsg?.lang || session.lang)
+      session.triagePending = Boolean(startMsg?.triagePending)
 
       const plan = resolveVoiceStreamPlan(this.vault, {
         requestedMode: startMsg?.mode || 'auto',
         profileId: session.profileId,
         sttOverride: startMsg?.sttOverride && typeof startMsg.sttOverride === 'object' ? startMsg.sttOverride : null,
+        lang: session.lang,
       })
       if (!plan.supported) {
         sendClient({
@@ -1858,6 +1913,7 @@ export class VoiceStreamGateway {
           cred: plan.cred,
           model: plan.model,
           voice: plan.voice,
+          lang: session.lang,
           connectWs: this.connectWs,
           callbacks: {
             onSpeechStarted: () => {
@@ -1933,6 +1989,7 @@ export class VoiceStreamGateway {
                   activeSessionId: session.activeSessionId,
                   focusedApproval: session.focusedApproval,
                   profileId: session.profileId,
+                  lang: session.lang,
                   dryRun: false,
                 })
                 if (turnRes?.nextFocusedApproval !== undefined) {
@@ -2211,6 +2268,8 @@ export class VoiceStreamGateway {
         if (msg.activeHostId !== undefined) session.activeHostId = String(msg.activeHostId || '').slice(0, 80)
         if (msg.activeSessionId !== undefined) session.activeSessionId = String(msg.activeSessionId || '').slice(0, 80)
         if (msg.focusedApproval !== undefined) session.focusedApproval = msg.focusedApproval || null
+        if (msg.lang !== undefined) session.lang = normalizeVoiceLang(msg.lang)
+        if (msg.triagePending !== undefined) session.triagePending = Boolean(msg.triagePending)
         return
       }
       if (msg.type === 'speak_chunks' && (Array.isArray(msg.chunks) || msg.spokenReply)) {

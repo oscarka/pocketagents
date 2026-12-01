@@ -2675,7 +2675,12 @@ var REGEX_ZH_TO_EN = [
 	[/^⚠️ 暂未获取到代码改动预览（(.+)）。你仍可选择下方操作，或点击取消。$/, "⚠️ Could not load code diff preview ($1). You can still choose an option below or cancel."],
 	[/^❌ 撤回失败：(.+)$/, "❌ Revert failed: $1"],
 	[/^✅ 已撤回对话并还原 (\d+) 个代码文件，原消息已回填至输入框$/, "✅ Reverted chat & restored $1 files; prompt filled into input"],
-	[/^✅ 已撤回对话并还原 (\d+) 个代码文件$/, "✅ Reverted chat & restored $1 files"]
+	[/^✅ 已撤回对话并还原 (\d+) 个代码文件$/, "✅ Reverted chat & restored $1 files"],
+	[/^📋 待播报请示 · (\d+) 审批 · (\d+) 结论$/, "📋 Waiting · $1 approval · $2 result"],
+	[/^🔔 先听待审批$/, "🔔 Approvals First"],
+	[/^✅ 先听任务结论$/, "✅ Results First"],
+	[/^▶️ 顺序继续播报$/, "▶️ Continuing All"],
+	[/^⏸️ 已暂存稍后再播$/, "⏸️ Deferred for Later"]
 ];
 function getLangPref() {
 	try {
@@ -4080,12 +4085,13 @@ function bindWalkMediaSession(handlers) {
 // hub/voice-bargein-gate.js
 var PURE_VOCAL_FILLER_RE = /^(?:嗯+|啊+|哦+|喔+|噢+|呃+|额+|唉+|哎+|诶+|欸+|哈+|呵+|嘿+|喂+|唔+|啧+|咳+|呀+|嘛+|吧+|嗯哼|嗯嗯|啊啊|哦哦|哈哈|呵呵|那个|就是|什么|对对|是吗|uh+|um+|ah+|oh+|hmm+|huh+|mhm+)$/i;
 var CASUAL_NON_APPROVAL_FILLER_RE = /^(?:好吧|行吧|yeah|ok|okay)$/i;
-var SEMANTIC_APPROVAL_DECISION_RE = /^(?:嗯)?(?:可以[呀啊吧的啦]?|行[呀啊吧啦]?|好的|好吧|好[呀啊啦]|没问题|没啥问题|执行吧|跑吧|让它跑吧?|过吧?|准了?|ok|okay|yes|yep|sure|goahead|不行|不要|算了|先别|别跑|别执行|不让|不准|no|nope)$/i;
-var EXPLICIT_COMMAND_RE = /(放行|批准|同意|允许|通过|拒绝|驳回|不同意|别执行|不要执行|取消|跳过|停止|停一下|停下来|别说了|闭嘴|暂停|先不聊了|不聊了|挂断|结束对话|停止监听|暂停监听|退下|待命|下一条|下一个|上一条|上一个|重说|再说一遍|重播|重听|加速|快一点|快点|提速|减速|慢一点|慢点|放慢|倍速|原速|继续|新建|确认码|选第|第[一二三四1234]|一号|二号|三号|四号|帮我|查看|汇报|进度|待审批|修改|改成|不要|\b(?:approve|allow|deny|reject|stop|skip|cancel|next|prev|pause|repeat|faster|slower)\b|\d{3})/i;
-var STOP_ONLY_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|知道了|stop|skip|pause)$/i;
-var STREAM_INTERRUPT_CUE_RE = /^(?:停|停下|停止|停一下|停下来|等等|等一下|等会|等会儿|打断|打断一下|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|好了|够了|行了|换一个|不对|不是|取消|不用了|stop|wait|holdon|cancel|skip|pause|shutup)/i;
-var STREAM_PURE_STOP_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|不用说了|好了|够了|行了|不用了|打断|打断一下|stop|skip|pause|shutup)$/i;
-var STREAM_ECHO_EXEMPT_CMD_RE = /^(?:[一二三四1234]号)?(?:放行|批准|同意|允许|通过|拒绝|驳回|不同意|取消|approve|allow|deny|reject)$/i;
+var SEMANTIC_APPROVAL_DECISION_RE = /^(?:嗯)?(?:可以[呀啊吧的啦]?|行[呀啊吧啦]?|好的|好吧|好[呀啊啦]|没问题|没啥问题|执行吧|跑吧|让它跑吧?|过吧?|准了?|ok|okay|yes|yep|yeah|sure|goahead|soundsgood|doit|allowit|不行|不要|算了|先别|别跑|别执行|不让|不准|no|nope|dont|nevermind)$/i;
+var EXPLICIT_COMMAND_RE = /(放行|批准|同意|允许|通过|拒绝|驳回|不同意|别执行|不要执行|取消|跳过|停止|停一下|停下来|别说了|闭嘴|暂停|先不聊了|不聊了|挂断|结束对话|停止监听|暂停监听|退下|待命|下一条|下一个|上一条|上一个|重说|再说一遍|重播|重听|加速|快一点|快点|提速|减速|慢一点|慢点|放慢|倍速|原速|继续|新建|确认码|选第|第[一二三四1234]|一号|二号|三号|四号|帮我|查看|汇报|进度|待审批|修改|改成|不要|先听审批|审批优先|先听结论|结论优先|稍后|\b(?:approve|allow|deny|reject|confirm|stop|skip|cancel|next|prev|previous|pause|resume|continue|repeat|replay|faster|slower|speed\s*up|slow\s*down|normal\s*speed|later|not\s+now|approvals?\s*first|results?\s*first|conclusions?\s*first|new\s+task|create\s+(?:a\s+)?(?:new\s+)?task|status|option\s*\d|number\s*\d|hang\s*up)\b|\d{3})/i;
+var STOP_ONLY_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|知道了|stop|skip|pause|shutup|bequiet|holdon|wait)$/i;
+var STREAM_INTERRUPT_CUE_RE = /^(?:停|停下|停止|停一下|停下来|等等|等一下|等会|等会儿|打断|打断一下|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|好了|够了|行了|换一个|不对|不是|取消|不用了|稍后|stop|wait|holdon|cancel|skip|pause|shutup|bequiet|notnow|later|nevermind|excuseme)/i;
+var STREAM_PURE_STOP_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|不用说了|好了|够了|行了|不用了|打断|打断一下|stop|skip|pause|shutup|bequiet)$/i;
+var SHORT_COMMAND_ECHO_EXEMPT_RE = /^(?:(?:[一二三四1234]号)?(?:放行|批准|同意|允许|通过|拒绝|驳回|不同意|取消|继续|稍后)|(?:放行|批准|拒绝|驳回)[一二三四1234]号|先听审批|审批优先|先听结论|结论优先|先听结果|结果优先|继续播报|(?:approve|allow|deny|reject|cancel|confirm|continue|resume|later|notnow|repeat|replay|faster|slower|approvals?first|results?first|conclusions?first|approvals?|results?|conclusions?)(?:number)?[1-4]?)$/i;
+var STREAM_ECHO_EXEMPT_CMD_RE = SHORT_COMMAND_ECHO_EXEMPT_RE;
 function normalizeForEchoCompare(raw = "") {
 	return String(raw || "").toLowerCase().replace(/[\s`*_#>\-—~·.,，。！？!?：:;；、"'“”‘’()（）[\]【】]/g, "");
 }
@@ -4138,7 +4144,8 @@ function evaluateBargeInUtterance(transcript = "", currentlySpokenText = "", opt
 	};
 	const isExplicitCommand = EXPLICIT_COMMAND_RE.test(cleaned);
 	const spokenNorm = normalizeForEchoCompare(currentlySpokenText);
-	if (spokenNorm && norm.length >= 4 && !(isExplicitCommand && norm.length <= 5)) {
+	const isEchoExemptCmd = SHORT_COMMAND_ECHO_EXEMPT_RE.test(norm) || isExplicitCommand && norm.length <= 5;
+	if (spokenNorm && norm.length >= 4 && !isEchoExemptCmd) {
 		if (spokenNorm.includes(norm)) return {
 			accept: false,
 			reason: "tts_echo_substring",
@@ -4265,6 +4272,617 @@ function evaluateStreamingBargeIn(transcript = "", currentlySpokenText = "", opt
 		cleaned
 	};
 }
+// hub/voice-briefing-coordinator.js
+function normalizeVoiceLang(langHint = "", sampleText = "") {
+	const text = String(sampleText || "").trim();
+	if (text) {
+		if (/[\u3400-\u9fff\uf900-\ufaff]/.test(text)) return "zh";
+		if ((text.match(/[A-Za-z]/g) || []).length >= 4 && !/^(?:ok|okay|air|mini|codex|claude|dsh)$/i.test(text)) return "en";
+	}
+	const hint = String(langHint || "").trim().toLowerCase();
+	if (hint === "en" || hint.startsWith("en-") || hint.startsWith("en_")) return "en";
+	if (hint === "zh" || hint.startsWith("zh-") || hint.startsWith("zh_")) return "zh";
+	return "zh";
+}
+var EN_ORDINAL_MAP = {
+	first: 1,
+	one: 1,
+	second: 2,
+	two: 2,
+	third: 3,
+	three: 3,
+	fourth: 4,
+	four: 4,
+	fifth: 5,
+	five: 5
+};
+var ZH_ORDINAL_MAP = {
+	一: 1,
+	二: 2,
+	两: 2,
+	三: 3,
+	四: 4,
+	五: 5
+};
+/**
+* Deterministic 0ms bilingual parser for post-busy / multi-item briefing triage replies.
+* Returns `{ kind: 'approvals_first' | 'completed_first' | 'continue_all' | 'defer' | 'pick_index', index?: number }`
+* or `null` if the user spoke an unrelated command (e.g. creating a task or checking another host).
+*/
+function parseTriageDecision(utter = "", langHint = "") {
+	const raw = String(utter || "").trim();
+	if (!raw || raw.length > 60) return null;
+	const lower = raw.toLowerCase();
+	const compactZh = raw.replace(/[，,。！!？?~～\s]+/g, "");
+	if (/(?:新建|创建|发给|告诉它|帮我查|查看|修改|删除|重命名|切换模型|放行|批准|同意|允许|拒绝|驳回|确认码)/i.test(compactZh) || /\b(?:create\s+(?:a\s+)?(?:new\s+)?task|new\s+task|start\s+(?:a\s+)?task|tell\s+it|approve|reject|deny|delete|rename|switch\s+model|what(?:'s| is)\s+running)\b/i.test(lower)) return null;
+	if (/^(?:稍后|稍后再说|稍后再播|等会|等会儿|等一下|一会再说|一会儿再说|待会|待会儿|先别|先别播|先别念|先不用|不用了|先不听|不听|不听了|先放着|先收着|我还在忙|还在忙|忙着呢|现在不方便|不方便|先暂停|暂停|算了|不要)[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:later|maybe later|not now|hold on|wait|wait a bit|i(?:'m| am)?\s*(?:still\s+)?busy|busy|pause|skip for now|defer|no|nope|not yet|remind me later)[.!?\s]*$/i.test(lower)) return { kind: "defer" };
+	if (/^(?:先听|先说|先播|先看|先处理|先念|听|说|播)?(?:待)?审批(?:优先|吧|好了|先)?[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:approvals?\s*first|start\s+with\s+approvals?|hear\s+approvals?|do\s+approvals?|pending\s+approvals?|approvals?\s*please|approvals?)[.!?\s]*$/i.test(lower)) return { kind: "approvals_first" };
+	if (/^(?:先听|先说|先播|先看|先念|听|说|播)?(?:任务)?(?:结论|结果|完成|已完成|总结|摘要)(?:优先|吧|好了|先)?[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:(?:results?|conclusions?|completed|summaries?)\s*first|start\s+with\s+(?:results?|conclusions?|completed)|hear\s+(?:results?|conclusions?)|(?:results?|conclusions?|completed)\s*please|results?|conclusions?)[.!?\s]*$/i.test(lower)) return { kind: "completed_first" };
+	const zhPick = /^(?:先听|听|播|说|看)?(?:第)?([1-5一二两三四五])(?:条|个|号|项)[吧啊呀啦呢哦]*$/.exec(compactZh);
+	if (zhPick) {
+		const idx = /^\d$/.test(zhPick[1]) ? Number(zhPick[1]) : ZH_ORDINAL_MAP[zhPick[1]] || 0;
+		if (idx >= 1 && idx <= 5) return {
+			kind: "pick_index",
+			index: idx
+		};
+	}
+	const enPick = /^(?:play\s+|hear\s+|read\s+|start\s+with\s+)?(?:number\s+|item\s+|#)?([1-5]|first|second|third|fourth|fifth)(?:\s+one)?[.!?\s]*$/i.exec(lower);
+	if (enPick) {
+		const token = enPick[1].toLowerCase();
+		const idx = /^\d$/.test(token) ? Number(token) : EN_ORDINAL_MAP[token] || 0;
+		if (idx >= 1 && idx <= 5) return {
+			kind: "pick_index",
+			index: idx
+		};
+	}
+	if (/^(?:嗯|哦)?(?:继续|继续吧|继续播|继续播报|继续念|接着播|接着念|开始|开始吧|开始播|可以|可以继续|可以听|方便|方便了|有空了|不忙了|我不忙了|忙完了|没事了|行|好的|好|说吧|念吧|播吧|全部|全部继续|全部播报|都听|都播|一起听|按顺序|按顺序播)[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:yes|yeah|yep|sure|ok|okay|continue|go\s+ahead|go\s+on|resume|play\s+all|read\s+all|all\s+of\s+them|all|start|ready|i(?:'m| am)\s+(?:free|ready|done)|free\s+now)[.!?\s]*$/i.test(lower)) return { kind: "continue_all" };
+	return null;
+}
+/**
+* Format a crisp, natural 1-2 sentence secretary check-in prompt in Chinese or English.
+*/
+function formatTriagePrompt({ approvalCount = 0, completedCount = 0, hasInterrupted = false, afterCategoryDone = "", lang = "zh" } = {}) {
+	const isEn = normalizeVoiceLang(lang) === "en";
+	const a = Math.max(0, Number(approvalCount) || 0);
+	const c = Math.max(0, Number(completedCount) || 0);
+	if (a + c === 0) return "";
+	if (afterCategoryDone === "approval" && c > 0) {
+		if (isEn) return `Approvals are all done. You still have ${c} completed result${c > 1 ? "s" : ""} — want to hear ${c > 1 ? "them" : "it"} now, or later?`;
+		return `待审批都处理完了，还有 ${c} 条任务新结论，现在听还是稍后？`;
+	}
+	if (afterCategoryDone === "completed" && a > 0) {
+		if (isEn) return `Results are all done. You still have ${a} pending approval${a > 1 ? "s" : ""} — ready to review ${a > 1 ? "them" : "it"} now, or later?`;
+		return `新结论都播完了，还有 ${a} 条待审批，现在处理还是稍后？`;
+	}
+	if (a > 0 && c > 0) {
+		if (isEn) return `Are you free now? ${hasInterrupted ? "The interrupted item is still waiting. " : ""}You have ${a} pending approval${a > 1 ? "s" : ""} and ${c} completed result${c > 1 ? "s" : ""}. Want approvals first, results first, or later?`;
+		return `现在方便听播报吗？${hasInterrupted ? "刚才没说完那条还在，目前共攒了" : "刚攒了"} ${a} 条待审批、${c} 条新结论。先听审批、先听结论，还是稍后再说？`;
+	}
+	if (a > 0) {
+		if (isEn) {
+			if (a === 1 && hasInterrupted) return "Are you free now? Your interrupted approval is still pending. Continue now, or later?";
+			return `Are you free now? You have ${a} pending approval${a > 1 ? "s" : ""}. Should I continue now or wait until later?`;
+		}
+		if (a === 1 && hasInterrupted) return "现在有空了吗？刚才那条待审批还没决定，现在继续听还是稍后？";
+		return `现在方便听吗？目前有 ${a} 条待审批，现在继续播报还是稍后？`;
+	}
+	if (isEn) {
+		if (c === 1 && hasInterrupted) return "Are you free now? Your interrupted task summary is still waiting. Continue now, or later?";
+		return `Are you free now? You have ${c} completed task result${c > 1 ? "s" : ""}. Should I read ${c > 1 ? "them" : "it"} now or later?`;
+	}
+	if (c === 1 && hasInterrupted) return "现在有空了吗？刚才那条任务结论还没说完，现在继续听还是稍后？";
+	return `现在方便听吗？有 ${c} 条任务出了新结论，现在播报还是稍后？`;
+}
+function approvalIdentityKey(item) {
+	if (!item || item.kind !== "approval") return "";
+	const host = String(item.hostId || "").trim();
+	const code = String(item.code || "").trim().toUpperCase();
+	return host && code ? `${host}:${code}` : String(item.key || "");
+}
+function completedAgentKey(item) {
+	if (!item || item.kind !== "completed") return "";
+	const host = String(item.hostId || "").trim();
+	const agent = String(item.agentId || "").trim();
+	return host && agent ? `${host}:${agent}` : "";
+}
+var VoiceBriefingCoordinator = class {
+	constructor({ maxInbox = 20, now = () => Date.now() } = {}) {
+		this.maxInbox = Math.max(4, Number(maxInbox) || 20);
+		this.now = now;
+		this.mode = "idle";
+		this.inbox = [];
+		this.activeItem = null;
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.hadBusyInterruption = false;
+		this.triageSignature = "";
+		this.lastTriagePrompt = "";
+		this.lastTriageAskedAt = 0;
+	}
+	clear() {
+		this.mode = "idle";
+		this.inbox = [];
+		this.activeItem = null;
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.hadBusyInterruption = false;
+		this.triageSignature = "";
+		this.lastTriagePrompt = "";
+		this.lastTriageAskedAt = 0;
+	}
+	_normalizeItem(raw = {}) {
+		const kind = raw.kind === "completed" ? "completed" : "approval";
+		const hostId = String(raw.hostId || "").trim();
+		const code = String(raw.code || "").trim().toUpperCase();
+		const agentId = String(raw.agentId || "").trim();
+		const key = String(raw.key || (kind === "approval" ? `${hostId}:${code}` : `${hostId}:${agentId}:${raw.conclusionAt || this.now()}`)).trim();
+		return {
+			id: String(raw.id || `qi_${this.now()}_${Math.random().toString(36).slice(2, 6)}`),
+			kind,
+			key,
+			hostId,
+			hostName: String(raw.hostName || hostId || "").trim(),
+			code,
+			agentId,
+			title: String(raw.title || code || "").trim(),
+			conclusionAt: Number(raw.conclusionAt) || 0,
+			interrupted: Boolean(raw.interrupted),
+			createdAt: Number(raw.createdAt) || this.now(),
+			...raw.spokenText ? { spokenText: String(raw.spokenText) } : {},
+			...Array.isArray(raw.spokenChunks) ? { spokenChunks: raw.spokenChunks } : {}
+		};
+	}
+	_trimInbox() {
+		while (this.inbox.length > this.maxInbox) {
+			const dropIdx = this.inbox.findIndex((it) => it.kind === "completed" && !it.interrupted);
+			if (dropIdx >= 0) this.inbox.splice(dropIdx, 1);
+			else this.inbox.shift();
+		}
+	}
+	enqueue(rawItem, { isUserBusy = false } = {}) {
+		const item = this._normalizeItem(rawItem);
+		if (!item.key) return {
+			added: false,
+			item: null
+		};
+		if (this.activeItem) {
+			if (this.activeItem.key === item.key) return {
+				added: false,
+				item: this.activeItem
+			};
+			if (item.kind === "approval" && approvalIdentityKey(this.activeItem) === approvalIdentityKey(item)) return {
+				added: false,
+				item: this.activeItem
+			};
+		}
+		const existingIdx = this.inbox.findIndex((it) => {
+			if (it.key === item.key) return true;
+			if (item.kind === "approval" && it.kind === "approval") return approvalIdentityKey(it) === approvalIdentityKey(item);
+			if (item.kind === "completed" && it.kind === "completed") {
+				const ak = completedAgentKey(item);
+				return Boolean(ak && completedAgentKey(it) === ak);
+			}
+			return false;
+		});
+		if (existingIdx >= 0) {
+			const prev = this.inbox[existingIdx];
+			if (item.kind === "completed" && item.key !== prev.key) {
+				this.inbox[existingIdx] = {
+					...prev,
+					key: item.key,
+					title: item.title || prev.title,
+					conclusionAt: item.conclusionAt || prev.conclusionAt,
+					createdAt: item.createdAt,
+					spokenText: void 0,
+					spokenChunks: void 0
+				};
+				return {
+					added: true,
+					updated: true,
+					item: this.inbox[existingIdx]
+				};
+			}
+			return {
+				added: false,
+				item: prev
+			};
+		}
+		if (item.kind === "approval") {
+			const firstCompleted = this.inbox.findIndex((it) => it.kind !== "approval");
+			if (firstCompleted >= 0) this.inbox.splice(firstCompleted, 0, item);
+			else this.inbox.push(item);
+		} else this.inbox.push(item);
+		this._trimInbox();
+		if (isUserBusy) {
+			this.hadBusyInterruption = true;
+			if (this.mode === "idle" || this.mode === "awaiting_triage") {
+				this.mode = "busy_deferred";
+				this.triageSignature = "";
+			}
+		}
+		return {
+			added: true,
+			item
+		};
+	}
+	markUserBusy() {
+		this.hadBusyInterruption = true;
+		this.drainApproved = false;
+		if (this.mode === "awaiting_triage") {
+			this.mode = "busy_deferred";
+			this.triageSignature = "";
+		}
+	}
+	markSpeaking(item) {
+		this.activeItem = item || null;
+		this.mode = "speaking";
+	}
+	finishSpeaking(itemId = "") {
+		if (!itemId || !this.activeItem || this.activeItem.id === itemId) this.activeItem = null;
+		if (this.mode === "speaking") this.mode = "idle";
+	}
+	/**
+	* Called when a briefing is interrupted mid-playback without the user resolving it
+	* (e.g. user barges in to create a task, ask a question, or tap Stop).
+	* Preserves the interrupted item at the front of the inbox so nothing is ever lost.
+	*/
+	markInterruptedUnresolved(rawItem = null, { byStopOnly = false } = {}) {
+		const item = rawItem || this.activeItem;
+		this.activeItem = null;
+		if (item) {
+			const normalized = this._normalizeItem({
+				...item,
+				interrupted: true
+			});
+			const dupIdx = this.inbox.findIndex((it) => it.key === normalized.key || normalized.kind === "approval" && approvalIdentityKey(it) === approvalIdentityKey(normalized) || normalized.kind === "completed" && completedAgentKey(normalized) && completedAgentKey(it) === completedAgentKey(normalized));
+			if (dupIdx >= 0) this.inbox.splice(dupIdx, 1);
+			this.inbox.unshift(normalized);
+			this._trimInbox();
+		}
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.triageSignature = "";
+		if (byStopOnly) this.mode = "paused";
+		else {
+			this.hadBusyInterruption = true;
+			this.mode = "busy_deferred";
+		}
+	}
+	/**
+	* Real-time self-cleaning: purges approvals that were manually resolved on phone/PC
+	* and completed conclusions that were manually opened/read or resumed running.
+	*/
+	reconcile({ activeApprovalKeys = null, handledApprovalKeys = null, readSessionIds = null, readSessionTimestamps = null, runningSessionKeys = null } = {}) {
+		const isStale = (it) => {
+			if (!it) return true;
+			if (it.kind === "approval") {
+				const ak = approvalIdentityKey(it);
+				if (handledApprovalKeys && ak && handledApprovalKeys.has(ak)) return true;
+				if (activeApprovalKeys && ak && !activeApprovalKeys.has(ak)) return true;
+				return false;
+			}
+			if (it.kind === "completed") {
+				const agentKey = completedAgentKey(it);
+				if (runningSessionKeys && agentKey && runningSessionKeys.has(agentKey)) return true;
+				if (readSessionIds) {
+					if (it.agentId && readSessionIds.has(it.agentId)) return true;
+					if (agentKey && readSessionIds.has(agentKey)) return true;
+				}
+				if (readSessionTimestamps && it.agentId) {
+					const readTs = readSessionTimestamps instanceof Map ? Number(readSessionTimestamps.get(it.agentId) || 0) : Number(readSessionTimestamps[it.agentId] || 0);
+					const itemTs = Number(it.conclusionAt) > 0 ? Number(it.conclusionAt) : Number(it.createdAt || 0);
+					if (readTs > 0 && itemTs > 0 && readTs >= itemTs) return true;
+				}
+			}
+			return false;
+		};
+		const removed = [];
+		const kept = [];
+		for (const it of this.inbox) if (isStale(it)) removed.push(it);
+		else kept.push(it);
+		this.inbox = kept;
+		const activeItemStale = Boolean(this.activeItem && isStale(this.activeItem));
+		if (this.inbox.length === 0) {
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (this.mode === "awaiting_triage" || this.mode === "busy_deferred") this.mode = "idle";
+		} else if (removed.length > 0 && this.mode === "awaiting_triage") this.triageSignature = "";
+		return {
+			removed,
+			remainingCount: this.inbox.length,
+			activeItemStale
+		};
+	}
+	_getCounts() {
+		let approvals = 0;
+		let completed = 0;
+		let hasInterrupted = false;
+		for (const it of this.inbox) {
+			if (it.kind === "approval") approvals += 1;
+			else completed += 1;
+			if (it.interrupted) hasInterrupted = true;
+		}
+		return {
+			approvals,
+			completed,
+			total: this.inbox.length,
+			hasInterrupted
+		};
+	}
+	/**
+	* Decide the next safe action right now:
+	* - `{ action: 'wait', reason }` if busy, speaking, paused, or already awaiting triage
+	* - `{ action: 'idle' }` if inbox is empty
+	* - `{ action: 'speak_item', item }` if smooth single idle arrival OR draining user-approved queue
+	* - `{ action: 'ask_triage', spokenReply, counts, afterCategoryDone }` if user just returned from
+	*   busy/interruption, OR >= 2 items accumulated, OR chosen category finished with other items left.
+	*/
+	decideNextAction({ isUserBusy = false, lang = "zh" } = {}) {
+		if (isUserBusy) {
+			if (this.inbox.length > 0) this.hadBusyInterruption = true;
+			return {
+				action: "wait",
+				reason: "user_busy"
+			};
+		}
+		if (this.mode === "speaking") return {
+			action: "wait",
+			reason: "speaking"
+		};
+		if (this.mode === "paused") return {
+			action: "wait",
+			reason: "paused"
+		};
+		if (this.inbox.length === 0) {
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (this.mode !== "idle") this.mode = "idle";
+			return { action: "idle" };
+		}
+		if (this.mode === "awaiting_triage") return {
+			action: "wait",
+			reason: "awaiting_triage"
+		};
+		const counts = this._getCounts();
+		if (this.drainCategoryOnly) {
+			const nextIdx = this.inbox.findIndex((it) => it.kind === this.drainCategoryOnly);
+			if (nextIdx >= 0) {
+				const [item] = this.inbox.splice(nextIdx, 1);
+				this.markSpeaking(item);
+				return {
+					action: "speak_item",
+					item
+				};
+			}
+			const finishedCategory = this.drainCategoryOnly;
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.mode = "awaiting_triage";
+			const spokenReply = formatTriagePrompt({
+				approvalCount: counts.approvals,
+				completedCount: counts.completed,
+				hasInterrupted: counts.hasInterrupted,
+				afterCategoryDone: finishedCategory,
+				lang
+			});
+			this.lastTriagePrompt = spokenReply;
+			this.lastTriageAskedAt = this.now();
+			this.triageSignature = `${finishedCategory}:${counts.approvals}:${counts.completed}`;
+			return {
+				action: "ask_triage",
+				spokenReply,
+				counts,
+				afterCategoryDone: finishedCategory
+			};
+		}
+		if (this.drainApproved && !this.hadBusyInterruption && this.mode === "idle") {
+			const item = this.inbox.shift();
+			this.markSpeaking(item);
+			return {
+				action: "speak_item",
+				item
+			};
+		}
+		if (this.inbox.length === 1 && !this.hadBusyInterruption && !counts.hasInterrupted && this.mode === "idle") {
+			const item = this.inbox.shift();
+			this.markSpeaking(item);
+			return {
+				action: "speak_item",
+				item
+			};
+		}
+		this.mode = "awaiting_triage";
+		const spokenReply = formatTriagePrompt({
+			approvalCount: counts.approvals,
+			completedCount: counts.completed,
+			hasInterrupted: counts.hasInterrupted,
+			afterCategoryDone: "",
+			lang
+		});
+		this.lastTriagePrompt = spokenReply;
+		this.lastTriageAskedAt = this.now();
+		this.triageSignature = `main:${counts.approvals}:${counts.completed}:${counts.hasInterrupted ? 1 : 0}`;
+		return {
+			action: "ask_triage",
+			spokenReply,
+			counts,
+			afterCategoryDone: ""
+		};
+	}
+	/**
+	* Apply a user triage choice (either parsed object or raw spoken text).
+	* Returns `{ handled: false }` if the text is NOT a triage reply (so caller runs normal Brain turn).
+	*/
+	applyTriageDecision(decisionOrText, { lang = "zh" } = {}) {
+		const decision = typeof decisionOrText === "string" ? parseTriageDecision(decisionOrText, lang) : decisionOrText;
+		if (!decision || !decision.kind) return { handled: false };
+		const isEn = normalizeVoiceLang(lang, typeof decisionOrText === "string" ? decisionOrText : "") === "en";
+		const counts = this._getCounts();
+		if (decision.kind === "defer") {
+			this.mode = "paused";
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			return {
+				handled: true,
+				decisionKind: "defer",
+				spokenReply: isEn ? counts.total > 0 ? `Got it. I'll hold ${counts.total === 1 ? "this update" : `these ${counts.total} updates`} until you're ready.` : "Got it. Briefings are paused." : counts.total > 0 ? `好的，这 ${counts.total} 条先替你收着，有空时叫我继续播报就行。` : "好的，已暂停播报。",
+				nextItem: null
+			};
+		}
+		if (this.inbox.length === 0) {
+			this.mode = "idle";
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			return {
+				handled: true,
+				decisionKind: decision.kind,
+				spokenReply: isEn ? "Everything in the queue has already been handled." : "队列里的条目已经都处理完了。",
+				nextItem: null
+			};
+		}
+		if (decision.kind === "pick_index") {
+			const idx = Math.max(0, Math.min(this.inbox.length - 1, (Number(decision.index) || 1) - 1));
+			const [picked] = this.inbox.splice(idx, 1);
+			this.hadBusyInterruption = false;
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.triageSignature = "";
+			this.markSpeaking(picked);
+			return {
+				handled: true,
+				decisionKind: "pick_index",
+				nextItem: picked
+			};
+		}
+		if (decision.kind === "approvals_first") {
+			const approvals = this.inbox.filter((it) => it.kind === "approval");
+			const completed = this.inbox.filter((it) => it.kind !== "approval");
+			this.inbox = [...approvals, ...completed];
+			this.drainApproved = true;
+			this.drainCategoryOnly = approvals.length > 0 && completed.length > 0 ? "approval" : "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (approvals.length === 0) {
+				const nextItem = this.inbox.shift();
+				this.markSpeaking(nextItem);
+				return {
+					handled: true,
+					decisionKind: "approvals_first",
+					spokenPrefix: isEn ? "There are no pending approvals left. Reading results next." : "现在没有待审批了，我先播新结论。",
+					nextItem
+				};
+			}
+			const nextItem = this.inbox.shift();
+			this.markSpeaking(nextItem);
+			return {
+				handled: true,
+				decisionKind: "approvals_first",
+				nextItem
+			};
+		}
+		if (decision.kind === "completed_first") {
+			const completed = this.inbox.filter((it) => it.kind === "completed");
+			const approvals = this.inbox.filter((it) => it.kind !== "completed");
+			this.inbox = [...completed, ...approvals];
+			this.drainApproved = true;
+			this.drainCategoryOnly = completed.length > 0 && approvals.length > 0 ? "completed" : "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (completed.length === 0) {
+				const nextItem = this.inbox.shift();
+				this.markSpeaking(nextItem);
+				return {
+					handled: true,
+					decisionKind: "completed_first",
+					spokenPrefix: isEn ? "There are no completed results waiting. Starting approvals." : "现在没有待播的新结论了，我先播待审批。",
+					nextItem
+				};
+			}
+			const nextItem = this.inbox.shift();
+			this.markSpeaking(nextItem);
+			return {
+				handled: true,
+				decisionKind: "completed_first",
+				nextItem
+			};
+		}
+		const approvals = this.inbox.filter((it) => it.kind === "approval");
+		const completed = this.inbox.filter((it) => it.kind !== "approval");
+		this.inbox = [...approvals, ...completed];
+		this.drainApproved = true;
+		this.drainCategoryOnly = "";
+		this.hadBusyInterruption = false;
+		this.triageSignature = "";
+		const nextItem = this.inbox.shift();
+		this.markSpeaking(nextItem);
+		return {
+			handled: true,
+			decisionKind: "continue_all",
+			nextItem
+		};
+	}
+	pause() {
+		this.mode = "paused";
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.triageSignature = "";
+	}
+	resume({ lang = "zh" } = {}) {
+		if (this.mode === "paused") this.mode = "idle";
+		this.hadBusyInterruption = false;
+		if (this.inbox.length === 0) {
+			this.drainApproved = false;
+			return { action: "idle" };
+		}
+		const counts = this._getCounts();
+		if (counts.approvals > 0 && counts.completed > 0) {
+			this.drainApproved = false;
+			this.mode = "awaiting_triage";
+			const spokenReply = formatTriagePrompt({
+				approvalCount: counts.approvals,
+				completedCount: counts.completed,
+				hasInterrupted: counts.hasInterrupted,
+				lang
+			});
+			this.lastTriagePrompt = spokenReply;
+			this.lastTriageAskedAt = this.now();
+			return {
+				action: "ask_triage",
+				spokenReply,
+				counts
+			};
+		}
+		this.drainApproved = true;
+		const item = this.inbox.shift();
+		this.markSpeaking(item);
+		return {
+			action: "speak_item",
+			item
+		};
+	}
+	getSnapshot() {
+		const counts = this._getCounts();
+		return {
+			mode: this.mode,
+			activeItem: this.activeItem ? { ...this.activeItem } : null,
+			inbox: this.inbox.map((it) => ({ ...it })),
+			approvalCount: counts.approvals,
+			completedCount: counts.completed,
+			totalCount: counts.total,
+			hasInterrupted: counts.hasInterrupted,
+			awaitingTriage: this.mode === "awaiting_triage",
+			paused: this.mode === "paused",
+			lastTriagePrompt: this.lastTriagePrompt
+		};
+	}
+};
 // hub/web/src/voice/streamAudio.ts
 var PCM16_WORKLET_CODE = `
 class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
@@ -4927,7 +5545,9 @@ var WalkVoiceStreamClient = class {
 				mode: opts.mode || "auto",
 				activeHostId: opts.activeHostId || "",
 				activeSessionId: opts.activeSessionId || "",
-				focusedApproval: opts.focusedApproval || null
+				focusedApproval: opts.focusedApproval || null,
+				lang: opts.lang || "zh",
+				triagePending: Boolean(opts.triagePending)
 			});
 			const timer = setTimeout(() => {
 				if (!settled) {
@@ -5548,6 +6168,7 @@ var WalkStreamDictationSession = class {
 			type: "start",
 			mode: "stt_only",
 			profileId: this.opts.profileId || "",
+			lang: this.opts.lang || "zh",
 			sttOverride: this.opts.sttOverride || null
 		});
 		this.readyPromise = new Promise((resolve, reject) => {
@@ -9405,6 +10026,9 @@ function getVoiceAuthToken() {
 		return "";
 	}
 }
+function getActiveVoiceLang() {
+	return getLangPref() === "en" ? "en" : "zh";
+}
 function buildWalkNativeExtraOpts(cfg) {
 	return {
 		apiOrigin: (() => {
@@ -9418,7 +10042,8 @@ function buildWalkNativeExtraOpts(cfg) {
 		profileId: String(cfg?.activeProfile?.id || ""),
 		briefingDetail: String(cfg?.prefs?.briefingDetail || "detailed"),
 		speechRate: Number(cfg?.prefs?.speechRate) || 1,
-		autoPlayWalkReplies: cfg?.prefs?.autoPlayWalkReplies !== false
+		autoPlayWalkReplies: cfg?.prefs?.autoPlayWalkReplies !== false,
+		lang: getActiveVoiceLang()
 	};
 }
 function apiCall(path, options = {}) {
@@ -9447,38 +10072,70 @@ function toast(msg) {
 function summarizeHubState(state) {
 	const hosts = Array.isArray(state?.hosts) ? state.hosts : [];
 	const approvals = [];
+	const activeApprovalKeys = /* @__PURE__ */ new Set();
+	const runningSessionKeys = /* @__PURE__ */ new Set();
+	const readSessionTimestamps = {};
 	let runningCount = 0;
 	const completedKeys = [];
+	try {
+		const rawSeen = localStorage.getItem("dsh_seen_v4");
+		if (rawSeen) {
+			const parsed = JSON.parse(rawSeen);
+			if (parsed && typeof parsed === "object") for (const [sid, ts] of Object.entries(parsed)) {
+				const n = Number(ts) || 0;
+				if (n > 0) readSessionTimestamps[sid] = Math.max(readSessionTimestamps[sid] || 0, n);
+			}
+		}
+	} catch {}
+	const srvReadMap = state?.sessionReadState;
+	if (srvReadMap && typeof srvReadMap === "object") {
+		for (const [sid, rec] of Object.entries(srvReadMap)) if (rec && !rec.unread) {
+			const n = Number(rec.at) || 0;
+			if (n > 0) readSessionTimestamps[sid] = Math.max(readSessionTimestamps[sid] || 0, n);
+		}
+	}
 	for (const h of hosts) {
 		const hostName = h?.hostName || h?.hostId || "";
 		const bridge = h?.bridgeState || {};
 		for (const a of bridge.approvals || []) {
 			if (!a) continue;
+			const code = String(a.code || "").trim().toUpperCase();
+			if (code) activeApprovalKeys.add(`${h.hostId}:${code}`);
 			approvals.push({
 				hostId: h.hostId,
 				hostName,
 				agentId: String(a.agentId || ""),
-				code: String(a.code || ""),
+				code,
 				title: String(a.promptTitle || a.title || a.summary || a.toolName || "工具审批"),
 				risk: String(a.risk || "")
 			});
 		}
 		for (const t of bridge.tasks || []) {
 			if (!t) continue;
-			if (t.status === "running") runningCount += 1;
-			if (t.status === "idle" && t.lastConclusionAt) completedKeys.push({
-				key: `${h.hostId}:${t.id}:${t.lastConclusionAt}`,
-				hostId: h.hostId,
-				agentId: String(t.id),
-				title: String(t.title || t.id),
-				hostName
-			});
+			if (t.status === "running") {
+				runningCount += 1;
+				runningSessionKeys.add(`${h.hostId}:${t.id}`);
+			}
+			if (t.status === "idle" && t.lastConclusionAt) {
+				const conclusionAt = Number(t.lastConclusionAt) || 0;
+				completedKeys.push({
+					key: `${h.hostId}:${t.id}:${t.lastConclusionAt}`,
+					hostId: h.hostId,
+					agentId: String(t.id),
+					title: String(t.title || t.id),
+					hostName,
+					conclusionAt
+				});
+			}
 		}
 	}
 	return {
 		activeHostId: String(state?.activeHostId || hosts[0]?.hostId || ""),
 		activeSessionId: String(window.__dshActiveSessionId || ""),
 		approvals,
+		activeApprovalKeys,
+		runningSessionKeys,
+		readSessionTimestamps,
 		runningCount,
 		completedKeys
 	};
@@ -9502,17 +10159,18 @@ function VoiceCopilotSheets() {
 	const [livePartialText, setLivePartialText] = d("");
 	const [streamActiveLabel, setStreamActiveLabel] = d("");
 	const [streamConnecting, setStreamConnecting] = d(false);
-	const [lastReplyText, setLastReplyText] = d("我在听，直接说话就行：可核对新建任务、审批放行、查进度或操控任意电脑会话。");
+	const [lastReplyText, setLastReplyText] = d(() => getLangPref() === "en" ? "I'm listening. Speak naturally to approve tasks, check progress, or create a new task on any computer." : "我在听，直接说话就行：可核对新建任务、审批放行、查进度或操控任意电脑会话。");
 	const [lastActionBadge, setLastActionBadge] = d("");
 	const [lastLatencyBadge, setLastLatencyBadge] = d("");
 	const [walkReceipts, setWalkReceipts] = d([]);
-	const [activeDraft, setActiveDraft] = d(null);
+	const [activeDraft, setActiveDraftState] = d(null);
 	const [draftSubmitting, setDraftSubmitting] = d(false);
 	const [queueItems, setQueueItems] = d([]);
 	const [queueCursor, setQueueCursor] = d(-1);
 	const [queuePaused, setQueuePaused] = d(false);
 	const [queueExpanded, setQueueExpanded] = d(false);
-	const [activePin, setActivePin] = d(null);
+	const [triageState, setTriageState] = d(null);
+	const [activePin, setActivePinState] = d(null);
 	const [pinSecLeft, setPinSecLeft] = d(0);
 	const [walkTextInputOpen, setWalkTextInputOpen] = d(false);
 	const [walkTextDraft, setWalkTextDraft] = d("");
@@ -9528,6 +10186,12 @@ function VoiceCopilotSheets() {
 		const onLang = (ev) => {
 			const next = String(ev?.detail || getLangPref());
 			setLangTick(next);
+			streamClientRef.current?.sendContext({ lang: next === "en" ? "en" : "zh" });
+			setLastReplyText((prev) => {
+				if (next === "en" && prev === "我在听，直接说话就行：可核对新建任务、审批放行、查进度或操控任意电脑会话。") return "I'm listening. Speak naturally to approve tasks, check progress, or create a new task on any computer.";
+				if (next === "zh" && prev === "I'm listening. Speak naturally to approve tasks, check progress, or create a new task on any computer.") return "我在听，直接说话就行：可核对新建任务、审批放行、查进度或操控任意电脑会话。";
+				return prev;
+			});
 			setBenchText((prev) => {
 				if (next === "en" && prev === "现在有哪些待审批和运行中的任务？") return "What pending approvals and running tasks do I have?";
 				if (next === "zh" && prev === "What pending approvals and running tasks do I have?") return "现在有哪些待审批和运行中的任务？";
@@ -9590,12 +10254,17 @@ function VoiceCopilotSheets() {
 	const recentPushAgentsRef = T(/* @__PURE__ */ new Map());
 	const focusedApprovalRef = T(null);
 	const focusedSessionRef = T(null);
-	const briefingQueueRef = T([]);
+	const coordinatorRef = T(null);
+	if (!coordinatorRef.current) coordinatorRef.current = new VoiceBriefingCoordinator();
+	const coordinatorTickTimerRef = T(null);
+	const activeBriefingItemRef = T(null);
 	const queueItemsRef = T([]);
 	const queueCursorRef = T(-1);
 	const queuePausedRef = T(false);
 	const activeQueueItemIdRef = T("");
 	const drainingBriefingRef = T(false);
+	const activeDraftRef = T(null);
+	const activePinRef = T(null);
 	const walkOpenRef = T(false);
 	const walkPhaseRef = T(walkPhase);
 	const aiTabActiveRef = T(false);
@@ -9613,6 +10282,14 @@ function VoiceCopilotSheets() {
 	const setWalkPhase = (next) => {
 		walkPhaseRef.current = next;
 		setWalkPhaseState(next);
+	};
+	const setActiveDraft = (next) => {
+		activeDraftRef.current = next;
+		setActiveDraftState(next);
+	};
+	const setActivePin = (next) => {
+		activePinRef.current = next;
+		setActivePinState(next);
 	};
 	A(() => {
 		walkOpenRef.current = walkOpen;
@@ -9793,10 +10470,10 @@ function VoiceCopilotSheets() {
 				if (kind === "approval" && hostId && code) {
 					const k = `${hostId}:${code}`;
 					seenApprovalsRef.current.add(k);
-					briefingQueueRef.current = briefingQueueRef.current.filter((q) => !(q.kind === "approval" && q.hostId === hostId && String(q.code || "").toUpperCase() === code));
+					coordinatorRef.current?.reconcile({ handledApprovalKeys: /* @__PURE__ */ new Set([k]) });
 				} else if (hostId && agentId) {
 					recentPushAgentsRef.current.set(`${hostId}:${agentId}`, spokenAt);
-					briefingQueueRef.current = briefingQueueRef.current.filter((q) => !(q.kind === "completed" && q.hostId === hostId && q.agentId === agentId));
+					coordinatorRef.current?.reconcile({ readSessionIds: /* @__PURE__ */ new Set([`${hostId}:${agentId}`]) });
 				}
 				if (item.focusedApproval && typeof item.focusedApproval === "object") focusedApprovalRef.current = item.focusedApproval;
 				if (item.focusedSession?.hostId && item.focusedSession?.agentId) focusedSessionRef.current = {
@@ -9867,7 +10544,7 @@ function VoiceCopilotSheets() {
 					const k = `${hostId}:${code}`;
 					if (!seenApprovalsRef.current.has(k)) {
 						seenApprovalsRef.current.add(k);
-						briefingQueueRef.current.push({
+						coordinatorRef.current?.enqueue({
 							kind: "approval",
 							key: k,
 							hostId,
@@ -9875,7 +10552,7 @@ function VoiceCopilotSheets() {
 							code,
 							agentId,
 							title: code
-						});
+						}, { isUserBusy: isUserBusyForBriefing() });
 						directEnqueued = true;
 					}
 				} else if ((evType === "completed" || evType === "failed") && mode === "all" && agentId) {
@@ -9884,19 +10561,23 @@ function VoiceCopilotSheets() {
 					if (Date.now() - prevPushAt > 12e3) {
 						recentPushAgentsRef.current.set(agentKey, Date.now());
 						const matchedTask = snap.completedKeys.find((c) => c.hostId === hostId && c.agentId === agentId);
-						briefingQueueRef.current.push({
+						coordinatorRef.current?.enqueue({
 							kind: "completed",
 							key: `push:${agentKey}:${Date.now()}`,
 							hostId,
 							hostName,
 							agentId,
-							title: matchedTask?.title || ""
-						});
+							title: matchedTask?.title || "",
+							conclusionAt: matchedTask?.conclusionAt || Date.now()
+						}, { isUserBusy: isUserBusyForBriefing() });
 						directEnqueued = true;
 					}
 				}
 			}
-			if (directEnqueued && canDrainBriefingNow()) drainBriefingQueue();
+			if (directEnqueued) {
+				syncCoordinatorUi();
+				scheduleCoordinatorTick(60);
+			}
 			const fetchFn = window.fetchState;
 			if (typeof fetchFn === "function") {
 				Promise.resolve(fetchFn({
@@ -9904,7 +10585,8 @@ function VoiceCopilotSheets() {
 					forceFresh: true
 				})).catch(() => null).finally(() => {
 					setTimeout(() => {
-						if (!drainingBriefingRef.current && briefingQueueRef.current.length === 0 && walkPhaseRef.current === "idle") notifyNativeBackgroundWakeDone();
+						const snapCoord = coordinatorRef.current?.getSnapshot();
+						if (!drainingBriefingRef.current && (!snapCoord || snapCoord.totalCount === 0) && walkPhaseRef.current === "idle") notifyNativeBackgroundWakeDone();
 					}, 1400);
 				});
 				return true;
@@ -9999,6 +10681,7 @@ function VoiceCopilotSheets() {
 							audioBase64: wavBase64,
 							mimeType: "audio/wav",
 							profileId: cfg.activeProfile.id,
+							lang: getActiveVoiceLang(),
 							...stageOverride ? { stageOverride } : {}
 						})
 					});
@@ -10070,6 +10753,7 @@ function VoiceCopilotSheets() {
 					const streamSess = new WalkStreamDictationSession({
 						authToken: getVoiceAuthToken(),
 						profileId: cfg?.activeProfile?.id || "",
+						lang: getActiveVoiceLang(),
 						sttOverride: stageOverride,
 						keepWarmMic: keepWarmMicAfterTurn,
 						onWarmMicReleased: restoreAmbient,
@@ -10287,7 +10971,13 @@ function VoiceCopilotSheets() {
 		if (!walkOpen) {
 			playerRef.current?.stop();
 			stopAllListening("walk_close", { skipRearmKeepAlive: true });
-			briefingQueueRef.current = [];
+			if (coordinatorTickTimerRef.current) {
+				clearTimeout(coordinatorTickTimerRef.current);
+				coordinatorTickTimerRef.current = null;
+			}
+			coordinatorRef.current?.clear();
+			activeBriefingItemRef.current = null;
+			setTriageState(null);
 			drainingBriefingRef.current = false;
 			focusedApprovalRef.current = null;
 			focusedSessionRef.current = null;
@@ -10373,7 +11063,7 @@ function VoiceCopilotSheets() {
 		let chunks = Array.isArray(item.spokenChunks) && item.spokenChunks.length > 0 ? item.spokenChunks : [];
 		if (!text) {
 			try {
-				const data = await (await apiCall("/api/voice/briefing", {
+				const res = await apiCall("/api/voice/briefing", {
 					method: "POST",
 					body: JSON.stringify({
 						kind: item.kind,
@@ -10382,9 +11072,16 @@ function VoiceCopilotSheets() {
 						agentId: item.agentId || "",
 						profileId: configRef.current.activeProfile.id,
 						voiceSessionId: voiceSessionIdRef.current,
-						detailLevel: configRef.current.prefs.briefingDetail || "detailed"
+						detailLevel: configRef.current.prefs.briefingDetail || "detailed",
+						lang: getActiveVoiceLang()
 					})
-				})).json().catch(() => null);
+				});
+				const data = await res.json().catch(() => null);
+				if (!res.ok || !data?.ok || data?.stale) {
+					updateQueueItemStatus(item.id, { status: "skipped" });
+					toast(getActiveVoiceLang() === "en" ? "📋 This item was already handled" : "📋 该条目已处理完毕");
+					return;
+				}
 				text = String(data?.spokenReply || `${item.hostName}：${item.title}`).trim();
 				chunks = Array.isArray(data?.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [text];
 				if (data?.focusedApproval) focusedApprovalRef.current = data.focusedApproval;
@@ -10397,7 +11094,7 @@ function VoiceCopilotSheets() {
 				spokenChunks: chunks
 			});
 		}
-		const spoken = prefixResume && item.status === "partial" ? `刚才没说完，补充一下：${text}` : text;
+		const spoken = prefixResume && item.status === "partial" ? getActiveVoiceLang() === "en" ? `Picking up where we left off: ${text}` : `刚才没说完，补充一下：${text}` : text;
 		const playChunks = prefixResume && item.status === "partial" ? [spoken] : chunks;
 		setLastReplyText(spoken);
 		setLastActionBadge(item.kind === "approval" ? `🔔 第 ${idx + 1}/${list.length} 条 · 待审批 ${item.code || ""}` : `✅ 第 ${idx + 1}/${list.length} 条 · 任务完成`);
@@ -10432,10 +11129,12 @@ function VoiceCopilotSheets() {
 			return;
 		}
 		if (ctrl.kind === "queue_pause") {
+			coordinatorRef.current?.pause();
 			queuePausedRef.current = true;
 			setQueuePaused(true);
 			playerRef.current?.stop();
 			if (activeQueueItemIdRef.current) updateQueueItemStatus(activeQueueItemIdRef.current, { status: "partial" });
+			syncCoordinatorUi();
 			setWalkPhase("idle");
 			toast("⏸️ 已暂停播报队列");
 			return;
@@ -10443,9 +11142,25 @@ function VoiceCopilotSheets() {
 		if (ctrl.kind === "queue_resume") {
 			queuePausedRef.current = false;
 			setQueuePaused(false);
+			reconcileBriefingInbox();
+			const coord = coordinatorRef.current;
+			const resumed = coord ? coord.resume({ lang: getActiveVoiceLang() }) : { action: "idle" };
+			syncCoordinatorUi();
+			if (resumed.action === "ask_triage" && resumed.spokenReply) {
+				speakTriagePrompt(resumed.spokenReply, resumed.counts || {
+					approvals: 0,
+					completed: 0,
+					total: 0,
+					hasInterrupted: false
+				});
+				return;
+			}
+			if (resumed.action === "speak_item" && resumed.item) {
+				speakBriefingItem(resumed.item);
+				return;
+			}
 			const nextIdx = queueItemsRef.current.findIndex((it) => it.status === "partial" || it.status === "pending");
 			if (nextIdx >= 0) replayQueueItemAt(nextIdx, { prefixResume: true });
-			else if (briefingQueueRef.current.length > 0) drainBriefingQueue();
 			else toast("📋 当前没有待播报条目");
 			return;
 		}
@@ -10454,12 +11169,30 @@ function VoiceCopilotSheets() {
 			if (activeQueueItemIdRef.current) updateQueueItemStatus(activeQueueItemIdRef.current, { status: "skipped" });
 			queuePausedRef.current = false;
 			setQueuePaused(false);
+			const coordSnap = coordinatorRef.current?.getSnapshot();
+			if (coordSnap && coordSnap.totalCount > 0) {
+				coordinatorRef.current?.finishSpeaking();
+				const resumed = coordinatorRef.current.resume({ lang: getActiveVoiceLang() });
+				syncCoordinatorUi();
+				if (resumed.action === "speak_item" && resumed.item) {
+					speakBriefingItem(resumed.item);
+					return;
+				}
+				if (resumed.action === "ask_triage" && resumed.spokenReply) {
+					speakTriagePrompt(resumed.spokenReply, resumed.counts || {
+						approvals: 0,
+						completed: 0,
+						total: 0,
+						hasInterrupted: false
+					});
+					return;
+				}
+			}
 			const list = queueItemsRef.current;
 			const cur = queueCursorRef.current;
 			const nextIdx = list.findIndex((it, i) => i > cur && it.status !== "done" && it.status !== "skipped");
 			if (nextIdx >= 0) replayQueueItemAt(nextIdx);
 			else if (cur + 1 < list.length) replayQueueItemAt(cur + 1);
-			else if (briefingQueueRef.current.length > 0) drainBriefingQueue();
 			else {
 				setWalkPhase("idle");
 				toast("📋 已经是最后一条了");
@@ -10494,7 +11227,8 @@ function VoiceCopilotSheets() {
 				body: JSON.stringify({
 					voiceSessionId: voiceSessionIdRef.current,
 					action,
-					dryRun: false
+					dryRun: false,
+					lang: getActiveVoiceLang()
 				})
 			});
 			const data = await res.json().catch(() => ({
@@ -10506,7 +11240,7 @@ function VoiceCopilotSheets() {
 				return;
 			}
 			setActiveDraft(data.draftCard || null);
-			const reply = String(data.spokenReply || (action === "confirm" ? "已创建任务。" : "已取消新建任务。"));
+			const reply = String(data.spokenReply || (getActiveVoiceLang() === "en" ? action === "confirm" ? "Task created." : "Cancelled new task draft." : action === "confirm" ? "已创建任务。" : "已取消新建任务。"));
 			setLastReplyText(reply);
 			const badge = action === "confirm" ? "✨ 已确认创建任务" : "🚫 已取消新建草稿";
 			setLastActionBadge(badge);
@@ -10521,30 +11255,141 @@ function VoiceCopilotSheets() {
 				ok: action === "confirm"
 			}, ...prev].slice(0, 3));
 			const chunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [reply];
-			speakWalkReply(chunks);
+			await speakWalkReply(chunks);
+			if (!data.draftCard) scheduleCoordinatorTick(450);
 		} finally {
 			setDraftSubmitting(false);
 		}
 	};
-	const canDrainBriefingNow = () => {
-		if (walkPhaseRef.current === "idle") return true;
-		return Boolean(walkPhaseRef.current === "listening" && streamClientRef.current?.isReady() && !streamClientRef.current?.isSpeaking() && !streamClientRef.current?.isUserSpeaking());
+	const syncCoordinatorUi = () => {
+		const coord = coordinatorRef.current;
+		if (!coord) return;
+		const snap = coord.getSnapshot();
+		queuePausedRef.current = snap.paused;
+		setQueuePaused(snap.paused);
+		if (snap.awaitingTriage || snap.paused && snap.totalCount > 0) setTriageState({
+			approvals: snap.approvalCount,
+			completed: snap.completedCount,
+			total: snap.totalCount,
+			hasInterrupted: snap.hasInterrupted,
+			prompt: snap.lastTriagePrompt || "",
+			paused: snap.paused
+		});
+		else setTriageState(null);
+		if (streamClientRef.current?.isReady()) streamClientRef.current.sendContext({
+			triagePending: snap.awaitingTriage,
+			lang: getActiveVoiceLang()
+		});
 	};
-	const drainBriefingQueue = async () => {
-		if (drainingBriefingRef.current || !walkOpenRef.current || queuePausedRef.current) return;
-		if (!canDrainBriefingNow()) return;
-		const nextItem = briefingQueueRef.current.shift();
-		if (!nextItem) return;
+	const isUserBusyForBriefing = () => {
+		if (drainingBriefingRef.current) return true;
+		if (activeDraftRef.current || activePinRef.current) return true;
+		const phase = walkPhaseRef.current;
+		if (phase === "thinking" || phase === "transcribing" || phase === "speaking") return true;
+		if (phase === "listening") return !Boolean(streamClientRef.current?.isReady() && !streamClientRef.current?.isSpeaking() && !streamClientRef.current?.isUserSpeaking());
+		return false;
+	};
+	const reconcileBriefingInbox = (extra = {}) => {
+		const coord = coordinatorRef.current;
+		if (!coord) return {
+			removed: [],
+			remainingCount: 0,
+			activeItemStale: false
+		};
+		const hubSnap = extra.stateSnapshot || summarizeHubState(window.__dshLastHubState);
+		const mergedReadTs = {
+			...hubSnap.readSessionTimestamps,
+			...extra.readSessionTimestamps || {}
+		};
+		const res = coord.reconcile({
+			activeApprovalKeys: hubSnap.activeApprovalKeys,
+			handledApprovalKeys: extra.handledApprovalKeys || null,
+			readSessionIds: extra.readSessionIds || null,
+			readSessionTimestamps: mergedReadTs,
+			runningSessionKeys: hubSnap.runningSessionKeys
+		});
+		if (res.removed.length > 0) {
+			const removedKeys = new Set(res.removed.map((it) => it.key));
+			const removedIds = new Set(res.removed.map((it) => it.id));
+			const filtered = queueItemsRef.current.filter((qi) => !((qi.status === "pending" || qi.status === "partial") && (removedIds.has(qi.id) || removedKeys.has(qi.key))));
+			if (filtered.length !== queueItemsRef.current.length) syncQueueState(filtered);
+		}
+		syncCoordinatorUi();
+		return res;
+	};
+	const scheduleCoordinatorTick = (delayMs = 180) => {
+		if (coordinatorTickTimerRef.current) clearTimeout(coordinatorTickTimerRef.current);
+		coordinatorTickTimerRef.current = setTimeout(() => {
+			coordinatorTickTimerRef.current = null;
+			runBriefingCoordinatorTick();
+		}, Math.max(20, delayMs));
+	};
+	const speakTriagePrompt = async (spokenText, counts) => {
+		if (!walkOpenRef.current || !spokenText) return;
 		drainingBriefingRef.current = true;
 		let startedAutoListen = false;
-		const qId = nextItem.queueItemId || "";
+		try {
+			const cfg = configRef.current;
+			const duckMusic = cfg.prefs.duckMusicMode !== false;
+			const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+			const badge = getActiveVoiceLang() === "en" ? `📋 Waiting · ${counts.approvals} approval · ${counts.completed} result` : `📋 待播报请示 · ${counts.approvals} 审批 · ${counts.completed} 结论`;
+			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
+			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
+				streamClientRef.current.sendContext({
+					triagePending: true,
+					lang: getActiveVoiceLang()
+				});
+				playEarcon("listen");
+				setLastReplyText(spokenText);
+				setLastActionBadge(badge);
+				streamClientRef.current.speakChunks([spokenText], spokenText);
+				startedAutoListen = true;
+				return;
+			}
+			if (duckMusic) setWalkAudioSessionMode("transient");
+			playEarcon("listen");
+			setLastReplyText(spokenText);
+			setLastActionBadge(badge);
+			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current);
+			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			await speakWalkReply([spokenText], void 0, {
+				keepAudioSessionAfter: micReadyForAutoListen,
+				allowNativeFallback: true
+			});
+			if (bargeInTriggeredRef.current) {
+				startedAutoListen = true;
+				return;
+			}
+			if ((wantsAutoListen ? micReadyForAutoListen || await canNativeAutoListenNow() : false) && walkOpenRef.current && walkPhaseRef.current === "idle") {
+				startedAutoListen = true;
+				startWalkListening({
+					isAutoFollowUp: true,
+					preferNativeFastReply: true
+				});
+			}
+		} catch {
+			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
+		} finally {
+			drainingBriefingRef.current = false;
+			syncCoordinatorUi();
+			if (!startedAutoListen && coordinatorRef.current?.getSnapshot().totalCount === 0) notifyNativeBackgroundWakeDone();
+		}
+	};
+	const speakBriefingItem = async (nextItem, { spokenPrefix = "" } = {}) => {
+		if (!nextItem || !walkOpenRef.current) return;
+		drainingBriefingRef.current = true;
+		activeBriefingItemRef.current = nextItem;
+		let startedAutoListen = false;
+		let handedToLiveStream = false;
+		let wasStaleSkip = false;
+		const qId = nextItem.id || "";
 		if (qId) {
 			activeQueueItemIdRef.current = qId;
 			const idx = queueItemsRef.current.findIndex((it) => it.id === qId);
-			syncQueueState(queueItemsRef.current.map((it) => it.id === qId ? {
+			if (idx >= 0) syncQueueState(queueItemsRef.current.map((it) => it.id === qId ? {
 				...it,
 				status: "playing"
-			} : it), idx >= 0 ? idx : queueCursorRef.current);
+			} : it), idx);
 		}
 		try {
 			const cfg = configRef.current;
@@ -10560,10 +11405,20 @@ function VoiceCopilotSheets() {
 					agentId: nextItem.agentId || "",
 					title: nextItem.title || "",
 					dedupeKey
-				})) return;
+				})) {
+					coordinatorRef.current?.finishSpeaking(qId);
+					if (qId) updateQueueItemStatus(qId, { status: "done" });
+					return;
+				}
 			}
-			if (!await claimNativeBriefingKey(dedupeKey)) return;
-			const data = await (await apiCall("/api/voice/briefing", {
+			if (!await claimNativeBriefingKey(dedupeKey)) {
+				wasStaleSkip = true;
+				coordinatorRef.current?.finishSpeaking(qId);
+				if (qId) updateQueueItemStatus(qId, { status: "done" });
+				return;
+			}
+			const activeLang = getActiveVoiceLang();
+			const res = await apiCall("/api/voice/briefing", {
 				method: "POST",
 				body: JSON.stringify({
 					kind: nextItem.kind,
@@ -10572,13 +11427,27 @@ function VoiceCopilotSheets() {
 					agentId: nextItem.agentId || "",
 					profileId: cfg.activeProfile.id,
 					voiceSessionId: voiceSessionIdRef.current,
-					detailLevel: cfg.prefs.briefingDetail || "detailed"
+					detailLevel: cfg.prefs.briefingDetail || "detailed",
+					lang: activeLang
 				})
-			})).json().catch(() => null);
+			});
+			const data = await res.json().catch(() => null);
 			if (!walkOpenRef.current) return;
-			const fallbackText = nextItem.kind === "approval" ? `注意，${nextItem.hostName} 收到新的审批请求：${nextItem.title || nextItem.code}。请说放行或拒绝。` : `${nextItem.hostName} 上的任务「${nextItem.title || ""}」已完成。`;
-			const spokenText = String(data?.spokenReply || fallbackText).trim();
-			const chunks = Array.isArray(data?.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [spokenText];
+			if (!res.ok || !data?.ok || data?.stale) {
+				wasStaleSkip = true;
+				coordinatorRef.current?.finishSpeaking(qId);
+				if (qId) syncQueueState(queueItemsRef.current.filter((it) => it.id !== qId));
+				return;
+			}
+			const rawReply = String(data.spokenReply || "").trim();
+			if (!rawReply) {
+				wasStaleSkip = true;
+				coordinatorRef.current?.finishSpeaking(qId);
+				return;
+			}
+			const spokenText = spokenPrefix ? `${spokenPrefix} ${rawReply}` : rawReply;
+			const baseChunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [rawReply];
+			const chunks = spokenPrefix ? [spokenPrefix, ...baseChunks] : baseChunks;
 			if (qId) updateQueueItemStatus(qId, {
 				spokenText,
 				spokenChunks: chunks
@@ -10601,13 +11470,15 @@ function VoiceCopilotSheets() {
 				streamClientRef.current.sendContext({
 					activeHostId: focusedSessionRef.current?.hostId || nextItem.hostId,
 					activeSessionId: focusedSessionRef.current?.agentId || nextItem.agentId || "",
-					focusedApproval: focusedApprovalRef.current
+					focusedApproval: focusedApprovalRef.current,
+					lang: activeLang,
+					triagePending: false
 				});
 				playEarcon(nextItem.kind === "approval" ? "approval" : "done");
 				setLastReplyText(spokenText);
 				setLastActionBadge(nextItem.kind === "approval" ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : "新"}待审批 ${nextItem.code || ""}` : `✅ 任务完成${data?.summarizedByBrain ? " · AI 摘要" : ""}`);
 				streamClientRef.current.speakChunks(chunks, spokenText);
-				if (qId) updateQueueItemStatus(qId, { status: "done" });
+				handedToLiveStream = true;
 				startedAutoListen = true;
 				return;
 			}
@@ -10626,6 +11497,8 @@ function VoiceCopilotSheets() {
 				startedAutoListen = true;
 				return;
 			}
+			coordinatorRef.current?.finishSpeaking(qId);
+			activeBriefingItemRef.current = null;
 			if (qId) updateQueueItemStatus(qId, { status: "done" });
 			const canListenAfterSpeak = wantsAutoListen ? micReadyForAutoListen || await canNativeAutoListenNow() : false;
 			if (canListenAfterSpeak && walkOpenRef.current && walkPhaseRef.current === "idle") {
@@ -10637,23 +11510,106 @@ function VoiceCopilotSheets() {
 				});
 			} else if (wantsAutoListen) postNativeVoiceDiag("auto_listen_skipped", `kind=${nextItem.kind} can=${canListenAfterSpeak ? 1 : 0} open=${walkOpenRef.current ? 1 : 0} phase=${walkPhaseRef.current}`);
 		} catch {
+			coordinatorRef.current?.finishSpeaking(qId);
+			activeBriefingItemRef.current = null;
 			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
 		} finally {
 			drainingBriefingRef.current = false;
-			if (walkOpenRef.current && walkPhaseRef.current === "idle" && briefingQueueRef.current.length > 0) setTimeout(() => {
-				drainBriefingQueue();
-			}, 250);
-			else if (!startedAutoListen && briefingQueueRef.current.length === 0) notifyNativeBackgroundWakeDone();
+			if (!handedToLiveStream && !bargeInTriggeredRef.current) activeBriefingItemRef.current = null;
+			syncCoordinatorUi();
+			const remaining = coordinatorRef.current?.getSnapshot().totalCount || 0;
+			if (wasStaleSkip && walkOpenRef.current && remaining > 0) scheduleCoordinatorTick(80);
+			else if (!handedToLiveStream && !startedAutoListen && walkOpenRef.current && walkPhaseRef.current === "idle" && remaining > 0) scheduleCoordinatorTick(280);
+			else if (!startedAutoListen && remaining === 0) notifyNativeBackgroundWakeDone();
 		}
 	};
+	const runBriefingCoordinatorTick = async () => {
+		if (!walkOpenRef.current || drainingBriefingRef.current) return;
+		reconcileBriefingInbox();
+		const coord = coordinatorRef.current;
+		if (!coord) return;
+		const next = coord.decideNextAction({
+			isUserBusy: isUserBusyForBriefing(),
+			lang: getActiveVoiceLang()
+		});
+		syncCoordinatorUi();
+		if (next.action === "ask_triage" && next.spokenReply) {
+			await speakTriagePrompt(next.spokenReply, next.counts || {
+				approvals: 0,
+				completed: 0,
+				total: 0,
+				hasInterrupted: false
+			});
+			return;
+		}
+		if (next.action === "speak_item" && next.item) await speakBriefingItem(next.item);
+	};
+	const handleTriageDecision = async (decisionOrText, { fromButton = false, heardLabel = "" } = {}) => {
+		const coord = coordinatorRef.current;
+		if (!coord) return false;
+		reconcileBriefingInbox();
+		const lang = getActiveVoiceLang();
+		const res = coord.applyTriageDecision(decisionOrText, { lang });
+		if (!res.handled) return false;
+		syncCoordinatorUi();
+		const badge = (lang === "en" ? {
+			approvals_first: "🔔 Approvals First",
+			completed_first: "✅ Results First",
+			continue_all: "▶️ Continuing All",
+			defer: "⏸️ Deferred for Later",
+			pick_index: "▶️ Playing Picked Item"
+		} : {
+			approvals_first: "🔔 先听待审批",
+			completed_first: "✅ 先听任务结论",
+			continue_all: "▶️ 顺序继续播报",
+			defer: "⏸️ 已暂存稍后再播",
+			pick_index: "▶️ 播报指定条目"
+		})[res.decisionKind || "continue_all"] || "▶️ 播报调度";
+		setLastActionBadge(badge);
+		if (heardLabel || typeof decisionOrText === "string") {
+			const d = /* @__PURE__ */ new Date();
+			const tStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+			setWalkReceipts((prev) => [{
+				id: `${Date.now()}_tr`,
+				time: tStr,
+				heard: (heardLabel || String(decisionOrText)).slice(0, 28),
+				badge,
+				ok: true
+			}, ...prev].slice(0, 3));
+		}
+		playEarcon("done");
+		if (res.decisionKind === "defer" || !res.nextItem) {
+			const reply = String(res.spokenReply || "").trim();
+			if (reply) {
+				setLastReplyText(reply);
+				if (streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline") streamClientRef.current.speakChunks([reply], reply);
+				else if (!fromButton || configRef.current?.prefs?.autoPlayWalkReplies !== false) speakWalkReply([reply]);
+			}
+			return true;
+		}
+		if (walkPhaseRef.current === "listening" && !streamClientRef.current?.isActive()) stopAllListening("triage_choice");
+		speakBriefingItem(res.nextItem, { spokenPrefix: res.spokenPrefix || "" });
+		return true;
+	};
 	A(() => {
+		const onSessionRead = (ev) => {
+			const sid = String(ev?.detail?.sessionId || "").trim();
+			const readTs = Number(ev?.detail?.readTs) || Date.now();
+			if (!sid) return;
+			reconcileBriefingInbox({
+				readSessionIds: /* @__PURE__ */ new Set([sid]),
+				readSessionTimestamps: { [sid]: readTs }
+			});
+		};
 		const onHubState = (ev) => {
 			if (!configLoadedRef.current) refreshConfig(true);
 			const snap = summarizeHubState(ev?.detail || window.__dshLastHubState);
 			setHubSummary(snap);
 			if (!walkOpenRef.current) return;
+			reconcileBriefingInbox({ stateSnapshot: snap });
 			const mode = configRef.current?.prefs?.proactiveBriefing || "approvals";
 			if (mode === "manual") return;
+			const busyNow = isUserBusyForBriefing();
 			let enqueued = false;
 			const addedQueueItems = [];
 			for (const a of snap.approvals) {
@@ -10661,71 +11617,79 @@ function VoiceCopilotSheets() {
 				if (seenApprovalsRef.current.has(k)) continue;
 				seenApprovalsRef.current.add(k);
 				const qItemId = `qi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-				addedQueueItems.push({
+				const enqRes = coordinatorRef.current?.enqueue({
 					id: qItemId,
 					kind: "approval",
-					priority: 0,
 					key: k,
 					hostId: a.hostId,
 					hostName: a.hostName,
 					code: a.code,
 					agentId: a.agentId,
-					title: a.title || a.code,
-					status: "pending",
-					createdAt: Date.now()
-				});
-				const insertIdx = briefingQueueRef.current.findIndex((q) => q.kind !== "approval");
-				const entry = {
-					kind: "approval",
-					key: k,
-					hostId: a.hostId,
-					hostName: a.hostName,
-					code: a.code,
-					agentId: a.agentId,
-					title: a.title,
-					queueItemId: qItemId
-				};
-				if (insertIdx >= 0) briefingQueueRef.current.splice(insertIdx, 0, entry);
-				else briefingQueueRef.current.push(entry);
-				enqueued = true;
+					title: a.title || a.code
+				}, { isUserBusy: busyNow });
+				if (enqRes?.added) {
+					addedQueueItems.push({
+						id: enqRes.item.id,
+						kind: "approval",
+						priority: 0,
+						key: k,
+						hostId: a.hostId,
+						hostName: a.hostName,
+						code: a.code,
+						agentId: a.agentId,
+						title: a.title || a.code,
+						status: "pending",
+						createdAt: Date.now()
+					});
+					enqueued = true;
+				}
 			}
 			if (mode === "all") {
 				const nowTs = Date.now();
 				for (const c of snap.completedKeys) {
 					if (seenCompletedRef.current.has(c.key)) continue;
 					seenCompletedRef.current.add(c.key);
+					const alreadyReadAt = Number(snap.readSessionTimestamps[c.agentId] || 0);
+					if (alreadyReadAt > 0 && c.conclusionAt > 0 && alreadyReadAt >= c.conclusionAt) continue;
 					if (nowTs - (recentPushAgentsRef.current.get(`${c.hostId}:${c.agentId}`) || 0) < 18e3) continue;
 					const qItemId = `qi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-					addedQueueItems.push({
+					const enqRes = coordinatorRef.current?.enqueue({
 						id: qItemId,
 						kind: "completed",
-						priority: 1,
 						key: c.key,
 						hostId: c.hostId,
 						hostName: c.hostName,
 						agentId: c.agentId,
 						title: c.title || "任务完成",
-						status: "pending",
-						createdAt: Date.now()
-					});
-					briefingQueueRef.current.push({
-						kind: "completed",
-						key: c.key,
-						hostId: c.hostId,
-						hostName: c.hostName,
-						agentId: c.agentId,
-						title: c.title,
-						queueItemId: qItemId
-					});
-					enqueued = true;
+						conclusionAt: c.conclusionAt
+					}, { isUserBusy: busyNow });
+					if (enqRes?.added) {
+						addedQueueItems.push({
+							id: enqRes.item.id,
+							kind: "completed",
+							priority: 1,
+							key: c.key,
+							hostId: c.hostId,
+							hostName: c.hostName,
+							agentId: c.agentId,
+							title: c.title || "任务完成",
+							status: "pending",
+							createdAt: Date.now()
+						});
+						enqueued = true;
+					}
 				}
 			}
 			if (addedQueueItems.length > 0) syncQueueState([...queueItemsRef.current, ...addedQueueItems]);
-			if (briefingQueueRef.current.length > 12) briefingQueueRef.current.splice(0, briefingQueueRef.current.length - 12);
-			if (enqueued && canDrainBriefingNow()) drainBriefingQueue();
+			syncCoordinatorUi();
+			if (enqueued && !isUserBusyForBriefing()) scheduleCoordinatorTick(160);
 		};
 		window.addEventListener("dsh:hub-state", onHubState);
-		return () => window.removeEventListener("dsh:hub-state", onHubState);
+		window.addEventListener("dsh:session-read", onSessionRead);
+		return () => {
+			window.removeEventListener("dsh:hub-state", onHubState);
+			window.removeEventListener("dsh:session-read", onSessionRead);
+		};
 	}, []);
 	const stopAllListening = (reason = "abort", { skipRearmKeepAlive = false } = {}) => {
 		bargeInMonitorRef.current?.stop();
@@ -10766,7 +11730,8 @@ function VoiceCopilotSheets() {
 				body: JSON.stringify({
 					audioBase64: rec.wavBase64,
 					mimeType: "audio/wav",
-					profileId: cfg.activeProfile.id
+					profileId: cfg.activeProfile.id,
+					lang: getActiveVoiceLang()
 				})
 			});
 			const data = await res.json().catch(() => null);
@@ -10785,6 +11750,11 @@ function VoiceCopilotSheets() {
 			playerRef.current?.setVolume(1);
 			postNativeVoiceDiag("barge_in_accepted", `reason=${verdict.reason} stopOnly=${verdict.stopOnly ? 1 : 0} len=${verdict.cleaned.length}`);
 			if (verdict.stopOnly) {
+				if (activeBriefingItemRef.current) {
+					coordinatorRef.current?.markInterruptedUnresolved(activeBriefingItemRef.current, { byStopOnly: true });
+					activeBriefingItemRef.current = null;
+					syncCoordinatorUi();
+				}
 				setLastUserText(verdict.cleaned);
 				setLastActionBadge("🔇 已语音打断播报");
 				setWalkPhase("idle");
@@ -10862,13 +11832,30 @@ function VoiceCopilotSheets() {
 	const handleWalkUserText = async (spokenText, sttMs = null, wavKb = null, fromTextInput = false) => {
 		const clean = String(spokenText || "").trim();
 		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
+		const activeLang = getActiveVoiceLang();
 		if (!clean) {
 			setWalkPhase("idle");
 			if (duckMusic) setWalkAudioSessionMode("ambient");
-			setLastReplyText("刚才没有听到清晰人声，轻点圆球再说一次。");
+			setLastReplyText(activeLang === "en" ? "I did not hear clear speech. Tap the mic orb and try again." : "刚才没有听到清晰人声，轻点圆球再说一次。");
 			return;
 		}
 		setLastUserText(clean);
+		const coord = coordinatorRef.current;
+		const coordSnap = coord?.getSnapshot();
+		if (coord && coordSnap && (coordSnap.awaitingTriage || coordSnap.paused && coordSnap.totalCount > 0)) {
+			const decision = parseTriageDecision(clean, activeLang);
+			if (decision) {
+				setWalkPhase("idle");
+				await handleTriageDecision(decision, { heardLabel: clean });
+				return;
+			}
+		}
+		const interruptedItem = activeBriefingItemRef.current;
+		activeBriefingItemRef.current = null;
+		if (coord && !activeDraftRef.current && !activePinRef.current) {
+			coord.markUserBusy();
+			syncCoordinatorUi();
+		}
 		setWalkPhase("thinking");
 		setLastActionBadge("");
 		try {
@@ -10883,6 +11870,7 @@ function VoiceCopilotSheets() {
 					activeSessionId: recentFocused?.agentId || snap.activeSessionId,
 					focusedApproval: focusedApprovalRef.current,
 					profileId: configRef.current.activeProfile.id,
+					lang: activeLang,
 					dryRun: false
 				})
 			});
@@ -10891,15 +11879,36 @@ function VoiceCopilotSheets() {
 				error: `HTTP ${res.status}`
 			}));
 			if (!res.ok || !data?.ok) {
+				if (interruptedItem && coord) {
+					coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
+					syncCoordinatorUi();
+				}
 				playEarcon("alert");
 				setWalkPhase("idle");
 				if (duckMusic) setWalkAudioSessionMode("ambient");
-				const errMsg = data?.error || "语音大脑调用失败，请检查密钥与网络";
+				const errMsg = data?.error || (activeLang === "en" ? "Voice brain request failed. Check API key and network." : "语音大脑调用失败，请检查密钥与网络");
 				setLastReplyText(errMsg);
 				setLastActionBadge("❌ 调用失败");
 				return;
 			}
-			const reply = String(data.spokenReply || "已处理。");
+			if (data.execution?.executed && [
+				"approve",
+				"reject",
+				"answer_question"
+			].includes(String(data.execution.type || ""))) {
+				const handledHost = String(data.execution?.approval?.hostId || data.execution?.hostId || data.action?.hostId || "");
+				const handledCode = String(data.execution?.approval?.code || data.action?.code || "").toUpperCase();
+				if (handledHost && handledCode) reconcileBriefingInbox({ handledApprovalKeys: /* @__PURE__ */ new Set([`${handledHost}:${handledCode}`]) });
+				const resolvedInterrupted = Boolean(interruptedItem && interruptedItem.kind === "approval" && (!handledCode || String(interruptedItem.code || "").toUpperCase() === handledCode));
+				if (interruptedItem && !resolvedInterrupted && coord) {
+					coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
+					syncCoordinatorUi();
+				}
+			} else if (interruptedItem && coord) {
+				coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
+				syncCoordinatorUi();
+			}
+			const reply = String(data.spokenReply || (activeLang === "en" ? "Done." : "已处理。"));
 			const chunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length ? data.spokenChunks : [reply];
 			setLastReplyText(reply);
 			setActivePin(data.pinChallenge || null);
@@ -11017,9 +12026,7 @@ function VoiceCopilotSheets() {
 					noSpeechTimeoutMs: aiTabActiveRef.current ? 14e3 : 7e3,
 					silentOnNoMic: true
 				});
-			} else if (walkOpenRef.current && walkPhaseRef.current === "idle" && briefingQueueRef.current.length > 0) setTimeout(() => {
-				drainBriefingQueue();
-			}, 350);
+			} else if (walkOpenRef.current && walkPhaseRef.current === "idle" && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(400);
 		} catch (err) {
 			playEarcon("alert");
 			setWalkPhase("idle");
@@ -11038,9 +12045,7 @@ function VoiceCopilotSheets() {
 			setWalkPhase("idle");
 			if (aiTabActiveRef.current) setLastActionBadge("⏸️ 暂未听到说话 · 已待命");
 			if (duckMusic) setWalkAudioSessionMode("ambient");
-			if (walkOpenRef.current && briefingQueueRef.current.length > 0) setTimeout(() => {
-				drainBriefingQueue();
-			}, 350);
+			if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(350);
 			else notifyNativeBackgroundWakeDone();
 			return;
 		}
@@ -11057,7 +12062,8 @@ function VoiceCopilotSheets() {
 				body: JSON.stringify({
 					audioBase64: rec.wavBase64,
 					mimeType: "audio/wav",
-					profileId: configRef.current.activeProfile.id
+					profileId: configRef.current.activeProfile.id,
+					lang: getActiveVoiceLang()
 				})
 			});
 			const data = await res.json().catch(() => ({
@@ -11111,7 +12117,7 @@ function VoiceCopilotSheets() {
 		}
 		setWalkAudioSessionMode("play-and-record");
 		const rec = new SR();
-		rec.lang = "zh-CN";
+		rec.lang = getActiveVoiceLang() === "en" ? "en-US" : "zh-CN";
 		rec.interimResults = true;
 		rec.continuous = false;
 		let finalText = "";
@@ -11143,9 +12149,7 @@ function VoiceCopilotSheets() {
 			else {
 				setWalkPhase("idle");
 				if (duckMusic) setWalkAudioSessionMode("ambient");
-				if (walkOpenRef.current && briefingQueueRef.current.length > 0) setTimeout(() => {
-					drainBriefingQueue();
-				}, 350);
+				if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(350);
 			}
 		};
 		nativeRecRef.current = rec;
@@ -11163,6 +12167,10 @@ function VoiceCopilotSheets() {
 	const applyStreamTurnResult = (data, heardText = "", fromRealtimeTool = false) => {
 		if (!data || !data.ok) return;
 		const clean = String(heardText || data.userText || "").trim();
+		if (data.fastPath === "triage_decision" && data.triageDecision) {
+			handleTriageDecision(data.triageDecision, { heardLabel: clean });
+			return;
+		}
 		const reply = String(data.spokenReply || "").trim();
 		if (reply && !fromRealtimeTool) setLastReplyText(reply);
 		setActivePin(data.pinChallenge || null);
@@ -11177,11 +12185,29 @@ function VoiceCopilotSheets() {
 			streamClientRef.current?.sendContext({
 				activeHostId: String(data.focusedSession.hostId),
 				activeSessionId: String(data.focusedSession.agentId),
-				focusedApproval: focusedApprovalRef.current
+				focusedApproval: focusedApprovalRef.current,
+				lang: getActiveVoiceLang()
 			});
 		}
 		if (data.nextFocusedApproval !== void 0) focusedApprovalRef.current = data.nextFocusedApproval || null;
 		else if (data.execution?.executed) focusedApprovalRef.current = null;
+		if (data.execution?.executed && [
+			"approve",
+			"reject",
+			"answer_question"
+		].includes(String(data.execution.type || ""))) {
+			const handledHost = String(data.execution?.approval?.hostId || data.execution?.hostId || data.action?.hostId || "");
+			const handledCode = String(data.execution?.approval?.code || data.action?.code || "").toUpperCase();
+			if (handledHost && handledCode) reconcileBriefingInbox({ handledApprovalKeys: /* @__PURE__ */ new Set([`${handledHost}:${handledCode}`]) });
+			if (activeBriefingItemRef.current?.kind === "approval" && (!handledCode || String(activeBriefingItemRef.current.code || "").toUpperCase() === handledCode)) {
+				coordinatorRef.current?.finishSpeaking(activeBriefingItemRef.current.id);
+				activeBriefingItemRef.current = null;
+				syncCoordinatorUi();
+			}
+		} else if (data.playbackControl?.kind !== "barge_in_stop") {
+			coordinatorRef.current?.markUserBusy();
+			syncCoordinatorUi();
+		}
 		const pushReceipt = (heard, badge, ok) => {
 			const d = /* @__PURE__ */ new Date();
 			const hh = String(d.getHours()).padStart(2, "0");
@@ -11198,6 +12224,11 @@ function VoiceCopilotSheets() {
 		if (data.playbackControl && data.playbackControl.kind) {
 			const pc = data.playbackControl;
 			if (pc.kind === "barge_in_stop") {
+				if (activeBriefingItemRef.current) {
+					coordinatorRef.current?.markInterruptedUnresolved(activeBriefingItemRef.current, { byStopOnly: true });
+					activeBriefingItemRef.current = null;
+					syncCoordinatorUi();
+				}
 				const b = "🔇 已语音打断播报";
 				setLastActionBadge(b);
 				pushReceipt(clean, b, true);
@@ -11259,6 +12290,8 @@ function VoiceCopilotSheets() {
 				activeHostId: recentFocused?.hostId || snap.activeHostId,
 				activeSessionId: recentFocused?.agentId || snap.activeSessionId,
 				focusedApproval: focusedApprovalRef.current,
+				lang: getActiveVoiceLang(),
+				triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage),
 				speechRate: cfg.prefs.speechRate || 1,
 				idleStandbyMs,
 				speechPlayer: playerRef.current,
@@ -11304,14 +12337,28 @@ function VoiceCopilotSheets() {
 					},
 					onSpeakingChange: (speaking) => {
 						if (speaking) setWalkPhase("speaking");
-						else if (streamClientRef.current?.isActive()) {
-							setWalkPhase("listening");
-							if (walkOpenRef.current && briefingQueueRef.current.length > 0) setTimeout(() => {
-								drainBriefingQueue();
-							}, 300);
-						} else setWalkPhase("idle");
+						else {
+							if (activeBriefingItemRef.current) {
+								const doneItem = activeBriefingItemRef.current;
+								activeBriefingItemRef.current = null;
+								coordinatorRef.current?.finishSpeaking(doneItem.id);
+								if (doneItem.id) updateQueueItemStatus(doneItem.id, { status: "done" });
+								syncCoordinatorUi();
+							}
+							if (streamClientRef.current?.isActive()) {
+								setWalkPhase("listening");
+								if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(400);
+							} else setWalkPhase("idle");
+						}
 					},
 					onBargeIn: (reason, txt) => {
+						if (activeBriefingItemRef.current) {
+							const interrupted = activeBriefingItemRef.current;
+							activeBriefingItemRef.current = null;
+							if (interrupted.id) updateQueueItemStatus(interrupted.id, { status: "partial" });
+							coordinatorRef.current?.markInterruptedUnresolved(interrupted, { byStopOnly: false });
+							syncCoordinatorUi();
+						}
 						if (streamClientRef.current?.isActive()) setWalkPhase("listening");
 						setLastActionBadge("🎙️ 已打断 · 正在听你说");
 						postNativeVoiceDiag("stream_barge_in", `reason=${reason} txt=${String(txt || "").slice(0, 24)}`);
@@ -11327,9 +12374,7 @@ function VoiceCopilotSheets() {
 						setLastActionBadge("⏸️ 暂未说话 · 已自动静音待命");
 						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
 						if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_idle_standby", { force: true });
-						if (walkOpenRef.current && briefingQueueRef.current.length > 0) setTimeout(() => {
-							drainBriefingQueue();
-						}, 300);
+						if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(350);
 						else notifyNativeBackgroundWakeDone();
 					},
 					onDiag: (ev, detail) => {
@@ -11470,11 +12515,11 @@ function VoiceCopilotSheets() {
 	const runBriefingTurn = async () => {
 		playerRef.current?.stop();
 		stopAllListening();
-		await handleWalkUserText("汇报一下当前所有电脑的待审批和任务进度");
+		await handleWalkUserText(getActiveVoiceLang() === "en" ? "Give me a status update on all pending approvals and running tasks" : "汇报一下当前所有电脑的待审批和任务进度");
 	};
 	const handleClearPin = async (rejectAlso = false) => {
 		if (rejectAlso && activePin) {
-			await handleWalkUserText("拒绝");
+			await handleWalkUserText(getActiveVoiceLang() === "en" ? "reject" : "拒绝");
 			return;
 		}
 		await apiCall("/api/voice/pin/clear", {
@@ -11482,6 +12527,7 @@ function VoiceCopilotSheets() {
 			body: JSON.stringify({ sessionId: voiceSessionIdRef.current })
 		}).catch(() => {});
 		setActivePin(null);
+		scheduleCoordinatorTick(400);
 	};
 	const updatePrefPatch = async (patch) => {
 		const res = await apiCall("/api/voice/prefs", {
@@ -11502,7 +12548,7 @@ function VoiceCopilotSheets() {
 	const handleQuickSoundCheck = async () => {
 		playerRef.current?.unlockAudio();
 		const prof = configRef.current.activeProfile || DEFAULT_CONFIG.activeProfile;
-		const sampleLine = "你好，随行语音已就绪，戴上耳机随时说话。";
+		const sampleLine = getActiveVoiceLang() === "en" ? "Hello, PocketAgents Walk Mode is ready. Put on your headphones and speak anytime." : "你好，随行语音已就绪，戴上耳机随时说话。";
 		setSoundChecking(true);
 		setSoundCheckMsg(null);
 		try {
@@ -11616,6 +12662,7 @@ function VoiceCopilotSheets() {
 					activeHostId: snap.activeHostId,
 					activeSessionId: snap.activeSessionId,
 					profileId: config.activeProfile.id,
+					lang: getActiveVoiceLang(),
 					dryRun: benchDryRun
 				})
 			});
@@ -11653,7 +12700,8 @@ function VoiceCopilotSheets() {
 					body: JSON.stringify({
 						audioBase64: rec.wavBase64,
 						mimeType: "audio/wav",
-						profileId: config.activeProfile.id
+						profileId: config.activeProfile.id,
+						lang: getActiveVoiceLang()
 					})
 				});
 				const sttData = await sttRes.json().catch(() => ({
@@ -11869,7 +12917,7 @@ function VoiceCopilotSheets() {
 			replayQueueItemAt(idx, { prefixResume: it.status === "partial" });
 		}
 	}, /* @__PURE__ */ k$1("span", { class: "walk-queue-idx" }, `${idx + 1}.`), /* @__PURE__ */ k$1("span", { class: "walk-queue-kind" }, it.kind === "approval" ? "🔔" : "✅"), /* @__PURE__ */ k$1("span", { class: "walk-queue-title" }, `${it.hostName} · ${it.title}`), /* @__PURE__ */ k$1("span", { class: "walk-queue-st" }, it.status === "playing" ? "播报中" : it.status === "partial" ? "待补播" : it.status === "done" ? "已播" : it.status === "skipped" ? "已跳过" : "排队中"))))), /* @__PURE__ */ k$1("div", {
-		class: `walk-stage ${activeDraft || activePin ? "has-active-card" : ""}`,
+		class: `walk-stage ${activeDraft || activePin || triageState ? "has-active-card" : ""}`,
 		onClick: () => {
 			if (walkPrefsOpen) {
 				setWalkPrefsOpen(false);
@@ -11908,7 +12956,27 @@ function VoiceCopilotSheets() {
 			else if (comboDiag.actionTarget === "add_realtime") openLabFromWalk({ view: "add" });
 			else openLabFromWalk({ view: "walk" });
 		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-compat-text" }, `⚠️ ${comboDiag.shortBanner}`), comboDiag.actionLabel && /* @__PURE__ */ k$1("span", { class: "walk-compat-cta" }, comboDiag.actionLabel)), activeDraft && /* @__PURE__ */ k$1("div", {
+	}, /* @__PURE__ */ k$1("span", { class: "walk-compat-text" }, `⚠️ ${comboDiag.shortBanner}`), comboDiag.actionLabel && /* @__PURE__ */ k$1("span", { class: "walk-compat-cta" }, comboDiag.actionLabel)), !activeDraft && !activePin && triageState && triageState.total > 0 && /* @__PURE__ */ k$1("div", {
+		class: "walk-triage-card",
+		id: "walkTriageCard",
+		onClick: (e) => e.stopPropagation()
+	}, /* @__PURE__ */ k$1("div", { class: "walk-triage-head" }, /* @__PURE__ */ k$1("span", { class: "walk-triage-title" }, triageState.paused ? getActiveVoiceLang() === "en" ? "📋 Briefings Held for Later" : "📋 待播报已暂存" : getActiveVoiceLang() === "en" ? "📋 Ready to Continue Briefings?" : "📋 有新播报待听，先听哪类？"), /* @__PURE__ */ k$1("span", { class: "walk-triage-counts" }, getActiveVoiceLang() === "en" ? `${triageState.approvals} approval${triageState.approvals === 1 ? "" : "s"} · ${triageState.completed} result${triageState.completed === 1 ? "" : "s"}` : `${triageState.approvals} 审批 · ${triageState.completed} 结论`)), /* @__PURE__ */ k$1("div", { class: "walk-triage-actions" }, triageState.approvals > 0 && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn primary",
+		onClick: () => void handleTriageDecision({ kind: "approvals_first" }, { fromButton: true })
+	}, getActiveVoiceLang() === "en" ? "🔔 Approvals First" : "🔔 先听审批"), triageState.completed > 0 && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn",
+		onClick: () => void handleTriageDecision({ kind: "completed_first" }, { fromButton: true })
+	}, getActiveVoiceLang() === "en" ? "✅ Results First" : "✅ 先听结论"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn",
+		onClick: () => void handleTriageDecision({ kind: "continue_all" }, { fromButton: true })
+	}, getActiveVoiceLang() === "en" ? "▶️ Continue All" : "▶️ 全部继续"), !triageState.paused && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn ghost",
+		onClick: () => void handleTriageDecision({ kind: "defer" }, { fromButton: true })
+	}, getActiveVoiceLang() === "en" ? "⏸ Later" : "⏸ 稍后"))), activeDraft && /* @__PURE__ */ k$1("div", {
 		class: `walk-draft-card ${activeDraft.status === "awaiting_confirm" ? "is-ready" : ""}`,
 		id: "walkDraftCard",
 		onClick: (e) => e.stopPropagation()
@@ -22666,18 +23734,25 @@ function initHubController() {
 	}
 	function syncSessionReadToServer(sessionId, sig, at) {
 		if (!sessionId) return;
+		const readTs = Number(at) || Date.now();
 		hubState.sessionReadState = hubState.sessionReadState || {};
 		hubState.sessionReadState[sessionId] = {
 			unread: false,
 			sig: String(sig || ""),
-			at: Number(at) || Date.now()
+			at: readTs
 		};
+		try {
+			window.dispatchEvent(new CustomEvent("dsh:session-read", { detail: {
+				sessionId: String(sessionId),
+				readTs
+			} }));
+		} catch {}
 		apiFetch("/api/sessions/read", {
 			method: "POST",
 			body: JSON.stringify({
 				sessionId,
 				sig: String(sig || ""),
-				at: Number(at) || Date.now()
+				at: readTs
 			})
 		}).catch(() => {});
 	}

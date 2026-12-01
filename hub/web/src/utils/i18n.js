@@ -1398,6 +1398,12 @@ const REGEX_ZH_TO_EN = [
   [/^❌ 撤回失败：(.+)$/, '❌ Revert failed: $1'],
   [/^✅ 已撤回对话并还原 (\d+) 个代码文件，原消息已回填至输入框$/, '✅ Reverted chat & restored $1 files; prompt filled into input'],
   [/^✅ 已撤回对话并还原 (\d+) 个代码文件$/, '✅ Reverted chat & restored $1 files'],
+  // Smart secretary briefing triage dynamic badges (v0.9.53)
+  [/^📋 待播报请示 · (\d+) 审批 · (\d+) 结论$/, '📋 Waiting · $1 approval · $2 result'],
+  [/^🔔 先听待审批$/, '🔔 Approvals First'],
+  [/^✅ 先听任务结论$/, '✅ Results First'],
+  [/^▶️ 顺序继续播报$/, '▶️ Continuing All'],
+  [/^⏸️ 已暂存稍后再播$/, '⏸️ Deferred for Later'],
 ];
 
 export function getLangPref() {

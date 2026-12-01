@@ -671,6 +671,8 @@ export interface WalkStreamStartOptions {
   activeHostId?: string;
   activeSessionId?: string;
   focusedApproval?: any;
+  lang?: 'zh' | 'en';
+  triagePending?: boolean;
   speechRate?: number;
   idleStandbyMs?: number;
   speechPlayer?: WalkSpeechPlayer | null;
@@ -843,6 +845,8 @@ export class WalkVoiceStreamClient {
         activeHostId: opts.activeHostId || '',
         activeSessionId: opts.activeSessionId || '',
         focusedApproval: opts.focusedApproval || null,
+        lang: opts.lang || 'zh',
+        triagePending: Boolean(opts.triagePending),
       });
 
       const timer = setTimeout(() => {
@@ -1242,7 +1246,7 @@ export class WalkVoiceStreamClient {
     this.cb.onBargeIn?.(opts?.reason || 'manual', opts?.text || '');
   }
 
-  sendContext(ctx: { activeHostId?: string; activeSessionId?: string; focusedApproval?: any }): void {
+  sendContext(ctx: { activeHostId?: string; activeSessionId?: string; focusedApproval?: any; lang?: 'zh' | 'en'; triagePending?: boolean }): void {
     if (ctx.focusedApproval !== undefined) {
       this.hasPendingApproval = Boolean(ctx.focusedApproval);
     }
@@ -1350,6 +1354,7 @@ export class WalkVoiceStreamClient {
 export interface StreamDictationOptions {
   authToken: string;
   profileId?: string;
+  lang?: 'zh' | 'en';
   sttOverride?: { provider: string; credId?: string; model?: string; resourceId?: string; language?: string } | null;
   keepWarmMic?: boolean;
   onWarmMicReleased?: () => void;
@@ -1559,6 +1564,7 @@ export class WalkStreamDictationSession {
       type: 'start',
       mode: 'stt_only',
       profileId: this.opts.profileId || '',
+      lang: this.opts.lang || 'zh',
       sttOverride: this.opts.sttOverride || null,
     });
 

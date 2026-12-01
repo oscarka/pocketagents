@@ -1,19 +1,22 @@
 import { randomBytes } from 'node:crypto'
 import { basename, dirname, posix as posixPath } from 'node:path'
+import { normalizeVoiceLang } from './voice-briefing-coordinator.js'
+
+export { normalizeVoiceLang }
 
 const DRAFT_TTL_MS = 5 * 60_000
 
 // ── 1. 口语确认 / 拒绝 / 含糊分类器（借鉴 Mini Health voiceWrite.ts 实战防误触规则） ──
 const NO_RE =
-  /不对|不是|错了|别建|不用建|不要建|不建|算了|先不建|先不|取消|不用了|不要了|不行|不创建|别创建|^(?:不+|不要|别+|不用|没有|否)[，,。！!\s]*$/i
+  /不对|不是|错了|别建|不用建|不要建|不建|算了|先不建|先不|取消|不用了|不要了|不行|不创建|别创建|^(?:不+|不要|别+|不用|没有|否)[，,。！!\s]*$|\b(?:no|nope|cancel|never\s*mind|nevermind|don'?t|abort|forget\s+it|stop\s+it)\b/i
 const YES_SEQ =
-  /^(?:(?:嗯|哦)[，,\s]*)?(?:(?:对|对的|对啊|对呀|是|是的|是啊|好|好的|好吧|好啊|好呀|行|行的|行吧|可以|可以的|没错|没问题|没啥问题|正确|就这样|就这么建|建吧|创建|创建吧|确认|确定|确认创建|确定创建|开始吧|跑吧|来吧|好啦|好哦|行啊|可以啊|好嘞|ok|okay|yes|yep|sure|confirm)[，,。.！!~～\s]*)+$/i
+  /^(?:(?:嗯|哦)[，,\s]*)?(?:(?:对|对的|对啊|对呀|是|是的|是啊|好|好的|好吧|好啊|好呀|行|行的|行吧|可以|可以的|没错|没问题|没啥问题|正确|就这样|就这么建|建吧|创建|创建吧|确认|确定|确认创建|确定创建|开始吧|跑吧|来吧|好啦|好哦|行啊|可以啊|好嘞|ok|okay|yes|yep|yeah|sure|confirm|goahead|doit|createit|soundsgood|looksgood)[，,。.！!~～\s]*)+$/i
 const HEDGE_RE =
-  /可能|大概|好像|应该|不一定|不确定|不太确定|不太清楚|没把握|拿不准|不知道|不清楚|等等|等一下|等下|我想想|想想|没听清|听不清|再说一遍|重复|再念|再读|嗯\.\.\.|嗯…|呃|额|吧[?？]$|是吗|对吗|是不是|行吗|可以吗/i
-const HEDGE_ONLY = /^(?:啥|什么|啊+|哈+|嗯+|哦+)[?？。！!\s]*$/
+  /可能|大概|好像|应该|不一定|不确定|不太确定|不太清楚|没把握|拿不准|不知道|不清楚|等等|等一下|等下|我想想|想想|没听清|听不清|再说一遍|重复|再念|再读|嗯\.\.\.|嗯…|呃|额|吧[?？]$|是吗|对吗|是不是|行吗|可以吗|\b(?:maybe|not\s+sure|wait|hold\s+on|repeat|say\s+(?:that\s+)?again|pardon|what)\b/i
+const HEDGE_ONLY = /^(?:啥|什么|啊+|哈+|嗯+|哦+|what|huh|uh+|um+)[?？。！!\s]*$/i
 // 只要包含转折、修改、疑问或额外新条件，绝不能走宽松肯定
 const LOOSE_BLOCK =
-  /不过|但是|但|可是|然而|改|换|问|吗|怎么|什么|为什么|还有|还想|别|没|等|再|不对|不是|\?|？/
+  /不过|但是|但|可是|然而|改|换|问|吗|怎么|什么|为什么|还有|还想|别|没|等|再|不对|不是|\?|？|\b(?:but|change|switch|instead|rename|what|why|how|wait)\b/i
 const YES_FILLER = /[就这样啊呀哦嘛呢那]/g
 
 /**
@@ -21,19 +24,20 @@ const YES_FILLER = /[就这样啊呀哦嘛呢那]/g
  * Returns `'yes' | 'no' | 'ambiguous' | 'other'`.
  */
 export function classifyVoiceReply(utter = '') {
-  const u = String(utter || '').replace(/\s+/g, '').trim()
+  const raw = String(utter || '').trim()
+  const u = raw.replace(/\s+/g, '').trim()
   if (!u) return 'ambiguous'
-  if (HEDGE_ONLY.test(u)) return 'ambiguous'
+  if (HEDGE_ONLY.test(raw)) return 'ambiguous'
   if (YES_SEQ.test(u)) return 'yes'
   const core0 = u.replace(YES_FILLER, '')
   const core = core0.replace(/^(.+?)吧[，,。.！!]*$/, (m, a) => (/^[对是]$/.test(a) ? m : a))
   if (core && core !== u && /[对是好行可建确]/.test(core) && YES_SEQ.test(core)) return 'yes'
-  if (NO_RE.test(u)) return 'no'
-  if (HEDGE_RE.test(u)) return 'ambiguous'
+  if (NO_RE.test(raw)) return 'no'
+  if (HEDGE_RE.test(raw)) return 'ambiguous'
   if (
-    u.length <= 18
-    && /(?:对|是的|是啊|好的|好吧|好啊|行|可以|没错|确认|确定|创建|建吧|就这样|没问题|ok|yes)/i.test(u)
-    && !LOOSE_BLOCK.test(u)
+    u.length <= 24
+    && /(?:对|是的|是啊|好的|好吧|好啊|行|可以|没错|确认|确定|创建|建吧|就这样|没问题|\b(?:ok|okay|yes|yeah|yep|sure|confirm|go\s+ahead|sounds\s+good|do\s+it|create\s+it)\b)/i.test(raw)
+    && !LOOSE_BLOCK.test(raw)
   ) {
     return 'yes'
   }
@@ -57,23 +61,34 @@ const SPEED_CN_MAP = {
   零点八倍: 0.8,
 }
 
-export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0) {
+export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0, lang = '') {
   const raw = String(utter || '').trim()
   const compact = raw
     .replace(/[，,。！!？?~～\s]+/g, '')
     .replace(/(?<!\d)\.|\.(?!\d)/g, '')
-  if (!compact || compact.length > 22) return null
+  if (!compact || compact.length > 28) return null
 
   const cur = clampRate(currentRate)
+  const isEn = normalizeVoiceLang(lang, raw) === 'en'
 
-  // Explicit numeric speed: "1.5倍速", "调到1.25倍", "2倍速"
+  // Explicit numeric speed: "1.5倍速", "调到1.25倍", "2倍速", "1.5x", "set speed to 1.5"
   const numRate = /(?:调到|设成|设为|换成|语速)?([0-2](?:\.\d{1,2})?)倍(?:速)?$/.exec(compact)
   if (numRate && /^(?:调到|设成|设为|换成|语速|播报|语音)?[0-2](?:\.\d{1,2})?倍(?:速)?$/.test(compact)) {
     const nextRate = clampRate(parseFloat(numRate[1]))
     return {
       kind: 'set_speed',
       speechRate: nextRate,
-      spokenReply: `已调到 ${nextRate} 倍速。`,
+      spokenReply: isEn ? `Playback speed set to ${nextRate}x.` : `已调到 ${nextRate} 倍速。`,
+    }
+  }
+
+  const enNumRate = /^(?:set\s+speed\s+(?:to\s+)?|speed\s+(?:to\s+)?|playback\s+speed\s+)?([0-2](?:\.\d{1,2})?)\s*x(?:\s+speed)?[.!?\s]*$/i.exec(raw)
+  if (enNumRate) {
+    const nextRate = clampRate(parseFloat(enNumRate[1]))
+    return {
+      kind: 'set_speed',
+      speechRate: nextRate,
+      spokenReply: isEn ? `Playback speed set to ${nextRate}x.` : `已调到 ${nextRate} 倍速。`,
     }
   }
 
@@ -82,54 +97,63 @@ export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0) {
       return {
         kind: 'set_speed',
         speechRate: rateVal,
-        spokenReply: `已调到 ${rateVal} 倍速。`,
+        spokenReply: isEn ? `Playback speed set to ${rateVal}x.` : `已调到 ${rateVal} 倍速。`,
       }
     }
   }
 
   // Faster / Slower / Normal
-  if (/^(?:再)?(?:加速|快一点|快点|说快点|说快一点|念快点|念快一点|播快点|播快一点|提速|快些|太慢了|太慢了快点|faster|speedup)[吧啊呀啦哦]*$/i.test(compact)) {
+  if (/^(?:再)?(?:加速|快一点|快点|说快点|说快一点|念快点|念快一点|播快点|播快一点|提速|快些|太慢了|太慢了快点|faster|speedup|speakfaster|talkfaster|gofaster)[吧啊呀啦哦]*$/i.test(compact)) {
     const nextRate = clampRate(cur + 0.25)
     return {
       kind: 'set_speed',
       speechRate: nextRate,
-      spokenReply: nextRate >= 2.0 && cur >= 2.0 ? '已经是最快 2 倍速了。' : `已加速到 ${nextRate} 倍速。`,
+      spokenReply: isEn
+        ? (nextRate >= 2.0 && cur >= 2.0 ? 'Already at maximum 2x speed.' : `Speed increased to ${nextRate}x.`)
+        : (nextRate >= 2.0 && cur >= 2.0 ? '已经是最快 2 倍速了。' : `已加速到 ${nextRate} 倍速。`),
     }
   }
-  if (/^(?:再)?(?:减速|慢一点|慢点|说慢点|说慢一点|念慢点|念慢一点|播慢点|播慢一点|放慢|慢些|太快了|太快了慢点|slower|slowdown)[吧啊呀啦哦]*$/i.test(compact)) {
+  if (/^(?:再)?(?:减速|慢一点|慢点|说慢点|说慢一点|念慢点|念慢一点|播慢点|播慢一点|放慢|慢些|太快了|太快了慢点|slower|slowdown|speakslower|talkslower|goslower)[吧啊呀啦哦]*$/i.test(compact)) {
     const nextRate = clampRate(cur - 0.25)
     return {
       kind: 'set_speed',
       speechRate: nextRate,
-      spokenReply: nextRate <= 0.75 && cur <= 0.75 ? '已经是最慢 0.75 倍速了。' : `已放慢到 ${nextRate} 倍速。`,
+      spokenReply: isEn
+        ? (nextRate <= 0.75 && cur <= 0.75 ? 'Already at minimum 0.75x speed.' : `Speed slowed down to ${nextRate}x.`)
+        : (nextRate <= 0.75 && cur <= 0.75 ? '已经是最慢 0.75 倍速了。' : `已放慢到 ${nextRate} 倍速。`),
     }
   }
-  if (/^(?:恢复原速|正常语速|原速|默认语速|正常速度|恢复正常语速|normalspeed)[吧啊呀啦哦]*$/i.test(compact)) {
+  if (/^(?:恢复原速|正常语速|原速|默认语速|正常速度|恢复正常语速|normalspeed|defaultspeed|resetspeed|regularspeed)[吧啊呀啦哦]*$/i.test(compact)) {
     return {
       kind: 'set_speed',
       speechRate: 1.0,
-      spokenReply: '已恢复正常 1 倍速。',
+      spokenReply: isEn ? 'Playback speed reset to normal 1x.' : '已恢复正常 1 倍速。',
     }
   }
 
   // Queue navigation
-  if (/^(?:下一条|下一个|跳过|跳过这条|换下一条|继续下一条|播下一条|next|skip)[吧啊呀啦哦]*$/i.test(compact)) {
-    return { kind: 'queue_next', spokenReply: '好的，切到下一条。' }
+  if (/^(?:下一条|下一个|跳过|跳过这条|换下一条|继续下一条|播下一条|next|nextone|skip|skipthis|nextitem)[吧啊呀啦哦]*$/i.test(compact)) {
+    return { kind: 'queue_next', spokenReply: isEn ? 'Skipping to the next item.' : '好的，切到下一条。' }
   }
-  if (/^(?:上一条|上一个|回到上一条|前一条|播上一条|prev|previous)[吧啊呀啦哦]*$/i.test(compact)) {
-    return { kind: 'queue_prev', spokenReply: '好的，回到上一条。' }
+  if (/^(?:上一条|上一个|回到上一条|前一条|播上一条|prev|previous|previousone|goback|lastone)[吧啊呀啦哦]*$/i.test(compact)) {
+    return { kind: 'queue_prev', spokenReply: isEn ? 'Going back to the previous item.' : '好的，回到上一条。' }
   }
-  if (/^(?:再念一遍|重播|再说一遍|重复一遍|没听清再说一遍|再读一遍|重听|repeat|replay)[吧啊呀啦哦]*$/i.test(compact)) {
-    return { kind: 'queue_repeat', spokenReply: '好的，再为你念一遍。' }
+  if (/^(?:再念一遍|重播|再说一遍|重复一遍|没听清再说一遍|再读一遍|重听|repeat|replay|sayagain|saythatagain|repeatthat)[吧啊呀啦哦]*$/i.test(compact)) {
+    return { kind: 'queue_repeat', spokenReply: isEn ? 'Sure, repeating that for you.' : '好的，再为你念一遍。' }
   }
-  if (/^(?:先不聊了|不聊了|挂断|结束通话|结束对话|停止监听|暂停监听|退下|先退下|休息一下|休息吧|好了不用听了|不用听我说了|待命吧|静音待命)[吧啊呀啦哦]*$/i.test(compact)) {
-    return { kind: 'handsfree_pause', spokenReply: '好的，我先静音待命，想聊时随时点我说话。' }
+  if (/^(?:先不聊了|不聊了|挂断|结束通话|结束对话|停止监听|暂停监听|退下|先退下|休息一下|休息吧|好了不用听了|不用听我说了|待命吧|静音待命|stoplistening|hangup|endcall|gostandby|standby|thatsall|that'sall|mute)[吧啊呀啦哦]*$/i.test(compact)) {
+    return {
+      kind: 'handsfree_pause',
+      spokenReply: isEn
+        ? 'Okay, standing by quietly. Tap the mic whenever you want to talk.'
+        : '好的，我先静音待命，想聊时随时点我说话。',
+    }
   }
-  if (/^(?:暂停播报|先暂停|暂停一下|暂停队列|先别念了|闭嘴|别念了|pause)[吧啊呀啦哦]*$/i.test(compact)) {
-    return { kind: 'queue_pause', spokenReply: '好的，已暂停播报。' }
+  if (/^(?:暂停播报|先暂停|暂停一下|暂停队列|先别念了|闭嘴|别念了|pause|pausebriefings|pausequeue)[吧啊呀啦哦]*$/i.test(compact)) {
+    return { kind: 'queue_pause', spokenReply: isEn ? 'Okay, briefings are paused.' : '好的，已暂停播报。' }
   }
-  if (/^(?:继续播报|恢复播报|继续念|接着念|开始播报|播报队列|resume)[吧啊呀啦哦]*$/i.test(compact)) {
-    return { kind: 'queue_resume', spokenReply: '好的，继续为你播报。' }
+  if (/^(?:继续播报|恢复播报|继续念|接着念|开始播报|播报队列|resume|resumebriefings|continuebriefings|resumequeue)[吧啊呀啦哦]*$/i.test(compact)) {
+    return { kind: 'queue_resume', spokenReply: isEn ? 'Resuming your briefings.' : '好的，继续为你播报。' }
   }
 
   return null
@@ -195,6 +219,7 @@ export function resolveNewWorkspacePath(hostWorkspaces = [], folderName = '') {
 }
 
 const CN_INDEX_MAP = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6 }
+const EN_INDEX_MAP = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6 }
 
 export function extractSpokenOrdinal(utter = '') {
   // Strip host aliases like "mini2", "no2mini", "mac1" so their digits are never misread as workspace ordinals
@@ -202,9 +227,21 @@ export function extractSpokenOrdinal(utter = '') {
     .replace(/\b(?:mini|no|mac|air|studio)\s*\d+\b/gi, '')
     .trim()
   const m = /(?<![A-Za-z0-9])(?:第|选|用|就)?([1-6一二两三四五六])(?:号|个|台|项)(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:第|选)([1-6一二两三四五六])(?![A-Za-z0-9])/.exec(s)
-  if (!m) return 0
-  const raw = m[1] || m[2]
-  return /^\d$/.test(raw) ? Number(raw) : (CN_INDEX_MAP[raw] || 0)
+  if (m) {
+    const raw = m[1] || m[2]
+    return /^\d$/.test(raw) ? Number(raw) : (CN_INDEX_MAP[raw] || 0)
+  }
+  const en = /\b(?:number\s+|option\s+|#)?([1-6]|first|second|third|fourth|fifth|sixth)\b/i.exec(s)
+  if (en) {
+    const raw = en[1].toLowerCase()
+    if (/^\d$/.test(raw)) {
+      // Only treat bare digit in English as ordinal when accompanied by number/option/# or standalone
+      if (/^(?:number|option|#)/i.test(en[0]) || /^[1-6][.!?\s]*$/.test(s)) return Number(raw)
+    } else if (EN_INDEX_MAP[raw]) {
+      return EN_INDEX_MAP[raw]
+    }
+  }
+  return 0
 }
 
 export function matchHostInText(utter = '', hosts = [], presentedHosts = []) {
@@ -277,7 +314,7 @@ export function pickDefaultHarnessForHost(hostId = '', tasks = []) {
 export function extractNewWorkspaceRequest(utter = '') {
   const text = String(utter || '').trim()
   if (!text) return null
-  // Explicit new workspace with name: "新建工作区叫 my-app", "建个新目录叫 video-lab", "新工作区 travel-bot"
+  // Explicit new workspace with name: "新建工作区叫 my-app", "建个新目录叫 video-lab", "new workspace called my-app"
   const namedPatterns = [
     /(?:新建|新开|创建|建个|建一个|开个|开一个)(?:一个)?(?:新)?(?:工作区|项目目录|项目文件夹|文件夹|目录|项目)[，,：:\s]*(?:叫|叫做|叫作|名为|名字叫|名字是|起名叫|命名为)\s*[“"「『'‘]?([A-Za-z0-9_\-\u4e00-\u9fa5]{1,40})[”"」』'’]?/i,
     /(?:新建|新开|创建|建个|建一个|开个|开一个)(?:一个)?(?:新)?(?:工作区|项目目录|项目文件夹|文件夹|目录)[：:\s]+[“"「『'‘]?([A-Za-z][A-Za-z0-9_\-]{1,39})[”"」』'’]?/i,
@@ -285,18 +322,23 @@ export function extractNewWorkspaceRequest(utter = '') {
     /(?:新工作区|新目录|新文件夹|新项目)[，,：:\s]*(?:叫|叫做|叫作|名为|名字叫|名字是|起名叫|命名为)\s*[“"「『'‘]?([A-Za-z0-9_\-\u4e00-\u9fa5]{1,40})[”"」』'’]?/i,
     /(?:新工作区|新目录|新文件夹|新项目)[：:\s]+[“"「『'‘]?([A-Za-z][A-Za-z0-9_\-]{1,39})[”"」』'’]?/i,
     /(?:目录|工作区|文件夹|名字)(?:改叫|改成|改为|叫|起名叫|命名为)\s*[：:\s“"「『'‘]*([A-Za-z0-9_\-\u4e00-\u9fa5]{1,40})[”"」』'’]?/i,
+    /\b(?:create\s+(?:a\s+)?)?new\s+(?:workspace|folder|directory|project)\s+(?:called|named)\s+["']?([A-Za-z0-9_\-]{1,40})["']?/i,
+    /\b(?:call|name|rename)\s+(?:the\s+)?(?:workspace|folder|directory)\s+["']?([A-Za-z0-9_\-]{1,40})["']?/i,
   ]
   for (const re of namedPatterns) {
     const m = re.exec(text)
     if (m && m[1]) {
       const cleaned = sanitizeWorkspaceFolderName(m[1])
-      if (cleaned && !/^(?:帮我|然后|用来|去做|做|写|跑|查|看|修|任务|对话|会话|一个|吧|的)$/.test(cleaned)) {
+      if (cleaned && !/^(?:帮我|然后|用来|去做|做|写|跑|查|看|修|任务|对话|会话|一个|吧|的|to|for|and|with|on|in|a|the)$/i.test(cleaned)) {
         return { workspaceMode: 'new', newWorkspaceName: cleaned }
       }
     }
   }
-  // Explicit new workspace WITHOUT a name yet: "新建工作区", "建一个新目录", "我要新建工作区"
-  if (/(?:新建|新开|创建|建个|建一个|开个|开一个)(?:一个)?(?:新的?)?(?:工作区|项目目录|项目文件夹|目录|文件夹)|用新工作区|用新目录/.test(text)) {
+  // Explicit new workspace WITHOUT a name yet: "新建工作区", "建一个新目录", "create a new workspace"
+  if (
+    /(?:新建|新开|创建|建个|建一个|开个|开一个)(?:一个)?(?:新的?)?(?:工作区|项目目录|项目文件夹|目录|文件夹)|用新工作区|用新目录/.test(text)
+    || /\b(?:create\s+(?:a\s+)?new|use\s+(?:a\s+)?new|make\s+(?:a\s+)?new|new)\s+(?:workspace|folder|directory)\b/i.test(text)
+  ) {
     return { workspaceMode: 'new', newWorkspaceName: '' }
   }
   return null
@@ -454,11 +496,32 @@ export function detectNewTaskIntent(utter = '') {
   const s = String(utter || '').trim()
   if (!s) return false
   if (/[？?]$|吗[？?]?$/.test(s)) return false
-  return /(?:^|(?:请|麻烦|帮我|给我|我要|我想|先|现在|去|在.{1,24}))(?:新建|新开|建个|建一个|开个|开一个|创建|起一个|发起)(?:一?个)?(?:新)?(?:任务|对话|会话)|(?:新建|新开|建个|建一个)(?:一?个)?(?:工作区|目录|文件夹).*(?:做|写|跑|查|开发|任务|项目)/i.test(s)
+  if (
+    /(?:^|(?:请|麻烦|帮我|给我|我要|我想|先|现在|去|在.{1,24}))(?:新建|新开|建个|建一个|开个|开一个|创建|起一个|发起)(?:一?个)?(?:新)?(?:任务|对话|会话)|(?:新建|新开|建个|建一个)(?:一?个)?(?:工作区|目录|文件夹).*(?:做|写|跑|查|开发|任务|项目)/i.test(s)
+  ) {
+    return true
+  }
+  return /\b(?:please\s+)?(?:create|start|open|launch|spin\s+up)\s+(?:a\s+)?(?:new\s+)?(?:task|session)\b|\bnew\s+(?:task|session)\b|\bcreate\s+(?:a\s+)?new\s+(?:workspace|folder)\b.+\b(?:to|and)\b/i.test(s)
 }
 
 export function extractInitialTaskPrompt(utter = '') {
   let s = String(utter || '').trim()
+  const hasCjk = /[\u3400-\u9fff\uf900-\ufaff]/.test(s)
+  if (!hasCjk) {
+    s = s
+      .replace(/^(?:please|can\s+you|could\s+you|i\s+want\s+to|let'?s)\s+/i, '')
+      .replace(/\b(?:create|start|open|launch|spin\s+up)\s+(?:a\s+)?(?:new\s+)?(?:task|session)\b/i, '')
+      .replace(/\bnew\s+(?:task|session)\b/i, '')
+      .replace(/\b(?:create\s+(?:a\s+)?)?new\s+(?:workspace|folder|directory|project)(?:\s+(?:called|named)\s+["']?[A-Za-z0-9_\-]{1,32}["']?)?/gi, '')
+      .replace(/\b(?:using|with)\s+(?:antigravity|agy|codex|claude(?:\s*code)?|dsh|workbuddy)\b/gi, '')
+      .replace(/\b(?:on|in)\s+(?:macbook\s+air|air|mini\s*\d?|no2mini|studio|[A-Za-z0-9_\-]{2,32})\b/gi, '')
+      .replace(/^[\s,:-]*(?:to|for|and|that|about)?[\s,:-]*/i, '')
+      .replace(/[.!]+$/g, '')
+      .trim()
+    if (s.length < 3) return ''
+    if (/^(?:air|macbook\s*air|mini\d?|no2mini|workspace|new\s+workspace|folder|directory)$/i.test(s)) return ''
+    return s
+  }
   // Strip leading host/workspace/harness scaffolding to keep the clean task description
   s = s
     .replace(/^(?:请|麻烦|帮我|给我|我要|我想|先|现在)+/g, '')
@@ -503,15 +566,19 @@ export class VoiceNewTaskDraftManager {
 
   toPublicCard(draft) {
     if (!draft) return null
+    const isEn = draft.lang === 'en'
     return {
       id: draft.id,
       status: draft.status, // 'collecting' | 'awaiting_confirm'
+      lang: draft.lang || 'zh',
       hostId: draft.hostId || '',
       hostName: draft.hostName || '',
       workspaceMode: draft.workspaceMode || '', // 'existing' | 'new' | ''
       cwd: draft.cwd || '',
       workspaceLabel: draft.workspaceMode === 'new'
-        ? (draft.newWorkspaceName ? `新建工作区：${draft.newWorkspaceName}` : '待命名新工作区')
+        ? (draft.newWorkspaceName
+            ? (isEn ? `New workspace: ${draft.newWorkspaceName}` : `新建工作区：${draft.newWorkspaceName}`)
+            : (isEn ? 'Unnamed new workspace' : '待命名新工作区'))
         : (draft.workspaceLabel || ''),
       newWorkspaceName: draft.newWorkspaceName || '',
       createDir: Boolean(draft.createDir),
@@ -557,11 +624,20 @@ export class VoiceNewTaskDraftManager {
   }
 
   _buildReadback(draft, again = false) {
+    const isEn = draft.lang === 'en'
+    const harnessDesc = getHarnessLabel(draft.harness)
+    if (isEn) {
+      const pre = again ? 'Let me double-check: ' : 'Quick check: '
+      const wsDesc = draft.workspaceMode === 'new'
+        ? `new workspace "${draft.newWorkspaceName}"`
+        : `workspace "${draft.workspaceLabel || basename(draft.cwd)}"`
+      const promptShort = draft.prompt.length > 64 ? `${draft.prompt.slice(0, 64)}…` : draft.prompt
+      return `${pre}on ${draft.hostName} in ${wsDesc}, run "${promptShort}" with ${harnessDesc}. Ready to create it?`
+    }
     const pre = again ? '我再核对一下：' : '核对一下：'
     const wsDesc = draft.workspaceMode === 'new'
       ? `新建工作区「${draft.newWorkspaceName}」`
       : `「${draft.workspaceLabel || basename(draft.cwd)}」项目`
-    const harnessDesc = getHarnessLabel(draft.harness)
     const promptShort = draft.prompt.length > 36 ? `${draft.prompt.slice(0, 36)}…` : draft.prompt
     return `${pre}在 ${draft.hostName} ${wsDesc}，用 ${harnessDesc} 执行「${promptShort}」，确认创建吗？`
   }
@@ -686,6 +762,7 @@ export class VoiceNewTaskDraftManager {
   }
 
   _promptForNextMissing(draft, ctx) {
+    const isEn = draft.lang === 'en'
     const hosts = this._buildHostList(ctx)
     const missing = this._computeMissingFields(draft)
     if (missing.length === 0) {
@@ -707,6 +784,14 @@ export class VoiceNewTaskDraftManager {
         hostId: h.hostId,
         hostName: h.hostName || h.hostId,
       }))
+      if (isEn) {
+        const hostChoices = draft.presentedHosts.map(h => `#${h.slot} ${h.hostName}`).join(', ')
+        return {
+          spokenReply: `Sure — which computer should run this new task? Online now: ${hostChoices}. You can also mention an existing workspace or a new one.`,
+          expectReply: true,
+          draftCard: this.toPublicCard(draft),
+        }
+      }
       const hostChoices = draft.presentedHosts.map(h => `${h.slot}号 ${h.hostName}`).join('、')
       return {
         spokenReply: `好的，新建任务需要确认一下：要发到哪台电脑？现在在线的有 ${hostChoices}。你也可以顺便说用已有项目还是新建工作区。`,
@@ -718,6 +803,17 @@ export class VoiceNewTaskDraftManager {
     if (firstMissing === 'workspace') {
       const hostObj = hosts.find(h => h.hostId === draft.hostId)
       draft.presentedWorkspaces = this._buildWorkspaceOptions(hostObj)
+      if (isEn) {
+        const wsList = draft.presentedWorkspaces.slice(0, 3).map(w => `#${w.slot} ${w.label}`).join(', ')
+        const wsHint = wsList
+          ? `Recent workspaces: ${wsList}. Or say "new workspace called ..." to create one.`
+          : 'Say "new workspace called ..." to create a fresh folder.'
+        return {
+          spokenReply: `On ${draft.hostName}, should we use an existing workspace or create a new one? ${wsHint}`,
+          expectReply: true,
+          draftCard: this.toPublicCard(draft),
+        }
+      }
       const wsList = draft.presentedWorkspaces.slice(0, 3).map(w => `${w.slot}号 ${w.label}`).join('、')
       const wsHint = wsList
         ? `常用项目有 ${wsList}；如果要建新目录，直接说「新建工作区叫某某」。`
@@ -731,14 +827,18 @@ export class VoiceNewTaskDraftManager {
 
     if (firstMissing === 'new_workspace_name') {
       return {
-        spokenReply: `好的，准备在 ${draft.hostName} 上新建工作区，新目录叫什么名字？`,
+        spokenReply: isEn
+          ? `Got it — creating a new workspace on ${draft.hostName}. What should the folder be named?`
+          : `好的，准备在 ${draft.hostName} 上新建工作区，新目录叫什么名字？`,
         expectReply: true,
         draftCard: this.toPublicCard(draft),
       }
     }
 
     return {
-      spokenReply: '好的，这个新任务具体想让 AI 帮你做什么？',
+      spokenReply: isEn
+        ? 'Got it — what would you like the agent to work on in this new task?'
+        : '好的，这个新任务具体想让 AI 帮你做什么？',
       expectReply: true,
       draftCard: this.toPublicCard(draft),
     }
@@ -747,12 +847,13 @@ export class VoiceNewTaskDraftManager {
   /**
    * Start or stage a new task draft (from deterministic trigger OR LLM `create_task` action).
    */
-  startDraft(voiceSessionId, { userText = '', seedAction = null, ctx }) {
+  startDraft(voiceSessionId, { userText = '', seedAction = null, ctx, lang = '' }) {
     const sid = String(voiceSessionId || 'default')
     const hosts = this._buildHostList(ctx)
     const draft = {
       id: `draft_${randomBytes(4).toString('hex')}`,
       status: 'collecting',
+      lang: normalizeVoiceLang(lang, userText),
       hostId: '',
       hostName: '',
       workspaceMode: '',
@@ -821,18 +922,24 @@ export class VoiceNewTaskDraftManager {
    * Returns `{ handled: true, commit?: boolean, payload?, spokenReply, expectReply, draftCard }`
    * or `{ handled: false, preface }` if the user switched to an unrelated topic.
    */
-  handleTurn(voiceSessionId, utter, ctx) {
+  handleTurn(voiceSessionId, utter, ctx, opts = {}) {
     const sid = String(voiceSessionId || 'default')
     const draft = this.getActive(sid)
     if (!draft) return { handled: false }
 
     const text = String(utter || '').trim()
+    if (opts?.lang) {
+      draft.lang = normalizeVoiceLang(opts.lang, text)
+    } else if (/[\u3400-\u9fff\uf900-\ufaff]/.test(text)) {
+      draft.lang = 'zh'
+    }
+    const isEn = draft.lang === 'en'
     const replyKind = classifyVoiceReply(text)
 
     // 1. Awaiting final confirmation (0ms deterministic commit / correction / cancel)
     if (draft.status === 'awaiting_confirm') {
       // Check if user wants to change host / workspace / harness before confirming
-      const hasModificationCue = /(?:不对|不是|换|改|新工作区|新目录|目录叫|用\s*(?:codex|claude|dsh|antigravity|workbuddy))/i.test(text)
+      const hasModificationCue = /(?:不对|不是|换|改|新工作区|新目录|目录叫|用\s*(?:codex|claude|dsh|antigravity|workbuddy)|\b(?:change|switch|instead|use\s+(?:codex|claude|dsh|antigravity|workbuddy)|new\s+(?:workspace|folder))\b)/i.test(text)
       if (hasModificationCue) {
         const changed = this._applyExtractedSlots(draft, text, ctx)
         if (changed) {
@@ -841,7 +948,7 @@ export class VoiceNewTaskDraftManager {
             handled: true,
             tag: 'draft_corrected',
             spokenReply: draft.status === 'awaiting_confirm'
-              ? `已帮你改好。${this._buildReadback(draft, true)}`
+              ? (isEn ? `Updated. ${this._buildReadback(draft, true)}` : `已帮你改好。${this._buildReadback(draft, true)}`)
               : nextStep.spokenReply,
             expectReply: true,
             draftCard: this.toPublicCard(draft),
@@ -859,9 +966,12 @@ export class VoiceNewTaskDraftManager {
         }
         const hostId = draft.hostId
         const hostName = draft.hostName
-        const wsDesc = draft.createDir
+        const wsDescZh = draft.createDir
           ? `新建「${draft.newWorkspaceName}」目录并`
           : `的「${draft.workspaceLabel}」项目里`
+        const wsDescEn = draft.createDir
+          ? `creating workspace "${draft.newWorkspaceName}" and starting`
+          : `in "${draft.workspaceLabel}" and starting`
         this.clear(sid)
         return {
           handled: true,
@@ -869,7 +979,9 @@ export class VoiceNewTaskDraftManager {
           tag: 'draft_confirmed',
           hostId,
           payload,
-          spokenReply: `已创建！正在 ${hostName} ${wsDesc}启动任务，有审批或跑完我马上叫你。`,
+          spokenReply: isEn
+            ? `Created! Starting your task on ${hostName} (${wsDescEn}). I'll alert you on approvals or when it's done.`
+            : `已创建！正在 ${hostName} ${wsDescZh}启动任务，有审批或跑完我马上叫你。`,
           expectReply: false,
           draftCard: null,
         }
@@ -880,14 +992,16 @@ export class VoiceNewTaskDraftManager {
         return {
           handled: true,
           tag: 'draft_cancelled',
-          spokenReply: '好的，已取消新建任务，需要时再告诉我。',
+          spokenReply: isEn
+            ? 'Okay, cancelled the new task draft. Let me know whenever you want to create one.'
+            : '好的，已取消新建任务，需要时再告诉我。',
           expectReply: false,
           draftCard: null,
         }
       }
 
       if (replyKind === 'ambiguous') {
-        if (/再说一遍|重复|再念|再读|没听清|听不清/.test(text)) {
+        if (/再说一遍|重复|再念|再读|没听清|听不清|\b(?:repeat|say\s+(?:that\s+)?again|pardon)\b/i.test(text)) {
           return {
             handled: true,
             tag: 'draft_repeat',
@@ -901,7 +1015,9 @@ export class VoiceNewTaskDraftManager {
           return {
             handled: true,
             tag: 'draft_reask_limit',
-            spokenReply: '好的，那我先不建了，想建的时候再告诉我。',
+            spokenReply: isEn
+              ? 'Okay, I will not create it for now. Just tell me when you are ready.'
+              : '好的，那我先不建了，想建的时候再告诉我。',
             expectReply: false,
             draftCard: null,
           }
@@ -921,17 +1037,19 @@ export class VoiceNewTaskDraftManager {
       this.clear(sid)
       return {
         handled: false,
-        preface: '刚才那条新建任务你还没确认，我先不建了。',
+        preface: isEn
+          ? 'Since you did not confirm that new task, I cancelled the draft.'
+          : '刚才那条新建任务你还没确认，我先不建了。',
       }
     }
 
     // 2. Collecting missing slots
-    if (replyKind === 'no' && !/(?:换|改|新建)/.test(text)) {
+    if (replyKind === 'no' && !/(?:换|改|新建|\b(?:change|switch|new)\b)/i.test(text)) {
       this.clear(sid)
       return {
         handled: true,
         tag: 'draft_cancelled',
-        spokenReply: '好的，已取消新建任务。',
+        spokenReply: isEn ? 'Okay, cancelled the new task.' : '好的，已取消新建任务。',
         expectReply: false,
         draftCard: null,
       }
@@ -951,7 +1069,9 @@ export class VoiceNewTaskDraftManager {
         this.clear(sid)
         return {
           handled: false,
-          preface: '刚才那条新建任务还没凑齐信息，我先取消了。',
+          preface: isEn
+            ? 'That new task draft was incomplete, so I cancelled it.'
+            : '刚才那条新建任务还没凑齐信息，我先取消了。',
         }
       }
     }
@@ -969,24 +1089,31 @@ export class VoiceNewTaskDraftManager {
   /**
    * Direct button confirmation / cancellation from the on-screen Draft Confirmation Card.
    */
-  resolveCardAction(voiceSessionId, action = 'confirm') {
+  resolveCardAction(voiceSessionId, action = 'confirm', opts = {}) {
     const sid = String(voiceSessionId || 'default')
     const draft = this.getActive(sid)
+    const isEn = normalizeVoiceLang(opts?.lang || draft?.lang || 'zh') === 'en'
     if (!draft) {
-      return { ok: false, error: '当前没有待确认的新建任务草稿' }
+      return { ok: false, error: isEn ? 'No pending new-task draft to confirm.' : '当前没有待确认的新建任务草稿' }
     }
     if (action === 'cancel') {
       this.clear(sid)
       return {
         ok: true,
         cancelled: true,
-        spokenReply: '好的，已取消新建任务。',
+        spokenReply: isEn ? 'Okay, cancelled the new task.' : '好的，已取消新建任务。',
         draftCard: null,
       }
     }
     const missing = this._computeMissingFields(draft)
     if (missing.length > 0) {
-      return { ok: false, error: '草稿信息尚未补全，请先确认电脑、工作区和任务内容', draftCard: this.toPublicCard(draft) }
+      return {
+        ok: false,
+        error: isEn
+          ? 'Draft is still missing host, workspace, or task details.'
+          : '草稿信息尚未补全，请先确认电脑、工作区和任务内容',
+        draftCard: this.toPublicCard(draft),
+      }
     }
     const payload = {
       type: 'new_session',
@@ -997,16 +1124,21 @@ export class VoiceNewTaskDraftManager {
     }
     const hostId = draft.hostId
     const hostName = draft.hostName
-    const wsDesc = draft.createDir
+    const wsDescZh = draft.createDir
       ? `新建「${draft.newWorkspaceName}」目录并`
       : `的「${draft.workspaceLabel}」项目里`
+    const wsDescEn = draft.createDir
+      ? `creating workspace "${draft.newWorkspaceName}"`
+      : `in "${draft.workspaceLabel}"`
     this.clear(sid)
     return {
       ok: true,
       commit: true,
       hostId,
       payload,
-      spokenReply: `已创建！正在 ${hostName} ${wsDesc}启动任务，有审批或跑完我马上叫你。`,
+      spokenReply: isEn
+        ? `Created! Starting your task on ${hostName} (${wsDescEn}). I'll notify you on approvals or completion.`
+        : `已创建！正在 ${hostName} ${wsDescZh}启动任务，有审批或跑完我马上叫你。`,
       draftCard: null,
     }
   }

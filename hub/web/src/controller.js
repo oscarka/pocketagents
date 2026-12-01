@@ -1006,11 +1006,15 @@ export function initHubController() {
 
   function syncSessionReadToServer(sessionId, sig, at) {
     if (!sessionId) return;
+    const readTs = Number(at) || Date.now();
     hubState.sessionReadState = hubState.sessionReadState || {};
-    hubState.sessionReadState[sessionId] = { unread: false, sig: String(sig || ''), at: Number(at) || Date.now() };
+    hubState.sessionReadState[sessionId] = { unread: false, sig: String(sig || ''), at: readTs };
+    try {
+      window.dispatchEvent(new CustomEvent('dsh:session-read', { detail: { sessionId: String(sessionId), readTs } }));
+    } catch { }
     void apiFetch('/api/sessions/read', {
       method: 'POST',
-      body: JSON.stringify({ sessionId, sig: String(sig || ''), at: Number(at) || Date.now() }),
+      body: JSON.stringify({ sessionId, sig: String(sig || ''), at: readTs }),
     }).catch(() => { });
   }
 
