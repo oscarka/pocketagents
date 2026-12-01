@@ -475,3 +475,124 @@ test('VoiceStreamGateway: resolves EN STT language and intercepts triage decisio
   assert.equal(turnEv.turn.triageDecision.kind, 'approvals_first')
   clientWs.emit('close')
 })
+
+// ── 5. Full English UI Localization Zero-Chinese-Leak Guard (v0.9.54) ─────────
+
+test('v0.9.54 EN localization: zero untranslated Chinese or Chinglish across AI Model Library, Providers, Health Check & Walk Mode', async () => {
+  const { translateZhStringToEn } = await import('../../hub/web/src/utils/i18n.js')
+  const {
+    BUILTIN_PROVIDER_DIRECTORY,
+    PROTOCOL_LABELS,
+    TTS_VOICE_OPTIONS,
+    diagnoseVoiceCombination,
+    getStageModelOptions,
+  } = await import('../../hub/web/src/voice/provider-routing.js')
+
+  const assertCleanEn = (zh, ctx = '') => {
+    if (!zh || !/[\u4e00-\u9fff]/.test(zh)) return
+    const en = translateZhStringToEn(zh)
+    assert.notEqual(en, zh, `Untranslated Chinese (${ctx}): ${zh}`)
+    assert.doesNotMatch(en, /[\u4e00-\u9fff]/, `Leftover Chinese / Chinglish (${ctx}): "${zh}" -> "${en}"`)
+  }
+
+  // 1. Every Built-in Provider Directory entry (name, label, placeholder, keyHelp, defaultModels, presetHints)
+  for (const p of BUILTIN_PROVIDER_DIRECTORY) {
+    assertCleanEn(p.name, `dir:${p.key}.name`)
+    assertCleanEn(p.label, `dir:${p.key}.label`)
+    assertCleanEn(p.keyPlaceholder, `dir:${p.key}.placeholder`)
+    assertCleanEn(p.keyHelp, `dir:${p.key}.keyHelp`)
+    for (const m of p.defaultModels || []) assertCleanEn(m.label, `dir:${p.key}.model`)
+    for (const h of p.presetHints || []) {
+      assertCleanEn(h.label, `dir:${p.key}.hint.label`)
+      assertCleanEn(h.displayName, `dir:${p.key}.hint.displayName`)
+    }
+  }
+  for (const [k, v] of Object.entries(PROTOCOL_LABELS)) assertCleanEn(v, `proto:${k}`)
+  for (const [k, list] of Object.entries(TTS_VOICE_OPTIONS)) {
+    for (const item of list) assertCleanEn(item.label, `voice:${k}`)
+  }
+
+  // 2. Specific screenshot regression checks (must NEVER become "火山Doubao语音" or "Doubao大脑")
+  assert.equal(translateZhStringToEn('火山豆包语音'), 'Doubao Voice')
+  assert.equal(translateZhStringToEn('DeepSeek · 豆包大脑'), 'DeepSeek · Doubao LLM')
+  assert.equal(translateZhStringToEn('豆'), 'DB')
+  assert.equal(translateZhStringToEn('方'), 'AK')
+  assert.equal(translateZhStringToEn('千'), 'QW')
+  assert.equal(translateZhStringToEn('硅'), 'SF')
+  assert.equal(translateZhStringToEn('切换'), 'Change')
+
+  // 3. Key VoiceProviderSheet, Health Check, Diagnostics & Walk Mode dynamic templates
+  const dynamicSamples = [
+    '流式识别 · 语音合成',
+    '高性价比语言大脑',
+    '全能 · Realtime 实时',
+    '千问听写 · Omni 实时',
+    '全球流式 · Nova-3',
+    '语言 · 识别 · 合成',
+    '国内多模型聚合',
+    '全球多模型聚合',
+    'OpenAI 兼容接口',
+    '火山豆包语音 · 豆包流式识别 2.0 (流式)',
+    '显示名：豆包流式识别 2.0 · 实时流式 WS',
+    '显示名：豆包团子 3.0 · 音色：multi_female_tuanzi_v3_uranus_bigtts',
+    '确定删除提供商「火山豆包语音」吗？\n删除后如果中控台正在使用它，对应环节会自动回退。',
+    '识别连通 (120ms) · 合成连通 (210ms)',
+    '听：实时听写握手正常',
+    '想：大脑安全试答正常',
+    '说：音色试听已就绪',
+    '📋 队列 1 / 3',
+    '🔔 第 1/3 条 · 待审批 #2',
+    '📋 有新播报待听，先听哪类？',
+    '🔔 先听审批',
+    '✅ 先听结论',
+    '▶️ 全部继续',
+    '⏸ 稍后',
+    '📝 新建任务核对单 · 等待确认',
+    '待命中 · 轻点圆麦开启免提连续对话',
+    '⚡ 火山豆包语音 · 直接说话，边说边出字幕',
+    '仅审批播报 · 详细要点 · 自动开麦',
+    '审批与完成播报 · 原文精读 · 听歌混音',
+    '手动播报 · 极简一句 · 自动停顿',
+    '主控 · 缺 agy CLI',
+    '主控 · 待登 CLI',
+  ]
+  for (const s of dynamicSamples) assertCleanEn(s, 'dynamic')
+
+  // 4. Diagnostics & stage model options with Chinese saved credentials
+  const creds = [
+    {
+      id: 'c1',
+      provider: 'volcengine_voice',
+      label: '火山豆包语音',
+      models: [
+        { id: 'm1', model: 'volc.seedasr.sauc.duration', label: '豆包流式识别 2.0', kind: 'stt' },
+        { id: 'm2', model: 'doubao-seed-tts-3.0', label: '豆包团子 3.0', kind: 'tts', voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+      ],
+    },
+    {
+      id: 'c2',
+      provider: 'openai_compat',
+      label: '火山方舟 Ark',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+      defaultModel: 'deepseek-r1',
+      models: [{ id: 'm3', model: 'deepseek-r1', label: '方舟 DeepSeek R1', kind: 'brain' }],
+    },
+  ]
+  const diag = diagnoseVoiceCombination({
+    credentials: creds,
+    prefs: { voiceMode: 'pipeline' },
+    activeProfile: {
+      stt: { provider: 'volcengine_voice', credId: 'c1', model: 'volc.seedasr.sauc.duration' },
+      brain: { provider: 'openai_compat', credId: 'c2', model: 'deepseek-r1' },
+      tts: { provider: 'volcengine_voice', credId: 'c1', model: 'doubao-seed-tts-3.0' },
+    },
+  })
+  for (const field of [diag.headline, diag.detail, diag.ctaLabel, diag.bannerTitle, diag.bannerSub, diag.sttBadge, diag.sttNote, diag.brainBadge, diag.brainNote, diag.ttsBadge, diag.ttsNote]) {
+    assertCleanEn(field, 'diag')
+  }
+  for (const stage of ['stt', 'brain', 'tts']) {
+    for (const opt of getStageModelOptions(stage, creds)) {
+      assertCleanEn(opt.label, `stageOpt:${stage}`)
+    }
+  }
+})

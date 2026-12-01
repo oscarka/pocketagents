@@ -348,18 +348,20 @@ function cloneModels(models: ModelCatalogEntry[] = []): ModelCatalogEntry[] {
 
 function makeDraftFromBuiltinPreset(presetKey = 'volcengine_voice', apiKey = ''): ProviderDraft {
   const preset = BUILTIN_PROVIDER_DIRECTORY.find(p => p.key === presetKey) || BUILTIN_PROVIDER_DIRECTORY[0];
+  const isEn = getLangPref() === 'en';
+  const baseModels = cloneModels(preset.defaultModels as ModelCatalogEntry[]);
   return {
     id: '',
     entryTab: 'builtin',
     presetKey: preset.key,
     provider: preset.provider as ProviderKind,
-    label: preset.label,
+    label: isEn ? translateZhStringToEn(preset.label) : preset.label,
     baseUrl: preset.baseUrl,
     volcAuthMode: 'apiKey',
     apiKey,
     appId: '',
     accessToken: '',
-    models: cloneModels(preset.defaultModels as ModelCatalogEntry[]),
+    models: isEn ? baseModels.map(m => ({ ...m, label: translateZhStringToEn(m.label) })) : baseModels,
     setAsDefault: true,
   };
 }
@@ -773,11 +775,13 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
   };
 
   const handleRestoreDefaultModels = () => {
+    const isEn = getLangPref() === 'en';
     const preset = draft.presetKey
       ? BUILTIN_PROVIDER_DIRECTORY.find(p => p.key === draft.presetKey)
       : null;
     if (preset) {
-      const restored = cloneModels(preset.defaultModels as ModelCatalogEntry[]);
+      const cloned = cloneModels(preset.defaultModels as ModelCatalogEntry[]);
+      const restored = isEn ? cloned.map(m => ({ ...m, label: translateZhStringToEn(m.label) })) : cloned;
       setDraft(prev => ({ ...prev, models: restored }));
       setExpandedModelId(restored[0]?.id || '');
       setFetchModelsMsg({ ok: true, text: '已恢复推荐默认模型（仍可自由修改）' });
@@ -788,7 +792,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
       const restored: ModelCatalogEntry[] = hints.slice(0, 2).map((h, i) => ({
         id: `m_def_${Date.now()}_${i}`,
         model: h.model,
-        label: h.displayName,
+        label: isEn ? translateZhStringToEn(h.displayName) : h.displayName,
         kind: h.kind as ModelCatalogEntry['kind'],
         voice: h.voice || '',
       }));
@@ -841,10 +845,11 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
           const k = `${item.kind || 'brain'}:${String(item.model || '').trim().toLowerCase()}`;
           if (!existingKeys.has(k) && item.model) {
             existingKeys.add(k);
+            const rawLbl = String(item.label || item.model).trim();
             toAppend.push({
               id: `m_fetch_${Date.now()}_${toAppend.length}`,
               model: String(item.model).trim(),
-              label: String(item.label || item.model).trim(),
+              label: getLangPref() === 'en' ? translateZhStringToEn(rawLbl) : rawLbl,
               kind: (['brain', 'stt', 'tts', 'realtime'].includes(item.kind) ? item.kind : 'brain') as ModelCatalogEntry['kind'],
               voice: String(item.voice || ''),
             });
@@ -868,10 +873,11 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
         setExpandedModelId(exists.id);
         return prev;
       }
+      const rawDisplay = hint.displayName || hint.model;
       const nextEntry: ModelCatalogEntry = {
         id: `m_hint_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         model: hint.model,
-        label: hint.displayName || hint.model,
+        label: getLangPref() === 'en' ? translateZhStringToEn(rawDisplay) : rawDisplay,
         kind: (['brain', 'stt', 'tts', 'realtime'].includes(hint.kind) ? hint.kind : 'brain') as ModelCatalogEntry['kind'],
         voice: hint.voice || '',
       };
@@ -1118,9 +1124,10 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
 
   const handleTestChatTts = async () => {
     onUnlockAudio?.();
+    const isEn = getLangPref() === 'en';
     const target = String(config.prefs.chatTtsTarget || (config.prefs.useByokForChatTts ? 'follow_walk' : 'native'));
     const stageOverride = resolveFeatureStageConfig(target, 'tts', activeProf, creds);
-    const sample = '你好，这是聊天页消息朗读试听。';
+    const sample = isEn ? 'Hello, this is a chat read-aloud test.' : '你好，这是聊天页消息朗读试听。';
     setChatTestingTts(true);
     setChatTtsMsg(null);
     try {
@@ -1128,7 +1135,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
         if (typeof window !== 'undefined' && window.speechSynthesis && typeof SpeechSynthesisUtterance !== 'undefined') {
           window.speechSynthesis.cancel();
           const u = new SpeechSynthesisUtterance(sample);
-          u.lang = 'zh-CN';
+          u.lang = isEn ? 'en-US' : 'zh-CN';
           window.speechSynthesis.speak(u);
         }
         setChatTtsMsg({ ok: true, text: '免费本机播报已开始（请确保手机未静音）' });
@@ -1602,7 +1609,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                               </span>
                             </span>
                             <span class="vp-preset-trigger-chev">
-                              <span>{quickPickerOpen ? '收起' : '切换'}</span>
+                              <span>{getLangPref() === 'en' ? (quickPickerOpen ? 'Collapse' : 'Change') : (quickPickerOpen ? '收起' : '切换')}</span>
                               <span style={`display:inline-block;transition:transform 0.16s ease;transform:rotate(${quickPickerOpen ? 180 : 0}deg);`}>▾</span>
                             </span>
                           </button>
