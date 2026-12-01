@@ -165,12 +165,43 @@ export function computeSessionSortPriority(s) {
   return s.pinned ? 10 + base : base;
 }
 
+/**
+ * Compute a stable sort timestamp that prevents running sessions from leapfrogging
+ * each other every few seconds as tool calls bump `updatedAt`:
+ * - `approval`: anchored on approval creation time (fallback lastUserInputAt / updatedAt)
+ * - `hasUnreadConclusion` / `isUnreadInterrupted`: anchored on conclusion / interruption time
+ * - `running` / queued: anchored on explicit `sortTime` or `lastUserInputAt` (when the user
+ *   started the current turn), staying steady while tools execute
+ * - `idle`: normal `updatedAt` desc
+ */
+export function computeSessionSortTime(s) {
+  if (!s) return 0;
+  const explicit = Number(s.sortTime) || 0;
+  if (explicit > 0) return explicit;
+  if (s.status === 'approval') {
+    return Number(s.approvalObj?.createdAt) || Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
+  }
+  if (s.hasUnreadConclusion) {
+    return Math.max(Number(s.lastConclusionAt) || 0, Number(s.updatedAt) || 0);
+  }
+  if (s.isUnreadInterrupted) {
+    return Math.max(Number(s.lastInterruptedAt) || 0, Number(s.updatedAt) || 0);
+  }
+  if (s.status === 'running' || (Number(s.queuedCount) || 0) > 0) {
+    return Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
+  }
+  return Number(s.updatedAt) || 0;
+}
+
 export function sortNormalizedSessions(list = []) {
   return [...list].sort((a, b) => {
     const pa = computeSessionSortPriority(a);
     const pb = computeSessionSortPriority(b);
     if (pa !== pb) return pb - pa;
-    return (b.updatedAt || 0) - (a.updatedAt || 0);
+    const tb = computeSessionSortTime(b);
+    const ta = computeSessionSortTime(a);
+    if (tb !== ta) return tb - ta;
+    return String(a?.id || '').localeCompare(String(b?.id || ''));
   });
 }
 

@@ -2919,6 +2919,20 @@ export class HubCore {
           t.pinned = Boolean(curPin.pinned)
           continue
         }
+        // Guard against transient Connect-RPC timeouts on Antigravity IDE (where `hasLiveSummary === false`
+        // and the session has no local `.pbtxt` file, temporarily reporting `pinned: false`):
+        // never let a low-confidence fallback heartbeat wipe out an active pinned session.
+        const isLowConfidenceAgyPinDrop = Boolean(
+          t.harness === 'antigravity-ide' &&
+          t.hasLiveSummary === false &&
+          t.stateMeta?.source !== 'ls-rpc' &&
+          curPin?.pinned === true &&
+          t.pinned === false,
+        )
+        if (isLowConfidenceAgyPinDrop) {
+          t.pinned = true
+          continue
+        }
         this.lastObservedHarnessPin.set(obsKey, t.pinned)
         if ((prevObs !== undefined && prevObs !== t.pinned) || (!curPin && t.pinned === true) || (curPin && curPin.pinned !== t.pinned && curPin.source === 'harness')) {
           this.sessionPinState.set(t.id, {
@@ -2941,6 +2955,9 @@ export class HubCore {
               createdAt: now,
             })
           }
+        } else if (curPin && curPin.source === 'client' && !curPin.converged && curPin.pinned !== t.pinned) {
+          // Keep task payload aligned with authoritative client pin state even if host couldn't persist natively
+          t.pinned = Boolean(curPin.pinned)
         }
       }
       while (this.lastObservedHarnessPin.size > 1200) {

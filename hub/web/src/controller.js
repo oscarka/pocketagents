@@ -1181,6 +1181,10 @@ export function initHubController() {
     return false;
   }
 
+  // Freeze each actively running session's sort timestamp to its latest user prompt (or first-seen running timestamp)
+  // so concurrent running sessions don't leapfrog each other every few seconds as tool steps advance `updatedAt`.
+  const runningSortAnchorBySession = new Map();
+
   function getNormalizedSessions() {
     const list = [];
     const optMap = ensureOptimisticMsgsMap();
@@ -1466,6 +1470,31 @@ export function initHubController() {
         const msgCountVal = totalTranscriptCount || transcript.length || 0;
         const conclusionSig = `${turnState}:${msgCountVal}:${cleanPrev.slice(0, 80)}`;
 
+        let lastUserInputAt = Number(t.lastUserInputAt) || 0;
+        if (!lastUserInputAt && Array.isArray(transcript) && transcript.length > 0) {
+          for (let i = transcript.length - 1; i >= 0; i -= 1) {
+            const m = transcript[i];
+            if (m && m.role === 'user' && Number(m.time) > 0) {
+              lastUserInputAt = Number(m.time);
+              break;
+            }
+          }
+        }
+        let sortTime = 0;
+        if (status === 'running' || queuedCount > 0) {
+          if (lastUserInputAt > 0) {
+            sortTime = lastUserInputAt;
+            runningSortAnchorBySession.set(t.id, lastUserInputAt);
+          } else if (runningSortAnchorBySession.has(t.id)) {
+            sortTime = runningSortAnchorBySession.get(t.id);
+          } else {
+            sortTime = ts;
+            runningSortAnchorBySession.set(t.id, ts);
+          }
+        } else {
+          runningSortAnchorBySession.delete(t.id);
+        }
+
         list.push({
           id: t.id,
           hostId: h.hostId,
@@ -1485,6 +1514,8 @@ export function initHubController() {
           turnState,
           lastConclusionAt,
           lastInterruptedAt,
+          lastUserInputAt,
+          sortTime,
           conclusionSig,
           approvalObj: pendingApp || null,
           changedFiles,

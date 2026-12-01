@@ -1990,11 +1990,25 @@ export class CodexAdapter {
   async listSessions({ now = Date.now(), maxMessages = 80 } = {}) {
     const limit = Number(maxMessages) > 0 ? Number(maxMessages) : 80
     const sessionsDir = join(this.codexHome, 'sessions')
-    const files = existsSync(sessionsDir)
-      ? walkJsonlFiles(sessionsDir, 4)
-          .sort((a, b) => b.mtimeMs - a.mtimeMs)
-          .slice(0, this.maxSessions)
+    const allFiles = existsSync(sessionsDir)
+      ? walkJsonlFiles(sessionsDir, 4).sort((a, b) => b.mtimeMs - a.mtimeMs)
       : []
+    let files = allFiles.slice(0, this.maxSessions)
+    if (allFiles.length > this.maxSessions) {
+      const pinnedThreadIds = this.readPinnedThreadSet()
+      if (pinnedThreadIds.size > 0) {
+        const pickedPaths = new Set(files.map(f => f.path))
+        const overflowPinned = allFiles.slice(this.maxSessions).filter(f => {
+          if (pickedPaths.has(f.path)) return false
+          const idMatch = basename(f.path, '.jsonl').match(/([0-9a-f]{8}-[0-9a-f-]{27})$/i)?.[1] || basename(f.path, '.jsonl')
+          return pinnedThreadIds.has(idMatch)
+        })
+        if (overflowPinned.length > 0) {
+          const kept = Math.max(0, this.maxSessions - overflowPinned.length)
+          files = [...overflowPinned, ...files.slice(0, kept)].sort((a, b) => b.mtimeMs - a.mtimeMs)
+        }
+      }
+    }
 
     const titles = this.loadThreadTitles()
     const bin = this.resolveBinaryPath()

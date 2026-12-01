@@ -20246,12 +20246,34 @@ function computeSessionSortPriority(s) {
 	else if (s.status === "running" || (Number(s.queuedCount) || 0) > 0) base = 2;
 	return s.pinned ? 10 + base : base;
 }
+/**
+* Compute a stable sort timestamp that prevents running sessions from leapfrogging
+* each other every few seconds as tool calls bump `updatedAt`:
+* - `approval`: anchored on approval creation time (fallback lastUserInputAt / updatedAt)
+* - `hasUnreadConclusion` / `isUnreadInterrupted`: anchored on conclusion / interruption time
+* - `running` / queued: anchored on explicit `sortTime` or `lastUserInputAt` (when the user
+*   started the current turn), staying steady while tools execute
+* - `idle`: normal `updatedAt` desc
+*/
+function computeSessionSortTime(s) {
+	if (!s) return 0;
+	const explicit = Number(s.sortTime) || 0;
+	if (explicit > 0) return explicit;
+	if (s.status === "approval") return Number(s.approvalObj?.createdAt) || Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
+	if (s.hasUnreadConclusion) return Math.max(Number(s.lastConclusionAt) || 0, Number(s.updatedAt) || 0);
+	if (s.isUnreadInterrupted) return Math.max(Number(s.lastInterruptedAt) || 0, Number(s.updatedAt) || 0);
+	if (s.status === "running" || (Number(s.queuedCount) || 0) > 0) return Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
+	return Number(s.updatedAt) || 0;
+}
 function sortNormalizedSessions(list = []) {
 	return [...list].sort((a, b) => {
 		const pa = computeSessionSortPriority(a);
 		const pb = computeSessionSortPriority(b);
 		if (pa !== pb) return pb - pa;
-		return (b.updatedAt || 0) - (a.updatedAt || 0);
+		const tb = computeSessionSortTime(b);
+		const ta = computeSessionSortTime(a);
+		if (tb !== ta) return tb - ta;
+		return String(a?.id || "").localeCompare(String(b?.id || ""));
 	});
 }
 var HARNESS_CAPABILITY_MATRIX = [
@@ -24482,6 +24504,7 @@ function initHubController() {
 		if (serverTotalCount > baseTotal && lastMatchIdx >= Math.max(0, wireTranscript.length - 3)) return true;
 		return false;
 	}
+	const runningSortAnchorBySession = /* @__PURE__ */ new Map();
 	function getNormalizedSessions() {
 		const list = [];
 		const optMap = ensureOptimisticMsgsMap();
@@ -24646,6 +24669,25 @@ function initHubController() {
 				const cleanPrev = cleanPreviewText(String(rawPreview || "").slice(0, 360)) || "点击查看对话详情";
 				const msgCountVal = totalTranscriptCount || transcript.length || 0;
 				const conclusionSig = `${turnState}:${msgCountVal}:${cleanPrev.slice(0, 80)}`;
+				let lastUserInputAt = Number(t.lastUserInputAt) || 0;
+				if (!lastUserInputAt && Array.isArray(transcript) && transcript.length > 0) for (let i = transcript.length - 1; i >= 0; i -= 1) {
+					const m = transcript[i];
+					if (m && m.role === "user" && Number(m.time) > 0) {
+						lastUserInputAt = Number(m.time);
+						break;
+					}
+				}
+				let sortTime = 0;
+				if (status === "running" || queuedCount > 0) {
+					if (lastUserInputAt > 0) {
+						sortTime = lastUserInputAt;
+						runningSortAnchorBySession.set(t.id, lastUserInputAt);
+					} else if (runningSortAnchorBySession.has(t.id)) sortTime = runningSortAnchorBySession.get(t.id);
+					else {
+						sortTime = ts;
+						runningSortAnchorBySession.set(t.id, ts);
+					}
+				} else runningSortAnchorBySession.delete(t.id);
 				list.push({
 					id: t.id,
 					hostId: h.hostId,
@@ -24665,6 +24707,8 @@ function initHubController() {
 					turnState,
 					lastConclusionAt,
 					lastInterruptedAt,
+					lastUserInputAt,
+					sortTime,
 					conclusionSig,
 					approvalObj: pendingApp || null,
 					changedFiles,

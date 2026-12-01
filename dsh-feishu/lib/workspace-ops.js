@@ -1718,7 +1718,14 @@ export async function loadDiskSessionsFromDshHome(
       // ignore storage sync errors
     }
   }
-  return results.slice(0, maxSessions)
+  if (results.length <= maxSessions) return results
+  const topSlice = results.slice(0, maxSessions)
+  const topIds = new Set(topSlice.map(s => s.id))
+  const overflowPinned = results.slice(maxSessions).filter(s => s.pinned && !topIds.has(s.id))
+  if (overflowPinned.length === 0) return topSlice
+  const keptCount = Math.max(0, maxSessions - overflowPinned.length)
+  return [...overflowPinned, ...topSlice.slice(0, keptCount)]
+    .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
 }
 
 export function invalidateDshSessionParseCache() {

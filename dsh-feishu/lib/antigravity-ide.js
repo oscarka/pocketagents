@@ -1817,6 +1817,7 @@ export function parseAntigravityTranscript(jsonlText, {
     cwd: cwd || process.cwd(),
     lastActivity,
     updatedAt: lastActivity,
+    lastUserInputAt,
     lastConclusionAt: effectiveLastConclusionAt,
     lastInterruptedAt: isErrorStep ? lastActivity : 0,
     lastOutput: lastConclusionText || lastOutput || String(slicedTranscript.at(-1)?.text || '').slice(0, 400) || (revertedToEmpty ? '↩ 已撤回到对话起点，可重新输入指令' : ''),
@@ -1861,6 +1862,7 @@ export function applyStateHysteresis(session, stateCache = highConfidenceSession
       turnState: session.turnState,
       isMidTurn: Boolean(session.isMidTurn),
       hasActiveBackgroundTask: Boolean(session.hasActiveBackgroundTask),
+      pinned: Boolean(session.pinned),
       statusLabel: session.statusLabel,
       pendingApproval: session.pendingApproval,
       stateMeta: { ...meta, observedAt: now },
@@ -1891,6 +1893,7 @@ export function applyStateHysteresis(session, stateCache = highConfidenceSession
       turnState: restoredTurnState,
       isMidTurn: prev.isMidTurn,
       hasActiveBackgroundTask: prev.hasActiveBackgroundTask,
+      pinned: session.hasLiveSummary ? Boolean(session.pinned) : Boolean(session.pinned || prev.pinned),
       statusLabel: prev.statusLabel,
       pendingApproval: restoredApproval,
       sessionRev: restoredSessionRev,
@@ -2062,6 +2065,44 @@ async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
   return metaMap
 }
 
+let cachedPinnedAnnIds = null
+let cachedPinnedAnnAt = 0
+let cachedPinnedAnnKey = ''
+
+async function collectPinnedConvIdsFromAnnotations(brainDirs) {
+  const now = Date.now()
+  const agyRoots = [...new Set(brainDirs.filter(Boolean).map(d => dirname(resolve(d))))]
+  const key = agyRoots.join('|')
+  if (cachedPinnedAnnIds && cachedPinnedAnnKey === key && now - cachedPinnedAnnAt < 5000) {
+    return cachedPinnedAnnIds
+  }
+  const pinnedIds = new Set()
+  for (const agyRoot of agyRoots) {
+    const annDir = join(agyRoot, 'annotations')
+    let entries = []
+    try {
+      entries = await readdir(annDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith('.pbtxt')) continue
+      try {
+        const pbtxt = await readFile(join(annDir, ent.name), 'utf8')
+        if (/\bpinned:\s*true\b/i.test(pbtxt)) {
+          pinnedIds.add(ent.name.slice(0, -'.pbtxt'.length))
+        }
+      } catch {
+        // ignore unreadable annotation
+      }
+    }
+  }
+  cachedPinnedAnnIds = pinnedIds
+  cachedPinnedAnnAt = now
+  cachedPinnedAnnKey = key
+  return pinnedIds
+}
+
 /**
  * Inspect `<brainDir>/<convId>` for top-level Markdown artifacts (`walkthrough.md`, `implementation_plan.md`, `task.md`,
  * or any `*.md` accompanied by `*.md.metadata.json`).
@@ -2200,10 +2241,32 @@ export async function loadAntigravityIdeSessions({
   candidateFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
   const topCandidates = candidateFiles.slice(0, Math.max(maxSessions * 4, 60))
   const latestCandidateMtimeMs = topCandidates[0]?.mtimeMs || 0
-  const [nativeMetaMap, liveSummariesMap] = await Promise.all([
-    loadAntigravityMetadataForCandidates(brainDirs, topCandidates),
+  const [liveSummariesMap, annPinnedIds] = await Promise.all([
     loadLiveTrajectorySummaries({ minFreshAt: latestCandidateMtimeMs, execImpl, fetchImpl, readFileImpl, homeDir }),
+    collectPinnedConvIdsFromAnnotations(brainDirs),
   ])
+  // Promote older pinned conversations (from disk `.pbtxt` or live RPC) into `topCandidates`
+  // so pinned sessions never vanish when they fall past the top-60 mtime cutoff.
+  const prePromoteIds = new Set(topCandidates.map(c => c.convId))
+  const pinnedOutsideTop = new Set(annPinnedIds)
+  if (liveSummariesMap instanceof Map) {
+    for (const [cid, sum] of liveSummariesMap.entries()) {
+      if (sum?.annotations?.pinned) pinnedOutsideTop.add(cid)
+    }
+  }
+  if (pinnedOutsideTop.size > 0) {
+    const promotedPinned = []
+    for (const cand of candidateFiles) {
+      if (pinnedOutsideTop.has(cand.convId) && !prePromoteIds.has(cand.convId)) {
+        prePromoteIds.add(cand.convId)
+        promotedPinned.push(cand)
+      }
+    }
+    if (promotedPinned.length > 0) {
+      topCandidates.unshift(...promotedPinned)
+    }
+  }
+  const nativeMetaMap = await loadAntigravityMetadataForCandidates(brainDirs, topCandidates)
 
   const settledKey = settledApprovals ? [...settledApprovals].join(',') : ''
   // Collect all live subagents currently blocked on a user approval popup OR actively running,
@@ -2313,9 +2376,16 @@ export async function loadAntigravityIdeSessions({
         || liveTitle
         || nativeMeta?.title
         || ''
+      const sessionId = `${AGY_IDE_PREFIX}${item.convId}`
+      const prevKnownPinned = Boolean(
+        sessionParseCache.get(item.convId)?.session?.pinned
+        ?? highConfidenceSessionStates.get(sessionId)?.pinned
+      )
       const effectivePinned = nativeMeta?.hasPbtxt
         ? Boolean(nativeMeta.pinned)
-        : Boolean(liveSummary?.annotations?.pinned)
+        : hasLiveSummary
+          ? Boolean(liveSummary?.annotations?.pinned)
+          : prevKnownPinned
       const blockedSubagents = blockedSubagentsByParent.get(item.convId) || []
       const blockedSubKey = blockedSubagents
         .map(s => `${s.convId}:${(s.waitingSteps || []).map(w => w?.stepIndex ?? '').join(',')}:${s.summary?.status || ''}`)
@@ -2324,7 +2394,6 @@ export async function loadAntigravityIdeSessions({
       const runningSubKey = runningSubagents
         .map(s => `${s.convId}:${s.summary?.status || ''}:${s.summary?.stepCount ?? ''}:${parseSummaryModifiedMs(s.summary)}`)
         .join('|')
-      const sessionId = `${AGY_IDE_PREFIX}${item.convId}`
       const customTitle = extractCustomTitleValue(customTitles[sessionId]) || extractCustomTitleValue(customTitles[item.convId]) || ''
       let localRevertStepCount = null
       const localRevertEntry = localRevertCeilingByConvId.get(item.convId)
@@ -2473,21 +2542,21 @@ export async function loadAntigravityIdeSessions({
     }
   }
 
-  const stabilized = sessions.map(s => applyStateHysteresis(s, highConfidenceSessionStates, now))
+  const stabilized = sessions.map(s => applyStateHysteresis(s, highConfidenceSessionStates, now, 12_000))
   stabilized.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
   if (stabilized.length <= maxSessions) {
     return stabilized
   }
   const topSlice = stabilized.slice(0, maxSessions)
   const topIds = new Set(topSlice.map(s => s.id))
-  const overflowActive = stabilized
+  const overflowImportant = stabilized
     .slice(maxSessions)
-    .filter(s => (s.status === 'approval' || s.status === 'running') && !topIds.has(s.id))
-  if (overflowActive.length === 0) {
+    .filter(s => (s.pinned || s.status === 'approval' || s.status === 'running') && !topIds.has(s.id))
+  if (overflowImportant.length === 0) {
     return topSlice
   }
-  const keptIdleCount = Math.max(0, maxSessions - overflowActive.length)
-  return [...overflowActive, ...topSlice.slice(0, keptIdleCount)]
+  const keptIdleCount = Math.max(0, maxSessions - overflowImportant.length)
+  return [...overflowImportant, ...topSlice.slice(0, keptIdleCount)]
     .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
 }
 

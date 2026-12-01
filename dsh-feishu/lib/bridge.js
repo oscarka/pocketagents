@@ -2268,7 +2268,17 @@ export class FeishuBridge {
       runningCount: live.filter(agent => agent.status === 'running').length,
       taskCount: all.length,
       workspaces: [...workspaceSet].slice(0, 12),
-      tasks: all.slice(0, 30).map(agent => {
+      tasks: (() => {
+        const capped = all.length <= 30
+          ? all
+          : (() => {
+            const top = all.slice(0, 30)
+            const topIds = new Set(top.map(a => a.id))
+            const extraPinned = all.slice(30).filter(a => a?.pinned && !topIds.has(a.id))
+            if (extraPinned.length === 0) return top
+            return [...extraPinned, ...top.slice(0, Math.max(0, 30 - extraPinned.length))]
+          })()
+        return capped.map(agent => {
         const pendingApp = approvalByAgent.get(agent.id) || null
         const st = pendingApp ? 'approval' : String(agent.status ?? 'unknown')
         const out = cleanForChat(this.lastAssistantText(agent), 1500)
@@ -2294,7 +2304,8 @@ export class FeishuBridge {
           queuedSteers: (this.steerQueues.get(agent.id) ?? []).slice(),
           transcript: extractSessionTranscript(agent, 40),
         }
-      }),
+      })
+      })(),
       approvals: activeApprovals,
     }
   }
