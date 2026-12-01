@@ -160,6 +160,10 @@ test('artifact-display 3: controller & CSS enforce per-session image attachment 
     new URL('../../hub/web/src/media/file-preview-controller.js', import.meta.url),
     'utf8',
   )
+  const overlaySrc = await readFile(
+    new URL('../../hub/web/src/ui/overlay-router.js', import.meta.url),
+    'utf8',
+  )
   const cssSrc = await readFile(
     new URL('../../hub/web/src/styles/app.css', import.meta.url),
     'utf8',
@@ -172,8 +176,8 @@ test('artifact-display 3: controller & CSS enforce per-session image attachment 
   assert.doesNotMatch(ctrlSrc, /composerAttachments\.chat\b/)
 
   // Standalone PWA image long-press save + sheet swipe-dismiss image exclusion + 1-tap save button
-  assert.match(ctrlSrc, /function setupStandaloneImageLongPressSave\(\)/)
-  assert.match(ctrlSrc, /closest\('img, video, iframe, pre, code, \.file-preview-body'\)/)
+  assert.match(overlaySrc, /function setupStandaloneImageLongPressSave\(\)/)
+  assert.match(overlaySrc, /closest\('img, video, iframe, pre, code, \.file-preview-body'\)/)
   assert.match(previewSrc, /⬇️ 保存图片/)
 
   // Breadcrumbs & icon-pill-btn anti-selection + saveable-preview-img callout enabled

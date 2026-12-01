@@ -310,9 +310,9 @@ test('v0.9.34 installAntigravityCli runs official installer and activates ACP wh
 })
 
 test('v0.9.34 mobile UI wiring and English i18n cover degraded-mode banners and 1-tap CLI install', async () => {
-  const [settingsSrc, controllerSrc, chatRendererSrc, chatStageSrc] = await Promise.all([
+  const [settingsSrc, hostMgmtSrc, chatRendererSrc, chatStageSrc] = await Promise.all([
     readFile(resolve(process.cwd(), 'hub/web/src/settings/settings-panel.js'), 'utf8'),
-    readFile(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
+    readFile(resolve(process.cwd(), 'hub/web/src/features/host-management-controller.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/chat/chat-stage-renderer.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/components/ChatStage.tsx'), 'utf8'),
   ])
@@ -320,10 +320,10 @@ test('v0.9.34 mobile UI wiring and English i18n cover degraded-mode banners and 
   assert.match(chatStageSrc, /id="chatAgyCliBanner"/)
   assert.match(settingsSrc, /installHostAgyCli\(/)
   assert.match(settingsSrc, /loginHostAgyCli\(/)
-  assert.match(controllerSrc, /async function installHostAgyCli\(/)
-  assert.match(controllerSrc, /type: 'install_agy_cli'/)
+  assert.match(hostMgmtSrc, /async function installHostAgyCli\(/)
+  assert.match(hostMgmtSrc, /type: 'install_agy_cli'/)
   // Regression guard (v0.9.36): never call non-existent renderChatStage() inside installHostAgyCli
-  assert.doesNotMatch(controllerSrc, /\brenderChatStage\s*\(/)
+  assert.doesNotMatch(hostMgmtSrc, /\brenderChatStage\s*\(/)
   assert.match(chatRendererSrc, /function renderActiveChatStage\(/)
 
   const zhSamples = [

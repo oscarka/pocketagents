@@ -1138,9 +1138,10 @@ test('v0.9.41 cloud TTS skips punctuation-only chunks, retries transient Seed-TT
 test('Settings tab hides global top-bar cleanly and supports left-edge swipe-back on all 2nd-level pages', async () => {
   const { readFile } = await import('node:fs/promises');
   const { resolve } = await import('node:path');
-  const [cssSrc, ctrlSrc, vpSrc] = await Promise.all([
+  const [cssSrc, ctrlSrc, overlaySrc, vpSrc] = await Promise.all([
     readFile(resolve(process.cwd(), 'hub/web/src/styles/app.css'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
+    readFile(resolve(process.cwd(), 'hub/web/src/ui/overlay-router.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/components/VoiceProviderSheet.tsx'), 'utf8'),
   ]);
 
@@ -1152,8 +1153,8 @@ test('Settings tab hides global top-bar cleanly and supports left-edge swipe-bac
   // 2. Settings subpages integrate with overlayStack history and left-edge interactive swipe-back
   assert.match(ctrlSrc, /trackOverlay\('settings-subpage',\s*rawCloseSettingsSubpage\)/);
   assert.match(ctrlSrc, /dismissOverlay\('settings-subpage',\s*rawCloseSettingsSubpage\)/);
-  assert.match(ctrlSrc, /function setupSettingsSubpageSwipeBack\(\)/);
-  assert.match(ctrlSrc, /setupSettingsSubpageSwipeBack\(\);/);
+  assert.match(overlaySrc, /function setupSettingsSubpageSwipeBack\(\)/);
+  assert.match(overlaySrc, /setupSettingsSubpageSwipeBack\(\);/);
 
   // 3. VoiceProviderSheet (AI Models / Walk Mode / Chat Voice) also supports left-edge swipe-back
   assert.match(vpSrc, /onTouchStart=\{onVoiceSheetTouchStart\}/);

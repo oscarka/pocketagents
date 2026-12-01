@@ -187,10 +187,10 @@ test('v0.9.33 discoverAntigravityModelCatalog falls back to agy CLI and full 27-
 })
 
 test('v0.9.33 web controller includes full 27-model Antigravity fallback and upgrades legacy 13-model non-live host catalogs', async () => {
-  const controllerSrc = await readFile(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
-  assert.match(controllerSrc, /MODEL_PLACEHOLDER_M532.*Gemini 4 Neon \(High\)/)
-  assert.match(controllerSrc, /MODEL_PLACEHOLDER_M535.*Gemini 4 Neon \(XHigh\)/)
-  assert.match(controllerSrc, /MODEL_PLACEHOLDER_M525.*Gemini 4 Hydrogen \(High\)/)
-  assert.match(controllerSrc, /MODEL_PLACEHOLDER_M537.*Orchestrator \(Neon\)/)
-  assert.match(controllerSrc, /function isLegacyStaticAgyFallback\(remoteCat, host\)/)
+  const modelPickerSrc = await readFile(resolve(process.cwd(), 'hub/web/src/features/model-picker.js'), 'utf8')
+  assert.match(modelPickerSrc, /MODEL_PLACEHOLDER_M532.*Gemini 4 Neon \(High\)/)
+  assert.match(modelPickerSrc, /MODEL_PLACEHOLDER_M535.*Gemini 4 Neon \(XHigh\)/)
+  assert.match(modelPickerSrc, /MODEL_PLACEHOLDER_M525.*Gemini 4 Hydrogen \(High\)/)
+  assert.match(modelPickerSrc, /MODEL_PLACEHOLDER_M537.*Orchestrator \(Neon\)/)
+  assert.match(modelPickerSrc, /function isLegacyStaticAgyFallback\(remoteCat, host\)/)
 })

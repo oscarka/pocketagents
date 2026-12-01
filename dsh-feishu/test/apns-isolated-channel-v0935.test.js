@@ -188,8 +188,9 @@ test('v0.9.35 HubCore keeps Safari Web Push 100% isolated from Native iOS APNs a
 })
 
 test('v0.9.35 Web UI isolates native APNs route from Safari Web Push and translates all new strings to EN', async () => {
-  const [controllerSrc, serverSrc, walkSheetsSrc, walkAudioSrc] = await Promise.all([
+  const [controllerSrc, pushSrc, serverSrc, walkSheetsSrc, walkAudioSrc] = await Promise.all([
     readFile(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
+    readFile(resolve(process.cwd(), 'hub/web/src/features/push-and-security-controller.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/server.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/voice/walkAudio.ts'), 'utf8'),
@@ -197,7 +198,7 @@ test('v0.9.35 Web UI isolates native APNs route from Safari Web Push and transla
   assert.match(serverSrc, /\/api\/push\/apns\/subscribe/)
   assert.match(serverSrc, /\/api\/push\/apns\/unsubscribe/)
   assert.match(serverSrc, /\/api\/push\/apns\/test/)
-  assert.match(controllerSrc, /isNativeIosApnsBridge/)
+  assert.match(pushSrc, /isNativeIosApnsBridge/)
   assert.match(controllerSrc, /__dshNativePush\.clearBadge/)
   assert.match(controllerSrc, /__dshHandleNativePushTap/)
   assert.match(controllerSrc, /__dshWalkStartReplyForPush/)
