@@ -1,0 +1,1442 @@
+// Unified file tree browser, in-chat changed-files drawer, image/audio/video/markdown/HTML preview,
+// request sequencing guard, and polling-safe preview state preservation.
+// Extracted from controller.js (Wave 3) with explicit dependency injection.
+
+import { esc, escJsStr, formatBytes } from '../utils/format.ts';
+import { formatAssistantText } from '../utils/markdown.ts';
+import {
+  audioPreviewSrc,
+  backupImagePreviewSrc,
+  buildBreadcrumbSegments,
+  buildSandboxedHtmlSrcdoc,
+  escapeSrcdocAttr,
+  fileLoadingSpinnerHtml,
+  imagePreviewSrc,
+  isAudioFileName,
+  isHtmlFileName,
+  isImageFileName,
+  previewKind,
+  videoHlsSrc,
+  videoPreviewSrc,
+} from '../utils/filePreview.ts';
+import { applyLangToDom } from '../utils/i18n.js';
+import { getHostProjects } from '../state/session-store.js';
+import { describeVideoPreviewStatus } from './video-playback.js';
+
+export const FILES_CARD_STATE_KEY = 'dsh_files_card_state_v1';
+
+export function sleepMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export function toWorkspaceRelPath(cwd, rawPath) {
+  let clean = String(rawPath || '').replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
+  const cleanCwd = String(cwd || '').replace(/\/+$/, '').trim();
+  if (cleanCwd && clean.startsWith(cleanCwd + '/')) {
+    return clean.slice(cleanCwd.length + 1);
+  }
+  return clean;
+}
+
+export function computeChangedFilesMeta(changedFiles) {
+  if (!Array.isArray(changedFiles) || changedFiles.length === 0) {
+    return { totalAdd: 0, totalDel: 0, sig: '' };
+  }
+  let totalAdd = 0;
+  let totalDel = 0;
+  const names = [];
+  for (const fc of changedFiles) {
+    totalAdd += Number(fc?.added || 0);
+    totalDel += Number(fc?.removed || 0);
+    if (fc?.name) names.push(fc.name);
+  }
+  return {
+    totalAdd,
+    totalDel,
+    sig: `${changedFiles.length}:${totalAdd}:${totalDel}:${names.slice(-3).join(',')}`,
+  };
+}
+
+export function fileEntryIcon(entry) {
+  if (entry?.isDirectory) return '📁';
+  const name = String(entry?.name || entry?.relPath || '').toLowerCase();
+  if (/\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/.test(name)) return '🎬';
+  if (/\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/.test(name)) return '🖼️';
+  if (/\.(html?|xhtml)$/.test(name)) return '🌐';
+  if (/\.(md|markdown|mdx)$/.test(name)) return '📋';
+  return '📄';
+}
+
+export function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
+  const audioSrc = audioPreviewSrc(preview, mt);
+  const bodyMinHeight = inDrawer ? 'min-height:300px;' : 'min-height:calc(100% - 44px);';
+  const extBadge = String(preview.ext || (preview.name || '').split('.').pop() || 'AUDIO').replace(/^\./, '').toUpperCase();
+  const sizeText = preview.size > 0 ? `${extBadge} · ${formatBytes(preview.size)} · 流式在线播放` : `${extBadge} · 流式在线播放`;
+  return `<div class="file-preview-body" style="padding:24px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
+        <div class="file-preview-audio-card">
+          <div class="file-preview-audio-art" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+          </div>
+          <div class="file-preview-audio-name">${esc(preview.name || 'audio.mp3')}</div>
+          <div class="file-preview-audio-meta">${esc(sizeText)}</div>
+          <audio class="file-preview-audio" controls playsinline preload="metadata" src="${esc(audioSrc)}"></audio>
+          <div class="audio-speed-row">
+            <button type="button" class="audio-speed-btn active" onclick="setPreviewAudioRate(this, 1)">1.0x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.25)">1.25x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.5)">1.5x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 2)">2.0x</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'audio.mp3')}', this)">⬇️ 保存/分享音频</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+}
+
+export function setPreviewAudioRate(btn, rate) {
+  const card = btn?.closest?.('.file-preview-audio-card');
+  const audioEl = card?.querySelector?.('audio.file-preview-audio');
+  if (audioEl) {
+    try { audioEl.playbackRate = Number(rate) || 1; } catch {}
+  }
+  if (card) {
+    card.querySelectorAll('.audio-speed-btn').forEach(b => b.classList.remove('active'));
+  }
+  btn?.classList?.add('active');
+}
+
+export function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, canToggleOrigImg) {
+  const imgSrc = imagePreviewSrc(preview, mt);
+  const backupSrc = backupImagePreviewSrc(preview, mt);
+  const initialState = preview.dataBase64
+    ? 'is-loaded'
+    : preview._imgStatus === 'loaded'
+      ? 'is-loaded'
+      : preview._imgStatus === 'error'
+        ? 'is-error'
+        : 'is-loading';
+  const sizeText = preview.size > 0
+    ? formatBytes(preview.size)
+    : (preview._imgDims || (preview._origImage ? '无损原图' : '智能高清图'));
+  const bodyMinHeight = inDrawer ? 'min-height:300px;' : 'min-height:calc(100% - 44px);';
+  const imgInlineStyle = inDrawer
+    ? ''
+    : ' style="max-width:100%;max-height:62vh;object-fit:contain;border-radius:8px;transition:opacity 0.18s ease;"';
+  return `<div class="file-preview-body" style="padding:16px;background:#0f172a;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;">
+        <div class="img-preview-stage ${initialState}">
+          <div class="img-preview-loader">
+            <div class="file-loading-dot"></div>
+            <div class="img-preview-loader-text">正在加载图片…</div>
+          </div>
+          <img class="saveable-preview-img${inDrawer ? ' drawer-preview-img' : ''}" src="${esc(imgSrc)}" data-backup-src="${esc(backupSrc)}" data-host-id="${esc(hostId)}" data-in-drawer="${inDrawer ? '1' : '0'}" data-download-url="${esc(dlUrl || imgSrc)}" data-file-name="${esc(preview.name || 'image.png')}" alt="${esc(preview.name || 'image')}" decoding="async"${imgInlineStyle} onload="onPreviewImageLoad(this)" onerror="onPreviewImageError(this)" />
+          <div class="img-preview-error-box">
+            <div style="font-size:28px;">🖼️</div>
+            <div class="img-preview-error-text" style="font-size:13px;line-height:1.5;">图片加载超时或连接中断</div>
+            <div class="img-preview-error-actions">
+              <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">🔄 重新加载</button>
+              ${canToggleOrigImg && !preview._origImage ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">🔍 尝试加载原图</button>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="file-preview-meta-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;font-size:12px;color:#94a3b8;">
+          <span class="img-preview-size-label">${esc(sizeText)} · 长按或点按钮保存图片</span>
+          <button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl || imgSrc)}', '${escJsStr(preview.name || 'image.png')}', this)">⬇️ 保存图片</button>
+          ${canToggleOrigImg ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">${preview._origImage ? '⚡ 切回智能省流图' : '🔍 查看无损原图'}</button>` : ''}
+        </div>
+      </div>`;
+}
+
+export function buildPreviewErrorBodyHtml(preview, hostId, inDrawer) {
+  const bodyMinHeight = inDrawer ? 'min-height:300px;' : 'min-height:calc(100% - 44px);';
+  const reason = String(preview._loadError || '文件加载超时或电脑暂未响应');
+  return `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;">
+        <div style="font-size:32px;">⚠️</div>
+        <div style="font-size:14px;font-weight:600;color:#f1f5f9;">${esc(preview.name || '文件加载失败')}</div>
+        <div style="font-size:12.5px;color:#94a3b8;max-width:320px;line-height:1.5;">${esc(reason)}</div>
+        <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">🔄 重新加载</button>
+      </div>`;
+}
+
+export function createFilePreviewController(deps = {}) {
+  const {
+    isDemoMode = false,
+    getHubState = () => ({ hosts: [] }),
+    getCurrentHostId = () => 'ALL_HOSTS',
+    getActiveSessionId = () => '',
+    getLangPref = () => 'zh',
+    getTriageCtrl = () => null,
+    findSessionGlobal = () => null,
+    apiFetch = async () => ({ ok: false }),
+    fetchState = async () => ({ ok: false }),
+    dispatchHostCommand = async () => ({ ok: false }),
+    resolvePreviewDownloadUrl = () => '',
+    buildHeaderExportBtnHtml = () => '',
+    hydrateInlineChatImages = async () => {},
+    mountSmartVideoElement = async () => {},
+    openSheet = () => {},
+    closeMobileFile = () => {},
+    switchTab = () => {},
+    setNewTaskDraftTarget = () => {},
+    openNewTaskSheet = () => {},
+    onComposerInput = () => {},
+    renderAttachmentStrip = () => {},
+    invalidateChatKey = () => {},
+    renderActiveChatStage = () => {},
+    renderAll = () => {},
+    showToast = () => {},
+    storage = typeof localStorage !== 'undefined' ? localStorage : null,
+    documentRef = typeof document !== 'undefined' ? document : null,
+    windowRef = typeof window !== 'undefined' ? window : null,
+    locationRef = typeof location !== 'undefined' ? location : null,
+    now = () => Date.now(),
+  } = deps;
+
+  let desktopStageMode = 'chat';
+  let fileProjectCwd = '';
+  let fileSubDir = '';
+  let fileLoading = null;
+  let filePreviewLoading = null;
+  let filePreviewLoadSeq = 0;
+  const pinnedDrawerPreviewByHost = {};
+  const pinnedMainPreviewByHost = {};
+  const previewTextCache = new Map();
+
+  const artifactsExpandedSessionIds = new Set();
+  const filesExpandedSessionIds = new Set();
+  const filesCardReviewedSigBySession = new Map();
+  let drawerChangedFilesSessionId = null;
+
+  (function restoreFilesCardState() {
+    try {
+      const raw = JSON.parse((storage ? storage.getItem(FILES_CARD_STATE_KEY) : null) || '{}');
+      if (raw && typeof raw === 'object' && raw.reviewed && typeof raw.reviewed === 'object') {
+        for (const [k, v] of Object.entries(raw.reviewed)) {
+          if (typeof v === 'string' && v) filesCardReviewedSigBySession.set(k, v);
+        }
+      }
+    } catch { }
+  })();
+
+  function persistFilesCardState() {
+    if (!storage) return;
+    try {
+      const reviewed = {};
+      Array.from(filesCardReviewedSigBySession.entries()).slice(-60).forEach(([k, v]) => { reviewed[k] = v; });
+      storage.setItem(FILES_CARD_STATE_KEY, JSON.stringify({ reviewed }));
+    } catch { }
+  }
+
+  function toggleSessionArtifactsCard(sessionId) {
+    const sid = String(sessionId || getActiveSessionId() || '');
+    if (!sid) return;
+    if (artifactsExpandedSessionIds.has(sid)) {
+      artifactsExpandedSessionIds.delete(sid);
+    } else {
+      artifactsExpandedSessionIds.add(sid);
+    }
+    invalidateChatKey();
+    renderActiveChatStage();
+  }
+
+  function toggleFilesChangedCard(sessionId) {
+    const sid = String(sessionId || getActiveSessionId() || '');
+    if (!sid) return;
+    if (filesExpandedSessionIds.has(sid)) {
+      filesExpandedSessionIds.delete(sid);
+    } else {
+      filesExpandedSessionIds.add(sid);
+    }
+    invalidateChatKey();
+    renderActiveChatStage();
+  }
+
+  function reviewFilesChangedCard(sessionId, sig) {
+    const sid = String(sessionId || getActiveSessionId() || '');
+    if (!sid) return;
+    const found = findSessionGlobal(sid);
+    const files = Array.isArray(found?.session?.changedFiles) ? found.session.changedFiles : [];
+    const effectiveSig = String(sig || computeChangedFilesMeta(files).sig || '');
+    if (!effectiveSig) return;
+    filesCardReviewedSigBySession.set(sid, effectiveSig);
+    filesExpandedSessionIds.delete(sid);
+    persistFilesCardState();
+    invalidateChatKey();
+    renderActiveChatStage();
+    showToast(`✅ 已确认 ${files.length} 个文件改动`);
+  }
+
+  function getPinnedPreviewTarget(hostId, inDrawer = false) {
+    const pinned = inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId];
+    if (pinned) return pinned;
+    const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
+    return host?.lastFilePreview || null;
+  }
+
+  function pinDrawerOptimisticPreview(hostId, previewBox) {
+    drawerChangedFilesSessionId = null;
+    filePreviewLoading = null;
+    pinnedDrawerPreviewByHost[hostId] = previewBox;
+  }
+
+  function openChangedFilesDrawer(sessionId) {
+    const sid = String(sessionId || getActiveSessionId() || '');
+    const found = findSessionGlobal(sid);
+    if (!found) return;
+    if (found.host) {
+      delete pinnedDrawerPreviewByHost[found.host.hostId];
+      if (found.host.lastFilePreview) {
+        found.host.lastFilePreview._showInDrawer = false;
+      }
+    }
+    filePreviewLoading = null;
+    fileProjectCwd = found.session.cwd || '';
+    drawerChangedFilesSessionId = found.session.id;
+    openSheet('inChatFileSheet');
+    documentRef?.body?.classList?.add('mobile-file-open');
+    const titleEl = documentRef?.getElementById?.('inChatFileTitle');
+    if (titleEl) {
+      titleEl.textContent = `📝 ${found.session.project} · 改动文件 (${(found.session.changedFiles || []).length})`;
+    }
+    renderInChatFileDrawerBody();
+  }
+
+  async function openInChatFileDrawer() {
+    const found = findSessionGlobal(getActiveSessionId());
+    if (!found) return;
+    drawerChangedFilesSessionId = null;
+    if (found.host) {
+      delete pinnedDrawerPreviewByHost[found.host.hostId];
+      if (found.host.lastFilePreview) {
+        found.host.lastFilePreview._showInDrawer = false;
+      }
+    }
+    filePreviewLoading = null;
+    fileProjectCwd = found.session.cwd || '';
+    fileSubDir = '';
+    openSheet('inChatFileSheet');
+    documentRef?.body?.classList?.add('mobile-file-open');
+    const titleEl = documentRef?.getElementById?.('inChatFileTitle');
+    if (titleEl) titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
+    await requestDirList(found.session.hostId, found.session.id, fileProjectCwd, '', true);
+  }
+
+  async function openChatFileLink(encodedPath, opts = {}) {
+    let rawPath = String(encodedPath || '').trim();
+    for (let i = 0; i < 2; i += 1) {
+      if (!/%[0-9a-fA-F]{2}/.test(rawPath)) break;
+      try {
+        const dec = decodeURIComponent(rawPath);
+        if (dec === rawPath) break;
+        rawPath = dec;
+      } catch {
+        break;
+      }
+    }
+    if (!rawPath) return;
+    const triageCtrl = getTriageCtrl();
+    const effectiveSid =
+      (!documentRef?.getElementById?.('chatFullscreen')?.classList?.contains('open') &&
+        triageCtrl?.isOpen() &&
+        triageCtrl?.getTopSessionId?.()) ||
+      getActiveSessionId();
+    const found = findSessionGlobal(effectiveSid);
+    if (!found) return;
+    drawerChangedFilesSessionId = null;
+    const sessionArts = Array.isArray(found.session.artifacts) ? found.session.artifacts : [];
+    const cleanLookup = rawPath.replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
+    if (!cleanLookup.startsWith('/') && sessionArts.length > 0) {
+      const matchedArt = sessionArts.find(
+        a => a?.path && (a.name?.toLowerCase() === cleanLookup.toLowerCase() || a.path.endsWith('/' + cleanLookup))
+      );
+      if (matchedArt?.path) {
+        rawPath = matchedArt.path;
+      }
+    }
+    fileProjectCwd = found.session.cwd || '';
+    const relPath = toWorkspaceRelPath(fileProjectCwd, rawPath);
+    const backupRelPath = opts?.backupRelPath
+      ? toWorkspaceRelPath(fileProjectCwd, String(opts.backupRelPath))
+      : '';
+    const baseName = relPath.split('/').filter(Boolean).pop() || relPath || 'file';
+    openSheet('inChatFileSheet');
+    documentRef?.body?.classList?.add('mobile-file-open');
+    const titleEl = documentRef?.getElementById?.('inChatFileTitle');
+    if (titleEl) {
+      titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
+    }
+    if (/\.(blend|blend1|fbx|obj|glb|gltf|dae|abc|usd|usdz|zip|tar|gz|dmg|pkg)$/i.test(baseName)) {
+      const ext = '.' + (baseName.split('.').pop() || '').toLowerCase();
+      found.host.lastFilePreview = {
+        at: now(),
+        agentId: found.session.id,
+        relPath,
+        name: baseName,
+        ext,
+        size: 0,
+        kind: 'binary',
+        mime: 'application/octet-stream',
+        _showInDrawer: true,
+        _showInMain: false,
+      };
+      pinnedDrawerPreviewByHost[found.host.hostId] = found.host.lastFilePreview;
+      filePreviewLoading = null;
+      renderInChatFileDrawerBody();
+      return;
+    }
+    await clickRealFileEntry(found.session.hostId, found.session.id, fileProjectCwd, relPath, false, true, {
+      ...(backupRelPath ? { backupRelPath } : {}),
+    });
+  }
+
+  async function ensureTextPreviewLoaded(hostId, preview) {
+    if (!preview || preview.content !== undefined || !preview.hasBlob || previewKind(preview) !== 'text') return;
+    const cacheKey = `${hostId}:${preview.at}`;
+    if (previewTextCache.has(cacheKey)) {
+      preview.content = previewTextCache.get(cacheKey);
+      return;
+    }
+    previewTextCache.set(cacheKey, '正在按需加载大文本预览…');
+    try {
+      const res = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/file-preview?at=${encodeURIComponent(preview.at || 0)}&format=json`);
+      const data = await res.json().catch(() => ({}));
+      const content = data?.preview?.content ?? '（预览已过期，请重新点击文件加载）';
+      previewTextCache.set(cacheKey, content);
+      preview.content = content;
+      renderAll();
+      renderFilePanes();
+    } catch {
+      previewTextCache.delete(cacheKey);
+    }
+  }
+
+  async function ensureHtmlPreviewFullLoaded(hostId, preview) {
+    if (!preview || !isHtmlFileName(preview.name || preview.relPath || '')) return;
+    await ensureTextPreviewLoaded(hostId, preview);
+    if (preview._fullHtmlFetched) return;
+    const rawContent = String(preview.content || '');
+    const utf8ByteLen =
+      rawContent && typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(rawContent).length
+        : rawContent.length;
+    const needsFullStream =
+      Boolean(preview.streamUrl) &&
+      (!preview.size || preview.size <= 5 * 1024 * 1024) &&
+      (Boolean(preview.truncated) ||
+        !rawContent ||
+        rawContent.includes('文件过大已截断') ||
+        (typeof preview.size === 'number' && preview.size > utf8ByteLen + 64));
+    if (!needsFullStream) return;
+    preview._fullHtmlFetched = true;
+    try {
+      const res = await apiFetch(preview.streamUrl);
+      if (res.ok) {
+        const fullText = await res.text();
+        if (fullText) {
+          preview.content = fullText;
+          preview.kind = 'text';
+          preview.truncated = false;
+          renderAll();
+          renderFilePanes();
+        }
+      }
+    } catch {
+      preview._fullHtmlFetched = false;
+    }
+  }
+
+  function syncMountedPreviewImage(containerEl) {
+    if (!containerEl) return;
+    const imgEl = containerEl.querySelector('.img-preview-stage img.saveable-preview-img');
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      onPreviewImageLoad(imgEl);
+    }
+  }
+
+  function onPreviewImageLoad(imgEl) {
+    if (!imgEl) return;
+    const stage = imgEl.closest('.img-preview-stage');
+    if (stage) {
+      stage.classList.remove('is-loading', 'is-error');
+      stage.classList.add('is-loaded');
+    }
+    const hostId = imgEl.dataset?.hostId || '';
+    const inDrawer = imgEl.dataset?.inDrawer === '1';
+    const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
+    if (preview) {
+      preview._imgStatus = 'loaded';
+      if (imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+        preview._imgDims = `${imgEl.naturalWidth}×${imgEl.naturalHeight}`;
+      }
+      if (!preview.size && preview._imgDims) {
+        const sizeLabel = imgEl.closest('.file-preview-body')?.querySelector('.img-preview-size-label');
+        if (sizeLabel) {
+          sizeLabel.textContent = `${preview._imgDims} · 长按或点按钮保存图片`;
+        }
+      }
+    }
+  }
+
+  function onPreviewImageError(imgEl) {
+    if (!imgEl) return;
+    const stage = imgEl.closest('.img-preview-stage');
+    const loaderText = stage?.querySelector('.img-preview-loader-text');
+    const backupSrc = imgEl.dataset?.backupSrc || '';
+    if (backupSrc && imgEl.dataset.usedBackup !== '1') {
+      imgEl.dataset.usedBackup = '1';
+      if (loaderText) loaderText.textContent = '正在切换备用路径加载…';
+      imgEl.src = backupSrc;
+      return;
+    }
+    const retryCount = Number(imgEl.dataset?.autoRetry || '0');
+    if (retryCount < 1 && imgEl.src && !imgEl.src.startsWith('data:')) {
+      imgEl.dataset.autoRetry = String(retryCount + 1);
+      if (loaderText) loaderText.textContent = '网络稍慢，正在自动重试加载…';
+      const curSrc = imgEl.src;
+      setTimeout(() => {
+        if (!imgEl.isConnected) return;
+        try {
+          const u = new URL(curSrc, locationRef ? locationRef.origin : 'http://localhost');
+          const mt = getHubState()?.mediaTicket;
+          if (mt) u.searchParams.set('mt', mt);
+          u.searchParams.set('_rt', String(retryCount + 1));
+          imgEl.src = `${u.pathname}?${u.searchParams.toString()}`;
+        } catch {
+          const sep = curSrc.includes('?') ? '&' : '?';
+          imgEl.src = `${curSrc}${sep}_rt=${retryCount + 1}`;
+        }
+      }, 650);
+      return;
+    }
+    if (stage) {
+      stage.classList.remove('is-loading', 'is-loaded');
+      stage.classList.add('is-error');
+    }
+    const hostId = imgEl.dataset?.hostId || '';
+    const inDrawer = imgEl.dataset?.inDrawer === '1';
+    const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
+    if (preview) {
+      preview._imgStatus = 'error';
+    }
+  }
+
+  function retryFilePreview(hostId, inDrawer = false) {
+    const preview = getPinnedPreviewTarget(hostId, inDrawer);
+    if (!preview) return;
+    if (preview.streamUrl && (preview.kind === 'image' || isImageFileName(preview.name || preview.relPath || ''))) {
+      preview.kind = 'image';
+      preview._loadError = '';
+      preview._imgStatus = 'loading';
+      preview._reloadNonce = (Number(preview._reloadNonce) || 0) + 1;
+      renderAll();
+      renderFilePanes();
+      return;
+    }
+    const ctx = preview._retryContext;
+    if (ctx && ctx.relPath) {
+      void clickRealFileEntry(ctx.hostId || hostId, ctx.agentId || '', ctx.cwd || '', ctx.relPath, false, Boolean(inDrawer), {
+        size: ctx.size,
+        backupRelPath: ctx.backupRelPath,
+      });
+    }
+  }
+
+  function toggleOriginalPreviewImage(hostId, inDrawer = false) {
+    const preview = getPinnedPreviewTarget(hostId, inDrawer);
+    if (!preview) return;
+    preview._origImage = !preview._origImage;
+    preview._imgStatus = 'loading';
+    showToast(preview._origImage ? '🔍 已切换为无损原图模式' : '⚡ 已切换为智能省流高清模式');
+    renderAll();
+    renderFilePanes();
+  }
+
+  function reconcileFileLoading(host) {
+    if (!host) return;
+    if (fileLoading && fileLoading.hostId === host.hostId) {
+      const listing = host.lastFsListing;
+      const sameDir = listing
+        && (listing.rootCwd || '') === fileLoading.cwd
+        && (listing.subDir || '') === (fileLoading.subDir || '');
+      if (sameDir && listing.at !== fileLoading.prevAt) {
+        fileLoading = null;
+      } else if (now() - fileLoading.at > 15000) {
+        fileLoading = null;
+      }
+    }
+    if (filePreviewLoading && filePreviewLoading.hostId === host.hostId) {
+      const box = host.lastFilePreview;
+      const expectedBase = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '';
+      if (
+        box &&
+        box.at !== filePreviewLoading.prevAt &&
+        (box.relPath === filePreviewLoading.relPath || (expectedBase && box.name === expectedBase))
+      ) {
+        box._showInDrawer = Boolean(filePreviewLoading.drawer);
+        box._showInMain = !filePreviewLoading.drawer;
+        if (filePreviewLoading.drawer) {
+          pinnedDrawerPreviewByHost[host.hostId] = box;
+        } else {
+          pinnedMainPreviewByHost[host.hostId] = box;
+        }
+        filePreviewLoading = null;
+      } else if (now() - filePreviewLoading.at > 35000) {
+        filePreviewLoading = null;
+      }
+    }
+  }
+
+  function renderInChatFileDrawerBody() {
+    const found = findSessionGlobal(getActiveSessionId());
+    if (!found) return;
+    const host = found.host;
+    if (!host) return;
+    const body = documentRef?.getElementById?.('inChatFileBody');
+    if (!body) return;
+    reconcileFileLoading(host);
+    const preview = pinnedDrawerPreviewByHost[host.hostId] || (host.lastFilePreview?._showInDrawer ? host.lastFilePreview : null);
+    const listing = host.lastFsListing;
+    const previewLoading = filePreviewLoading
+      && filePreviewLoading.hostId === host.hostId
+      && filePreviewLoading.drawer;
+
+    if (previewLoading) {
+      body.dataset.dshDrawerListKey = '';
+      const loadingName = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '文件';
+      body.innerHTML = `
+          <div class="breadcrumbs-bar" style="justify-content:space-between;">
+            <button class="back-btn" style="padding:0;font-size:13px;" onclick="cancelFilePreviewLoading()">‹ 返回目录</button>
+            <span style="font-weight:700;color:var(--text);">${esc(loadingName)}</span>
+            <span style="width:56px;"></span>
+          </div>
+          <div style="padding:16px 12px;background:#0f172a;min-height:300px;">
+            ${fileLoadingSpinnerHtml('正在读取文件内容…')}
+          </div>
+        `;
+      return;
+    }
+
+    if (preview && preview._showInDrawer) {
+      body.dataset.dshDrawerListKey = '';
+      void ensureTextPreviewLoaded(host.hostId, preview);
+      if (isHtmlFileName(preview.name || preview.relPath || '')) {
+        void ensureHtmlPreviewFullLoaded(host.hostId, preview);
+      }
+      const kind = previewKind(preview);
+      const mt = getHubState()?.mediaTicket || '';
+      const isMarkdown = kind === 'text' && /\.(md|markdown|mdx)$/i.test(preview.name || preview.relPath || '');
+      const isHtml = kind === 'text' && isHtmlFileName(preview.name || preview.relPath || '');
+      const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
+      const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
+      const stableStamp = kind === 'image' && preview.streamUrl
+        ? `r${preview._reloadNonce || 0}`
+        : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
+      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
+      if (body.dataset.dshPreviewKey === previewKey && body.querySelector('.file-preview-body')) return;
+      body.dataset.dshPreviewKey = previewKey;
+      const lines = String(preview.content || '').split('\n');
+      const numberedHtml = lines.map((line, i) =>
+        `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc(line)}</span></div>`
+      ).join('');
+      const canToggleOrigImg =
+        kind === 'image' &&
+        Boolean(preview.streamUrl) &&
+        !/\.(svg|gif)$/i.test(preview.name || '') &&
+        (!preview.size || preview.size > 120 * 1024);
+      const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, found.session?.cwd || '', found.session?.id || '');
+      const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
+      const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
+      const htmlSrcdocAttr = isHtml && !rawHtmlMode
+        ? escapeSrcdocAttr(
+          buildSandboxedHtmlSrcdoc(preview.content || '', {
+            hostId: host.hostId,
+            relPath: preview.relPath || preview.name || '',
+            cwd: fileProjectCwd || found.session?.cwd || '',
+            agentId: preview.agentId || found.session?.id || '',
+            mediaTicket: mt,
+            origin: locationRef ? locationRef.origin : '',
+          })
+        )
+        : '';
+      const previewBodyHtml = kind === 'error'
+        ? buildPreviewErrorBodyHtml(preview, host.hostId, true)
+        : kind === 'video'
+        ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
+               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+                 <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
+                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr(host.hostId)}', true)">${esc(videoMetaUi.toggleLabel)}</button>
+                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
+               </div>
+             </div>`
+        : kind === 'image'
+          ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg)
+          : kind === 'audio'
+            ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true)
+            : kind === 'binary'
+            ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+                   <div style="font-size:32px;">📦</div>
+                   <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
+                   <div style="font-size:12.5px;">二进制文件（${esc(formatBytes(preview.size))}），不支持直接文本预览</div>
+                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
+                 </div>`
+            : (isHtml && !rawHtmlMode)
+              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:420px;">
+                   <iframe class="drawer-preview-iframe" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}"></iframe>
+                 </div>`
+              : (isMarkdown && !rawMdMode)
+                ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
+                     ${formatAssistantText(preview.content || '')}
+                   </div>`
+                : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
+                     ${numberedHtml}
+                   </div>`;
+      body.innerHTML = `
+          <div class="breadcrumbs-bar file-preview-header-bar">
+            <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
+            <span class="file-preview-header-name" title="${esc(preview.name)}">${esc(preview.name)}</span>
+            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', true)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
+              ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? '📖 渲染' : '</> 源码'}</button>` : ''}
+              ${headerExportBtnHtml}
+              <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="quoteFileIntoChat('${escJsStr(preview.relPath || preview.name)}')">📎 引用</button>
+            </div>
+          </div>
+          ${previewBodyHtml}
+        `;
+      if (isMarkdown && !rawMdMode) {
+        void hydrateInlineChatImages(found.session, body);
+      } else if (kind === 'video') {
+        const vidEl = body.querySelector('video.file-preview-video');
+        if (vidEl) void mountSmartVideoElement(vidEl);
+      } else if (kind === 'image') {
+        syncMountedPreviewImage(body);
+      }
+      return;
+    }
+
+    body.dataset.dshPreviewKey = '';
+    if (drawerChangedFilesSessionId && drawerChangedFilesSessionId === found.session.id) {
+      const files = Array.isArray(found.session.changedFiles) ? found.session.changedFiles : [];
+      const changedKey = `changed:${found.session.id}:${files.length}:${computeChangedFilesMeta(files).sig}`;
+      if (body.dataset.dshDrawerListKey === changedKey && body.querySelector('.breadcrumbs-bar')) return;
+      body.dataset.dshDrawerListKey = changedKey;
+      const meta = computeChangedFilesMeta(files);
+      body.innerHTML = `
+        <div class="breadcrumbs-bar" style="justify-content:space-between;gap:8px;">
+          <span style="font-weight:700;color:var(--text);">📝 本会话改动文件 (${files.length}) <span class="agy-file-diff" style="margin-left:6px;"><span class="add">+${meta.totalAdd}</span><span class="del">-${meta.totalDel}</span></span></span>
+          <button type="button" class="icon-pill-btn" onclick="openInChatFileDrawer()">📂 浏览全部目录</button>
+        </div>
+        <div>
+          ${files.map(fc => {
+        const encFcPath = encodeURIComponent(fc.path || fc.name || '').replace(/'/g, '%27');
+        return `
+              <div class="file-row" onclick="openChatFileLink('${encFcPath}')">
+                <div class="file-row-left" style="min-width:0;flex:1;">
+                  <span class="agy-file-diff" style="min-width:56px;"><span class="add">+${Number(fc.added || 0)}</span><span class="del">-${Number(fc.removed || 0)}</span></span>
+                  <div style="min-width:0;overflow:hidden;">
+                    <div style="font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fc.name || '')}</div>
+                    <div style="font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fc.displayPath || fc.path || '')}</div>
+                  </div>
+                </div>
+                <span style="font-size:12px;color:var(--primary);font-weight:600;flex-shrink:0;">打开 ›</span>
+              </div>
+            `;
+      }).join('') || `<div style="padding:36px;text-align:center;color:var(--muted);">暂无文件改动记录</div>`}
+        </div>
+      `;
+      applyLangToDom(body, getLangPref());
+      return;
+    }
+
+    const entries = listing?.entries || [];
+    const loadingDir = fileLoading && fileLoading.hostId === host.hostId && fileLoading.drawer;
+    const rootCwd = listing?.rootCwd || fileProjectCwd;
+    const activeSubDir = loadingDir ? (fileLoading.subDir || '') : (listing?.subDir || '');
+    const drawerListKey = `${host.hostId}:${rootCwd}:${activeSubDir}:${loadingDir ? 1 : 0}:${listing?.at || 0}:${entries.length}`;
+    if (body.dataset.dshDrawerListKey === drawerListKey && body.querySelector('.breadcrumbs-bar')) return;
+    body.dataset.dshDrawerListKey = drawerListKey;
+    const prevScrollTop = body.scrollTop;
+    const crumbs = buildBreadcrumbSegments(activeSubDir);
+    const hostId = escJsStr(host.hostId);
+    const sessionId = escJsStr(found.session.id);
+
+    body.innerHTML = `
+        <div class="breadcrumbs-bar">
+          <span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr(rootCwd)}', '', true)">🏠 ${esc(found.session.project)}</span>
+          ${crumbs.map((c, index) => {
+      const isLast = index === crumbs.length - 1;
+      const sep = '<span style="color:#94a3b8;">/</span>';
+      return sep + (isLast
+        ? `<span style="font-weight:600;color:var(--text);">${esc(c.name)}</span>`
+        : `<span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr(rootCwd)}', '${escJsStr(c.path)}', true)">${esc(c.name)}</span>`);
+    }).join('')}
+          ${crumbs.length === 0 ? `<span style="color:#94a3b8;margin-left:auto;font-family:monospace;">${esc(rootCwd)}</span>` : ''}
+        </div>
+        <div>
+          ${loadingDir ? fileLoadingSpinnerHtml(activeSubDir ? `正在读取 ${activeSubDir} …` : '正在读取目录…') : (entries.map(e => `
+            <div class="file-row" onclick="clickRealFileEntry('${hostId}', '${sessionId}', '${escJsStr(rootCwd)}', '${escJsStr(e.relPath)}', ${Boolean(e.isDirectory)}, true)">
+              <div class="file-row-left">
+                <span style="font-size:18px;">${fileEntryIcon(e)}</span>
+                <span style="font-weight:500;">${esc(e.name)}</span>
+              </div>
+              <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? '目录' : formatBytes(e.size)} ›</span>
+            </div>
+          `).join('') || `<div style="padding:36px;text-align:center;color:#94a3b8;">正在同步目录文件列表...</div>`)}
+        </div>
+      `;
+    body.scrollTop = prevScrollTop;
+  }
+
+  function backFromDrawerPreview() {
+    const found = findSessionGlobal(getActiveSessionId());
+    if (found?.host) {
+      delete pinnedDrawerPreviewByHost[found.host.hostId];
+      if (found.host.lastFilePreview) {
+        found.host.lastFilePreview._showInDrawer = false;
+      }
+    }
+    renderInChatFileDrawerBody();
+  }
+
+  function quoteFileIntoChat(relPath) {
+    closeMobileFile();
+    const input = documentRef?.getElementById?.('globalPromptInput');
+    if (input) {
+      input.value = `请查看文件 @${relPath} 并帮我分析：${input.value}`;
+      input.focus();
+      onComposerInput();
+    }
+    showToast(`📎 已插入 @${relPath}`);
+  }
+
+  async function requestDirList(hostId, agentId, cwd, subDir, inDrawer = false) {
+    fileProjectCwd = cwd;
+    fileSubDir = subDir;
+    const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
+    if (inDrawer) {
+      delete pinnedDrawerPreviewByHost[hostId];
+    } else {
+      delete pinnedMainPreviewByHost[hostId];
+    }
+    if (host?.lastFilePreview) {
+      if (inDrawer) host.lastFilePreview._showInDrawer = false;
+      else host.lastFilePreview._showInMain = false;
+    }
+    fileLoading = {
+      hostId,
+      cwd,
+      subDir: subDir || '',
+      prevAt: host?.lastFsListing?.at || 0,
+      at: now(),
+      drawer: inDrawer,
+    };
+    renderAll();
+
+    try {
+      const qp = new URLSearchParams({
+        cwd: String(cwd || ''),
+        path: String(subDir || ''),
+        agentId: String(agentId || ''),
+      });
+      const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/list?${qp.toString()}`);
+      const fastData = await fastRes.json().catch(() => null);
+      if (fastRes.ok && fastData?.ok) {
+        if (host) {
+          host.lastFsListing = {
+            at: now(),
+            agentId: agentId || '',
+            rootCwd: fastData.rootCwd || cwd || '',
+            subDir: fastData.subDir ?? (subDir || ''),
+            entries: fastData.entries || [],
+          };
+        }
+        fileLoading = null;
+        renderAll();
+        renderFilePanes();
+        return;
+      }
+      if (fastRes.status !== 404 && fastData?.error) {
+        fileLoading = null;
+        showToast('❌ 读取目录失败：' + fastData.error);
+        renderAll();
+        return;
+      }
+    } catch { }
+
+    let failure = '';
+    try {
+      const out = await dispatchHostCommand(hostId, { type: 'list_files', agentId, cwd, subDir });
+      if (out && out.ok === false) failure = out.error || '电脑未接受该指令';
+    } catch (err) {
+      failure = (err && err.message) || String(err);
+    }
+    if (failure) {
+      fileLoading = null;
+      showToast('❌ 读取目录失败：' + failure);
+      renderAll();
+      return;
+    }
+    for (let i = 0; i < 22 && fileLoading; i++) {
+      await sleepMs(180);
+      if (!fileLoading) break;
+      const state = await fetchState();
+      if (!state.ok) break;
+    }
+    if (fileLoading) {
+      fileLoading = null;
+      showToast('⚠️ 读取目录超时：电脑可能离线，请重新点一下目录');
+    }
+    renderAll();
+    renderFilePanes();
+  }
+
+  async function clickRealFileEntry(hostId, agentId, cwd, relPath, isDir, inDrawer = false, opts = {}) {
+    if (isDir) {
+      await requestDirList(hostId, agentId, cwd, relPath, inDrawer);
+      return;
+    }
+    const loadSeq = ++filePreviewLoadSeq;
+    const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
+    const cleanRelPath = String(relPath || '');
+    const baseName = cleanRelPath.split('/').filter(Boolean).pop() || cleanRelPath || 'file';
+    const listedEntry = (host?.lastFsListing?.entries || []).find(
+      e => !e?.isDirectory && (e.relPath === cleanRelPath || e.name === baseName)
+    );
+    const knownSize = Number(opts?.size ?? listedEntry?.size) || 0;
+    const backupRelPath = String(opts?.backupRelPath || '').trim();
+    const retryContext = {
+      hostId,
+      agentId: agentId || '',
+      cwd: cwd || '',
+      relPath: cleanRelPath,
+      inDrawer: Boolean(inDrawer),
+      size: knownSize,
+      ...(backupRelPath ? { backupRelPath } : {}),
+    };
+    const pinPreviewBox = box => {
+      if (host) {
+        host.lastFilePreview = box;
+      }
+      if (inDrawer) {
+        pinnedDrawerPreviewByHost[hostId] = box;
+      } else {
+        pinnedMainPreviewByHost[hostId] = box;
+      }
+      filePreviewLoading = null;
+      renderAll();
+      renderFilePanes();
+    };
+    const pinErrorPreview = errorMessage => {
+      const ext = baseName.includes('.') ? '.' + (baseName.split('.').pop() || '').toLowerCase() : '';
+      pinPreviewBox({
+        at: now(),
+        agentId: agentId || '',
+        relPath: cleanRelPath,
+        name: baseName,
+        ext,
+        size: knownSize,
+        kind: 'error',
+        _loadError: String(errorMessage || '读取文件超时，请点击重新加载'),
+        _retryContext: retryContext,
+        _showInDrawer: Boolean(inDrawer),
+        _showInMain: !inDrawer,
+      });
+    };
+
+    if (!isDemoMode && isImageFileName(cleanRelPath)) {
+      const buildRawStream = targetPath => {
+        const sq = new URLSearchParams({
+          path: String(targetPath || ''),
+          ...(cwd ? { cwd: String(cwd) } : {}),
+          ...(agentId ? { agentId: String(agentId) } : {}),
+        }).toString();
+        return `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`;
+      };
+      const ext = baseName.includes('.') ? '.' + (baseName.split('.').pop() || '').toLowerCase() : '';
+      pinPreviewBox({
+        at: now(),
+        agentId: agentId || '',
+        relPath: cleanRelPath,
+        name: baseName,
+        ext,
+        kind: 'image',
+        size: knownSize,
+        streamUrl: buildRawStream(cleanRelPath),
+        ...(backupRelPath ? { backupStreamUrl: buildRawStream(backupRelPath) } : {}),
+        _imgStatus: 'loading',
+        _retryContext: retryContext,
+        _showInDrawer: Boolean(inDrawer),
+        _showInMain: !inDrawer,
+      });
+      return;
+    }
+
+    if (!isDemoMode && isAudioFileName(cleanRelPath)) {
+      const sq = new URLSearchParams({
+        path: String(cleanRelPath || ''),
+        ...(cwd ? { cwd: String(cwd) } : {}),
+        ...(agentId ? { agentId: String(agentId) } : {}),
+      }).toString();
+      const ext = baseName.includes('.') ? '.' + (baseName.split('.').pop() || '').toLowerCase() : '';
+      pinPreviewBox({
+        at: now(),
+        agentId: agentId || '',
+        relPath: cleanRelPath,
+        name: baseName,
+        ext,
+        kind: 'audio',
+        size: knownSize,
+        streamUrl: `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`,
+        _retryContext: retryContext,
+        _showInDrawer: Boolean(inDrawer),
+        _showInMain: !inDrawer,
+      });
+      return;
+    }
+
+    filePreviewLoading = {
+      hostId,
+      relPath: cleanRelPath,
+      prevAt: host?.lastFilePreview?.at || 0,
+      at: now(),
+      drawer: inDrawer,
+      seq: loadSeq,
+    };
+    renderAll();
+
+    try {
+      const qp = new URLSearchParams({
+        cwd: String(cwd || ''),
+        path: cleanRelPath,
+        agentId: String(agentId || ''),
+      });
+      const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/read?${qp.toString()}`);
+      if (loadSeq !== filePreviewLoadSeq) return;
+      const fastData = await fastRes.json().catch(() => null);
+      if (fastRes.ok && fastData?.ok) {
+        const streamQuery = new URLSearchParams({
+          path: String(fastData.relPath || cleanRelPath),
+          ...(cwd ? { cwd: String(cwd) } : {}),
+          ...(agentId ? { agentId: String(agentId) } : {}),
+        }).toString();
+        pinPreviewBox({
+          ...fastData,
+          at: now(),
+          agentId: agentId || '',
+          relPath: fastData.relPath || cleanRelPath,
+          streamUrl: fastData.streamUrl || `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`,
+          _retryContext: retryContext,
+          _showInDrawer: Boolean(inDrawer),
+          _showInMain: !inDrawer,
+        });
+        return;
+      }
+      if (fastRes.status !== 404 && fastData?.error) {
+        showToast('❌ 读取文件失败：' + fastData.error);
+        pinErrorPreview(fastData.error);
+        return;
+      }
+    } catch {
+      if (loadSeq !== filePreviewLoadSeq) return;
+    }
+
+    let failure = '';
+    try {
+      const out = await dispatchHostCommand(hostId, { type: 'read_file', agentId, cwd, relPath: cleanRelPath });
+      if (loadSeq !== filePreviewLoadSeq) return;
+      if (out && out.ok === false) failure = out.error || '电脑未接受该指令';
+    } catch (err) {
+      if (loadSeq !== filePreviewLoadSeq) return;
+      failure = (err && err.message) || String(err);
+    }
+    if (failure) {
+      showToast('❌ 读取文件失败：' + failure);
+      pinErrorPreview(failure);
+      return;
+    }
+    for (let i = 0; i < 45 && filePreviewLoading && loadSeq === filePreviewLoadSeq; i++) {
+      await sleepMs(250);
+      if (!filePreviewLoading || loadSeq !== filePreviewLoadSeq) break;
+      const state = await fetchState({ silent: true });
+      if (loadSeq !== filePreviewLoadSeq) return;
+      if (!state.ok) continue;
+    }
+    if (loadSeq !== filePreviewLoadSeq) return;
+    if (filePreviewLoading) {
+      showToast('⚠️ 读取文件超时，可在当前页点重新加载');
+      pinErrorPreview('等待电脑响应超时（可能网络较慢或电脑暂时忙碌），请点击下方按钮重试');
+      return;
+    }
+    renderAll();
+    renderFilePanes();
+  }
+
+  function renderFilePanes() {
+    if (desktopStageMode !== 'code') return;
+    const pane = documentRef?.getElementById?.('desktopStageCodePane');
+    if (!pane || pane.style.display === 'none') return;
+    renderFilesTab(pane);
+  }
+
+  function cancelFilePreviewLoading() {
+    filePreviewLoadSeq += 1;
+    filePreviewLoading = null;
+    renderAll();
+  }
+
+  function renderFilesTab(container = documentRef?.getElementById?.('mainViewport')) {
+    if (!container) return;
+    const hosts = getHubState()?.hosts || [];
+    const currentHostId = getCurrentHostId();
+    const host = currentHostId === 'ALL_HOSTS'
+      ? (
+        (filePreviewLoading && !filePreviewLoading.drawer && hosts.find(h => h.hostId === filePreviewLoading.hostId)) ||
+        hosts.find(h => pinnedMainPreviewByHost[h.hostId]?._showInMain) ||
+        hosts[0]
+      )
+      : hosts.find(h => h.hostId === currentHostId);
+    if (!host) {
+      container.innerHTML = `
+          <div style="padding:48px 20px;text-align:center;">
+            <div style="font-size:32px;margin-bottom:8px;">💻</div>
+            <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">还没有接入电脑</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">请先在电脑终端执行一行安装命令接入本机，即可远程浏览项目代码与文件</div>
+            <button class="pill-action-btn primary" onclick="switchTab('chats')">👉 去查看一行接入命令</button>
+          </div>
+        `;
+      return;
+    }
+    reconcileFileLoading(host);
+    const projects = getHostProjects(host);
+    if (!fileProjectCwd && projects[0]) {
+      fileProjectCwd = projects[0].cwd;
+    }
+    const firstSession = (host.bridgeState?.tasks || []).find(t => t.cwd === fileProjectCwd) || (host.bridgeState?.tasks || [])[0];
+    const agentId = firstSession?.id || '';
+
+    const preview = pinnedMainPreviewByHost[host.hostId] || (host.lastFilePreview?._showInMain ? host.lastFilePreview : null);
+    const previewLoading = filePreviewLoading
+      && filePreviewLoading.hostId === host.hostId
+      && !filePreviewLoading.drawer;
+    if (previewLoading) {
+      const loadingName = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '文件';
+      container.innerHTML = `
+          <div class="breadcrumbs-bar" style="justify-content:space-between;">
+            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;" onclick="cancelFilePreviewLoading()">‹ 返回文件列表</button>
+            <span style="font-weight:700;color:var(--text);">${esc(loadingName)}</span>
+            <span style="width:72px;"></span>
+          </div>
+          <div style="padding:16px 12px;background:#0f172a;min-height:calc(100% - 44px);">
+            ${fileLoadingSpinnerHtml('正在读取文件内容…')}
+          </div>
+        `;
+      return;
+    }
+
+    if (preview && preview._showInMain) {
+      container.dataset.dshFilesListKey = '';
+      void ensureTextPreviewLoaded(host.hostId, preview);
+      if (isHtmlFileName(preview.name || preview.relPath || '')) {
+        void ensureHtmlPreviewFullLoaded(host.hostId, preview);
+      }
+      const kind = previewKind(preview);
+      const mt = getHubState()?.mediaTicket || '';
+      const isMarkdown = kind === 'text' && /\.(md|markdown|mdx)$/i.test(preview.name || preview.relPath || '');
+      const isHtml = kind === 'text' && isHtmlFileName(preview.name || preview.relPath || '');
+      const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
+      const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
+      const stableStamp = kind === 'image' && preview.streamUrl
+        ? `r${preview._reloadNonce || 0}`
+        : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
+      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
+      if (container.dataset.dshPreviewKey === previewKey && container.querySelector('.file-preview-body')) return;
+      container.dataset.dshPreviewKey = previewKey;
+      const lines = String(preview.content || '').split('\n');
+      const numberedHtml = lines.map((line, i) =>
+        `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc(line)}</span></div>`
+      ).join('');
+      const canToggleOrigImg =
+        kind === 'image' &&
+        Boolean(preview.streamUrl) &&
+        !/\.(svg|gif)$/i.test(preview.name || '') &&
+        (!preview.size || preview.size > 120 * 1024);
+      const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, fileProjectCwd || firstSession?.cwd || '', agentId || '');
+      const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
+      const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
+      const htmlSrcdocAttr = isHtml && !rawHtmlMode
+        ? escapeSrcdocAttr(
+          buildSandboxedHtmlSrcdoc(preview.content || '', {
+            hostId: host.hostId,
+            relPath: preview.relPath || preview.name || '',
+            cwd: fileProjectCwd || firstSession?.cwd || '',
+            agentId: preview.agentId || agentId || '',
+            mediaTicket: mt,
+            origin: locationRef ? locationRef.origin : '',
+          })
+        )
+        : '';
+      const previewBodyHtml = kind === 'error'
+        ? buildPreviewErrorBodyHtml(preview, host.hostId, false)
+        : kind === 'video'
+        ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
+               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+                 <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
+                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr(host.hostId)}', false)">${esc(videoMetaUi.toggleLabel)}</button>
+                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
+               </div>
+             </div>`
+        : kind === 'image'
+          ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg)
+          : kind === 'audio'
+            ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false)
+            : kind === 'binary'
+            ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+                   <div style="font-size:36px;">📦</div>
+                   <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
+                   <div style="font-size:13px;">二进制文件（${esc(formatBytes(preview.size))}），不支持直接文本预览</div>
+                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
+                 </div>`
+            : (isHtml && !rawHtmlMode)
+              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:calc(100% - 44px);">
+                   <iframe title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}" style="width:100%;height:calc(100vh - 150px);min-height:460px;border:none;background:#ffffff;display:block;"></iframe>
+                 </div>`
+              : (isMarkdown && !rawMdMode)
+                ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
+                     ${formatAssistantText(preview.content || '')}
+                   </div>`
+                : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">
+                     ${numberedHtml}
+                   </div>`;
+      container.innerHTML = `
+          <div class="breadcrumbs-bar file-preview-header-bar">
+            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr(host.hostId)}')">‹ 返回文件列表</button>
+            <span class="file-preview-header-name" title="${esc(preview.name)}">${esc(preview.name)}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', false)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
+              ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? '📖 渲染' : '</> 源码'}</button>` : ''}
+              ${headerExportBtnHtml}
+              ${kind !== 'text' ? '' : `<button class="icon-pill-btn" onclick="copyMainFilePreviewContent('${escJsStr(host.hostId)}')">📋 复制</button>`}
+              <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="askAiAboutFile('${escJsStr(host.hostId)}', '${escJsStr(fileProjectCwd)}', '${escJsStr(preview.relPath || preview.name)}')">💬 让 AI 分析</button>
+            </div>
+          </div>
+          ${previewBodyHtml}
+        `;
+      if (isMarkdown && !rawMdMode && firstSession) {
+        void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container);
+      } else if (kind === 'video') {
+        const vidEl = container.querySelector('video.file-preview-video');
+        if (vidEl) void mountSmartVideoElement(vidEl);
+      } else if (kind === 'image') {
+        syncMountedPreviewImage(container);
+      }
+      return;
+    }
+
+    container.dataset.dshPreviewKey = '';
+    const listing = host.lastFsListing;
+    const entries = listing?.entries || [];
+    const loadingDir = fileLoading && fileLoading.hostId === host.hostId && !fileLoading.drawer;
+    const rootCwd = listing?.rootCwd || fileProjectCwd;
+    const activeSubDir = loadingDir ? (fileLoading.subDir || '') : (listing?.subDir || '');
+    const filesListKey = `${host.hostId}:${fileProjectCwd}:${rootCwd}:${activeSubDir}:${loadingDir ? 1 : 0}:${listing?.at || 0}:${entries.length}:${projects.map(p => p.cwd).join(',')}`;
+    if (container.dataset.dshFilesListKey === filesListKey && container.querySelector('.breadcrumbs-bar')) return;
+    container.dataset.dshFilesListKey = filesListKey;
+    const dirNavKey = `${host.hostId}:${rootCwd}:${activeSubDir}`;
+    const sameDirAsBefore = container.dataset.dshDirNavKey === dirNavKey;
+    container.dataset.dshDirNavKey = dirNavKey;
+    const prevScrollTop = sameDirAsBefore ? container.scrollTop : 0;
+    const crumbs = buildBreadcrumbSegments(activeSubDir);
+
+    const projectPillsHtml = `
+        <div class="filter-strip" style="border-bottom:1px solid var(--hairline);">
+          ${projects.map(p => `
+            <button class="filter-pill ${p.cwd === fileProjectCwd ? 'active' : ''}" onclick="requestDirList('${escJsStr(host.hostId)}', '${escJsStr(agentId)}', '${escJsStr(p.cwd)}', '')">📁 ${esc(p.name)}</button>
+          `).join('')}
+        </div>
+      `;
+
+    const breadcrumbHtml = `
+        <div class="breadcrumbs-bar">
+          <span class="crumb-link" onclick="requestDirList('${escJsStr(host.hostId)}', '${escJsStr(agentId)}', '${escJsStr(rootCwd)}', '')">🏠 根目录</span>
+          ${crumbs.map((c, index) => {
+      const isLast = index === crumbs.length - 1;
+      const sep = '<span style="color:#94a3b8;">/</span>';
+      return sep + (isLast
+        ? `<span style="font-weight:600;color:var(--text);">${esc(c.name)}</span>`
+        : `<span class="crumb-link" onclick="requestDirList('${escJsStr(host.hostId)}', '${escJsStr(agentId)}', '${escJsStr(rootCwd)}', '${escJsStr(c.path)}')">${esc(c.name)}</span>`);
+    }).join('')}
+          ${crumbs.length === 0 ? `<span style="color:#94a3b8;margin-left:auto;font-family:monospace;">${esc(rootCwd)}</span>` : ''}
+        </div>
+      `;
+
+    const listHtml = loadingDir
+      ? fileLoadingSpinnerHtml(activeSubDir ? `正在读取 ${activeSubDir} …` : '正在读取目录…')
+      : (entries.map(e => `
+        <div class="file-row" onclick="clickRealFileEntry('${escJsStr(host.hostId)}', '${escJsStr(agentId)}', '${escJsStr(listing?.rootCwd || fileProjectCwd)}', '${escJsStr(e.relPath)}', ${Boolean(e.isDirectory)}, false)">
+          <div class="file-row-left">
+            <span style="font-size:18px;">${fileEntryIcon(e)}</span>
+            <span style="font-weight:500;">${esc(e.name)}</span>
+          </div>
+          <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? '目录' : formatBytes(e.size)} ›</span>
+        </div>
+      `).join('') || `<div style="padding:36px;text-align:center;color:#94a3b8;">点击上方项目胶囊加载远程目录...</div>`);
+
+    container.innerHTML = projectPillsHtml + breadcrumbHtml + `<div>${listHtml}</div>`;
+    container.scrollTop = prevScrollTop;
+  }
+
+  function closeMainFilePreview(hostId) {
+    delete pinnedMainPreviewByHost[hostId];
+    const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
+    if (host?.lastFilePreview) host.lastFilePreview._showInMain = false;
+    renderAll();
+  }
+
+  function askAiAboutFile(hostId, cwd, fileName) {
+    if (desktopStageMode === 'code') switchDesktopStage('chat');
+    switchTab('chats');
+    setNewTaskDraftTarget(hostId, cwd);
+    openNewTaskSheet();
+    const input = documentRef?.getElementById?.('newTaskInput');
+    if (input) input.value = `请帮我阅读并分析 @${fileName} 文件，看看有没有可以优化的地方：`;
+  }
+
+  function switchDesktopStage(mode) {
+    desktopStageMode = mode;
+    documentRef?.getElementById?.('stageBtnChat')?.classList?.toggle('active', mode === 'chat');
+    documentRef?.getElementById?.('stageBtnCode')?.classList?.toggle('active', mode === 'code');
+
+    const chatBox = documentRef?.getElementById?.('chatMessages');
+    const composer = documentRef?.getElementById?.('chatComposerBar');
+    const codePane = documentRef?.getElementById?.('desktopStageCodePane');
+
+    if (mode === 'code') {
+      if (chatBox) chatBox.style.display = 'none';
+      if (composer) composer.style.display = 'none';
+      renderAttachmentStrip('chat');
+      if (codePane) codePane.style.display = 'block';
+      const found = findSessionGlobal(getActiveSessionId());
+      if (found) {
+        fileProjectCwd = found.session.cwd;
+        void requestDirList(found.session.hostId, found.session.id, found.session.cwd, '');
+      }
+      if (codePane) renderFilesTab(codePane);
+    } else {
+      if (chatBox) chatBox.style.display = 'flex';
+      if (composer) composer.style.display = 'flex';
+      if (codePane) codePane.style.display = 'none';
+      renderAttachmentStrip('chat');
+    }
+  }
+
+  function preservePreviewUiState(nextState) {
+    const prevHosts = getHubState()?.hosts || [];
+    for (const host of nextState?.hosts || []) {
+      const prevHostObj = prevHosts.find(h => h.hostId === host.hostId);
+      const prevListing = prevHostObj?.lastFsListing;
+      if (prevListing && (!host.lastFsListing || (prevListing.at || 0) >= (host.lastFsListing.at || 0))) {
+        host.lastFsListing = prevListing;
+      }
+      const prev = prevHostObj?.lastFilePreview;
+      const next = host.lastFilePreview;
+      if (prev && (!next || (prev.at || 0) > (next.at || 0))) {
+        host.lastFilePreview = prev;
+      } else if (prev && next && prev.at === next.at && prev.relPath === next.relPath) {
+        next._showInMain = Boolean(prev._showInMain);
+        next._showInDrawer = Boolean(prev._showInDrawer);
+        next._origImage = Boolean(prev._origImage);
+        next._transcodeVideo = Boolean(prev._transcodeVideo);
+        next._rawVideo = Boolean(prev._rawVideo);
+        if (!next.videoProbe && prev.videoProbe) next.videoProbe = prev.videoProbe;
+        if (!next.streamUrl && prev.streamUrl) next.streamUrl = prev.streamUrl;
+        if ((next.content === undefined || prev._fullHtmlFetched) && prev.content !== undefined) {
+          next.content = prev.content;
+          if (prev._fullHtmlFetched) {
+            next._fullHtmlFetched = true;
+            next.kind = 'text';
+            next.truncated = false;
+          }
+        }
+      }
+      const syncPinned = (pinnedMapObj, flagKey) => {
+        const pinned = pinnedMapObj[host.hostId];
+        if (
+          pinned &&
+          !pinned._loadError &&
+          !(pinned.kind === 'image' && pinned.streamUrl) &&
+          next &&
+          next.relPath === pinned.relPath &&
+          next.at >= (pinned.at || 0)
+        ) {
+          if ((next.content === undefined || pinned._fullHtmlFetched) && pinned.content !== undefined) {
+            next.content = pinned.content;
+            if (pinned._fullHtmlFetched) {
+              next._fullHtmlFetched = true;
+              next.kind = 'text';
+              next.truncated = false;
+            }
+          }
+          if (!next.streamUrl && pinned.streamUrl) next.streamUrl = pinned.streamUrl;
+          if (!next.backupStreamUrl && pinned.backupStreamUrl) next.backupStreamUrl = pinned.backupStreamUrl;
+          if (!next.videoProbe && pinned.videoProbe) next.videoProbe = pinned.videoProbe;
+          if (pinned._retryContext) next._retryContext = pinned._retryContext;
+          if (pinned._reloadNonce) next._reloadNonce = pinned._reloadNonce;
+          if (pinned._imgStatus) next._imgStatus = pinned._imgStatus;
+          if (pinned._imgDims) next._imgDims = pinned._imgDims;
+          next._origImage = Boolean(pinned._origImage);
+          next._transcodeVideo = Boolean(pinned._transcodeVideo);
+          next._rawVideo = Boolean(pinned._rawVideo);
+          next[flagKey] = true;
+          pinnedMapObj[host.hostId] = next;
+        }
+      };
+      syncPinned(pinnedDrawerPreviewByHost, '_showInDrawer');
+      syncPinned(pinnedMainPreviewByHost, '_showInMain');
+    }
+  }
+
+  return {
+    artifactsExpandedSessionIds,
+    filesExpandedSessionIds,
+    filesCardReviewedSigBySession,
+    pinnedDrawerPreviewByHost,
+    pinnedMainPreviewByHost,
+    getDesktopStageMode: () => desktopStageMode,
+    getFileProjectCwd: () => fileProjectCwd,
+    setFileProjectCwd: cwd => { fileProjectCwd = String(cwd || ''); },
+    clearDrawerChangedFiles: () => { drawerChangedFilesSessionId = null; },
+    getPinnedPreviewTarget,
+    pinDrawerOptimisticPreview,
+    toggleSessionArtifactsCard,
+    toggleFilesChangedCard,
+    reviewFilesChangedCard,
+    openChangedFilesDrawer,
+    openInChatFileDrawer,
+    openChatFileLink,
+    ensureTextPreviewLoaded,
+    ensureHtmlPreviewFullLoaded,
+    syncMountedPreviewImage,
+    onPreviewImageLoad,
+    onPreviewImageError,
+    retryFilePreview,
+    toggleOriginalPreviewImage,
+    reconcileFileLoading,
+    renderInChatFileDrawerBody,
+    backFromDrawerPreview,
+    quoteFileIntoChat,
+    requestDirList,
+    clickRealFileEntry,
+    renderFilePanes,
+    cancelFilePreviewLoading,
+    renderFilesTab,
+    closeMainFilePreview,
+    askAiAboutFile,
+    switchDesktopStage,
+    preservePreviewUiState,
+  };
+}

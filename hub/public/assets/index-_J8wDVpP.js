@@ -16421,968 +16421,6 @@ function stripRedundantInjectedArtifactBlocks(rawText, artifacts = []) {
 function formatAssistantText(rawText, artifacts = []) {
 	return renderMarkdown(stripRedundantInjectedArtifactBlocks(rawText, artifacts));
 }
-// hub/web/src/utils/fileExport.ts
-var MARKDOWN_FILE_EXT_RE = /\.(md|markdown|mdx)$/i;
-function isMarkdownFileName(nameOrPath) {
-	return MARKDOWN_FILE_EXT_RE.test(String(nameOrPath || "").trim());
-}
-var EXPORT_MIME_MAP = {
-	".png": "image/png",
-	".jpg": "image/jpeg",
-	".jpeg": "image/jpeg",
-	".webp": "image/webp",
-	".gif": "image/gif",
-	".svg": "image/svg+xml",
-	".bmp": "image/bmp",
-	".ico": "image/x-icon",
-	".avif": "image/avif",
-	".heic": "image/heic",
-	".heif": "image/heif",
-	".mp4": "video/mp4",
-	".m4v": "video/mp4",
-	".mov": "video/quicktime",
-	".webm": "video/webm",
-	".ogv": "video/ogg",
-	".mkv": "video/x-matroska",
-	".avi": "video/x-msvideo",
-	".mp3": "audio/mpeg",
-	".wav": "audio/wav",
-	".m4a": "audio/mp4",
-	".ogg": "audio/ogg",
-	".flac": "audio/flac",
-	".aac": "audio/aac",
-	".md": "text/markdown",
-	".markdown": "text/markdown",
-	".mdx": "text/markdown",
-	".txt": "text/plain",
-	".log": "text/plain",
-	".html": "text/html",
-	".htm": "text/html",
-	".xhtml": "application/xhtml+xml",
-	".css": "text/css",
-	".csv": "text/csv",
-	".tsv": "text/tab-separated-values",
-	".json": "application/json",
-	".jsonl": "application/json",
-	".xml": "application/xml",
-	".yaml": "text/yaml",
-	".yml": "text/yaml",
-	".js": "text/javascript",
-	".mjs": "text/javascript",
-	".cjs": "text/javascript",
-	".ts": "text/plain",
-	".tsx": "text/plain",
-	".jsx": "text/plain",
-	".py": "text/plain",
-	".go": "text/plain",
-	".rs": "text/plain",
-	".java": "text/plain",
-	".kt": "text/plain",
-	".swift": "text/plain",
-	".c": "text/plain",
-	".h": "text/plain",
-	".cpp": "text/plain",
-	".hpp": "text/plain",
-	".sh": "text/plain",
-	".bash": "text/plain",
-	".zsh": "text/plain",
-	".sql": "text/plain",
-	".toml": "text/plain",
-	".ini": "text/plain",
-	".env": "text/plain",
-	".conf": "text/plain",
-	".pdf": "application/pdf",
-	".zip": "application/zip",
-	".gz": "application/gzip",
-	".tar": "application/x-tar",
-	".doc": "application/msword",
-	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	".xls": "application/vnd.ms-excel",
-	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	".ppt": "application/vnd.ms-powerpoint",
-	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-};
-function guessExportMimeByName(nameOrPath) {
-	const clean = String(nameOrPath || "").trim().split("?")[0].split("#")[0];
-	const base = clean.split("/").filter(Boolean).pop() || clean;
-	const dotIdx = base.lastIndexOf(".");
-	if (dotIdx <= 0) return "application/octet-stream";
-	return EXPORT_MIME_MAP[base.slice(dotIdx).toLowerCase()] || "application/octet-stream";
-}
-function isTextLikeMime(mimeType) {
-	const clean = String(mimeType || "").split(";")[0].trim().toLowerCase();
-	return clean.startsWith("text/") || clean === "application/json" || clean === "application/xml" || clean === "application/xhtml+xml" || clean === "application/javascript";
-}
-function buildExportHtmlFileName(fileName) {
-	const safeBase = String(fileName || "document.md").split("/").filter(Boolean).pop() || "document.md";
-	if (MARKDOWN_FILE_EXT_RE.test(safeBase)) return safeBase.replace(MARKDOWN_FILE_EXT_RE, ".html");
-	return `${safeBase}.html`;
-}
-function describeFileKindLabel(fileName, kind) {
-	const base = String(fileName || "").trim().toLowerCase();
-	if (isMarkdownFileName(base)) return "Markdown 文档";
-	if (/\.(html?|xhtml)$/.test(base)) return "HTML 网页";
-	if (/\.(json|jsonl)$/.test(base)) return "JSON 数据";
-	if (/\.(csv|tsv)$/.test(base)) return "表格数据";
-	if (/\.(ya?ml|toml|ini|env|conf)$/.test(base)) return "配置文件";
-	if (/\.(txt|log)$/.test(base)) return "纯文本文档";
-	if (/\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|c|h|cpp|hpp|sh|bash|zsh|sql|css)$/.test(base)) return "源码文件";
-	if (kind === "image") return "图片文件";
-	if (kind === "video") return "视频文件";
-	if (kind === "binary") return "二进制文件";
-	return "文本文件";
-}
-function stripInlineMarkdown(line) {
-	let out = String(line || "");
-	out = out.replace(/<plugin-card\b[^>]*>[\s\S]*?<\/plugin-card>/gi, "");
-	out = out.replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt) => alt ? String(alt).trim() : "");
-	out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, rawLabel, rawHref) => {
-		const label = String(rawLabel || "").trim();
-		const href = String(rawHref || "").trim();
-		if (/^https?:\/\//i.test(href)) return !label || label === href ? href : `${label} (${href})`;
-		return label;
-	});
-	out = out.replace(/`([^`\n]+)`/g, "$1");
-	out = out.replace(/\*\*([^*\n]+)\*\*/g, "$1");
-	out = out.replace(/__([^_\n]+)__/g, "$1");
-	out = out.replace(/~~([^~\n]+)~~/g, "$1");
-	out = out.replace(/(^|[\s(（【「『])\*([^*\n]+)\*(?=$|[\s.,!?;:）)】」』，。！？；：])/g, "$1$2");
-	out = out.replace(/(^|[\s(（【「『])_([^_\n]+)_(?=$|[\s.,!?;:）)】」』，。！？；：])/g, "$1$2");
-	out = out.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, "$1");
-	return out;
-}
-/**
-* Convert Markdown to clean, paste-ready plain text for WeChat / Notes / social posts.
-*/
-function stripMarkdownToPlainText(markdown) {
-	const normalized = String(markdown || "").replace(/\r\n?/g, "\n");
-	if (!normalized.trim()) return "";
-	const lines = normalized.split("\n");
-	const out = [];
-	let inCodeBlock = false;
-	for (let i = 0; i < lines.length; i += 1) {
-		const rawLine = lines[i];
-		const trimmed = rawLine.trim();
-		if (/^```/.test(trimmed) || /^~~~/.test(trimmed)) {
-			inCodeBlock = !inCodeBlock;
-			if (!inCodeBlock && out.length > 0 && out[out.length - 1] !== "") out.push("");
-			continue;
-		}
-		if (inCodeBlock) {
-			out.push(rawLine);
-			continue;
-		}
-		if (/^([-*_])(\s*\1){2,}$/.test(trimmed)) {
-			if (out.length > 0 && out[out.length - 1] !== "") out.push("");
-			continue;
-		}
-		if (/^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed)) continue;
-		if (/^\|.*\|$/.test(trimmed)) {
-			const cells = trimmed.slice(1, -1).split("|").map((c) => stripInlineMarkdown(c.trim()));
-			out.push(cells.join(" | "));
-			continue;
-		}
-		const headingMatch = /^#{1,6}\s+(.*)$/.exec(trimmed);
-		if (headingMatch) {
-			const headingText = stripInlineMarkdown(headingMatch[1].replace(/\s+#+$/, "").trim());
-			if (headingText) {
-				if (out.length > 0 && out[out.length - 1] !== "") out.push("");
-				out.push(headingText);
-			}
-			continue;
-		}
-		const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
-		if (quoteMatch) {
-			const inner = quoteMatch[1].replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, "");
-			out.push(stripInlineMarkdown(inner));
-			continue;
-		}
-		const taskMatch = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(rawLine);
-		if (taskMatch) {
-			const prefix = taskMatch[2].toLowerCase() === "x" ? "☑ " : "☐ ";
-			out.push(`${taskMatch[1]}${prefix}${stripInlineMarkdown(taskMatch[3])}`);
-			continue;
-		}
-		const bulletMatch = /^(\s*)[-*+]\s+(.*)$/.exec(rawLine);
-		if (bulletMatch) {
-			out.push(`${bulletMatch[1]}• ${stripInlineMarkdown(bulletMatch[2])}`);
-			continue;
-		}
-		const orderedMatch = /^(\s*)(\d+[.)])\s+(.*)$/.exec(rawLine);
-		if (orderedMatch) {
-			out.push(`${orderedMatch[1]}${orderedMatch[2]} ${stripInlineMarkdown(orderedMatch[3])}`);
-			continue;
-		}
-		out.push(stripInlineMarkdown(rawLine));
-	}
-	return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-}
-function isSafeExportUrl(rawUrl) {
-	const clean = String(rawUrl || "").replace(/[\u0000-\u0020]+/g, "").trim();
-	if (!clean) return false;
-	if (clean.startsWith("#")) return true;
-	if (/^(?:https?:|mailto:)/i.test(clean)) return true;
-	if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[a-z0-9+/=]+$/i.test(clean)) return true;
-	return false;
-}
-/**
-* Strip PocketAgents-specific interactive inline handlers and active content so exported
-* standalone HTML opens safely offline in Safari, Chrome, and WeChat with zero script execution.
-*/
-function sanitizeExportedBodyHtml(renderedHtml) {
-	const input = String(renderedHtml || "");
-	if (typeof DOMParser === "function") try {
-		const doc = new DOMParser().parseFromString(`<!doctype html><html><body>${input}</body></html>`, "text/html");
-		doc.body.querySelectorAll("script, iframe, object, embed, applet, frame, frameset, form, input, textarea, select, base, meta, link, style, template, button.md-code-copy, button.code-copy-btn, button.html-preview-btn").forEach((el) => el.remove());
-		doc.body.querySelectorAll("*").forEach((el) => {
-			for (const attr of Array.from(el.attributes)) {
-				const name = attr.name.toLowerCase();
-				if (name.startsWith("on") || name === "srcdoc" || name === "formaction") {
-					el.removeAttribute(attr.name);
-					continue;
-				}
-				if (name === "href" || name === "src" || name === "xlink:href" || name === "action") {
-					if (!isSafeExportUrl(attr.value)) {
-						if (name === "href") el.setAttribute("href", "#");
-						else el.removeAttribute(attr.name);
-					}
-				}
-			}
-		});
-		return doc.body.innerHTML;
-	} catch {}
-	let html = input;
-	for (let pass = 0; pass < 3; pass += 1) {
-		const prev = html;
-		html = html.replace(/<(script|iframe|object|embed|applet|base|meta|link|style|form|template)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
-		html = html.replace(/<(script|iframe|object|embed|applet|base|meta|link|input)\b[^>]*\/?>/gi, "");
-		html = html.replace(/<button\b[^>]*class="[^"]*\b(?:md-code-copy|code-copy-btn|html-preview-btn)\b[^"]*"[^>]*>[\s\S]*?<\/button>/gi, "");
-		html = html.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-		html = html.replace(/\s+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-		html = html.replace(/\b(href|src|xlink:href)\s*=\s*(["'])\s*(?:javascript|vbscript|data:text\/html)[^"']*\2/gi, "$1=\"#\"");
-		if (html === prev) break;
-	}
-	return html;
-}
-function buildStandaloneMarkdownHtml({ title = "Document", renderedBodyHtml = "", sourcePath = "", exportedAt = "" }) {
-	const safeTitle = esc$1(String(title || "Document"));
-	const safePath = esc$1(String(sourcePath || ""));
-	const safeDate = esc$1(String(exportedAt || (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", {
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false
-	})));
-	const cleanBody = sanitizeExportedBodyHtml(renderedBodyHtml);
-	return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; media-src https: data:; font-src data:;" />
-  <title>${safeTitle}</title>
-  <style>
-    :root {
-      color-scheme: light;
-      --bg: #ffffff;
-      --page-bg: #f8fafc;
-      --text: #0f172a;
-      --muted: #64748b;
-      --border: #e2e8f0;
-      --accent: #2563eb;
-      --accent-soft: #eff6ff;
-      --code-bg: #f1f5f9;
-      --pre-bg: #0f172a;
-      --pre-text: #f8fafc;
-    }
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      padding: 0;
-      background: var(--page-bg);
-      color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-      font-size: 15px;
-      line-height: 1.75;
-      -webkit-font-smoothing: antialiased;
-    }
-    .doc-shell {
-      max-width: 780px;
-      margin: 20px auto;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 28px 32px 36px;
-      box-shadow: 0 6px 24px rgba(15, 23, 42, 0.05);
-    }
-    .doc-meta-header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 6px 12px;
-      padding-bottom: 14px;
-      margin-bottom: 20px;
-      border-bottom: 1px solid var(--border);
-    }
-    .doc-meta-title {
-      font-size: 13.5px;
-      font-weight: 700;
-      color: var(--text);
-      word-break: break-all;
-    }
-    .doc-meta-sub {
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .md-article h1, .md-article h2, .md-article h3, .md-article h4 {
-      color: var(--text);
-      line-height: 1.38;
-      margin: 1.35em 0 0.6em;
-      font-weight: 700;
-    }
-    .md-article h1:first-child, .md-article h2:first-child { margin-top: 0; }
-    .md-article h1 { font-size: 1.55em; }
-    .md-article h2 { font-size: 1.28em; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
-    .md-article h3 { font-size: 1.12em; }
-    .md-article p { margin: 0.7em 0; word-break: break-word; }
-    .md-article ul, .md-article ol { margin: 0.65em 0; padding-left: 1.5em; }
-    .md-article li { margin: 0.3em 0; }
-    .md-article blockquote, .md-article .md-quote {
-      margin: 0.9em 0;
-      padding: 12px 15px;
-      border-left: 3.5px solid var(--accent);
-      background: #f1f5f9;
-      border-radius: 0 10px 10px 0;
-      color: #1e293b;
-    }
-    .md-article code, .md-article .md-inline-code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.88em;
-      background: var(--code-bg);
-      color: #0f172a;
-      padding: 2px 6px;
-      border-radius: 5px;
-      border: 1px solid #e2e8f0;
-    }
-    .md-article pre, .md-article .md-code-block {
-      background: var(--pre-bg);
-      color: var(--pre-text);
-      border-radius: 10px;
-      overflow-x: auto;
-      margin: 1em 0;
-    }
-    .md-article .md-code-head {
-      display: flex;
-      justify-content: space-between;
-      padding: 6px 12px;
-      font-size: 11.5px;
-      color: #94a3b8;
-      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    .md-article pre {
-      padding: 12px 14px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 13px;
-      line-height: 1.6;
-    }
-    .md-article .md-code-block pre { margin: 0; border-radius: 0; }
-    .md-article pre code {
-      background: transparent;
-      color: inherit;
-      padding: 0;
-      border: none;
-      font-size: inherit;
-    }
-    .md-article table, .md-article .md-table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 1em 0;
-      font-size: 13.5px;
-    }
-    .md-article .md-table-wrap { overflow-x: auto; margin: 1em 0; }
-    .md-article .md-table-wrap table { margin: 0; }
-    .md-article th, .md-article td {
-      border: 1px solid var(--border);
-      padding: 8px 11px;
-      text-align: left;
-      vertical-align: top;
-    }
-    .md-article th {
-      background: #f8fafc;
-      font-weight: 700;
-    }
-    .md-article a {
-      color: var(--accent);
-      text-decoration: none;
-    }
-    .md-article a:hover { text-decoration: underline; }
-    .md-article .md-file-chip,
-    .md-article .md-plugin-chip,
-    .md-article .md-sidecar-chip,
-    .md-article .md-conv-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 1px 8px;
-      border-radius: 6px;
-      border: 1px solid #cbd5e1;
-      background: #f8fafc;
-      color: #1d4ed8;
-      font-size: 0.9em;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      vertical-align: baseline;
-    }
-    .md-article hr {
-      border: none;
-      border-top: 1px solid var(--border);
-      margin: 1.5em 0;
-    }
-    .md-article img {
-      max-width: 100%;
-      height: auto;
-      border-radius: 8px;
-    }
-    @media (max-width: 640px) {
-      body { background: var(--bg); }
-      .doc-shell {
-        margin: 0;
-        border: none;
-        border-radius: 0;
-        box-shadow: none;
-        padding: 18px 16px 28px;
-      }
-    }
-    @media print {
-      @page { margin: 15mm; }
-      body { background: #ffffff; font-size: 11pt; }
-      .doc-shell {
-        margin: 0;
-        max-width: none;
-        border: none;
-        border-radius: 0;
-        box-shadow: none;
-        padding: 0;
-      }
-      .md-article h1, .md-article h2, .md-article h3 { break-after: avoid; }
-      .md-article blockquote, .md-article .md-quote, .md-article pre, .md-article .md-code-block, .md-article tr {
-        break-inside: avoid;
-      }
-      .md-article pre, .md-article .md-code-block {
-        background: #f8fafc;
-        color: #0f172a;
-        border: 1px solid #cbd5e1;
-      }
-    }
-  </style>
-</head>
-<body>
-  <main class="doc-shell">
-    <header class="doc-meta-header">
-      <span class="doc-meta-title">📄 ${safeTitle}</span>
-      <span class="doc-meta-sub">${safePath && safePath !== title ? `${safePath} · ` : ""}导出时间 ${safeDate}</span>
-    </header>
-    <article class="md-article">
-      ${cleanBody}
-    </article>
-  </main>
-</body>
-</html>`;
-}
-// \0vite/preload-helper.js
-var scriptRel = "modulepreload";
-var assetsURL = function(dep) {
-	return "/" + dep;
-};
-var seen = {};
-var isCssPreloadUrl = function isCssPreloadUrl(url) {
-	return url.pathname.endsWith(".css");
-};
-var preloadOnce = function preloadOnce(seen, href, preload) {
-	if (href in seen) return seen[href];
-	const promise = preload();
-	if (!promise) {
-		seen[href] = void 0;
-		return;
-	}
-	const preloadPromise = promise.then(() => {
-		seen[href] = void 0;
-	}, (err) => {
-		seen[href] = void 0;
-		throw err;
-	});
-	seen[href] = preloadPromise;
-	return preloadPromise;
-};
-var __vitePreload = function preload(baseModule, deps, importerUrl) {
-	let promise = Promise.resolve();
-	if (deps && deps.length > 0) {
-		let preloadedHrefs;
-		const cspNonceMeta = document.querySelector("meta[property=csp-nonce]");
-		const cspNonce = cspNonceMeta?.nonce || cspNonceMeta?.getAttribute("nonce");
-		function allSettled(promises) {
-			return Promise.all(promises.map((p) => Promise.resolve(p).then((value) => ({
-				status: "fulfilled",
-				value
-			}), (reason) => ({
-				status: "rejected",
-				reason
-			}))));
-		}
-		function importMetaResolve(specifier) {
-			if (import.meta.resolve) return new URL(import.meta.resolve(specifier));
-			return new URL(
-				specifier,
-				/** #__KEEP__ */
-				import.meta.url
-			);
-		}
-		promise = allSettled(deps.map((depString) => {
-			depString = assetsURL(depString, importerUrl);
-			const dep = importMetaResolve(depString);
-			const isCss = isCssPreloadUrl(dep);
-			return preloadOnce(seen, dep.href, () => {
-				if (preloadedHrefs === void 0) {
-					preloadedHrefs = {
-						all: /* @__PURE__ */ new Set(),
-						styles: /* @__PURE__ */ new Set()
-					};
-					const links = document.getElementsByTagName("link");
-					for (let i = links.length - 1; i >= 0; i--) {
-						const link = links[i];
-						preloadedHrefs.all.add(link.href);
-						if (link.rel === "stylesheet") preloadedHrefs.styles.add(link.href);
-					}
-				}
-				if ((isCss ? preloadedHrefs.styles : preloadedHrefs.all).has(dep.href)) return;
-				const link = document.createElement("link");
-				link.rel = isCss ? "stylesheet" : scriptRel;
-				if (!isCss) link.as = "script";
-				link.crossOrigin = "";
-				link.href = dep.href;
-				if (cspNonce) link.setAttribute("nonce", cspNonce);
-				document.head.appendChild(link);
-				if (isCss) return new Promise((res, rej) => {
-					link.addEventListener("load", res);
-					link.addEventListener("error", () => rej(/* @__PURE__ */ new Error(`Unable to preload CSS for ${dep}`)));
-				});
-			});
-		}).filter((p) => p !== void 0));
-	}
-	function handlePreloadError(err) {
-		const e = new Event("vite:preloadError", { cancelable: true });
-		e.payload = err;
-		window.dispatchEvent(e);
-		if (!e.defaultPrevented) throw err;
-	}
-	return promise.then((res) => {
-		for (const item of res || []) {
-			if (item.status !== "rejected") continue;
-			handlePreloadError(item.reason);
-		}
-		return baseModule().catch(handlePreloadError);
-	});
-};
-// hub/web/src/utils/hlsPlayer.js
-var hlsModulePromise = null;
-function loadHlsConstructor() {
-	if (!hlsModulePromise) hlsModulePromise = __vitePreload(() => import("./vendor-hls.light-DW8pWxy7.js").then((mod) => mod?.default || mod), []).catch(() => null);
-	return hlsModulePromise;
-}
-function isAppleSafariOrIosWebKit() {
-	if (typeof navigator === "undefined") return false;
-	const ua = navigator.userAgent || "";
-	if (/iPad|iPhone|iPod/i.test(ua) || navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints) > 1) return true;
-	return /AppleWebKit/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/i.test(ua);
-}
-function destroyHlsPlayer(videoEl) {
-	if (!videoEl) return;
-	const existing = videoEl.__dshHlsInstance;
-	if (existing) {
-		delete videoEl.__dshHlsInstance;
-		try {
-			existing.destroy();
-		} catch {}
-	}
-}
-async function attachSmartHlsPlayer(videoEl, { hlsUrl = "", fallbackSrc = "", onFallback = null } = {}) {
-	if (!videoEl) return false;
-	destroyHlsPlayer(videoEl);
-	if (!hlsUrl) {
-		if (fallbackSrc && videoEl.getAttribute("src") !== fallbackSrc) videoEl.src = fallbackSrc;
-		return false;
-	}
-	const canNative = Boolean(videoEl.canPlayType?.("application/vnd.apple.mpegurl") || videoEl.canPlayType?.("application/x-mpegURL"));
-	if (canNative && isAppleSafariOrIosWebKit()) {
-		videoEl.dataset.dshHlsActive = "native";
-		videoEl.src = hlsUrl;
-		return true;
-	}
-	const Hls = await loadHlsConstructor();
-	if (!videoEl.isConnected) return false;
-	if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
-		const hls = new Hls({
-			enableWorker: true,
-			lowLatencyMode: false,
-			backBufferLength: 30,
-			maxBufferLength: 18,
-			maxMaxBufferLength: 36,
-			manifestLoadingMaxRetry: 2,
-			manifestLoadingRetryDelay: 500,
-			fragLoadingMaxRetry: 4,
-			fragLoadingRetryDelay: 600
-		});
-		videoEl.__dshHlsInstance = hls;
-		videoEl.dataset.dshHlsActive = "mse";
-		let mediaRecoveredOnce = false;
-		hls.on(Hls.Events.ERROR, (_event, data) => {
-			if (!data?.fatal) return;
-			if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveredOnce) {
-				mediaRecoveredOnce = true;
-				try {
-					hls.recoverMediaError();
-					return;
-				} catch {}
-			}
-			destroyHlsPlayer(videoEl);
-			delete videoEl.dataset.dshHlsActive;
-			if (fallbackSrc && videoEl.isConnected) {
-				videoEl.dataset.dshHlsFailed = "1";
-				videoEl.src = fallbackSrc;
-				try {
-					videoEl.load();
-				} catch {}
-				onFallback?.();
-			}
-		});
-		hls.loadSource(hlsUrl);
-		hls.attachMedia(videoEl);
-		return true;
-	}
-	if (canNative) {
-		videoEl.dataset.dshHlsActive = "native";
-		videoEl.src = hlsUrl;
-		return true;
-	}
-	if (fallbackSrc) videoEl.src = fallbackSrc;
-	return false;
-}
-// hub/web/src/utils/webrtcMedia.js
-var DEFAULT_ICE_SERVERS = [{ urls: [
-	"stun:stun.qq.com:3478",
-	"stun:stun.miwifi.com:3478",
-	"stun:stun.cloudflare.com:3478"
-] }];
-var channelPool = /* @__PURE__ */ new Map();
-var recentFailByHost = /* @__PURE__ */ new Map();
-function parseStreamUrlDescriptor(rawUrl) {
-	if (!rawUrl || typeof rawUrl !== "string") return null;
-	try {
-		const base = typeof location !== "undefined" && location.origin ? location.origin : "http://localhost";
-		const u = new URL(rawUrl, base);
-		const m = /^\/api\/hosts\/([^/]+)\/fs\/stream$/.exec(u.pathname);
-		if (!m) return null;
-		return {
-			hostId: decodeURIComponent(m[1]),
-			path: u.searchParams.get("path") || "",
-			cwd: u.searchParams.get("cwd") || "",
-			agentId: u.searchParams.get("agentId") || "",
-			thumb: u.searchParams.get("thumb") === "1",
-			transcode: u.searchParams.get("transcode") === "1",
-			fastPreview: u.searchParams.get("preview") === "1",
-			download: u.searchParams.get("download") === "1",
-			raw: u.searchParams.get("raw") === "1",
-			mt: u.searchParams.get("mt") || ""
-		};
-	} catch {
-		return null;
-	}
-}
-function isWebRtcDataChannelSupported() {
-	return typeof window !== "undefined" && typeof window.RTCPeerConnection === "function";
-}
-function closePoolEntry(hostId, entry) {
-	if (!entry || entry.closed) return;
-	entry.closed = true;
-	if (entry.idleTimer) {
-		clearTimeout(entry.idleTimer);
-		entry.idleTimer = null;
-	}
-	if (channelPool.get(hostId) === entry) channelPool.delete(hostId);
-	for (const [, pending] of entry.pendingReqs.entries()) pending.reject(/* @__PURE__ */ new Error("WebRTC DataChannel closed"));
-	entry.pendingReqs.clear();
-	try {
-		entry.dc?.close?.();
-	} catch {}
-	try {
-		entry.pc?.close?.();
-	} catch {}
-}
-function touchPoolEntry(hostId, entry) {
-	if (!entry || entry.closed) return;
-	if (entry.idleTimer) clearTimeout(entry.idleTimer);
-	entry.idleTimer = setTimeout(() => {
-		if (entry.pendingReqs.size === 0) closePoolEntry(hostId, entry);
-	}, 9e4);
-}
-async function getOrConnectWebRtcChannel(hostId, { cwd = "", agentId = "", mt = "", token = "", connectTimeoutMs = 1600 } = {}) {
-	if (!isWebRtcDataChannelSupported() || !hostId) return null;
-	const existing = channelPool.get(hostId);
-	if (existing && !existing.closed) {
-		if (existing.dc && existing.dc.readyState === "open") {
-			touchPoolEntry(hostId, existing);
-			return existing;
-		}
-		if (existing.connectPromise) return existing.connectPromise;
-	}
-	const lastFail = recentFailByHost.get(hostId) || 0;
-	if (lastFail > 0 && Date.now() - lastFail < 15e3) return null;
-	const entry = {
-		hostId,
-		pc: null,
-		dc: null,
-		closed: false,
-		idleTimer: null,
-		pendingReqs: /* @__PURE__ */ new Map(),
-		connectPromise: null
-	};
-	channelPool.set(hostId, entry);
-	entry.connectPromise = (async () => {
-		const isLocalhost = typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost");
-		const pc = new window.RTCPeerConnection({ iceServers: isLocalhost ? [] : DEFAULT_ICE_SERVERS });
-		entry.pc = pc;
-		const dc = pc.createDataChannel("dsh-media", { ordered: true });
-		dc.binaryType = "arraybuffer";
-		entry.dc = dc;
-		dc.onmessage = (ev) => {
-			touchPoolEntry(hostId, entry);
-			if (typeof ev.data === "string") {
-				let msg = null;
-				try {
-					msg = JSON.parse(ev.data);
-				} catch {}
-				if (!msg || !msg.reqId) return;
-				const pending = entry.pendingReqs.get(msg.reqId);
-				if (!pending) return;
-				if (msg.type === "meta") pending.onMeta(msg);
-				else if (msg.type === "eof") pending.onEof(msg);
-				else if (msg.type === "error") pending.reject(new Error(msg.error || `P2P HTTP ${msg.status || 500}`));
-				return;
-			}
-			if (ev.data instanceof ArrayBuffer) {
-				const u8 = new Uint8Array(ev.data);
-				if (u8.byteLength < 3 || u8[0] !== 1) return;
-				const idLen = u8[1];
-				if (2 + idLen > u8.byteLength) return;
-				let reqId = "";
-				for (let i = 0; i < idLen; i += 1) reqId += String.fromCharCode(u8[2 + i]);
-				const pending = entry.pendingReqs.get(reqId);
-				if (pending) pending.onChunk(u8.subarray(2 + idLen));
-			}
-		};
-		dc.onclose = () => closePoolEntry(hostId, entry);
-		pc.onconnectionstatechange = () => {
-			const st = pc.connectionState;
-			if (st === "failed" || st === "closed" || st === "disconnected") closePoolEntry(hostId, entry);
-		};
-		const dcOpenPromise = new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
-				reject(/* @__PURE__ */ new Error("P2P connect timeout"));
-			}, connectTimeoutMs);
-			dc.onopen = () => {
-				clearTimeout(timer);
-				resolve(true);
-			};
-			dc.onerror = () => {
-				clearTimeout(timer);
-				reject(/* @__PURE__ */ new Error("P2P DataChannel error"));
-			};
-		});
-		try {
-			const offer = await pc.createOffer();
-			await pc.setLocalDescription(offer);
-			const gatherWaitMs = isLocalhost ? 80 : 220;
-			await new Promise((resolve) => {
-				if (pc.iceGatheringState === "complete") {
-					resolve(true);
-					return;
-				}
-				let sawCandidate = false;
-				const timer = setTimeout(resolve, gatherWaitMs);
-				pc.onicecandidate = (ev) => {
-					if (!ev.candidate) {
-						clearTimeout(timer);
-						resolve(true);
-						return;
-					}
-					if (!sawCandidate && String(ev.candidate.candidate || "").includes("typ srflx")) {
-						sawCandidate = true;
-						clearTimeout(timer);
-						setTimeout(resolve, 40);
-					}
-				};
-				pc.onicegatheringstatechange = () => {
-					if (pc.iceGatheringState === "complete") {
-						clearTimeout(timer);
-						resolve(true);
-					}
-				};
-			});
-			const qp = new URLSearchParams();
-			if (mt) qp.set("mt", mt);
-			const offerUrl = `/api/hosts/${encodeURIComponent(hostId)}/fs/rtc-offer${qp.toString() ? `?${qp.toString()}` : ""}`;
-			const headers = {
-				"content-type": "application/json",
-				...token ? { authorization: `Bearer ${token}` } : {}
-			};
-			const sigCtrl = typeof AbortController === "function" ? new AbortController() : null;
-			const sigTimer = sigCtrl ? setTimeout(() => sigCtrl.abort(), Math.max(1200, connectTimeoutMs)) : null;
-			let sigData = null;
-			try {
-				sigData = await (await fetch(offerUrl, {
-					method: "POST",
-					headers,
-					body: JSON.stringify({
-						sdp: pc.localDescription?.sdp || offer.sdp,
-						cwd,
-						agentId
-					}),
-					...sigCtrl ? { signal: sigCtrl.signal } : {}
-				})).json().catch(() => null);
-			} finally {
-				if (sigTimer) clearTimeout(sigTimer);
-			}
-			if (!sigData?.ok || !sigData?.sdp) throw new Error(sigData?.error || "Signaling rejected");
-			await pc.setRemoteDescription({
-				type: "answer",
-				sdp: sigData.sdp
-			});
-			await dcOpenPromise;
-			recentFailByHost.delete(hostId);
-			touchPoolEntry(hostId, entry);
-			return entry;
-		} catch {
-			recentFailByHost.set(hostId, Date.now());
-			closePoolEntry(hostId, entry);
-			return null;
-		} finally {
-			entry.connectPromise = null;
-		}
-	})();
-	return entry.connectPromise;
-}
-async function fetchMediaViaWebRtc(rawStreamUrl, { token = "", mediaTicket = "", download = void 0, fastPreview = void 0, raw = void 0, transcode = void 0, maxBytes = 0, connectTimeoutMs = 1600, stallTimeoutMs = 12e3, onProgress = null, signal = null } = {}) {
-	const desc = parseStreamUrlDescriptor(rawStreamUrl);
-	if (!desc || !desc.path) return null;
-	const entry = await getOrConnectWebRtcChannel(desc.hostId, {
-		cwd: desc.cwd,
-		agentId: desc.agentId,
-		mt: mediaTicket || desc.mt,
-		token,
-		connectTimeoutMs
-	});
-	if (!entry || !entry.dc || entry.dc.readyState !== "open") return null;
-	if (signal?.aborted) return null;
-	const reqId = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-	return new Promise((resolve) => {
-		const chunks = [];
-		let received = 0;
-		let totalBytes = 0;
-		let metaInfo = null;
-		let settled = false;
-		let stallTimer = null;
-		const resetStall = () => {
-			if (stallTimer) clearTimeout(stallTimer);
-			stallTimer = setTimeout(() => {
-				finish(null, true);
-			}, stallTimeoutMs);
-		};
-		const onAbort = () => finish(null, true);
-		const finish = (result, sendCancel = false) => {
-			if (settled) return;
-			settled = true;
-			if (stallTimer) clearTimeout(stallTimer);
-			entry.pendingReqs.delete(reqId);
-			if (signal && typeof signal.removeEventListener === "function") try {
-				signal.removeEventListener("abort", onAbort);
-			} catch {}
-			if (sendCancel && entry.dc?.readyState === "open") try {
-				entry.dc.send(JSON.stringify({
-					op: "cancel",
-					reqId
-				}));
-			} catch {}
-			resolve(result);
-		};
-		if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true });
-		entry.pendingReqs.set(reqId, {
-			onMeta(meta) {
-				metaInfo = meta;
-				totalBytes = Number(meta.byteLength || 0);
-				if (maxBytes > 0 && totalBytes > maxBytes) {
-					finish(null, true);
-					return;
-				}
-				resetStall();
-				onProgress?.({
-					received,
-					totalBytes
-				});
-			},
-			onChunk(slice) {
-				resetStall();
-				const copy = new Uint8Array(slice.byteLength);
-				copy.set(slice);
-				chunks.push(copy);
-				received += copy.byteLength;
-				onProgress?.({
-					received,
-					totalBytes
-				});
-			},
-			onEof(eofMsg) {
-				const expected = Number(eofMsg?.byteLength ?? totalBytes);
-				if (expected > 0 && received !== expected) {
-					finish(null, false);
-					return;
-				}
-				const mime = metaInfo?.mime || "video/mp4";
-				const blob = new Blob(chunks, { type: mime });
-				finish({
-					ok: true,
-					blob,
-					byteLength: received,
-					mime,
-					name: metaInfo?.name || "",
-					variant: metaInfo?.variant || "orig"
-				});
-			},
-			reject() {
-				finish(null, false);
-			}
-		});
-		resetStall();
-		try {
-			entry.dc.send(JSON.stringify({
-				op: "stream",
-				reqId,
-				path: desc.path,
-				cwd: desc.cwd,
-				agentId: desc.agentId,
-				thumb: desc.thumb,
-				transcode: transcode !== void 0 ? Boolean(transcode) : desc.transcode,
-				fastPreview: fastPreview !== void 0 ? Boolean(fastPreview) : desc.fastPreview,
-				download: download !== void 0 ? Boolean(download) : desc.download,
-				raw: raw !== void 0 ? Boolean(raw) : desc.raw
-			}));
-		} catch {
-			finish(null, false);
-		}
-	});
-}
 // hub/web/src/utils/gestures.ts
 function composerUsesCoarsePointer() {
 	try {
@@ -21030,6 +20068,3275 @@ function createSyncEngine(deps = {}) {
 		hasLoadedInitialState: () => hasLoadedInitialState,
 		hasLoadedFullState: () => hasLoadedFullState,
 		isPendingBackgroundUiReload: () => pendingBackgroundUiReload
+	};
+}
+// hub/web/src/media/inline-media.js
+function createInlineMediaController(deps = {}) {
+	const { getHubState = () => ({}), getActiveSessionId = () => "", findSessionGlobal = () => null, toWorkspaceRelPath = (_cwd, p) => String(p || ""), openChatFileLink = async () => {}, getOptimisticPreviewImages = () => null, pinDrawerOptimisticPreview = () => {}, openSheet = () => {}, renderInChatFileDrawerBody = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null } = deps;
+	function retryInlineMediaImage(imgEl, { hideOnFail = false } = {}) {
+		if (!imgEl || !imgEl.isConnected) return;
+		const freshMt = getHubState()?.mediaTicket || "";
+		const rawFallback = imgEl.dataset?.fallbackSrc || "";
+		if (rawFallback && imgEl.dataset.usedFallback !== "1") {
+			imgEl.dataset.usedFallback = "1";
+			const card = imgEl.closest(".user-msg-img-card");
+			if (card && imgEl.dataset.backupPath) card.dataset.activeImgPath = imgEl.dataset.backupPath;
+			imgEl.src = refreshMediaUrlAuth(rawFallback, freshMt);
+			return;
+		}
+		const rtCount = Number(imgEl.dataset?.rtTried || "0");
+		if (rtCount < 1 && imgEl.src && !imgEl.src.startsWith("data:")) {
+			imgEl.dataset.rtTried = String(rtCount + 1);
+			const curSrc = imgEl.src;
+			setTimeout(() => {
+				if (!imgEl.isConnected) return;
+				const latestMt = getHubState()?.mediaTicket || "";
+				const refreshed = refreshMediaUrlAuth(curSrc, latestMt);
+				imgEl.src = `${refreshed}${refreshed.includes("?") ? "&" : "?"}_rt=${rtCount + 1}`;
+			}, 800);
+			return;
+		}
+		if (hideOnFail) imgEl.style.display = "none";
+	}
+	async function hydrateInlineChatImages(session, containerEl) {
+		if (!session || !containerEl) return;
+		const mt = getHubState()?.mediaTicket || "";
+		const sessionArts = Array.isArray(session.artifacts) ? session.artifacts : [];
+		const resolveLocalRelPath = (rawLocalPath) => {
+			let target = String(rawLocalPath || "").trim();
+			if (!target.startsWith("/") && !/^[A-Za-z]:[/\\]/.test(target) && sessionArts.length > 0) {
+				const matched = sessionArts.find((a) => a?.path && (a.name?.toLowerCase() === target.toLowerCase() || a.path.endsWith("/" + target)));
+				if (matched?.path) target = matched.path;
+			}
+			return toWorkspaceRelPath(session.cwd || "", target);
+		};
+		const pendingVideos = Array.from(containerEl.querySelectorAll(".md-local-video-pending[data-local-video-path]"));
+		if (pendingVideos.length > 0) {
+			if (windowRef) windowRef.__dshInlineVideoCache = windowRef.__dshInlineVideoCache || {};
+			for (const vNode of pendingVideos) {
+				const vPath = vNode.getAttribute("data-local-video-path") || "";
+				if (!vPath) continue;
+				const relPath = resolveLocalRelPath(vPath);
+				const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || "video.mp4";
+				const encodedPath = encodeURIComponent(vPath).replace(/'/g, "%27");
+				const vFallbackSrc = buildFastStreamUrl(session.hostId, relPath, {
+					cwd: session.cwd || "",
+					agentId: session.id || "",
+					mediaTicket: mt
+				});
+				const vHlsSrc = vFallbackSrc.replace("/fs/stream?", "/fs/hls/index.m3u8?");
+				if (windowRef) windowRef.__dshInlineVideoCache[vPath] = vFallbackSrc;
+				vNode.classList.remove("md-local-video-pending");
+				vNode.removeAttribute("onclick");
+				vNode.innerHTML = `<video class="md-inline-video" src="${vFallbackSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · 点此打开大屏预览</span>`;
+			}
+		}
+		const pendingUserNodes = Array.from(containerEl.querySelectorAll(".md-user-img-pending[data-local-img-path]"));
+		for (const uNode of pendingUserNodes) {
+			const primaryPath = uNode.getAttribute("data-local-img-path") || "";
+			const backupPath = uNode.getAttribute("data-backup-img-path") || "";
+			const label = uNode.getAttribute("data-img-label") || "image";
+			if (!primaryPath) continue;
+			const relPrimary = resolveLocalRelPath(primaryPath);
+			const isLosslessAnim = /\.(svg|gif)$/i.test(label);
+			const primarySrc = buildFastStreamUrl(session.hostId, relPrimary, {
+				cwd: session.cwd || "",
+				agentId: session.id || "",
+				thumb: !isLosslessAnim,
+				mediaTicket: mt
+			});
+			const backupSrc = backupPath ? buildFastStreamUrl(session.hostId, resolveLocalRelPath(backupPath), {
+				cwd: session.cwd || "",
+				agentId: session.id || "",
+				thumb: !isLosslessAnim,
+				mediaTicket: mt
+			}) : "";
+			uNode.classList.remove("md-user-img-pending");
+			uNode.dataset.activeImgPath = primaryPath;
+			uNode.innerHTML = `<img class="user-msg-thumb saveable-preview-img" src="${primarySrc}" data-fallback-src="${backupSrc}" data-backup-path="${esc$1(backupPath)}" alt="${esc$1(label)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this, { hideOnFail: true })" /><span class="user-msg-img-badge">🔍 ${esc$1(label)}</span>`;
+		}
+		const pendingNodes = Array.from(containerEl.querySelectorAll(".md-local-img-pending[data-local-img-path]"));
+		if (pendingNodes.length === 0) return;
+		if (windowRef) windowRef.__dshInlineImgCache = windowRef.__dshInlineImgCache || {};
+		for (const node of pendingNodes) {
+			const imgPath = node.getAttribute("data-local-img-path") || "";
+			if (!imgPath) continue;
+			const relPath = resolveLocalRelPath(imgPath);
+			const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || "image";
+			const isLosslessAnim = /\.(svg|gif)$/i.test(baseName);
+			const srcUrl = buildFastStreamUrl(session.hostId, relPath, {
+				cwd: session.cwd || "",
+				agentId: session.id || "",
+				thumb: !isLosslessAnim,
+				mediaTicket: mt
+			});
+			if (windowRef) windowRef.__dshInlineImgCache[imgPath] = srcUrl;
+			node.classList.remove("md-local-img-pending");
+			node.innerHTML = `<img class="md-inline-img" src="${srcUrl}" alt="${esc$1(baseName)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this)" />`;
+		}
+	}
+	function openOptimisticImagePreview(optId, idx = 0) {
+		const list = getOptimisticPreviewImages(String(optId || ""));
+		const item = Array.isArray(list) ? list[Number(idx) || 0] : null;
+		const found = findSessionGlobal(getActiveSessionId());
+		if (!item || !found?.host) return;
+		const previewBox = {
+			at: Date.now(),
+			agentId: found.session.id,
+			relPath: item.name,
+			name: item.name,
+			kind: "image",
+			mime: item.mime || "image/jpeg",
+			size: item.size || 0,
+			dataBase64: item.dataBase64,
+			_showInDrawer: true,
+			_showInMain: false
+		};
+		found.host.lastFilePreview = previewBox;
+		pinDrawerOptimisticPreview(found.host.hostId, previewBox);
+		openSheet("inChatFileSheet");
+		documentRef?.body?.classList?.add("mobile-file-open");
+		const titleEl = documentRef?.getElementById?.("inChatFileTitle");
+		if (titleEl) titleEl.textContent = `🖼️ ${item.name}`;
+		renderInChatFileDrawerBody();
+	}
+	async function openUserBubbleImage(cardEl, encodedPrimary, encodedBackup = "") {
+		const activeRaw = cardEl?.dataset?.activeImgPath || "";
+		let primary = "";
+		let backup = "";
+		try {
+			primary = decodeURIComponent(String(encodedPrimary || ""));
+		} catch {
+			primary = String(encodedPrimary || "");
+		}
+		try {
+			backup = decodeURIComponent(String(encodedBackup || ""));
+		} catch {
+			backup = String(encodedBackup || "");
+		}
+		const firstChoice = activeRaw || primary || backup;
+		const secondChoice = firstChoice === primary && backup ? backup : firstChoice === backup && primary ? primary : "";
+		if (!firstChoice) return;
+		await openChatFileLink(encodeURIComponent(firstChoice), { ...secondChoice ? { backupRelPath: secondChoice } : {} });
+	}
+	return {
+		retryInlineMediaImage,
+		hydrateInlineChatImages,
+		openOptimisticImagePreview,
+		openUserBubbleImage
+	};
+}
+// \0vite/preload-helper.js
+var scriptRel = "modulepreload";
+var assetsURL = function(dep) {
+	return "/" + dep;
+};
+var seen = {};
+var isCssPreloadUrl = function isCssPreloadUrl(url) {
+	return url.pathname.endsWith(".css");
+};
+var preloadOnce = function preloadOnce(seen, href, preload) {
+	if (href in seen) return seen[href];
+	const promise = preload();
+	if (!promise) {
+		seen[href] = void 0;
+		return;
+	}
+	const preloadPromise = promise.then(() => {
+		seen[href] = void 0;
+	}, (err) => {
+		seen[href] = void 0;
+		throw err;
+	});
+	seen[href] = preloadPromise;
+	return preloadPromise;
+};
+var __vitePreload = function preload(baseModule, deps, importerUrl) {
+	let promise = Promise.resolve();
+	if (deps && deps.length > 0) {
+		let preloadedHrefs;
+		const cspNonceMeta = document.querySelector("meta[property=csp-nonce]");
+		const cspNonce = cspNonceMeta?.nonce || cspNonceMeta?.getAttribute("nonce");
+		function allSettled(promises) {
+			return Promise.all(promises.map((p) => Promise.resolve(p).then((value) => ({
+				status: "fulfilled",
+				value
+			}), (reason) => ({
+				status: "rejected",
+				reason
+			}))));
+		}
+		function importMetaResolve(specifier) {
+			if (import.meta.resolve) return new URL(import.meta.resolve(specifier));
+			return new URL(
+				specifier,
+				/** #__KEEP__ */
+				import.meta.url
+			);
+		}
+		promise = allSettled(deps.map((depString) => {
+			depString = assetsURL(depString, importerUrl);
+			const dep = importMetaResolve(depString);
+			const isCss = isCssPreloadUrl(dep);
+			return preloadOnce(seen, dep.href, () => {
+				if (preloadedHrefs === void 0) {
+					preloadedHrefs = {
+						all: /* @__PURE__ */ new Set(),
+						styles: /* @__PURE__ */ new Set()
+					};
+					const links = document.getElementsByTagName("link");
+					for (let i = links.length - 1; i >= 0; i--) {
+						const link = links[i];
+						preloadedHrefs.all.add(link.href);
+						if (link.rel === "stylesheet") preloadedHrefs.styles.add(link.href);
+					}
+				}
+				if ((isCss ? preloadedHrefs.styles : preloadedHrefs.all).has(dep.href)) return;
+				const link = document.createElement("link");
+				link.rel = isCss ? "stylesheet" : scriptRel;
+				if (!isCss) link.as = "script";
+				link.crossOrigin = "";
+				link.href = dep.href;
+				if (cspNonce) link.setAttribute("nonce", cspNonce);
+				document.head.appendChild(link);
+				if (isCss) return new Promise((res, rej) => {
+					link.addEventListener("load", res);
+					link.addEventListener("error", () => rej(/* @__PURE__ */ new Error(`Unable to preload CSS for ${dep}`)));
+				});
+			});
+		}).filter((p) => p !== void 0));
+	}
+	function handlePreloadError(err) {
+		const e = new Event("vite:preloadError", { cancelable: true });
+		e.payload = err;
+		window.dispatchEvent(e);
+		if (!e.defaultPrevented) throw err;
+	}
+	return promise.then((res) => {
+		for (const item of res || []) {
+			if (item.status !== "rejected") continue;
+			handlePreloadError(item.reason);
+		}
+		return baseModule().catch(handlePreloadError);
+	});
+};
+// hub/web/src/utils/hlsPlayer.js
+var hlsModulePromise = null;
+function loadHlsConstructor() {
+	if (!hlsModulePromise) hlsModulePromise = __vitePreload(() => import("./vendor-hls.light-DW8pWxy7.js").then((mod) => mod?.default || mod), []).catch(() => null);
+	return hlsModulePromise;
+}
+function isAppleSafariOrIosWebKit() {
+	if (typeof navigator === "undefined") return false;
+	const ua = navigator.userAgent || "";
+	if (/iPad|iPhone|iPod/i.test(ua) || navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints) > 1) return true;
+	return /AppleWebKit/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/i.test(ua);
+}
+function destroyHlsPlayer(videoEl) {
+	if (!videoEl) return;
+	const existing = videoEl.__dshHlsInstance;
+	if (existing) {
+		delete videoEl.__dshHlsInstance;
+		try {
+			existing.destroy();
+		} catch {}
+	}
+}
+async function attachSmartHlsPlayer(videoEl, { hlsUrl = "", fallbackSrc = "", onFallback = null } = {}) {
+	if (!videoEl) return false;
+	destroyHlsPlayer(videoEl);
+	if (!hlsUrl) {
+		if (fallbackSrc && videoEl.getAttribute("src") !== fallbackSrc) videoEl.src = fallbackSrc;
+		return false;
+	}
+	const canNative = Boolean(videoEl.canPlayType?.("application/vnd.apple.mpegurl") || videoEl.canPlayType?.("application/x-mpegURL"));
+	if (canNative && isAppleSafariOrIosWebKit()) {
+		videoEl.dataset.dshHlsActive = "native";
+		videoEl.src = hlsUrl;
+		return true;
+	}
+	const Hls = await loadHlsConstructor();
+	if (!videoEl.isConnected) return false;
+	if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
+		const hls = new Hls({
+			enableWorker: true,
+			lowLatencyMode: false,
+			backBufferLength: 30,
+			maxBufferLength: 18,
+			maxMaxBufferLength: 36,
+			manifestLoadingMaxRetry: 2,
+			manifestLoadingRetryDelay: 500,
+			fragLoadingMaxRetry: 4,
+			fragLoadingRetryDelay: 600
+		});
+		videoEl.__dshHlsInstance = hls;
+		videoEl.dataset.dshHlsActive = "mse";
+		let mediaRecoveredOnce = false;
+		hls.on(Hls.Events.ERROR, (_event, data) => {
+			if (!data?.fatal) return;
+			if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveredOnce) {
+				mediaRecoveredOnce = true;
+				try {
+					hls.recoverMediaError();
+					return;
+				} catch {}
+			}
+			destroyHlsPlayer(videoEl);
+			delete videoEl.dataset.dshHlsActive;
+			if (fallbackSrc && videoEl.isConnected) {
+				videoEl.dataset.dshHlsFailed = "1";
+				videoEl.src = fallbackSrc;
+				try {
+					videoEl.load();
+				} catch {}
+				onFallback?.();
+			}
+		});
+		hls.loadSource(hlsUrl);
+		hls.attachMedia(videoEl);
+		return true;
+	}
+	if (canNative) {
+		videoEl.dataset.dshHlsActive = "native";
+		videoEl.src = hlsUrl;
+		return true;
+	}
+	if (fallbackSrc) videoEl.src = fallbackSrc;
+	return false;
+}
+// hub/web/src/utils/webrtcMedia.js
+var DEFAULT_ICE_SERVERS = [{ urls: [
+	"stun:stun.qq.com:3478",
+	"stun:stun.miwifi.com:3478",
+	"stun:stun.cloudflare.com:3478"
+] }];
+var channelPool = /* @__PURE__ */ new Map();
+var recentFailByHost = /* @__PURE__ */ new Map();
+function parseStreamUrlDescriptor(rawUrl) {
+	if (!rawUrl || typeof rawUrl !== "string") return null;
+	try {
+		const base = typeof location !== "undefined" && location.origin ? location.origin : "http://localhost";
+		const u = new URL(rawUrl, base);
+		const m = /^\/api\/hosts\/([^/]+)\/fs\/stream$/.exec(u.pathname);
+		if (!m) return null;
+		return {
+			hostId: decodeURIComponent(m[1]),
+			path: u.searchParams.get("path") || "",
+			cwd: u.searchParams.get("cwd") || "",
+			agentId: u.searchParams.get("agentId") || "",
+			thumb: u.searchParams.get("thumb") === "1",
+			transcode: u.searchParams.get("transcode") === "1",
+			fastPreview: u.searchParams.get("preview") === "1",
+			download: u.searchParams.get("download") === "1",
+			raw: u.searchParams.get("raw") === "1",
+			mt: u.searchParams.get("mt") || ""
+		};
+	} catch {
+		return null;
+	}
+}
+function isWebRtcDataChannelSupported() {
+	return typeof window !== "undefined" && typeof window.RTCPeerConnection === "function";
+}
+function closePoolEntry(hostId, entry) {
+	if (!entry || entry.closed) return;
+	entry.closed = true;
+	if (entry.idleTimer) {
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = null;
+	}
+	if (channelPool.get(hostId) === entry) channelPool.delete(hostId);
+	for (const [, pending] of entry.pendingReqs.entries()) pending.reject(/* @__PURE__ */ new Error("WebRTC DataChannel closed"));
+	entry.pendingReqs.clear();
+	try {
+		entry.dc?.close?.();
+	} catch {}
+	try {
+		entry.pc?.close?.();
+	} catch {}
+}
+function touchPoolEntry(hostId, entry) {
+	if (!entry || entry.closed) return;
+	if (entry.idleTimer) clearTimeout(entry.idleTimer);
+	entry.idleTimer = setTimeout(() => {
+		if (entry.pendingReqs.size === 0) closePoolEntry(hostId, entry);
+	}, 9e4);
+}
+async function getOrConnectWebRtcChannel(hostId, { cwd = "", agentId = "", mt = "", token = "", connectTimeoutMs = 1600 } = {}) {
+	if (!isWebRtcDataChannelSupported() || !hostId) return null;
+	const existing = channelPool.get(hostId);
+	if (existing && !existing.closed) {
+		if (existing.dc && existing.dc.readyState === "open") {
+			touchPoolEntry(hostId, existing);
+			return existing;
+		}
+		if (existing.connectPromise) return existing.connectPromise;
+	}
+	const lastFail = recentFailByHost.get(hostId) || 0;
+	if (lastFail > 0 && Date.now() - lastFail < 15e3) return null;
+	const entry = {
+		hostId,
+		pc: null,
+		dc: null,
+		closed: false,
+		idleTimer: null,
+		pendingReqs: /* @__PURE__ */ new Map(),
+		connectPromise: null
+	};
+	channelPool.set(hostId, entry);
+	entry.connectPromise = (async () => {
+		const isLocalhost = typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost");
+		const pc = new window.RTCPeerConnection({ iceServers: isLocalhost ? [] : DEFAULT_ICE_SERVERS });
+		entry.pc = pc;
+		const dc = pc.createDataChannel("dsh-media", { ordered: true });
+		dc.binaryType = "arraybuffer";
+		entry.dc = dc;
+		dc.onmessage = (ev) => {
+			touchPoolEntry(hostId, entry);
+			if (typeof ev.data === "string") {
+				let msg = null;
+				try {
+					msg = JSON.parse(ev.data);
+				} catch {}
+				if (!msg || !msg.reqId) return;
+				const pending = entry.pendingReqs.get(msg.reqId);
+				if (!pending) return;
+				if (msg.type === "meta") pending.onMeta(msg);
+				else if (msg.type === "eof") pending.onEof(msg);
+				else if (msg.type === "error") pending.reject(new Error(msg.error || `P2P HTTP ${msg.status || 500}`));
+				return;
+			}
+			if (ev.data instanceof ArrayBuffer) {
+				const u8 = new Uint8Array(ev.data);
+				if (u8.byteLength < 3 || u8[0] !== 1) return;
+				const idLen = u8[1];
+				if (2 + idLen > u8.byteLength) return;
+				let reqId = "";
+				for (let i = 0; i < idLen; i += 1) reqId += String.fromCharCode(u8[2 + i]);
+				const pending = entry.pendingReqs.get(reqId);
+				if (pending) pending.onChunk(u8.subarray(2 + idLen));
+			}
+		};
+		dc.onclose = () => closePoolEntry(hostId, entry);
+		pc.onconnectionstatechange = () => {
+			const st = pc.connectionState;
+			if (st === "failed" || st === "closed" || st === "disconnected") closePoolEntry(hostId, entry);
+		};
+		const dcOpenPromise = new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(/* @__PURE__ */ new Error("P2P connect timeout"));
+			}, connectTimeoutMs);
+			dc.onopen = () => {
+				clearTimeout(timer);
+				resolve(true);
+			};
+			dc.onerror = () => {
+				clearTimeout(timer);
+				reject(/* @__PURE__ */ new Error("P2P DataChannel error"));
+			};
+		});
+		try {
+			const offer = await pc.createOffer();
+			await pc.setLocalDescription(offer);
+			const gatherWaitMs = isLocalhost ? 80 : 220;
+			await new Promise((resolve) => {
+				if (pc.iceGatheringState === "complete") {
+					resolve(true);
+					return;
+				}
+				let sawCandidate = false;
+				const timer = setTimeout(resolve, gatherWaitMs);
+				pc.onicecandidate = (ev) => {
+					if (!ev.candidate) {
+						clearTimeout(timer);
+						resolve(true);
+						return;
+					}
+					if (!sawCandidate && String(ev.candidate.candidate || "").includes("typ srflx")) {
+						sawCandidate = true;
+						clearTimeout(timer);
+						setTimeout(resolve, 40);
+					}
+				};
+				pc.onicegatheringstatechange = () => {
+					if (pc.iceGatheringState === "complete") {
+						clearTimeout(timer);
+						resolve(true);
+					}
+				};
+			});
+			const qp = new URLSearchParams();
+			if (mt) qp.set("mt", mt);
+			const offerUrl = `/api/hosts/${encodeURIComponent(hostId)}/fs/rtc-offer${qp.toString() ? `?${qp.toString()}` : ""}`;
+			const headers = {
+				"content-type": "application/json",
+				...token ? { authorization: `Bearer ${token}` } : {}
+			};
+			const sigCtrl = typeof AbortController === "function" ? new AbortController() : null;
+			const sigTimer = sigCtrl ? setTimeout(() => sigCtrl.abort(), Math.max(1200, connectTimeoutMs)) : null;
+			let sigData = null;
+			try {
+				sigData = await (await fetch(offerUrl, {
+					method: "POST",
+					headers,
+					body: JSON.stringify({
+						sdp: pc.localDescription?.sdp || offer.sdp,
+						cwd,
+						agentId
+					}),
+					...sigCtrl ? { signal: sigCtrl.signal } : {}
+				})).json().catch(() => null);
+			} finally {
+				if (sigTimer) clearTimeout(sigTimer);
+			}
+			if (!sigData?.ok || !sigData?.sdp) throw new Error(sigData?.error || "Signaling rejected");
+			await pc.setRemoteDescription({
+				type: "answer",
+				sdp: sigData.sdp
+			});
+			await dcOpenPromise;
+			recentFailByHost.delete(hostId);
+			touchPoolEntry(hostId, entry);
+			return entry;
+		} catch {
+			recentFailByHost.set(hostId, Date.now());
+			closePoolEntry(hostId, entry);
+			return null;
+		} finally {
+			entry.connectPromise = null;
+		}
+	})();
+	return entry.connectPromise;
+}
+async function fetchMediaViaWebRtc(rawStreamUrl, { token = "", mediaTicket = "", download = void 0, fastPreview = void 0, raw = void 0, transcode = void 0, maxBytes = 0, connectTimeoutMs = 1600, stallTimeoutMs = 12e3, onProgress = null, signal = null } = {}) {
+	const desc = parseStreamUrlDescriptor(rawStreamUrl);
+	if (!desc || !desc.path) return null;
+	const entry = await getOrConnectWebRtcChannel(desc.hostId, {
+		cwd: desc.cwd,
+		agentId: desc.agentId,
+		mt: mediaTicket || desc.mt,
+		token,
+		connectTimeoutMs
+	});
+	if (!entry || !entry.dc || entry.dc.readyState !== "open") return null;
+	if (signal?.aborted) return null;
+	const reqId = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+	return new Promise((resolve) => {
+		const chunks = [];
+		let received = 0;
+		let totalBytes = 0;
+		let metaInfo = null;
+		let settled = false;
+		let stallTimer = null;
+		const resetStall = () => {
+			if (stallTimer) clearTimeout(stallTimer);
+			stallTimer = setTimeout(() => {
+				finish(null, true);
+			}, stallTimeoutMs);
+		};
+		const onAbort = () => finish(null, true);
+		const finish = (result, sendCancel = false) => {
+			if (settled) return;
+			settled = true;
+			if (stallTimer) clearTimeout(stallTimer);
+			entry.pendingReqs.delete(reqId);
+			if (signal && typeof signal.removeEventListener === "function") try {
+				signal.removeEventListener("abort", onAbort);
+			} catch {}
+			if (sendCancel && entry.dc?.readyState === "open") try {
+				entry.dc.send(JSON.stringify({
+					op: "cancel",
+					reqId
+				}));
+			} catch {}
+			resolve(result);
+		};
+		if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true });
+		entry.pendingReqs.set(reqId, {
+			onMeta(meta) {
+				metaInfo = meta;
+				totalBytes = Number(meta.byteLength || 0);
+				if (maxBytes > 0 && totalBytes > maxBytes) {
+					finish(null, true);
+					return;
+				}
+				resetStall();
+				onProgress?.({
+					received,
+					totalBytes
+				});
+			},
+			onChunk(slice) {
+				resetStall();
+				const copy = new Uint8Array(slice.byteLength);
+				copy.set(slice);
+				chunks.push(copy);
+				received += copy.byteLength;
+				onProgress?.({
+					received,
+					totalBytes
+				});
+			},
+			onEof(eofMsg) {
+				const expected = Number(eofMsg?.byteLength ?? totalBytes);
+				if (expected > 0 && received !== expected) {
+					finish(null, false);
+					return;
+				}
+				const mime = metaInfo?.mime || "video/mp4";
+				const blob = new Blob(chunks, { type: mime });
+				finish({
+					ok: true,
+					blob,
+					byteLength: received,
+					mime,
+					name: metaInfo?.name || "",
+					variant: metaInfo?.variant || "orig"
+				});
+			},
+			reject() {
+				finish(null, false);
+			}
+		});
+		resetStall();
+		try {
+			entry.dc.send(JSON.stringify({
+				op: "stream",
+				reqId,
+				path: desc.path,
+				cwd: desc.cwd,
+				agentId: desc.agentId,
+				thumb: desc.thumb,
+				transcode: transcode !== void 0 ? Boolean(transcode) : desc.transcode,
+				fastPreview: fastPreview !== void 0 ? Boolean(fastPreview) : desc.fastPreview,
+				download: download !== void 0 ? Boolean(download) : desc.download,
+				raw: raw !== void 0 ? Boolean(raw) : desc.raw
+			}));
+		} catch {
+			finish(null, false);
+		}
+	});
+}
+// hub/web/src/media/video-playback.js
+function describeVideoPreviewStatus(preview) {
+	const strategy = preview?.videoProbe?.strategy || "";
+	const canHls = preview?.hlsAvailable !== false && !preview?._transcodeVideo;
+	if (preview?._rawVideo) return {
+		badge: canHls ? "无损原画 HLS 切片流" : "原始视频字节直出流",
+		toggleLabel: "✨ 切回自适应秒播流"
+	};
+	if (preview?._transcodeVideo) return {
+		badge: "智能 H.264 兼容流 · 拖动秒播",
+		toggleLabel: "🎞️ 切换无损原画流"
+	};
+	if (canHls) return {
+		badge: "⚡ HLS 切片秒播 · 抗弱网零卡死",
+		toggleLabel: "🎞️ 切换无损原画流"
+	};
+	if (strategy === "remux") return {
+		badge: "无损快启重封装 · 拖动秒播",
+		toggleLabel: "🔄 强制重编码兼容流"
+	};
+	return {
+		badge: "支持拖动进度条分片秒播",
+		toggleLabel: "🔄 播不出？转码兼容播放"
+	};
+}
+function createVideoPlaybackController(deps = {}) {
+	const { getHubState = () => ({}), getToken = () => "", getLangPref = () => "zh", getPinnedPreviewTarget = () => null, downloadPreviewMedia = async () => {}, showToast = () => {}, renderAll = () => {}, renderFilePanes = () => {}, documentRef = typeof document !== "undefined" ? document : null, locationRef = typeof location !== "undefined" ? location : null, now = () => Date.now() } = deps;
+	const p2pVideoBlobCache = /* @__PURE__ */ new Map();
+	function buildTranscodeFallbackSrc(rawSrc) {
+		if (!rawSrc || !rawSrc.includes("/fs/stream")) return "";
+		try {
+			const u = new URL(rawSrc, locationRef ? locationRef.origin : "http://localhost");
+			u.searchParams.delete("raw");
+			u.searchParams.delete("preview");
+			u.searchParams.set("transcode", "1");
+			const freshMt = getHubState()?.mediaTicket || "";
+			if (freshMt) u.searchParams.set("mt", freshMt);
+			return `${u.pathname}?${u.searchParams.toString()}`;
+		} catch {
+			return "";
+		}
+	}
+	function buildRetryFreshVideoSrc(rawSrc) {
+		if (!rawSrc || !rawSrc.includes("/fs/stream")) return "";
+		try {
+			const u = new URL(rawSrc, locationRef ? locationRef.origin : "http://localhost");
+			const freshMt = getHubState()?.mediaTicket || "";
+			if (freshMt) u.searchParams.set("mt", freshMt);
+			u.searchParams.set("_r", String(now()));
+			return `${u.pathname}?${u.searchParams.toString()}`;
+		} catch {
+			return "";
+		}
+	}
+	function clearSmartVideoErrorBanner(videoEl) {
+		if (!videoEl) return;
+		if (videoEl.dataset) delete videoEl.dataset.dshErrorBannerShown;
+		const parent = videoEl.parentElement;
+		if (!parent) return;
+		parent.querySelectorAll("[data-dsh-error-tip], [data-dsh-fallback-dl]").forEach((el) => {
+			try {
+				el.remove();
+			} catch {}
+		});
+	}
+	function swapVideoElementToBlobUrl(videoEl, blobUrl) {
+		if (!videoEl || !blobUrl) return;
+		const wasPaused = videoEl.paused;
+		const savedTime = Number(videoEl.currentTime) || 0;
+		const savedRate = Number(videoEl.playbackRate) || 1;
+		destroyHlsPlayer(videoEl);
+		delete videoEl.dataset.dshHlsActive;
+		clearSmartVideoErrorBanner(videoEl);
+		videoEl.dataset.dshP2pUpgraded = "1";
+		videoEl.src = blobUrl;
+		const restoreState = () => {
+			try {
+				if (savedTime > .1 && Number.isFinite(videoEl.duration) && savedTime < videoEl.duration) videoEl.currentTime = savedTime;
+				if (savedRate !== 1) videoEl.playbackRate = savedRate;
+				if (!wasPaused) videoEl.play()?.catch?.(() => {});
+			} catch {}
+		};
+		videoEl.addEventListener("loadedmetadata", restoreState, { once: true });
+		const statusEl = videoEl.parentElement?.querySelector?.("[data-dsh-video-status=\"1\"]");
+		if (statusEl && statusEl.textContent) {
+			statusEl.textContent = `${statusEl.textContent.split("·")[0].trim()} · ⚡ P2P 极速直连 · 零缓冲秒播`;
+			const lang = getLangPref();
+			if (lang === "en") applyLangToDom(videoEl.parentElement, lang);
+		}
+	}
+	async function maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback = false } = {}) {
+		if (!videoEl) return false;
+		if (videoEl.dataset?.dshP2pUpgraded === "1") return true;
+		if (videoEl.__dshP2pPromise) return videoEl.__dshP2pPromise;
+		const rawSrc = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || videoEl.currentSrc || "";
+		if (!rawSrc || rawSrc.startsWith("blob:") || !rawSrc.includes("/fs/stream")) return false;
+		const cacheKey = rawSrc.replace(/([?&])_r=[^&]+/g, "").replace(/[?&]$/, "");
+		const cachedBlobUrl = p2pVideoBlobCache.get(cacheKey);
+		if (cachedBlobUrl) {
+			swapVideoElementToBlobUrl(videoEl, cachedBlobUrl);
+			return true;
+		}
+		videoEl.dataset.dshP2pInflight = "1";
+		const runPromise = (async () => {
+			try {
+				const p2pRes = await fetchMediaViaWebRtc(rawSrc, {
+					token: getToken(),
+					mediaTicket: getHubState()?.mediaTicket || "",
+					maxBytes: 25165824,
+					connectTimeoutMs: fromErrorFallback ? 1800 : 1200
+				});
+				if (!p2pRes?.ok || !p2pRes.blob || !videoEl.isConnected) return false;
+				const blobUrl = URL.createObjectURL(p2pRes.blob);
+				p2pVideoBlobCache.set(cacheKey, blobUrl);
+				while (p2pVideoBlobCache.size > 12) {
+					const oldestKey = p2pVideoBlobCache.keys().next().value;
+					const oldUrl = p2pVideoBlobCache.get(oldestKey);
+					p2pVideoBlobCache.delete(oldestKey);
+					if (oldUrl) try {
+						URL.revokeObjectURL(oldUrl);
+					} catch {}
+				}
+				swapVideoElementToBlobUrl(videoEl, blobUrl);
+				return true;
+			} catch {
+				return false;
+			} finally {
+				delete videoEl.__dshP2pPromise;
+				if (videoEl.dataset) delete videoEl.dataset.dshP2pInflight;
+			}
+		})();
+		videoEl.__dshP2pPromise = runPromise;
+		return runPromise;
+	}
+	async function mountSmartVideoElement(videoEl) {
+		if (!videoEl || videoEl.dataset?.dshMounted === "1") return;
+		videoEl.dataset.dshMounted = "1";
+		const freshMt = getHubState()?.mediaTicket || "";
+		const hlsSrc = videoEl.dataset?.hlsSrc ? refreshMediaUrlAuth(videoEl.dataset.hlsSrc, freshMt) : "";
+		const rawFallback = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || "";
+		const fallbackSrc = rawFallback ? refreshMediaUrlAuth(rawFallback, freshMt) : "";
+		if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
+		if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
+		const videoBytes = Number(videoEl.dataset?.videoBytes || 0);
+		await attachSmartHlsPlayer(videoEl, {
+			hlsUrl: hlsSrc,
+			fallbackSrc
+		});
+		if (videoBytes > 0 && videoBytes <= 25165824 && fallbackSrc) maybeAccelerateVideoViaP2p(videoEl);
+	}
+	function onSmartVideoLoadedMeta(videoEl) {
+		if (!videoEl) return;
+		if (videoEl.videoWidth > 0) clearSmartVideoErrorBanner(videoEl);
+		if (videoEl.dataset?.dshFallbackTried === "1") return;
+		if (videoEl.videoWidth === 0 && Number(videoEl.duration) > 0) {
+			const nextSrc = buildTranscodeFallbackSrc(videoEl.getAttribute("src") || videoEl.currentSrc || "");
+			if (!nextSrc) return;
+			videoEl.dataset.dshFallbackTried = "1";
+			showToast("🔄 检测到特殊视频编码，已自动切换电脑端 H.264 兼容流…");
+			videoEl.src = nextSrc;
+			try {
+				videoEl.load();
+			} catch {}
+		}
+	}
+	async function onSmartVideoError(videoEl) {
+		if (!videoEl) return;
+		if (videoEl.error?.code === 1) return;
+		if (videoEl.__dshHlsInstance) return;
+		const currentSrc = videoEl.getAttribute("src") || videoEl.currentSrc || "";
+		if (!currentSrc || currentSrc.startsWith("blob:") || videoEl.dataset?.dshP2pUpgraded === "1") return;
+		if (currentSrc.includes("/fs/hls/") && videoEl.dataset?.fallbackSrc && videoEl.dataset?.dshHlsFailed !== "1") {
+			destroyHlsPlayer(videoEl);
+			delete videoEl.dataset.dshHlsActive;
+			videoEl.dataset.dshHlsFailed = "1";
+			videoEl.src = videoEl.dataset.fallbackSrc;
+			try {
+				videoEl.load();
+			} catch {}
+			return;
+		}
+		if (videoEl.dataset?.dshP2pFallbackTried !== "1" || videoEl.__dshP2pPromise) {
+			videoEl.dataset.dshP2pFallbackTried = "1";
+			if (await maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback: true }) || videoEl.dataset?.dshP2pUpgraded === "1") return;
+		}
+		const alreadyCompatOrDirect = videoEl.dataset?.dshUniversalDirect === "1" || currentSrc.includes("preview=1") || currentSrc.includes("transcode=1");
+		if (alreadyCompatOrDirect && videoEl.dataset?.dshNetRetryTried !== "1") {
+			const retrySrc = buildRetryFreshVideoSrc(currentSrc);
+			if (retrySrc) {
+				videoEl.dataset.dshNetRetryTried = "1";
+				videoEl.src = retrySrc;
+				try {
+					videoEl.load();
+				} catch {}
+				return;
+			}
+		}
+		if (!alreadyCompatOrDirect && videoEl.dataset?.dshFallbackTried !== "1") {
+			const nextSrc = buildTranscodeFallbackSrc(currentSrc);
+			if (nextSrc && nextSrc !== currentSrc) {
+				videoEl.dataset.dshFallbackTried = "1";
+				showToast("🔄 正在自动切换兼容转码流重试播放…");
+				videoEl.src = nextSrc;
+				try {
+					videoEl.load();
+				} catch {}
+				return;
+			}
+		}
+		if (videoEl.dataset?.dshP2pUpgraded === "1" || videoEl.dataset?.dshErrorBannerShown === "1") return;
+		videoEl.dataset.dshErrorBannerShown = "1";
+		const parent = videoEl.parentElement;
+		if (!parent || !documentRef) return;
+		let dlHref = "";
+		let dlName = "video.mp4";
+		try {
+			const u = new URL(currentSrc, locationRef ? locationRef.origin : "http://localhost");
+			if (u.pathname.includes("/fs/stream")) {
+				const base = (u.searchParams.get("path") || "").split("/").filter(Boolean).pop();
+				if (base) dlName = base;
+				u.searchParams.delete("transcode");
+				u.searchParams.delete("preview");
+				u.searchParams.delete("raw");
+				u.searchParams.delete("_r");
+				u.searchParams.set("download", "1");
+				const freshMt = getHubState()?.mediaTicket || "";
+				if (freshMt) u.searchParams.set("mt", freshMt);
+				dlHref = `${u.pathname}?${u.searchParams.toString()}`;
+			}
+		} catch {}
+		const tip = documentRef.createElement("div");
+		tip.dataset.dshErrorTip = "1";
+		tip.style.cssText = "font-size:12px;color:#fca5a5;text-align:center;padding:6px 10px;line-height:1.5;";
+		tip.textContent = "⚠️ 当前网络波动未能完成在线加载，可点下方高速分片下载到本地观看";
+		parent.appendChild(tip);
+		if (dlHref && !parent.querySelector("[data-dsh-fallback-dl]")) {
+			const btn = documentRef.createElement("button");
+			btn.type = "button";
+			btn.className = "media-toolbar-pill";
+			btn.dataset.dshFallbackDl = "1";
+			btn.textContent = "⬇️ 保存原视频到本地播放";
+			btn.onclick = (ev) => {
+				ev.stopPropagation();
+				downloadPreviewMedia(dlHref, dlName, btn);
+			};
+			parent.appendChild(btn);
+		}
+	}
+	function switchVideoTranscodeMode(hostId, inDrawer = false) {
+		const preview = getPinnedPreviewTarget(hostId, inDrawer);
+		if (!preview) return;
+		if (preview?.hlsAvailable !== false) {
+			preview._rawVideo = !preview._rawVideo;
+			preview._transcodeVideo = false;
+			showToast(preview._rawVideo ? "🎞️ 已切换为无损原画 HLS 切片流" : "⚡ 已切回自适应抗弱网 HLS 秒播流");
+		} else {
+			preview._rawVideo = false;
+			preview._transcodeVideo = !preview._transcodeVideo;
+			showToast(preview._transcodeVideo ? "🔄 正在用电脑端 H.264 兼容转码流加载…" : "✨ 已切回智能秒播模式");
+		}
+		renderAll();
+		renderFilePanes();
+	}
+	return {
+		describeVideoPreviewStatus,
+		buildTranscodeFallbackSrc,
+		buildRetryFreshVideoSrc,
+		clearSmartVideoErrorBanner,
+		mountSmartVideoElement,
+		maybeAccelerateVideoViaP2p,
+		swapVideoElementToBlobUrl,
+		onSmartVideoLoadedMeta,
+		onSmartVideoError,
+		switchVideoTranscodeMode
+	};
+}
+// hub/web/src/media/html-sandbox-controller.js
+function createHtmlSandboxController(deps = {}) {
+	const { getHubState = () => ({}), getLangPref = () => "zh", getActiveSessionId = () => "", getFileProjectCwd = () => "", findSessionGlobal = () => null, getPinnedPreviewTarget = () => null, ensureHtmlPreviewFullLoaded = async () => {}, trackOverlay = () => {}, dismissOverlay = () => {}, showToast = () => {}, renderAll = () => {}, renderFilePanes = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, locationRef = typeof location !== "undefined" ? location : null } = deps;
+	let activeHtmlOverlay = null;
+	function toggleMdPreviewMode() {
+		if (windowRef) windowRef.__dshRawMdPreview = !windowRef.__dshRawMdPreview;
+		renderAll();
+		renderFilePanes();
+	}
+	function toggleHtmlPreviewMode() {
+		if (windowRef) windowRef.__dshRawHtmlPreview = !windowRef.__dshRawHtmlPreview;
+		renderAll();
+		renderFilePanes();
+	}
+	function rawCloseFullscreenHtmlPreview() {
+		activeHtmlOverlay = null;
+		const overlay = documentRef?.getElementById?.("htmlPreviewOverlay");
+		const body = documentRef?.getElementById?.("htmlPreviewOverlayBody");
+		if (body) body.innerHTML = "";
+		if (overlay) overlay.style.display = "none";
+	}
+	function renderFullscreenHtmlOverlay() {
+		const overlay = documentRef?.getElementById?.("htmlPreviewOverlay");
+		const body = documentRef?.getElementById?.("htmlPreviewOverlayBody");
+		const titleEl = documentRef?.getElementById?.("htmlPreviewOverlayTitle");
+		const modeBtn = documentRef?.getElementById?.("htmlPreviewModeBtn");
+		if (!overlay || !body || !activeHtmlOverlay) return;
+		if (titleEl) titleEl.textContent = `🌐 ${activeHtmlOverlay.title || "HTML 交互预览"}`;
+		if (modeBtn) modeBtn.textContent = activeHtmlOverlay.showSource ? "🌐 预览" : "</> 源码";
+		if (activeHtmlOverlay.showSource) {
+			const numbered = String(activeHtmlOverlay.rawHtml || "").split("\n").map((line, idx) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:32px;text-align:right;flex-shrink:0;">${idx + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
+			body.style.background = "#0f172a";
+			body.innerHTML = `<div style="padding:14px 12px;color:#f8fafc;min-height:100%;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">${numbered}</div>`;
+		} else {
+			const srcdocAttr = escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(activeHtmlOverlay.rawHtml || "", {
+				hostId: activeHtmlOverlay.isInlineSnippet ? "" : activeHtmlOverlay.hostId || "",
+				relPath: activeHtmlOverlay.relPath || "",
+				cwd: activeHtmlOverlay.cwd || "",
+				agentId: activeHtmlOverlay.agentId || "",
+				mediaTicket: activeHtmlOverlay.isInlineSnippet ? "" : getHubState()?.mediaTicket || "",
+				origin: locationRef ? locationRef.origin : ""
+			}));
+			body.style.background = "#ffffff";
+			body.innerHTML = `<iframe title="${esc$1(activeHtmlOverlay.title || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${srcdocAttr}" style="width:100%;height:100%;min-height:100%;border:none;background:#ffffff;display:block;"></iframe>`;
+		}
+		overlay.style.display = "flex";
+		applyLangToDom(overlay, getLangPref());
+	}
+	function openFullscreenHtmlOverlay(opts) {
+		activeHtmlOverlay = {
+			title: opts?.title || "HTML 交互预览",
+			rawHtml: String(opts?.rawHtml || ""),
+			hostId: opts?.hostId || "",
+			relPath: opts?.relPath || "",
+			cwd: opts?.cwd || "",
+			agentId: opts?.agentId || "",
+			isInlineSnippet: Boolean(opts?.isInlineSnippet),
+			showSource: false
+		};
+		renderFullscreenHtmlOverlay();
+		trackOverlay("htmlPreviewOverlay", rawCloseFullscreenHtmlPreview);
+	}
+	function openInlineHtmlPreview(btnEl) {
+		const preEl = btnEl?.closest?.(".code-card")?.querySelector?.("pre");
+		const rawHtml = preEl ? preEl.textContent || "" : "";
+		if (!rawHtml.trim()) {
+			showToast("⚠️ 未提取到 HTML 代码内容");
+			return;
+		}
+		const found = findSessionGlobal(getActiveSessionId());
+		openFullscreenHtmlOverlay({
+			title: "对话内 HTML 交互预览",
+			rawHtml,
+			hostId: "",
+			relPath: "inline.html",
+			cwd: found?.session?.cwd || getFileProjectCwd() || "",
+			agentId: found?.session?.id || "",
+			isInlineSnippet: true
+		});
+	}
+	async function openFullscreenHtmlFromPreview(hostId, inDrawer = false) {
+		const preview = getPinnedPreviewTarget(hostId, inDrawer);
+		if (!preview) return;
+		await ensureHtmlPreviewFullLoaded(hostId, preview);
+		const found = findSessionGlobal(getActiveSessionId());
+		openFullscreenHtmlOverlay({
+			title: preview.name || preview.relPath || "HTML 交互预览",
+			rawHtml: preview.content || "",
+			hostId,
+			relPath: preview.relPath || preview.name || "",
+			cwd: getFileProjectCwd() || found?.session?.cwd || "",
+			agentId: preview.agentId || found?.session?.id || ""
+		});
+	}
+	function closeFullscreenHtmlPreview() {
+		dismissOverlay("htmlPreviewOverlay", rawCloseFullscreenHtmlPreview);
+	}
+	function toggleFullscreenHtmlSource() {
+		if (!activeHtmlOverlay) return;
+		activeHtmlOverlay.showSource = !activeHtmlOverlay.showSource;
+		renderFullscreenHtmlOverlay();
+	}
+	function reloadFullscreenHtmlPreview() {
+		if (!activeHtmlOverlay) return;
+		activeHtmlOverlay.showSource = false;
+		renderFullscreenHtmlOverlay();
+		showToast("🔄 已重新加载 HTML 页面");
+	}
+	return {
+		getActiveHtmlOverlay: () => activeHtmlOverlay,
+		toggleMdPreviewMode,
+		toggleHtmlPreviewMode,
+		rawCloseFullscreenHtmlPreview,
+		renderFullscreenHtmlOverlay,
+		openFullscreenHtmlOverlay,
+		openInlineHtmlPreview,
+		openFullscreenHtmlFromPreview,
+		closeFullscreenHtmlPreview,
+		toggleFullscreenHtmlSource,
+		reloadFullscreenHtmlPreview
+	};
+}
+// hub/web/src/utils/fileExport.ts
+var MARKDOWN_FILE_EXT_RE = /\.(md|markdown|mdx)$/i;
+function isMarkdownFileName(nameOrPath) {
+	return MARKDOWN_FILE_EXT_RE.test(String(nameOrPath || "").trim());
+}
+var EXPORT_MIME_MAP = {
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+	".gif": "image/gif",
+	".svg": "image/svg+xml",
+	".bmp": "image/bmp",
+	".ico": "image/x-icon",
+	".avif": "image/avif",
+	".heic": "image/heic",
+	".heif": "image/heif",
+	".mp4": "video/mp4",
+	".m4v": "video/mp4",
+	".mov": "video/quicktime",
+	".webm": "video/webm",
+	".ogv": "video/ogg",
+	".mkv": "video/x-matroska",
+	".avi": "video/x-msvideo",
+	".mp3": "audio/mpeg",
+	".wav": "audio/wav",
+	".m4a": "audio/mp4",
+	".ogg": "audio/ogg",
+	".flac": "audio/flac",
+	".aac": "audio/aac",
+	".md": "text/markdown",
+	".markdown": "text/markdown",
+	".mdx": "text/markdown",
+	".txt": "text/plain",
+	".log": "text/plain",
+	".html": "text/html",
+	".htm": "text/html",
+	".xhtml": "application/xhtml+xml",
+	".css": "text/css",
+	".csv": "text/csv",
+	".tsv": "text/tab-separated-values",
+	".json": "application/json",
+	".jsonl": "application/json",
+	".xml": "application/xml",
+	".yaml": "text/yaml",
+	".yml": "text/yaml",
+	".js": "text/javascript",
+	".mjs": "text/javascript",
+	".cjs": "text/javascript",
+	".ts": "text/plain",
+	".tsx": "text/plain",
+	".jsx": "text/plain",
+	".py": "text/plain",
+	".go": "text/plain",
+	".rs": "text/plain",
+	".java": "text/plain",
+	".kt": "text/plain",
+	".swift": "text/plain",
+	".c": "text/plain",
+	".h": "text/plain",
+	".cpp": "text/plain",
+	".hpp": "text/plain",
+	".sh": "text/plain",
+	".bash": "text/plain",
+	".zsh": "text/plain",
+	".sql": "text/plain",
+	".toml": "text/plain",
+	".ini": "text/plain",
+	".env": "text/plain",
+	".conf": "text/plain",
+	".pdf": "application/pdf",
+	".zip": "application/zip",
+	".gz": "application/gzip",
+	".tar": "application/x-tar",
+	".doc": "application/msword",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xls": "application/vnd.ms-excel",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".ppt": "application/vnd.ms-powerpoint",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+};
+function guessExportMimeByName(nameOrPath) {
+	const clean = String(nameOrPath || "").trim().split("?")[0].split("#")[0];
+	const base = clean.split("/").filter(Boolean).pop() || clean;
+	const dotIdx = base.lastIndexOf(".");
+	if (dotIdx <= 0) return "application/octet-stream";
+	return EXPORT_MIME_MAP[base.slice(dotIdx).toLowerCase()] || "application/octet-stream";
+}
+function isTextLikeMime(mimeType) {
+	const clean = String(mimeType || "").split(";")[0].trim().toLowerCase();
+	return clean.startsWith("text/") || clean === "application/json" || clean === "application/xml" || clean === "application/xhtml+xml" || clean === "application/javascript";
+}
+function buildExportHtmlFileName(fileName) {
+	const safeBase = String(fileName || "document.md").split("/").filter(Boolean).pop() || "document.md";
+	if (MARKDOWN_FILE_EXT_RE.test(safeBase)) return safeBase.replace(MARKDOWN_FILE_EXT_RE, ".html");
+	return `${safeBase}.html`;
+}
+function describeFileKindLabel(fileName, kind) {
+	const base = String(fileName || "").trim().toLowerCase();
+	if (isMarkdownFileName(base)) return "Markdown 文档";
+	if (/\.(html?|xhtml)$/.test(base)) return "HTML 网页";
+	if (/\.(json|jsonl)$/.test(base)) return "JSON 数据";
+	if (/\.(csv|tsv)$/.test(base)) return "表格数据";
+	if (/\.(ya?ml|toml|ini|env|conf)$/.test(base)) return "配置文件";
+	if (/\.(txt|log)$/.test(base)) return "纯文本文档";
+	if (/\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|c|h|cpp|hpp|sh|bash|zsh|sql|css)$/.test(base)) return "源码文件";
+	if (kind === "image") return "图片文件";
+	if (kind === "video") return "视频文件";
+	if (kind === "binary") return "二进制文件";
+	return "文本文件";
+}
+function stripInlineMarkdown(line) {
+	let out = String(line || "");
+	out = out.replace(/<plugin-card\b[^>]*>[\s\S]*?<\/plugin-card>/gi, "");
+	out = out.replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt) => alt ? String(alt).trim() : "");
+	out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, rawLabel, rawHref) => {
+		const label = String(rawLabel || "").trim();
+		const href = String(rawHref || "").trim();
+		if (/^https?:\/\//i.test(href)) return !label || label === href ? href : `${label} (${href})`;
+		return label;
+	});
+	out = out.replace(/`([^`\n]+)`/g, "$1");
+	out = out.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+	out = out.replace(/__([^_\n]+)__/g, "$1");
+	out = out.replace(/~~([^~\n]+)~~/g, "$1");
+	out = out.replace(/(^|[\s(（【「『])\*([^*\n]+)\*(?=$|[\s.,!?;:）)】」』，。！？；：])/g, "$1$2");
+	out = out.replace(/(^|[\s(（【「『])_([^_\n]+)_(?=$|[\s.,!?;:）)】」』，。！？；：])/g, "$1$2");
+	out = out.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, "$1");
+	return out;
+}
+/**
+* Convert Markdown to clean, paste-ready plain text for WeChat / Notes / social posts.
+*/
+function stripMarkdownToPlainText(markdown) {
+	const normalized = String(markdown || "").replace(/\r\n?/g, "\n");
+	if (!normalized.trim()) return "";
+	const lines = normalized.split("\n");
+	const out = [];
+	let inCodeBlock = false;
+	for (let i = 0; i < lines.length; i += 1) {
+		const rawLine = lines[i];
+		const trimmed = rawLine.trim();
+		if (/^```/.test(trimmed) || /^~~~/.test(trimmed)) {
+			inCodeBlock = !inCodeBlock;
+			if (!inCodeBlock && out.length > 0 && out[out.length - 1] !== "") out.push("");
+			continue;
+		}
+		if (inCodeBlock) {
+			out.push(rawLine);
+			continue;
+		}
+		if (/^([-*_])(\s*\1){2,}$/.test(trimmed)) {
+			if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+			continue;
+		}
+		if (/^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed)) continue;
+		if (/^\|.*\|$/.test(trimmed)) {
+			const cells = trimmed.slice(1, -1).split("|").map((c) => stripInlineMarkdown(c.trim()));
+			out.push(cells.join(" | "));
+			continue;
+		}
+		const headingMatch = /^#{1,6}\s+(.*)$/.exec(trimmed);
+		if (headingMatch) {
+			const headingText = stripInlineMarkdown(headingMatch[1].replace(/\s+#+$/, "").trim());
+			if (headingText) {
+				if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+				out.push(headingText);
+			}
+			continue;
+		}
+		const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
+		if (quoteMatch) {
+			const inner = quoteMatch[1].replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, "");
+			out.push(stripInlineMarkdown(inner));
+			continue;
+		}
+		const taskMatch = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(rawLine);
+		if (taskMatch) {
+			const prefix = taskMatch[2].toLowerCase() === "x" ? "☑ " : "☐ ";
+			out.push(`${taskMatch[1]}${prefix}${stripInlineMarkdown(taskMatch[3])}`);
+			continue;
+		}
+		const bulletMatch = /^(\s*)[-*+]\s+(.*)$/.exec(rawLine);
+		if (bulletMatch) {
+			out.push(`${bulletMatch[1]}• ${stripInlineMarkdown(bulletMatch[2])}`);
+			continue;
+		}
+		const orderedMatch = /^(\s*)(\d+[.)])\s+(.*)$/.exec(rawLine);
+		if (orderedMatch) {
+			out.push(`${orderedMatch[1]}${orderedMatch[2]} ${stripInlineMarkdown(orderedMatch[3])}`);
+			continue;
+		}
+		out.push(stripInlineMarkdown(rawLine));
+	}
+	return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+function isSafeExportUrl(rawUrl) {
+	const clean = String(rawUrl || "").replace(/[\u0000-\u0020]+/g, "").trim();
+	if (!clean) return false;
+	if (clean.startsWith("#")) return true;
+	if (/^(?:https?:|mailto:)/i.test(clean)) return true;
+	if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[a-z0-9+/=]+$/i.test(clean)) return true;
+	return false;
+}
+/**
+* Strip PocketAgents-specific interactive inline handlers and active content so exported
+* standalone HTML opens safely offline in Safari, Chrome, and WeChat with zero script execution.
+*/
+function sanitizeExportedBodyHtml(renderedHtml) {
+	const input = String(renderedHtml || "");
+	if (typeof DOMParser === "function") try {
+		const doc = new DOMParser().parseFromString(`<!doctype html><html><body>${input}</body></html>`, "text/html");
+		doc.body.querySelectorAll("script, iframe, object, embed, applet, frame, frameset, form, input, textarea, select, base, meta, link, style, template, button.md-code-copy, button.code-copy-btn, button.html-preview-btn").forEach((el) => el.remove());
+		doc.body.querySelectorAll("*").forEach((el) => {
+			for (const attr of Array.from(el.attributes)) {
+				const name = attr.name.toLowerCase();
+				if (name.startsWith("on") || name === "srcdoc" || name === "formaction") {
+					el.removeAttribute(attr.name);
+					continue;
+				}
+				if (name === "href" || name === "src" || name === "xlink:href" || name === "action") {
+					if (!isSafeExportUrl(attr.value)) {
+						if (name === "href") el.setAttribute("href", "#");
+						else el.removeAttribute(attr.name);
+					}
+				}
+			}
+		});
+		return doc.body.innerHTML;
+	} catch {}
+	let html = input;
+	for (let pass = 0; pass < 3; pass += 1) {
+		const prev = html;
+		html = html.replace(/<(script|iframe|object|embed|applet|base|meta|link|style|form|template)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+		html = html.replace(/<(script|iframe|object|embed|applet|base|meta|link|input)\b[^>]*\/?>/gi, "");
+		html = html.replace(/<button\b[^>]*class="[^"]*\b(?:md-code-copy|code-copy-btn|html-preview-btn)\b[^"]*"[^>]*>[\s\S]*?<\/button>/gi, "");
+		html = html.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+		html = html.replace(/\s+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+		html = html.replace(/\b(href|src|xlink:href)\s*=\s*(["'])\s*(?:javascript|vbscript|data:text\/html)[^"']*\2/gi, "$1=\"#\"");
+		if (html === prev) break;
+	}
+	return html;
+}
+function buildStandaloneMarkdownHtml({ title = "Document", renderedBodyHtml = "", sourcePath = "", exportedAt = "" }) {
+	const safeTitle = esc$1(String(title || "Document"));
+	const safePath = esc$1(String(sourcePath || ""));
+	const safeDate = esc$1(String(exportedAt || (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", {
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false
+	})));
+	const cleanBody = sanitizeExportedBodyHtml(renderedBodyHtml);
+	return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; media-src https: data:; font-src data:;" />
+  <title>${safeTitle}</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #ffffff;
+      --page-bg: #f8fafc;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --code-bg: #f1f5f9;
+      --pre-bg: #0f172a;
+      --pre-text: #f8fafc;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--page-bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      font-size: 15px;
+      line-height: 1.75;
+      -webkit-font-smoothing: antialiased;
+    }
+    .doc-shell {
+      max-width: 780px;
+      margin: 20px auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 32px 36px;
+      box-shadow: 0 6px 24px rgba(15, 23, 42, 0.05);
+    }
+    .doc-meta-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px 12px;
+      padding-bottom: 14px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .doc-meta-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+      word-break: break-all;
+    }
+    .doc-meta-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .md-article h1, .md-article h2, .md-article h3, .md-article h4 {
+      color: var(--text);
+      line-height: 1.38;
+      margin: 1.35em 0 0.6em;
+      font-weight: 700;
+    }
+    .md-article h1:first-child, .md-article h2:first-child { margin-top: 0; }
+    .md-article h1 { font-size: 1.55em; }
+    .md-article h2 { font-size: 1.28em; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+    .md-article h3 { font-size: 1.12em; }
+    .md-article p { margin: 0.7em 0; word-break: break-word; }
+    .md-article ul, .md-article ol { margin: 0.65em 0; padding-left: 1.5em; }
+    .md-article li { margin: 0.3em 0; }
+    .md-article blockquote, .md-article .md-quote {
+      margin: 0.9em 0;
+      padding: 12px 15px;
+      border-left: 3.5px solid var(--accent);
+      background: #f1f5f9;
+      border-radius: 0 10px 10px 0;
+      color: #1e293b;
+    }
+    .md-article code, .md-article .md-inline-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--code-bg);
+      color: #0f172a;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid #e2e8f0;
+    }
+    .md-article pre, .md-article .md-code-block {
+      background: var(--pre-bg);
+      color: var(--pre-text);
+      border-radius: 10px;
+      overflow-x: auto;
+      margin: 1em 0;
+    }
+    .md-article .md-code-head {
+      display: flex;
+      justify-content: space-between;
+      padding: 6px 12px;
+      font-size: 11.5px;
+      color: #94a3b8;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .md-article pre {
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .md-article .md-code-block pre { margin: 0; border-radius: 0; }
+    .md-article pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      border: none;
+      font-size: inherit;
+    }
+    .md-article table, .md-article .md-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1em 0;
+      font-size: 13.5px;
+    }
+    .md-article .md-table-wrap { overflow-x: auto; margin: 1em 0; }
+    .md-article .md-table-wrap table { margin: 0; }
+    .md-article th, .md-article td {
+      border: 1px solid var(--border);
+      padding: 8px 11px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .md-article th {
+      background: #f8fafc;
+      font-weight: 700;
+    }
+    .md-article a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .md-article a:hover { text-decoration: underline; }
+    .md-article .md-file-chip,
+    .md-article .md-plugin-chip,
+    .md-article .md-sidecar-chip,
+    .md-article .md-conv-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 8px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #1d4ed8;
+      font-size: 0.9em;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      vertical-align: baseline;
+    }
+    .md-article hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 1.5em 0;
+    }
+    .md-article img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 8px;
+    }
+    @media (max-width: 640px) {
+      body { background: var(--bg); }
+      .doc-shell {
+        margin: 0;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+        padding: 18px 16px 28px;
+      }
+    }
+    @media print {
+      @page { margin: 15mm; }
+      body { background: #ffffff; font-size: 11pt; }
+      .doc-shell {
+        margin: 0;
+        max-width: none;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+        padding: 0;
+      }
+      .md-article h1, .md-article h2, .md-article h3 { break-after: avoid; }
+      .md-article blockquote, .md-article .md-quote, .md-article pre, .md-article .md-code-block, .md-article tr {
+        break-inside: avoid;
+      }
+      .md-article pre, .md-article .md-code-block {
+        background: #f8fafc;
+        color: #0f172a;
+        border: 1px solid #cbd5e1;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="doc-shell">
+    <header class="doc-meta-header">
+      <span class="doc-meta-title">📄 ${safeTitle}</span>
+      <span class="doc-meta-sub">${safePath && safePath !== title ? `${safePath} · ` : ""}导出时间 ${safeDate}</span>
+    </header>
+    <article class="md-article">
+      ${cleanBody}
+    </article>
+  </main>
+</body>
+</html>`;
+}
+// hub/web/src/media/file-export-controller.js
+var EXPORT_TRAY_ICON_SVG = "<svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M8 2.2v7.6M5 7l3 3 3-3M2.8 11.4v1.4A1.2 1.2 0 0 0 4 14h8a1.2 1.2 0 0 0 1.2-1.2v-1.4\"/></svg>";
+function hasCompleteMemoryText(preview) {
+	return Boolean(preview && typeof preview.content === "string" && !preview.truncated && preview.content !== "正在按需加载大文本预览…");
+}
+function createFileExportController(deps = {}) {
+	const { isDemoMode = false, getHubState = () => ({}), getToken = () => "", getActiveSessionId = () => "", getFileProjectCwd = () => "", findSessionGlobal = () => null, getPinnedPreviewTarget = () => null, getActiveHtmlOverlay = () => null, openSheet = () => {}, closeSheet = () => {}, copyText = async () => false, showToast = () => {}, fetchImpl = (...args) => globalThis.fetch(...args), documentRef = typeof document !== "undefined" ? document : null, navigatorRef = typeof navigator !== "undefined" ? navigator : null, locationRef = typeof location !== "undefined" ? location : null } = deps;
+	let activeFileExportCtx = null;
+	function resolvePreviewDownloadUrl(hostId, preview, mt = "", fallbackCwd = "", fallbackAgentId = "") {
+		if (!preview) return "";
+		if (preview.streamUrl) return appendMediaAuth(`${preview.streamUrl}${preview.streamUrl.includes("?") ? "&" : "?"}download=1`, mt);
+		if (!isDemoMode && hostId && preview.relPath) return buildFastStreamUrl(hostId, preview.relPath, {
+			cwd: preview._retryContext?.cwd || fallbackCwd || getFileProjectCwd() || "",
+			agentId: preview.agentId || preview._retryContext?.agentId || fallbackAgentId || "",
+			download: true,
+			mediaTicket: mt
+		});
+		return "";
+	}
+	function buildHeaderExportBtnHtml(hostId, preview, kind, dlUrl, mt, inDrawer) {
+		if (!preview || kind === "error" || kind === "none") return "";
+		if (kind === "text") {
+			const label = inDrawer ? "" : "<span>导出/保存</span>";
+			const titleText = isMarkdownFileName(preview.name || preview.relPath || "") ? "导出、分享或复制 Markdown 文档" : "保存、分享或复制文件";
+			return `<button type="button" class="icon-pill-btn file-export-trigger-btn${inDrawer ? " is-compact-icon" : ""}" title="${esc$1(titleText)}" aria-label="${esc$1(titleText)}" onclick="openFileExportSheet('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">${EXPORT_TRAY_ICON_SVG}${label}</button>`;
+		}
+		const effectiveDl = dlUrl || (kind === "image" ? imagePreviewSrc(preview, mt) : "");
+		if (!effectiveDl) return "";
+		const label = inDrawer ? "" : "<span>保存</span>";
+		return `<button type="button" class="icon-pill-btn file-export-trigger-btn${inDrawer ? " is-compact-icon" : ""}" title="保存或分享原文件" aria-label="保存或分享原文件" onclick="downloadPreviewMedia('${escJsStr$1(effectiveDl)}', '${escJsStr$1(preview.name || "download")}', this)">${EXPORT_TRAY_ICON_SVG}${label}</button>`;
+	}
+	function setExportBtnBusy(btnEl, busyText) {
+		if (!btnEl) return;
+		if (btnEl.__origHtml === void 0) btnEl.__origHtml = btnEl.innerHTML;
+		btnEl.dataset.downloading = "1";
+		btnEl.disabled = true;
+		if (btnEl.classList.contains("file-export-action-btn")) {
+			const titleEl = btnEl.querySelector(".file-export-action-title");
+			if (titleEl) {
+				if (titleEl.__origTitle === void 0) titleEl.__origTitle = titleEl.textContent || "";
+				titleEl.textContent = busyText;
+			}
+			return;
+		}
+		if (btnEl.classList.contains("is-compact-icon")) {
+			btnEl.textContent = "⏳";
+			return;
+		}
+		btnEl.textContent = busyText;
+	}
+	function restoreExportBtn(btnEl) {
+		if (!btnEl) return;
+		btnEl.dataset.downloading = "0";
+		btnEl.disabled = false;
+		if (btnEl.classList.contains("file-export-action-btn")) {
+			const titleEl = btnEl.querySelector(".file-export-action-title");
+			if (titleEl && titleEl.__origTitle !== void 0) titleEl.textContent = titleEl.__origTitle;
+			return;
+		}
+		if (btnEl.__origHtml !== void 0) btnEl.innerHTML = btnEl.__origHtml;
+	}
+	function markExportBtnReadyForSecondTap(btnEl, readyFile) {
+		if (!btnEl) return;
+		btnEl.__readyShareFile = readyFile;
+		btnEl.dataset.downloading = "0";
+		btnEl.disabled = false;
+		if (btnEl.classList.contains("file-export-action-btn")) {
+			const titleEl = btnEl.querySelector(".file-export-action-title");
+			if (titleEl) {
+				if (titleEl.__origTitle === void 0) titleEl.__origTitle = titleEl.textContent || "";
+				titleEl.textContent = "📲 已就绪 · 再点存入文件/分享";
+			}
+			return;
+		}
+		btnEl.textContent = btnEl.classList.contains("is-compact-icon") ? "📲" : "📲 已缓存 · 再点存入相册/文件";
+	}
+	async function tryInvokeCachedShareFile(btnEl, safeName) {
+		if (!btnEl?.__readyShareFile || !navigatorRef || typeof navigatorRef.share !== "function") return false;
+		const cachedFile = btnEl.__readyShareFile;
+		try {
+			await navigatorRef.share({
+				files: [cachedFile],
+				title: safeName
+			});
+			delete btnEl.__readyShareFile;
+			restoreExportBtn(btnEl);
+			return true;
+		} catch (err) {
+			if (err?.name === "AbortError") return true;
+			return false;
+		}
+	}
+	async function shareOrSaveBlob(blob, fileName = "download", { mimeType = "", btnEl = null, successToast = "" } = {}) {
+		if (!blob) return false;
+		const safeName = String(fileName || "download").split("/").filter(Boolean).pop() || "download";
+		const rawMime = String(mimeType || blob.type || guessExportMimeByName(safeName)).split(";")[0].trim() || "application/octet-stream";
+		const finalMime = rawMime === "application/octet-stream" ? guessExportMimeByName(safeName) : rawMime;
+		const typedBlob = blob.type === finalMime ? blob : new Blob([blob], { type: finalMime });
+		const ua = navigatorRef ? navigatorRef.userAgent || "" : "";
+		if ((isIosDevice() || isStandaloneApp() || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) && typeof File === "function" && navigatorRef && typeof navigatorRef.canShare === "function" && typeof navigatorRef.share === "function") {
+			let shareFile = new File([typedBlob], safeName, { type: finalMime });
+			let canShareFile = false;
+			try {
+				canShareFile = navigatorRef.canShare({ files: [shareFile] });
+			} catch {
+				canShareFile = false;
+			}
+			if (!canShareFile && finalMime !== "text/plain" && isTextLikeMime(finalMime)) {
+				const plainFile = new File([typedBlob], safeName, { type: "text/plain" });
+				try {
+					if (navigatorRef.canShare({ files: [plainFile] })) {
+						shareFile = plainFile;
+						canShareFile = true;
+					}
+				} catch {}
+			}
+			if (canShareFile) try {
+				await navigatorRef.share({
+					files: [shareFile],
+					title: safeName
+				});
+				restoreExportBtn(btnEl);
+				return true;
+			} catch (shareErr) {
+				if (shareErr?.name === "AbortError") {
+					restoreExportBtn(btnEl);
+					return true;
+				}
+				if (shareErr?.name === "NotAllowedError" && btnEl) {
+					markExportBtnReadyForSecondTap(btnEl, shareFile);
+					showToast("📲 文件已拉取完成，再点一次按钮即可存入相册或文件");
+					return false;
+				}
+			}
+		}
+		if (/MicroMessenger/i.test(ua)) {
+			showToast("💡 微信内置浏览器限制直接存盘，可点右上角 ⋯ 在系统浏览器打开保存");
+			return false;
+		}
+		if (!documentRef) return false;
+		const blobUrl = URL.createObjectURL(typedBlob);
+		const anchor = documentRef.createElement("a");
+		anchor.href = blobUrl;
+		anchor.download = safeName;
+		anchor.rel = "noopener";
+		anchor.style.display = "none";
+		documentRef.body.appendChild(anchor);
+		anchor.click();
+		anchor.remove();
+		setTimeout(() => URL.revokeObjectURL(blobUrl), 6e4);
+		showToast(successToast || `✅ 已开始保存 ${safeName}`);
+		return true;
+	}
+	async function downloadPreviewMedia(dlUrl, fileName = "download", btnEl = null) {
+		if (!dlUrl) return;
+		const safeName = String(fileName || "download").split("/").filter(Boolean).pop() || "download";
+		if (await tryInvokeCachedShareFile(btnEl, safeName)) return;
+		if (btnEl?.dataset?.downloading === "1") return;
+		setExportBtnBusy(btnEl, "⏳ 准备中…");
+		let wakeLockSentinel = null;
+		try {
+			if (navigatorRef && navigatorRef.wakeLock?.request) wakeLockSentinel = await navigatorRef.wakeLock.request("screen").catch(() => null);
+		} catch {}
+		const updateProgressText = (text) => {
+			if (!btnEl) return;
+			if (btnEl.classList.contains("file-export-action-btn")) {
+				const titleEl = btnEl.querySelector(".file-export-action-title");
+				if (titleEl) titleEl.textContent = text;
+				return;
+			}
+			if (!btnEl.classList.contains("is-compact-icon")) btnEl.textContent = text;
+		};
+		try {
+			const token = getToken();
+			const freshMt = getHubState()?.mediaTicket || "";
+			let effectiveDlUrl = String(dlUrl || "");
+			const isDataUrl = effectiveDlUrl.startsWith("data:");
+			if (!isDataUrl && freshMt && effectiveDlUrl.includes("/fs/stream")) try {
+				const u = new URL(effectiveDlUrl, locationRef ? locationRef.origin : "http://localhost");
+				u.searchParams.set("mt", freshMt);
+				effectiveDlUrl = `${u.pathname}?${u.searchParams.toString()}`;
+			} catch {}
+			let blob = null;
+			let mimeType = guessExportMimeByName(safeName);
+			const streamDesc = !isDataUrl ? parseStreamUrlDescriptor(effectiveDlUrl) : null;
+			if (streamDesc) {
+				const p2pOut = await fetchMediaViaWebRtc(effectiveDlUrl, {
+					token,
+					mediaTicket: freshMt || streamDesc.mt,
+					download: true,
+					fastPreview: false,
+					raw: true,
+					transcode: false,
+					connectTimeoutMs: 1500,
+					onProgress: ({ received, totalBytes }) => {
+						if (totalBytes > 0) {
+							const pct = Math.min(99, Math.round(received / totalBytes * 100));
+							updateProgressText(`⚡ 直连拉取 ${pct}%…`);
+						} else if (received > 0) updateProgressText(`⚡ 已直连拉取 ${formatBytes(received)}…`);
+					}
+				});
+				if (p2pOut?.ok && p2pOut.blob) {
+					blob = p2pOut.blob;
+					const p2pMime = (p2pOut.mime || "").split(";")[0].trim();
+					if (p2pMime && p2pMime !== "application/octet-stream") mimeType = p2pMime;
+				}
+			}
+			if (!blob) {
+				const baseAuthHeaders = token ? { authorization: `Bearer ${token}` } : {};
+				const DOWNLOAD_SLICE_BYTES = 2097152;
+				const parseContentRangeInfo = (headerVal) => {
+					const m = /bytes\s+(\d+)-(\d+)\/(\d+)/i.exec(String(headerVal || "").trim());
+					if (!m) return null;
+					return {
+						start: Number(m[1]),
+						end: Number(m[2]),
+						total: Number(m[3])
+					};
+				};
+				const updateBtnProgress = (received, totalBytes) => {
+					if (totalBytes > 0) {
+						const pct = Math.min(99, Math.round(received / totalBytes * 100));
+						updateProgressText(`⏳ 拉取中 ${pct}%…`);
+					} else updateProgressText(`⏳ 已拉取 ${formatBytes(received)}…`);
+				};
+				const fetchSliceBytesWithRetry = async (extraHeaders = {}, onDelta = null) => {
+					let lastErr = null;
+					for (let attempt = 0; attempt < 3; attempt += 1) {
+						let attemptAdded = 0;
+						try {
+							const resp = isDataUrl ? await fetchImpl(effectiveDlUrl) : await fetchImpl(effectiveDlUrl, { headers: {
+								...baseAuthHeaders,
+								...extraHeaders
+							} });
+							if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+							const chunks = [];
+							if (resp.body && typeof resp.body.getReader === "function") {
+								const reader = resp.body.getReader();
+								while (true) {
+									const { done, value } = await reader.read();
+									if (done) break;
+									if (value) {
+										chunks.push(value);
+										attemptAdded += value.byteLength;
+										onDelta?.(value.byteLength);
+									}
+								}
+							} else {
+								const u8 = new Uint8Array(await resp.arrayBuffer());
+								chunks.push(u8);
+								attemptAdded += u8.byteLength;
+								onDelta?.(u8.byteLength);
+							}
+							return {
+								resp,
+								chunks
+							};
+						} catch (err) {
+							if (attemptAdded > 0) onDelta?.(-attemptAdded);
+							lastErr = err;
+							if (attempt < 2) await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+						}
+					}
+					throw lastErr || /* @__PURE__ */ new Error("分片拉取失败");
+				};
+				let receivedBytes = 0;
+				let knownTotalBytes = 0;
+				const firstSlice = await fetchSliceBytesWithRetry(!isDataUrl && streamDesc ? { Range: `bytes=0-2097151` } : {}, (delta) => {
+					receivedBytes = Math.max(0, receivedBytes + delta);
+					updateBtnProgress(receivedBytes, knownTotalBytes);
+				});
+				const firstResp = firstSlice.resp;
+				const firstCr = firstResp.status === 206 ? parseContentRangeInfo(firstResp.headers.get("content-range")) : null;
+				knownTotalBytes = firstCr?.total || Number(firstResp.headers.get("content-length") || 0);
+				const respMime = (firstResp.headers.get("content-type") || "").split(";")[0].trim();
+				if (respMime && respMime !== "application/octet-stream") mimeType = respMime;
+				updateBtnProgress(receivedBytes, knownTotalBytes);
+				if (firstCr && firstCr.end + 1 < firstCr.total) {
+					const ranges = [];
+					for (let s = firstCr.end + 1; s < firstCr.total; s += DOWNLOAD_SLICE_BYTES) {
+						const e = Math.min(firstCr.total - 1, s + DOWNLOAD_SLICE_BYTES - 1);
+						ranges.push({
+							start: s,
+							end: e
+						});
+					}
+					const orderedPartChunks = new Array(ranges.length + 1);
+					orderedPartChunks[0] = firstSlice.chunks;
+					let nextIdx = 0;
+					const workerCount = Math.min(3, ranges.length);
+					const workers = Array.from({ length: workerCount }, async () => {
+						while (nextIdx < ranges.length) {
+							const myIdx = nextIdx++;
+							const { start, end } = ranges[myIdx];
+							const partOut = await fetchSliceBytesWithRetry({ Range: `bytes=${start}-${end}` }, (delta) => {
+								receivedBytes = Math.max(0, receivedBytes + delta);
+								updateBtnProgress(receivedBytes, knownTotalBytes);
+							});
+							orderedPartChunks[myIdx + 1] = partOut.chunks;
+						}
+					});
+					await Promise.all(workers);
+					const flatChunks = [];
+					for (const group of orderedPartChunks) if (Array.isArray(group)) flatChunks.push(...group);
+					blob = new Blob(flatChunks, { type: mimeType });
+				} else blob = new Blob(firstSlice.chunks, { type: mimeType });
+			}
+			await shareOrSaveBlob(blob, safeName, {
+				mimeType,
+				btnEl
+			});
+		} catch (err) {
+			showToast("❌ 保存失败：" + (err && err.message || String(err)));
+		} finally {
+			if (wakeLockSentinel) try {
+				await wakeLockSentinel.release();
+			} catch {}
+			if (btnEl && !btnEl.__readyShareFile) restoreExportBtn(btnEl);
+		}
+	}
+	function resolveActiveExportPreview(hostId, inDrawer) {
+		return getPinnedPreviewTarget(hostId, inDrawer);
+	}
+	async function resolveFullExportText(ctx) {
+		if (!ctx?.preview) return "";
+		if (hasCompleteMemoryText(ctx.preview)) return ctx.preview.content;
+		if (ctx.dlUrl) try {
+			const token = getToken();
+			const resp = await fetchImpl(ctx.dlUrl, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+			if (resp.ok) return await resp.text();
+		} catch {}
+		return String(ctx.preview.content || "");
+	}
+	async function downloadFullscreenHtmlPreview(btnEl = null) {
+		const activeHtmlOverlay = getActiveHtmlOverlay();
+		if (!activeHtmlOverlay) return;
+		const safeName = String(activeHtmlOverlay.title || activeHtmlOverlay.relPath || "page.html").split("/").filter(Boolean).pop() || "page.html";
+		const finalName = /\.html?$/i.test(safeName) ? safeName : `${safeName}.html`;
+		const rawHtml = String(activeHtmlOverlay.rawHtml || "");
+		if (rawHtml) {
+			await shareOrSaveBlob(new Blob([rawHtml], { type: "text/html;charset=utf-8" }), finalName, {
+				mimeType: "text/html",
+				btnEl
+			});
+			return;
+		}
+		const mt = getHubState()?.mediaTicket || "";
+		if (activeHtmlOverlay.hostId && activeHtmlOverlay.relPath) await downloadPreviewMedia(buildFastStreamUrl(activeHtmlOverlay.hostId, activeHtmlOverlay.relPath, {
+			cwd: activeHtmlOverlay.cwd || "",
+			agentId: activeHtmlOverlay.agentId || "",
+			download: true,
+			mediaTicket: mt
+		}), finalName, btnEl);
+	}
+	function openFileExportSheet(hostId, inDrawer = false) {
+		const preview = resolveActiveExportPreview(hostId, inDrawer);
+		if (!preview) {
+			showToast("当前没有可导出的文件");
+			return;
+		}
+		const found = findSessionGlobal(getActiveSessionId());
+		const mt = getHubState()?.mediaTicket || "";
+		const safeName = String(preview.name || preview.relPath || "file.txt").split("/").filter(Boolean).pop() || "file.txt";
+		const kind = previewKind(preview);
+		const isMd = kind === "text" && isMarkdownFileName(safeName);
+		const dlUrl = resolvePreviewDownloadUrl(hostId, preview, mt, found?.session?.cwd || getFileProjectCwd() || "", preview.agentId || found?.session?.id || "");
+		activeFileExportCtx = {
+			hostId,
+			inDrawer: Boolean(inDrawer),
+			preview,
+			safeName,
+			relPath: preview.relPath || safeName,
+			kind,
+			isMarkdown: isMd,
+			dlUrl,
+			htmlExportName: buildExportHtmlFileName(safeName)
+		};
+		const titleEl = documentRef?.getElementById?.("fileExportSheetTitle");
+		const bodyEl = documentRef?.getElementById?.("fileExportSheetBody");
+		if (titleEl) titleEl.textContent = isMd ? "📄 导出与分享文档" : "⤓ 导出与分享文件";
+		const typeLabel = describeFileKindLabel(safeName, kind);
+		const sizeBytes = Number(preview.size) > 0 ? Number(preview.size) : typeof preview.content === "string" ? new Blob([preview.content]).size : 0;
+		const metaParts = [typeLabel, sizeBytes > 0 ? formatBytes(sizeBytes) : ""].filter(Boolean);
+		const truncatedNotice = preview.truncated ? `<div class="file-export-meta-note">ℹ️ 当前预览仅展示前 256 KB，导出或保存原文件时将自动拉取完整内容</div>` : "";
+		const mdActionsHtml = `
+      <button type="button" class="file-export-action-btn is-primary" onclick="exportCurrentFileOriginal(this)">
+        <span class="file-export-action-ico">📄</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">保存 / 分享原文件</span>
+          <span class="file-export-action-sub">存入手机「文件」/ 发微信、飞书、AirDrop / 导入 Obsidian（电脑端直接下载）</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+      <button type="button" class="file-export-action-btn" onclick="exportCurrentMarkdownHtml(this)">
+        <span class="file-export-action-ico">🌐</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">导出排版版 HTML</span>
+          <span class="file-export-action-sub">生成带清爽排版、表格与代码块样式的独立 .html，发朋友点开即看</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+      <button type="button" class="file-export-action-btn" onclick="copyCurrentFileText('raw', this)">
+        <span class="file-export-action-ico">📋</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">复制 Markdown 原文</span>
+          <span class="file-export-action-sub">保留标题、代码块、引用与列表原始语法</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+      <button type="button" class="file-export-action-btn" onclick="copyCurrentFileText('plain', this)">
+        <span class="file-export-action-ico">📝</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">复制纯文本（去格式）</span>
+          <span class="file-export-action-sub">自动清理 #、** 等符号，适合直接贴进微信、备忘录、小红书</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+      <button type="button" class="file-export-action-btn" onclick="printCurrentMarkdownToPdf(this)">
+        <span class="file-export-action-ico">🖨️</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">打印 / 另存为 PDF</span>
+          <span class="file-export-action-sub">调起系统打印预览，可直接存为 PDF 文件或发送打印</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+    `;
+		const genericTextActionsHtml = `
+      <button type="button" class="file-export-action-btn is-primary" onclick="exportCurrentFileOriginal(this)">
+        <span class="file-export-action-ico">📄</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">保存 / 分享原文件</span>
+          <span class="file-export-action-sub">存入手机「文件」/ 发微信、飞书、AirDrop（电脑端直接下载）</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+      <button type="button" class="file-export-action-btn" onclick="copyCurrentFileText('raw', this)">
+        <span class="file-export-action-ico">📋</span>
+        <span class="file-export-action-copy">
+          <span class="file-export-action-title">复制完整内容</span>
+          <span class="file-export-action-sub">一键将文件全文复制到系统剪贴板</span>
+        </span>
+        <span class="file-export-action-arrow">›</span>
+      </button>
+    `;
+		if (bodyEl) bodyEl.innerHTML = `
+        <div class="file-export-meta-card">
+          <div class="file-export-meta-name">${esc$1(safeName)}</div>
+          <div class="file-export-meta-sub">${esc$1(metaParts.join(" · "))}${activeFileExportCtx.relPath && activeFileExportCtx.relPath !== safeName ? ` · ${esc$1(activeFileExportCtx.relPath)}` : ""}</div>
+          ${truncatedNotice}
+        </div>
+        <div class="file-export-actions-list">
+          ${isMd ? mdActionsHtml : genericTextActionsHtml}
+        </div>
+      `;
+		openSheet("fileExportSheet");
+	}
+	async function exportCurrentFileOriginal(btnEl = null) {
+		const ctx = activeFileExportCtx;
+		if (!ctx?.preview) return;
+		const safeName = ctx.safeName || "file.txt";
+		if (await tryInvokeCachedShareFile(btnEl, safeName)) {
+			closeSheet("fileExportSheet");
+			return;
+		}
+		if (ctx.kind === "text" && hasCompleteMemoryText(ctx.preview)) {
+			const mimeType = guessExportMimeByName(safeName);
+			if (await shareOrSaveBlob(new Blob([ctx.preview.content], { type: isTextLikeMime(mimeType) ? `${mimeType};charset=utf-8` : mimeType }), safeName, {
+				mimeType,
+				btnEl
+			})) closeSheet("fileExportSheet");
+			return;
+		}
+		if (!ctx.dlUrl) {
+			showToast("暂未获取到文件下载地址，请重新打开文件再试");
+			return;
+		}
+		await downloadPreviewMedia(ctx.dlUrl, safeName, btnEl);
+		if (!btnEl?.__readyShareFile) closeSheet("fileExportSheet");
+	}
+	async function exportCurrentMarkdownHtml(btnEl = null) {
+		const ctx = activeFileExportCtx;
+		if (!ctx?.preview) return;
+		const htmlName = ctx.htmlExportName || buildExportHtmlFileName(ctx.safeName);
+		if (await tryInvokeCachedShareFile(btnEl, htmlName)) {
+			closeSheet("fileExportSheet");
+			return;
+		}
+		if (btnEl?.dataset?.downloading === "1") return;
+		const needsFetch = !hasCompleteMemoryText(ctx.preview);
+		if (needsFetch) setExportBtnBusy(btnEl, "⏳ 正在拉取完整文档…");
+		try {
+			const renderedBody = formatAssistantText((needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content) || "");
+			const standaloneHtml = buildStandaloneMarkdownHtml({
+				title: ctx.safeName,
+				renderedBodyHtml: renderedBody,
+				sourcePath: ctx.relPath
+			});
+			if (await shareOrSaveBlob(new Blob([standaloneHtml], { type: "text/html;charset=utf-8" }), htmlName, {
+				mimeType: "text/html",
+				btnEl,
+				successToast: `🌐 已导出排版版 HTML (${htmlName})`
+			})) closeSheet("fileExportSheet");
+		} catch (err) {
+			showToast("❌ 导出 HTML 失败：" + (err && err.message || String(err)));
+		} finally {
+			if (btnEl && !btnEl.__readyShareFile) restoreExportBtn(btnEl);
+		}
+	}
+	async function copyCurrentFileText(mode = "raw", btnEl = null) {
+		const ctx = activeFileExportCtx;
+		if (!ctx?.preview) return;
+		if (btnEl?.dataset?.downloading === "1") return;
+		const needsFetch = !hasCompleteMemoryText(ctx.preview);
+		if (needsFetch) setExportBtnBusy(btnEl, "⏳ 正在拉取完整内容…");
+		try {
+			const rawText = needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content;
+			const targetText = mode === "plain" ? stripMarkdownToPlainText(rawText) : String(rawText || "");
+			if (!targetText) {
+				showToast("文件内容为空");
+				return;
+			}
+			if (await copyText(targetText, {
+				successMessage: mode === "plain" ? "📝 已复制纯文本（已去格式）" : "📋 已复制完整内容",
+				title: mode === "plain" ? "📝 复制纯文本" : `📋 复制 ${ctx.safeName}`
+			})) closeSheet("fileExportSheet");
+		} catch (err) {
+			showToast("❌ 复制失败：" + (err && err.message || String(err)));
+		} finally {
+			restoreExportBtn(btnEl);
+		}
+	}
+	async function printCurrentMarkdownToPdf(btnEl = null) {
+		const ctx = activeFileExportCtx;
+		if (!ctx?.preview) return;
+		const ua = navigatorRef ? navigatorRef.userAgent || "" : "";
+		if (/MicroMessenger/i.test(ua)) {
+			showToast("💡 微信内置浏览器不支持直接打印，请点上方「🌐 导出排版版 HTML」分享或用系统浏览器打开");
+			return;
+		}
+		if (btnEl?.dataset?.downloading === "1") return;
+		const needsFetch = !hasCompleteMemoryText(ctx.preview);
+		if (needsFetch) setExportBtnBusy(btnEl, "⏳ 正在准备打印排版…");
+		try {
+			const renderedBody = formatAssistantText((needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content) || "");
+			const printableHtml = buildStandaloneMarkdownHtml({
+				title: ctx.safeName,
+				renderedBodyHtml: renderedBody,
+				sourcePath: ctx.relPath
+			});
+			if (!documentRef) return;
+			const existing = documentRef.getElementById("dshPrintExportFrame");
+			if (existing) existing.remove();
+			const frame = documentRef.createElement("iframe");
+			frame.id = "dshPrintExportFrame";
+			frame.setAttribute("sandbox", "allow-same-origin allow-modals");
+			frame.setAttribute("aria-hidden", "true");
+			frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;";
+			const cleanup = () => {
+				try {
+					frame.remove();
+				} catch {}
+			};
+			frame.onload = () => {
+				try {
+					const win = frame.contentWindow;
+					if (!win || typeof win.print !== "function") {
+						cleanup();
+						showToast("💡 当前环境不支持打印，请使用「🌐 导出排版版 HTML」");
+						return;
+					}
+					win.addEventListener("afterprint", cleanup, { once: true });
+					win.focus();
+					win.print();
+					setTimeout(cleanup, 6e4);
+				} catch {
+					cleanup();
+					showToast("💡 当前环境不支持打印，请使用「🌐 导出排版版 HTML」");
+				}
+			};
+			frame.srcdoc = printableHtml;
+			documentRef.body.appendChild(frame);
+			closeSheet("fileExportSheet");
+		} catch (err) {
+			showToast("❌ 准备打印失败：" + (err && err.message || String(err)));
+		} finally {
+			restoreExportBtn(btnEl);
+		}
+	}
+	return {
+		getActiveFileExportCtx: () => activeFileExportCtx,
+		resolvePreviewDownloadUrl,
+		buildHeaderExportBtnHtml,
+		setExportBtnBusy,
+		restoreExportBtn,
+		markExportBtnReadyForSecondTap,
+		tryInvokeCachedShareFile,
+		shareOrSaveBlob,
+		downloadPreviewMedia,
+		resolveActiveExportPreview,
+		hasCompleteMemoryText,
+		resolveFullExportText,
+		downloadFullscreenHtmlPreview,
+		openFileExportSheet,
+		exportCurrentFileOriginal,
+		exportCurrentMarkdownHtml,
+		copyCurrentFileText,
+		printCurrentMarkdownToPdf
+	};
+}
+// hub/web/src/media/file-preview-controller.js
+var FILES_CARD_STATE_KEY = "dsh_files_card_state_v1";
+function sleepMs(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function toWorkspaceRelPath(cwd, rawPath) {
+	let clean = String(rawPath || "").replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
+	const cleanCwd = String(cwd || "").replace(/\/+$/, "").trim();
+	if (cleanCwd && clean.startsWith(cleanCwd + "/")) return clean.slice(cleanCwd.length + 1);
+	return clean;
+}
+function computeChangedFilesMeta(changedFiles) {
+	if (!Array.isArray(changedFiles) || changedFiles.length === 0) return {
+		totalAdd: 0,
+		totalDel: 0,
+		sig: ""
+	};
+	let totalAdd = 0;
+	let totalDel = 0;
+	const names = [];
+	for (const fc of changedFiles) {
+		totalAdd += Number(fc?.added || 0);
+		totalDel += Number(fc?.removed || 0);
+		if (fc?.name) names.push(fc.name);
+	}
+	return {
+		totalAdd,
+		totalDel,
+		sig: `${changedFiles.length}:${totalAdd}:${totalDel}:${names.slice(-3).join(",")}`
+	};
+}
+function fileEntryIcon(entry) {
+	if (entry?.isDirectory) return "📁";
+	const name = String(entry?.name || entry?.relPath || "").toLowerCase();
+	if (/\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/.test(name)) return "🎬";
+	if (/\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/.test(name)) return "🖼️";
+	if (/\.(html?|xhtml)$/.test(name)) return "🌐";
+	if (/\.(md|markdown|mdx)$/.test(name)) return "📋";
+	return "📄";
+}
+function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
+	const audioSrc = audioPreviewSrc(preview, mt);
+	const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
+	const extBadge = String(preview.ext || (preview.name || "").split(".").pop() || "AUDIO").replace(/^\./, "").toUpperCase();
+	const sizeText = preview.size > 0 ? `${extBadge} · ${formatBytes(preview.size)} · 流式在线播放` : `${extBadge} · 流式在线播放`;
+	return `<div class="file-preview-body" style="padding:24px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
+        <div class="file-preview-audio-card">
+          <div class="file-preview-audio-art" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+          </div>
+          <div class="file-preview-audio-name">${esc$1(preview.name || "audio.mp3")}</div>
+          <div class="file-preview-audio-meta">${esc$1(sizeText)}</div>
+          <audio class="file-preview-audio" controls playsinline preload="metadata" src="${esc$1(audioSrc)}"></audio>
+          <div class="audio-speed-row">
+            <button type="button" class="audio-speed-btn active" onclick="setPreviewAudioRate(this, 1)">1.0x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.25)">1.25x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.5)">1.5x</button>
+            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 2)">2.0x</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "audio.mp3")}', this)">⬇️ 保存/分享音频</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+}
+function setPreviewAudioRate(btn, rate) {
+	const card = btn?.closest?.(".file-preview-audio-card");
+	const audioEl = card?.querySelector?.("audio.file-preview-audio");
+	if (audioEl) try {
+		audioEl.playbackRate = Number(rate) || 1;
+	} catch {}
+	if (card) card.querySelectorAll(".audio-speed-btn").forEach((b) => b.classList.remove("active"));
+	btn?.classList?.add("active");
+}
+function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, canToggleOrigImg) {
+	const imgSrc = imagePreviewSrc(preview, mt);
+	const backupSrc = backupImagePreviewSrc(preview, mt);
+	const initialState = preview.dataBase64 ? "is-loaded" : preview._imgStatus === "loaded" ? "is-loaded" : preview._imgStatus === "error" ? "is-error" : "is-loading";
+	const sizeText = preview.size > 0 ? formatBytes(preview.size) : preview._imgDims || (preview._origImage ? "无损原图" : "智能高清图");
+	const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
+	const imgInlineStyle = inDrawer ? "" : " style=\"max-width:100%;max-height:62vh;object-fit:contain;border-radius:8px;transition:opacity 0.18s ease;\"";
+	return `<div class="file-preview-body" style="padding:16px;background:#0f172a;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;">
+        <div class="img-preview-stage ${initialState}">
+          <div class="img-preview-loader">
+            <div class="file-loading-dot"></div>
+            <div class="img-preview-loader-text">正在加载图片…</div>
+          </div>
+          <img class="saveable-preview-img${inDrawer ? " drawer-preview-img" : ""}" src="${esc$1(imgSrc)}" data-backup-src="${esc$1(backupSrc)}" data-host-id="${esc$1(hostId)}" data-in-drawer="${inDrawer ? "1" : "0"}" data-download-url="${esc$1(dlUrl || imgSrc)}" data-file-name="${esc$1(preview.name || "image.png")}" alt="${esc$1(preview.name || "image")}" decoding="async"${imgInlineStyle} onload="onPreviewImageLoad(this)" onerror="onPreviewImageError(this)" />
+          <div class="img-preview-error-box">
+            <div style="font-size:28px;">🖼️</div>
+            <div class="img-preview-error-text" style="font-size:13px;line-height:1.5;">图片加载超时或连接中断</div>
+            <div class="img-preview-error-actions">
+              <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">🔄 重新加载</button>
+              ${canToggleOrigImg && !preview._origImage ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">🔍 尝试加载原图</button>` : ""}
+            </div>
+          </div>
+        </div>
+        <div class="file-preview-meta-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;font-size:12px;color:#94a3b8;">
+          <span class="img-preview-size-label">${esc$1(sizeText)} · 长按或点按钮保存图片</span>
+          <button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl || imgSrc)}', '${escJsStr$1(preview.name || "image.png")}', this)">⬇️ 保存图片</button>
+          ${canToggleOrigImg ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">${preview._origImage ? "⚡ 切回智能省流图" : "🔍 查看无损原图"}</button>` : ""}
+        </div>
+      </div>`;
+}
+function buildPreviewErrorBodyHtml(preview, hostId, inDrawer) {
+	const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
+	const reason = String(preview._loadError || "文件加载超时或电脑暂未响应");
+	return `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;">
+        <div style="font-size:32px;">⚠️</div>
+        <div style="font-size:14px;font-weight:600;color:#f1f5f9;">${esc$1(preview.name || "文件加载失败")}</div>
+        <div style="font-size:12.5px;color:#94a3b8;max-width:320px;line-height:1.5;">${esc$1(reason)}</div>
+        <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">🔄 重新加载</button>
+      </div>`;
+}
+function createFilePreviewController(deps = {}) {
+	const { isDemoMode = false, getHubState = () => ({ hosts: [] }), getCurrentHostId = () => "ALL_HOSTS", getActiveSessionId = () => "", getLangPref = () => "zh", getTriageCtrl = () => null, findSessionGlobal = () => null, apiFetch = async () => ({ ok: false }), fetchState = async () => ({ ok: false }), dispatchHostCommand = async () => ({ ok: false }), resolvePreviewDownloadUrl = () => "", buildHeaderExportBtnHtml = () => "", hydrateInlineChatImages = async () => {}, mountSmartVideoElement = async () => {}, openSheet = () => {}, closeMobileFile = () => {}, switchTab = () => {}, setNewTaskDraftTarget = () => {}, openNewTaskSheet = () => {}, onComposerInput = () => {}, renderAttachmentStrip = () => {}, invalidateChatKey = () => {}, renderActiveChatStage = () => {}, renderAll = () => {}, showToast = () => {}, storage = typeof localStorage !== "undefined" ? localStorage : null, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, locationRef = typeof location !== "undefined" ? location : null, now = () => Date.now() } = deps;
+	let desktopStageMode = "chat";
+	let fileProjectCwd = "";
+	let fileLoading = null;
+	let filePreviewLoading = null;
+	let filePreviewLoadSeq = 0;
+	const pinnedDrawerPreviewByHost = {};
+	const pinnedMainPreviewByHost = {};
+	const previewTextCache = /* @__PURE__ */ new Map();
+	const artifactsExpandedSessionIds = /* @__PURE__ */ new Set();
+	const filesExpandedSessionIds = /* @__PURE__ */ new Set();
+	const filesCardReviewedSigBySession = /* @__PURE__ */ new Map();
+	let drawerChangedFilesSessionId = null;
+	(function restoreFilesCardState() {
+		try {
+			const raw = JSON.parse((storage ? storage.getItem("dsh_files_card_state_v1") : null) || "{}");
+			if (raw && typeof raw === "object" && raw.reviewed && typeof raw.reviewed === "object") {
+				for (const [k, v] of Object.entries(raw.reviewed)) if (typeof v === "string" && v) filesCardReviewedSigBySession.set(k, v);
+			}
+		} catch {}
+	})();
+	function persistFilesCardState() {
+		if (!storage) return;
+		try {
+			const reviewed = {};
+			Array.from(filesCardReviewedSigBySession.entries()).slice(-60).forEach(([k, v]) => {
+				reviewed[k] = v;
+			});
+			storage.setItem(FILES_CARD_STATE_KEY, JSON.stringify({ reviewed }));
+		} catch {}
+	}
+	function toggleSessionArtifactsCard(sessionId) {
+		const sid = String(sessionId || getActiveSessionId() || "");
+		if (!sid) return;
+		if (artifactsExpandedSessionIds.has(sid)) artifactsExpandedSessionIds.delete(sid);
+		else artifactsExpandedSessionIds.add(sid);
+		invalidateChatKey();
+		renderActiveChatStage();
+	}
+	function toggleFilesChangedCard(sessionId) {
+		const sid = String(sessionId || getActiveSessionId() || "");
+		if (!sid) return;
+		if (filesExpandedSessionIds.has(sid)) filesExpandedSessionIds.delete(sid);
+		else filesExpandedSessionIds.add(sid);
+		invalidateChatKey();
+		renderActiveChatStage();
+	}
+	function reviewFilesChangedCard(sessionId, sig) {
+		const sid = String(sessionId || getActiveSessionId() || "");
+		if (!sid) return;
+		const found = findSessionGlobal(sid);
+		const files = Array.isArray(found?.session?.changedFiles) ? found.session.changedFiles : [];
+		const effectiveSig = String(sig || computeChangedFilesMeta(files).sig || "");
+		if (!effectiveSig) return;
+		filesCardReviewedSigBySession.set(sid, effectiveSig);
+		filesExpandedSessionIds.delete(sid);
+		persistFilesCardState();
+		invalidateChatKey();
+		renderActiveChatStage();
+		showToast(`✅ 已确认 ${files.length} 个文件改动`);
+	}
+	function getPinnedPreviewTarget(hostId, inDrawer = false) {
+		const pinned = inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId];
+		if (pinned) return pinned;
+		return (getHubState()?.hosts || []).find((h) => h.hostId === hostId)?.lastFilePreview || null;
+	}
+	function pinDrawerOptimisticPreview(hostId, previewBox) {
+		drawerChangedFilesSessionId = null;
+		filePreviewLoading = null;
+		pinnedDrawerPreviewByHost[hostId] = previewBox;
+	}
+	function openChangedFilesDrawer(sessionId) {
+		const sid = String(sessionId || getActiveSessionId() || "");
+		const found = findSessionGlobal(sid);
+		if (!found) return;
+		if (found.host) {
+			delete pinnedDrawerPreviewByHost[found.host.hostId];
+			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
+		}
+		filePreviewLoading = null;
+		fileProjectCwd = found.session.cwd || "";
+		drawerChangedFilesSessionId = found.session.id;
+		openSheet("inChatFileSheet");
+		documentRef?.body?.classList?.add("mobile-file-open");
+		const titleEl = documentRef?.getElementById?.("inChatFileTitle");
+		if (titleEl) titleEl.textContent = `📝 ${found.session.project} · 改动文件 (${(found.session.changedFiles || []).length})`;
+		renderInChatFileDrawerBody();
+	}
+	async function openInChatFileDrawer() {
+		const found = findSessionGlobal(getActiveSessionId());
+		if (!found) return;
+		drawerChangedFilesSessionId = null;
+		if (found.host) {
+			delete pinnedDrawerPreviewByHost[found.host.hostId];
+			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
+		}
+		filePreviewLoading = null;
+		fileProjectCwd = found.session.cwd || "";
+		openSheet("inChatFileSheet");
+		documentRef?.body?.classList?.add("mobile-file-open");
+		const titleEl = documentRef?.getElementById?.("inChatFileTitle");
+		if (titleEl) titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
+		await requestDirList(found.session.hostId, found.session.id, fileProjectCwd, "", true);
+	}
+	async function openChatFileLink(encodedPath, opts = {}) {
+		let rawPath = String(encodedPath || "").trim();
+		for (let i = 0; i < 2; i += 1) {
+			if (!/%[0-9a-fA-F]{2}/.test(rawPath)) break;
+			try {
+				const dec = decodeURIComponent(rawPath);
+				if (dec === rawPath) break;
+				rawPath = dec;
+			} catch {
+				break;
+			}
+		}
+		if (!rawPath) return;
+		const triageCtrl = getTriageCtrl();
+		const effectiveSid = !documentRef?.getElementById?.("chatFullscreen")?.classList?.contains("open") && triageCtrl?.isOpen() && triageCtrl?.getTopSessionId?.() || getActiveSessionId();
+		const found = findSessionGlobal(effectiveSid);
+		if (!found) return;
+		drawerChangedFilesSessionId = null;
+		const sessionArts = Array.isArray(found.session.artifacts) ? found.session.artifacts : [];
+		const cleanLookup = rawPath.replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
+		if (!cleanLookup.startsWith("/") && sessionArts.length > 0) {
+			const matchedArt = sessionArts.find((a) => a?.path && (a.name?.toLowerCase() === cleanLookup.toLowerCase() || a.path.endsWith("/" + cleanLookup)));
+			if (matchedArt?.path) rawPath = matchedArt.path;
+		}
+		fileProjectCwd = found.session.cwd || "";
+		const relPath = toWorkspaceRelPath(fileProjectCwd, rawPath);
+		const backupRelPath = opts?.backupRelPath ? toWorkspaceRelPath(fileProjectCwd, String(opts.backupRelPath)) : "";
+		const baseName = relPath.split("/").filter(Boolean).pop() || relPath || "file";
+		openSheet("inChatFileSheet");
+		documentRef?.body?.classList?.add("mobile-file-open");
+		const titleEl = documentRef?.getElementById?.("inChatFileTitle");
+		if (titleEl) titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
+		if (/\.(blend|blend1|fbx|obj|glb|gltf|dae|abc|usd|usdz|zip|tar|gz|dmg|pkg)$/i.test(baseName)) {
+			const ext = "." + (baseName.split(".").pop() || "").toLowerCase();
+			found.host.lastFilePreview = {
+				at: now(),
+				agentId: found.session.id,
+				relPath,
+				name: baseName,
+				ext,
+				size: 0,
+				kind: "binary",
+				mime: "application/octet-stream",
+				_showInDrawer: true,
+				_showInMain: false
+			};
+			pinnedDrawerPreviewByHost[found.host.hostId] = found.host.lastFilePreview;
+			filePreviewLoading = null;
+			renderInChatFileDrawerBody();
+			return;
+		}
+		await clickRealFileEntry(found.session.hostId, found.session.id, fileProjectCwd, relPath, false, true, { ...backupRelPath ? { backupRelPath } : {} });
+	}
+	async function ensureTextPreviewLoaded(hostId, preview) {
+		if (!preview || preview.content !== void 0 || !preview.hasBlob || previewKind(preview) !== "text") return;
+		const cacheKey = `${hostId}:${preview.at}`;
+		if (previewTextCache.has(cacheKey)) {
+			preview.content = previewTextCache.get(cacheKey);
+			return;
+		}
+		previewTextCache.set(cacheKey, "正在按需加载大文本预览…");
+		try {
+			const content = (await (await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/file-preview?at=${encodeURIComponent(preview.at || 0)}&format=json`)).json().catch(() => ({})))?.preview?.content ?? "（预览已过期，请重新点击文件加载）";
+			previewTextCache.set(cacheKey, content);
+			preview.content = content;
+			renderAll();
+			renderFilePanes();
+		} catch {
+			previewTextCache.delete(cacheKey);
+		}
+	}
+	async function ensureHtmlPreviewFullLoaded(hostId, preview) {
+		if (!preview || !isHtmlFileName(preview.name || preview.relPath || "")) return;
+		await ensureTextPreviewLoaded(hostId, preview);
+		if (preview._fullHtmlFetched) return;
+		const rawContent = String(preview.content || "");
+		const utf8ByteLen = rawContent && typeof TextEncoder !== "undefined" ? new TextEncoder().encode(rawContent).length : rawContent.length;
+		if (!(Boolean(preview.streamUrl) && (!preview.size || preview.size <= 5242880) && (Boolean(preview.truncated) || !rawContent || rawContent.includes("文件过大已截断") || typeof preview.size === "number" && preview.size > utf8ByteLen + 64))) return;
+		preview._fullHtmlFetched = true;
+		try {
+			const res = await apiFetch(preview.streamUrl);
+			if (res.ok) {
+				const fullText = await res.text();
+				if (fullText) {
+					preview.content = fullText;
+					preview.kind = "text";
+					preview.truncated = false;
+					renderAll();
+					renderFilePanes();
+				}
+			}
+		} catch {
+			preview._fullHtmlFetched = false;
+		}
+	}
+	function syncMountedPreviewImage(containerEl) {
+		if (!containerEl) return;
+		const imgEl = containerEl.querySelector(".img-preview-stage img.saveable-preview-img");
+		if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) onPreviewImageLoad(imgEl);
+	}
+	function onPreviewImageLoad(imgEl) {
+		if (!imgEl) return;
+		const stage = imgEl.closest(".img-preview-stage");
+		if (stage) {
+			stage.classList.remove("is-loading", "is-error");
+			stage.classList.add("is-loaded");
+		}
+		const hostId = imgEl.dataset?.hostId || "";
+		const inDrawer = imgEl.dataset?.inDrawer === "1";
+		const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
+		if (preview) {
+			preview._imgStatus = "loaded";
+			if (imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) preview._imgDims = `${imgEl.naturalWidth}×${imgEl.naturalHeight}`;
+			if (!preview.size && preview._imgDims) {
+				const sizeLabel = imgEl.closest(".file-preview-body")?.querySelector(".img-preview-size-label");
+				if (sizeLabel) sizeLabel.textContent = `${preview._imgDims} · 长按或点按钮保存图片`;
+			}
+		}
+	}
+	function onPreviewImageError(imgEl) {
+		if (!imgEl) return;
+		const stage = imgEl.closest(".img-preview-stage");
+		const loaderText = stage?.querySelector(".img-preview-loader-text");
+		const backupSrc = imgEl.dataset?.backupSrc || "";
+		if (backupSrc && imgEl.dataset.usedBackup !== "1") {
+			imgEl.dataset.usedBackup = "1";
+			if (loaderText) loaderText.textContent = "正在切换备用路径加载…";
+			imgEl.src = backupSrc;
+			return;
+		}
+		const retryCount = Number(imgEl.dataset?.autoRetry || "0");
+		if (retryCount < 1 && imgEl.src && !imgEl.src.startsWith("data:")) {
+			imgEl.dataset.autoRetry = String(retryCount + 1);
+			if (loaderText) loaderText.textContent = "网络稍慢，正在自动重试加载…";
+			const curSrc = imgEl.src;
+			setTimeout(() => {
+				if (!imgEl.isConnected) return;
+				try {
+					const u = new URL(curSrc, locationRef ? locationRef.origin : "http://localhost");
+					const mt = getHubState()?.mediaTicket;
+					if (mt) u.searchParams.set("mt", mt);
+					u.searchParams.set("_rt", String(retryCount + 1));
+					imgEl.src = `${u.pathname}?${u.searchParams.toString()}`;
+				} catch {
+					const sep = curSrc.includes("?") ? "&" : "?";
+					imgEl.src = `${curSrc}${sep}_rt=${retryCount + 1}`;
+				}
+			}, 650);
+			return;
+		}
+		if (stage) {
+			stage.classList.remove("is-loading", "is-loaded");
+			stage.classList.add("is-error");
+		}
+		const hostId = imgEl.dataset?.hostId || "";
+		const inDrawer = imgEl.dataset?.inDrawer === "1";
+		const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
+		if (preview) preview._imgStatus = "error";
+	}
+	function retryFilePreview(hostId, inDrawer = false) {
+		const preview = getPinnedPreviewTarget(hostId, inDrawer);
+		if (!preview) return;
+		if (preview.streamUrl && (preview.kind === "image" || isImageFileName(preview.name || preview.relPath || ""))) {
+			preview.kind = "image";
+			preview._loadError = "";
+			preview._imgStatus = "loading";
+			preview._reloadNonce = (Number(preview._reloadNonce) || 0) + 1;
+			renderAll();
+			renderFilePanes();
+			return;
+		}
+		const ctx = preview._retryContext;
+		if (ctx && ctx.relPath) clickRealFileEntry(ctx.hostId || hostId, ctx.agentId || "", ctx.cwd || "", ctx.relPath, false, Boolean(inDrawer), {
+			size: ctx.size,
+			backupRelPath: ctx.backupRelPath
+		});
+	}
+	function toggleOriginalPreviewImage(hostId, inDrawer = false) {
+		const preview = getPinnedPreviewTarget(hostId, inDrawer);
+		if (!preview) return;
+		preview._origImage = !preview._origImage;
+		preview._imgStatus = "loading";
+		showToast(preview._origImage ? "🔍 已切换为无损原图模式" : "⚡ 已切换为智能省流高清模式");
+		renderAll();
+		renderFilePanes();
+	}
+	function reconcileFileLoading(host) {
+		if (!host) return;
+		if (fileLoading && fileLoading.hostId === host.hostId) {
+			const listing = host.lastFsListing;
+			if (listing && (listing.rootCwd || "") === fileLoading.cwd && (listing.subDir || "") === (fileLoading.subDir || "") && listing.at !== fileLoading.prevAt) fileLoading = null;
+			else if (now() - fileLoading.at > 15e3) fileLoading = null;
+		}
+		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId) {
+			const box = host.lastFilePreview;
+			const expectedBase = String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "";
+			if (box && box.at !== filePreviewLoading.prevAt && (box.relPath === filePreviewLoading.relPath || expectedBase && box.name === expectedBase)) {
+				box._showInDrawer = Boolean(filePreviewLoading.drawer);
+				box._showInMain = !filePreviewLoading.drawer;
+				if (filePreviewLoading.drawer) pinnedDrawerPreviewByHost[host.hostId] = box;
+				else pinnedMainPreviewByHost[host.hostId] = box;
+				filePreviewLoading = null;
+			} else if (now() - filePreviewLoading.at > 35e3) filePreviewLoading = null;
+		}
+	}
+	function renderInChatFileDrawerBody() {
+		const found = findSessionGlobal(getActiveSessionId());
+		if (!found) return;
+		const host = found.host;
+		if (!host) return;
+		const body = documentRef?.getElementById?.("inChatFileBody");
+		if (!body) return;
+		reconcileFileLoading(host);
+		const preview = pinnedDrawerPreviewByHost[host.hostId] || (host.lastFilePreview?._showInDrawer ? host.lastFilePreview : null);
+		const listing = host.lastFsListing;
+		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId && filePreviewLoading.drawer) {
+			body.dataset.dshDrawerListKey = "";
+			body.innerHTML = `
+          <div class="breadcrumbs-bar" style="justify-content:space-between;">
+            <button class="back-btn" style="padding:0;font-size:13px;" onclick="cancelFilePreviewLoading()">‹ 返回目录</button>
+            <span style="font-weight:700;color:var(--text);">${esc$1(String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "文件")}</span>
+            <span style="width:56px;"></span>
+          </div>
+          <div style="padding:16px 12px;background:#0f172a;min-height:300px;">
+            ${fileLoadingSpinnerHtml("正在读取文件内容…")}
+          </div>
+        `;
+			return;
+		}
+		if (preview && preview._showInDrawer) {
+			body.dataset.dshDrawerListKey = "";
+			ensureTextPreviewLoaded(host.hostId, preview);
+			if (isHtmlFileName(preview.name || preview.relPath || "")) ensureHtmlPreviewFullLoaded(host.hostId, preview);
+			const kind = previewKind(preview);
+			const mt = getHubState()?.mediaTicket || "";
+			const isMarkdown = kind === "text" && /\.(md|markdown|mdx)$/i.test(preview.name || preview.relPath || "");
+			const isHtml = kind === "text" && isHtmlFileName(preview.name || preview.relPath || "");
+			const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
+			const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
+			const previewKey = `${kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
+			if (body.dataset.dshPreviewKey === previewKey && body.querySelector(".file-preview-body")) return;
+			body.dataset.dshPreviewKey = previewKey;
+			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
+			const canToggleOrigImg = kind === "image" && Boolean(preview.streamUrl) && !/\.(svg|gif)$/i.test(preview.name || "") && (!preview.size || preview.size > 122880);
+			const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, found.session?.cwd || "", found.session?.id || "");
+			const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
+			const videoMetaUi = kind === "video" ? describeVideoPreviewStatus(preview) : null;
+			const htmlSrcdocAttr = isHtml && !rawHtmlMode ? escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(preview.content || "", {
+				hostId: host.hostId,
+				relPath: preview.relPath || preview.name || "",
+				cwd: fileProjectCwd || found.session?.cwd || "",
+				agentId: preview.agentId || found.session?.id || "",
+				mediaTicket: mt,
+				origin: locationRef ? locationRef.origin : ""
+			})) : "";
+			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, true) : kind === "video" ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
+               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+                 <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
+                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', true)">${esc$1(videoMetaUi.toggleLabel)}</button>
+                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
+               </div>
+             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true) : kind === "binary" ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+                   <div style="font-size:32px;">📦</div>
+                   <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
+                   <div style="font-size:12.5px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
+                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "file")}', this)">⬇️ 保存/分享文件</button>` : ""}
+                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:420px;">
+                   <iframe class="drawer-preview-iframe" title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}"></iframe>
+                 </div>` : isMarkdown && !rawMdMode ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
+                     ${formatAssistantText(preview.content || "")}
+                   </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
+                     ${numberedHtml}
+                   </div>`;
+			body.innerHTML = `
+          <div class="breadcrumbs-bar file-preview-header-bar">
+            <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
+            <span class="file-preview-header-name" title="${esc$1(preview.name)}">${esc$1(preview.name)}</span>
+            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', true)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
+              ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? "📖 渲染" : "</> 源码"}</button>` : ""}
+              ${headerExportBtnHtml}
+              <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="quoteFileIntoChat('${escJsStr$1(preview.relPath || preview.name)}')">📎 引用</button>
+            </div>
+          </div>
+          ${previewBodyHtml}
+        `;
+			if (isMarkdown && !rawMdMode) hydrateInlineChatImages(found.session, body);
+			else if (kind === "video") {
+				const vidEl = body.querySelector("video.file-preview-video");
+				if (vidEl) mountSmartVideoElement(vidEl);
+			} else if (kind === "image") syncMountedPreviewImage(body);
+			return;
+		}
+		body.dataset.dshPreviewKey = "";
+		if (drawerChangedFilesSessionId && drawerChangedFilesSessionId === found.session.id) {
+			const files = Array.isArray(found.session.changedFiles) ? found.session.changedFiles : [];
+			const changedKey = `changed:${found.session.id}:${files.length}:${computeChangedFilesMeta(files).sig}`;
+			if (body.dataset.dshDrawerListKey === changedKey && body.querySelector(".breadcrumbs-bar")) return;
+			body.dataset.dshDrawerListKey = changedKey;
+			const meta = computeChangedFilesMeta(files);
+			body.innerHTML = `
+        <div class="breadcrumbs-bar" style="justify-content:space-between;gap:8px;">
+          <span style="font-weight:700;color:var(--text);">📝 本会话改动文件 (${files.length}) <span class="agy-file-diff" style="margin-left:6px;"><span class="add">+${meta.totalAdd}</span><span class="del">-${meta.totalDel}</span></span></span>
+          <button type="button" class="icon-pill-btn" onclick="openInChatFileDrawer()">📂 浏览全部目录</button>
+        </div>
+        <div>
+          ${files.map((fc) => {
+				return `
+              <div class="file-row" onclick="openChatFileLink('${encodeURIComponent(fc.path || fc.name || "").replace(/'/g, "%27")}')">
+                <div class="file-row-left" style="min-width:0;flex:1;">
+                  <span class="agy-file-diff" style="min-width:56px;"><span class="add">+${Number(fc.added || 0)}</span><span class="del">-${Number(fc.removed || 0)}</span></span>
+                  <div style="min-width:0;overflow:hidden;">
+                    <div style="font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc$1(fc.name || "")}</div>
+                    <div style="font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc$1(fc.displayPath || fc.path || "")}</div>
+                  </div>
+                </div>
+                <span style="font-size:12px;color:var(--primary);font-weight:600;flex-shrink:0;">打开 ›</span>
+              </div>
+            `;
+			}).join("") || `<div style="padding:36px;text-align:center;color:var(--muted);">暂无文件改动记录</div>`}
+        </div>
+      `;
+			applyLangToDom(body, getLangPref());
+			return;
+		}
+		const entries = listing?.entries || [];
+		const loadingDir = fileLoading && fileLoading.hostId === host.hostId && fileLoading.drawer;
+		const rootCwd = listing?.rootCwd || fileProjectCwd;
+		const activeSubDir = loadingDir ? fileLoading.subDir || "" : listing?.subDir || "";
+		const drawerListKey = `${host.hostId}:${rootCwd}:${activeSubDir}:${loadingDir ? 1 : 0}:${listing?.at || 0}:${entries.length}`;
+		if (body.dataset.dshDrawerListKey === drawerListKey && body.querySelector(".breadcrumbs-bar")) return;
+		body.dataset.dshDrawerListKey = drawerListKey;
+		const prevScrollTop = body.scrollTop;
+		const crumbs = buildBreadcrumbSegments(activeSubDir);
+		const hostId = escJsStr$1(host.hostId);
+		const sessionId = escJsStr$1(found.session.id);
+		body.innerHTML = `
+        <div class="breadcrumbs-bar">
+          <span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '', true)">🏠 ${esc$1(found.session.project)}</span>
+          ${crumbs.map((c, index) => {
+			return "<span style=\"color:#94a3b8;\">/</span>" + (index === crumbs.length - 1 ? `<span style="font-weight:600;color:var(--text);">${esc$1(c.name)}</span>` : `<span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '${escJsStr$1(c.path)}', true)">${esc$1(c.name)}</span>`);
+		}).join("")}
+          ${crumbs.length === 0 ? `<span style="color:#94a3b8;margin-left:auto;font-family:monospace;">${esc$1(rootCwd)}</span>` : ""}
+        </div>
+        <div>
+          ${loadingDir ? fileLoadingSpinnerHtml(activeSubDir ? `正在读取 ${activeSubDir} …` : "正在读取目录…") : entries.map((e) => `
+            <div class="file-row" onclick="clickRealFileEntry('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '${escJsStr$1(e.relPath)}', ${Boolean(e.isDirectory)}, true)">
+              <div class="file-row-left">
+                <span style="font-size:18px;">${fileEntryIcon(e)}</span>
+                <span style="font-weight:500;">${esc$1(e.name)}</span>
+              </div>
+              <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? "目录" : formatBytes(e.size)} ›</span>
+            </div>
+          `).join("") || `<div style="padding:36px;text-align:center;color:#94a3b8;">正在同步目录文件列表...</div>`}
+        </div>
+      `;
+		body.scrollTop = prevScrollTop;
+	}
+	function backFromDrawerPreview() {
+		const found = findSessionGlobal(getActiveSessionId());
+		if (found?.host) {
+			delete pinnedDrawerPreviewByHost[found.host.hostId];
+			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
+		}
+		renderInChatFileDrawerBody();
+	}
+	function quoteFileIntoChat(relPath) {
+		closeMobileFile();
+		const input = documentRef?.getElementById?.("globalPromptInput");
+		if (input) {
+			input.value = `请查看文件 @${relPath} 并帮我分析：${input.value}`;
+			input.focus();
+			onComposerInput();
+		}
+		showToast(`📎 已插入 @${relPath}`);
+	}
+	async function requestDirList(hostId, agentId, cwd, subDir, inDrawer = false) {
+		fileProjectCwd = cwd;
+		const host = (getHubState()?.hosts || []).find((h) => h.hostId === hostId);
+		if (inDrawer) delete pinnedDrawerPreviewByHost[hostId];
+		else delete pinnedMainPreviewByHost[hostId];
+		if (host?.lastFilePreview) {
+			if (inDrawer) host.lastFilePreview._showInDrawer = false;
+			else host.lastFilePreview._showInMain = false;
+		}
+		fileLoading = {
+			hostId,
+			cwd,
+			subDir: subDir || "",
+			prevAt: host?.lastFsListing?.at || 0,
+			at: now(),
+			drawer: inDrawer
+		};
+		renderAll();
+		try {
+			const qp = new URLSearchParams({
+				cwd: String(cwd || ""),
+				path: String(subDir || ""),
+				agentId: String(agentId || "")
+			});
+			const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/list?${qp.toString()}`);
+			const fastData = await fastRes.json().catch(() => null);
+			if (fastRes.ok && fastData?.ok) {
+				if (host) host.lastFsListing = {
+					at: now(),
+					agentId: agentId || "",
+					rootCwd: fastData.rootCwd || cwd || "",
+					subDir: fastData.subDir ?? (subDir || ""),
+					entries: fastData.entries || []
+				};
+				fileLoading = null;
+				renderAll();
+				renderFilePanes();
+				return;
+			}
+			if (fastRes.status !== 404 && fastData?.error) {
+				fileLoading = null;
+				showToast("❌ 读取目录失败：" + fastData.error);
+				renderAll();
+				return;
+			}
+		} catch {}
+		let failure = "";
+		try {
+			const out = await dispatchHostCommand(hostId, {
+				type: "list_files",
+				agentId,
+				cwd,
+				subDir
+			});
+			if (out && out.ok === false) failure = out.error || "电脑未接受该指令";
+		} catch (err) {
+			failure = err && err.message || String(err);
+		}
+		if (failure) {
+			fileLoading = null;
+			showToast("❌ 读取目录失败：" + failure);
+			renderAll();
+			return;
+		}
+		for (let i = 0; i < 22 && fileLoading; i++) {
+			await sleepMs(180);
+			if (!fileLoading) break;
+			if (!(await fetchState()).ok) break;
+		}
+		if (fileLoading) {
+			fileLoading = null;
+			showToast("⚠️ 读取目录超时：电脑可能离线，请重新点一下目录");
+		}
+		renderAll();
+		renderFilePanes();
+	}
+	async function clickRealFileEntry(hostId, agentId, cwd, relPath, isDir, inDrawer = false, opts = {}) {
+		if (isDir) {
+			await requestDirList(hostId, agentId, cwd, relPath, inDrawer);
+			return;
+		}
+		const loadSeq = ++filePreviewLoadSeq;
+		const host = (getHubState()?.hosts || []).find((h) => h.hostId === hostId);
+		const cleanRelPath = String(relPath || "");
+		const baseName = cleanRelPath.split("/").filter(Boolean).pop() || cleanRelPath || "file";
+		const listedEntry = (host?.lastFsListing?.entries || []).find((e) => !e?.isDirectory && (e.relPath === cleanRelPath || e.name === baseName));
+		const knownSize = Number(opts?.size ?? listedEntry?.size) || 0;
+		const backupRelPath = String(opts?.backupRelPath || "").trim();
+		const retryContext = {
+			hostId,
+			agentId: agentId || "",
+			cwd: cwd || "",
+			relPath: cleanRelPath,
+			inDrawer: Boolean(inDrawer),
+			size: knownSize,
+			...backupRelPath ? { backupRelPath } : {}
+		};
+		const pinPreviewBox = (box) => {
+			if (host) host.lastFilePreview = box;
+			if (inDrawer) pinnedDrawerPreviewByHost[hostId] = box;
+			else pinnedMainPreviewByHost[hostId] = box;
+			filePreviewLoading = null;
+			renderAll();
+			renderFilePanes();
+		};
+		const pinErrorPreview = (errorMessage) => {
+			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
+			pinPreviewBox({
+				at: now(),
+				agentId: agentId || "",
+				relPath: cleanRelPath,
+				name: baseName,
+				ext,
+				size: knownSize,
+				kind: "error",
+				_loadError: String(errorMessage || "读取文件超时，请点击重新加载"),
+				_retryContext: retryContext,
+				_showInDrawer: Boolean(inDrawer),
+				_showInMain: !inDrawer
+			});
+		};
+		if (!isDemoMode && isImageFileName(cleanRelPath)) {
+			const buildRawStream = (targetPath) => {
+				const sq = new URLSearchParams({
+					path: String(targetPath || ""),
+					...cwd ? { cwd: String(cwd) } : {},
+					...agentId ? { agentId: String(agentId) } : {}
+				}).toString();
+				return `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`;
+			};
+			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
+			pinPreviewBox({
+				at: now(),
+				agentId: agentId || "",
+				relPath: cleanRelPath,
+				name: baseName,
+				ext,
+				kind: "image",
+				size: knownSize,
+				streamUrl: buildRawStream(cleanRelPath),
+				...backupRelPath ? { backupStreamUrl: buildRawStream(backupRelPath) } : {},
+				_imgStatus: "loading",
+				_retryContext: retryContext,
+				_showInDrawer: Boolean(inDrawer),
+				_showInMain: !inDrawer
+			});
+			return;
+		}
+		if (!isDemoMode && isAudioFileName(cleanRelPath)) {
+			const sq = new URLSearchParams({
+				path: String(cleanRelPath || ""),
+				...cwd ? { cwd: String(cwd) } : {},
+				...agentId ? { agentId: String(agentId) } : {}
+			}).toString();
+			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
+			pinPreviewBox({
+				at: now(),
+				agentId: agentId || "",
+				relPath: cleanRelPath,
+				name: baseName,
+				ext,
+				kind: "audio",
+				size: knownSize,
+				streamUrl: `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`,
+				_retryContext: retryContext,
+				_showInDrawer: Boolean(inDrawer),
+				_showInMain: !inDrawer
+			});
+			return;
+		}
+		filePreviewLoading = {
+			hostId,
+			relPath: cleanRelPath,
+			prevAt: host?.lastFilePreview?.at || 0,
+			at: now(),
+			drawer: inDrawer,
+			seq: loadSeq
+		};
+		renderAll();
+		try {
+			const qp = new URLSearchParams({
+				cwd: String(cwd || ""),
+				path: cleanRelPath,
+				agentId: String(agentId || "")
+			});
+			const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/read?${qp.toString()}`);
+			if (loadSeq !== filePreviewLoadSeq) return;
+			const fastData = await fastRes.json().catch(() => null);
+			if (fastRes.ok && fastData?.ok) {
+				const streamQuery = new URLSearchParams({
+					path: String(fastData.relPath || cleanRelPath),
+					...cwd ? { cwd: String(cwd) } : {},
+					...agentId ? { agentId: String(agentId) } : {}
+				}).toString();
+				pinPreviewBox({
+					...fastData,
+					at: now(),
+					agentId: agentId || "",
+					relPath: fastData.relPath || cleanRelPath,
+					streamUrl: fastData.streamUrl || `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`,
+					_retryContext: retryContext,
+					_showInDrawer: Boolean(inDrawer),
+					_showInMain: !inDrawer
+				});
+				return;
+			}
+			if (fastRes.status !== 404 && fastData?.error) {
+				showToast("❌ 读取文件失败：" + fastData.error);
+				pinErrorPreview(fastData.error);
+				return;
+			}
+		} catch {
+			if (loadSeq !== filePreviewLoadSeq) return;
+		}
+		let failure = "";
+		try {
+			const out = await dispatchHostCommand(hostId, {
+				type: "read_file",
+				agentId,
+				cwd,
+				relPath: cleanRelPath
+			});
+			if (loadSeq !== filePreviewLoadSeq) return;
+			if (out && out.ok === false) failure = out.error || "电脑未接受该指令";
+		} catch (err) {
+			if (loadSeq !== filePreviewLoadSeq) return;
+			failure = err && err.message || String(err);
+		}
+		if (failure) {
+			showToast("❌ 读取文件失败：" + failure);
+			pinErrorPreview(failure);
+			return;
+		}
+		for (let i = 0; i < 45 && filePreviewLoading && loadSeq === filePreviewLoadSeq; i++) {
+			await sleepMs(250);
+			if (!filePreviewLoading || loadSeq !== filePreviewLoadSeq) break;
+			const state = await fetchState({ silent: true });
+			if (loadSeq !== filePreviewLoadSeq) return;
+			if (!state.ok) continue;
+		}
+		if (loadSeq !== filePreviewLoadSeq) return;
+		if (filePreviewLoading) {
+			showToast("⚠️ 读取文件超时，可在当前页点重新加载");
+			pinErrorPreview("等待电脑响应超时（可能网络较慢或电脑暂时忙碌），请点击下方按钮重试");
+			return;
+		}
+		renderAll();
+		renderFilePanes();
+	}
+	function renderFilePanes() {
+		if (desktopStageMode !== "code") return;
+		const pane = documentRef?.getElementById?.("desktopStageCodePane");
+		if (!pane || pane.style.display === "none") return;
+		renderFilesTab(pane);
+	}
+	function cancelFilePreviewLoading() {
+		filePreviewLoadSeq += 1;
+		filePreviewLoading = null;
+		renderAll();
+	}
+	function renderFilesTab(container = documentRef?.getElementById?.("mainViewport")) {
+		if (!container) return;
+		const hosts = getHubState()?.hosts || [];
+		const currentHostId = getCurrentHostId();
+		const host = currentHostId === "ALL_HOSTS" ? filePreviewLoading && !filePreviewLoading.drawer && hosts.find((h) => h.hostId === filePreviewLoading.hostId) || hosts.find((h) => pinnedMainPreviewByHost[h.hostId]?._showInMain) || hosts[0] : hosts.find((h) => h.hostId === currentHostId);
+		if (!host) {
+			container.innerHTML = `
+          <div style="padding:48px 20px;text-align:center;">
+            <div style="font-size:32px;margin-bottom:8px;">💻</div>
+            <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">还没有接入电脑</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">请先在电脑终端执行一行安装命令接入本机，即可远程浏览项目代码与文件</div>
+            <button class="pill-action-btn primary" onclick="switchTab('chats')">👉 去查看一行接入命令</button>
+          </div>
+        `;
+			return;
+		}
+		reconcileFileLoading(host);
+		const projects = getHostProjects(host);
+		if (!fileProjectCwd && projects[0]) fileProjectCwd = projects[0].cwd;
+		const firstSession = (host.bridgeState?.tasks || []).find((t) => t.cwd === fileProjectCwd) || (host.bridgeState?.tasks || [])[0];
+		const agentId = firstSession?.id || "";
+		const preview = pinnedMainPreviewByHost[host.hostId] || (host.lastFilePreview?._showInMain ? host.lastFilePreview : null);
+		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId && !filePreviewLoading.drawer) {
+			container.innerHTML = `
+          <div class="breadcrumbs-bar" style="justify-content:space-between;">
+            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;" onclick="cancelFilePreviewLoading()">‹ 返回文件列表</button>
+            <span style="font-weight:700;color:var(--text);">${esc$1(String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "文件")}</span>
+            <span style="width:72px;"></span>
+          </div>
+          <div style="padding:16px 12px;background:#0f172a;min-height:calc(100% - 44px);">
+            ${fileLoadingSpinnerHtml("正在读取文件内容…")}
+          </div>
+        `;
+			return;
+		}
+		if (preview && preview._showInMain) {
+			container.dataset.dshFilesListKey = "";
+			ensureTextPreviewLoaded(host.hostId, preview);
+			if (isHtmlFileName(preview.name || preview.relPath || "")) ensureHtmlPreviewFullLoaded(host.hostId, preview);
+			const kind = previewKind(preview);
+			const mt = getHubState()?.mediaTicket || "";
+			const isMarkdown = kind === "text" && /\.(md|markdown|mdx)$/i.test(preview.name || preview.relPath || "");
+			const isHtml = kind === "text" && isHtmlFileName(preview.name || preview.relPath || "");
+			const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
+			const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
+			const previewKey = `${kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
+			if (container.dataset.dshPreviewKey === previewKey && container.querySelector(".file-preview-body")) return;
+			container.dataset.dshPreviewKey = previewKey;
+			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
+			const canToggleOrigImg = kind === "image" && Boolean(preview.streamUrl) && !/\.(svg|gif)$/i.test(preview.name || "") && (!preview.size || preview.size > 122880);
+			const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, fileProjectCwd || firstSession?.cwd || "", agentId || "");
+			const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
+			const videoMetaUi = kind === "video" ? describeVideoPreviewStatus(preview) : null;
+			const htmlSrcdocAttr = isHtml && !rawHtmlMode ? escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(preview.content || "", {
+				hostId: host.hostId,
+				relPath: preview.relPath || preview.name || "",
+				cwd: fileProjectCwd || firstSession?.cwd || "",
+				agentId: preview.agentId || agentId || "",
+				mediaTicket: mt,
+				origin: locationRef ? locationRef.origin : ""
+			})) : "";
+			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, false) : kind === "video" ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
+               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+                 <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
+                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', false)">${esc$1(videoMetaUi.toggleLabel)}</button>
+                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
+               </div>
+             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false) : kind === "binary" ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+                   <div style="font-size:36px;">📦</div>
+                   <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
+                   <div style="font-size:13px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
+                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "file")}', this)">⬇️ 保存/分享文件</button>` : ""}
+                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:calc(100% - 44px);">
+                   <iframe title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}" style="width:100%;height:calc(100vh - 150px);min-height:460px;border:none;background:#ffffff;display:block;"></iframe>
+                 </div>` : isMarkdown && !rawMdMode ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
+                     ${formatAssistantText(preview.content || "")}
+                   </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">
+                     ${numberedHtml}
+                   </div>`;
+			container.innerHTML = `
+          <div class="breadcrumbs-bar file-preview-header-bar">
+            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr$1(host.hostId)}')">‹ 返回文件列表</button>
+            <span class="file-preview-header-name" title="${esc$1(preview.name)}">${esc$1(preview.name)}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', false)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
+              ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? "📖 渲染" : "</> 源码"}</button>` : ""}
+              ${headerExportBtnHtml}
+              ${kind !== "text" ? "" : `<button class="icon-pill-btn" onclick="copyMainFilePreviewContent('${escJsStr$1(host.hostId)}')">📋 复制</button>`}
+              <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="askAiAboutFile('${escJsStr$1(host.hostId)}', '${escJsStr$1(fileProjectCwd)}', '${escJsStr$1(preview.relPath || preview.name)}')">💬 让 AI 分析</button>
+            </div>
+          </div>
+          ${previewBodyHtml}
+        `;
+			if (isMarkdown && !rawMdMode && firstSession) hydrateInlineChatImages({
+				...firstSession,
+				hostId: host.hostId
+			}, container);
+			else if (kind === "video") {
+				const vidEl = container.querySelector("video.file-preview-video");
+				if (vidEl) mountSmartVideoElement(vidEl);
+			} else if (kind === "image") syncMountedPreviewImage(container);
+			return;
+		}
+		container.dataset.dshPreviewKey = "";
+		const listing = host.lastFsListing;
+		const entries = listing?.entries || [];
+		const loadingDir = fileLoading && fileLoading.hostId === host.hostId && !fileLoading.drawer;
+		const rootCwd = listing?.rootCwd || fileProjectCwd;
+		const activeSubDir = loadingDir ? fileLoading.subDir || "" : listing?.subDir || "";
+		const filesListKey = `${host.hostId}:${fileProjectCwd}:${rootCwd}:${activeSubDir}:${loadingDir ? 1 : 0}:${listing?.at || 0}:${entries.length}:${projects.map((p) => p.cwd).join(",")}`;
+		if (container.dataset.dshFilesListKey === filesListKey && container.querySelector(".breadcrumbs-bar")) return;
+		container.dataset.dshFilesListKey = filesListKey;
+		const dirNavKey = `${host.hostId}:${rootCwd}:${activeSubDir}`;
+		const sameDirAsBefore = container.dataset.dshDirNavKey === dirNavKey;
+		container.dataset.dshDirNavKey = dirNavKey;
+		const prevScrollTop = sameDirAsBefore ? container.scrollTop : 0;
+		const crumbs = buildBreadcrumbSegments(activeSubDir);
+		const projectPillsHtml = `
+        <div class="filter-strip" style="border-bottom:1px solid var(--hairline);">
+          ${projects.map((p) => `
+            <button class="filter-pill ${p.cwd === fileProjectCwd ? "active" : ""}" onclick="requestDirList('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(p.cwd)}', '')">📁 ${esc$1(p.name)}</button>
+          `).join("")}
+        </div>
+      `;
+		const breadcrumbHtml = `
+        <div class="breadcrumbs-bar">
+          <span class="crumb-link" onclick="requestDirList('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(rootCwd)}', '')">🏠 根目录</span>
+          ${crumbs.map((c, index) => {
+			return "<span style=\"color:#94a3b8;\">/</span>" + (index === crumbs.length - 1 ? `<span style="font-weight:600;color:var(--text);">${esc$1(c.name)}</span>` : `<span class="crumb-link" onclick="requestDirList('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(rootCwd)}', '${escJsStr$1(c.path)}')">${esc$1(c.name)}</span>`);
+		}).join("")}
+          ${crumbs.length === 0 ? `<span style="color:#94a3b8;margin-left:auto;font-family:monospace;">${esc$1(rootCwd)}</span>` : ""}
+        </div>
+      `;
+		const listHtml = loadingDir ? fileLoadingSpinnerHtml(activeSubDir ? `正在读取 ${activeSubDir} …` : "正在读取目录…") : entries.map((e) => `
+        <div class="file-row" onclick="clickRealFileEntry('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(listing?.rootCwd || fileProjectCwd)}', '${escJsStr$1(e.relPath)}', ${Boolean(e.isDirectory)}, false)">
+          <div class="file-row-left">
+            <span style="font-size:18px;">${fileEntryIcon(e)}</span>
+            <span style="font-weight:500;">${esc$1(e.name)}</span>
+          </div>
+          <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? "目录" : formatBytes(e.size)} ›</span>
+        </div>
+      `).join("") || `<div style="padding:36px;text-align:center;color:#94a3b8;">点击上方项目胶囊加载远程目录...</div>`;
+		container.innerHTML = projectPillsHtml + breadcrumbHtml + `<div>${listHtml}</div>`;
+		container.scrollTop = prevScrollTop;
+	}
+	function closeMainFilePreview(hostId) {
+		delete pinnedMainPreviewByHost[hostId];
+		const host = (getHubState()?.hosts || []).find((h) => h.hostId === hostId);
+		if (host?.lastFilePreview) host.lastFilePreview._showInMain = false;
+		renderAll();
+	}
+	function askAiAboutFile(hostId, cwd, fileName) {
+		if (desktopStageMode === "code") switchDesktopStage("chat");
+		switchTab("chats");
+		setNewTaskDraftTarget(hostId, cwd);
+		openNewTaskSheet();
+		const input = documentRef?.getElementById?.("newTaskInput");
+		if (input) input.value = `请帮我阅读并分析 @${fileName} 文件，看看有没有可以优化的地方：`;
+	}
+	function switchDesktopStage(mode) {
+		desktopStageMode = mode;
+		documentRef?.getElementById?.("stageBtnChat")?.classList?.toggle("active", mode === "chat");
+		documentRef?.getElementById?.("stageBtnCode")?.classList?.toggle("active", mode === "code");
+		const chatBox = documentRef?.getElementById?.("chatMessages");
+		const composer = documentRef?.getElementById?.("chatComposerBar");
+		const codePane = documentRef?.getElementById?.("desktopStageCodePane");
+		if (mode === "code") {
+			if (chatBox) chatBox.style.display = "none";
+			if (composer) composer.style.display = "none";
+			renderAttachmentStrip("chat");
+			if (codePane) codePane.style.display = "block";
+			const found = findSessionGlobal(getActiveSessionId());
+			if (found) {
+				fileProjectCwd = found.session.cwd;
+				requestDirList(found.session.hostId, found.session.id, found.session.cwd, "");
+			}
+			if (codePane) renderFilesTab(codePane);
+		} else {
+			if (chatBox) chatBox.style.display = "flex";
+			if (composer) composer.style.display = "flex";
+			if (codePane) codePane.style.display = "none";
+			renderAttachmentStrip("chat");
+		}
+	}
+	function preservePreviewUiState(nextState) {
+		const prevHosts = getHubState()?.hosts || [];
+		for (const host of nextState?.hosts || []) {
+			const prevHostObj = prevHosts.find((h) => h.hostId === host.hostId);
+			const prevListing = prevHostObj?.lastFsListing;
+			if (prevListing && (!host.lastFsListing || (prevListing.at || 0) >= (host.lastFsListing.at || 0))) host.lastFsListing = prevListing;
+			const prev = prevHostObj?.lastFilePreview;
+			const next = host.lastFilePreview;
+			if (prev && (!next || (prev.at || 0) > (next.at || 0))) host.lastFilePreview = prev;
+			else if (prev && next && prev.at === next.at && prev.relPath === next.relPath) {
+				next._showInMain = Boolean(prev._showInMain);
+				next._showInDrawer = Boolean(prev._showInDrawer);
+				next._origImage = Boolean(prev._origImage);
+				next._transcodeVideo = Boolean(prev._transcodeVideo);
+				next._rawVideo = Boolean(prev._rawVideo);
+				if (!next.videoProbe && prev.videoProbe) next.videoProbe = prev.videoProbe;
+				if (!next.streamUrl && prev.streamUrl) next.streamUrl = prev.streamUrl;
+				if ((next.content === void 0 || prev._fullHtmlFetched) && prev.content !== void 0) {
+					next.content = prev.content;
+					if (prev._fullHtmlFetched) {
+						next._fullHtmlFetched = true;
+						next.kind = "text";
+						next.truncated = false;
+					}
+				}
+			}
+			const syncPinned = (pinnedMapObj, flagKey) => {
+				const pinned = pinnedMapObj[host.hostId];
+				if (pinned && !pinned._loadError && !(pinned.kind === "image" && pinned.streamUrl) && next && next.relPath === pinned.relPath && next.at >= (pinned.at || 0)) {
+					if ((next.content === void 0 || pinned._fullHtmlFetched) && pinned.content !== void 0) {
+						next.content = pinned.content;
+						if (pinned._fullHtmlFetched) {
+							next._fullHtmlFetched = true;
+							next.kind = "text";
+							next.truncated = false;
+						}
+					}
+					if (!next.streamUrl && pinned.streamUrl) next.streamUrl = pinned.streamUrl;
+					if (!next.backupStreamUrl && pinned.backupStreamUrl) next.backupStreamUrl = pinned.backupStreamUrl;
+					if (!next.videoProbe && pinned.videoProbe) next.videoProbe = pinned.videoProbe;
+					if (pinned._retryContext) next._retryContext = pinned._retryContext;
+					if (pinned._reloadNonce) next._reloadNonce = pinned._reloadNonce;
+					if (pinned._imgStatus) next._imgStatus = pinned._imgStatus;
+					if (pinned._imgDims) next._imgDims = pinned._imgDims;
+					next._origImage = Boolean(pinned._origImage);
+					next._transcodeVideo = Boolean(pinned._transcodeVideo);
+					next._rawVideo = Boolean(pinned._rawVideo);
+					next[flagKey] = true;
+					pinnedMapObj[host.hostId] = next;
+				}
+			};
+			syncPinned(pinnedDrawerPreviewByHost, "_showInDrawer");
+			syncPinned(pinnedMainPreviewByHost, "_showInMain");
+		}
+	}
+	return {
+		artifactsExpandedSessionIds,
+		filesExpandedSessionIds,
+		filesCardReviewedSigBySession,
+		pinnedDrawerPreviewByHost,
+		pinnedMainPreviewByHost,
+		getDesktopStageMode: () => desktopStageMode,
+		getFileProjectCwd: () => fileProjectCwd,
+		setFileProjectCwd: (cwd) => {
+			fileProjectCwd = String(cwd || "");
+		},
+		clearDrawerChangedFiles: () => {
+			drawerChangedFilesSessionId = null;
+		},
+		getPinnedPreviewTarget,
+		pinDrawerOptimisticPreview,
+		toggleSessionArtifactsCard,
+		toggleFilesChangedCard,
+		reviewFilesChangedCard,
+		openChangedFilesDrawer,
+		openInChatFileDrawer,
+		openChatFileLink,
+		ensureTextPreviewLoaded,
+		ensureHtmlPreviewFullLoaded,
+		syncMountedPreviewImage,
+		onPreviewImageLoad,
+		onPreviewImageError,
+		retryFilePreview,
+		toggleOriginalPreviewImage,
+		reconcileFileLoading,
+		renderInChatFileDrawerBody,
+		backFromDrawerPreview,
+		quoteFileIntoChat,
+		requestDirList,
+		clickRealFileEntry,
+		renderFilePanes,
+		cancelFilePreviewLoading,
+		renderFilesTab,
+		closeMainFilePreview,
+		askAiAboutFile,
+		switchDesktopStage,
+		preservePreviewUiState
 	};
 }
 // hub/web/src/utils/image-compress.js
@@ -25170,12 +27477,16 @@ function initHubController() {
 		} catch {}
 	}
 	let syncEngine = null;
+	let filePreviewCtrl = null;
+	let fileExportCtrl = null;
+	let videoPlaybackCtrl = null;
+	let inlineMediaCtrl = null;
+	let htmlSandboxCtrl = null;
 	let currentHostId = "ALL_HOSTS";
 	let currentProject = "ALL";
 	let currentTab = "chats";
 	let searchQuery = "";
 	let activeSessionId = "";
-	let desktopStageMode = "chat";
 	const authClient = createAuthClient({
 		isDemoMode,
 		getDemoSandbox: () => demoSandbox,
@@ -25221,6 +27532,92 @@ function initHubController() {
 		}
 	});
 	const { setConnectionBanner, saveCachedHubStateSnapshot, loadCachedHubStateSnapshot, reloadWithFreshAppShell, triggerAppShellUpgradeReload, applyHubState, fetchState, scheduleFallbackStateSync, scheduleSeqMismatchResync, connectSSE, closeSSE, manualReconnectNow, resumeForegroundSync } = syncEngine;
+	filePreviewCtrl = createFilePreviewController({
+		isDemoMode,
+		getHubState: () => sessionStore.getHubState(),
+		getCurrentHostId: () => currentHostId,
+		getActiveSessionId: () => activeSessionId,
+		getLangPref: () => langPref,
+		getTriageCtrl: () => triageCtrl,
+		findSessionGlobal,
+		apiFetch,
+		fetchState,
+		dispatchHostCommand: (hId, payload) => dispatchHostCommand(hId, payload),
+		resolvePreviewDownloadUrl: (...args) => fileExportCtrl.resolvePreviewDownloadUrl(...args),
+		buildHeaderExportBtnHtml: (...args) => fileExportCtrl.buildHeaderExportBtnHtml(...args),
+		hydrateInlineChatImages: (...args) => inlineMediaCtrl.hydrateInlineChatImages(...args),
+		mountSmartVideoElement: (...args) => videoPlaybackCtrl.mountSmartVideoElement(...args),
+		openSheet: (id) => openSheet(id),
+		closeMobileFile: () => closeMobileFile(),
+		switchTab: (tab) => switchTab(tab),
+		setNewTaskDraftTarget: (hostId, cwd) => {
+			newTaskHostId = hostId;
+			newTaskCwd = cwd;
+		},
+		openNewTaskSheet: () => openNewTaskSheet(),
+		onComposerInput: () => onComposerInput(),
+		renderAttachmentStrip: (target) => renderAttachmentStrip(target),
+		invalidateChatKey: () => {
+			lastRenderedChatKey = "";
+		},
+		renderActiveChatStage: () => renderActiveChatStage(),
+		renderAll: () => renderAll(),
+		showToast: (msg) => showToast(msg)
+	});
+	const { artifactsExpandedSessionIds, filesExpandedSessionIds, filesCardReviewedSigBySession, pinnedDrawerPreviewByHost, pinnedMainPreviewByHost, getPinnedPreviewTarget, toggleSessionArtifactsCard, toggleFilesChangedCard, reviewFilesChangedCard, openChangedFilesDrawer, openInChatFileDrawer, openChatFileLink, ensureHtmlPreviewFullLoaded, onPreviewImageLoad, onPreviewImageError, retryFilePreview, toggleOriginalPreviewImage, reconcileFileLoading, renderInChatFileDrawerBody, backFromDrawerPreview, quoteFileIntoChat, requestDirList, clickRealFileEntry, renderFilePanes, cancelFilePreviewLoading, renderFilesTab, closeMainFilePreview, askAiAboutFile, switchDesktopStage, preservePreviewUiState } = filePreviewCtrl;
+	htmlSandboxCtrl = createHtmlSandboxController({
+		getHubState: () => sessionStore.getHubState(),
+		getLangPref: () => langPref,
+		getActiveSessionId: () => activeSessionId,
+		getFileProjectCwd: () => filePreviewCtrl.getFileProjectCwd(),
+		findSessionGlobal,
+		getPinnedPreviewTarget,
+		ensureHtmlPreviewFullLoaded,
+		trackOverlay: (k, fn) => trackOverlay(k, fn),
+		dismissOverlay: (k, fn) => dismissOverlay(k, fn),
+		showToast: (msg) => showToast(msg),
+		renderAll: () => renderAll(),
+		renderFilePanes
+	});
+	const { toggleMdPreviewMode, toggleHtmlPreviewMode, openInlineHtmlPreview, openFullscreenHtmlFromPreview, closeFullscreenHtmlPreview, toggleFullscreenHtmlSource, reloadFullscreenHtmlPreview } = htmlSandboxCtrl;
+	fileExportCtrl = createFileExportController({
+		isDemoMode,
+		getHubState: () => sessionStore.getHubState(),
+		getToken,
+		getActiveSessionId: () => activeSessionId,
+		getFileProjectCwd: () => filePreviewCtrl.getFileProjectCwd(),
+		findSessionGlobal,
+		getPinnedPreviewTarget,
+		getActiveHtmlOverlay: () => htmlSandboxCtrl.getActiveHtmlOverlay(),
+		openSheet: (id) => openSheet(id),
+		closeSheet: (id) => closeSheet(id),
+		copyText: (txt, opts) => copyText(txt, opts),
+		showToast: (msg) => showToast(msg)
+	});
+	const { downloadPreviewMedia, downloadFullscreenHtmlPreview, openFileExportSheet, exportCurrentFileOriginal, exportCurrentMarkdownHtml, copyCurrentFileText, printCurrentMarkdownToPdf } = fileExportCtrl;
+	videoPlaybackCtrl = createVideoPlaybackController({
+		getHubState: () => sessionStore.getHubState(),
+		getToken,
+		getLangPref: () => langPref,
+		getPinnedPreviewTarget,
+		downloadPreviewMedia,
+		showToast: (msg) => showToast(msg),
+		renderAll: () => renderAll(),
+		renderFilePanes
+	});
+	const { mountSmartVideoElement, maybeAccelerateVideoViaP2p, onSmartVideoLoadedMeta, onSmartVideoError, switchVideoTranscodeMode } = videoPlaybackCtrl;
+	inlineMediaCtrl = createInlineMediaController({
+		getHubState: () => sessionStore.getHubState(),
+		getActiveSessionId: () => activeSessionId,
+		findSessionGlobal,
+		toWorkspaceRelPath,
+		openChatFileLink,
+		getOptimisticPreviewImages: (optId) => optimisticPreviewImagesByOptId.get(optId),
+		pinDrawerOptimisticPreview: (hId, box) => filePreviewCtrl.pinDrawerOptimisticPreview(hId, box),
+		openSheet: (id) => openSheet(id),
+		renderInChatFileDrawerBody
+	});
+	const { retryInlineMediaImage, hydrateInlineChatImages, openOptimisticImagePreview, openUserBubbleImage } = inlineMediaCtrl;
 	const overlayStack = [];
 	let suppressPopstateCount = 0;
 	let lastRenderedChatKey = "";
@@ -25837,7 +28234,7 @@ function initHubController() {
 		document.body.classList.toggle("DesktopSplitMode", !isPhone);
 		document.getElementById("btnPhoneMode")?.classList.toggle("active", isPhone);
 		document.getElementById("btnDesktopMode")?.classList.toggle("active", !isPhone);
-		if (isPhone && desktopStageMode === "code") switchDesktopStage("chat");
+		if (isPhone && filePreviewCtrl.getDesktopStageMode() === "code") switchDesktopStage("chat");
 		if (!isPhone && !activeSessionId) {
 			const first = getNormalizedSessions()[0];
 			if (first) {
@@ -25847,12 +28244,6 @@ function initHubController() {
 		}
 		renderAll();
 	}
-	let fileProjectCwd = "";
-	let fileLoading = null;
-	let filePreviewLoading = null;
-	let filePreviewLoadSeq = 0;
-	const pinnedDrawerPreviewByHost = {};
-	const pinnedMainPreviewByHost = {};
 	let actionTargetSession = null;
 	let actionTargetHostId = "";
 	let confirmSheetDelete = false;
@@ -25940,7 +28331,7 @@ function initHubController() {
 			searchBox.style.display = "none";
 			renderSettingsTab();
 		}
-		if (desktopStageMode === "code") renderFilePanes();
+		if (filePreviewCtrl.getDesktopStageMode() === "code") renderFilePanes();
 		if (activeSessionId) renderActiveChatStage();
 		else if (window.innerWidth >= 769 && document.body.classList.contains("DesktopSplitMode")) {
 			const first = normalizedSessions[0];
@@ -28096,7 +30487,7 @@ function initHubController() {
 			const card = document.getElementById("composerUnifiedCard");
 			if (card && card.classList) card.classList.toggle("has-attachments", list.length > 0);
 		}
-		if (!list.length || target === "chat" && desktopStageMode === "code") {
+		if (!list.length || target === "chat" && filePreviewCtrl.getDesktopStageMode() === "code") {
 			strip.style.display = "none";
 			strip.innerHTML = "";
 			return;
@@ -28590,167 +30981,6 @@ function initHubController() {
 		}
 		scheduleFallbackStateSync();
 	}
-	const FILES_CARD_STATE_KEY = "dsh_files_card_state_v1";
-	const artifactsExpandedSessionIds = /* @__PURE__ */ new Set();
-	const filesExpandedSessionIds = /* @__PURE__ */ new Set();
-	const filesCardReviewedSigBySession = /* @__PURE__ */ new Map();
-	let drawerChangedFilesSessionId = null;
-	(function restoreFilesCardState() {
-		try {
-			const raw = JSON.parse(localStorage.getItem(FILES_CARD_STATE_KEY) || "{}");
-			if (raw && typeof raw === "object" && raw.reviewed && typeof raw.reviewed === "object") {
-				for (const [k, v] of Object.entries(raw.reviewed)) if (typeof v === "string" && v) filesCardReviewedSigBySession.set(k, v);
-			}
-		} catch {}
-	})();
-	function persistFilesCardState() {
-		try {
-			const reviewed = {};
-			Array.from(filesCardReviewedSigBySession.entries()).slice(-60).forEach(([k, v]) => {
-				reviewed[k] = v;
-			});
-			localStorage.setItem(FILES_CARD_STATE_KEY, JSON.stringify({ reviewed }));
-		} catch {}
-	}
-	function computeChangedFilesMeta(changedFiles) {
-		if (!Array.isArray(changedFiles) || changedFiles.length === 0) return {
-			totalAdd: 0,
-			totalDel: 0,
-			sig: ""
-		};
-		let totalAdd = 0;
-		let totalDel = 0;
-		const names = [];
-		for (const fc of changedFiles) {
-			totalAdd += Number(fc?.added || 0);
-			totalDel += Number(fc?.removed || 0);
-			if (fc?.name) names.push(fc.name);
-		}
-		return {
-			totalAdd,
-			totalDel,
-			sig: `${changedFiles.length}:${totalAdd}:${totalDel}:${names.slice(-3).join(",")}`
-		};
-	}
-	function toggleSessionArtifactsCard(sessionId) {
-		const sid = String(sessionId || activeSessionId || "");
-		if (!sid) return;
-		if (artifactsExpandedSessionIds.has(sid)) artifactsExpandedSessionIds.delete(sid);
-		else artifactsExpandedSessionIds.add(sid);
-		lastRenderedChatKey = "";
-		renderActiveChatStage();
-	}
-	function toggleFilesChangedCard(sessionId) {
-		const sid = String(sessionId || activeSessionId || "");
-		if (!sid) return;
-		if (filesExpandedSessionIds.has(sid)) filesExpandedSessionIds.delete(sid);
-		else filesExpandedSessionIds.add(sid);
-		lastRenderedChatKey = "";
-		renderActiveChatStage();
-	}
-	function reviewFilesChangedCard(sessionId, sig) {
-		const sid = String(sessionId || activeSessionId || "");
-		if (!sid) return;
-		const found = findSessionGlobal(sid);
-		const files = Array.isArray(found?.session?.changedFiles) ? found.session.changedFiles : [];
-		const effectiveSig = String(sig || computeChangedFilesMeta(files).sig || "");
-		if (!effectiveSig) return;
-		filesCardReviewedSigBySession.set(sid, effectiveSig);
-		filesExpandedSessionIds.delete(sid);
-		persistFilesCardState();
-		lastRenderedChatKey = "";
-		renderActiveChatStage();
-		showToast(`✅ 已确认 ${files.length} 个文件改动`);
-	}
-	function openChangedFilesDrawer(sessionId) {
-		const found = findSessionGlobal(String(sessionId || activeSessionId || ""));
-		if (!found) return;
-		if (found.host) {
-			delete pinnedDrawerPreviewByHost[found.host.hostId];
-			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
-		}
-		filePreviewLoading = null;
-		fileProjectCwd = found.session.cwd || "";
-		drawerChangedFilesSessionId = found.session.id;
-		openSheet("inChatFileSheet");
-		document.body.classList.add("mobile-file-open");
-		const titleEl = document.getElementById("inChatFileTitle");
-		if (titleEl) titleEl.textContent = `📝 ${found.session.project} · 改动文件 (${(found.session.changedFiles || []).length})`;
-		renderInChatFileDrawerBody();
-	}
-	async function openInChatFileDrawer() {
-		const found = findSessionGlobal(activeSessionId);
-		if (!found) return;
-		drawerChangedFilesSessionId = null;
-		if (found.host) {
-			delete pinnedDrawerPreviewByHost[found.host.hostId];
-			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
-		}
-		filePreviewLoading = null;
-		fileProjectCwd = found.session.cwd || "";
-		openSheet("inChatFileSheet");
-		document.body.classList.add("mobile-file-open");
-		document.getElementById("inChatFileTitle").textContent = `📂 ${found.session.project} (${found.session.hostName})`;
-		await requestDirList(found.session.hostId, found.session.id, fileProjectCwd, "", true);
-	}
-	function toWorkspaceRelPath(cwd, rawPath) {
-		let clean = String(rawPath || "").replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
-		const cleanCwd = String(cwd || "").replace(/\/+$/, "").trim();
-		if (cleanCwd && clean.startsWith(cleanCwd + "/")) return clean.slice(cleanCwd.length + 1);
-		return clean;
-	}
-	async function openChatFileLink(encodedPath, opts = {}) {
-		let rawPath = String(encodedPath || "").trim();
-		for (let i = 0; i < 2; i += 1) {
-			if (!/%[0-9a-fA-F]{2}/.test(rawPath)) break;
-			try {
-				const dec = decodeURIComponent(rawPath);
-				if (dec === rawPath) break;
-				rawPath = dec;
-			} catch {
-				break;
-			}
-		}
-		if (!rawPath) return;
-		const effectiveSid = !document.getElementById("chatFullscreen")?.classList.contains("open") && triageCtrl?.isOpen() && triageCtrl?.getTopSessionId?.() || activeSessionId;
-		const found = findSessionGlobal(effectiveSid);
-		if (!found) return;
-		drawerChangedFilesSessionId = null;
-		const sessionArts = Array.isArray(found.session.artifacts) ? found.session.artifacts : [];
-		const cleanLookup = rawPath.replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").trim();
-		if (!cleanLookup.startsWith("/") && sessionArts.length > 0) {
-			const matchedArt = sessionArts.find((a) => a?.path && (a.name?.toLowerCase() === cleanLookup.toLowerCase() || a.path.endsWith("/" + cleanLookup)));
-			if (matchedArt?.path) rawPath = matchedArt.path;
-		}
-		fileProjectCwd = found.session.cwd || "";
-		const relPath = toWorkspaceRelPath(fileProjectCwd, rawPath);
-		const backupRelPath = opts?.backupRelPath ? toWorkspaceRelPath(fileProjectCwd, String(opts.backupRelPath)) : "";
-		const baseName = relPath.split("/").filter(Boolean).pop() || relPath || "file";
-		openSheet("inChatFileSheet");
-		document.body.classList.add("mobile-file-open");
-		const titleEl = document.getElementById("inChatFileTitle");
-		if (titleEl) titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
-		if (/\.(blend|blend1|fbx|obj|glb|gltf|dae|abc|usd|usdz|zip|tar|gz|dmg|pkg)$/i.test(baseName)) {
-			const ext = "." + (baseName.split(".").pop() || "").toLowerCase();
-			found.host.lastFilePreview = {
-				at: Date.now(),
-				agentId: found.session.id,
-				relPath,
-				name: baseName,
-				ext,
-				size: 0,
-				kind: "binary",
-				mime: "application/octet-stream",
-				_showInDrawer: true,
-				_showInMain: false
-			};
-			pinnedDrawerPreviewByHost[found.session.hostId] = found.host.lastFilePreview;
-			filePreviewLoading = null;
-			renderInChatFileDrawerBody();
-			return;
-		}
-		await clickRealFileEntry(found.session.hostId, found.session.id, fileProjectCwd, relPath, false, true, { ...backupRelPath ? { backupRelPath } : {} });
-	}
 	let activePluginDetailSpec = null;
 	let togglingPluginKey = "";
 	function findHostAntigravityPlugin(host, { catalogId = "", dir = "", sidecarId = "" } = {}) {
@@ -29232,1965 +31462,6 @@ function initHubController() {
 			return;
 		}
 		showToast(`💬 未在当前在线列表中找到对话 (${cleanId.slice(0, 8)}…)`);
-	}
-	function retryInlineMediaImage(imgEl, { hideOnFail = false } = {}) {
-		if (!imgEl || !imgEl.isConnected) return;
-		const freshMt = hubState.mediaTicket || "";
-		const rawFallback = imgEl.dataset?.fallbackSrc || "";
-		if (rawFallback && imgEl.dataset.usedFallback !== "1") {
-			imgEl.dataset.usedFallback = "1";
-			const card = imgEl.closest(".user-msg-img-card");
-			if (card && imgEl.dataset.backupPath) card.dataset.activeImgPath = imgEl.dataset.backupPath;
-			imgEl.src = refreshMediaUrlAuth(rawFallback, freshMt);
-			return;
-		}
-		const rtCount = Number(imgEl.dataset?.rtTried || "0");
-		if (rtCount < 1 && imgEl.src && !imgEl.src.startsWith("data:")) {
-			imgEl.dataset.rtTried = String(rtCount + 1);
-			const curSrc = imgEl.src;
-			setTimeout(() => {
-				if (!imgEl.isConnected) return;
-				const latestMt = hubState.mediaTicket || "";
-				const refreshed = refreshMediaUrlAuth(curSrc, latestMt);
-				imgEl.src = `${refreshed}${refreshed.includes("?") ? "&" : "?"}_rt=${rtCount + 1}`;
-			}, 800);
-			return;
-		}
-		if (hideOnFail) imgEl.style.display = "none";
-	}
-	async function hydrateInlineChatImages(session, containerEl) {
-		if (!session || !containerEl) return;
-		const mt = hubState.mediaTicket || "";
-		const sessionArts = Array.isArray(session.artifacts) ? session.artifacts : [];
-		const resolveLocalRelPath = (rawLocalPath) => {
-			let target = String(rawLocalPath || "").trim();
-			if (!target.startsWith("/") && !/^[A-Za-z]:[/\\]/.test(target) && sessionArts.length > 0) {
-				const matched = sessionArts.find((a) => a?.path && (a.name?.toLowerCase() === target.toLowerCase() || a.path.endsWith("/" + target)));
-				if (matched?.path) target = matched.path;
-			}
-			return toWorkspaceRelPath(session.cwd || "", target);
-		};
-		const pendingVideos = Array.from(containerEl.querySelectorAll(".md-local-video-pending[data-local-video-path]"));
-		if (pendingVideos.length > 0) {
-			window.__dshInlineVideoCache = window.__dshInlineVideoCache || {};
-			for (const vNode of pendingVideos) {
-				const vPath = vNode.getAttribute("data-local-video-path") || "";
-				if (!vPath) continue;
-				const relPath = resolveLocalRelPath(vPath);
-				const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || "video.mp4";
-				const encodedPath = encodeURIComponent(vPath).replace(/'/g, "%27");
-				const vFallbackSrc = buildFastStreamUrl(session.hostId, relPath, {
-					cwd: session.cwd || "",
-					agentId: session.id || "",
-					mediaTicket: mt
-				});
-				const vHlsSrc = vFallbackSrc.replace("/fs/stream?", "/fs/hls/index.m3u8?");
-				window.__dshInlineVideoCache[vPath] = vFallbackSrc;
-				vNode.classList.remove("md-local-video-pending");
-				vNode.removeAttribute("onclick");
-				vNode.innerHTML = `<video class="md-inline-video" src="${vFallbackSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · 点此打开大屏预览</span>`;
-			}
-		}
-		const pendingUserNodes = Array.from(containerEl.querySelectorAll(".md-user-img-pending[data-local-img-path]"));
-		for (const uNode of pendingUserNodes) {
-			const primaryPath = uNode.getAttribute("data-local-img-path") || "";
-			const backupPath = uNode.getAttribute("data-backup-img-path") || "";
-			const label = uNode.getAttribute("data-img-label") || "image";
-			if (!primaryPath) continue;
-			const relPrimary = resolveLocalRelPath(primaryPath);
-			const isLosslessAnim = /\.(svg|gif)$/i.test(label);
-			const primarySrc = buildFastStreamUrl(session.hostId, relPrimary, {
-				cwd: session.cwd || "",
-				agentId: session.id || "",
-				thumb: !isLosslessAnim,
-				mediaTicket: mt
-			});
-			const backupSrc = backupPath ? buildFastStreamUrl(session.hostId, resolveLocalRelPath(backupPath), {
-				cwd: session.cwd || "",
-				agentId: session.id || "",
-				thumb: !isLosslessAnim,
-				mediaTicket: mt
-			}) : "";
-			uNode.classList.remove("md-user-img-pending");
-			uNode.dataset.activeImgPath = primaryPath;
-			uNode.innerHTML = `<img class="user-msg-thumb saveable-preview-img" src="${primarySrc}" data-fallback-src="${backupSrc}" data-backup-path="${esc$1(backupPath)}" alt="${esc$1(label)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this, { hideOnFail: true })" /><span class="user-msg-img-badge">🔍 ${esc$1(label)}</span>`;
-		}
-		const pendingNodes = Array.from(containerEl.querySelectorAll(".md-local-img-pending[data-local-img-path]"));
-		if (pendingNodes.length === 0) return;
-		window.__dshInlineImgCache = window.__dshInlineImgCache || {};
-		for (const node of pendingNodes) {
-			const imgPath = node.getAttribute("data-local-img-path") || "";
-			if (!imgPath) continue;
-			const relPath = resolveLocalRelPath(imgPath);
-			const baseName = relPath.split(/[/\\]/).filter(Boolean).pop() || "image";
-			const isLosslessAnim = /\.(svg|gif)$/i.test(baseName);
-			const srcUrl = buildFastStreamUrl(session.hostId, relPath, {
-				cwd: session.cwd || "",
-				agentId: session.id || "",
-				thumb: !isLosslessAnim,
-				mediaTicket: mt
-			});
-			window.__dshInlineImgCache[imgPath] = srcUrl;
-			node.classList.remove("md-local-img-pending");
-			node.innerHTML = `<img class="md-inline-img" src="${srcUrl}" alt="${esc$1(baseName)}" loading="lazy" decoding="async" onerror="retryInlineMediaImage(this)" />`;
-		}
-	}
-	function openOptimisticImagePreview(optId, idx = 0) {
-		const list = optimisticPreviewImagesByOptId.get(String(optId || ""));
-		const item = Array.isArray(list) ? list[Number(idx) || 0] : null;
-		const found = findSessionGlobal(activeSessionId);
-		if (!item || !found?.host) return;
-		drawerChangedFilesSessionId = null;
-		filePreviewLoading = null;
-		found.host.lastFilePreview = {
-			at: Date.now(),
-			agentId: found.session.id,
-			relPath: item.name,
-			name: item.name,
-			kind: "image",
-			mime: item.mime || "image/jpeg",
-			size: item.size || 0,
-			dataBase64: item.dataBase64,
-			_showInDrawer: true,
-			_showInMain: false
-		};
-		pinnedDrawerPreviewByHost[found.host.hostId] = found.host.lastFilePreview;
-		openSheet("inChatFileSheet");
-		document.body.classList.add("mobile-file-open");
-		const titleEl = document.getElementById("inChatFileTitle");
-		if (titleEl) titleEl.textContent = `🖼️ ${item.name}`;
-		renderInChatFileDrawerBody();
-	}
-	async function openUserBubbleImage(cardEl, encodedPrimary, encodedBackup = "") {
-		const activeRaw = cardEl?.dataset?.activeImgPath || "";
-		let primary = "";
-		let backup = "";
-		try {
-			primary = decodeURIComponent(String(encodedPrimary || ""));
-		} catch {
-			primary = String(encodedPrimary || "");
-		}
-		try {
-			backup = decodeURIComponent(String(encodedBackup || ""));
-		} catch {
-			backup = String(encodedBackup || "");
-		}
-		const firstChoice = activeRaw || primary || backup;
-		const secondChoice = firstChoice === primary && backup ? backup : firstChoice === backup && primary ? primary : "";
-		if (!firstChoice) return;
-		await openChatFileLink(encodeURIComponent(firstChoice), { ...secondChoice ? { backupRelPath: secondChoice } : {} });
-	}
-	const previewTextCache = /* @__PURE__ */ new Map();
-	async function ensureTextPreviewLoaded(hostId, preview) {
-		if (!preview || preview.content !== void 0 || !preview.hasBlob || previewKind(preview) !== "text") return;
-		const cacheKey = `${hostId}:${preview.at}`;
-		if (previewTextCache.has(cacheKey)) {
-			preview.content = previewTextCache.get(cacheKey);
-			return;
-		}
-		previewTextCache.set(cacheKey, "正在按需加载大文本预览…");
-		try {
-			const content = (await (await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/file-preview?at=${encodeURIComponent(preview.at || 0)}&format=json`)).json().catch(() => ({})))?.preview?.content ?? "（预览已过期，请重新点击文件加载）";
-			previewTextCache.set(cacheKey, content);
-			preview.content = content;
-			renderAll();
-			renderFilePanes();
-		} catch {
-			previewTextCache.delete(cacheKey);
-		}
-	}
-	async function ensureHtmlPreviewFullLoaded(hostId, preview) {
-		if (!preview || !isHtmlFileName(preview.name || preview.relPath || "")) return;
-		await ensureTextPreviewLoaded(hostId, preview);
-		if (preview._fullHtmlFetched) return;
-		const rawContent = String(preview.content || "");
-		const utf8ByteLen = rawContent && typeof TextEncoder !== "undefined" ? new TextEncoder().encode(rawContent).length : rawContent.length;
-		if (!(Boolean(preview.streamUrl) && (!preview.size || preview.size <= 5242880) && (Boolean(preview.truncated) || !rawContent || rawContent.includes("文件过大已截断") || typeof preview.size === "number" && preview.size > utf8ByteLen + 64))) return;
-		preview._fullHtmlFetched = true;
-		try {
-			const res = await apiFetch(preview.streamUrl);
-			if (res.ok) {
-				const fullText = await res.text();
-				if (fullText) {
-					preview.content = fullText;
-					preview.kind = "text";
-					preview.truncated = false;
-					renderAll();
-					renderFilePanes();
-				}
-			}
-		} catch {
-			preview._fullHtmlFetched = false;
-		}
-	}
-	function getPinnedPreviewTarget(hostId, inDrawer = false) {
-		const pinned = inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId];
-		if (pinned) return pinned;
-		return (hubState.hosts || []).find((h) => h.hostId === hostId)?.lastFilePreview || null;
-	}
-	function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, canToggleOrigImg) {
-		const imgSrc = imagePreviewSrc(preview, mt);
-		const backupSrc = backupImagePreviewSrc(preview, mt);
-		const initialState = preview.dataBase64 ? "is-loaded" : preview._imgStatus === "loaded" ? "is-loaded" : preview._imgStatus === "error" ? "is-error" : "is-loading";
-		const sizeText = preview.size > 0 ? formatBytes(preview.size) : preview._imgDims || (preview._origImage ? "无损原图" : "智能高清图");
-		const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
-		const imgInlineStyle = inDrawer ? "" : " style=\"max-width:100%;max-height:62vh;object-fit:contain;border-radius:8px;transition:opacity 0.18s ease;\"";
-		return `<div class="file-preview-body" style="padding:16px;background:#0f172a;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;">
-        <div class="img-preview-stage ${initialState}">
-          <div class="img-preview-loader">
-            <div class="file-loading-dot"></div>
-            <div class="img-preview-loader-text">正在加载图片…</div>
-          </div>
-          <img class="saveable-preview-img${inDrawer ? " drawer-preview-img" : ""}" src="${esc$1(imgSrc)}" data-backup-src="${esc$1(backupSrc)}" data-host-id="${esc$1(hostId)}" data-in-drawer="${inDrawer ? "1" : "0"}" data-download-url="${esc$1(dlUrl || imgSrc)}" data-file-name="${esc$1(preview.name || "image.png")}" alt="${esc$1(preview.name || "image")}" decoding="async"${imgInlineStyle} onload="onPreviewImageLoad(this)" onerror="onPreviewImageError(this)" />
-          <div class="img-preview-error-box">
-            <div style="font-size:28px;">🖼️</div>
-            <div class="img-preview-error-text" style="font-size:13px;line-height:1.5;">图片加载超时或连接中断</div>
-            <div class="img-preview-error-actions">
-              <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">🔄 重新加载</button>
-              ${canToggleOrigImg && !preview._origImage ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">🔍 尝试加载原图</button>` : ""}
-            </div>
-          </div>
-        </div>
-        <div class="file-preview-meta-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;font-size:12px;color:#94a3b8;">
-          <span class="img-preview-size-label">${esc$1(sizeText)} · 长按或点按钮保存图片</span>
-          <button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl || imgSrc)}', '${escJsStr$1(preview.name || "image.png")}', this)">⬇️ 保存图片</button>
-          ${canToggleOrigImg ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">${preview._origImage ? "⚡ 切回智能省流图" : "🔍 查看无损原图"}</button>` : ""}
-        </div>
-      </div>`;
-	}
-	function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
-		const audioSrc = audioPreviewSrc(preview, mt);
-		const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
-		const extBadge = String(preview.ext || (preview.name || "").split(".").pop() || "AUDIO").replace(/^\./, "").toUpperCase();
-		const sizeText = preview.size > 0 ? `${extBadge} · ${formatBytes(preview.size)} · 流式在线播放` : `${extBadge} · 流式在线播放`;
-		return `<div class="file-preview-body" style="padding:24px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
-        <div class="file-preview-audio-card">
-          <div class="file-preview-audio-art" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M9 18V5l12-2v13"></path>
-              <circle cx="6" cy="18" r="3"></circle>
-              <circle cx="18" cy="16" r="3"></circle>
-            </svg>
-          </div>
-          <div class="file-preview-audio-name">${esc$1(preview.name || "audio.mp3")}</div>
-          <div class="file-preview-audio-meta">${esc$1(sizeText)}</div>
-          <audio class="file-preview-audio" controls playsinline preload="metadata" src="${esc$1(audioSrc)}"></audio>
-          <div class="audio-speed-row">
-            <button type="button" class="audio-speed-btn active" onclick="setPreviewAudioRate(this, 1)">1.0x</button>
-            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.25)">1.25x</button>
-            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 1.5)">1.5x</button>
-            <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 2)">2.0x</button>
-          </div>
-          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
-            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "audio.mp3")}', this)">⬇️ 保存/分享音频</button>` : ""}
-          </div>
-        </div>
-      </div>`;
-	}
-	function setPreviewAudioRate(btn, rate) {
-		const card = btn?.closest?.(".file-preview-audio-card");
-		const audioEl = card?.querySelector?.("audio.file-preview-audio");
-		if (audioEl) try {
-			audioEl.playbackRate = Number(rate) || 1;
-		} catch {}
-		if (card) card.querySelectorAll(".audio-speed-btn").forEach((b) => b.classList.remove("active"));
-		btn?.classList?.add("active");
-	}
-	function buildPreviewErrorBodyHtml(preview, hostId, inDrawer) {
-		const bodyMinHeight = inDrawer ? "min-height:300px;" : "min-height:calc(100% - 44px);";
-		const reason = String(preview._loadError || "文件加载超时或电脑暂未响应");
-		return `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;">
-        <div style="font-size:32px;">⚠️</div>
-        <div style="font-size:14px;font-weight:600;color:#f1f5f9;">${esc$1(preview.name || "文件加载失败")}</div>
-        <div style="font-size:12.5px;color:#94a3b8;max-width:320px;line-height:1.5;">${esc$1(reason)}</div>
-        <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">🔄 重新加载</button>
-      </div>`;
-	}
-	function syncMountedPreviewImage(containerEl) {
-		if (!containerEl) return;
-		const imgEl = containerEl.querySelector(".img-preview-stage img.saveable-preview-img");
-		if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) onPreviewImageLoad(imgEl);
-	}
-	function onPreviewImageLoad(imgEl) {
-		if (!imgEl) return;
-		const stage = imgEl.closest(".img-preview-stage");
-		if (stage) {
-			stage.classList.remove("is-loading", "is-error");
-			stage.classList.add("is-loaded");
-		}
-		const hostId = imgEl.dataset?.hostId || "";
-		const inDrawer = imgEl.dataset?.inDrawer === "1";
-		const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
-		if (preview) {
-			preview._imgStatus = "loaded";
-			if (imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) preview._imgDims = `${imgEl.naturalWidth}×${imgEl.naturalHeight}`;
-			if (!preview.size && preview._imgDims) {
-				const sizeLabel = imgEl.closest(".file-preview-body")?.querySelector(".img-preview-size-label");
-				if (sizeLabel) sizeLabel.textContent = `${preview._imgDims} · 长按或点按钮保存图片`;
-			}
-		}
-	}
-	function onPreviewImageError(imgEl) {
-		if (!imgEl) return;
-		const stage = imgEl.closest(".img-preview-stage");
-		const loaderText = stage?.querySelector(".img-preview-loader-text");
-		const backupSrc = imgEl.dataset?.backupSrc || "";
-		if (backupSrc && imgEl.dataset.usedBackup !== "1") {
-			imgEl.dataset.usedBackup = "1";
-			if (loaderText) loaderText.textContent = "正在切换备用路径加载…";
-			imgEl.src = backupSrc;
-			return;
-		}
-		const retryCount = Number(imgEl.dataset?.autoRetry || "0");
-		if (retryCount < 1 && imgEl.src && !imgEl.src.startsWith("data:")) {
-			imgEl.dataset.autoRetry = String(retryCount + 1);
-			if (loaderText) loaderText.textContent = "网络稍慢，正在自动重试加载…";
-			const curSrc = imgEl.src;
-			setTimeout(() => {
-				if (!imgEl.isConnected) return;
-				try {
-					const u = new URL(curSrc, typeof location !== "undefined" ? location.origin : "http://localhost");
-					if (hubState.mediaTicket) u.searchParams.set("mt", hubState.mediaTicket);
-					u.searchParams.set("_rt", String(retryCount + 1));
-					imgEl.src = `${u.pathname}?${u.searchParams.toString()}`;
-				} catch {
-					const sep = curSrc.includes("?") ? "&" : "?";
-					imgEl.src = `${curSrc}${sep}_rt=${retryCount + 1}`;
-				}
-			}, 650);
-			return;
-		}
-		if (stage) {
-			stage.classList.remove("is-loading", "is-loaded");
-			stage.classList.add("is-error");
-		}
-		const hostId = imgEl.dataset?.hostId || "";
-		const inDrawer = imgEl.dataset?.inDrawer === "1";
-		const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
-		if (preview) preview._imgStatus = "error";
-	}
-	function retryFilePreview(hostId, inDrawer = false) {
-		const preview = getPinnedPreviewTarget(hostId, inDrawer);
-		if (!preview) return;
-		if (preview.streamUrl && (preview.kind === "image" || isImageFileName(preview.name || preview.relPath || ""))) {
-			preview.kind = "image";
-			preview._loadError = "";
-			preview._imgStatus = "loading";
-			preview._reloadNonce = (Number(preview._reloadNonce) || 0) + 1;
-			renderAll();
-			renderFilePanes();
-			return;
-		}
-		const ctx = preview._retryContext;
-		if (ctx && ctx.relPath) clickRealFileEntry(ctx.hostId || hostId, ctx.agentId || "", ctx.cwd || "", ctx.relPath, false, Boolean(inDrawer), {
-			size: ctx.size,
-			backupRelPath: ctx.backupRelPath
-		});
-	}
-	function renderInChatFileDrawerBody() {
-		const found = findSessionGlobal(activeSessionId);
-		if (!found) return;
-		const host = found.host;
-		if (!host) return;
-		const body = document.getElementById("inChatFileBody");
-		reconcileFileLoading(host);
-		const preview = pinnedDrawerPreviewByHost[host.hostId] || (host.lastFilePreview?._showInDrawer ? host.lastFilePreview : null);
-		const listing = host.lastFsListing;
-		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId && filePreviewLoading.drawer) {
-			body.dataset.dshDrawerListKey = "";
-			body.innerHTML = `
-          <div class="breadcrumbs-bar" style="justify-content:space-between;">
-            <button class="back-btn" style="padding:0;font-size:13px;" onclick="cancelFilePreviewLoading()">‹ 返回目录</button>
-            <span style="font-weight:700;color:var(--text);">${esc$1(String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "文件")}</span>
-            <span style="width:56px;"></span>
-          </div>
-          <div style="padding:16px 12px;background:#0f172a;min-height:300px;">
-            ${fileLoadingSpinnerHtml("正在读取文件内容…")}
-          </div>
-        `;
-			return;
-		}
-		if (preview && preview._showInDrawer) {
-			body.dataset.dshDrawerListKey = "";
-			ensureTextPreviewLoaded(host.hostId, preview);
-			if (isHtmlFileName(preview.name || preview.relPath || "")) ensureHtmlPreviewFullLoaded(host.hostId, preview);
-			const kind = previewKind(preview);
-			const mt = hubState.mediaTicket || "";
-			const isMarkdown = kind === "text" && /\.(md|markdown|mdx)$/i.test(preview.name || preview.relPath || "");
-			const isHtml = kind === "text" && isHtmlFileName(preview.name || preview.relPath || "");
-			const rawMdMode = Boolean(window.__dshRawMdPreview);
-			const rawHtmlMode = Boolean(window.__dshRawHtmlPreview);
-			const previewKey = `${kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
-			if (body.dataset.dshPreviewKey === previewKey && body.querySelector(".file-preview-body")) return;
-			body.dataset.dshPreviewKey = previewKey;
-			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
-			const canToggleOrigImg = kind === "image" && Boolean(preview.streamUrl) && !/\.(svg|gif)$/i.test(preview.name || "") && (!preview.size || preview.size > 122880);
-			const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, found.session?.cwd || "", found.session?.id || "");
-			const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
-			const videoMetaUi = kind === "video" ? describeVideoPreviewStatus(preview) : null;
-			const htmlSrcdocAttr = isHtml && !rawHtmlMode ? escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(preview.content || "", {
-				hostId: host.hostId,
-				relPath: preview.relPath || preview.name || "",
-				cwd: fileProjectCwd || found.session?.cwd || "",
-				agentId: preview.agentId || found.session?.id || "",
-				mediaTicket: mt,
-				origin: typeof location !== "undefined" ? location.origin : ""
-			})) : "";
-			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, true) : kind === "video" ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
-               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
-                 <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
-                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', true)">${esc$1(videoMetaUi.toggleLabel)}</button>
-                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
-               </div>
-             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true) : kind === "binary" ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
-                   <div style="font-size:32px;">📦</div>
-                   <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
-                   <div style="font-size:12.5px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
-                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "file")}', this)">⬇️ 保存/分享文件</button>` : ""}
-                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:420px;">
-                   <iframe class="drawer-preview-iframe" title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}"></iframe>
-                 </div>` : isMarkdown && !rawMdMode ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
-                     ${formatAssistantText(preview.content || "")}
-                   </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
-                     ${numberedHtml}
-                   </div>`;
-			body.innerHTML = `
-          <div class="breadcrumbs-bar file-preview-header-bar">
-            <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
-            <span class="file-preview-header-name" title="${esc$1(preview.name)}">${esc$1(preview.name)}</span>
-            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', true)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
-              ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? "📖 渲染" : "</> 源码"}</button>` : ""}
-              ${headerExportBtnHtml}
-              <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="quoteFileIntoChat('${escJsStr$1(preview.relPath || preview.name)}')">📎 引用</button>
-            </div>
-          </div>
-          ${previewBodyHtml}
-        `;
-			if (isMarkdown && !rawMdMode) hydrateInlineChatImages(found.session, body);
-			else if (kind === "video") {
-				const vidEl = body.querySelector("video.file-preview-video");
-				if (vidEl) mountSmartVideoElement(vidEl);
-			} else if (kind === "image") syncMountedPreviewImage(body);
-			return;
-		}
-		body.dataset.dshPreviewKey = "";
-		if (drawerChangedFilesSessionId && drawerChangedFilesSessionId === found.session.id) {
-			const files = Array.isArray(found.session.changedFiles) ? found.session.changedFiles : [];
-			const changedKey = `changed:${found.session.id}:${files.length}:${computeChangedFilesMeta(files).sig}`;
-			if (body.dataset.dshDrawerListKey === changedKey && body.querySelector(".breadcrumbs-bar")) return;
-			body.dataset.dshDrawerListKey = changedKey;
-			const meta = computeChangedFilesMeta(files);
-			body.innerHTML = `
-        <div class="breadcrumbs-bar" style="justify-content:space-between;gap:8px;">
-          <span style="font-weight:700;color:var(--text);">📝 本会话改动文件 (${files.length}) <span class="agy-file-diff" style="margin-left:6px;"><span class="add">+${meta.totalAdd}</span><span class="del">-${meta.totalDel}</span></span></span>
-          <button type="button" class="icon-pill-btn" onclick="openInChatFileDrawer()">📂 浏览全部目录</button>
-        </div>
-        <div>
-          ${files.map((fc) => {
-				return `
-              <div class="file-row" onclick="openChatFileLink('${encodeURIComponent(fc.path || fc.name || "").replace(/'/g, "%27")}')">
-                <div class="file-row-left" style="min-width:0;flex:1;">
-                  <span class="agy-file-diff" style="min-width:56px;"><span class="add">+${Number(fc.added || 0)}</span><span class="del">-${Number(fc.removed || 0)}</span></span>
-                  <div style="min-width:0;overflow:hidden;">
-                    <div style="font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc$1(fc.name || "")}</div>
-                    <div style="font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc$1(fc.displayPath || fc.path || "")}</div>
-                  </div>
-                </div>
-                <span style="font-size:12px;color:var(--primary);font-weight:600;flex-shrink:0;">打开 ›</span>
-              </div>
-            `;
-			}).join("") || `<div style="padding:36px;text-align:center;color:var(--muted);">暂无文件改动记录</div>`}
-        </div>
-      `;
-			applyLangToDom(body, langPref);
-			return;
-		}
-		const entries = listing?.entries || [];
-		const loadingDir = fileLoading && fileLoading.hostId === host.hostId && fileLoading.drawer;
-		const rootCwd = listing?.rootCwd || fileProjectCwd;
-		const activeSubDir = loadingDir ? fileLoading.subDir || "" : listing?.subDir || "";
-		const drawerListKey = `${host.hostId}:${rootCwd}:${activeSubDir}:${loadingDir ? 1 : 0}:${listing?.at || 0}:${entries.length}`;
-		if (body.dataset.dshDrawerListKey === drawerListKey && body.querySelector(".breadcrumbs-bar")) return;
-		body.dataset.dshDrawerListKey = drawerListKey;
-		const prevScrollTop = body.scrollTop;
-		const crumbs = buildBreadcrumbSegments(activeSubDir);
-		const hostId = escJsStr$1(host.hostId);
-		const sessionId = escJsStr$1(found.session.id);
-		body.innerHTML = `
-        <div class="breadcrumbs-bar">
-          <span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '', true)">🏠 ${esc$1(found.session.project)}</span>
-          ${crumbs.map((c, index) => {
-			return "<span style=\"color:#94a3b8;\">/</span>" + (index === crumbs.length - 1 ? `<span style="font-weight:600;color:var(--text);">${esc$1(c.name)}</span>` : `<span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '${escJsStr$1(c.path)}', true)">${esc$1(c.name)}</span>`);
-		}).join("")}
-          ${crumbs.length === 0 ? `<span style="color:#94a3b8;margin-left:auto;font-family:monospace;">${esc$1(rootCwd)}</span>` : ""}
-        </div>
-        <div>
-          ${loadingDir ? fileLoadingSpinnerHtml(activeSubDir ? `正在读取 ${activeSubDir} …` : "正在读取目录…") : entries.map((e) => `
-            <div class="file-row" onclick="clickRealFileEntry('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '${escJsStr$1(e.relPath)}', ${Boolean(e.isDirectory)}, true)">
-              <div class="file-row-left">
-                <span style="font-size:18px;">${fileEntryIcon(e)}</span>
-                <span style="font-weight:500;">${esc$1(e.name)}</span>
-              </div>
-              <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? "目录" : formatBytes(e.size)} ›</span>
-            </div>
-          `).join("") || `<div style="padding:36px;text-align:center;color:#94a3b8;">正在同步目录文件列表...</div>`}
-        </div>
-      `;
-		body.scrollTop = prevScrollTop;
-	}
-	function backFromDrawerPreview() {
-		const found = findSessionGlobal(activeSessionId);
-		if (found?.host) {
-			delete pinnedDrawerPreviewByHost[found.host.hostId];
-			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
-		}
-		renderInChatFileDrawerBody();
-	}
-	function quoteFileIntoChat(relPath) {
-		closeMobileFile();
-		const input = document.getElementById("globalPromptInput");
-		input.value = `请查看文件 @${relPath} 并帮我分析：${input.value}`;
-		input.focus();
-		onComposerInput();
-		showToast(`📎 已插入 @${relPath}`);
-	}
-	function sleepMs(ms) {
-		return new Promise((resolve) => setTimeout(resolve, ms));
-	}
-	function reconcileFileLoading(host) {
-		if (!host) return;
-		if (fileLoading && fileLoading.hostId === host.hostId) {
-			const listing = host.lastFsListing;
-			if (listing && (listing.rootCwd || "") === fileLoading.cwd && (listing.subDir || "") === (fileLoading.subDir || "") && listing.at !== fileLoading.prevAt) fileLoading = null;
-			else if (Date.now() - fileLoading.at > 15e3) fileLoading = null;
-		}
-		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId) {
-			const box = host.lastFilePreview;
-			const expectedBase = String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "";
-			if (box && box.at !== filePreviewLoading.prevAt && (box.relPath === filePreviewLoading.relPath || expectedBase && box.name === expectedBase)) {
-				box._showInDrawer = Boolean(filePreviewLoading.drawer);
-				box._showInMain = !filePreviewLoading.drawer;
-				if (filePreviewLoading.drawer) pinnedDrawerPreviewByHost[host.hostId] = box;
-				else pinnedMainPreviewByHost[host.hostId] = box;
-				filePreviewLoading = null;
-			} else if (Date.now() - filePreviewLoading.at > 35e3) filePreviewLoading = null;
-		}
-	}
-	function fileEntryIcon(entry) {
-		if (entry?.isDirectory) return "📁";
-		const name = String(entry?.name || entry?.relPath || "").toLowerCase();
-		if (/\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/.test(name)) return "🎬";
-		if (/\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/.test(name)) return "🖼️";
-		if (/\.(html?|xhtml)$/.test(name)) return "🌐";
-		if (/\.(md|markdown|mdx)$/.test(name)) return "📋";
-		return "📄";
-	}
-	function describeVideoPreviewStatus(preview) {
-		const strategy = preview?.videoProbe?.strategy || "";
-		const canHls = preview?.hlsAvailable !== false && !preview?._transcodeVideo;
-		if (preview?._rawVideo) return {
-			badge: canHls ? "无损原画 HLS 切片流" : "原始视频字节直出流",
-			toggleLabel: "✨ 切回自适应秒播流"
-		};
-		if (preview?._transcodeVideo) return {
-			badge: "智能 H.264 兼容流 · 拖动秒播",
-			toggleLabel: "🎞️ 切换无损原画流"
-		};
-		if (canHls) return {
-			badge: "⚡ HLS 切片秒播 · 抗弱网零卡死",
-			toggleLabel: "🎞️ 切换无损原画流"
-		};
-		if (strategy === "remux") return {
-			badge: "无损快启重封装 · 拖动秒播",
-			toggleLabel: "🔄 强制重编码兼容流"
-		};
-		return {
-			badge: "支持拖动进度条分片秒播",
-			toggleLabel: "🔄 播不出？转码兼容播放"
-		};
-	}
-	function buildTranscodeFallbackSrc(rawSrc) {
-		if (!rawSrc || !rawSrc.includes("/fs/stream")) return "";
-		try {
-			const u = new URL(rawSrc, typeof location !== "undefined" ? location.origin : "http://localhost");
-			u.searchParams.delete("raw");
-			u.searchParams.delete("preview");
-			u.searchParams.set("transcode", "1");
-			const freshMt = hubState.mediaTicket || "";
-			if (freshMt) u.searchParams.set("mt", freshMt);
-			return `${u.pathname}?${u.searchParams.toString()}`;
-		} catch {
-			return "";
-		}
-	}
-	function buildRetryFreshVideoSrc(rawSrc) {
-		if (!rawSrc || !rawSrc.includes("/fs/stream")) return "";
-		try {
-			const u = new URL(rawSrc, typeof location !== "undefined" ? location.origin : "http://localhost");
-			const freshMt = hubState.mediaTicket || "";
-			if (freshMt) u.searchParams.set("mt", freshMt);
-			u.searchParams.set("_r", String(Date.now()));
-			return `${u.pathname}?${u.searchParams.toString()}`;
-		} catch {
-			return "";
-		}
-	}
-	const p2pVideoBlobCache = /* @__PURE__ */ new Map();
-	function clearSmartVideoErrorBanner(videoEl) {
-		if (!videoEl) return;
-		if (videoEl.dataset) delete videoEl.dataset.dshErrorBannerShown;
-		const parent = videoEl.parentElement;
-		if (!parent) return;
-		parent.querySelectorAll("[data-dsh-error-tip], [data-dsh-fallback-dl]").forEach((el) => {
-			try {
-				el.remove();
-			} catch {}
-		});
-	}
-	async function mountSmartVideoElement(videoEl) {
-		if (!videoEl || videoEl.dataset?.dshMounted === "1") return;
-		videoEl.dataset.dshMounted = "1";
-		const freshMt = hubState.mediaTicket || "";
-		const hlsSrc = videoEl.dataset?.hlsSrc ? refreshMediaUrlAuth(videoEl.dataset.hlsSrc, freshMt) : "";
-		const rawFallback = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || "";
-		const fallbackSrc = rawFallback ? refreshMediaUrlAuth(rawFallback, freshMt) : "";
-		if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
-		if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
-		const videoBytes = Number(videoEl.dataset?.videoBytes || 0);
-		await attachSmartHlsPlayer(videoEl, {
-			hlsUrl: hlsSrc,
-			fallbackSrc
-		});
-		if (videoBytes > 0 && videoBytes <= 25165824 && fallbackSrc) maybeAccelerateVideoViaP2p(videoEl);
-	}
-	async function maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback = false } = {}) {
-		if (!videoEl) return false;
-		if (videoEl.dataset?.dshP2pUpgraded === "1") return true;
-		if (videoEl.__dshP2pPromise) return videoEl.__dshP2pPromise;
-		const rawSrc = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || videoEl.currentSrc || "";
-		if (!rawSrc || rawSrc.startsWith("blob:") || !rawSrc.includes("/fs/stream")) return false;
-		const cacheKey = rawSrc.replace(/([?&])_r=[^&]+/g, "").replace(/[?&]$/, "");
-		const cachedBlobUrl = p2pVideoBlobCache.get(cacheKey);
-		if (cachedBlobUrl) {
-			swapVideoElementToBlobUrl(videoEl, cachedBlobUrl);
-			return true;
-		}
-		videoEl.dataset.dshP2pInflight = "1";
-		const runPromise = (async () => {
-			try {
-				const p2pRes = await fetchMediaViaWebRtc(rawSrc, {
-					token: getToken(),
-					mediaTicket: hubState.mediaTicket || "",
-					maxBytes: 25165824,
-					connectTimeoutMs: fromErrorFallback ? 1800 : 1200
-				});
-				if (!p2pRes?.ok || !p2pRes.blob || !videoEl.isConnected) return false;
-				const blobUrl = URL.createObjectURL(p2pRes.blob);
-				p2pVideoBlobCache.set(cacheKey, blobUrl);
-				while (p2pVideoBlobCache.size > 12) {
-					const oldestKey = p2pVideoBlobCache.keys().next().value;
-					const oldUrl = p2pVideoBlobCache.get(oldestKey);
-					p2pVideoBlobCache.delete(oldestKey);
-					if (oldUrl) try {
-						URL.revokeObjectURL(oldUrl);
-					} catch {}
-				}
-				swapVideoElementToBlobUrl(videoEl, blobUrl);
-				return true;
-			} catch {
-				return false;
-			} finally {
-				delete videoEl.__dshP2pPromise;
-				if (videoEl.dataset) delete videoEl.dataset.dshP2pInflight;
-			}
-		})();
-		videoEl.__dshP2pPromise = runPromise;
-		return runPromise;
-	}
-	function swapVideoElementToBlobUrl(videoEl, blobUrl) {
-		if (!videoEl || !blobUrl) return;
-		const wasPaused = videoEl.paused;
-		const savedTime = Number(videoEl.currentTime) || 0;
-		const savedRate = Number(videoEl.playbackRate) || 1;
-		destroyHlsPlayer(videoEl);
-		delete videoEl.dataset.dshHlsActive;
-		clearSmartVideoErrorBanner(videoEl);
-		videoEl.dataset.dshP2pUpgraded = "1";
-		videoEl.src = blobUrl;
-		const restoreState = () => {
-			try {
-				if (savedTime > .1 && Number.isFinite(videoEl.duration) && savedTime < videoEl.duration) videoEl.currentTime = savedTime;
-				if (savedRate !== 1) videoEl.playbackRate = savedRate;
-				if (!wasPaused) videoEl.play()?.catch?.(() => {});
-			} catch {}
-		};
-		videoEl.addEventListener("loadedmetadata", restoreState, { once: true });
-		const statusEl = videoEl.parentElement?.querySelector?.("[data-dsh-video-status=\"1\"]");
-		if (statusEl && statusEl.textContent) {
-			statusEl.textContent = `${statusEl.textContent.split("·")[0].trim()} · ⚡ P2P 极速直连 · 零缓冲秒播`;
-			if (langPref === "en") applyLangToDom(videoEl.parentElement, langPref);
-		}
-	}
-	function onSmartVideoLoadedMeta(videoEl) {
-		if (!videoEl) return;
-		if (videoEl.videoWidth > 0) clearSmartVideoErrorBanner(videoEl);
-		if (videoEl.dataset?.dshFallbackTried === "1") return;
-		if (videoEl.videoWidth === 0 && Number(videoEl.duration) > 0) {
-			const nextSrc = buildTranscodeFallbackSrc(videoEl.getAttribute("src") || videoEl.currentSrc || "");
-			if (!nextSrc) return;
-			videoEl.dataset.dshFallbackTried = "1";
-			showToast("🔄 检测到特殊视频编码，已自动切换电脑端 H.264 兼容流…");
-			videoEl.src = nextSrc;
-			try {
-				videoEl.load();
-			} catch {}
-		}
-	}
-	async function onSmartVideoError(videoEl) {
-		if (!videoEl) return;
-		if (videoEl.error?.code === 1) return;
-		if (videoEl.__dshHlsInstance) return;
-		const currentSrc = videoEl.getAttribute("src") || videoEl.currentSrc || "";
-		if (!currentSrc || currentSrc.startsWith("blob:") || videoEl.dataset?.dshP2pUpgraded === "1") return;
-		if (currentSrc.includes("/fs/hls/") && videoEl.dataset?.fallbackSrc && videoEl.dataset?.dshHlsFailed !== "1") {
-			destroyHlsPlayer(videoEl);
-			delete videoEl.dataset.dshHlsActive;
-			videoEl.dataset.dshHlsFailed = "1";
-			videoEl.src = videoEl.dataset.fallbackSrc;
-			try {
-				videoEl.load();
-			} catch {}
-			return;
-		}
-		if (videoEl.dataset?.dshP2pFallbackTried !== "1" || videoEl.__dshP2pPromise) {
-			videoEl.dataset.dshP2pFallbackTried = "1";
-			if (await maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback: true }) || videoEl.dataset?.dshP2pUpgraded === "1") return;
-		}
-		const alreadyCompatOrDirect = videoEl.dataset?.dshUniversalDirect === "1" || currentSrc.includes("preview=1") || currentSrc.includes("transcode=1");
-		if (alreadyCompatOrDirect && videoEl.dataset?.dshNetRetryTried !== "1") {
-			const retrySrc = buildRetryFreshVideoSrc(currentSrc);
-			if (retrySrc) {
-				videoEl.dataset.dshNetRetryTried = "1";
-				videoEl.src = retrySrc;
-				try {
-					videoEl.load();
-				} catch {}
-				return;
-			}
-		}
-		if (!alreadyCompatOrDirect && videoEl.dataset?.dshFallbackTried !== "1") {
-			const nextSrc = buildTranscodeFallbackSrc(currentSrc);
-			if (nextSrc && nextSrc !== currentSrc) {
-				videoEl.dataset.dshFallbackTried = "1";
-				showToast("🔄 正在自动切换兼容转码流重试播放…");
-				videoEl.src = nextSrc;
-				try {
-					videoEl.load();
-				} catch {}
-				return;
-			}
-		}
-		if (videoEl.dataset?.dshP2pUpgraded === "1" || videoEl.dataset?.dshErrorBannerShown === "1") return;
-		videoEl.dataset.dshErrorBannerShown = "1";
-		const parent = videoEl.parentElement;
-		if (!parent) return;
-		let dlHref = "";
-		let dlName = "video.mp4";
-		try {
-			const u = new URL(currentSrc, typeof location !== "undefined" ? location.origin : "http://localhost");
-			if (u.pathname.includes("/fs/stream")) {
-				const base = (u.searchParams.get("path") || "").split("/").filter(Boolean).pop();
-				if (base) dlName = base;
-				u.searchParams.delete("transcode");
-				u.searchParams.delete("preview");
-				u.searchParams.delete("raw");
-				u.searchParams.delete("_r");
-				u.searchParams.set("download", "1");
-				const freshMt = hubState.mediaTicket || "";
-				if (freshMt) u.searchParams.set("mt", freshMt);
-				dlHref = `${u.pathname}?${u.searchParams.toString()}`;
-			}
-		} catch {}
-		const tip = document.createElement("div");
-		tip.dataset.dshErrorTip = "1";
-		tip.style.cssText = "font-size:12px;color:#fca5a5;text-align:center;padding:6px 10px;line-height:1.5;";
-		tip.textContent = "⚠️ 当前网络波动未能完成在线加载，可点下方高速分片下载到本地观看";
-		parent.appendChild(tip);
-		if (dlHref && !parent.querySelector("[data-dsh-fallback-dl]")) {
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "media-toolbar-pill";
-			btn.dataset.dshFallbackDl = "1";
-			btn.textContent = "⬇️ 保存原视频到本地播放";
-			btn.onclick = (ev) => {
-				ev.stopPropagation();
-				downloadPreviewMedia(dlHref, dlName, btn);
-			};
-			parent.appendChild(btn);
-		}
-	}
-	function toggleOriginalPreviewImage(hostId, inDrawer = false) {
-		const target = inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId];
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		const preview = target || host?.lastFilePreview;
-		if (!preview) return;
-		preview._origImage = !preview._origImage;
-		preview._imgStatus = "loading";
-		showToast(preview._origImage ? "🔍 已切换为无损原图模式" : "⚡ 已切换为智能省流高清模式");
-		renderAll();
-		renderFilePanes();
-	}
-	function switchVideoTranscodeMode(hostId, inDrawer = false) {
-		const target = inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId];
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		const preview = target || host?.lastFilePreview;
-		if (!preview) return;
-		if (preview?.hlsAvailable !== false) {
-			preview._rawVideo = !preview._rawVideo;
-			preview._transcodeVideo = false;
-			showToast(preview._rawVideo ? "🎞️ 已切换为无损原画 HLS 切片流" : "⚡ 已切回自适应抗弱网 HLS 秒播流");
-		} else {
-			preview._rawVideo = false;
-			preview._transcodeVideo = !preview._transcodeVideo;
-			showToast(preview._transcodeVideo ? "🔄 正在用电脑端 H.264 兼容转码流加载…" : "✨ 已切回智能秒播模式");
-		}
-		renderAll();
-		renderFilePanes();
-	}
-	async function requestDirList(hostId, agentId, cwd, subDir, inDrawer = false) {
-		fileProjectCwd = cwd;
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		if (inDrawer) delete pinnedDrawerPreviewByHost[hostId];
-		else delete pinnedMainPreviewByHost[hostId];
-		if (host?.lastFilePreview) {
-			if (inDrawer) host.lastFilePreview._showInDrawer = false;
-			else host.lastFilePreview._showInMain = false;
-		}
-		fileLoading = {
-			hostId,
-			cwd,
-			subDir: subDir || "",
-			prevAt: host?.lastFsListing?.at || 0,
-			at: Date.now(),
-			drawer: inDrawer
-		};
-		renderAll();
-		try {
-			const qp = new URLSearchParams({
-				cwd: String(cwd || ""),
-				path: String(subDir || ""),
-				agentId: String(agentId || "")
-			});
-			const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/list?${qp.toString()}`);
-			const fastData = await fastRes.json().catch(() => null);
-			if (fastRes.ok && fastData?.ok) {
-				if (host) host.lastFsListing = {
-					at: Date.now(),
-					agentId: agentId || "",
-					rootCwd: fastData.rootCwd || cwd || "",
-					subDir: fastData.subDir ?? (subDir || ""),
-					entries: fastData.entries || []
-				};
-				fileLoading = null;
-				renderAll();
-				renderFilePanes();
-				return;
-			}
-			if (fastRes.status !== 404 && fastData?.error) {
-				fileLoading = null;
-				showToast("❌ 读取目录失败：" + fastData.error);
-				renderAll();
-				return;
-			}
-		} catch {}
-		let failure = "";
-		try {
-			const out = await dispatchHostCommand(hostId, {
-				type: "list_files",
-				agentId,
-				cwd,
-				subDir
-			});
-			if (out && out.ok === false) failure = out.error || "电脑未接受该指令";
-		} catch (err) {
-			failure = err && err.message || String(err);
-		}
-		if (failure) {
-			fileLoading = null;
-			showToast("❌ 读取目录失败：" + failure);
-			renderAll();
-			return;
-		}
-		for (let i = 0; i < 22 && fileLoading; i++) {
-			await sleepMs(180);
-			if (!fileLoading) break;
-			if (!(await fetchState()).ok) break;
-		}
-		if (fileLoading) {
-			fileLoading = null;
-			showToast("⚠️ 读取目录超时：电脑可能离线，请重新点一下目录");
-		}
-		renderAll();
-		renderFilePanes();
-	}
-	async function clickRealFileEntry(hostId, agentId, cwd, relPath, isDir, inDrawer = false, opts = {}) {
-		if (isDir) {
-			await requestDirList(hostId, agentId, cwd, relPath, inDrawer);
-			return;
-		}
-		const loadSeq = ++filePreviewLoadSeq;
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		const cleanRelPath = String(relPath || "");
-		const baseName = cleanRelPath.split("/").filter(Boolean).pop() || cleanRelPath || "file";
-		const listedEntry = (host?.lastFsListing?.entries || []).find((e) => !e?.isDirectory && (e.relPath === cleanRelPath || e.name === baseName));
-		const knownSize = Number(opts?.size ?? listedEntry?.size) || 0;
-		const backupRelPath = String(opts?.backupRelPath || "").trim();
-		const retryContext = {
-			hostId,
-			agentId: agentId || "",
-			cwd: cwd || "",
-			relPath: cleanRelPath,
-			inDrawer: Boolean(inDrawer),
-			size: knownSize,
-			...backupRelPath ? { backupRelPath } : {}
-		};
-		const pinPreviewBox = (box) => {
-			if (host) host.lastFilePreview = box;
-			if (inDrawer) pinnedDrawerPreviewByHost[hostId] = box;
-			else pinnedMainPreviewByHost[hostId] = box;
-			filePreviewLoading = null;
-			renderAll();
-			renderFilePanes();
-		};
-		const pinErrorPreview = (errorMessage) => {
-			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
-			pinPreviewBox({
-				at: Date.now(),
-				agentId: agentId || "",
-				relPath: cleanRelPath,
-				name: baseName,
-				ext,
-				size: knownSize,
-				kind: "error",
-				_loadError: String(errorMessage || "读取文件超时，请点击重新加载"),
-				_retryContext: retryContext,
-				_showInDrawer: Boolean(inDrawer),
-				_showInMain: !inDrawer
-			});
-		};
-		if (!isDemoMode && isImageFileName(cleanRelPath)) {
-			const buildRawStream = (targetPath) => {
-				const sq = new URLSearchParams({
-					path: String(targetPath || ""),
-					...cwd ? { cwd: String(cwd) } : {},
-					...agentId ? { agentId: String(agentId) } : {}
-				}).toString();
-				return `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`;
-			};
-			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
-			pinPreviewBox({
-				at: Date.now(),
-				agentId: agentId || "",
-				relPath: cleanRelPath,
-				name: baseName,
-				ext,
-				kind: "image",
-				size: knownSize,
-				streamUrl: buildRawStream(cleanRelPath),
-				...backupRelPath ? { backupStreamUrl: buildRawStream(backupRelPath) } : {},
-				_imgStatus: "loading",
-				_retryContext: retryContext,
-				_showInDrawer: Boolean(inDrawer),
-				_showInMain: !inDrawer
-			});
-			return;
-		}
-		if (!isDemoMode && isAudioFileName(cleanRelPath)) {
-			const sq = new URLSearchParams({
-				path: String(cleanRelPath || ""),
-				...cwd ? { cwd: String(cwd) } : {},
-				...agentId ? { agentId: String(agentId) } : {}
-			}).toString();
-			const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : "";
-			pinPreviewBox({
-				at: Date.now(),
-				agentId: agentId || "",
-				relPath: cleanRelPath,
-				name: baseName,
-				ext,
-				kind: "audio",
-				size: knownSize,
-				streamUrl: `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`,
-				_retryContext: retryContext,
-				_showInDrawer: Boolean(inDrawer),
-				_showInMain: !inDrawer
-			});
-			return;
-		}
-		filePreviewLoading = {
-			hostId,
-			relPath: cleanRelPath,
-			prevAt: host?.lastFilePreview?.at || 0,
-			at: Date.now(),
-			drawer: inDrawer,
-			seq: loadSeq
-		};
-		renderAll();
-		try {
-			const qp = new URLSearchParams({
-				cwd: String(cwd || ""),
-				path: cleanRelPath,
-				agentId: String(agentId || "")
-			});
-			const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/read?${qp.toString()}`);
-			if (loadSeq !== filePreviewLoadSeq) return;
-			const fastData = await fastRes.json().catch(() => null);
-			if (fastRes.ok && fastData?.ok) {
-				const streamQuery = new URLSearchParams({
-					path: String(fastData.relPath || cleanRelPath),
-					...cwd ? { cwd: String(cwd) } : {},
-					...agentId ? { agentId: String(agentId) } : {}
-				}).toString();
-				pinPreviewBox({
-					...fastData,
-					at: Date.now(),
-					agentId: agentId || "",
-					relPath: fastData.relPath || cleanRelPath,
-					streamUrl: fastData.streamUrl || `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`,
-					_retryContext: retryContext,
-					_showInDrawer: Boolean(inDrawer),
-					_showInMain: !inDrawer
-				});
-				return;
-			}
-			if (fastRes.status !== 404 && fastData?.error) {
-				showToast("❌ 读取文件失败：" + fastData.error);
-				pinErrorPreview(fastData.error);
-				return;
-			}
-		} catch {
-			if (loadSeq !== filePreviewLoadSeq) return;
-		}
-		let failure = "";
-		try {
-			const out = await dispatchHostCommand(hostId, {
-				type: "read_file",
-				agentId,
-				cwd,
-				relPath: cleanRelPath
-			});
-			if (loadSeq !== filePreviewLoadSeq) return;
-			if (out && out.ok === false) failure = out.error || "电脑未接受该指令";
-		} catch (err) {
-			if (loadSeq !== filePreviewLoadSeq) return;
-			failure = err && err.message || String(err);
-		}
-		if (failure) {
-			showToast("❌ 读取文件失败：" + failure);
-			pinErrorPreview(failure);
-			return;
-		}
-		for (let i = 0; i < 45 && filePreviewLoading && loadSeq === filePreviewLoadSeq; i++) {
-			await sleepMs(250);
-			if (!filePreviewLoading || loadSeq !== filePreviewLoadSeq) break;
-			const state = await fetchState({ silent: true });
-			if (loadSeq !== filePreviewLoadSeq) return;
-			if (!state.ok) continue;
-		}
-		if (loadSeq !== filePreviewLoadSeq) return;
-		if (filePreviewLoading) {
-			showToast("⚠️ 读取文件超时，可在当前页点重新加载");
-			pinErrorPreview("等待电脑响应超时（可能网络较慢或电脑暂时忙碌），请点击下方按钮重试");
-			return;
-		}
-		renderAll();
-		renderFilePanes();
-	}
-	function renderFilePanes() {
-		if (desktopStageMode !== "code") return;
-		const pane = document.getElementById("desktopStageCodePane");
-		if (!pane || pane.style.display === "none") return;
-		renderFilesTab(pane);
-	}
-	function toggleMdPreviewMode() {
-		window.__dshRawMdPreview = !window.__dshRawMdPreview;
-		renderAll();
-		renderFilePanes();
-	}
-	function toggleHtmlPreviewMode() {
-		window.__dshRawHtmlPreview = !window.__dshRawHtmlPreview;
-		renderAll();
-		renderFilePanes();
-	}
-	let activeHtmlOverlay = null;
-	function rawCloseFullscreenHtmlPreview() {
-		activeHtmlOverlay = null;
-		const overlay = document.getElementById("htmlPreviewOverlay");
-		const body = document.getElementById("htmlPreviewOverlayBody");
-		if (body) body.innerHTML = "";
-		if (overlay) overlay.style.display = "none";
-	}
-	function renderFullscreenHtmlOverlay() {
-		const overlay = document.getElementById("htmlPreviewOverlay");
-		const body = document.getElementById("htmlPreviewOverlayBody");
-		const titleEl = document.getElementById("htmlPreviewOverlayTitle");
-		const modeBtn = document.getElementById("htmlPreviewModeBtn");
-		if (!overlay || !body || !activeHtmlOverlay) return;
-		if (titleEl) titleEl.textContent = `🌐 ${activeHtmlOverlay.title || "HTML 交互预览"}`;
-		if (modeBtn) modeBtn.textContent = activeHtmlOverlay.showSource ? "🌐 预览" : "</> 源码";
-		if (activeHtmlOverlay.showSource) {
-			const numbered = String(activeHtmlOverlay.rawHtml || "").split("\n").map((line, idx) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:32px;text-align:right;flex-shrink:0;">${idx + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
-			body.style.background = "#0f172a";
-			body.innerHTML = `<div style="padding:14px 12px;color:#f8fafc;min-height:100%;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">${numbered}</div>`;
-		} else {
-			const srcdocAttr = escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(activeHtmlOverlay.rawHtml || "", {
-				hostId: activeHtmlOverlay.isInlineSnippet ? "" : activeHtmlOverlay.hostId || "",
-				relPath: activeHtmlOverlay.relPath || "",
-				cwd: activeHtmlOverlay.cwd || "",
-				agentId: activeHtmlOverlay.agentId || "",
-				mediaTicket: activeHtmlOverlay.isInlineSnippet ? "" : hubState.mediaTicket || "",
-				origin: typeof location !== "undefined" ? location.origin : ""
-			}));
-			body.style.background = "#ffffff";
-			body.innerHTML = `<iframe title="${esc$1(activeHtmlOverlay.title || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${srcdocAttr}" style="width:100%;height:100%;min-height:100%;border:none;background:#ffffff;display:block;"></iframe>`;
-		}
-		overlay.style.display = "flex";
-		applyLangToDom(overlay, langPref);
-	}
-	function openFullscreenHtmlOverlay(opts) {
-		activeHtmlOverlay = {
-			title: opts?.title || "HTML 交互预览",
-			rawHtml: String(opts?.rawHtml || ""),
-			hostId: opts?.hostId || "",
-			relPath: opts?.relPath || "",
-			cwd: opts?.cwd || "",
-			agentId: opts?.agentId || "",
-			isInlineSnippet: Boolean(opts?.isInlineSnippet),
-			showSource: false
-		};
-		renderFullscreenHtmlOverlay();
-		trackOverlay("htmlPreviewOverlay", rawCloseFullscreenHtmlPreview);
-	}
-	function openInlineHtmlPreview(btnEl) {
-		const preEl = btnEl?.closest?.(".code-card")?.querySelector?.("pre");
-		const rawHtml = preEl ? preEl.textContent || "" : "";
-		if (!rawHtml.trim()) {
-			showToast("⚠️ 未提取到 HTML 代码内容");
-			return;
-		}
-		const found = findSessionGlobal(activeSessionId);
-		openFullscreenHtmlOverlay({
-			title: "对话内 HTML 交互预览",
-			rawHtml,
-			hostId: "",
-			relPath: "inline.html",
-			cwd: found?.session?.cwd || fileProjectCwd || "",
-			agentId: found?.session?.id || "",
-			isInlineSnippet: true
-		});
-	}
-	async function openFullscreenHtmlFromPreview(hostId, inDrawer = false) {
-		const target = inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId];
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		const preview = target || host?.lastFilePreview;
-		if (!preview) return;
-		await ensureHtmlPreviewFullLoaded(hostId, preview);
-		const found = findSessionGlobal(activeSessionId);
-		openFullscreenHtmlOverlay({
-			title: preview.name || preview.relPath || "HTML 交互预览",
-			rawHtml: preview.content || "",
-			hostId,
-			relPath: preview.relPath || preview.name || "",
-			cwd: fileProjectCwd || found?.session?.cwd || "",
-			agentId: preview.agentId || found?.session?.id || ""
-		});
-	}
-	function closeFullscreenHtmlPreview() {
-		dismissOverlay("htmlPreviewOverlay", rawCloseFullscreenHtmlPreview);
-	}
-	function toggleFullscreenHtmlSource() {
-		if (!activeHtmlOverlay) return;
-		activeHtmlOverlay.showSource = !activeHtmlOverlay.showSource;
-		renderFullscreenHtmlOverlay();
-	}
-	function reloadFullscreenHtmlPreview() {
-		if (!activeHtmlOverlay) return;
-		activeHtmlOverlay.showSource = false;
-		renderFullscreenHtmlOverlay();
-		showToast("🔄 已重新加载 HTML 页面");
-	}
-	const EXPORT_TRAY_ICON_SVG = "<svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M8 2.2v7.6M5 7l3 3 3-3M2.8 11.4v1.4A1.2 1.2 0 0 0 4 14h8a1.2 1.2 0 0 0 1.2-1.2v-1.4\"/></svg>";
-	function resolvePreviewDownloadUrl(hostId, preview, mt = "", fallbackCwd = "", fallbackAgentId = "") {
-		if (!preview) return "";
-		if (preview.streamUrl) return appendMediaAuth(`${preview.streamUrl}${preview.streamUrl.includes("?") ? "&" : "?"}download=1`, mt);
-		if (!isDemoMode && hostId && preview.relPath) return buildFastStreamUrl(hostId, preview.relPath, {
-			cwd: preview._retryContext?.cwd || fallbackCwd || fileProjectCwd || "",
-			agentId: preview.agentId || preview._retryContext?.agentId || fallbackAgentId || "",
-			download: true,
-			mediaTicket: mt
-		});
-		return "";
-	}
-	function buildHeaderExportBtnHtml(hostId, preview, kind, dlUrl, mt, inDrawer) {
-		if (!preview || kind === "error" || kind === "none") return "";
-		if (kind === "text") {
-			const label = inDrawer ? "" : "<span>导出/保存</span>";
-			const titleText = isMarkdownFileName(preview.name || preview.relPath || "") ? "导出、分享或复制 Markdown 文档" : "保存、分享或复制文件";
-			return `<button type="button" class="icon-pill-btn file-export-trigger-btn${inDrawer ? " is-compact-icon" : ""}" title="${esc$1(titleText)}" aria-label="${esc$1(titleText)}" onclick="openFileExportSheet('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">${EXPORT_TRAY_ICON_SVG}${label}</button>`;
-		}
-		const effectiveDl = dlUrl || (kind === "image" ? imagePreviewSrc(preview, mt) : "");
-		if (!effectiveDl) return "";
-		const label = inDrawer ? "" : "<span>保存</span>";
-		return `<button type="button" class="icon-pill-btn file-export-trigger-btn${inDrawer ? " is-compact-icon" : ""}" title="保存或分享原文件" aria-label="保存或分享原文件" onclick="downloadPreviewMedia('${escJsStr$1(effectiveDl)}', '${escJsStr$1(preview.name || "download")}', this)">${EXPORT_TRAY_ICON_SVG}${label}</button>`;
-	}
-	function setExportBtnBusy(btnEl, busyText) {
-		if (!btnEl) return;
-		if (btnEl.__origHtml === void 0) btnEl.__origHtml = btnEl.innerHTML;
-		btnEl.dataset.downloading = "1";
-		btnEl.disabled = true;
-		if (btnEl.classList.contains("file-export-action-btn")) {
-			const titleEl = btnEl.querySelector(".file-export-action-title");
-			if (titleEl) {
-				if (titleEl.__origTitle === void 0) titleEl.__origTitle = titleEl.textContent || "";
-				titleEl.textContent = busyText;
-			}
-			return;
-		}
-		if (btnEl.classList.contains("is-compact-icon")) {
-			btnEl.textContent = "⏳";
-			return;
-		}
-		btnEl.textContent = busyText;
-	}
-	function restoreExportBtn(btnEl) {
-		if (!btnEl) return;
-		btnEl.dataset.downloading = "0";
-		btnEl.disabled = false;
-		if (btnEl.classList.contains("file-export-action-btn")) {
-			const titleEl = btnEl.querySelector(".file-export-action-title");
-			if (titleEl && titleEl.__origTitle !== void 0) titleEl.textContent = titleEl.__origTitle;
-			return;
-		}
-		if (btnEl.__origHtml !== void 0) btnEl.innerHTML = btnEl.__origHtml;
-	}
-	function markExportBtnReadyForSecondTap(btnEl, readyFile) {
-		if (!btnEl) return;
-		btnEl.__readyShareFile = readyFile;
-		btnEl.dataset.downloading = "0";
-		btnEl.disabled = false;
-		if (btnEl.classList.contains("file-export-action-btn")) {
-			const titleEl = btnEl.querySelector(".file-export-action-title");
-			if (titleEl) {
-				if (titleEl.__origTitle === void 0) titleEl.__origTitle = titleEl.textContent || "";
-				titleEl.textContent = "📲 已就绪 · 再点存入文件/分享";
-			}
-			return;
-		}
-		btnEl.textContent = btnEl.classList.contains("is-compact-icon") ? "📲" : "📲 已缓存 · 再点存入相册/文件";
-	}
-	async function tryInvokeCachedShareFile(btnEl, safeName) {
-		if (!btnEl?.__readyShareFile || typeof navigator === "undefined" || typeof navigator.share !== "function") return false;
-		const cachedFile = btnEl.__readyShareFile;
-		try {
-			await navigator.share({
-				files: [cachedFile],
-				title: safeName
-			});
-			delete btnEl.__readyShareFile;
-			restoreExportBtn(btnEl);
-			return true;
-		} catch (err) {
-			if (err?.name === "AbortError") return true;
-			return false;
-		}
-	}
-	async function shareOrSaveBlob(blob, fileName = "download", { mimeType = "", btnEl = null, successToast = "" } = {}) {
-		if (!blob) return false;
-		const safeName = String(fileName || "download").split("/").filter(Boolean).pop() || "download";
-		const rawMime = String(mimeType || blob.type || guessExportMimeByName(safeName)).split(";")[0].trim() || "application/octet-stream";
-		const finalMime = rawMime === "application/octet-stream" ? guessExportMimeByName(safeName) : rawMime;
-		const typedBlob = blob.type === finalMime ? blob : new Blob([blob], { type: finalMime });
-		const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-		if ((isIosDevice() || isStandaloneApp() || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) && typeof File === "function" && typeof navigator !== "undefined" && typeof navigator.canShare === "function" && typeof navigator.share === "function") {
-			let shareFile = new File([typedBlob], safeName, { type: finalMime });
-			let canShareFile = false;
-			try {
-				canShareFile = navigator.canShare({ files: [shareFile] });
-			} catch {
-				canShareFile = false;
-			}
-			if (!canShareFile && finalMime !== "text/plain" && isTextLikeMime(finalMime)) {
-				const plainFile = new File([typedBlob], safeName, { type: "text/plain" });
-				try {
-					if (navigator.canShare({ files: [plainFile] })) {
-						shareFile = plainFile;
-						canShareFile = true;
-					}
-				} catch {}
-			}
-			if (canShareFile) try {
-				await navigator.share({
-					files: [shareFile],
-					title: safeName
-				});
-				restoreExportBtn(btnEl);
-				return true;
-			} catch (shareErr) {
-				if (shareErr?.name === "AbortError") {
-					restoreExportBtn(btnEl);
-					return true;
-				}
-				if (shareErr?.name === "NotAllowedError" && btnEl) {
-					markExportBtnReadyForSecondTap(btnEl, shareFile);
-					showToast("📲 文件已拉取完成，再点一次按钮即可存入相册或文件");
-					return false;
-				}
-			}
-		}
-		if (/MicroMessenger/i.test(ua)) {
-			showToast("💡 微信内置浏览器限制直接存盘，可点右上角 ⋯ 在系统浏览器打开保存");
-			return false;
-		}
-		const blobUrl = URL.createObjectURL(typedBlob);
-		const anchor = document.createElement("a");
-		anchor.href = blobUrl;
-		anchor.download = safeName;
-		anchor.rel = "noopener";
-		anchor.style.display = "none";
-		document.body.appendChild(anchor);
-		anchor.click();
-		anchor.remove();
-		setTimeout(() => URL.revokeObjectURL(blobUrl), 6e4);
-		showToast(successToast || `✅ 已开始保存 ${safeName}`);
-		return true;
-	}
-	async function downloadPreviewMedia(dlUrl, fileName = "download", btnEl = null) {
-		if (!dlUrl) return;
-		const safeName = String(fileName || "download").split("/").filter(Boolean).pop() || "download";
-		if (await tryInvokeCachedShareFile(btnEl, safeName)) return;
-		if (btnEl?.dataset?.downloading === "1") return;
-		setExportBtnBusy(btnEl, "⏳ 准备中…");
-		let wakeLockSentinel = null;
-		try {
-			if (typeof navigator !== "undefined" && navigator.wakeLock?.request) wakeLockSentinel = await navigator.wakeLock.request("screen").catch(() => null);
-		} catch {}
-		const updateProgressText = (text) => {
-			if (!btnEl) return;
-			if (btnEl.classList.contains("file-export-action-btn")) {
-				const titleEl = btnEl.querySelector(".file-export-action-title");
-				if (titleEl) titleEl.textContent = text;
-				return;
-			}
-			if (!btnEl.classList.contains("is-compact-icon")) btnEl.textContent = text;
-		};
-		try {
-			const token = getToken();
-			const freshMt = hubState.mediaTicket || "";
-			let effectiveDlUrl = String(dlUrl || "");
-			const isDataUrl = effectiveDlUrl.startsWith("data:");
-			if (!isDataUrl && freshMt && effectiveDlUrl.includes("/fs/stream")) try {
-				const u = new URL(effectiveDlUrl, typeof location !== "undefined" ? location.origin : "http://localhost");
-				u.searchParams.set("mt", freshMt);
-				effectiveDlUrl = `${u.pathname}?${u.searchParams.toString()}`;
-			} catch {}
-			let blob = null;
-			let mimeType = guessExportMimeByName(safeName);
-			const streamDesc = !isDataUrl ? parseStreamUrlDescriptor(effectiveDlUrl) : null;
-			if (streamDesc) {
-				const p2pOut = await fetchMediaViaWebRtc(effectiveDlUrl, {
-					token,
-					mediaTicket: freshMt || streamDesc.mt,
-					download: true,
-					fastPreview: false,
-					raw: true,
-					transcode: false,
-					connectTimeoutMs: 1500,
-					onProgress: ({ received, totalBytes }) => {
-						if (totalBytes > 0) {
-							const pct = Math.min(99, Math.round(received / totalBytes * 100));
-							updateProgressText(`⚡ 直连拉取 ${pct}%…`);
-						} else if (received > 0) updateProgressText(`⚡ 已直连拉取 ${formatBytes(received)}…`);
-					}
-				});
-				if (p2pOut?.ok && p2pOut.blob) {
-					blob = p2pOut.blob;
-					const p2pMime = (p2pOut.mime || "").split(";")[0].trim();
-					if (p2pMime && p2pMime !== "application/octet-stream") mimeType = p2pMime;
-				}
-			}
-			if (!blob) {
-				const baseAuthHeaders = token ? { authorization: `Bearer ${token}` } : {};
-				const DOWNLOAD_SLICE_BYTES = 2097152;
-				const parseContentRangeInfo = (headerVal) => {
-					const m = /bytes\s+(\d+)-(\d+)\/(\d+)/i.exec(String(headerVal || "").trim());
-					if (!m) return null;
-					return {
-						start: Number(m[1]),
-						end: Number(m[2]),
-						total: Number(m[3])
-					};
-				};
-				const updateBtnProgress = (received, totalBytes) => {
-					if (totalBytes > 0) {
-						const pct = Math.min(99, Math.round(received / totalBytes * 100));
-						updateProgressText(`⏳ 拉取中 ${pct}%…`);
-					} else updateProgressText(`⏳ 已拉取 ${formatBytes(received)}…`);
-				};
-				const fetchSliceBytesWithRetry = async (extraHeaders = {}, onDelta = null) => {
-					let lastErr = null;
-					for (let attempt = 0; attempt < 3; attempt += 1) {
-						let attemptAdded = 0;
-						try {
-							const resp = isDataUrl ? await fetch(effectiveDlUrl) : await fetch(effectiveDlUrl, { headers: {
-								...baseAuthHeaders,
-								...extraHeaders
-							} });
-							if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-							const chunks = [];
-							if (resp.body && typeof resp.body.getReader === "function") {
-								const reader = resp.body.getReader();
-								while (true) {
-									const { done, value } = await reader.read();
-									if (done) break;
-									if (value) {
-										chunks.push(value);
-										attemptAdded += value.byteLength;
-										onDelta?.(value.byteLength);
-									}
-								}
-							} else {
-								const u8 = new Uint8Array(await resp.arrayBuffer());
-								chunks.push(u8);
-								attemptAdded += u8.byteLength;
-								onDelta?.(u8.byteLength);
-							}
-							return {
-								resp,
-								chunks
-							};
-						} catch (err) {
-							if (attemptAdded > 0) onDelta?.(-attemptAdded);
-							lastErr = err;
-							if (attempt < 2) await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
-						}
-					}
-					throw lastErr || /* @__PURE__ */ new Error("分片拉取失败");
-				};
-				let receivedBytes = 0;
-				let knownTotalBytes = 0;
-				const firstSlice = await fetchSliceBytesWithRetry(!isDataUrl && streamDesc ? { Range: `bytes=0-2097151` } : {}, (delta) => {
-					receivedBytes = Math.max(0, receivedBytes + delta);
-					updateBtnProgress(receivedBytes, knownTotalBytes);
-				});
-				const firstResp = firstSlice.resp;
-				const firstCr = firstResp.status === 206 ? parseContentRangeInfo(firstResp.headers.get("content-range")) : null;
-				knownTotalBytes = firstCr?.total || Number(firstResp.headers.get("content-length") || 0);
-				const respMime = (firstResp.headers.get("content-type") || "").split(";")[0].trim();
-				if (respMime && respMime !== "application/octet-stream") mimeType = respMime;
-				updateBtnProgress(receivedBytes, knownTotalBytes);
-				if (firstCr && firstCr.end + 1 < firstCr.total) {
-					const ranges = [];
-					for (let s = firstCr.end + 1; s < firstCr.total; s += DOWNLOAD_SLICE_BYTES) {
-						const e = Math.min(firstCr.total - 1, s + DOWNLOAD_SLICE_BYTES - 1);
-						ranges.push({
-							start: s,
-							end: e
-						});
-					}
-					const orderedPartChunks = new Array(ranges.length + 1);
-					orderedPartChunks[0] = firstSlice.chunks;
-					let nextIdx = 0;
-					const workerCount = Math.min(3, ranges.length);
-					const workers = Array.from({ length: workerCount }, async () => {
-						while (nextIdx < ranges.length) {
-							const myIdx = nextIdx++;
-							const { start, end } = ranges[myIdx];
-							const partOut = await fetchSliceBytesWithRetry({ Range: `bytes=${start}-${end}` }, (delta) => {
-								receivedBytes = Math.max(0, receivedBytes + delta);
-								updateBtnProgress(receivedBytes, knownTotalBytes);
-							});
-							orderedPartChunks[myIdx + 1] = partOut.chunks;
-						}
-					});
-					await Promise.all(workers);
-					const flatChunks = [];
-					for (const group of orderedPartChunks) if (Array.isArray(group)) flatChunks.push(...group);
-					blob = new Blob(flatChunks, { type: mimeType });
-				} else blob = new Blob(firstSlice.chunks, { type: mimeType });
-			}
-			await shareOrSaveBlob(blob, safeName, {
-				mimeType,
-				btnEl
-			});
-		} catch (err) {
-			showToast("❌ 保存失败：" + (err && err.message || String(err)));
-		} finally {
-			if (wakeLockSentinel) try {
-				await wakeLockSentinel.release();
-			} catch {}
-			if (btnEl && !btnEl.__readyShareFile) restoreExportBtn(btnEl);
-		}
-	}
-	let activeFileExportCtx = null;
-	function resolveActiveExportPreview(hostId, inDrawer) {
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		return (inDrawer ? pinnedDrawerPreviewByHost[hostId] : pinnedMainPreviewByHost[hostId]) || host?.lastFilePreview || null;
-	}
-	function hasCompleteMemoryText(preview) {
-		return Boolean(preview && typeof preview.content === "string" && !preview.truncated && preview.content !== "正在按需加载大文本预览…");
-	}
-	async function resolveFullExportText(ctx) {
-		if (!ctx?.preview) return "";
-		if (hasCompleteMemoryText(ctx.preview)) return ctx.preview.content;
-		if (ctx.dlUrl) try {
-			const token = getToken();
-			const resp = await fetch(ctx.dlUrl, { headers: token ? { authorization: `Bearer ${token}` } : {} });
-			if (resp.ok) return await resp.text();
-		} catch {}
-		return String(ctx.preview.content || "");
-	}
-	async function downloadFullscreenHtmlPreview(btnEl = null) {
-		if (!activeHtmlOverlay) return;
-		const safeName = String(activeHtmlOverlay.title || activeHtmlOverlay.relPath || "page.html").split("/").filter(Boolean).pop() || "page.html";
-		const finalName = /\.html?$/i.test(safeName) ? safeName : `${safeName}.html`;
-		const rawHtml = String(activeHtmlOverlay.rawHtml || "");
-		if (rawHtml) {
-			await shareOrSaveBlob(new Blob([rawHtml], { type: "text/html;charset=utf-8" }), finalName, {
-				mimeType: "text/html",
-				btnEl
-			});
-			return;
-		}
-		const mt = hubState.mediaTicket || "";
-		if (activeHtmlOverlay.hostId && activeHtmlOverlay.relPath) await downloadPreviewMedia(buildFastStreamUrl(activeHtmlOverlay.hostId, activeHtmlOverlay.relPath, {
-			cwd: activeHtmlOverlay.cwd || "",
-			agentId: activeHtmlOverlay.agentId || "",
-			download: true,
-			mediaTicket: mt
-		}), finalName, btnEl);
-	}
-	function openFileExportSheet(hostId, inDrawer = false) {
-		const preview = resolveActiveExportPreview(hostId, inDrawer);
-		if (!preview) {
-			showToast("当前没有可导出的文件");
-			return;
-		}
-		const found = findSessionGlobal(activeSessionId);
-		const mt = hubState.mediaTicket || "";
-		const safeName = String(preview.name || preview.relPath || "file.txt").split("/").filter(Boolean).pop() || "file.txt";
-		const kind = previewKind(preview);
-		const isMd = kind === "text" && isMarkdownFileName(safeName);
-		const dlUrl = resolvePreviewDownloadUrl(hostId, preview, mt, found?.session?.cwd || fileProjectCwd || "", preview.agentId || found?.session?.id || "");
-		activeFileExportCtx = {
-			hostId,
-			inDrawer: Boolean(inDrawer),
-			preview,
-			safeName,
-			relPath: preview.relPath || safeName,
-			kind,
-			isMarkdown: isMd,
-			dlUrl,
-			htmlExportName: buildExportHtmlFileName(safeName)
-		};
-		const titleEl = document.getElementById("fileExportSheetTitle");
-		const bodyEl = document.getElementById("fileExportSheetBody");
-		if (titleEl) titleEl.textContent = isMd ? "📄 导出与分享文档" : "⤓ 导出与分享文件";
-		const typeLabel = describeFileKindLabel(safeName, kind);
-		const sizeBytes = Number(preview.size) > 0 ? Number(preview.size) : typeof preview.content === "string" ? new Blob([preview.content]).size : 0;
-		const metaParts = [typeLabel, sizeBytes > 0 ? formatBytes(sizeBytes) : ""].filter(Boolean);
-		const truncatedNotice = preview.truncated ? `<div class="file-export-meta-note">ℹ️ 当前预览仅展示前 256 KB，导出或保存原文件时将自动拉取完整内容</div>` : "";
-		const mdActionsHtml = `
-      <button type="button" class="file-export-action-btn is-primary" onclick="exportCurrentFileOriginal(this)">
-        <span class="file-export-action-ico">📄</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">保存 / 分享原文件</span>
-          <span class="file-export-action-sub">存入手机「文件」/ 发微信、飞书、AirDrop / 导入 Obsidian（电脑端直接下载）</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-      <button type="button" class="file-export-action-btn" onclick="exportCurrentMarkdownHtml(this)">
-        <span class="file-export-action-ico">🌐</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">导出排版版 HTML</span>
-          <span class="file-export-action-sub">生成带清爽排版、表格与代码块样式的独立 .html，发朋友点开即看</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-      <button type="button" class="file-export-action-btn" onclick="copyCurrentFileText('raw', this)">
-        <span class="file-export-action-ico">📋</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">复制 Markdown 原文</span>
-          <span class="file-export-action-sub">保留标题、代码块、引用与列表原始语法</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-      <button type="button" class="file-export-action-btn" onclick="copyCurrentFileText('plain', this)">
-        <span class="file-export-action-ico">📝</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">复制纯文本（去格式）</span>
-          <span class="file-export-action-sub">自动清理 #、** 等符号，适合直接贴进微信、备忘录、小红书</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-      <button type="button" class="file-export-action-btn" onclick="printCurrentMarkdownToPdf(this)">
-        <span class="file-export-action-ico">🖨️</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">打印 / 另存为 PDF</span>
-          <span class="file-export-action-sub">调起系统打印预览，可直接存为 PDF 文件或发送打印</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-    `;
-		const genericTextActionsHtml = `
-      <button type="button" class="file-export-action-btn is-primary" onclick="exportCurrentFileOriginal(this)">
-        <span class="file-export-action-ico">📄</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">保存 / 分享原文件</span>
-          <span class="file-export-action-sub">存入手机「文件」/ 发微信、飞书、AirDrop（电脑端直接下载）</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-      <button type="button" class="file-export-action-btn" onclick="copyCurrentFileText('raw', this)">
-        <span class="file-export-action-ico">📋</span>
-        <span class="file-export-action-copy">
-          <span class="file-export-action-title">复制完整内容</span>
-          <span class="file-export-action-sub">一键将文件全文复制到系统剪贴板</span>
-        </span>
-        <span class="file-export-action-arrow">›</span>
-      </button>
-    `;
-		if (bodyEl) bodyEl.innerHTML = `
-        <div class="file-export-meta-card">
-          <div class="file-export-meta-name">${esc$1(safeName)}</div>
-          <div class="file-export-meta-sub">${esc$1(metaParts.join(" · "))}${activeFileExportCtx.relPath && activeFileExportCtx.relPath !== safeName ? ` · ${esc$1(activeFileExportCtx.relPath)}` : ""}</div>
-          ${truncatedNotice}
-        </div>
-        <div class="file-export-actions-list">
-          ${isMd ? mdActionsHtml : genericTextActionsHtml}
-        </div>
-      `;
-		openSheet("fileExportSheet");
-	}
-	async function exportCurrentFileOriginal(btnEl = null) {
-		const ctx = activeFileExportCtx;
-		if (!ctx?.preview) return;
-		const safeName = ctx.safeName || "file.txt";
-		if (await tryInvokeCachedShareFile(btnEl, safeName)) {
-			closeSheet("fileExportSheet");
-			return;
-		}
-		if (ctx.kind === "text" && hasCompleteMemoryText(ctx.preview)) {
-			const mimeType = guessExportMimeByName(safeName);
-			if (await shareOrSaveBlob(new Blob([ctx.preview.content], { type: isTextLikeMime(mimeType) ? `${mimeType};charset=utf-8` : mimeType }), safeName, {
-				mimeType,
-				btnEl
-			})) closeSheet("fileExportSheet");
-			return;
-		}
-		if (!ctx.dlUrl) {
-			showToast("暂未获取到文件下载地址，请重新打开文件再试");
-			return;
-		}
-		await downloadPreviewMedia(ctx.dlUrl, safeName, btnEl);
-		if (!btnEl?.__readyShareFile) closeSheet("fileExportSheet");
-	}
-	async function exportCurrentMarkdownHtml(btnEl = null) {
-		const ctx = activeFileExportCtx;
-		if (!ctx?.preview) return;
-		const htmlName = ctx.htmlExportName || buildExportHtmlFileName(ctx.safeName);
-		if (await tryInvokeCachedShareFile(btnEl, htmlName)) {
-			closeSheet("fileExportSheet");
-			return;
-		}
-		if (btnEl?.dataset?.downloading === "1") return;
-		const needsFetch = !hasCompleteMemoryText(ctx.preview);
-		if (needsFetch) setExportBtnBusy(btnEl, "⏳ 正在拉取完整文档…");
-		try {
-			const renderedBody = formatAssistantText((needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content) || "");
-			const standaloneHtml = buildStandaloneMarkdownHtml({
-				title: ctx.safeName,
-				renderedBodyHtml: renderedBody,
-				sourcePath: ctx.relPath
-			});
-			if (await shareOrSaveBlob(new Blob([standaloneHtml], { type: "text/html;charset=utf-8" }), htmlName, {
-				mimeType: "text/html",
-				btnEl,
-				successToast: `🌐 已导出排版版 HTML (${htmlName})`
-			})) closeSheet("fileExportSheet");
-		} catch (err) {
-			showToast("❌ 导出 HTML 失败：" + (err && err.message || String(err)));
-		} finally {
-			if (btnEl && !btnEl.__readyShareFile) restoreExportBtn(btnEl);
-		}
-	}
-	async function copyCurrentFileText(mode = "raw", btnEl = null) {
-		const ctx = activeFileExportCtx;
-		if (!ctx?.preview) return;
-		if (btnEl?.dataset?.downloading === "1") return;
-		const needsFetch = !hasCompleteMemoryText(ctx.preview);
-		if (needsFetch) setExportBtnBusy(btnEl, "⏳ 正在拉取完整内容…");
-		try {
-			const rawText = needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content;
-			const targetText = mode === "plain" ? stripMarkdownToPlainText(rawText) : String(rawText || "");
-			if (!targetText) {
-				showToast("文件内容为空");
-				return;
-			}
-			if (await copyText(targetText, {
-				successMessage: mode === "plain" ? "📝 已复制纯文本（已去格式）" : "📋 已复制完整内容",
-				title: mode === "plain" ? "📝 复制纯文本" : `📋 复制 ${ctx.safeName}`
-			})) closeSheet("fileExportSheet");
-		} catch (err) {
-			showToast("❌ 复制失败：" + (err && err.message || String(err)));
-		} finally {
-			restoreExportBtn(btnEl);
-		}
-	}
-	async function printCurrentMarkdownToPdf(btnEl = null) {
-		const ctx = activeFileExportCtx;
-		if (!ctx?.preview) return;
-		const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-		if (/MicroMessenger/i.test(ua)) {
-			showToast("💡 微信内置浏览器不支持直接打印，请点上方「🌐 导出排版版 HTML」分享或用系统浏览器打开");
-			return;
-		}
-		if (btnEl?.dataset?.downloading === "1") return;
-		const needsFetch = !hasCompleteMemoryText(ctx.preview);
-		if (needsFetch) setExportBtnBusy(btnEl, "⏳ 正在准备打印排版…");
-		try {
-			const renderedBody = formatAssistantText((needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content) || "");
-			const printableHtml = buildStandaloneMarkdownHtml({
-				title: ctx.safeName,
-				renderedBodyHtml: renderedBody,
-				sourcePath: ctx.relPath
-			});
-			const existing = document.getElementById("dshPrintExportFrame");
-			if (existing) existing.remove();
-			const frame = document.createElement("iframe");
-			frame.id = "dshPrintExportFrame";
-			frame.setAttribute("sandbox", "allow-same-origin allow-modals");
-			frame.setAttribute("aria-hidden", "true");
-			frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;";
-			const cleanup = () => {
-				try {
-					frame.remove();
-				} catch {}
-			};
-			frame.onload = () => {
-				try {
-					const win = frame.contentWindow;
-					if (!win || typeof win.print !== "function") {
-						cleanup();
-						showToast("💡 当前环境不支持打印，请使用「🌐 导出排版版 HTML」");
-						return;
-					}
-					win.addEventListener("afterprint", cleanup, { once: true });
-					win.focus();
-					win.print();
-					setTimeout(cleanup, 6e4);
-				} catch {
-					cleanup();
-					showToast("💡 当前环境不支持打印，请使用「🌐 导出排版版 HTML」");
-				}
-			};
-			frame.srcdoc = printableHtml;
-			document.body.appendChild(frame);
-			closeSheet("fileExportSheet");
-		} catch (err) {
-			showToast("❌ 准备打印失败：" + (err && err.message || String(err)));
-		} finally {
-			restoreExportBtn(btnEl);
-		}
-	}
-	function cancelFilePreviewLoading() {
-		filePreviewLoadSeq += 1;
-		filePreviewLoading = null;
-		renderAll();
-	}
-	function renderFilesTab(container = document.getElementById("mainViewport")) {
-		const hosts = hubState.hosts || [];
-		const host = currentHostId === "ALL_HOSTS" ? filePreviewLoading && !filePreviewLoading.drawer && hosts.find((h) => h.hostId === filePreviewLoading.hostId) || hosts.find((h) => pinnedMainPreviewByHost[h.hostId]?._showInMain) || hosts[0] : hosts.find((h) => h.hostId === currentHostId);
-		if (!host) {
-			container.innerHTML = `
-          <div style="padding:48px 20px;text-align:center;">
-            <div style="font-size:32px;margin-bottom:8px;">💻</div>
-            <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">还没有接入电脑</div>
-            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">请先在电脑终端执行一行安装命令接入本机，即可远程浏览项目代码与文件</div>
-            <button class="pill-action-btn primary" onclick="switchTab('chats')">👉 去查看一行接入命令</button>
-          </div>
-        `;
-			return;
-		}
-		reconcileFileLoading(host);
-		const projects = getHostProjects(host);
-		if (!fileProjectCwd && projects[0]) fileProjectCwd = projects[0].cwd;
-		const firstSession = (host.bridgeState?.tasks || []).find((t) => t.cwd === fileProjectCwd) || (host.bridgeState?.tasks || [])[0];
-		const agentId = firstSession?.id || "";
-		const preview = pinnedMainPreviewByHost[host.hostId] || (host.lastFilePreview?._showInMain ? host.lastFilePreview : null);
-		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId && !filePreviewLoading.drawer) {
-			container.innerHTML = `
-          <div class="breadcrumbs-bar" style="justify-content:space-between;">
-            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;" onclick="cancelFilePreviewLoading()">‹ 返回文件列表</button>
-            <span style="font-weight:700;color:var(--text);">${esc$1(String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "文件")}</span>
-            <span style="width:72px;"></span>
-          </div>
-          <div style="padding:16px 12px;background:#0f172a;min-height:calc(100% - 44px);">
-            ${fileLoadingSpinnerHtml("正在读取文件内容…")}
-          </div>
-        `;
-			return;
-		}
-		if (preview && preview._showInMain) {
-			container.dataset.dshFilesListKey = "";
-			ensureTextPreviewLoaded(host.hostId, preview);
-			if (isHtmlFileName(preview.name || preview.relPath || "")) ensureHtmlPreviewFullLoaded(host.hostId, preview);
-			const kind = previewKind(preview);
-			const mt = hubState.mediaTicket || "";
-			const isMarkdown = kind === "text" && /\.(md|markdown|mdx)$/i.test(preview.name || preview.relPath || "");
-			const isHtml = kind === "text" && isHtmlFileName(preview.name || preview.relPath || "");
-			const rawMdMode = Boolean(window.__dshRawMdPreview);
-			const rawHtmlMode = Boolean(window.__dshRawHtmlPreview);
-			const previewKey = `${kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
-			if (container.dataset.dshPreviewKey === previewKey && container.querySelector(".file-preview-body")) return;
-			container.dataset.dshPreviewKey = previewKey;
-			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
-			const canToggleOrigImg = kind === "image" && Boolean(preview.streamUrl) && !/\.(svg|gif)$/i.test(preview.name || "") && (!preview.size || preview.size > 122880);
-			const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, fileProjectCwd || firstSession?.cwd || "", agentId || "");
-			const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
-			const videoMetaUi = kind === "video" ? describeVideoPreviewStatus(preview) : null;
-			const htmlSrcdocAttr = isHtml && !rawHtmlMode ? escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(preview.content || "", {
-				hostId: host.hostId,
-				relPath: preview.relPath || preview.name || "",
-				cwd: fileProjectCwd || firstSession?.cwd || "",
-				agentId: preview.agentId || agentId || "",
-				mediaTicket: mt,
-				origin: typeof location !== "undefined" ? location.origin : ""
-			})) : "";
-			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, false) : kind === "video" ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
-               <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
-                 <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
-                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', false)">${esc$1(videoMetaUi.toggleLabel)}</button>
-                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
-               </div>
-             </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false) : kind === "binary" ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
-                   <div style="font-size:36px;">📦</div>
-                   <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
-                   <div style="font-size:13px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
-                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "file")}', this)">⬇️ 保存/分享文件</button>` : ""}
-                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:calc(100% - 44px);">
-                   <iframe title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}" style="width:100%;height:calc(100vh - 150px);min-height:460px;border:none;background:#ffffff;display:block;"></iframe>
-                 </div>` : isMarkdown && !rawMdMode ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
-                     ${formatAssistantText(preview.content || "")}
-                   </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">
-                     ${numberedHtml}
-                   </div>`;
-			container.innerHTML = `
-          <div class="breadcrumbs-bar file-preview-header-bar">
-            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr$1(host.hostId)}')">‹ 返回文件列表</button>
-            <span class="file-preview-header-name" title="${esc$1(preview.name)}">${esc$1(preview.name)}</span>
-            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', false)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
-              ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? "📖 渲染" : "</> 源码"}</button>` : ""}
-              ${headerExportBtnHtml}
-              ${kind !== "text" ? "" : `<button class="icon-pill-btn" onclick="copyMainFilePreviewContent('${escJsStr$1(host.hostId)}')">📋 复制</button>`}
-              <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="askAiAboutFile('${escJsStr$1(host.hostId)}', '${escJsStr$1(fileProjectCwd)}', '${escJsStr$1(preview.relPath || preview.name)}')">💬 让 AI 分析</button>
-            </div>
-          </div>
-          ${previewBodyHtml}
-        `;
-			if (isMarkdown && !rawMdMode && firstSession) hydrateInlineChatImages({
-				...firstSession,
-				hostId: host.hostId
-			}, container);
-			else if (kind === "video") {
-				const vidEl = container.querySelector("video.file-preview-video");
-				if (vidEl) mountSmartVideoElement(vidEl);
-			} else if (kind === "image") syncMountedPreviewImage(container);
-			return;
-		}
-		container.dataset.dshPreviewKey = "";
-		const listing = host.lastFsListing;
-		const entries = listing?.entries || [];
-		const loadingDir = fileLoading && fileLoading.hostId === host.hostId && !fileLoading.drawer;
-		const rootCwd = listing?.rootCwd || fileProjectCwd;
-		const activeSubDir = loadingDir ? fileLoading.subDir || "" : listing?.subDir || "";
-		const filesListKey = `${host.hostId}:${fileProjectCwd}:${rootCwd}:${activeSubDir}:${loadingDir ? 1 : 0}:${listing?.at || 0}:${entries.length}:${projects.map((p) => p.cwd).join(",")}`;
-		if (container.dataset.dshFilesListKey === filesListKey && container.querySelector(".breadcrumbs-bar")) return;
-		container.dataset.dshFilesListKey = filesListKey;
-		const dirNavKey = `${host.hostId}:${rootCwd}:${activeSubDir}`;
-		const sameDirAsBefore = container.dataset.dshDirNavKey === dirNavKey;
-		container.dataset.dshDirNavKey = dirNavKey;
-		const prevScrollTop = sameDirAsBefore ? container.scrollTop : 0;
-		const crumbs = buildBreadcrumbSegments(activeSubDir);
-		const projectPillsHtml = `
-        <div class="filter-strip" style="border-bottom:1px solid var(--hairline);">
-          ${projects.map((p) => `
-            <button class="filter-pill ${p.cwd === fileProjectCwd ? "active" : ""}" onclick="requestDirList('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(p.cwd)}', '')">📁 ${esc$1(p.name)}</button>
-          `).join("")}
-        </div>
-      `;
-		const breadcrumbHtml = `
-        <div class="breadcrumbs-bar">
-          <span class="crumb-link" onclick="requestDirList('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(rootCwd)}', '')">🏠 根目录</span>
-          ${crumbs.map((c, index) => {
-			return "<span style=\"color:#94a3b8;\">/</span>" + (index === crumbs.length - 1 ? `<span style="font-weight:600;color:var(--text);">${esc$1(c.name)}</span>` : `<span class="crumb-link" onclick="requestDirList('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(rootCwd)}', '${escJsStr$1(c.path)}')">${esc$1(c.name)}</span>`);
-		}).join("")}
-          ${crumbs.length === 0 ? `<span style="color:#94a3b8;margin-left:auto;font-family:monospace;">${esc$1(rootCwd)}</span>` : ""}
-        </div>
-      `;
-		const listHtml = loadingDir ? fileLoadingSpinnerHtml(activeSubDir ? `正在读取 ${activeSubDir} …` : "正在读取目录…") : entries.map((e) => `
-        <div class="file-row" onclick="clickRealFileEntry('${escJsStr$1(host.hostId)}', '${escJsStr$1(agentId)}', '${escJsStr$1(listing?.rootCwd || fileProjectCwd)}', '${escJsStr$1(e.relPath)}', ${Boolean(e.isDirectory)}, false)">
-          <div class="file-row-left">
-            <span style="font-size:18px;">${fileEntryIcon(e)}</span>
-            <span style="font-weight:500;">${esc$1(e.name)}</span>
-          </div>
-          <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? "目录" : formatBytes(e.size)} ›</span>
-        </div>
-      `).join("") || `<div style="padding:36px;text-align:center;color:#94a3b8;">点击上方项目胶囊加载远程目录...</div>`;
-		container.innerHTML = projectPillsHtml + breadcrumbHtml + `<div>${listHtml}</div>`;
-		container.scrollTop = prevScrollTop;
-	}
-	function closeMainFilePreview(hostId) {
-		delete pinnedMainPreviewByHost[hostId];
-		const host = (hubState.hosts || []).find((h) => h.hostId === hostId);
-		if (host?.lastFilePreview) host.lastFilePreview._showInMain = false;
-		renderAll();
-	}
-	function askAiAboutFile(hostId, cwd, fileName) {
-		if (desktopStageMode === "code") switchDesktopStage("chat");
-		switchTab("chats");
-		newTaskHostId = hostId;
-		newTaskCwd = cwd;
-		openNewTaskSheet();
-		document.getElementById("newTaskInput").value = `请帮我阅读并分析 @${fileName} 文件，看看有没有可以优化的地方：`;
-	}
-	function switchDesktopStage(mode) {
-		desktopStageMode = mode;
-		document.getElementById("stageBtnChat").classList.toggle("active", mode === "chat");
-		document.getElementById("stageBtnCode").classList.toggle("active", mode === "code");
-		const chatBox = document.getElementById("chatMessages");
-		const composer = document.getElementById("chatComposerBar");
-		const codePane = document.getElementById("desktopStageCodePane");
-		if (mode === "code") {
-			chatBox.style.display = "none";
-			composer.style.display = "none";
-			renderAttachmentStrip("chat");
-			codePane.style.display = "block";
-			const found = findSessionGlobal(activeSessionId);
-			if (found) {
-				fileProjectCwd = found.session.cwd;
-				requestDirList(found.session.hostId, found.session.id, found.session.cwd, "");
-			}
-			renderFilesTab(codePane);
-		} else {
-			chatBox.style.display = "flex";
-			composer.style.display = "flex";
-			codePane.style.display = "none";
-			renderAttachmentStrip("chat");
-		}
 	}
 	function openNewTaskSheet() {
 		const hosts = hubState.hosts || [];
@@ -31926,7 +32197,7 @@ function initHubController() {
 	async function jumpToSessionFiles(hostId, agentId, cwd) {
 		closeSheet("taskActionSheet");
 		currentHostId = hostId;
-		fileProjectCwd = cwd;
+		filePreviewCtrl.setFileProjectCwd(cwd);
 		if (agentId) {
 			openSession(hostId, agentId);
 			setTimeout(() => {
@@ -32711,7 +32982,7 @@ function initHubController() {
 	function selectHost(id) {
 		currentHostId = id;
 		currentProject = "ALL";
-		fileProjectCwd = "";
+		filePreviewCtrl.setFileProjectCwd("");
 		closeSheet("hostSheet");
 		renderAll();
 	}
@@ -33057,7 +33328,7 @@ function initHubController() {
 		document.getElementById(id)?.classList.remove("open");
 		if (id === "inChatFileSheet") {
 			document.body.classList.remove("mobile-file-open");
-			drawerChangedFilesSessionId = null;
+			filePreviewCtrl.clearDrawerChangedFiles();
 			setFileSheetExpanded(false);
 		}
 	}
@@ -33940,80 +34211,6 @@ function initHubController() {
 		if (el) {
 			el.classList.remove("show");
 			el.style.display = "none";
-		}
-	}
-	function preservePreviewUiState(nextState) {
-		const prevHosts = hubState.hosts || [];
-		for (const host of nextState.hosts || []) {
-			const prevHostObj = prevHosts.find((h) => h.hostId === host.hostId);
-			const prevListing = prevHostObj?.lastFsListing;
-			if (prevListing && (!host.lastFsListing || (prevListing.at || 0) >= (host.lastFsListing.at || 0))) host.lastFsListing = prevListing;
-			const prev = prevHostObj?.lastFilePreview;
-			const next = host.lastFilePreview;
-			if (prev && (!next || (prev.at || 0) > (next.at || 0))) host.lastFilePreview = prev;
-			else if (prev && next && prev.at === next.at && prev.relPath === next.relPath) {
-				next._showInMain = Boolean(prev._showInMain);
-				next._showInDrawer = Boolean(prev._showInDrawer);
-				next._origImage = Boolean(prev._origImage);
-				next._transcodeVideo = Boolean(prev._transcodeVideo);
-				next._rawVideo = Boolean(prev._rawVideo);
-				if (!next.videoProbe && prev.videoProbe) next.videoProbe = prev.videoProbe;
-				if (!next.streamUrl && prev.streamUrl) next.streamUrl = prev.streamUrl;
-				if ((next.content === void 0 || prev._fullHtmlFetched) && prev.content !== void 0) {
-					next.content = prev.content;
-					if (prev._fullHtmlFetched) {
-						next._fullHtmlFetched = true;
-						next.kind = "text";
-						next.truncated = false;
-					}
-				}
-			}
-			const pinnedDrawer = pinnedDrawerPreviewByHost[host.hostId];
-			if (pinnedDrawer && !pinnedDrawer._loadError && !(pinnedDrawer.kind === "image" && pinnedDrawer.streamUrl) && next && next.relPath === pinnedDrawer.relPath && next.at >= (pinnedDrawer.at || 0)) {
-				if ((next.content === void 0 || pinnedDrawer._fullHtmlFetched) && pinnedDrawer.content !== void 0) {
-					next.content = pinnedDrawer.content;
-					if (pinnedDrawer._fullHtmlFetched) {
-						next._fullHtmlFetched = true;
-						next.kind = "text";
-						next.truncated = false;
-					}
-				}
-				if (!next.streamUrl && pinnedDrawer.streamUrl) next.streamUrl = pinnedDrawer.streamUrl;
-				if (!next.backupStreamUrl && pinnedDrawer.backupStreamUrl) next.backupStreamUrl = pinnedDrawer.backupStreamUrl;
-				if (!next.videoProbe && pinnedDrawer.videoProbe) next.videoProbe = pinnedDrawer.videoProbe;
-				if (pinnedDrawer._retryContext) next._retryContext = pinnedDrawer._retryContext;
-				if (pinnedDrawer._reloadNonce) next._reloadNonce = pinnedDrawer._reloadNonce;
-				if (pinnedDrawer._imgStatus) next._imgStatus = pinnedDrawer._imgStatus;
-				if (pinnedDrawer._imgDims) next._imgDims = pinnedDrawer._imgDims;
-				next._origImage = Boolean(pinnedDrawer._origImage);
-				next._transcodeVideo = Boolean(pinnedDrawer._transcodeVideo);
-				next._rawVideo = Boolean(pinnedDrawer._rawVideo);
-				next._showInDrawer = true;
-				pinnedDrawerPreviewByHost[host.hostId] = next;
-			}
-			const pinnedMain = pinnedMainPreviewByHost[host.hostId];
-			if (pinnedMain && !pinnedMain._loadError && !(pinnedMain.kind === "image" && pinnedMain.streamUrl) && next && next.relPath === pinnedMain.relPath && next.at >= (pinnedMain.at || 0)) {
-				if ((next.content === void 0 || pinnedMain._fullHtmlFetched) && pinnedMain.content !== void 0) {
-					next.content = pinnedMain.content;
-					if (pinnedMain._fullHtmlFetched) {
-						next._fullHtmlFetched = true;
-						next.kind = "text";
-						next.truncated = false;
-					}
-				}
-				if (!next.streamUrl && pinnedMain.streamUrl) next.streamUrl = pinnedMain.streamUrl;
-				if (!next.backupStreamUrl && pinnedMain.backupStreamUrl) next.backupStreamUrl = pinnedMain.backupStreamUrl;
-				if (!next.videoProbe && pinnedMain.videoProbe) next.videoProbe = pinnedMain.videoProbe;
-				if (pinnedMain._retryContext) next._retryContext = pinnedMain._retryContext;
-				if (pinnedMain._reloadNonce) next._reloadNonce = pinnedMain._reloadNonce;
-				if (pinnedMain._imgStatus) next._imgStatus = pinnedMain._imgStatus;
-				if (pinnedMain._imgDims) next._imgDims = pinnedMain._imgDims;
-				next._origImage = Boolean(pinnedMain._origImage);
-				next._transcodeVideo = Boolean(pinnedMain._transcodeVideo);
-				next._rawVideo = Boolean(pinnedMain._rawVideo);
-				next._showInMain = true;
-				pinnedMainPreviewByHost[host.hostId] = next;
-			}
 		}
 	}
 	function tryOpenDeepLinkTarget({ hostId, agentId } = {}) {

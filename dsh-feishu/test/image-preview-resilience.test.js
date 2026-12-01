@@ -240,12 +240,14 @@ test('Frontend filePreview helpers: exact URL cache parity with inline chat imag
 })
 
 test('Controller image preview resilience contracts: 0-RTT image stream, request seq guard, and zero jump-back to project dir', async () => {
-  const src = await readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  const src = await readFile(join(process.cwd(), 'hub/web/src/media/file-preview-controller.js'), 'utf8')
+  const ctrlSrc = await readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
   assert.match(src, /if \(!isDemoMode && isImageFileName\(cleanRelPath\)\)/, 'Images must open directly via /fs/stream without blocking on /fs/read')
   assert.match(src, /const loadSeq = \+\+filePreviewLoadSeq;/, 'clickRealFileEntry must guard async transitions with a monotonic loadSeq')
   assert.match(src, /pinErrorPreview\(/, 'Failed or timed-out file reads must pin an in-place retry card instead of jumping back to directory')
-  assert.match(src, /Date\.now\(\) - filePreviewLoading\.at > 35000/, 'reconcileFileLoading timeout must exceed Hub fast-FS timeout')
+  assert.match(src, /(?:Date\.now|now)\(\) - filePreviewLoading\.at > 35000/, 'reconcileFileLoading timeout must exceed Hub fast-FS timeout')
   assert.match(src, /onPreviewImageLoad/, 'Image preview must expose onload handler to clear loading skeleton')
   assert.match(src, /onPreviewImageError/, 'Image preview must expose onerror handler with backup fallback + auto-retry + manual reload')
   assert.match(src, /retryFilePreview/, 'Image & file previews must expose in-place reload handler')
+  assert.match(ctrlSrc, /createFilePreviewController\(/, 'controller.js must wire createFilePreviewController')
 })

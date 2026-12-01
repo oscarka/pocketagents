@@ -1090,14 +1090,14 @@ test('Dictation first-sentence capture contracts: echoCancellation=false, warm w
 test('Audio file preview contracts: previewKind recognizes MP3/WAV/M4A/FLAC and controller renders inline <audio> player', async () => {
   const { readFileSync } = await import('node:fs')
   const fpSrc = readFileSync(new URL('../../hub/web/src/utils/filePreview.ts', import.meta.url), 'utf8')
-  const ctrlSrc = readFileSync(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8')
+  const previewSrc = readFileSync(new URL('../../hub/web/src/media/file-preview-controller.js', import.meta.url), 'utf8')
   const srvSrc = readFileSync(new URL('../../hub/server.js', import.meta.url), 'utf8')
 
   assert.match(fpSrc, /AUDIO_FILE_EXT_RE\s*=.*mp3.*wav.*m4a/i)
   assert.match(fpSrc, /export function audioPreviewSrc/)
-  assert.match(ctrlSrc, /buildPreviewAudioBodyHtml/)
-  assert.match(ctrlSrc, /<audio class="file-preview-audio" controls playsinline preload="metadata"/)
-  assert.match(ctrlSrc, /if \(!isDemoMode && isAudioFileName\(cleanRelPath\)\)/)
+  assert.match(previewSrc, /buildPreviewAudioBodyHtml/)
+  assert.match(previewSrc, /<audio class="file-preview-audio" controls playsinline preload="metadata"/)
+  assert.match(previewSrc, /if \(!isDemoMode && isAudioFileName\(cleanRelPath\)\)/)
   assert.match(srvSrc, /mp3:\s*'audio\/mpeg'/)
 })
 
