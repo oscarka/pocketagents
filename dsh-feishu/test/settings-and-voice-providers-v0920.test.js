@@ -1122,13 +1122,13 @@ test('v0.9.41 cloud TTS skips punctuation-only chunks, retries transient Seed-TT
   // 3. Static verification: Chat TTS uses independent __dshVoiceByokCanSpeak & walkAudio never mixes Siri mid-stream
   const { readFile } = await import('node:fs/promises');
   const { resolve } = await import('node:path');
-  const [ctrlSrc, walkAudioSrc, sheetsSrc] = await Promise.all([
-    readFile(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
+  const [speechSrc, walkAudioSrc, sheetsSrc] = await Promise.all([
+    readFile(resolve(process.cwd(), 'hub/web/src/chat/chat-speech-controller.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/voice/walkAudio.ts'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8'),
   ]);
-  assert.match(ctrlSrc, /__dshVoiceByokCanSpeak/);
-  assert.match(ctrlSrc, /__dshVoiceByokStopSpeak/);
+  assert.match(speechSrc, /__dshVoiceByokCanSpeak/);
+  assert.match(speechSrc, /__dshVoiceByokStopSpeak/);
   assert.match(walkAudioSrc, /fetchChunkWithRetry/);
   assert.match(walkAudioSrc, /!anyCloudPlayed && allowNativeFallback/);
   assert.match(sheetsSrc, /__dshVoiceByokCanSpeak/);

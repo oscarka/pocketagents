@@ -122,6 +122,7 @@ test('isHostLiveOnline and Swipe Triage: offline approvals are excluded while un
 
 test('Web UI offline state contracts: in-place dimmed grey rows, chat offline banner, 10-min queue send button, and fixed host sheet subtitle', async () => {
   const ctrlSrc = await readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  const chatRendererSrc = await readFile(join(process.cwd(), 'hub/web/src/chat/chat-stage-renderer.js'), 'utf8')
   const stageSrc = await readFile(join(process.cwd(), 'hub/web/src/components/ChatStage.tsx'), 'utf8')
   const cssSrc = await readFile(join(process.cwd(), 'hub/web/src/styles/app.css'), 'utf8')
 
@@ -129,8 +130,8 @@ test('Web UI offline state contracts: in-place dimmed grey rows, chat offline ba
   assert.match(ctrlSrc, /row-host-offline/, 'Session rows for offline hosts must apply in-place dimmed row-host-offline class')
   assert.match(ctrlSrc, /⚪ 离线 · 上次运行中/, 'Stale running rows on offline hosts must downgrade from green running badge to grey offline badge')
   assert.match(ctrlSrc, /⚪ 离线 · 待上线审批/, 'Stale approval rows on offline hosts must downgrade to grey offline badge')
-  assert.match(ctrlSrc, /⏳ 排队发送/, 'Offline chat composer must label send button as 10-min queue send')
-  assert.match(ctrlSrc, /sendBtn\.classList\.add\('offline-queue'\)/, 'Offline chat send button must use distinct offline-queue visual style')
+  assert.match(chatRendererSrc, /⏳ 排队发送/, 'Offline chat composer must label send button as 10-min queue send')
+  assert.match(chatRendererSrc, /sendBtn\.classList\.add\('offline-queue'\)/, 'Offline chat send button must use distinct offline-queue visual style')
   assert.match(ctrlSrc, /renderHostSheetList\(\)/, 'Host switcher sheet must refresh live and display both offline timestamp and Feishu primary badge')
   assert.match(cssSrc, /\.session-row\.row-host-offline/, 'CSS must define light & dark styling for .row-host-offline')
   assert.match(cssSrc, /\.chat-offline-banner/, 'CSS must define styling for .chat-offline-banner')

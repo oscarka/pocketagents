@@ -73,7 +73,7 @@ test('pickBestBrowserVoice prioritizes neural/enhanced/Siri single continuous vo
 });
 
 test('controller renders speak button right after Copy Full Reply button and resumes from current offset on rate switch', async () => {
-  const src = await readFile(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8');
+  const src = await readFile(new URL('../../hub/web/src/chat/chat-speech-controller.js', import.meta.url), 'utf8');
   assert.ok(src.includes('onclick="copyAssistantReply(${msgIdx}, this)">📋 复制全文</button>${speakControlsHtml}'));
   assert.ok(src.includes('startAssistantSpeech(msgIdx, { startOffset: resumeOffset })'));
 });
@@ -169,9 +169,9 @@ test('splitIntoContinuousBrowserChunks caps Chromium chunks under 12s timeout an
 });
 
 test('controller pins active utterances against GC, chains chunks sequentially, defaults to full mode, and holds WakeLock', async () => {
-  const src = await readFile(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8');
-  assert.ok(src.includes("localStorage.getItem('dsh_tts_mode_v2') === 'concise') ? 'concise' : 'full'"));
-  assert.ok(src.includes('window.__dshPinnedUtterances = activeSpeechState.pinnedUtterances'));
+  const src = await readFile(new URL('../../hub/web/src/chat/chat-speech-controller.js', import.meta.url), 'utf8');
+  assert.ok(src.includes("getItem('dsh_tts_mode_v2') === 'concise') ? 'concise' : 'full'"));
+  assert.ok(src.includes('__dshPinnedUtterances = activeSpeechState.pinnedUtterances'));
   assert.ok(src.includes('speakChunkAt(idx + 1)'));
   assert.ok(src.includes('acquireSpeechWakeLock(myRunId)'));
 });

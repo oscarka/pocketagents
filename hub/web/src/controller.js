@@ -85,6 +85,19 @@ import {
   toWorkspaceRelPath,
 } from './media/file-preview-controller';
 import {
+  SPEECH_RATES,
+  TRIAGE_SPEECH_MSG_IDX,
+  createChatSpeechController,
+} from './chat/chat-speech-controller';
+import {
+  findHostAntigravityPlugin,
+  createAntigravityToolsController,
+} from './chat/antigravity-tools-ui';
+import { createOutboxAndDraftsController } from './chat/outbox-and-drafts';
+import { createChatActionsController } from './chat/chat-actions';
+import { createChatReadingAndNavController } from './chat/chat-reading-and-nav';
+import { createChatStageRenderer } from './chat/chat-stage-renderer';
+import {
   getLastAssistantTextLen,
   isLikelyTruncatedReplyText,
 } from './state/transcript-merge';
@@ -165,6 +178,13 @@ export function initHubController() {
   let videoPlaybackCtrl = null;
   let inlineMediaCtrl = null;
   let htmlSandboxCtrl = null;
+  let chatSpeechCtrl = null;
+  let antigravityToolsCtrl = null;
+  let outboxCtrl = null;
+  let chatNavCtrl = null;
+  let chatActionsCtrl = null;
+  let chatStageRenderer = null;
+  let goalCopilotUi = null;
   let currentHostId = 'ALL_HOSTS';
   let currentProject = 'ALL';
   let currentTab = 'chats';
@@ -290,7 +310,7 @@ export function initHubController() {
     openNewTaskSheet: () => openNewTaskSheet(),
     onComposerInput: () => onComposerInput(),
     renderAttachmentStrip: target => renderAttachmentStrip(target),
-    invalidateChatKey: () => { lastRenderedChatKey = ''; },
+    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey?.(),
     renderActiveChatStage: () => renderActiveChatStage(),
     renderAll: () => renderAll(),
     showToast: msg => showToast(msg),
@@ -400,7 +420,7 @@ export function initHubController() {
     findSessionGlobal,
     toWorkspaceRelPath,
     openChatFileLink,
-    getOptimisticPreviewImages: optId => optimisticPreviewImagesByOptId.get(optId),
+    getOptimisticPreviewImages: optId => chatActionsCtrl?.getOptimisticPreviewImages(optId),
     pinDrawerOptimisticPreview: (hId, box) => filePreviewCtrl.pinDrawerOptimisticPreview(hId, box),
     openSheet: id => openSheet(id),
     renderInChatFileDrawerBody,
@@ -412,6 +432,277 @@ export function initHubController() {
     openUserBubbleImage,
   } = inlineMediaCtrl;
 
+  // ==================== 1c. 聊天舞台、发送队列/草稿、语音朗读与 Antigravity 工具引擎 (Wave 4 模块化装配) ====================
+  chatSpeechCtrl = createChatSpeechController({
+    getActiveSessionId: () => activeSessionId,
+    getLastRenderedAssistantTexts: () => chatStageRenderer?.getLastRenderedAssistantTexts() || {},
+    getTriageCtrl: () => triageCtrl,
+    isVoiceRecording,
+    stopVoiceInput,
+    showToast: msg => showToast(msg),
+  });
+  const {
+    activeSpeechState,
+    renderAssistantFooterHtml,
+    syncSpeechFooterDom,
+    stopAssistantSpeech,
+    startAssistantSpeech,
+    toggleSpeakAssistantReply,
+    switchAssistantSpeechMode,
+    cycleAssistantSpeechRate,
+  } = chatSpeechCtrl;
+
+  outboxCtrl = createOutboxAndDraftsController({
+    getActiveSessionId: () => activeSessionId,
+    getDesktopStageMode: () => filePreviewCtrl.getDesktopStageMode(),
+    hasLoadedInitialState: () => syncEngine.hasLoadedInitialState(),
+    isSseConnected: () => syncEngine.isSseConnected(),
+    getLastSseEventAt: () => syncEngine.getLastSseEventAt(),
+    expandedTranscriptBySession,
+    findSessionGlobal,
+    ensureOptimisticMsgsMap,
+    persistOptimisticMsgsMap,
+    apiFetch,
+    apiFetchWithTimeout,
+    fetchState,
+    connectSSE,
+    closeSSE,
+    stopVoiceInput,
+    stopAssistantSpeech,
+    isWechatVoiceMode,
+    setWechatVoiceMode,
+    sendPromptToActiveSession: () => chatActionsCtrl?.sendPromptToActiveSession(),
+    renderAll: () => renderAll(),
+    showToast: msg => showToast(msg),
+  });
+  const {
+    composerAttachments,
+    saveInflightOutboxEntry,
+    removeInflightOutboxEntry,
+    dispatchHostCommand,
+    composerDraftKey,
+    readComposerDraft,
+    readComposerDraftMeta,
+    clearComposerDraft,
+    writeComposerDraftValue,
+    persistComposerDraft,
+    hasCommandOrPromptDelivered,
+    reconcileDeliveredComposerDraft,
+    autoGrowComposer,
+    onComposerInput,
+    onComposerKeydown,
+    switchComposerSession,
+    persistChatAttachmentsDraft,
+    getAttachmentList,
+    clearChatAttachmentList,
+    triggerImagePicker,
+    renderAttachmentStrip,
+    removeComposerAttachment,
+    addFilesToComposer,
+    onChatImageSelected,
+    onComposerPaste,
+    cancelQueuedCommand,
+    recoverInterruptedOutboxEntries,
+  } = outboxCtrl;
+
+  chatNavCtrl = createChatReadingAndNavController({
+    isDemoMode,
+    getHubState: () => sessionStore.getHubState(),
+    getActiveSessionId: () => activeSessionId,
+    setActiveSession: (sid, hostId) => {
+      activeSessionId = sid;
+      activeSessionHostId = hostId;
+    },
+    getLangPref: () => langPref,
+    getTriageCtrl: () => triageCtrl,
+    seenMap,
+    seenSigMap,
+    expandedTranscriptBySession,
+    artifactsExpandedSessionIds,
+    filesExpandedSessionIds,
+    findSessionGlobal,
+    getNormalizedSessions,
+    syncSessionReadToServer,
+    clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
+    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
+    renderActiveChatStage: found => chatStageRenderer?.renderActiveChatStage(found),
+    hydrateColdSessionTranscript: (...args) => chatStageRenderer?.hydrateColdSessionTranscript(...args),
+    renderProjectStrip: sessions => renderProjectStrip(sessions),
+    renderSessionList: sessions => renderSessionList(sessions),
+    trackOverlay: (k, fn) => trackOverlay(k, fn),
+    dismissOverlay: (k, fn) => dismissOverlay(k, fn),
+    closeSheet: id => closeSheet(id),
+    maybeShowSwipeHint: () => maybeShowSwipeHint(),
+    stopVoiceInput,
+    stopAssistantSpeech,
+    showToast: msg => showToast(msg),
+  });
+  const {
+    readingBookmarks,
+    pendingRestoreScrollBySession,
+    persistReadingBookmarks,
+    markSessionCompletedNow,
+    isDesktopSplitLayout,
+    isChatStageCurrentlyOpen,
+    snapshotCurrentChatMetrics,
+    captureLeavingSessionReadingState,
+    renderChatReturnBanner,
+    jumpToApprovalSession,
+    returnToInterruptedReading,
+    dismissApprovalReturnBanner,
+    openChat,
+    rawCloseChat,
+    closeMobileChat,
+    closeMobileFile,
+    scrollToChatBottom,
+    setScrollBottomVisible,
+    setupChatScrollWatcher,
+  } = chatNavCtrl;
+
+  chatActionsCtrl = createChatActionsController({
+    getActiveSessionId: () => activeSessionId,
+    getComposerSessionId: () => outboxCtrl.getComposerSessionId(),
+    getSelectedSessionModels: () => selectedSessionModels,
+    findSessionGlobal,
+    getAttachmentList,
+    clearChatAttachmentList,
+    clearComposerDraft,
+    clearComposerDraftTimer: () => outboxCtrl.clearComposerDraftTimer(),
+    writeComposerDraftValue,
+    persistChatAttachmentsDraft,
+    renderAttachmentStrip,
+    autoGrowComposer,
+    setLastSentComposerGuard: g => outboxCtrl.setLastSentComposerGuard(g),
+    hasCommandOrPromptDelivered,
+    saveInflightOutboxEntry,
+    removeInflightOutboxEntry,
+    dispatchHostCommand,
+    apiFetch,
+    fetchState,
+    scheduleFallbackStateSync,
+    ensureOptimisticMsgsMap,
+    persistOptimisticMsgsMap,
+    markSessionCompletedNow,
+    getReadingBookmarks: () => readingBookmarks,
+    persistReadingBookmarks,
+    deletePendingRestoreScroll: sid => pendingRestoreScrollBySession.delete(sid),
+    setChatPinnedToBottom: v => chatNavCtrl.setChatPinnedToBottom(v),
+    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
+    renderActiveChatStage: () => chatStageRenderer?.renderActiveChatStage(),
+    renderAll: () => renderAll(),
+    markApprovalReturnSettledAndRender: sid => chatNavCtrl.markApprovalReturnSettledAndRender(sid),
+    isDictationActiveFor,
+    flushVoiceInputBeforeSend,
+    stopVoiceInput,
+    consumeReturnToVoiceAfterSend,
+    setWechatVoiceMode,
+    showToast: msg => showToast(msg),
+  });
+  const {
+    optimisticPreviewImagesByOptId,
+    selectAgyApprovalOption,
+    submitAgyApproval,
+    sendPromptToActiveSession,
+    sendQuickFollowup,
+    stopActiveSession,
+    sendApprovalDecision,
+    getDshQuestionDraft,
+    toggleDshQuestionOption,
+    onDshQuestionCustomInput,
+    submitDshQuestionAnswers,
+  } = chatActionsCtrl;
+
+  antigravityToolsCtrl = createAntigravityToolsController({
+    getHubState: () => sessionStore.getHubState(),
+    getActiveSessionId: () => activeSessionId,
+    getLangPref: () => langPref,
+    getLastRenderedUserMessages: () => chatStageRenderer?.getLastRenderedUserMessages() || {},
+    getNormalizedSessions,
+    findSessionGlobal,
+    hydratedWireTranscriptBySession,
+    expandedTranscriptBySession,
+    hostHydratedSessionRevBySession,
+    apiFetch,
+    dispatchHostCommand,
+    fetchState,
+    openSheet: id => openSheet(id),
+    closeSheet: id => closeSheet(id),
+    openChat,
+    writeComposerDraftValue,
+    autoGrowComposer,
+    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
+    renderAll: () => renderAll(),
+    showToast: msg => showToast(msg),
+  });
+  const {
+    hydrateAntigravityPluginCards,
+    renderAntigravityPluginSheetBody,
+    openAntigravityPluginSheet,
+    toggleRemoteAntigravityPlugin,
+    waitForHostCommandResult,
+    renderAntigravityRevertSheetBody,
+    cancelAntigravityRevertSheet,
+    openAntigravityRevertSheet,
+    confirmAntigravityRevert,
+    openConversationDeepLink,
+  } = antigravityToolsCtrl;
+
+  chatStageRenderer = createChatStageRenderer({
+    getHubState: () => sessionStore.getHubState(),
+    getActiveSessionId: () => activeSessionId,
+    getLangPref: () => langPref,
+    hasLoadedFullState: () => syncEngine.hasLoadedFullState(),
+    getGoalCopilotUi: () => goalCopilotUi,
+    getTriageCtrl: () => triageCtrl,
+    getInstallingAgyCliMap: () => installingAgyCliMap,
+    getUpgradingHostMap: () => upgradingHostMap,
+    getDismissedAgyCliBannerHosts: () => dismissedAgyCliBannerHosts,
+    expandedTranscriptBySession,
+    hydratedWireTranscriptBySession,
+    hydratingWireSessionIds,
+    hostHydratedSessionRevBySession,
+    artifactsExpandedSessionIds,
+    filesExpandedSessionIds,
+    filesCardReviewedSigBySession,
+    optimisticPreviewImagesByOptId,
+    pendingRestoreScrollBySession,
+    getChatPinnedToBottom: () => chatNavCtrl.getChatPinnedToBottom(),
+    setChatPinnedToBottom: v => chatNavCtrl.setChatPinnedToBottom(v),
+    setProgrammaticChatScrollUntil: v => chatNavCtrl.setProgrammaticChatScrollUntil(v),
+    setLastChatScrollTop: v => chatNavCtrl.setLastChatScrollTop(v),
+    getChatTouchDownAt: () => chatNavCtrl.getChatTouchDownAt(),
+    setPendingChatRenderAfterTouch: v => chatNavCtrl.setPendingChatRenderAfterTouch(v),
+    pinChatToBottomImmediate: box => chatNavCtrl.pinChatToBottomImmediate(box),
+    restoreChatScrollImmediate: (box, top) => chatNavCtrl.restoreChatScrollImmediate(box, top),
+    scheduleChatPaintAndScrollSync: sid => chatNavCtrl.scheduleChatPaintAndScrollSync(sid),
+    setScrollBottomVisible,
+    renderChatReturnBanner,
+    reconcileDeliveredComposerDraft,
+    switchComposerSession,
+    updateChatModelPill: (s, h) => updateChatModelPill(s, h),
+    renderAttachmentStrip,
+    isWechatVoiceMode,
+    syncWechatHoldBtnState,
+    renderAssistantFooterHtml,
+    getDshQuestionDraft,
+    resetSelectedAgyOptionIndex: () => chatActionsCtrl.resetSelectedAgyOptionIndex(),
+    hydrateInlineChatImages,
+    hydrateAntigravityPluginCards,
+    findSessionGlobal,
+    apiFetch,
+    dispatchHostCommand,
+    copyText: (txt, opts) => copyText(txt, opts),
+    renderAll: () => renderAll(),
+    showToast: msg => showToast(msg),
+  });
+  const {
+    copyAssistantReply,
+    copyLatestAssistantReply,
+    hydrateColdSessionTranscript,
+    loadEarlierTranscript,
+    renderActiveChatStage,
+  } = chatStageRenderer;
+
   // ==================== 2. 全局 UI 状态与持久化偏好 ====================
 
   // 浮层历史栈：打开二级页面/抽屉时压入一条 history，返回键与手势都能逐层退出
@@ -419,9 +710,6 @@ export function initHubController() {
   let suppressPopstateCount = 0;
 
   // DOM 增量比对 Key（防止轮询/SSE重绘打断手势、清空输入框或合上展开的 <details>）
-  let lastRenderedChatKey = '';
-  let lastRenderedComposerKey = '';
-  let lastRenderedChatSessionId = '';
   let lastRenderedStripKey = '';
   let lastRenderedListKey = '';
   let lastRenderedSettingsKey = '';
@@ -433,8 +721,6 @@ export function initHubController() {
   const upgradingHostMap = {};
   const installingAgyCliMap = {};
   const dismissedAgyCliBannerHosts = new Set();
-  let lastRenderedUserMessages = {};
-  let activeRevertState = null;
   const selectedSessionModels = (() => {
     try {
       const raw = localStorage.getItem('dsh_selected_session_models_v1');
@@ -807,8 +1093,8 @@ export function initHubController() {
       sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
       updateDemoBannerCopy();
     }
-    lastRenderedChatKey = '';
-    lastRenderedComposerKey = '';
+    chatStageRenderer.invalidateChatKey();
+    chatStageRenderer.invalidateComposerKey();
     lastRenderedStripKey = '';
     lastRenderedListKey = '';
     lastRenderedSettingsKey = '';
@@ -830,144 +1116,7 @@ export function initHubController() {
   let expandedHostCardIds = {};
   let liveBannerDismissed = false;
 
-  // ---- 阅读进度续读、待读标记与审批一键返回状态 ----
-  let readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
-  let completedReadingSigs = isDemoMode ? {} : loadCompletedReadingSigs();
-  let approvalReturnCtx = null;
-  let lastClosedReadingSnapshot = null;
-  const pendingRestoreScrollBySession = new Map();
-
-  function persistReadingBookmarks() {
-    if (isDemoMode) return;
-    saveReadingBookmarks(readingBookmarks);
-  }
-
-  function persistCompletedReadingSigs() {
-    if (isDemoMode) return;
-    saveCompletedReadingSigs(completedReadingSigs);
-  }
-
-  function markSessionCompletedNow(sessionOrId) {
-    const sess = typeof sessionOrId === 'string'
-      ? findSessionGlobal(sessionOrId)?.session
-      : sessionOrId;
-    if (!sess || !sess.id) return false;
-    const sig = buildSessionReadingSig(sess);
-    if (!sig) return false;
-    if (markSessionReadingCompleted(completedReadingSigs, sess.id, sig)) {
-      persistCompletedReadingSigs();
-      return true;
-    }
-    return false;
-  }
-
-  function isChatStageCurrentlyOpen() {
-    const chatEl = document.getElementById('chatFullscreen');
-    return Boolean(chatEl?.classList.contains('open') || isDesktopSplitLayout());
-  }
-
-  function snapshotCurrentChatMetrics() {
-    const box = document.getElementById('chatMessages');
-    if (!box || !isChatStageCurrentlyOpen()) {
-      return { scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
-    }
-    return {
-      scrollTop: Math.max(0, Math.round(box.scrollTop || 0)),
-      scrollHeight: Math.max(0, Math.round(box.scrollHeight || 0)),
-      clientHeight: Math.max(0, Math.round(box.clientHeight || 0)),
-    };
-  }
-
-  function captureLeavingSessionReadingState(sessionId, metricsArg = null) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) return null;
-    const metrics = metricsArg || snapshotCurrentChatMetrics();
-    const found = findSessionGlobal(sid);
-    const contentSig = found?.session ? buildSessionReadingSig(found.session) : '';
-    const alreadyCompleted = Boolean(contentSig && isSessionReadingCompleted(completedReadingSigs, sid, contentSig));
-    const res = captureReadingLeaveState(readingBookmarks, sid, metrics, { alreadyCompleted });
-    if (res.changed) {
-      persistReadingBookmarks();
-    }
-    if (res.reachedBottom && found?.session) {
-      markSessionCompletedNow(found.session);
-    }
-    const title = found?.session
-      ? stripRedundantProjectPrefix(found.session.title, found.session.project)
-      : '刚才的会话';
-    if (metrics.clientHeight > 0 && metrics.scrollHeight > 0) {
-      lastClosedReadingSnapshot = {
-        sessionId: sid,
-        title: title || '刚才的会话',
-        scrollTop: metrics.scrollTop,
-        scrollHeight: metrics.scrollHeight,
-        clientHeight: metrics.clientHeight,
-        at: Date.now(),
-      };
-    }
-    return { metrics, title, res };
-  }
-
-  function renderChatReturnBanner(currentSessionId = activeSessionId) {
-    const banner = document.getElementById('chatReturnBanner');
-    if (!banner) return;
-    const show = shouldShowApprovalReturnBanner(approvalReturnCtx, currentSessionId);
-    if (!show || !approvalReturnCtx) {
-      banner.style.display = 'none';
-      banner.dataset.returnSig = '';
-      banner.classList.remove('settled');
-      return;
-    }
-    const settled = Boolean(approvalReturnCtx.approvalSettled);
-    const titleText = String(approvalReturnCtx.fromTitle || '刚才的会话').trim();
-    const pctText = approvalReturnCtx.fromPercent > 0 && approvalReturnCtx.fromPercent < 98
-      ? `（上次看到 ${approvalReturnCtx.fromPercent}%）`
-      : '';
-    const html = `
-      <div class="chat-return-left" onclick="returnToInterruptedReading()">
-        <span class="chat-return-icon">${settled ? '✅' : '📖'}</span>
-        <span class="chat-return-text">${settled ? '审批已提交 · 回到刚才在看的' : '刚才在看'}「${esc(titleText)}」${esc(pctText)}</span>
-      </div>
-      <div class="chat-return-actions">
-        <button type="button" class="chat-return-btn ${settled ? 'settled' : ''}" onclick="returnToInterruptedReading()">↩ ${settled ? '立即返回' : '返回原位'}</button>
-        <button type="button" class="chat-return-dismiss" title="关闭提示" aria-label="关闭提示" onclick="dismissApprovalReturnBanner()">✕</button>
-      </div>
-    `;
-    banner.classList.toggle('settled', settled);
-    banner.style.display = 'flex';
-    const sig = `${langPref}:${settled ? 1 : 0}:${approvalReturnCtx.fromSessionId}:${approvalReturnCtx.fromPercent}:${titleText}`;
-    if (banner.dataset.returnSig !== sig) {
-      banner.dataset.returnSig = sig;
-      banner.innerHTML = html;
-      if (langPref === 'en') applyLangToDom(banner, langPref);
-    }
-  }
-
-  function jumpToApprovalSession(targetSessionId) {
-    const targetId = String(targetSessionId || '').trim();
-    if (!targetId) return;
-    openChat(targetId, { fromApprovalJump: true });
-  }
-
-  function returnToInterruptedReading() {
-    const ctx = approvalReturnCtx;
-    if (!ctx || !ctx.fromSessionId) {
-      dismissApprovalReturnBanner();
-      return;
-    }
-    const targetId = ctx.fromSessionId;
-    const targetTitle = ctx.fromTitle || '刚才的会话';
-    const restoreTop = Math.max(0, Number(ctx.fromScrollTop) || 0);
-    approvalReturnCtx = null;
-    renderChatReturnBanner('');
-    openChat(targetId, { restoreScrollTop: restoreTop, fromReturnJump: true });
-    showToast(`↩ 已回到「${targetTitle.slice(0, 18)}」上次阅读位置`);
-  }
-
-  function dismissApprovalReturnBanner() {
-    approvalReturnCtx = null;
-    renderChatReturnBanner('');
-  }
+  // ---- 阅读进度续读、待读标记与审批一键返回状态 (已抽离至 chat/chat-reading-and-nav.js) ----
 
   function dismissLiveBanner() {
     liveBannerDismissed = true;
@@ -1506,3668 +1655,7 @@ export function initHubController() {
     renderSessionList();
   }
 
-  let chatPaintSyncTimer = null;
-  let chatPinnedToBottom = true;
-  let programmaticChatScrollUntil = 0;
-  let lastUserUpwardGestureAt = 0;
-  let lastChatScrollTop = 0;
-  const lastFirstMsgSigBySession = new Map();
-  const optimisticPreviewImagesByOptId = new Map();
-
-  function parseUserMessageAndMedia(m) {
-    let raw = String(m?.text || '').trim();
-    const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
-    if (reqMatch) {
-      raw = reqMatch[1].trim();
-    } else {
-      raw = raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
-    }
-
-    const mediaItems = [];
-    const seenPaths = new Set();
-    const pushDiskMedia = (primaryPath, backupPath = '', rawLabel = '') => {
-      const cleanPrimary = String(primaryPath || '').replace(/^file:\/\//i, '').trim();
-      const cleanBackup = String(backupPath || '').replace(/^file:\/\//i, '').trim();
-      const mainPath = cleanPrimary || cleanBackup;
-      if (!mainPath || seenPaths.has(mainPath)) return;
-      seenPaths.add(mainPath);
-      const fallbackName = mainPath.split('/').filter(Boolean).pop() || 'image.jpg';
-      mediaItems.push({
-        label: String(rawLabel || fallbackName).trim() || fallbackName,
-        primaryPath: mainPath,
-        backupPath: cleanPrimary && cleanBackup && cleanBackup !== cleanPrimary ? cleanBackup : '',
-      });
-    };
-
-    raw = raw.replace(
-      /\[手机端上传图片附件\s*\(\d+\s*张\)[^\]]*\]:?([\s\S]*)$/i,
-      (_full, tail) => {
-        const lines = String(tail || '').split('\n');
-        for (const ln of lines) {
-          const labelMatch = /\(([^()]+\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))\)\s*:/i.exec(ln);
-          const primaryMatch = /:\s*(\/[^\s()]+?\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))/i.exec(ln);
-          const backupMatch = /备用路径:\s*(\/[^\s()]+?\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))/i.exec(ln);
-          if (primaryMatch?.[1] || backupMatch?.[1]) {
-            pushDiskMedia(primaryMatch?.[1] || '', backupMatch?.[1] || '', labelMatch?.[1] || '');
-          }
-        }
-        return '';
-      }
-    );
-
-    const optImgs = m?.optId ? optimisticPreviewImagesByOptId.get(m.optId) : null;
-    let pendingRemoteImgCount = 0;
-    raw = raw.replace(/\[🖼️\s*已附带\s*(\d+)\s*张截图\]/g, (_m, n) => {
-      pendingRemoteImgCount += Number(n) || 1;
-      return '';
-    });
-
-    for (const med of [...(Array.isArray(m?.media) ? m.media : []), ...(Array.isArray(m?.images) ? m.images : [])]) {
-      if (typeof med === 'string') pushDiskMedia(med);
-      else if (med?.uri || med?.path) pushDiskMedia(med.uri || med.path, '', med.name || '');
-    }
-
-    const cleanText = raw.replace(/\n{3,}/g, '\n\n').trim();
-    return {
-      text: cleanText,
-      mediaItems,
-      optImgs: Array.isArray(optImgs) && optImgs.length > 0 ? optImgs : null,
-      pendingRemoteImgCount: (!optImgs || optImgs.length === 0) && mediaItems.length === 0 ? pendingRemoteImgCount : 0,
-    };
-  }
-  function pinChatToBottomImmediate(boxEl = null) {
-    const box = boxEl || document.getElementById('chatMessages');
-    if (!box) return;
-    programmaticChatScrollUntil = Date.now() + 150;
-    const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
-    box.scrollTop = maxTop;
-    if (maxTop > 1) {
-      box.scrollTop = maxTop - 1;
-      box.scrollTop = maxTop;
-    } else {
-      box.style.transform = 'translateZ(0.01px)';
-      void box.offsetHeight;
-      box.style.transform = 'translateZ(0)';
-    }
-    lastChatScrollTop = box.scrollTop;
-    setScrollBottomVisible(false);
-  }
-
-  function restoreChatScrollImmediate(boxEl, targetTop) {
-    const box = boxEl || document.getElementById('chatMessages');
-    if (!box) return;
-    programmaticChatScrollUntil = Date.now() + 220;
-    const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
-    const clamped = Math.max(0, Math.min(maxTop, Math.round(Number(targetTop) || 0)));
-    box.scrollTop = clamped;
-    lastChatScrollTop = box.scrollTop;
-    const remaining = box.scrollHeight - box.scrollTop - box.clientHeight;
-    setScrollBottomVisible(remaining >= 96);
-  }
-
-  function scheduleChatPaintAndScrollSync(targetSessionId) {
-    const flushOnce = () => {
-      if (activeSessionId !== targetSessionId) return;
-      const box = document.getElementById('chatMessages');
-      if (!box) return;
-      if (pendingRestoreScrollBySession.has(targetSessionId)) {
-        restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(targetSessionId));
-        return;
-      }
-      if (!chatPinnedToBottom) return;
-      pinChatToBottomImmediate(box);
-    };
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        flushOnce();
-        requestAnimationFrame(flushOnce);
-      });
-    }
-    if (chatPaintSyncTimer) clearTimeout(chatPaintSyncTimer);
-    chatPaintSyncTimer = setTimeout(() => {
-      chatPaintSyncTimer = null;
-      flushOnce();
-      pendingRestoreScrollBySession.delete(targetSessionId);
-    }, 265);
-  }
-
-  let chatTouchDownAt = 0;
-  let pendingChatRenderAfterTouch = false;
-  function isDesktopSplitLayout() {
-    return (
-      typeof window !== 'undefined' &&
-      window.innerWidth >= 769 &&
-      document.body.classList.contains('DesktopSplitMode')
-    );
-  }
-
-  function openChat(sessionId, opts = {}) {
-    const found = findSessionGlobal(sessionId);
-    if (!found) return;
-    const prevSessionId = activeSessionId;
-    const wasChatOpen = isChatStageCurrentlyOpen();
-    if (wasChatOpen && prevSessionId && prevSessionId !== found.session.id) {
-      const left = captureLeavingSessionReadingState(prevSessionId);
-      if (
-        !opts.fromReturnJump
-        && (opts.fromApprovalJump || found.session.status === 'approval')
-      ) {
-        approvalReturnCtx = createApprovalReturnContext({
-          fromSessionId: prevSessionId,
-          fromTitle: left?.title || '刚才的会话',
-          fromScrollTop: left?.metrics?.scrollTop || 0,
-          fromScrollHeight: left?.metrics?.scrollHeight || 0,
-          fromClientHeight: left?.metrics?.clientHeight || 0,
-          toSessionId: found.session.id,
-        });
-      }
-    } else if (
-      !wasChatOpen
-      && !opts.fromReturnJump
-      && found.session.status === 'approval'
-      && lastClosedReadingSnapshot
-      && lastClosedReadingSnapshot.sessionId !== found.session.id
-      && Date.now() - (lastClosedReadingSnapshot.at || 0) < 120_000
-    ) {
-      const snapBm = getReadingBookmark(readingBookmarks, lastClosedReadingSnapshot.sessionId);
-      if (snapBm || (lastClosedReadingSnapshot.scrollHeight - lastClosedReadingSnapshot.scrollTop - lastClosedReadingSnapshot.clientHeight >= 140)) {
-        approvalReturnCtx = createApprovalReturnContext({
-          fromSessionId: lastClosedReadingSnapshot.sessionId,
-          fromTitle: lastClosedReadingSnapshot.title,
-          fromScrollTop: lastClosedReadingSnapshot.scrollTop,
-          fromScrollHeight: lastClosedReadingSnapshot.scrollHeight,
-          fromClientHeight: lastClosedReadingSnapshot.clientHeight,
-          toSessionId: found.session.id,
-        });
-      }
-    }
-    if (approvalReturnCtx && found.session.id === approvalReturnCtx.fromSessionId) {
-      approvalReturnCtx = null;
-    }
-
-    activeSessionId = found.session.id;
-    activeSessionHostId = found.session.hostId;
-    const isRunningOrApprovalOpen = found.session.status === 'running' || found.session.status === 'approval';
-    const srvReadForOpen = hubState.sessionReadState?.[activeSessionId];
-    const hadUnreadOrActiveBeforeOpen = Boolean(
-      found.session.hasUnreadConclusion
-      || found.session.isUnreadInterrupted
-      || isRunningOrApprovalOpen
-      || srvReadForOpen?.unread
-      || getReadingBookmark(readingBookmarks, activeSessionId)
-    );
-    if (!hadUnreadOrActiveBeforeOpen) {
-      // Already-read session: mark its current content watermark as completed so scrolling up to
-      // re-read an earlier message and leaving NEVER triggers a false "📖 待续读" badge.
-      markSessionCompletedNow(found.session);
-    }
-    const shouldMarkSessionReadOnOpen = !isRunningOrApprovalOpen
-      || Boolean(found.session.hasUnreadConclusion || found.session.isUnreadInterrupted || srvReadForOpen?.unread);
-    if (shouldMarkSessionReadOnOpen) {
-      const readTs = Math.max(
-        found.session.updatedAt || 0,
-        found.session.lastConclusionAt || 0,
-        Date.now()
-      );
-      seenMap[activeSessionId] = readTs;
-      if (found.session.turnState === 'conclusion' && found.session.conclusionSig) {
-        seenSigMap[activeSessionId] = found.session.conclusionSig;
-      }
-      if (!isDemoMode) {
-        try {
-          localStorage.setItem('dsh_seen_v4', JSON.stringify(seenMap));
-          localStorage.setItem('dsh_seen_sig_v1', JSON.stringify(seenSigMap));
-        } catch { }
-      }
-      syncSessionReadToServer(
-        activeSessionId,
-        found.session.turnState === 'conclusion' ? (found.session.conclusionSig || '') : '',
-        readTs
-      );
-    }
-    clearHomeScreenAppBadge();
-    const chatEl = document.getElementById('chatFullscreen');
-    if (chatEl) {
-      chatEl.style.transition = '';
-      chatEl.style.transform = '';
-      chatEl.style.willChange = '';
-      chatEl.style.boxShadow = '';
-      chatEl.classList.add('open');
-    }
-    document.body.classList.add('mobile-chat-open');
-    artifactsExpandedSessionIds.delete(found.session.id);
-    filesExpandedSessionIds.delete(found.session.id);
-
-    let restoreTop = null;
-    if (typeof opts.restoreScrollTop === 'number' && opts.restoreScrollTop >= 0) {
-      restoreTop = opts.restoreScrollTop;
-    } else if (found.session.status !== 'approval') {
-      const savedBm = getReadingBookmark(readingBookmarks, found.session.id);
-      if (savedBm && savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) {
-        restoreTop = savedBm.scrollTop;
-      }
-    }
-    if (restoreTop !== null) {
-      pendingRestoreScrollBySession.set(found.session.id, restoreTop);
-      chatPinnedToBottom = false;
-    } else {
-      pendingRestoreScrollBySession.delete(found.session.id);
-      chatPinnedToBottom = true;
-    }
-
-    lastRenderedChatKey = ''; // 切换会话时强制渲染
-    renderActiveChatStage(found);
-    scheduleChatPaintAndScrollSync(found.session.id);
-    if (
-      (found.session._wireTruncated || isLikelyTruncatedReplyText(found.session.transcript)) &&
-      !expandedTranscriptBySession.has(found.session.id)
-    ) {
-      void hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || '');
-    }
-    // 重新进入上次读到一半的会话时，如果不在底部，直接浮出「最新消息」
-    const box = document.getElementById('chatMessages');
-    if (box && box.scrollHeight - box.scrollTop - box.clientHeight >= 120) {
-      setScrollBottomVisible(true);
-    }
-    if (!isDesktopSplitLayout()) {
-      trackOverlay('chat', rawCloseChat);
-      maybeShowSwipeHint();
-    }
-    const nextSessions = getNormalizedSessions();
-    renderProjectStrip(nextSessions);
-    renderSessionList(nextSessions);
-    // Pre-warm standby `/api/voice/stream` WebSocket when entering a chat with streaming STT enabled
-    try {
-      if (window.__dshVoiceByokStt?.isStreaming?.()) {
-        window.__dshVoiceByokStt.prewarm?.();
-      }
-    } catch {}
-  }
-
-  function rawCloseChat() {
-    if (activeSessionId) {
-      captureLeavingSessionReadingState(activeSessionId);
-    }
-    stopVoiceInput();
-    try { window.__dshVoiceByokStt?.releaseWarmMic?.(); } catch {}
-    stopAssistantSpeech();
-    artifactsExpandedSessionIds.clear();
-    filesExpandedSessionIds.clear();
-    document.getElementById('chatFullscreen').classList.remove('open');
-    document.body.classList.remove('mobile-chat-open');
-    setScrollBottomVisible(false);
-    const nextSessions = getNormalizedSessions();
-    renderProjectStrip(nextSessions);
-    renderSessionList(nextSessions);
-    triageCtrl?.onStateUpdated();
-  }
-
-  function closeMobileChat() {
-    dismissOverlay('chat', rawCloseChat);
-  }
-
-  function closeMobileFile() {
-    closeSheet('inChatFileSheet');
-    document.body.classList.remove('mobile-file-open');
-  }
-
-  let selectedAgyOptionIndex = 1;
-  let lastRenderedAssistantTexts = {};
-
-  async function copyAssistantReply(msgIdx, btnEl) {
-    const text = String(lastRenderedAssistantTexts?.[msgIdx] || '').trim();
-    if (!text) {
-      showToast('⚠️ 暂无可复制的回复内容');
-      return;
-    }
-    const ok = await copyText(text, {
-      successMessage: `📋 已复制完整回复（${text.length} 字）`,
-      title: '📋 复制 AI 回复全文',
-    });
-    if (ok && btnEl) {
-      const origHtml = btnEl.dataset.origLabel || btnEl.innerHTML;
-      btnEl.dataset.origLabel = origHtml;
-      btnEl.classList.add('copied');
-      btnEl.innerHTML = '✅ 已复制全文';
-      setTimeout(() => {
-        btnEl.classList.remove('copied');
-        btnEl.innerHTML = origHtml;
-      }, 1800);
-    }
-  }
-
-  async function copyLatestAssistantReply(btnEl) {
-    const keys = Object.keys(lastRenderedAssistantTexts || {})
-      .map(k => Number(k))
-      .filter(n => Number.isFinite(n))
-      .sort((a, b) => b - a);
-    if (!keys.length) {
-      showToast('⚠️ 当前对话暂无 AI 回复可复制');
-      return;
-    }
-    await copyAssistantReply(keys[0], btnEl);
-  }
-
-  // ---- AI 回复纯算法语音播报（全局防 GC 保活 + 按句接力防超时断流 + 全文默认 / 重点切换 + 原地无损倍速） ----
-  const SPEECH_RATES = [1, 1.25, 1.5];
-  const TRIAGE_SPEECH_MSG_IDX = -101;
-  const activeSpeechState = {
-    playing: false,
-    sessionId: '',
-    msgIdx: -1,
-    rawSourceText: '',
-    mode: (typeof localStorage !== 'undefined' && localStorage.getItem('dsh_tts_mode_v2') === 'concise') ? 'concise' : 'full',
-    rate: (() => {
-      const saved = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('dsh_tts_rate')) : 1;
-      return SPEECH_RATES.includes(saved) ? saved : 1;
-    })(),
-    hasDistinctSummary: false,
-    fullSpokenText: '',
-    docLang: 'zh',
-    segmentBaseOffset: 0,
-    segmentStartedAt: 0,
-    segmentRate: 1,
-    boundaryCharOffset: -1,
-    boundaryUpdatedAt: 0,
-    runId: 0,
-    pinnedUtterances: [],
-    watchdogTimer: null,
-    handoffTimer: null,
-    wakeLock: null,
-  };
-
-  if (typeof window !== 'undefined') {
-    window.__dshPinnedUtterances = activeSpeechState.pinnedUtterances;
-    if (window.speechSynthesis) {
-      try {
-        window.speechSynthesis.getVoices();
-        window.speechSynthesis.addEventListener?.('voiceschanged', () => {
-          try { window.speechSynthesis.getVoices(); } catch { }
-        });
-      } catch { }
-    }
-  }
-
-  function releaseSpeechRuntimeHandles() {
-    if (activeSpeechState.handoffTimer) {
-      clearTimeout(activeSpeechState.handoffTimer);
-      activeSpeechState.handoffTimer = null;
-    }
-    if (activeSpeechState.watchdogTimer) {
-      clearInterval(activeSpeechState.watchdogTimer);
-      activeSpeechState.watchdogTimer = null;
-    }
-    activeSpeechState.pinnedUtterances.length = 0;
-    if (typeof window !== 'undefined') {
-      window.__dshPinnedUtterances = activeSpeechState.pinnedUtterances;
-    }
-    if (activeSpeechState.wakeLock) {
-      const wl = activeSpeechState.wakeLock;
-      activeSpeechState.wakeLock = null;
-      try {
-        void wl.release?.()?.catch?.(() => { });
-      } catch { }
-    }
-  }
-
-  async function acquireSpeechWakeLock(expectedRunId) {
-    if (typeof navigator === 'undefined' || !navigator.wakeLock?.request) return;
-    try {
-      const wl = await navigator.wakeLock.request('screen');
-      if (!activeSpeechState.playing || activeSpeechState.runId !== expectedRunId) {
-        try { await wl.release?.(); } catch { }
-        return;
-      }
-      activeSpeechState.wakeLock = wl;
-    } catch { }
-  }
-
-  function renderAssistantFooterHtml(sessionId, msgIdx, cleanReplyText, { isTruncatedPreview = false } = {}) {
-    const isSpeakingThis =
-      activeSpeechState.playing &&
-      activeSpeechState.sessionId === sessionId &&
-      activeSpeechState.msgIdx === msgIdx;
-    const speakControlsHtml = isSpeakingThis
-      ? `<button type="button" class="assistant-copy-btn assistant-speak-btn speaking" onclick="stopAssistantSpeech()">⏹ 停止</button>` +
-      (activeSpeechState.hasDistinctSummary
-        ? `<button type="button" class="assistant-copy-btn assistant-speak-sub-btn" onclick="switchAssistantSpeechMode(${msgIdx})" title="切换重点摘要 / 完整去噪">${activeSpeechState.mode === 'concise' ? '⚡ 重点' : '📖 全文'}</button>`
-        : '') +
-      `<button type="button" class="assistant-copy-btn assistant-speak-sub-btn" onclick="cycleAssistantSpeechRate(${msgIdx})" title="切换播报倍速">${activeSpeechState.rate}x</button>`
-      : `<button type="button" class="assistant-copy-btn assistant-speak-btn" onclick="toggleSpeakAssistantReply(${msgIdx})">🔊 播报</button>`;
-    const charMetaText = isTruncatedPreview ? '全文同步中…' : `共 ${cleanReplyText.length} 字`;
-    return `<div class="assistant-copy-footer" data-footer-session-id="${esc(sessionId)}" data-footer-msg-idx="${msgIdx}"><button type="button" class="assistant-copy-btn" onclick="copyAssistantReply(${msgIdx}, this)">📋 复制全文</button>${speakControlsHtml}<span class="assistant-char-meta">${charMetaText}</span></div>`;
-  }
-
-  function syncSpeechFooterDom() {
-    if (typeof document === 'undefined') return;
-    document.querySelectorAll('.assistant-copy-footer[data-footer-msg-idx]').forEach(el => {
-      const mIdx = Number(el.getAttribute('data-footer-msg-idx'));
-      const sessId = el.getAttribute('data-footer-session-id') || activeSessionId || '';
-      const rawText = String(lastRenderedAssistantTexts?.[mIdx] || '').trim();
-      if (!rawText) return;
-      const tmp = document.createElement('div');
-      tmp.innerHTML = renderAssistantFooterHtml(sessId, mIdx, rawText);
-      const nextEl = tmp.firstElementChild;
-      if (!nextEl) return;
-      if (getLangPref() === 'en') {
-        applyLangToDom(nextEl, 'en');
-      }
-      el.replaceWith(nextEl);
-    });
-    triageCtrl?.onSpeechStateChanged?.();
-  }
-
-  function stopAssistantSpeech() {
-    activeSpeechState.runId += 1;
-    const wasPlaying = activeSpeechState.playing;
-    activeSpeechState.playing = false;
-    activeSpeechState.sessionId = '';
-    activeSpeechState.msgIdx = -1;
-    activeSpeechState.rawSourceText = '';
-    activeSpeechState.fullSpokenText = '';
-    activeSpeechState.segmentBaseOffset = 0;
-    activeSpeechState.segmentStartedAt = 0;
-    activeSpeechState.boundaryCharOffset = -1;
-    activeSpeechState.boundaryUpdatedAt = 0;
-    releaseSpeechRuntimeHandles();
-    try {
-      window.__dshVoiceByokStopSpeak?.();
-    } catch { }
-    try {
-      if (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending || window.speechSynthesis.paused)) {
-        window.speechSynthesis.cancel();
-      }
-    } catch { }
-    if (wasPlaying) {
-      syncSpeechFooterDom();
-    }
-  }
-
-  function startAssistantSpeech(
-    msgIdx,
-    { startOffset = 0, _recoveryDepth = 0, rawTextOverride = '', sessionIdOverride = '' } = {},
-  ) {
-    if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-      showToast('⚠️ 当前浏览器暂不支持系统语音播报');
-      return;
-    }
-    const effectiveSessionId =
-      sessionIdOverride ||
-      (msgIdx === TRIAGE_SPEECH_MSG_IDX ? activeSpeechState.sessionId : (activeSessionId || ''));
-    const rawText = String(
-      rawTextOverride ||
-      (msgIdx === TRIAGE_SPEECH_MSG_IDX ? activeSpeechState.rawSourceText : lastRenderedAssistantTexts?.[msgIdx]) ||
-      '',
-    ).trim();
-    if (!rawText) {
-      showToast('⚠️ 暂无可播报的回复内容');
-      return;
-    }
-
-    // Stop active voice recording first so microphone and speaker never collide
-    if (isVoiceRecording()) {
-      stopVoiceInput();
-    }
-
-    const prepared = prepareSpeechScript(rawText);
-    const fullSpokenText = (activeSpeechState.mode === 'concise' && prepared.hasDistinctSummary)
-      ? prepared.conciseText
-      : prepared.fullText;
-    if (!fullSpokenText) {
-      showToast('⚠️ 暂无可播报的回复内容');
-      return;
-    }
-
-    const effectiveOffset = startOffset > 0
-      ? snapToCleanSpeechOffset(fullSpokenText, startOffset)
-      : 0;
-    const remainingText = effectiveOffset > 0 && effectiveOffset < fullSpokenText.length
-      ? fullSpokenText.slice(effectiveOffset)
-      : fullSpokenText;
-    const actualBaseOffset = (effectiveOffset > 0 && effectiveOffset < fullSpokenText.length) ? effectiveOffset : 0;
-
-    const myRunId = ++activeSpeechState.runId;
-    releaseSpeechRuntimeHandles();
-
-    // Always silence any active cloud/native TTS or WebKit speechSynthesis BEFORE starting a new
-    // utterance so two voices can NEVER talk over each other!
-    try { window.__dshVoiceByokStopSpeak?.(); } catch { }
-    try {
-      if (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending || window.speechSynthesis.paused)) {
-        window.speechSynthesis.cancel();
-      }
-    } catch { }
-
-    const startNativeBrowserSpeechNow = () => {
-      if (activeSpeechState.runId !== myRunId) return;
-      const synth = window.speechSynthesis;
-      const wasSynthBusy = Boolean(synth.speaking || synth.pending || synth.paused);
-      if (wasSynthBusy) {
-        try {
-          synth.cancel();
-        } catch { }
-      }
-
-      const nowMs = Date.now();
-      activeSpeechState.playing = true;
-      activeSpeechState.sessionId = effectiveSessionId;
-      activeSpeechState.msgIdx = msgIdx;
-      activeSpeechState.rawSourceText = rawText;
-      activeSpeechState.hasDistinctSummary = prepared.hasDistinctSummary;
-      activeSpeechState.fullSpokenText = fullSpokenText;
-      activeSpeechState.docLang = prepared.docLang;
-      activeSpeechState.segmentBaseOffset = actualBaseOffset;
-      activeSpeechState.segmentStartedAt = nowMs;
-      activeSpeechState.segmentRate = activeSpeechState.rate;
-      activeSpeechState.boundaryCharOffset = -1;
-      activeSpeechState.boundaryUpdatedAt = 0;
-      syncSpeechFooterDom();
-      void acquireSpeechWakeLock(myRunId);
-
-      const voices = synth.getVoices() || [];
-      const chosenVoice = pickBestBrowserVoice(voices, prepared.docLang);
-      const isAppleWebKit = isIosDevice() || (/AppleWebKit/i.test(navigator.userAgent || '') && !/Chrome|Chromium|Edg/i.test(navigator.userAgent || ''));
-      const chunks = splitIntoContinuousBrowserChunks(remainingText, isAppleWebKit);
-
-      let runningChunkOffset = actualBaseOffset;
-      const chunkDescriptors = chunks.map(chunkText => {
-        const posInFull = fullSpokenText.indexOf(chunkText, runningChunkOffset);
-        const resolvedChunkBase = posInFull >= 0 ? posInFull : runningChunkOffset;
-        runningChunkOffset = resolvedChunkBase + chunkText.length;
-        return { text: chunkText, baseOffset: resolvedChunkBase };
-      });
-
-      let currentChunkIdx = -1;
-      let currentAdvanceFn = null;
-      let lastChunkStartAt = Date.now();
-      let lastSynthBusyAt = Date.now();
-      let errorSkipCount = 0;
-
-      const finishSpeechPlayback = () => {
-        if (activeSpeechState.runId !== myRunId) return;
-        activeSpeechState.playing = false;
-        activeSpeechState.sessionId = '';
-        activeSpeechState.msgIdx = -1;
-        activeSpeechState.rawSourceText = '';
-        releaseSpeechRuntimeHandles();
-        syncSpeechFooterDom();
-      };
-
-      const findNextSentenceOffset = fromCharOffset => {
-        const tail = fullSpokenText.slice(Math.max(0, fromCharOffset));
-        const m = /[。！？.!?\n]+\s*/.exec(tail);
-        if (!m) return -1;
-        const candidate = Math.max(0, fromCharOffset) + m.index + m[0].length;
-        return candidate < fullSpokenText.length - 2 ? candidate : -1;
-      };
-
-      const speakChunkAt = idx => {
-        if (activeSpeechState.runId !== myRunId || !activeSpeechState.playing) return;
-        if (idx >= chunkDescriptors.length) {
-          finishSpeechPlayback();
-          return;
-        }
-
-        currentChunkIdx = idx;
-        const desc = chunkDescriptors[idx];
-        const chunkNow = Date.now();
-        lastChunkStartAt = chunkNow;
-        lastSynthBusyAt = chunkNow;
-        activeSpeechState.segmentBaseOffset = desc.baseOffset;
-        activeSpeechState.segmentStartedAt = chunkNow;
-        activeSpeechState.segmentRate = activeSpeechState.rate;
-        activeSpeechState.boundaryCharOffset = desc.baseOffset;
-        activeSpeechState.boundaryUpdatedAt = chunkNow;
-
-        const u = new SpeechSynthesisUtterance(desc.text);
-        // Pin strong reference on window/state so JSC (iOS Safari) & V8 (Chromium) GC never collect active utterances mid-sentence!
-        activeSpeechState.pinnedUtterances.push(u);
-        window.__dshPinnedUtterances = activeSpeechState.pinnedUtterances;
-
-        u.lang = chosenVoice?.lang || (prepared.docLang === 'en' ? 'en-US' : 'zh-CN');
-        if (chosenVoice) {
-          u.voice = chosenVoice;
-        }
-        u.rate = activeSpeechState.rate;
-
-        let settled = false;
-        const unpinUtterance = () => {
-          const pos = activeSpeechState.pinnedUtterances.indexOf(u);
-          if (pos >= 0) activeSpeechState.pinnedUtterances.splice(pos, 1);
-        };
-        const advanceToNext = () => {
-          if (settled || activeSpeechState.runId !== myRunId) return;
-          settled = true;
-          currentAdvanceFn = null;
-          unpinUtterance();
-          if (idx + 1 < chunkDescriptors.length) {
-            speakChunkAt(idx + 1);
-          } else {
-            finishSpeechPlayback();
-          }
-        };
-        currentAdvanceFn = advanceToNext;
-
-        u.onstart = () => {
-          if (activeSpeechState.runId !== myRunId) return;
-          const t = Date.now();
-          lastChunkStartAt = t;
-          lastSynthBusyAt = t;
-          activeSpeechState.segmentStartedAt = t;
-        };
-        u.onboundary = ev => {
-          if (activeSpeechState.runId !== myRunId) return;
-          const t = Date.now();
-          lastSynthBusyAt = t;
-          if (ev && typeof ev.charIndex === 'number' && ev.charIndex >= 0) {
-            activeSpeechState.boundaryCharOffset = desc.baseOffset + ev.charIndex;
-            activeSpeechState.boundaryUpdatedAt = t;
-          }
-        };
-        u.onend = () => {
-          advanceToNext();
-        };
-        u.onerror = ev => {
-          if (settled || activeSpeechState.runId !== myRunId) return;
-          settled = true;
-          currentAdvanceFn = null;
-          unpinUtterance();
-          const errCode = String(ev?.error || '').toLowerCase();
-          if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-            finishSpeechPlayback();
-            return;
-          }
-          // Auto-skip past a choked phrase/chunk instead of abruptly dying halfway through a code explanation
-          if (errorSkipCount < 3 && idx + 1 < chunkDescriptors.length) {
-            errorSkipCount += 1;
-            speakChunkAt(idx + 1);
-            return;
-          }
-          if (_recoveryDepth < 2 && chunkDescriptors.length === 1) {
-            const approxOffset = computeSpeechResumeOffset({
-              fullText: fullSpokenText,
-              docLang: prepared.docLang,
-              segmentBaseOffset: activeSpeechState.segmentBaseOffset,
-              segmentStartedAt: activeSpeechState.segmentStartedAt,
-              segmentRate: activeSpeechState.segmentRate,
-              boundaryCharOffset: activeSpeechState.boundaryCharOffset,
-              boundaryUpdatedAt: activeSpeechState.boundaryUpdatedAt,
-              nowMs: Date.now(),
-            });
-            const nextSentenceOffset = findNextSentenceOffset(Math.max(approxOffset, desc.baseOffset + 6));
-            if (nextSentenceOffset > desc.baseOffset) {
-              startAssistantSpeech(msgIdx, {
-                startOffset: nextSentenceOffset,
-                _recoveryDepth: _recoveryDepth + 1,
-                rawTextOverride: rawText,
-                sessionIdOverride: effectiveSessionId,
-              });
-              return;
-            }
-          }
-          finishSpeechPlayback();
-        };
-
-        try {
-          if (synth.paused) synth.resume();
-        } catch { }
-        synth.speak(u);
-      };
-
-      // Keepalive & silent-onend watchdog: un-pause wedged audio ducking and advance if WebKit/Blink drops `onend`
-      activeSpeechState.watchdogTimer = setInterval(() => {
-        if (activeSpeechState.runId !== myRunId || !activeSpeechState.playing) {
-          clearInterval(activeSpeechState.watchdogTimer);
-          activeSpeechState.watchdogTimer = null;
-          return;
-        }
-        try {
-          if (synth.paused) {
-            synth.resume();
-          }
-          if (synth.speaking || synth.pending) {
-            lastSynthBusyAt = Date.now();
-            return;
-          }
-          if (currentChunkIdx >= 0 && Date.now() - Math.max(lastChunkStartAt, lastSynthBusyAt) > 1600) {
-            if (typeof currentAdvanceFn === 'function') {
-              currentAdvanceFn();
-            } else {
-              finishSpeechPlayback();
-            }
-          }
-        } catch { }
-      }, 900);
-
-      // Fresh user tap (`!wasSynthBusy`) MUST call `synth.speak` synchronously to unlock iOS Safari audio;
-      // when cancelling an already-speaking utterance, give WebKit 30ms to settle its async `stopSpeaking` IPC.
-      if (wasSynthBusy && isAppleWebKit) {
-        activeSpeechState.handoffTimer = setTimeout(() => {
-          activeSpeechState.handoffTimer = null;
-          speakChunkAt(0);
-        }, 30);
-      } else {
-        speakChunkAt(0);
-      }
-    };
-
-    // Independent Chat Voice Cloud TTS routing: checks `chatTtsTarget` (via __dshVoiceByokCanSpeak),
-    // NEVER coupled to Walk Mode's activeProfile! If voice config hasn't hydrated yet on cold boot,
-    // wait briefly for it before ever falling back to native browser speech.
-    const launchCloudChatTts = () => {
-      activeSpeechState.playing = true;
-      activeSpeechState.sessionId = effectiveSessionId;
-      activeSpeechState.msgIdx = msgIdx;
-      activeSpeechState.rawSourceText = rawText;
-      activeSpeechState.hasDistinctSummary = prepared.hasDistinctSummary;
-      activeSpeechState.fullSpokenText = fullSpokenText;
-      syncSpeechFooterDom();
-      void acquireSpeechWakeLock(myRunId);
-      void window.__dshVoiceByokSpeak(remainingText, () => {
-        if (activeSpeechState.runId !== myRunId) return;
-        activeSpeechState.playing = false;
-        activeSpeechState.sessionId = '';
-        activeSpeechState.msgIdx = -1;
-        activeSpeechState.rawSourceText = '';
-        releaseSpeechRuntimeHandles();
-        syncSpeechFooterDom();
-      });
-    };
-
-    const hasCloudChatTtsConfigured = () => {
-      if (typeof window.__dshVoiceByokSpeak !== 'function') return false;
-      if (typeof window.__dshVoiceByokCanSpeak === 'function') {
-        return Boolean(window.__dshVoiceByokCanSpeak());
-      }
-      const cfg = window.__dshVoiceConfig;
-      const t = String(cfg?.prefs?.chatTtsTarget || '');
-      return t.startsWith('cred:') || Boolean(cfg?.prefs?.useByokForChatTts);
-    };
-
-    if (hasCloudChatTtsConfigured()) {
-      launchCloudChatTts();
-      return;
-    }
-
-    // If voice config hasn't loaded yet on cold boot, hydrate it once before falling back to machine voice!
-    if (!window.__dshVoiceConfig && typeof window.__dshRefreshVoiceConfig === 'function') {
-      activeSpeechState.playing = true;
-      activeSpeechState.sessionId = effectiveSessionId;
-      activeSpeechState.msgIdx = msgIdx;
-      syncSpeechFooterDom();
-      void Promise.race([
-        Promise.resolve(window.__dshRefreshVoiceConfig()).catch(() => null),
-        new Promise(resolve => setTimeout(resolve, 2500)),
-      ]).then(() => {
-        if (activeSpeechState.runId !== myRunId) return;
-        if (hasCloudChatTtsConfigured()) {
-          launchCloudChatTts();
-        } else {
-          startNativeBrowserSpeechNow();
-        }
-      });
-      return;
-    }
-
-    startNativeBrowserSpeechNow();
-  }
-
-  function toggleSpeakAssistantReply(msgIdx) {
-    if (
-      activeSpeechState.playing &&
-      activeSpeechState.sessionId === (activeSessionId || '') &&
-      activeSpeechState.msgIdx === msgIdx
-    ) {
-      stopAssistantSpeech();
-      return;
-    }
-    startAssistantSpeech(msgIdx, { startOffset: 0 });
-  }
-
-  function switchAssistantSpeechMode(msgIdx) {
-    activeSpeechState.mode = activeSpeechState.mode === 'concise' ? 'full' : 'concise';
-    try {
-      localStorage.setItem('dsh_tts_mode_v2', activeSpeechState.mode);
-    } catch { }
-    if (activeSpeechState.playing && activeSpeechState.msgIdx === msgIdx) {
-      startAssistantSpeech(msgIdx, { startOffset: 0 });
-    } else {
-      syncSpeechFooterDom();
-    }
-  }
-
-  function cycleAssistantSpeechRate(msgIdx) {
-    const prevRate = activeSpeechState.rate;
-    const isCurrentlySpeakingThis =
-      activeSpeechState.playing &&
-      activeSpeechState.sessionId === (activeSessionId || '') &&
-      activeSpeechState.msgIdx === msgIdx;
-    const resumeOffset = isCurrentlySpeakingThis
-      ? computeSpeechResumeOffset({
-        fullText: activeSpeechState.fullSpokenText,
-        docLang: activeSpeechState.docLang,
-        segmentBaseOffset: activeSpeechState.segmentBaseOffset,
-        segmentStartedAt: activeSpeechState.segmentStartedAt,
-        segmentRate: prevRate,
-        boundaryCharOffset: activeSpeechState.boundaryCharOffset,
-        boundaryUpdatedAt: activeSpeechState.boundaryUpdatedAt,
-        nowMs: Date.now(),
-      })
-      : 0;
-
-    const curIdx = SPEECH_RATES.indexOf(prevRate);
-    activeSpeechState.rate = SPEECH_RATES[(curIdx + 1) % SPEECH_RATES.length];
-    try {
-      localStorage.setItem('dsh_tts_rate', String(activeSpeechState.rate));
-    } catch { }
-    if (isCurrentlySpeakingThis) {
-      startAssistantSpeech(msgIdx, { startOffset: resumeOffset });
-    } else {
-      syncSpeechFooterDom();
-    }
-  }
-
-  function selectAgyApprovalOption(idx) {
-    selectedAgyOptionIndex = Number(idx) || 1;
-    document.querySelectorAll('.agy-approval-opt').forEach(el => {
-      el.classList.toggle('selected', Number(el.dataset.optIdx) === selectedAgyOptionIndex);
-    });
-  }
-
-  function submitAgyApproval(hostId, code) {
-    const idx = selectedAgyOptionIndex || 1;
-    const selEl = document.querySelector(`.agy-approval-opt[data-opt-idx="${idx}"]`);
-    const isDeny = selEl ? selEl.dataset.isDeny === '1' : idx === 4;
-    sendApprovalDecision(hostId, code, !isDeny, idx);
-  }
-
-  function renderActiveChatStage(foundArg) {
-    const found = foundArg && foundArg.session ? foundArg : findSessionGlobal(activeSessionId);
-    if (!found) return;
-    const { session: s } = found;
-    if (
-      (s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) &&
-      !expandedTranscriptBySession.has(s.id) &&
-      !(syncEngine.hasLoadedFullState() && (s.status === 'running' || s.status === 'approval'))
-    ) {
-      void hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || '');
-    }
-
-    const chatHeaderTitle = stripRedundantProjectPrefix(s.title, s.project);
-    const copilotSessKey = `${s.hostId || 'local'}::${s.id || ''}`;
-    if (copilotSessKey !== lastCopilotSyncedSessionKey) {
-      lastCopilotSyncedSessionKey = copilotSessKey;
-      void goalCopilotUi.syncSessionGoal(s);
-    } else {
-      goalCopilotUi.handleSessionUpdate(s);
-      goalCopilotUi.renderForActiveSession();
-    }
-    const chatTitleEl = document.getElementById('chatTitle');
-    if (chatTitleEl && chatTitleEl.dataset.titleKey !== `${langPref}:${chatHeaderTitle}`) {
-      chatTitleEl.dataset.titleKey = `${langPref}:${chatHeaderTitle}`;
-      chatTitleEl.textContent = chatHeaderTitle;
-    }
-    const harnessNameText = s.harness === 'antigravity-ide'
-      ? 'Antigravity IDE'
-      : s.harness === 'codex'
-        ? 'Codex'
-        : s.harness === 'workbuddy'
-          ? 'WorkBuddy'
-          : s.harness === 'doubao'
-            ? '豆包电脑版'
-            : s.harness === 'claude'
-              ? 'Claude Code'
-              : 'DSH';
-    const isObserveOnly = s.controlMode === 'observe-only' && s.harness !== 'dsh';
-    const modeTag = isObserveOnly
-      ? ' · 👀 仅观测'
-      : s.controlMode === 'idle-resumable' || (s.controlMode === 'observe-only' && s.harness === 'dsh')
-        ? ' · 🔵 可续聊'
-        : '';
-    const compactChatProj = formatCompactProjectLabel(s.project);
-    const hostOnline = isHostLiveOnline(found.host);
-    const offlineSubTag = hostOnline ? '' : ' · ⚪ 已离线';
-    const nextSubHtml = `${renderHarnessBadgeHtml(s.harness, 'inline')} ${esc(harnessNameText)} · 📁 ${esc(compactChatProj)} · 💻 ${esc(s.hostName)} (${s.msgCount} 条对话)${esc(modeTag)}${esc(offlineSubTag)}`;
-    const chatSubEl = document.getElementById('chatSub');
-    const nextSubSig = `${langPref}:${nextSubHtml}`;
-    if (chatSubEl && chatSubEl.dataset.subSig !== nextSubSig) {
-      chatSubEl.dataset.subSig = nextSubSig;
-      chatSubEl.innerHTML = nextSubHtml;
-    }
-
-    // 电脑离线提示条（紧贴顶栏下方，明确当前为历史快照、发消息将排队 10 分钟等待上线）
-    const offlineBannerEl = document.getElementById('chatOfflineBanner');
-    if (offlineBannerEl) {
-      if (!hostOnline) {
-        const lastSeenStr = found.host?.lastSeen ? `（${formatTime(found.host.lastSeen)}）` : '';
-        const runningHint = s.status === 'running' ? '；离线前运行中的任务将在恢复连网后同步进度' : '';
-        const nextOfflineHtml = `<span>⚪ <strong>${esc(s.hostName)}</strong> 已离线${esc(lastSeenStr)} · 可查看历史记录，发消息将排队（10 分钟内上线自动执行）${esc(runningHint)}</span>`;
-        offlineBannerEl.style.display = 'flex';
-        const nextOfflineSig = `${langPref}:${nextOfflineHtml}`;
-        if (offlineBannerEl.dataset.offlineSig !== nextOfflineSig) {
-          offlineBannerEl.dataset.offlineSig = nextOfflineSig;
-          offlineBannerEl.innerHTML = nextOfflineHtml;
-        }
-      } else {
-        offlineBannerEl.style.display = 'none';
-        offlineBannerEl.dataset.offlineSig = '';
-      }
-    }
-
-    // Antigravity 仅装桌面端（缺少 agy CLI）受限模式提示条 + 一键安装按钮
-    const agyCliBannerEl = document.getElementById('chatAgyCliBanner');
-    if (agyCliBannerEl) {
-      const hostObj = found.host;
-      const agySt = hostObj?.bridgeState?.antigravityStatus || null;
-      const hostVer = String(hostObj?.bridgeState?.agentVersion || '').trim();
-      const hubVer = String(hubState.build?.version || '0.9.34').trim();
-      const isLegacyDegraded = Boolean(
-        !agySt &&
-        s.harness === 'antigravity-ide' &&
-        !s.hasLiveSummary &&
-        !(hostObj?.bridgeState?.tasks || []).some(t => t.harness === 'antigravity-ide' && t.hasLiveSummary) &&
-        !(hostObj?.bridgeState?.antigravityPlugins || []).length
-      );
-      const needsCliInstall = Boolean(agySt ? agySt.needsCliInstall : isLegacyDegraded);
-      const needsCliLogin = Boolean(agySt?.needsCliLogin);
-      const isInstallingCli = Boolean(
-        agySt?.installing ||
-        (installingAgyCliMap[s.hostId] && Date.now() - installingAgyCliMap[s.hostId] < 180000)
-      );
-      const isUpgradingThisHost = Boolean(
-        upgradingHostMap[s.hostId] && Date.now() - upgradingHostMap[s.hostId] < 45000
-      );
-      const needsUpgradeFirst = Boolean(
-        isLegacyDegraded && (!hostVer || compareSemver(hostVer, '0.9.34') < 0)
-      );
-      const showAgyBanner = Boolean(
-        hostOnline &&
-        s.harness === 'antigravity-ide' &&
-        (needsCliInstall || needsCliLogin) &&
-        !dismissedAgyCliBannerHosts.has(s.hostId)
-      );
-      if (showAgyBanner) {
-        const msgText = needsCliLogin
-          ? `🔑 ${s.hostName} 已装 agy CLI 但未登录，登录后即可解锁锁屏发消息与切模型`
-          : `⚠️ ${s.hostName} 仅装了 Antigravity 桌面端：锁屏发不出、易串窗口且切模型不生效`;
-        const btnHtml = needsCliLogin
-          ? `<button type="button" class="chat-agy-cli-btn" onclick="loginHostAgyCli('${escJsStr(s.hostId)}', '${escJsStr(s.hostName)}')">🔑 去登录</button>`
-          : needsUpgradeFirst
-            ? `<button type="button" class="chat-agy-cli-btn" onclick="upgradeHostTurbo('${escJsStr(s.hostId)}', '${escJsStr(s.hostName)}')" ${isUpgradingThisHost ? 'disabled' : ''}>${isUpgradingThisHost ? '升级中…' : `🚀 升 v${esc(hubVer)} 后装 CLI`}</button>`
-            : `<button type="button" class="chat-agy-cli-btn" onclick="installHostAgyCli('${escJsStr(s.hostId)}', '${escJsStr(s.hostName)}')" ${isInstallingCli ? 'disabled' : ''}>${isInstallingCli ? '⏳ 安装中…' : '⚡ 一键装 CLI'}</button>`;
-        const nextAgyHtml = `
-          <span>${esc(msgText)}</span>
-          <span class="agy-cli-actions">
-            ${btnHtml}
-            <button type="button" class="chat-agy-cli-close" aria-label="关闭提示" onclick="dismissChatAgyCliBanner('${escJsStr(s.hostId)}')">×</button>
-          </span>
-        `;
-        agyCliBannerEl.style.display = 'flex';
-        const nextAgySig = `${langPref}:${nextAgyHtml}`;
-        if (agyCliBannerEl.dataset.agySig !== nextAgySig) {
-          agyCliBannerEl.dataset.agySig = nextAgySig;
-          agyCliBannerEl.innerHTML = nextAgyHtml;
-          if (langPref === 'en') applyLangToDom(agyCliBannerEl, langPref);
-        }
-      } else {
-        agyCliBannerEl.style.display = 'none';
-        agyCliBannerEl.dataset.agySig = '';
-      }
-    }
-
-    // 检查其他在线电脑的会话是否有待确认审批（A: 聊天内顶部就地审批浮条，不离开当前阅读位置即可放行/拒绝）
-    const otherApprovalsInfo = pickOtherPendingApprovals(
-      hubState.hosts || [],
-      s.id,
-      window.__dshSettlingApprovals || {},
-      { isHostOnline: isHostLiveOnline },
-    );
-    const otherApproval = otherApprovalsInfo.primary;
-    const alertBar = document.getElementById('chatSwitchAlert');
-    if (otherApproval && alertBar) {
-      const app = otherApproval.app;
-      const isOtherQuestion = Boolean(app.kind === 'question' || Array.isArray(app.questions));
-      const otherProj = app.project ? `${formatCompactProjectLabel(app.project)} / ` : '';
-      const rawReason = String(app.lastError ? `⚠️ ${app.lastError}` : (app.promptTitle || app.reason || app.toolName || '')).trim();
-      const countTagHtml = otherApprovalsInfo.totalCount > 1
-        ? `<span class="chat-alert-count">+${otherApprovalsInfo.totalCount - 1}</span>`
-        : '';
-      const actionsHtml = app.settling
-        ? `<button type="button" class="chat-alert-btn primary" disabled>⏳ 处理中…</button>`
-        : isOtherQuestion
-          ? `
-              <button type="button" class="chat-alert-btn primary" onclick="jumpToApprovalSession('${escJsStr(app.agentId)}')">去选择 ›</button>
-              <button type="button" class="chat-alert-btn ghost" onclick="sendApprovalDecision('${escJsStr(otherApproval.host.hostId)}', '${escJsStr(app.code)}', false, 4, '${escJsStr(app.agentId || '')}')">跳过</button>
-            `
-          : `
-              <button type="button" class="chat-alert-btn approve" onclick="sendApprovalDecision('${escJsStr(otherApproval.host.hostId)}', '${escJsStr(app.code)}', true, 1, '${escJsStr(app.agentId || '')}')">✓ 允许</button>
-              <button type="button" class="chat-alert-btn deny" onclick="sendApprovalDecision('${escJsStr(otherApproval.host.hostId)}', '${escJsStr(app.code)}', false, 4, '${escJsStr(app.agentId || '')}')">拒绝</button>
-              <button type="button" class="chat-alert-btn inspect" onclick="jumpToApprovalSession('${escJsStr(app.agentId)}')">进去看</button>
-            `;
-      const nextAlertHtml = `
-          <div class="chat-alert-main" onclick="jumpToApprovalSession('${escJsStr(app.agentId)}')">
-            <div class="chat-alert-title-row">
-              <span class="chat-alert-title">${isOtherQuestion ? '💬' : '⚡'} [${esc(otherApproval.host.hostName)}] ${esc(otherProj)}${esc(app.title || app.toolName || (isOtherQuestion ? '待你选择' : '待你审批'))}</span>
-              ${countTagHtml}
-            </div>
-            ${rawReason ? `<div class="chat-alert-desc${app.lastError ? ' is-error' : ''}">${esc(rawReason)}</div>` : ''}
-          </div>
-          <div class="chat-alert-actions">${actionsHtml}</div>
-        `;
-      alertBar.style.display = 'flex';
-      const nextAlertSig = `${langPref}:${otherApprovalsInfo.totalCount}:${app.code}:${app.settling ? 1 : 0}:${app.lastError || ''}:${nextAlertHtml}`;
-      if (alertBar.dataset.alertSig !== nextAlertSig) {
-        alertBar.dataset.alertSig = nextAlertSig;
-        alertBar.innerHTML = nextAlertHtml;
-        if (langPref === 'en') applyLangToDom(alertBar, langPref);
-      }
-    } else if (alertBar) {
-      alertBar.style.display = 'none';
-      alertBar.dataset.alertSig = '';
-    }
-    renderChatReturnBanner(s.id);
-
-    // 先对齐清理已送达的陈旧草稿（如 5G 切后台假失败回填、跨端已发或历史残留），再切换草稿
-    reconcileDeliveredComposerDraft(s, found.host);
-
-    // 切换会话时换回该会话的草稿（同一会话内绝不覆盖用户正在输入的内容）
-    switchComposerSession(s.id);
-    updateChatModelPill(s, found.host);
-
-    // 更新底部输入状态（仅当状态变化时调整 placeholder，绝不清空用户正在输入的内容！）
-    const composerKey = `${s.id}:${s.status}:${s.controlMode || ''}:${hostOnline ? 1 : 0}`;
-    if (composerKey !== lastRenderedComposerKey) {
-      lastRenderedComposerKey = composerKey;
-      const runningBar = document.getElementById('runningControlBar');
-      const chatInput = document.getElementById('globalPromptInput');
-      const sendBtn = document.getElementById('chatSendBtn');
-      const voiceBtn = document.getElementById('chatVoiceBtn');
-      const imageBtn = document.getElementById('chatImageBtn');
-      const composerCard = document.getElementById('composerUnifiedCard');
-      const toolbarRow =
-        typeof document.querySelector === 'function'
-          ? document.querySelector('#composerUnifiedCard .composer-toolbar-row')
-          : null;
-      const attachStrip = document.getElementById('composerAttachmentsStrip');
-      if (isObserveOnly) {
-        runningBar.classList.remove('show');
-        sendBtn.classList.remove('offline-queue');
-        chatInput.disabled = true;
-        sendBtn.disabled = true;
-        sendBtn.style.display = 'none';
-        chatInput.placeholder = '👀 当前会话为观察模式（仅支持查看对话记录）';
-        sendBtn.textContent = '👀 仅观察';
-        if (composerCard?.classList) composerCard.classList.remove('wechat-voice-mode');
-        if (voiceBtn) {
-          voiceBtn.disabled = true;
-          voiceBtn.style.display = 'none';
-        }
-        if (imageBtn) {
-          imageBtn.disabled = true;
-          imageBtn.style.display = 'none';
-        }
-        if (toolbarRow) toolbarRow.style.display = 'none';
-        if (attachStrip) attachStrip.style.display = 'none';
-      } else {
-        if (composerCard?.classList) {
-          composerCard.classList.toggle('wechat-voice-mode', Boolean(isWechatVoiceMode()));
-        }
-        if (voiceBtn) {
-          voiceBtn.disabled = false;
-          voiceBtn.style.display = '';
-        }
-        if (imageBtn) {
-          imageBtn.disabled = false;
-          imageBtn.style.display = '';
-        }
-        if (toolbarRow) toolbarRow.style.display = '';
-        renderAttachmentStrip('chat');
-        if (!hostOnline) {
-          runningBar.classList.remove('show');
-          chatInput.disabled = false;
-          sendBtn.disabled = false;
-          sendBtn.style.display = '';
-          sendBtn.classList.add('offline-queue');
-          chatInput.placeholder = '⚪ 电脑已离线，发送将排队（10 分钟内上线自动执行）...';
-          sendBtn.textContent = '⏳ 排队发送';
-        } else if (s.status === 'running') {
-          sendBtn.classList.remove('offline-queue');
-          runningBar.classList.add('show');
-          const canSteer = s.capabilities?.canSteer !== false && s.harness !== 'claude';
-          if (!canSteer) {
-            chatInput.disabled = true;
-            sendBtn.disabled = true;
-            sendBtn.style.display = 'none';
-            chatInput.placeholder = '⏳ 当前后端正在执行中（不支持实时插话，可点击上方停止）';
-            sendBtn.textContent = '🟢 执行中';
-          } else {
-            chatInput.disabled = false;
-            sendBtn.disabled = false;
-            sendBtn.style.display = '';
-            chatInput.placeholder = '⚡ 实时插话 (Steer)：补充指令将立即注入...';
-            sendBtn.textContent = '⚡ 插话';
-          }
-        } else {
-          sendBtn.classList.remove('offline-queue');
-          runningBar.classList.remove('show');
-          chatInput.disabled = false;
-          sendBtn.disabled = false;
-          sendBtn.style.display = '';
-          chatInput.placeholder = s.controlMode === 'idle-resumable'
-            ? `发指令通过 ${s.harnessLabel || s.harness} CLI 继续对话...`
-            : '发指令继续对话...';
-          sendBtn.textContent = '发送';
-        }
-      }
-      if (chatInput) {
-        chatInput.dataset.origPlaceholder = chatInput.placeholder;
-      }
-      if (voiceBtn) {
-        voiceBtn.style.opacity = chatInput.disabled ? '0.52' : '';
-      }
-      syncWechatHoldBtnState();
-    }
-    const runningBarLabelEl = document.getElementById('runningControlBarLabel');
-    if (runningBarLabelEl && s.status === 'running') {
-      const hasSubagentRunning = Array.isArray(s.activeSubagents) && s.activeSubagents.length > 0;
-      const nextRunningLabel = hasSubagentRunning && s.runningSummary
-        ? `🟢 ${String(s.runningSummary).slice(0, 120)}`
-        : (langPref === 'en' ? '🟢 AI is working on your computer...' : '🟢 AI 正在电脑上执行任务...');
-      if (runningBarLabelEl.textContent !== nextRunningLabel) {
-        runningBarLabelEl.textContent = nextRunningLabel;
-      }
-    }
-
-    // DOM Diffing：如果会话内容和状态没变，不重绘 #chatMessages，保留用户展开的思考过程与滚动位置！
-    const trSig = s.transcript
-      .slice(-6)
-      .map(m => `${m.role}:${typeof m.stepIndex === 'number' ? m.stepIndex : ''}:${m.queuedCmdId || ''}:${m.expiredCmdId || ''}:${(m.text || '').length}:${(m.text || '').slice(-32)}:${(m.thinking || '').length}:${(m.tools || []).length}:${(m.artifacts || []).length}:${m.waitingForInput ? 1 : 0}`)
-      .join('|');
-    const fcMeta = computeChangedFilesMeta(s.changedFiles);
-    const fcReviewed = Boolean(fcMeta.sig && filesCardReviewedSigBySession.get(s.id) === fcMeta.sig);
-    const fcCollapsed = !filesExpandedSessionIds.has(s.id);
-    const artCollapsed = !artifactsExpandedSessionIds.has(s.id);
-    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
-    if (chatKey === lastRenderedChatKey) {
-      const existingBox = document.getElementById('chatMessages');
-      if (existingBox) hydrateAntigravityPluginCards(found.host, existingBox);
-      return;
-    }
-    const box = document.getElementById('chatMessages');
-    if (
-      lastRenderedChatKey &&
-      box &&
-      box.dataset.dshSession === String(activeSessionId) &&
-      chatTouchDownAt > 0 &&
-      Date.now() - chatTouchDownAt < 3500
-    ) {
-      pendingChatRenderAfterTouch = true;
-      return;
-    }
-    pendingChatRenderAfterTouch = false;
-    lastRenderedChatKey = chatKey;
-    selectedAgyOptionIndex = 1;
-    // 保留用户手动点开的 <details>（思考过程 / 工具输出）状态，增量刷新时不会自动合上
-    const openDetailIds = new Set(
-      Array.from(box.querySelectorAll('details[open][data-detail-id]')).map(el => el.dataset.detailId)
-    );
-    // 仅当用户主动上滑浏览旧消息（chatPinnedToBottom === false）时保留原阅读位置；
-    // 图片异步加载、全文补齐或 SSE 追加导致的 scrollHeight 增长绝不会把用户误判为离开底部！
-    const sessionSwitched = box.dataset.dshSession !== String(activeSessionId) || lastRenderedChatSessionId !== s.id;
-    if (sessionSwitched) {
-      chatPinnedToBottom = true;
-    }
-    const prevScrollTop = box.scrollTop;
-    const prevScrollHeight = box.scrollHeight;
-    box.dataset.dshSession = String(activeSessionId);
-    const rawMsgs = s.transcript.length > 0
-      ? s.transcript
-      : [{ role: 'assistant', text: s.rawLastPreview || s.lastPreview }];
-
-    // 将同一轮回答中连续的中间思考/工具步骤自动归并到同一个 AI 回复气泡中，避免满屏散乱的 thinking 气泡
-    const msgs = [];
-    for (const item of rawMsgs) {
-      if (!item) continue;
-      const prev = msgs[msgs.length - 1];
-      if (
-        item.role === 'assistant' &&
-        prev &&
-        prev.role === 'assistant' &&
-        !prev.waitingForInput &&
-        !item.waitingForInput &&
-        !prev.isErrorNotice &&
-        !item.isErrorNotice
-      ) {
-        if (!prev._thoughtList) {
-          prev._thoughtList = prev.thinking ? [String(prev.thinking).trim()] : [];
-          prev._textList = prev.text && !prev.isToolStepOnly ? [String(prev.text).trim()] : [];
-          prev._toolList = [
-            ...(Array.isArray(prev.toolCalls) && prev.toolCalls.length > 0 ? prev.toolCalls : (prev.tools || [])),
-          ];
-          prev._artifactMap = new Map(
-            (Array.isArray(prev.artifacts) ? prev.artifacts : []).filter(a => a && a.path).map(a => [a.path, a])
-          );
-          prev._stepCount = prev.thinkingStepCount || (prev.thinking ? 1 : 0);
-        }
-        if (item.thinking && String(item.thinking).trim()) {
-          prev._thoughtList.push(String(item.thinking).trim());
-          prev._stepCount += item.thinkingStepCount || 1;
-        }
-        if (item.text && !item.isToolStepOnly && String(item.text).trim()) {
-          prev._textList.push(String(item.text).trim());
-        }
-        const nextTools =
-          Array.isArray(item.toolCalls) && item.toolCalls.length > 0 ? item.toolCalls : (item.tools || []);
-        for (const t of nextTools) {
-          if (t) prev._toolList.push(t);
-        }
-        for (const a of (Array.isArray(item.artifacts) ? item.artifacts : [])) {
-          if (a && a.path) prev._artifactMap.set(a.path, a);
-        }
-        prev.thinkingStepCount = prev._stepCount;
-        prev.thinking =
-          prev._thoughtList.length <= 1
-            ? prev._thoughtList[0] || ''
-            : prev._thoughtList
-              .map((th, idx) => (th.startsWith('【思考') ? th : `【思考 ${idx + 1}】\n${th}`))
-              .join('\n\n');
-        prev.text = prev._textList.join('\n\n');
-        prev.tools = prev._toolList;
-        prev.toolCalls = prev._toolList;
-        prev.artifacts = prev._artifactMap.size > 0 ? [...prev._artifactMap.values()] : undefined;
-        prev.isToolStepOnly = false;
-      } else {
-        msgs.push({ ...item });
-      }
-    }
-
-    lastRenderedAssistantTexts = {};
-    lastRenderedUserMessages = {};
-    const isAntigravityRevertEligibleSession = Boolean(
-      (s.harness === 'antigravity-ide' || String(s.id || '').startsWith('agy-ide:')) &&
-      hostOnline &&
-      !isObserveOnly &&
-      s.status !== 'running'
-    );
-    const bubblesHtml = msgs.map((m, msgIdx) => {
-      if (m.role === 'user') {
-        const queuedBadge = m.queuedCmdId
-          ? `<div class="queued-cmd-pill"><span>⏳ 排队中（电脑上线后执行）</span><button class="cancel-queued-btn" onclick="event.stopPropagation(); cancelQueuedCommand('${escJsStr(m.queuedCmdId)}')">✕ 取消</button></div>`
-          : m.expiredCmdId
-            ? `<div class="queued-cmd-pill" style="background:rgba(239,68,68,0.18);color:#fecaca;"><span>⚠️ 电脑超过 10 分钟未上线，该指令已超时未执行</span></div>`
-            : '';
-        const parsedUser = parseUserMessageAndMedia(m);
-        const textHtml = parsedUser.text ? `<div class="user-bubble-text">${esc(parsedUser.text)}</div>` : '';
-        let mediaGridHtml = '';
-        if (parsedUser.optImgs && parsedUser.optImgs.length > 0) {
-          mediaGridHtml = `<div class="user-msg-media-grid">${parsedUser.optImgs.map((it, idx) => `
-            <div class="user-msg-img-card" onclick="openOptimisticImagePreview('${escJsStr(m.optId)}', ${idx})">
-              <img class="user-msg-thumb saveable-preview-img" src="${it.dataUrl}" alt="${esc(it.name)}" />
-              <span class="user-msg-img-badge">🔍 ${esc(it.name)}</span>
-            </div>
-          `).join('')}</div>`;
-        } else if (parsedUser.mediaItems.length > 0) {
-          mediaGridHtml = `<div class="user-msg-media-grid">${parsedUser.mediaItems.map(it => {
-            const encPrimary = encodeURIComponent(it.primaryPath).replace(/'/g, '%27');
-            const encBackup = encodeURIComponent(it.backupPath || '').replace(/'/g, '%27');
-            return `<div class="user-msg-img-card md-user-img-pending" data-local-img-path="${esc(it.primaryPath)}" data-backup-img-path="${esc(it.backupPath || '')}" data-img-label="${esc(it.label)}" onclick="openUserBubbleImage(this, '${encPrimary}', '${encBackup}')"><span class="user-msg-img-placeholder">🖼️ ${esc(it.label)}</span></div>`;
-          }).join('')}</div>`;
-        } else if (parsedUser.pendingRemoteImgCount > 0) {
-          mediaGridHtml = `<div class="queued-cmd-pill"><span>🖼️ 已附带 ${parsedUser.pendingRemoteImgCount} 张截图</span></div>`;
-        }
-        const canRevertThisMsg = Boolean(
-          isAntigravityRevertEligibleSession &&
-          typeof m.stepIndex === 'number' &&
-          Number.isFinite(m.stepIndex) &&
-          m.stepIndex >= 0 &&
-          !m.queuedCmdId &&
-          !m.expiredCmdId &&
-          !m.optimistic
-        );
-        if (canRevertThisMsg) {
-          lastRenderedUserMessages[msgIdx] = {
-            stepIndex: m.stepIndex,
-            text: parsedUser.text || '',
-            sessionId: s.id,
-            hostId: s.hostId || found?.host?.hostId || '',
-            cwd: s.cwd || '',
-          };
-          return `
-            <div class="user-bubble-group">
-              <div class="bubble user">${textHtml}${mediaGridHtml}${queuedBadge}</div>
-              <div class="user-bubble-actions">
-                <button type="button" class="user-revert-trigger" onclick="event.stopPropagation(); openAntigravityRevertSheet(${msgIdx})">↩ 撤回到此处</button>
-              </div>
-            </div>
-          `;
-        }
-        return `<div class="bubble user">${textHtml}${mediaGridHtml}${queuedBadge}</div>`;
-      }
-      const thinkId = `think-${msgIdx}`;
-      const stepCountLabel = m.thinkingStepCount > 1 ? ` · 共 ${m.thinkingStepCount} 步` : '';
-      const thought = m.thinking
-        ? `<details class="thought-box thinking-details" data-detail-id="${thinkId}" ${openDetailIds.has(thinkId) ? 'open' : ''}><summary>💭 思考过程${stepCountLabel} (点击展开)</summary><div style="margin-top:6px;white-space:pre-wrap;">${esc(m.thinking)}</div></details>`
-        : '';
-      if (m.isToolStepOnly) {
-        const toolOut = (m.tools || []).map(t => t.commandLine || t.summary || '').filter(Boolean).join('\n');
-        const waitText = m.waitingForInput
-          ? `<div style="margin-top:6px;font-size:12.5px;color:var(--muted);">Waiting for user input.</div>`
-          : '';
-        const stepToolId = `tool-step-${msgIdx}`;
-        return `
-            <div class="bubble assistant" style="padding:2px 0;">
-              ${thought}
-              <details class="tool-chip-details" data-detail-id="${stepToolId}" ${openDetailIds.has(stepToolId) ? 'open' : ''} style="border:none;background:transparent;">
-                <summary style="padding:2px 0;font-size:13px;color:var(--text-secondary);">
-                  <span>${esc(m.text)}</span>
-                  <span style="color:var(--muted);font-size:11px;">›</span>
-                </summary>
-                ${toolOut ? `<div class="tool-chip-output" style="margin-top:6px;border-radius:6px;">${esc(toolOut)}</div>` : ''}
-              </details>
-              ${waitText}
-            </div>
-          `;
-      }
-      const rawTools = Array.isArray(m.toolCalls) && m.toolCalls.length > 0 ? m.toolCalls : (m.tools || []);
-      let tools = '';
-      if (rawTools.length > 0) {
-        const isOlderCollapsedMsg = msgIdx < msgs.length - 6;
-        const toolItemsHtml = rawTools.map((t, tIdx) => {
-          const tName = typeof t === 'string' ? t : (t.name || 'tool');
-          const tSummary = typeof t === 'string' ? '' : (t.summary || t.argsSummary || '');
-          const rawDetail = typeof t === 'string' ? '执行完毕' : (t.commandLine || t.output || tSummary || '执行完毕');
-          const tDetail = isOlderCollapsedMsg && rawDetail.length > 600
-            ? rawDetail.slice(0, 600) + '...'
-            : rawDetail;
-          const chipId = `tool-${msgIdx}-${tIdx}`;
-          return `
-              <details class="tool-chip-details" data-detail-id="${chipId}" ${openDetailIds.has(chipId) ? 'open' : ''}>
-                <summary><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🔧 ${esc(tName)}${tSummary ? ` · ${esc(tSummary.slice(0, 64))}` : ''}</span><span style="color:#94a3b8;font-size:10.5px;white-space:nowrap;flex-shrink:0;">点击查看详情 ▾</span></summary>
-                <div class="tool-chip-output">${esc(tDetail)}</div>
-              </details>
-            `;
-        }).join('');
-        if (rawTools.length > 1) {
-          const groupId = `tool-group-${msgIdx}`;
-          const uniqueToolNames = [...new Set(rawTools.map(t => (typeof t === 'string' ? t : (t.name || 'tool'))))].slice(0, 4).join(', ');
-          tools = `<details class="thought-box thinking-details" data-detail-id="${groupId}" ${openDetailIds.has(groupId) ? 'open' : ''} style="margin-bottom:8px;"><summary>🔧 执行过程 · 共 ${rawTools.length} 次工具调用 (${esc(uniqueToolNames)}) (点击展开)</summary><div class="tool-chips" style="margin-top:6px;">${toolItemsHtml}</div></details>`;
-        } else {
-          tools = `<div class="tool-chips" style="margin-bottom:8px;">${toolItemsHtml}</div>`;
-        }
-      }
-      const msgArtifacts = Array.isArray(m.artifacts) ? m.artifacts.filter(a => a && a.path) : [];
-      const resolveArtifactBadgeTitle = (art, isHtmlArt) => {
-        const rawT = String(art?.title || '').trim();
-        const nameStem = String(art?.name || '')
-          .replace(/\.[a-z0-9]+$/i, '')
-          .trim();
-        if (!rawT || rawT.toLowerCase() === nameStem.toLowerCase() || /^artifact$/i.test(rawT)) {
-          return art?.kind === 'walkthrough' ? 'Walkthrough' : isHtmlArt ? 'HTML 网页' : '交付文档';
-        }
-        return rawT;
-      };
-      const artifactsCardHtml = msgArtifacts.length > 0 ? `
-        <div class="agy-artifact-card-list">
-          ${msgArtifacts.map(art => {
-        const encArtPath = encodeURIComponent(art.path || '').replace(/'/g, '%27');
-        const isHtmlArt = isHtmlFileName(art.name || art.path || '');
-        const badgeIcon = art.kind === 'walkthrough' ? '📋' : art.kind === 'plan' ? '🗺️' : art.kind === 'task' ? '☑️' : isHtmlArt ? '🌐' : '📄';
-        const badgeTitle = resolveArtifactBadgeTitle(art, isHtmlArt);
-        return `
-              <div class="agy-artifact-card" onclick="openChatFileLink('${encArtPath}')">
-                <div class="agy-artifact-card-head">
-                  <span class="agy-artifact-icon">${badgeIcon}</span>
-                  <div class="agy-artifact-titles">
-                    <div class="agy-artifact-title-row">
-                      <span class="agy-artifact-kind-pill">${esc(badgeTitle)}</span>
-                      <span class="agy-artifact-name">${esc(art.name || 'walkthrough.md')}</span>
-                    </div>
-                    ${art.summary ? `<div class="agy-artifact-summary">${esc(String(art.summary).replace(/\s+/g, ' ').slice(0, 140))}</div>` : ''}
-                  </div>
-                  <button type="button" class="agy-artifact-open-btn" onclick="event.stopPropagation(); openChatFileLink('${encArtPath}')">${isHtmlArt ? '体验网页 ›' : '打开 ›'}</button>
-                </div>
-              </div>
-            `;
-      }).join('')}
-        </div>
-      ` : '';
-      const hydratedEntryForTail = hydratedWireTranscriptBySession.get(s.id);
-      const isColdTruncatedTail = Boolean(
-        msgIdx === msgs.length - 1 &&
-        (
-          hydratingWireSessionIds.has(s.id) ||
-          (s._wireTruncated && !hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id))
-        )
-      );
-      const rawReplyText = m.text ? String(m.text).trim() : '';
-      const cleanReplyText = isColdTruncatedTail && rawReplyText.length >= 250
-        ? rawReplyText
-          .replace(/\[[^\]]*\]\([^)]*$/, '')
-          .replace(/\[[^\]]*$/, '')
-          .trimEnd() + '…'
-        : rawReplyText;
-      if (cleanReplyText) {
-        lastRenderedAssistantTexts[msgIdx] = cleanReplyText;
-      }
-      const copyFooterHtml = cleanReplyText
-        ? renderAssistantFooterHtml(s.id, msgIdx, cleanReplyText, {
-          isTruncatedPreview: isColdTruncatedTail && rawReplyText.length >= 250,
-        })
-        : '';
-      const renderedMdHtml = cleanReplyText ? formatAssistantText(cleanReplyText, msgArtifacts) : '';
-      const bodyHtml = renderedMdHtml
-        ? `<div class="md-body">${renderedMdHtml}</div>${copyFooterHtml}`
-        : cleanReplyText && msgArtifacts.length > 0
-          ? `${copyFooterHtml}`
-          : `<div style="font-size:12.5px;color:var(--muted);margin-top:4px;">⚙️ 正在思考与执行工具调用...</div>`;
-      return `<div class="bubble assistant">${thought}${tools}${bodyHtml}${artifactsCardHtml}</div>`;
-    }).join('');
-
-    const sessionArtifacts = Array.isArray(s.artifacts) ? s.artifacts.filter(a => a && a.path) : [];
-    const sessionArtifactsHtml = sessionArtifacts.length > 0 ? `
-        <div class="agy-files-changed-card agy-session-artifacts-card${artCollapsed ? ' is-collapsed' : ''}" data-artifacts-session="${esc(s.id)}">
-          <button type="button" class="agy-session-artifacts-header" aria-expanded="${!artCollapsed}" onclick="toggleSessionArtifactsCard('${escJsStr(s.id)}')">
-            <span class="agy-session-artifacts-title">📋 AI 交付文档 / Walkthrough (${sessionArtifacts.length})</span>
-            <span class="agy-artifacts-toggle-pill">${artCollapsed ? '展开 ⌄' : '收起 ⌃'}</span>
-          </button>
-          <div class="agy-artifact-rows">
-            ${sessionArtifacts.map(art => {
-      const encArtPath = encodeURIComponent(art.path || '').replace(/'/g, '%27');
-      const isHtmlArt = isHtmlFileName(art.name || art.path || '');
-      const badgeIcon = art.kind === 'walkthrough' ? '📋' : art.kind === 'plan' ? '🗺️' : art.kind === 'task' ? '☑️' : isHtmlArt ? '🌐' : '📄';
-      const rawT = String(art?.title || '').trim();
-      const nameStem = String(art?.name || '').replace(/\.[a-z0-9]+$/i, '').trim();
-      const badgeTitle = (!rawT || rawT.toLowerCase() === nameStem.toLowerCase() || /^artifact$/i.test(rawT))
-        ? (art.kind === 'walkthrough' ? 'Walkthrough' : isHtmlArt ? 'HTML 网页' : '交付文档')
-        : rawT;
-      const summaryText = art.summary ? String(art.summary).replace(/\s+/g, ' ').trim().slice(0, 80) : '';
-      const hasDistinctSummary = Boolean(summaryText && summaryText.toLowerCase() !== String(art.name || '').trim().toLowerCase());
-      return `
-            <div class="agy-file-row agy-artifact-row${hasDistinctSummary ? ' has-summary' : ''}" style="cursor:pointer;" onclick="openChatFileLink('${encArtPath}')">
-              <span class="agy-artifact-row-icon">${badgeIcon}</span>
-              <span class="agy-artifact-kind-badge">${esc(badgeTitle)}</span>
-              <span class="agy-file-name">${esc(art.name || '')}</span>
-              ${hasDistinctSummary ? `<span class="agy-file-path">${esc(summaryText)}</span>` : ''}
-              <span class="agy-artifact-open-tag">${isHtmlArt ? '体验网页 ›' : '打开 ›'}</span>
-            </div>
-          `;
-    }).join('')}
-          </div>
-        </div>
-      ` : '';
-
-    const filesChangedHtml = ((s.harness === 'antigravity-ide' || s.harness === 'codex') && Array.isArray(s.changedFiles) && s.changedFiles.length > 0) ? `
-        <div class="agy-files-changed-card${fcCollapsed ? ' is-collapsed' : ''}" data-files-session="${esc(s.id)}">
-          <div class="agy-files-rows">
-            ${s.changedFiles.slice(-8).map(fc => {
-      const encFcPath = encodeURIComponent(fc.path || fc.name || '').replace(/'/g, '%27');
-      return `
-            <div class="agy-file-row" style="cursor:pointer;" onclick="openChatFileLink('${encFcPath}')">
-              <span class="agy-file-dot">◉</span>
-              <span class="agy-file-diff"><span class="add">+${Number(fc.added || 0)}</span><span class="del">-${Number(fc.removed || 0)}</span></span>
-              <span class="agy-file-name">${esc(fc.name || '')}</span>
-              <span class="agy-file-path">${esc(fc.displayPath || fc.path || '')}</span>
-            </div>
-          `;
-    }).join('')}
-          </div>
-          <div class="agy-files-footer">
-            <button type="button" class="agy-files-toggle" aria-expanded="${!fcCollapsed}" onclick="toggleFilesChangedCard('${escJsStr(s.id)}')">
-              <span>📄 ${s.changedFiles.length} Files With Changes</span>
-              <span class="agy-files-chevron">${fcCollapsed ? '⌄' : '⌃'}</span>
-            </button>
-            <div class="agy-files-footer-btns">
-              <button type="button" class="agy-files-reject" onclick="openChangedFilesDrawer('${escJsStr(s.id)}')">查看改动</button>
-              ${fcReviewed ? '' : `<button type="button" class="agy-files-accept" onclick="reviewFilesChangedCard('${escJsStr(s.id)}', '${escJsStr(fcMeta.sig)}')">确认已阅</button>`}
-            </div>
-          </div>
-        </div>
-      ` : '';
-
-    const isQuestionApproval = Boolean(
-      s.approvalObj && (s.approvalObj.kind === 'question' || Array.isArray(s.approvalObj.questions))
-    );
-    const isAgyApproval =
-      s.approvalObj &&
-      !isQuestionApproval &&
-      (s.approvalObj.harness === 'antigravity-ide' || Array.isArray(s.approvalObj.options));
-    const approvalStatusNoticeHtml = s.approvalObj?.lastError
-      ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);color:#ef4444;font-size:12px;font-weight:600;">⚠️ ${esc(s.approvalObj.lastError)}</div>`
-      : s.approvalObj?.settling
-        ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--amber-soft);color:#d97706;font-size:12px;font-weight:600;">⏳ 正在同步到电脑端执行（最长等待 45 秒）...</div>`
-        : '';
-    const qDraft = isQuestionApproval
-      ? getDshQuestionDraft(s.approvalObj.code, s.approvalObj.questions)
-      : null;
-    const approvalCardHtml = s.approvalObj ? (isQuestionApproval ? `
-        <div class="dsh-question-card" data-question-code="${esc(s.approvalObj.code)}">
-          <div class="dsh-question-card-header">
-            <span class="dsh-question-badge-icon">💬</span>
-            <div class="dsh-question-card-title">${esc(s.approvalObj.promptTitle || '请做出选择以继续')}</div>
-          </div>
-          ${approvalStatusNoticeHtml}
-          <div class="dsh-question-list">
-            ${(Array.isArray(s.approvalObj.questions) ? s.approvalObj.questions : []).map((q, qIdx) => {
-      const qId = String(q.id || `q_${qIdx + 1}`);
-      const draftItem = qDraft?.[qId] || { selected: [], customText: '' };
-      const selectedSet = new Set(Array.isArray(draftItem.selected) ? draftItem.selected : []);
-      const opts = Array.isArray(q.options) ? q.options : [];
-      const detailId = `q-detail-${esc(s.approvalObj.code)}-${qIdx}`;
-      return `
-                <div class="dsh-question-block" data-question-id="${esc(qId)}">
-                  <div class="dsh-question-prompt-line">
-                    ${q.header ? `<span class="dsh-question-header-pill">${esc(q.header)}</span>` : ''}
-                    <span class="dsh-question-prompt-text">${esc(q.question || q.header || '请选择一项')}</span>
-                    ${q.multiSelect ? `<span class="dsh-question-multi-tag">可多选</span>` : ''}
-                  </div>
-                  ${q.detail ? `
-                    <details class="thought-box thinking-details" data-detail-id="${detailId}" ${openDetailIds.has(detailId) ? 'open' : ''} style="margin:6px 0 8px;">
-                      <summary>📄 查看完整方案内容 (点击展开)</summary>
-                      <div class="md-body" style="margin-top:8px;max-height:260px;overflow-y:auto;">${formatAssistantText(String(q.detail))}</div>
-                    </details>
-                  ` : ''}
-                  <div class="dsh-question-options">
-                    ${opts.map((opt, oIdx) => {
-        const label = String(opt.label || `选项 ${oIdx + 1}`);
-        const isSel = selectedSet.has(label);
-        return `
-                        <button
-                          type="button"
-                          class="dsh-question-opt ${isSel ? 'selected' : ''}"
-                          data-q-id="${esc(qId)}"
-                          data-opt-label="${esc(label)}"
-                          ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="toggleDshQuestionOption('${escJsStr(s.approvalObj.code)}', '${escJsStr(qId)}', '${escJsStr(label)}', ${Boolean(q.multiSelect)})"`}
-                        >
-                          <div class="dsh-question-opt-top">
-                            <span class="dsh-question-opt-check">${q.multiSelect ? (isSel ? '☑' : '☐') : (isSel ? '◉' : '○')}</span>
-                            <span class="dsh-question-opt-label">${esc(label)}</span>
-                          </div>
-                          ${opt.description ? `<div class="dsh-question-opt-desc">${esc(opt.description)}</div>` : ''}
-                        </button>
-                      `;
-      }).join('')}
-                  </div>
-                  <div class="dsh-question-custom-wrap">
-                    <input
-                      type="text"
-                      class="dsh-question-custom-input"
-                      data-q-id="${esc(qId)}"
-                      placeholder="或者直接输入自定义回答 / 补充说明..."
-                      value="${esc(draftItem.customText || '')}"
-                      ${s.approvalObj.settling ? 'disabled' : `oninput="onDshQuestionCustomInput('${esc(s.approvalObj.code)}', '${esc(qId)}', this.value)"`}
-                    />
-                  </div>
-                </div>
-              `;
-    }).join('')}
-          </div>
-          <div class="dsh-question-footer">
-            <button
-              type="button"
-              class="dsh-question-btn-skip"
-              ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, 4, '${escJsStr(s.id)}')"`}
-            >跳过 / 取消</button>
-            <button
-              type="button"
-              class="dsh-question-btn-submit"
-              ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitDshQuestionAnswers('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', '${escJsStr(s.id)}')"`}
-            >${s.approvalObj.settling ? '⏳ 正在提交...' : '提交选择 ↵'}</button>
-          </div>
-        </div>
-      ` : isAgyApproval ? (() => {
-        const agyOpts = s.approvalObj.options && s.approvalObj.options.length > 0
-          ? s.approvalObj.options
-          : [
-              { index: 1, label: 'Yes, allow this time' },
-              { index: 2, label: 'Yes, and always allow in this conversation' },
-              { index: 3, label: 'Yes, and always allow' },
-              { index: 4, label: 'No (tell the agent what to do instead)' },
-            ];
-        const isDenyOption = (opt, pos) => {
-          const lbl = String(opt?.label || '').trim().toLowerCase();
-          if (/^(no\b|deny\b|reject\b|skip\b|拒绝|取消)/.test(lbl)) return true;
-          const idx = Number(opt?.index) || (pos + 1);
-          return agyOpts.length >= 4 && idx === 4;
-        };
-        const denyOpt = agyOpts.find((o, i) => isDenyOption(o, i));
-        const denyIdx = Number(denyOpt?.index) || (agyOpts.length === 2 ? 2 : 4);
-        return `
-        <div class="agy-approval-card">
-          <div class="agy-approval-header">
-            <span class="agy-approval-term-icon">&gt;_</span>
-            <span>${esc(s.approvalObj.promptTitle || `Allow ${s.approvalObj.toolName}?`)}</span>
-          </div>
-          <div class="agy-approval-subtitle">${esc(s.approvalObj.subtitle || 'the auto-run safety check did not reach a decision')}</div>
-          ${s.approvalObj.commandLine ? `<div class="agy-approval-cmd">${esc(s.approvalObj.commandLine)}</div>` : `<div class="agy-approval-cmd">${esc(s.approvalObj.reason || '')}</div>`}
-          ${approvalStatusNoticeHtml}
-          <div class="agy-approval-options">
-            ${agyOpts.map((opt, pos) => {
-              const optIdx = Number(opt.index) || (pos + 1);
-              const optIsDeny = isDenyOption(opt, pos);
-              return `
-              <button type="button" class="agy-approval-opt ${optIdx === 1 ? 'selected' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx})" ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', ${!optIsDeny}, ${optIdx})"`}>
-                <span class="agy-opt-num">${optIdx}</span>
-                <span>${esc(opt.label)}</span>
-              </button>
-            `;
-            }).join('')}
-          </div>
-          <div class="agy-approval-footer">
-            <button type="button" class="agy-btn-skip" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, ${denyIdx})"`}>Skip</button>
-            <button type="button" class="agy-btn-submit" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitAgyApproval('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}')"`}>${s.approvalObj.settling ? '⏳ 处理中...' : 'Submit <span>↵</span>'}</button>
-          </div>
-        </div>
-      `;
-      })() : `
-        <div class="inline-approval-card">
-          <div class="inline-approval-title">⏳ 等待你确认工具调用：${esc(s.approvalObj.toolName)}</div>
-          <div class="inline-approval-cmd">${esc(s.approvalObj.reason || '请求执行权限')}</div>
-          ${approvalStatusNoticeHtml}
-          <div class="inline-approval-btns">
-            <button style="background:#10b981;color:#fff;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', true, 1)"`}>${s.approvalObj.settling ? '⏳ 正在同步...' : '✅ 允许执行'}</button>
-            <button style="background:#fee2e2;color:#dc2626;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, 4)"`}>✕ 拒绝</button>
-          </div>
-        </div>
-      `) : '';
-
-    const hasAnyAssistantReply = Object.keys(lastRenderedAssistantTexts).length > 0;
-    const followups = ['▶ 继续执行下一步', '🔍 查看 git status 与改动', '🧪 运行测试验证'];
-    const followupsHtml = `
-        <div class="quick-followups">
-          ${hasAnyAssistantReply ? `<button class="followup-pill" onclick="copyLatestAssistantReply(this)">📋 复制最新回复全文</button>` : ''}
-          ${followups.map(f => `<button class="followup-pill" onclick="sendQuickFollowup('${escJsStr(f)}')">${esc(f)}</button>`).join('')}
-        </div>
-      `;
-
-    const isHydratingColdNow = Boolean(hydratingWireSessionIds.has(s.id));
-    const loadEarlierHtml = isHydratingColdNow
-      ? `<div style="text-align:center;font-size:12px;color:var(--muted);margin:4px 0 10px;">⏳ 正在同步完整对话内容…</div>`
-      : s.omittedTranscriptCount > 0
-        ? `
-          <div style="display:flex;justify-content:center;margin:4px 0 10px;">
-            <button
-              type="button"
-              class="followup-pill"
-              style="font-size:12px;padding:6px 14px;"
-              onclick="loadEarlierTranscript('${escJsStr(s.hostId)}', '${escJsStr(s.id)}', this)"
-            >⬆️ 为保证秒开已省略前 ${s.omittedTranscriptCount} 条早先记录 · 点击加载完整历史</button>
-          </div>
-        `
-        : expandedTranscriptBySession.has(s.id)
-          ? `<div style="text-align:center;font-size:11.5px;color:var(--muted);margin:4px 0 10px;">✅ 已加载全部历史对话（共 ${s.transcript.length} 条）</div>`
-          : '';
-
-    // 正在往上翻历史时，新内容到达不要把用户拽回底部；否则始终稳稳锚定在最新消息底部
-    const firstMsg = msgs[0];
-    const nextFirstMsgSig = firstMsg ? `${firstMsg.role}:${String(firstMsg.text || '').slice(0, 36)}` : '';
-    const prevFirstMsgSig = lastFirstMsgSigBySession.get(s.id) || '';
-    lastFirstMsgSigBySession.set(s.id, nextFirstMsgSig);
-    const stalledNoticeHtml = s.isStalledMidTurn && !s.approvalObj
-      ? `<div class="chat-stalled-notice">⚠️ 本轮执行停在工具步骤后未输出最终回复（可能是电脑端网络断流或任务中断）。可点击下方「▶ 继续执行下一步」让 AI 接着完成。</div>`
-      : '';
-    box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
-    void hydrateInlineChatImages(s, box);
-    hydrateAntigravityPluginCards(found.host, box);
-    if (pendingRestoreScrollBySession.has(s.id)) {
-      restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(s.id));
-    } else if (sessionSwitched || chatPinnedToBottom) {
-      pinChatToBottomImmediate(box);
-    } else {
-      programmaticChatScrollUntil = Date.now() + 150;
-      // 若顶部新加载了早先历史记录（loadEarlierTranscript），按底部相对距离补偿，保持当前阅读段落纹丝不动
-      if (prevFirstMsgSig && nextFirstMsgSig !== prevFirstMsgSig && box.scrollHeight > prevScrollHeight) {
-        box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
-      } else {
-        box.scrollTop = prevScrollTop;
-      }
-      lastChatScrollTop = box.scrollTop;
-      setScrollBottomVisible(true);
-    }
-    lastRenderedChatSessionId = s.id;
-    if (langPref === 'en') {
-      applyLangToDom(document.getElementById('chatFullscreen') || document.body, langPref);
-    }
-  }
-
-  async function hydrateColdSessionTranscript(hostId, sessionId, sessionRev = '') {
-    if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId)) return;
-    const hostObj = (hubState?.hosts || []).find(h => h && h.hostId === hostId);
-    const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
-    const existing = hydratedWireTranscriptBySession.get(sessionId);
-    const existingStillTruncated = Boolean(
-      existing && !existing.complete && isLikelyTruncatedReplyText(existing.transcript)
-    );
-    const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
-    const alreadyTriedHostRecently = Boolean(
-      prevHostAttempt &&
-      (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) &&
-      (Date.now() - (prevHostAttempt.at || 0) < 60000)
-    );
-    if (
-      existing &&
-      (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) &&
-      (!sessionRev || existing.sessionRev === sessionRev || (Date.now() - (existing.fetchedAt || 0) < 20000))
-    ) {
-      return;
-    }
-    hydratingWireSessionIds.add(sessionId);
-    try {
-      const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1`;
-      let data = null;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, 12000) : null;
-        try {
-          const res = await apiFetch(url, ctrl ? { signal: ctrl.signal } : {});
-          data = await res.json();
-          if (data?.ok) break;
-        } catch {
-          if (attempt === 0) {
-            await new Promise(r => setTimeout(r, 350));
-          }
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      }
-      const effectiveRev = data?.sessionRev || sessionRev || '';
-      const cloudTr = data?.ok && Array.isArray(data.transcript) ? data.transcript : [];
-      const cloudLooksTruncated = Boolean(
-        !data?.ok ||
-        data.maybeTruncated ||
-        isLikelyTruncatedReplyText(cloudTr)
-      );
-      if (cloudTr.length > 0) {
-        const prevLen = existing?.transcript?.length || 0;
-        const prevLastLen = getLastAssistantTextLen(existing?.transcript);
-        const nextLastLen = getLastAssistantTextLen(cloudTr);
-        if (!existing || cloudTr.length > prevLen || (cloudTr.length === prevLen && nextLastLen >= prevLastLen)) {
-          hydratedWireTranscriptBySession.set(sessionId, {
-            transcript: cloudTr,
-            sessionRev: effectiveRev,
-            fetchedAt: Date.now(),
-            fromHost: false,
-            complete: !cloudLooksTruncated,
-          });
-        }
-      }
-      // If cloud cache STILL only holds a truncated cold-heartbeat copy (e.g. from an older Mac daemon
-      // or right after a Hub restart), automatically pull the untruncated transcript directly from the
-      // online host daemon via fast-read `load_full_transcript` (~350-700ms).
-      const canFallbackToHost = Boolean(
-        cloudLooksTruncated &&
-        hostOnline &&
-        !(
-          prevHostAttempt &&
-          (!effectiveRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === effectiveRev) &&
-          (Date.now() - (prevHostAttempt.at || 0) < 60000)
-        )
-      );
-      if (canFallbackToHost) {
-        hostHydratedSessionRevBySession.set(sessionId, { sessionRev: effectiveRev, at: Date.now() });
-        if (activeSessionId === sessionId) {
-          lastRenderedChatKey = '';
-          renderAll();
-        }
-        try {
-          const cmdRes = await dispatchHostCommand(hostId, {
-            type: 'load_full_transcript',
-            agentId: sessionId,
-            maxMessages: 40,
-          });
-          const cmdId = cmdRes?.command?.id;
-          if (cmdId) {
-            for (let i = 0; i < 12; i += 1) {
-              await new Promise(r => setTimeout(r, 350));
-              const pollRes = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
-              const pollData = await pollRes.json();
-              if (pollData?.ready) {
-                if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) {
-                  hydratedWireTranscriptBySession.set(sessionId, {
-                    transcript: pollData.result.transcript,
-                    sessionRev: effectiveRev,
-                    fetchedAt: Date.now(),
-                    fromHost: true,
-                    complete: true,
-                  });
-                }
-                break;
-              }
-            }
-          }
-        } catch {
-          // 静默降级，保留云端预览不打扰用户
-        }
-      }
-    } catch {
-      // 静默按需回填云端完整会话缓存，失败时保留预览不打扰用户
-    } finally {
-      hydratingWireSessionIds.delete(sessionId);
-      if (activeSessionId === sessionId || triageCtrl?.isOpen()) {
-        lastRenderedChatKey = '';
-        renderAll();
-        if (activeSessionId === sessionId && chatPinnedToBottom) {
-          scheduleChatPaintAndScrollSync(sessionId);
-        }
-      }
-    }
-  }
-
-  async function loadEarlierTranscript(hostId, sessionId, btnEl) {
-    if (!hostId || !sessionId) return;
-    if (btnEl) {
-      btnEl.disabled = true;
-      btnEl.textContent = '⏳ 正在拉取完整历史对话...';
-    }
-    try {
-      const currentSess = findSessionGlobal(sessionId)?.session;
-      const currentLen = currentSess?.transcript?.length || 0;
-      const res = await apiFetch(
-        `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript`
-      );
-      const data = await res.json();
-      const totalExpected = Math.max(
-        Number(data?.totalCount) || 0,
-        Number(currentSess?.totalTranscriptCount) || 0
-      );
-      const hasCompleteInCloud =
-        data?.ok &&
-        Array.isArray(data.transcript) &&
-        data.transcript.length > currentLen &&
-        data.hasMore !== true &&
-        data.maybeTruncated !== true &&
-        !isLikelyTruncatedReplyText(data.transcript) &&
-        (totalExpected === 0 || data.transcript.length >= totalExpected);
-
-      if (hasCompleteInCloud) {
-        expandedTranscriptBySession.set(sessionId, {
-          transcript: data.transcript,
-          totalCount: totalExpected || data.transcript.length,
-          fetchedAt: Date.now(),
-        });
-        lastRenderedChatKey = '';
-        renderAll();
-        showToast(`✅ 已加载完整历史（共 ${data.transcript.length} 条）`);
-        return;
-      }
-      // 云端仅缓存了裁剪后的近期消息（如磁盘 DSH 会话仅上报 14 条），向本机 Daemon 请求磁盘全量历史
-      const cmdRes = await dispatchHostCommand(hostId, {
-        type: 'load_full_transcript',
-        agentId: sessionId,
-        maxMessages: 300,
-      });
-      const cmdId = cmdRes?.command?.id;
-      if (cmdId) {
-        for (let i = 0; i < 14; i++) {
-          await new Promise(r => setTimeout(r, 350));
-          const pollRes = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
-          const pollData = await pollRes.json();
-          if (pollData?.ready && Array.isArray(pollData?.result?.transcript)) {
-            expandedTranscriptBySession.set(sessionId, {
-              transcript: pollData.result.transcript,
-              totalCount: Number(pollData.result.totalCount) || pollData.result.transcript.length,
-              fetchedAt: Date.now(),
-            });
-            lastRenderedChatKey = '';
-            renderAll();
-            showToast(`✅ 已从电脑加载完整历史（共 ${pollData.result.transcript.length} 条）`);
-            return;
-          }
-        }
-      }
-      if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > currentLen) {
-        expandedTranscriptBySession.set(sessionId, {
-          transcript: data.transcript,
-          totalCount: totalExpected || data.transcript.length,
-          fetchedAt: Date.now(),
-        });
-        lastRenderedChatKey = '';
-        renderAll();
-        showToast(`✅ 已加载云端可用历史（共 ${data.transcript.length} 条）`);
-        return;
-      }
-      showToast('ℹ️ 当前已是最新可用历史记录');
-    } catch (err) {
-      showToast('❌ 加载历史失败：' + (err?.message || err));
-    } finally {
-      if (btnEl) {
-        btnEl.disabled = false;
-      }
-    }
-  }
-
-  function scrollToChatBottom() {
-    chatPinnedToBottom = true;
-    if (activeSessionId) {
-      pendingRestoreScrollBySession.delete(activeSessionId);
-      markSessionCompletedNow(activeSessionId);
-      if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-        persistReadingBookmarks();
-        const nextSessions = getNormalizedSessions();
-        renderProjectStrip(nextSessions);
-        renderSessionList(nextSessions);
-      }
-    }
-    const box = document.getElementById('chatMessages');
-    if (box) {
-      programmaticChatScrollUntil = Date.now() + 450;
-      if (typeof box.scrollTo === 'function') {
-        box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
-      } else {
-        box.scrollTop = box.scrollHeight;
-      }
-      lastChatScrollTop = box.scrollTop;
-    }
-    setScrollBottomVisible(false);
-  }
-
-  function setScrollBottomVisible(visible) {
-    const btn = document.getElementById('scrollBottomBtn');
-    if (!btn) return;
-    // 只在会话页打开时浮出，避免轮询刷新时按钮飘到列表页上
-    const chatOpen = document.getElementById('chatFullscreen')?.classList.contains('open');
-    btn.style.display = visible && chatOpen ? 'flex' : 'none';
-  }
-
-  function setupChatScrollWatcher() {
-    const box = document.getElementById('chatMessages');
-    if (!box) return;
-    let gestureStartY = 0;
-    box.addEventListener('touchstart', (e) => {
-      if (e.touches && e.touches.length === 1) {
-        gestureStartY = e.touches[0].clientY;
-      }
-    }, { passive: true });
-    box.addEventListener('touchmove', (e) => {
-      if (e.touches && e.touches.length === 1) {
-        const dy = e.touches[0].clientY - gestureStartY;
-        // dy > 10 表示手指向下拖（页面向上滚去看早先历史消息）
-        if (dy > 10) {
-          lastUserUpwardGestureAt = Date.now();
-        }
-      }
-    }, { passive: true });
-    box.addEventListener('wheel', (e) => {
-      if (e.deltaY < -4) {
-        lastUserUpwardGestureAt = Date.now();
-      }
-    }, { passive: true });
-
-    box.addEventListener('scroll', () => {
-      const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
-      if (dist < 48) {
-        chatPinnedToBottom = true;
-        setScrollBottomVisible(false);
-        if (Date.now() >= programmaticChatScrollUntil && activeSessionId) {
-          markSessionCompletedNow(activeSessionId);
-          if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-            persistReadingBookmarks();
-            const nextSessions = getNormalizedSessions();
-            renderProjectStrip(nextSessions);
-            renderSessionList(nextSessions);
-          }
-        }
-      } else if (
-        Date.now() >= programmaticChatScrollUntil &&
-        Date.now() - lastUserUpwardGestureAt < 1600 &&
-        box.scrollTop < lastChatScrollTop - 4 &&
-        dist >= 96
-      ) {
-        chatPinnedToBottom = false;
-        setScrollBottomVisible(true);
-      }
-      lastChatScrollTop = box.scrollTop;
-    }, { passive: true });
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden' && activeSessionId && isChatStageCurrentlyOpen()) {
-          captureLeavingSessionReadingState(activeSessionId);
-        }
-      });
-    }
-
-    // 捕获阶段监听消息流内所有 <img> / <iframe> 异步解码完成：
-    // 只要用户当前处于底部阅读状态（未手动上滑翻历史），前序图片撑高布局时立即同步贴底，彻底根治跳回早期消息！
-    box.addEventListener('load', () => {
-      if (!chatPinnedToBottom || chatTouchDownAt > 0) return;
-      pinChatToBottomImmediate(box);
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => {
-          if (chatPinnedToBottom && chatTouchDownAt === 0) {
-            pinChatToBottomImmediate(box);
-          }
-        });
-      }
-    }, true);
-
-    if (typeof ResizeObserver === 'function') {
-      try {
-        const ro = new ResizeObserver(() => {
-          if (chatPinnedToBottom && chatTouchDownAt === 0) {
-            pinChatToBottomImmediate(box);
-          }
-        });
-        ro.observe(box);
-      } catch { }
-    }
-  }
-
-  // ==================== 6. 发送指令 / 实时插话 / 停止 / 审批 ====================
-  let inFlightCommandCount = 0;
-  let imagePickerActiveUntil = 0;
-  const INFLIGHT_OUTBOX_KEY = 'dsh_inflight_outbox_v1';
-
-  function saveInflightOutboxEntry(entry) {
-    if (!entry?.cmdId) return;
-    try {
-      const raw = sessionStorage.getItem(INFLIGHT_OUTBOX_KEY);
-      const map = raw ? JSON.parse(raw) || {} : {};
-      map[entry.cmdId] = entry;
-      sessionStorage.setItem(INFLIGHT_OUTBOX_KEY, JSON.stringify(map));
-    } catch { }
-  }
-
-  function removeInflightOutboxEntry(cmdId) {
-    if (!cmdId) return;
-    try {
-      const raw = sessionStorage.getItem(INFLIGHT_OUTBOX_KEY);
-      if (!raw) return;
-      const map = JSON.parse(raw) || {};
-      if (Object.prototype.hasOwnProperty.call(map, cmdId)) {
-        delete map[cmdId];
-        sessionStorage.setItem(INFLIGHT_OUTBOX_KEY, JSON.stringify(map));
-      }
-    } catch { }
-  }
-
-  async function dispatchHostCommand(hostId, payload) {
-    const cmdPayload =
-      payload && typeof payload === 'object' && !payload.id
-        ? { ...payload, id: `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
-        : payload;
-    const hasAttachments =
-      Array.isArray(cmdPayload?.attachments) && cmdPayload.attachments.length > 0;
-    const timeoutMs = hasAttachments ? 45000 : 12000;
-    const reqInit = {
-      method: 'POST',
-      body: JSON.stringify(cmdPayload),
-    };
-    const url = `/api/hosts/${encodeURIComponent(hostId)}/command`;
-    inFlightCommandCount += 1;
-    try {
-      try {
-        const res = await apiFetchWithTimeout(url, reqInit, timeoutMs);
-        return await res.json();
-      } catch (err) {
-        if (err && err.message === 'Unauthorized') throw err;
-        // iOS Safari / PWA 从后台唤醒、长连接轮转或代理偶发卡包时，带超时中断后使用相同幂等 id 自动重试一次，
-        // 防止无超时大 POST 卡死 WebKit 复用的单条 HTTP/2 连接。
-        await new Promise(r => setTimeout(r, 250));
-        const retryRes = await apiFetchWithTimeout(url, reqInit, timeoutMs);
-        return await retryRes.json();
-      }
-    } finally {
-      inFlightCommandCount = Math.max(0, inFlightCommandCount - 1);
-    }
-  }
-
-  // ---- 输入框：多行、自动增高、按会话存草稿（含已送达消息自愈去重与 iOS 键盘语音残影拦截） ----
-  let composerSessionId = '';
-  let composerDraftTimer = null;
-  let lastSentComposerGuard = { sessionId: '', text: '', at: 0 };
-
-  function composerDraftKey(sessionId) {
-    return 'dsh_draft_v1_' + sessionId;
-  }
-
-  function composerDraftMetaKey(sessionId) {
-    return 'dsh_draft_meta_v1_' + sessionId;
-  }
-
-  function readComposerDraft(sessionId) {
-    if (!sessionId) return '';
-    try { return localStorage.getItem(composerDraftKey(sessionId)) || ''; } catch { return ''; }
-  }
-
-  function readComposerDraftMeta(sessionId) {
-    if (!sessionId) return null;
-    try {
-      const raw = localStorage.getItem(composerDraftMetaKey(sessionId));
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function clearComposerDraft(sessionId) {
-    clearTimeout(composerDraftTimer);
-    composerDraftTimer = null;
-    if (!sessionId) return;
-    try {
-      localStorage.removeItem(composerDraftKey(sessionId));
-      localStorage.removeItem(composerDraftMetaKey(sessionId));
-    } catch { }
-  }
-
-  function computeSessionWireBaseline(sessionId, rawDraftText) {
-    const cleanText = String(rawDraftText || '').trim();
-    const found = sessionId ? findSessionGlobal(sessionId) : null;
-    const wireTr = Array.isArray(found?.session?._wireTranscript) ? found.session._wireTranscript : [];
-    const wireSameCount = cleanText
-      ? wireTr.filter(m => m && m.role === 'user' && matchesOptimisticUserText(m.text, cleanText)).length
-      : 0;
-    const wireTotalCount = Number(found?.session?._wireTotalCount) || wireTr.length;
-    return { wireSameCount, wireTotalCount };
-  }
-
-  function writeComposerDraftValue(sessionId, rawValue, metaOverrides = null) {
-    if (!sessionId) return;
-    const strVal = String(rawValue ?? '');
-    const trimmed = strVal.trim();
-    try {
-      if (!trimmed) {
-        localStorage.removeItem(composerDraftKey(sessionId));
-        localStorage.removeItem(composerDraftMetaKey(sessionId));
-        return;
-      }
-      localStorage.setItem(composerDraftKey(sessionId), strVal);
-      const prevMeta = readComposerDraftMeta(sessionId);
-      let meta;
-      if (metaOverrides && typeof metaOverrides === 'object') {
-        meta = {
-          text: trimmed,
-          wireSameCount: Number(metaOverrides.wireSameCount ?? 0),
-          wireTotalCount: Number(metaOverrides.wireTotalCount ?? 0),
-          savedAt: Number(metaOverrides.savedAt || Date.now()),
-          fromErrorRestore: Boolean(metaOverrides.fromErrorRestore),
-          cmdId: String(metaOverrides.cmdId || ''),
-        };
-      } else if (prevMeta && prevMeta.text === trimmed && !prevMeta.fromErrorRestore) {
-        meta = prevMeta;
-      } else {
-        const base = computeSessionWireBaseline(sessionId, trimmed);
-        meta = {
-          text: trimmed,
-          wireSameCount: base.wireSameCount,
-          wireTotalCount: base.wireTotalCount,
-          savedAt: Date.now(),
-          fromErrorRestore: false,
-          cmdId: '',
-        };
-      }
-      localStorage.setItem(composerDraftMetaKey(sessionId), JSON.stringify(meta));
-    } catch { }
-  }
-
-  function persistComposerDraft(sessionId = composerSessionId) {
-    if (!sessionId) return;
-    const input = document.getElementById('globalPromptInput');
-    if (!input) return;
-    const val = String(input.value || '');
-    // 防止刚点完发送（如切换后台/触发 pagehide）把 iOS 输入法延迟回写的已发送旧句重新落盘
-    if (
-      val.trim() &&
-      lastSentComposerGuard.sessionId === sessionId &&
-      Date.now() - lastSentComposerGuard.at < 2000 &&
-      val.trim() === lastSentComposerGuard.text
-    ) {
-      input.value = '';
-      clearComposerDraft(sessionId);
-      return;
-    }
-    writeComposerDraftValue(sessionId, val);
-  }
-
-  function hasCommandOrPromptDelivered(session, host, cmdId, rawPromptText, baselineSameCount, baselineTotalCount) {
-    if (!session) return false;
-    if (cmdId && host) {
-      const inPending = (host.pendingCommands || []).some(c => c && c.id === cmdId);
-      const inFlight = (host.inflightCommands || []).some(c => c && c.id === cmdId);
-      const okRecent = (host.recentResults || []).some(
-        r => r && r.id === cmdId && r.ok !== false && !r.cancelled && !r.expired
-      );
-      if (inPending || inFlight || okRecent) return true;
-    }
-    const cleanText = String(rawPromptText || '').trim();
-    if (!cleanText) return false;
-    const wireTr = Array.isArray(session._wireTranscript) ? session._wireTranscript : [];
-    const wireTotal = Number(session._wireTotalCount) || wireTr.length;
-    return hasOptimisticSyncedToWire(wireTr, wireTotal, {
-      text: cleanText,
-      rawText: cleanText,
-      baselineSameUserCount: typeof baselineSameCount === 'number' ? baselineSameCount : 0,
-      baselineTotalCount: typeof baselineTotalCount === 'number' ? baselineTotalCount : 0,
-    });
-  }
-
-  function reconcileDeliveredComposerDraft(session, host) {
-    if (!session || !session.id) return;
-    const sid = session.id;
-    const draftVal = readComposerDraft(sid);
-    const trimmed = String(draftVal || '').trim();
-    if (!trimmed) return;
-
-    const meta = readComposerDraftMeta(sid);
-    let delivered = false;
-    if (meta && meta.text === trimmed) {
-      delivered = hasCommandOrPromptDelivered(
-        session,
-        host,
-        meta.cmdId || '',
-        trimmed,
-        meta.wireSameCount,
-        meta.wireTotalCount
-      );
-    } else {
-      // 兼容清理 v0.7.6 及更早版本遗留在手机 localStorage 中（无 meta 记录）且已出现在会话历史里的旧消息
-      const wireTr = Array.isArray(session._wireTranscript) ? session._wireTranscript : [];
-      const fullTr =
-        expandedTranscriptBySession.get(sid)?.transcript?.length > wireTr.length
-          ? expandedTranscriptBySession.get(sid).transcript
-          : wireTr;
-      const userMsgs = fullTr.filter(m => m && m.role === 'user');
-      const tailUserMsgs = userMsgs.slice(-2);
-      if (
-        (trimmed.length >= 2 && tailUserMsgs.some(m => matchesOptimisticUserText(m.text, trimmed))) ||
-        (trimmed.length >= 8 && userMsgs.some(m => matchesOptimisticUserText(m.text, trimmed)))
-      ) {
-        delivered = true;
-      } else {
-        writeComposerDraftValue(sid, draftVal);
-      }
-    }
-
-    if (!delivered) return;
-
-    clearComposerDraft(sid);
-    if (meta?.fromErrorRestore) {
-      clearChatAttachmentList(sid);
-      if ((composerSessionId || activeSessionId) === sid) {
-        renderAttachmentStrip('chat');
-      }
-    }
-    const input = document.getElementById('globalPromptInput');
-    if (
-      input &&
-      (composerSessionId === sid || activeSessionId === sid) &&
-      String(input.value || '').trim() === trimmed &&
-      (meta?.fromErrorRestore || (typeof document !== 'undefined' && document.activeElement !== input))
-    ) {
-      input.value = '';
-      input.style.height = '';
-      autoGrowComposer();
-    }
-  }
-
-  function autoGrowComposer(event) {
-    const input = document.getElementById('globalPromptInput');
-    if (!input || input.tagName !== 'TEXTAREA') return;
-    if (
-      event &&
-      event.isComposing &&
-      !String(input.value || '').includes('\n') &&
-      input.scrollHeight <= (input.clientHeight || 28) + 2
-    ) {
-      return;
-    }
-    input.style.height = 'auto';
-    const fullHeight = input.scrollHeight || 24;
-    input.style.height = Math.min(fullHeight, 132) + 'px';
-    input.style.overflowY = fullHeight > 132 ? 'auto' : 'hidden';
-  }
-
-  function onComposerInput(event) {
-    const input = document.getElementById('globalPromptInput');
-    const activeSid = composerSessionId || activeSessionId;
-    if (
-      input &&
-      lastSentComposerGuard.sessionId &&
-      lastSentComposerGuard.sessionId === activeSid &&
-      Date.now() - lastSentComposerGuard.at < 2000 &&
-      event?.inputType !== 'insertFromPaste'
-    ) {
-      const curVal = String(input.value || '').trim();
-      const unfocusedGhostCommit =
-        typeof document !== 'undefined' &&
-        document.activeElement &&
-        document.activeElement !== input &&
-        Boolean(curVal);
-      const exactEchoCommit =
-        lastSentComposerGuard.text.length >= 2 && curVal === lastSentComposerGuard.text;
-      if (unfocusedGhostCommit || exactEchoCommit) {
-        input.value = '';
-        clearComposerDraft(activeSid);
-        autoGrowComposer();
-        return;
-      }
-    }
-    autoGrowComposer(event);
-    clearTimeout(composerDraftTimer);
-    composerDraftTimer = setTimeout(() => persistComposerDraft(), 250);
-  }
-
-  function onComposerKeydown(event) {
-    if (event.key !== 'Enter') return;
-    if (!shouldSendOnEnter({
-      shiftKey: event.shiftKey,
-      // Safari 输入法确认候选词时 keyCode 也是 229，不能误发
-      isComposing: event.isComposing || event.keyCode === 229,
-      coarsePointer: composerUsesCoarsePointer(),
-    })) return;
-    event.preventDefault();
-    sendPromptToActiveSession();
-  }
-
-  function switchComposerSession(nextSessionId) {
-    const input = document.getElementById('globalPromptInput');
-    if (!input) return;
-    if (composerSessionId === nextSessionId) return;
-    stopVoiceInput();
-    stopAssistantSpeech();
-    if (composerSessionId) {
-      persistComposerDraft(composerSessionId);
-      persistChatAttachmentsDraft(composerSessionId);
-    }
-    composerSessionId = nextSessionId || '';
-    input.value = readComposerDraft(composerSessionId);
-    input.style.height = '';
-    autoGrowComposer();
-    renderAttachmentStrip('chat');
-    if (
-      (String(input.value || '').trim().length > 0 || getAttachmentList('chat').length > 0) &&
-      isWechatVoiceMode()
-    ) {
-      setWechatVoiceMode(false, false, false);
-    }
-  }
-
-  // ---- 截图 / 照片上传（客户端 Canvas 自动缩放压缩 + 按会话独立隔离未发草稿） ----
-  const MAX_COMPOSER_ATTACHMENTS = 4;
-  const chatAttachmentsBySession = new Map();
-  const composerAttachments = {
-    newTask: [],
-  };
-
-  function composerAttachmentDraftKey(sessionId) {
-    return 'dsh_attach_draft_v1_' + sessionId;
-  }
-
-  function resolveChatAttachmentSessionKey(explicitSessionId = '') {
-    return String(explicitSessionId || composerSessionId || activeSessionId || '_default');
-  }
-
-  function persistChatAttachmentsDraft(sessionId = '') {
-    const sid = resolveChatAttachmentSessionKey(sessionId);
-    if (!sid || sid === '_default') return;
-    const list = chatAttachmentsBySession.get(sid) || [];
-    try {
-      if (list.length > 0) {
-        const serializable = list.map(item => ({
-          name: item.name || 'screenshot.jpg',
-          mimeType: item.mimeType || 'image/jpeg',
-          dataBase64: item.dataBase64 || '',
-          sizeBytes: Number(item.sizeBytes || 0),
-        }));
-        sessionStorage.setItem(composerAttachmentDraftKey(sid), JSON.stringify(serializable));
-      } else {
-        sessionStorage.removeItem(composerAttachmentDraftKey(sid));
-      }
-    } catch {
-      // sessionStorage quota exceeded — in-memory chatAttachmentsBySession Map still isolates sessions cleanly
-    }
-  }
-
-  function getAttachmentList(target = 'chat', explicitSessionId = '') {
-    if (target === 'newTask') return composerAttachments.newTask;
-    const sid = resolveChatAttachmentSessionKey(explicitSessionId);
-    if (!chatAttachmentsBySession.has(sid)) {
-      let restored = [];
-      if (sid !== '_default') {
-        try {
-          const raw = sessionStorage.getItem(composerAttachmentDraftKey(sid));
-          const parsed = raw ? JSON.parse(raw) : null;
-          if (Array.isArray(parsed)) {
-            restored = parsed
-              .filter(item => item && item.dataBase64)
-              .map(item => {
-                const b64 = String(item.dataBase64 || '');
-                const mime = String(item.mimeType || 'image/jpeg');
-                return {
-                  name: item.name || 'screenshot.jpg',
-                  mimeType: mime,
-                  dataBase64: b64,
-                  sizeBytes: Number(item.sizeBytes || 0),
-                  previewUrl: b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`,
-                };
-              });
-          }
-        } catch {
-          restored = [];
-        }
-      }
-      chatAttachmentsBySession.set(sid, restored);
-    }
-    return chatAttachmentsBySession.get(sid);
-  }
-
-  function clearChatAttachmentList(sessionId = '') {
-    const sid = resolveChatAttachmentSessionKey(sessionId);
-    chatAttachmentsBySession.set(sid, []);
-    try {
-      if (sid && sid !== '_default') {
-        sessionStorage.removeItem(composerAttachmentDraftKey(sid));
-      }
-    } catch { }
-  }
-
-  function triggerImagePicker(target = 'chat') {
-    if (target === 'chat') {
-      const curSess = findSessionGlobal(activeSessionId)?.session;
-      if (curSess && curSess.controlMode === 'observe-only' && curSess.harness !== 'dsh') {
-        showToast('👀 当前会话为观察模式（仅支持查看对话记录）');
-        return;
-      }
-    }
-    imagePickerActiveUntil = Date.now() + 90000;
-    const inputId = target === 'newTask' ? 'newTaskImageInput' : 'chatImageInput';
-    const el = document.getElementById(inputId);
-    if (el) {
-      el.value = '';
-      el.click();
-    }
-  }
-
-  function renderAttachmentStrip(target = 'chat') {
-    const stripId = target === 'newTask' ? 'newTaskAttachmentsStrip' : 'composerAttachmentsStrip';
-    const strip = document.getElementById(stripId);
-    if (!strip) return;
-    const list = getAttachmentList(target);
-    if (target === 'chat') {
-      const card = document.getElementById('composerUnifiedCard');
-      if (card && card.classList) {
-        card.classList.toggle('has-attachments', list.length > 0);
-      }
-    }
-    if (!list.length || (target === 'chat' && filePreviewCtrl.getDesktopStageMode() === 'code')) {
-      strip.style.display = 'none';
-      strip.innerHTML = '';
-      return;
-    }
-    strip.style.display = 'flex';
-    strip.innerHTML = list.map((item, idx) => `
-        <div class="attachment-thumb-item">
-          <img class="attachment-thumb-img" src="${esc(item.previewUrl)}" alt="${esc(item.name)}" />
-          <span class="attachment-thumb-meta">${esc(formatBytes(item.sizeBytes || 0))}</span>
-          <button
-            type="button"
-            class="attachment-thumb-remove"
-            title="移除截图"
-            onclick="removeComposerAttachment('${target === 'newTask' ? 'newTask' : 'chat'}', ${idx})"
-          >✕</button>
-        </div>
-      `).join('');
-  }
-
-  function removeComposerAttachment(target = 'chat', index = 0) {
-    const list = getAttachmentList(target);
-    if (index >= 0 && index < list.length) {
-      list.splice(index, 1);
-    }
-    if (target === 'chat') persistChatAttachmentsDraft();
-    renderAttachmentStrip(target);
-  }
-
-  async function addFilesToComposer(files, target = 'chat') {
-    const list = getAttachmentList(target);
-    const candidates = Array.from(files || []).filter(f =>
-      f && ((f.type && f.type.startsWith('image/')) || /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name || ''))
-    );
-    if (!candidates.length) {
-      showToast('⚠️ 请选择 PNG / JPG / WebP 截图或照片');
-      return;
-    }
-    const remaining = MAX_COMPOSER_ATTACHMENTS - list.length;
-    if (remaining <= 0) {
-      showToast(`⚠️ 单次最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张截图`);
-      return;
-    }
-    const selected = candidates.slice(0, remaining);
-    let addedCount = 0;
-    let totalSize = 0;
-    for (const file of selected) {
-      try {
-        const compressed = await compressImageFile(file);
-        if (compressed && compressed.dataBase64) {
-          list.push(compressed);
-          addedCount += 1;
-          totalSize += compressed.sizeBytes || 0;
-        }
-      } catch (err) {
-        showToast('❌ 处理图片失败：' + (err?.message || err));
-      }
-    }
-    if (target === 'chat') persistChatAttachmentsDraft();
-    renderAttachmentStrip(target);
-    if (addedCount > 0) {
-      showToast(`🖼️ 已添加 ${addedCount} 张截图（已自动优化至 ${formatBytes(totalSize)}）`);
-    }
-  }
-
-  async function onChatImageSelected(event, target = 'chat') {
-    imagePickerActiveUntil = 0;
-    const files = event?.target?.files;
-    if (files && files.length > 0) {
-      await addFilesToComposer(files, target);
-    }
-    if (event?.target) {
-      event.target.value = '';
-    }
-  }
-
-  async function onComposerPaste(event, target = 'chat') {
-    const items = event?.clipboardData?.items;
-    if (!items) return;
-    const imageFiles = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) imageFiles.push(file);
-      }
-    }
-    if (imageFiles.length > 0) {
-      event.preventDefault();
-      await addFilesToComposer(imageFiles, target);
-    }
-  }
-
-  window.addEventListener('pagehide', () => {
-    persistComposerDraft();
-    stopVoiceInput();
-    closeSSE();
-  });
-  window.addEventListener('beforeunload', () => {
-    closeSSE();
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      persistComposerDraft();
-      stopVoiceInput();
-    } else if (document.visibilityState === 'visible') {
-      fetchState();
-      if (!syncEngine.isSseConnected() || Date.now() - syncEngine.getLastSseEventAt() > 15000) {
-        connectSSE();
-      }
-    }
-  });
-
-  async function cancelQueuedCommand(cmdId) {
-    if (!cmdId) return;
-    try {
-      const res = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`, { method: 'DELETE' });
-      const data = await res.json().catch(() => ({}));
-      if (data?.ok) {
-        const optMap = ensureOptimisticMsgsMap();
-        for (const sid of Object.keys(optMap)) {
-          optMap[sid] = (optMap[sid] || []).filter(item => item.cmdId !== cmdId);
-          if (optMap[sid].length === 0) delete optMap[sid];
-        }
-        persistOptimisticMsgsMap();
-        showToast('🗑️ 已取消排队中的指令');
-      } else {
-        showToast('⚠️ ' + (data?.error || '该指令已执行或不存在'));
-      }
-    } catch (err) {
-      showToast('❌ 取消失败：' + (err?.message || err));
-    }
-    fetchState();
-  }
-
-  async function sendPromptToActiveSession() {
-    const initialTargetSessionId = activeSessionId;
-    if (isDictationActiveFor('globalPromptInput')) {
-      await flushVoiceInputBeforeSend('globalPromptInput');
-    } else {
-      stopVoiceInput();
-    }
-    clearTimeout(composerDraftTimer);
-    composerDraftTimer = null;
-    const input = document.getElementById('globalPromptInput');
-    const targetSessionId = initialTargetSessionId || activeSessionId;
-    if (!targetSessionId) return;
-    if (
-      input &&
-      composerUsesCoarsePointer() &&
-      typeof document !== 'undefined' &&
-      document.activeElement === input &&
-      typeof input.blur === 'function'
-    ) {
-      try {
-        input.blur();
-      } catch { }
-    }
-    const rawText = input ? input.value.trim() : '';
-    const activeAttachments = getAttachmentList('chat', targetSessionId);
-    const pendingAttachments = activeAttachments.slice();
-    if (!rawText && pendingAttachments.length === 0) return;
-    const found = findSessionGlobal(targetSessionId);
-    if (!found) return;
-    const { session: s, host } = found;
-    const canSteer = s.capabilities?.canSteer !== false && s.harness !== 'claude';
-    if (s.status === 'running' && !canSteer) {
-      showToast('⏳ 当前会话正在运行且不支持中途插话，请等待完成或先点击停止');
-      return;
-    }
-    const text = rawText || '请查看我上传的截图并帮我分析处理。';
-    const optimisticText = pendingAttachments.length > 0
-      ? `${text}\n[🖼️ 已附带 ${pendingAttachments.length} 张截图]`
-      : text;
-    lastSentComposerGuard = {
-      sessionId: s.id,
-      text: rawText || text,
-      at: Date.now(),
-    };
-    if (input && (!composerSessionId || composerSessionId === s.id)) {
-      input.value = '';
-    }
-    clearChatAttachmentList(s.id);
-    clearComposerDraft(s.id);
-    markSessionCompletedNow(s);
-    if (clearAutoReadingBookmark(readingBookmarks, s.id)) {
-      persistReadingBookmarks();
-    }
-    pendingRestoreScrollBySession.delete(s.id);
-    if (composerSessionId && composerSessionId !== s.id) {
-      clearChatAttachmentList(composerSessionId);
-      clearComposerDraft(composerSessionId);
-    }
-    renderAttachmentStrip('chat');
-    autoGrowComposer();
-    if (consumeReturnToVoiceAfterSend()) {
-      setWechatVoiceMode(true, false, false);
-    }
-
-    const clientCmdId = `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const optMap = ensureOptimisticMsgsMap();
-    const wireTr = Array.isArray(s._wireTranscript) ? s._wireTranscript : [];
-    const probeOpt = { text: optimisticText, rawText: text };
-    const baselineSameUserCount = wireTr.filter(
-      m => m && m.role === 'user' && matchesOptimisticUserText(m.text, probeOpt)
-    ).length;
-    const baselineTotalCount = Number(s._wireTotalCount) || wireTr.length;
-    const optEntry = {
-      id: `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      cmdId: clientCmdId,
-      text: optimisticText,
-      rawText: text,
-      time: Date.now(),
-      baselineSameUserCount,
-      baselineTotalCount,
-    };
-    if (pendingAttachments.length > 0) {
-      const localThumbs = pendingAttachments
-        .map((a, idx) => ({
-          name: a.name || `screenshot-${idx + 1}.jpg`,
-          mime: a.mimeType || 'image/jpeg',
-          size: Number(a.sizeBytes || 0),
-          dataBase64: String(a.dataBase64 || '').replace(/^data:[^;]+;base64,/, ''),
-          dataUrl: a.previewUrl || (a.dataBase64 ? (String(a.dataBase64).startsWith('data:') ? a.dataBase64 : `data:${a.mimeType || 'image/jpeg'};base64,${a.dataBase64}`) : ''),
-        }))
-        .filter(x => x.dataUrl);
-      if (localThumbs.length > 0) {
-        optimisticPreviewImagesByOptId.set(optEntry.id, localThumbs);
-        if (optimisticPreviewImagesByOptId.size > 24) {
-          const oldestKey = optimisticPreviewImagesByOptId.keys().next().value;
-          if (oldestKey) optimisticPreviewImagesByOptId.delete(oldestKey);
-        }
-      }
-    }
-    const optList = optMap[s.id] || [];
-    optList.push(optEntry);
-    optMap[s.id] = optList.slice(-8);
-    persistOptimisticMsgsMap();
-    chatPinnedToBottom = true;
-    lastRenderedChatKey = '';
-    renderActiveChatStage();
-
-    const cmdType = s.status === 'running' ? 'steer' : 'prompt';
-    const isHostActivelyOnline = Boolean(host && host.online !== false && host.activelyConnected !== false);
-    // 发送前写入断电/刷新保护发件箱：若上传图片中途页面被系统回收或重载，重启后自动无损恢复草稿与截图！
-    saveInflightOutboxEntry({
-      cmdId: clientCmdId,
-      hostId: s.hostId,
-      sessionId: s.id,
-      rawText,
-      text,
-      baselineSameUserCount,
-      baselineTotalCount,
-      savedAt: Date.now(),
-      attachments: pendingAttachments.map(a => ({
-        name: a.name,
-        mimeType: a.mimeType,
-        dataBase64: a.dataBase64,
-        sizeBytes: Number(a.sizeBytes || 0),
-      })),
-    });
-    if (isHostActivelyOnline) {
-      showToast(
-        pendingAttachments.length > 0
-          ? `⏳ 正在上传截图并发送 (${pendingAttachments.length} 张)…`
-          : cmdType === 'steer'
-            ? '⚡ 已发送实时插话'
-            : '📨 已发送指令'
-      );
-    }
-    let dispatchRes = null;
-    let transportException = false;
-    const chosenChatModel = selectedSessionModels[s.id] || '';
-    try {
-      dispatchRes = await dispatchHostCommand(s.hostId, {
-        id: clientCmdId,
-        type: cmdType,
-        agentId: s.id,
-        cwd: s.cwd || '',
-        text,
-        prompt: text,
-        ...(chosenChatModel ? { model: chosenChatModel } : {}),
-        ...(pendingAttachments.length > 0
-          ? {
-            attachments: pendingAttachments.map(a => ({
-              name: a.name,
-              mimeType: a.mimeType,
-              dataBase64: a.dataBase64,
-            })),
-          }
-          : {}),
-      });
-    } catch (err) {
-      transportException = true;
-      dispatchRes = { ok: false, error: err?.message || '网络请求失败' };
-    }
-
-    if (!dispatchRes || dispatchRes.ok === false) {
-      // 手机 5G 切换/切后台锁屏时，请求体往往已抵达服务端执行，但回包被系统中断（Load failed）：
-      // 先刷新核对一次服务端状态，若指令已在队列/已完成或已写入对话记录，则视为发送成功，绝不误回填输入框！
-      if (transportException) {
-        await fetchState({ silent: true, forceFresh: true }).catch(() => null);
-      }
-      const latestFound = findSessionGlobal(s.id);
-      if (
-        latestFound &&
-        hasCommandOrPromptDelivered(
-          latestFound.session,
-          latestFound.host,
-          clientCmdId,
-          text,
-          baselineSameUserCount,
-          baselineTotalCount
-        )
-      ) {
-        removeInflightOutboxEntry(clientCmdId);
-        clearComposerDraft(s.id);
-        scheduleFallbackStateSync();
-        return;
-      }
-
-      removeInflightOutboxEntry(clientCmdId);
-      optMap[s.id] = (optMap[s.id] || []).filter(item => item.id !== optEntry.id);
-      persistOptimisticMsgsMap();
-      lastRenderedChatKey = '';
-      renderActiveChatStage();
-      showToast('❌ ' + (dispatchRes?.error || '发送指令失败'));
-      if (rawText) {
-        writeComposerDraftValue(s.id, rawText, {
-          wireSameCount: baselineSameUserCount,
-          wireTotalCount: baselineTotalCount,
-          savedAt: Date.now(),
-          fromErrorRestore: true,
-          cmdId: clientCmdId,
-        });
-        if (input && (composerSessionId === s.id || activeSessionId === s.id) && !input.value.trim()) {
-          input.value = rawText;
-          autoGrowComposer();
-        }
-      }
-      const curSessionList = getAttachmentList('chat', s.id);
-      if (pendingAttachments.length > 0 && curSessionList.length === 0) {
-        curSessionList.push(...pendingAttachments);
-        persistChatAttachmentsDraft(s.id);
-        if (activeSessionId === s.id) renderAttachmentStrip('chat');
-      }
-      return;
-    }
-
-    removeInflightOutboxEntry(clientCmdId);
-    if (dispatchRes.queued) {
-      showToast('⏳ 电脑当前休眠/离线，指令已排队（10分钟内上线自动执行，可随时取消）');
-    } else if (pendingAttachments.length > 0) {
-      showToast(`🖼️ 已发送截图与指令 (${pendingAttachments.length} 张)`);
-    }
-
-    const cmdId = dispatchRes?.command?.id || clientCmdId;
-    if (cmdId) {
-      optEntry.cmdId = cmdId;
-      persistOptimisticMsgsMap();
-    }
-
-    scheduleFallbackStateSync();
-
-    if (cmdId) {
-      (async () => {
-        for (let i = 0; i < 32; i++) {
-          await new Promise(r => setTimeout(r, i < 12 ? 350 : 1500));
-          try {
-            const res = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
-            const data = await res.json();
-            if (data?.ready || data?.command?.status === 'completed') {
-              if (data.result && data.result.ok === false) {
-                optMap[s.id] = (optMap[s.id] || []).filter(item => item.id !== optEntry.id);
-                persistOptimisticMsgsMap();
-                lastRenderedChatKey = '';
-                renderActiveChatStage();
-                showToast('❌ ' + (data.result.error || data.result.message || '发送失败'));
-                if (rawText) {
-                  writeComposerDraftValue(s.id, rawText, {
-                    wireSameCount: baselineSameUserCount,
-                    wireTotalCount: baselineTotalCount,
-                    savedAt: Date.now(),
-                    fromErrorRestore: false,
-                    cmdId: '',
-                  });
-                  if (input && (composerSessionId === s.id || activeSessionId === s.id) && !input.value.trim()) {
-                    input.value = rawText;
-                    autoGrowComposer();
-                  }
-                }
-                const curSessionList = getAttachmentList('chat', s.id);
-                if (pendingAttachments.length > 0 && curSessionList.length === 0) {
-                  curSessionList.push(...pendingAttachments);
-                  persistChatAttachmentsDraft(s.id);
-                  if (activeSessionId === s.id) renderAttachmentStrip('chat');
-                }
-              }
-              scheduleFallbackStateSync();
-              return;
-            }
-          } catch { }
-        }
-      })();
-    }
-  }
-
-  function sendQuickFollowup(text) {
-    document.getElementById('globalPromptInput').value = text;
-    sendPromptToActiveSession();
-  }
-
-  async function stopActiveSession() {
-    const found = findSessionGlobal(activeSessionId);
-    if (!found) return;
-    showToast('⏹ 正在停止任务...');
-    await dispatchHostCommand(found.session.hostId, {
-      type: 'stop',
-      agentId: found.session.id,
-    });
-    scheduleFallbackStateSync();
-  }
-
-  async function sendApprovalDecision(hostId, code, allow, optionIndex = 1, explicitAgentId = '') {
-    window.__dshSettlingApprovals = window.__dshSettlingApprovals || {};
-    if (code) {
-      window.__dshSettlingApprovals[code] = {
-        at: Date.now(),
-        decision: allow ? 'approve' : 'deny',
-      };
-    }
-    renderAll();
-    const optLabel = optionIndex === 2
-      ? '⏳ 正在同步：批准并在当前会话始终允许'
-      : optionIndex === 3
-        ? '⏳ 正在同步：批准并始终允许该命令'
-        : allow
-          ? '⏳ 正在同步批准指令到电脑端...'
-          : '⏳ 正在同步拒绝指令到电脑端...';
-    showToast(optLabel);
-    try {
-      const res = await dispatchHostCommand(hostId, {
-        type: 'approval',
-        code,
-        agentId: explicitAgentId || activeSessionId || undefined,
-        allow: Boolean(allow),
-        optionIndex: Number(optionIndex) || (allow ? 1 : 4),
-      });
-      if (!res || res.ok === false) {
-        if (res?.conflict && code && window.__dshSettlingApprovals) {
-          window.__dshSettlingApprovals[code] = {
-            at: Date.now(),
-            decision: res.existingDecision || (allow ? 'approve' : 'deny'),
-          };
-          lastRenderedChatKey = '';
-          renderAll();
-          showToast('⚠️ ' + (res.error || '当前审批正在同步另一项决定'));
-          return;
-        }
-        if (code && window.__dshSettlingApprovals) {
-          delete window.__dshSettlingApprovals[code];
-        }
-        lastRenderedChatKey = '';
-        renderAll();
-        showToast('❌ 审批发送失败：' + (res?.error || '请重试'));
-        return;
-      }
-    } catch (err) {
-      if (code && window.__dshSettlingApprovals) {
-        delete window.__dshSettlingApprovals[code];
-      }
-      lastRenderedChatKey = '';
-      renderAll();
-      showToast('❌ 审批发送异常：' + (err?.message || err));
-      return;
-    }
-    const settledTargetId = explicitAgentId || activeSessionId || '';
-    if (approvalReturnCtx) {
-      approvalReturnCtx = markApprovalReturnSettled(approvalReturnCtx, settledTargetId);
-      renderChatReturnBanner(activeSessionId);
-    }
-    scheduleFallbackStateSync();
-  }
-
-  function getDshQuestionDraft(code, questions = []) {
-    window.__dshQuestionDrafts = window.__dshQuestionDrafts || {};
-    const key = String(code || 'default');
-    if (!window.__dshQuestionDrafts[key]) {
-      const init = {};
-      const qList = Array.isArray(questions) ? questions : [];
-      qList.forEach((q, idx) => {
-        const qId = String(q.id || `q_${idx + 1}`);
-        const firstOpt = Array.isArray(q.options) && q.options[0]?.label ? [String(q.options[0].label)] : [];
-        init[qId] = {
-          selected: q.multiSelect ? [] : firstOpt,
-          customText: '',
-        };
-      });
-      window.__dshQuestionDrafts[key] = init;
-    }
-    return window.__dshQuestionDrafts[key];
-  }
-
-  function toggleDshQuestionOption(code, qId, label, multiSelect = false) {
-    const found = findSessionGlobal(activeSessionId);
-    const questions = found?.session?.approvalObj?.questions || [];
-    const draft = getDshQuestionDraft(code, questions);
-    const key = String(qId || 'q_1');
-    if (!draft[key]) {
-      draft[key] = { selected: [], customText: '' };
-    }
-    const cur = Array.isArray(draft[key].selected) ? [...draft[key].selected] : [];
-    if (multiSelect) {
-      const idx = cur.indexOf(label);
-      if (idx >= 0) {
-        cur.splice(idx, 1);
-      } else {
-        cur.push(label);
-      }
-      draft[key].selected = cur;
-    } else {
-      draft[key].selected = [label];
-    }
-    const card = document.querySelector(`.dsh-question-card[data-question-code="${CSS.escape(String(code))}"]`);
-    if (card) {
-      const btns = card.querySelectorAll(`.dsh-question-opt[data-q-id="${CSS.escape(key)}"]`);
-      btns.forEach(btn => {
-        const optLabel = btn.getAttribute('data-opt-label') || '';
-        const isSel = draft[key].selected.includes(optLabel);
-        btn.classList.toggle('selected', isSel);
-        const checkEl = btn.querySelector('.dsh-question-opt-check');
-        if (checkEl) {
-          checkEl.textContent = multiSelect ? (isSel ? '☑' : '☐') : (isSel ? '◉' : '○');
-        }
-      });
-    } else {
-      lastRenderedChatKey = '';
-      renderActiveChatStage();
-    }
-  }
-
-  function onDshQuestionCustomInput(code, qId, val) {
-    const found = findSessionGlobal(activeSessionId);
-    const questions = found?.session?.approvalObj?.questions || [];
-    const draft = getDshQuestionDraft(code, questions);
-    const key = String(qId || 'q_1');
-    if (!draft[key]) {
-      draft[key] = { selected: [], customText: '' };
-    }
-    draft[key].customText = String(val ?? '');
-  }
-
-  async function submitDshQuestionAnswers(hostId, code, explicitAgentId = '') {
-    const targetSessionId = explicitAgentId || activeSessionId || '';
-    const found = findSessionGlobal(targetSessionId);
-    const appObj = found?.session?.approvalObj;
-    const questions = Array.isArray(appObj?.questions) ? appObj.questions : [];
-    const draft = getDshQuestionDraft(code, questions);
-    const answers = {};
-    questions.forEach((q, idx) => {
-      const qId = String(q.id || `q_${idx + 1}`);
-      const item = draft[qId] || { selected: [], customText: '' };
-      const picked = Array.isArray(item.selected) ? item.selected.filter(Boolean) : [];
-      const custom = String(item.customText || '').trim();
-      const combined = [...picked];
-      if (custom) combined.push(custom);
-      if (combined.length === 0 && Array.isArray(q.options) && q.options[0]?.label) {
-        combined.push(String(q.options[0].label));
-      }
-      answers[qId] = q.multiSelect ? combined : (combined[0] || '');
-    });
-
-    window.__dshSettlingApprovals = window.__dshSettlingApprovals || {};
-    if (code) {
-      window.__dshSettlingApprovals[code] = {
-        at: Date.now(),
-        decision: 'approve',
-      };
-    }
-    lastRenderedChatKey = '';
-    renderAll();
-    showToast('⏳ 正在将你的选择同步到电脑端...');
-    try {
-      const res = await dispatchHostCommand(hostId, {
-        type: 'approval',
-        code,
-        agentId: targetSessionId || undefined,
-        allow: true,
-        optionIndex: 1,
-        answers,
-        questions,
-      });
-      if (!res || res.ok === false) {
-        if (code && window.__dshSettlingApprovals) {
-          delete window.__dshSettlingApprovals[code];
-        }
-        lastRenderedChatKey = '';
-        renderAll();
-        showToast('❌ 提交选择失败：' + (res?.error || '请重试'));
-        return;
-      }
-    } catch (err) {
-      if (code && window.__dshSettlingApprovals) {
-        delete window.__dshSettlingApprovals[code];
-      }
-      lastRenderedChatKey = '';
-      renderAll();
-      showToast('❌ 提交选择异常：' + (err?.message || err));
-      return;
-    }
-    if (approvalReturnCtx) {
-      approvalReturnCtx = markApprovalReturnSettled(approvalReturnCtx, targetSessionId);
-      renderChatReturnBanner(activeSessionId);
-    }
-    scheduleFallbackStateSync();
-  }
-
-  // ==================== 7. 聊天内文件速览与媒体引擎 (已抽离至 media/*.js) ====================
-
-  let activePluginDetailSpec = null;
-  let togglingPluginKey = '';
-
-  function findHostAntigravityPlugin(host, { catalogId = '', dir = '', sidecarId = '' } = {}) {
-    const plugins = Array.isArray(host?.bridgeState?.antigravityPlugins)
-      ? host.bridgeState.antigravityPlugins
-      : [];
-    if (plugins.length === 0) return null;
-    const cleanCatalog = String(catalogId || '').trim().toLowerCase();
-    const cleanDir = String(dir || '').trim().toLowerCase();
-    const cleanSidecar = String(sidecarId || '').trim().toLowerCase();
-    const sidecarPlugin = cleanSidecar ? cleanSidecar.split('/')[0] : '';
-    const catalogSlug = cleanCatalog ? (cleanCatalog.split('/').filter(Boolean).pop() || '') : '';
-
-    return plugins.find(p => {
-      if (!p) return false;
-      const pDir = String(p.dir || '').trim().toLowerCase();
-      const pName = String(p.name || '').trim().toLowerCase();
-      const pCat = String(p.catalogId || '').trim().toLowerCase();
-      if (cleanCatalog && pCat && pCat === cleanCatalog) return true;
-      if (cleanDir && (pDir === cleanDir || pName === cleanDir)) return true;
-      if (sidecarPlugin && (pDir === sidecarPlugin || pName === sidecarPlugin)) return true;
-      if (catalogSlug && (pDir === catalogSlug || pName === catalogSlug)) return true;
-      return false;
-    }) || null;
-  }
-
-  function hydrateAntigravityPluginCards(host, containerEl) {
-    if (!containerEl) return;
-    const plugins = Array.isArray(host?.bridgeState?.antigravityPlugins)
-      ? host.bridgeState.antigravityPlugins
-      : null;
-    const hasSyncedList = Array.isArray(plugins) && plugins.length > 0;
-
-    containerEl.querySelectorAll('.md-plugin-card[data-plugin-catalog-id]').forEach(cardEl => {
-      const catId = cardEl.getAttribute('data-plugin-catalog-id') || '';
-      if (!catId) return;
-      const matched = hasSyncedList ? findHostAntigravityPlugin(host, { catalogId: catId }) : null;
-      const nameEl = cardEl.querySelector('.md-plugin-card-name');
-      const badgeEl = cardEl.querySelector('[data-plugin-status-badge]');
-      const subEl = cardEl.querySelector('[data-plugin-card-sub]');
-      if (matched) {
-        if (nameEl && matched.displayName) nameEl.textContent = matched.displayName;
-        if (badgeEl) {
-          badgeEl.classList.remove('installed-on', 'installed-off', 'not-installed');
-          badgeEl.classList.add(matched.enabled ? 'installed-on' : 'installed-off');
-          const verTag = matched.version ? ` v${matched.version}` : '';
-          badgeEl.textContent = matched.enabled ? `✅ 已安装 · 已启用${verTag}` : `⏸ 已安装 · 已停用${verTag}`;
-        }
-        if (subEl) {
-          subEl.textContent = matched.description || `${matched.dir} · 点此查看详情或远程开关`;
-        }
-      } else if (hasSyncedList) {
-        if (badgeEl) {
-          badgeEl.classList.remove('installed-on', 'installed-off', 'not-installed');
-          badgeEl.classList.add('not-installed');
-          badgeEl.textContent = '未安装 · 电脑端添加';
-        }
-        if (subEl) {
-          subEl.textContent = `${catId} · 需在电脑端 Antigravity IDE 添加并授权登录`;
-        }
-      }
-    });
-
-    containerEl.querySelectorAll('.md-plugin-chip[data-plugin-dir]').forEach(chipEl => {
-      const dir = chipEl.getAttribute('data-plugin-dir') || '';
-      const stateEl = chipEl.querySelector('[data-plugin-chip-state]');
-      if (!dir || !stateEl) return;
-      const matched = hasSyncedList ? findHostAntigravityPlugin(host, { dir }) : null;
-      if (matched) {
-        stateEl.classList.remove('on', 'off');
-        stateEl.classList.add(matched.enabled ? 'on' : 'off');
-        stateEl.textContent = matched.enabled ? '已启用' : '已停用';
-      } else {
-        stateEl.classList.remove('on', 'off');
-        stateEl.textContent = '';
-      }
-    });
-  }
-
-  function renderAntigravityPluginSheetBody() {
-    const bodyEl = document.getElementById('pluginDetailBody');
-    const titleEl = document.getElementById('pluginDetailSheetTitle');
-    if (!bodyEl || !activePluginDetailSpec) return;
-
-    const spec = activePluginDetailSpec;
-    const found = findSessionGlobal(spec.sessionId || activeSessionId);
-    const host = found?.host || (hubState.hosts || []).find(h => h.hostId === spec.hostId) || (hubState.hosts || [])[0] || null;
-    const hostId = host?.hostId || spec.hostId || '';
-    const hostName = host?.hostName || hostId || '电脑端';
-    const hostOnline = Boolean(host && isHostLiveOnline(host));
-    const matched = findHostAntigravityPlugin(host, spec);
-    const catalogMeta = spec.catalogId ? formatPluginCatalogMeta(spec.catalogId) : null;
-    const sidecarPath = String(spec.sidecarId || '').trim();
-    const fallbackName = matched?.displayName || catalogMeta?.displayName || spec.label || spec.dir || sidecarPath || 'Antigravity 插件';
-
-    if (titleEl) {
-      titleEl.textContent = `🧩 ${fallbackName}`;
-    }
-
-    const busyKey = matched ? `${hostId}:${matched.dir}` : '';
-    const isToggling = Boolean(busyKey && togglingPluginKey === busyKey);
-    const hasPluginInventory = Array.isArray(host?.bridgeState?.antigravityPlugins);
-
-    if (matched) {
-      const statusBadge = matched.enabled
-        ? `<span class="md-plugin-card-badge installed-on">🟢 已启用</span>`
-        : `<span class="md-plugin-card-badge installed-off">⚪ 已停用</span>`;
-      const sourceText = matched.isBuiltin
-        ? '内置插件'
-        : matched.marketplace
-          ? `${matched.marketplace}`
-          : '本机已安装插件';
-      const skillsHtml = Array.isArray(matched.skills) && matched.skills.length > 0
-        ? `<div style="font-size:12px;font-weight:700;color:var(--text);">⚡ 包含技能 (${matched.skills.length})</div>
-           <div class="plugin-detail-pills">${matched.skills.map(sk => `<span class="plugin-detail-pill">${esc(sk)}</span>`).join('')}</div>`
-        : '';
-      const mcpHtml = Array.isArray(matched.mcpServers) && matched.mcpServers.length > 0
-        ? `<div style="font-size:12px;font-weight:700;color:var(--text);">🔌 MCP 服务 (${matched.mcpServers.length})</div>
-           <div class="plugin-detail-pills">${matched.mcpServers.map(m => `<span class="plugin-detail-pill">${esc(m)}</span>`).join('')}</div>`
-        : '';
-      const extraBadges = [];
-      if (matched.rulesCount > 0) extraBadges.push(`📜 规则 (${matched.rulesCount})`);
-      if (matched.hooksCount > 0) extraBadges.push(`🪝 Hooks (${matched.hooksCount})`);
-      if (Array.isArray(matched.sidecars) && matched.sidecars.length > 0) {
-        extraBadges.push(`🪟 Sidecar UI (${matched.sidecars.map(sc => sc.name || sc.id).join(', ')})`);
-      }
-      const extraHtml = extraBadges.length > 0
-        ? `<div class="plugin-detail-pills">${extraBadges.map(b => `<span class="plugin-detail-pill">${esc(b)}</span>`).join('')}</div>`
-        : '';
-      const sidecarNoteHtml = sidecarPath
-        ? `<div class="plugin-detail-notice">🪟 <strong>桌面端侧边栏面板</strong>（<code>sidecar://${esc(sidecarPath)}</code>）：Sidecar 面板运行在电脑端 Antigravity IDE 侧栏中，请回到电脑 IDE 点击对应胶囊打开交互面板。</div>`
-        : '';
-      const safeHomepage = safeExternalHref(matched.homepage);
-      const safeRepository = safeExternalHref(matched.repository);
-      const toggleBtnHtml = matched.isBuiltin
-        ? `<div class="plugin-detail-notice">🔒 这是 Antigravity 内置插件，启停请在电脑端 Antigravity IDE 插件管理页操作。</div>`
-        : !hostOnline
-          ? `<div class="plugin-detail-notice">⚪ 电脑 <strong>${esc(hostName)}</strong> 当前离线，恢复在线后可在此远程启停该插件。</div>`
-          : `<div class="plugin-detail-actions">
-               <button type="button" class="pill-action-btn ${matched.enabled ? '' : 'primary'}" ${isToggling ? 'disabled style="opacity:0.6;"' : ''} onclick="toggleRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}', ${matched.enabled ? 'false' : 'true'})">
-                 ${isToggling ? '⏳ 正在同步到电脑端…' : (matched.enabled ? '⏸ 停用此插件' : '▶️ 启用此插件')}
-               </button>
-               ${safeHomepage ? `<a class="pill-action-btn" href="${esc(safeHomepage)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">🌐 文档主页</a>` : ''}
-               ${safeRepository ? `<a class="pill-action-btn" href="${esc(safeRepository)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📦 源码仓库</a>` : ''}
-             </div>`;
-      bodyEl.innerHTML = `
-        <div class="plugin-detail-card">
-          <div class="plugin-detail-header">
-            <div class="plugin-detail-icon">🧩</div>
-            <div style="min-width:0;flex:1;">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span style="font-size:15.5px;font-weight:700;color:var(--text);">${esc(matched.displayName)}</span>
-                ${matched.version ? `<span style="font-size:11.5px;color:var(--muted);">v${esc(matched.version)}</span>` : ''}
-                ${statusBadge}
-              </div>
-              <div style="font-size:12px;color:var(--muted);margin-top:3px;">💻 ${esc(hostName)} · ${esc(sourceText)} · <code>${esc(matched.dir)}</code></div>
-            </div>
-          </div>
-          ${matched.description ? `<div style="font-size:13px;color:var(--text-secondary);line-height:1.55;">${esc(matched.description)}</div>` : ''}
-          ${extraHtml}
-          ${skillsHtml}
-          ${mcpHtml}
-          ${sidecarNoteHtml}
-          ${toggleBtnHtml}
-        </div>
-      `;
-    } else {
-      const targetId = spec.catalogId || spec.dir || sidecarPath || fallbackName;
-      const encTarget = encodeURIComponent(targetId).replace(/'/g, '%27');
-      const notSyncedHint = !hasPluginInventory
-        ? `当前电脑（${esc(hostName)}）尚未同步插件清单（升级电脑端到 v0.9.7+ 后即可实时显示已装插件状态并支持手机远程开关）。`
-        : spec.catalogId
-          ? `电脑 <strong>${esc(hostName)}</strong> 上尚未安装该插件。Antigravity 官方插件市场的安装及 OAuth 账号登录授权需要在电脑端 Antigravity IDE 中点击卡片完成。`
-          : sidecarPath
-            ? `电脑 <strong>${esc(hostName)}</strong> 上未检测到已启用的 Sidecar 面板（<code>sidecar://${esc(sidecarPath)}</code>），请在电脑端 Antigravity IDE 的插件设置页开启。`
-            : `电脑 <strong>${esc(hostName)}</strong> 上未找到目录名为 <code>${esc(spec.dir || fallbackName)}</code> 的插件。`;
-      bodyEl.innerHTML = `
-        <div class="plugin-detail-card">
-          <div class="plugin-detail-header">
-            <div class="plugin-detail-icon">${sidecarPath ? '🪟' : '🧩'}</div>
-            <div style="min-width:0;flex:1;">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span style="font-size:15.5px;font-weight:700;color:var(--text);">${esc(fallbackName)}</span>
-                <span class="md-plugin-card-badge not-installed">${hasPluginInventory ? '未安装' : '需升级电脑端'}</span>
-              </div>
-              <div style="font-size:12px;color:var(--muted);margin-top:3px;">${esc(catalogMeta?.publisherLabel || hostName)} · <code>${esc(targetId)}</code></div>
-            </div>
-          </div>
-          <div class="plugin-detail-notice">${notSyncedHint}</div>
-          <div class="plugin-detail-actions">
-            <button type="button" class="pill-action-btn" onclick="copyText(decodeURIComponent('${encTarget}'), { successMessage: '📋 已复制插件 ID' })">📋 复制插件 ID</button>
-          </div>
-        </div>
-      `;
-    }
-    applyLangToDom(bodyEl, langPref);
-  }
-
-  function openAntigravityPluginSheet(spec = {}) {
-    const found = findSessionGlobal(activeSessionId);
-    activePluginDetailSpec = {
-      catalogId: String(spec.catalogId || '').trim(),
-      dir: String(spec.dir || '').trim(),
-      sidecarId: String(spec.sidecarId || '').trim(),
-      label: String(spec.label || '').trim(),
-      sessionId: activeSessionId || '',
-      hostId: found?.host?.hostId || '',
-    };
-    renderAntigravityPluginSheetBody();
-    openSheet('pluginDetailSheet');
-  }
-
-  async function toggleRemoteAntigravityPlugin(hostId, pluginName, nextEnabled) {
-    const cleanHostId = String(hostId || '').trim();
-    const cleanName = String(pluginName || '').trim();
-    if (!cleanHostId || !cleanName) return;
-    const busyKey = `${cleanHostId}:${cleanName}`;
-    if (togglingPluginKey === busyKey) return;
-    togglingPluginKey = busyKey;
-    renderAntigravityPluginSheetBody();
-    showToast(nextEnabled ? `⏳ 正在电脑端启用 ${cleanName}…` : `⏳ 正在电脑端停用 ${cleanName}…`);
-    try {
-      const res = await dispatchHostCommand(cleanHostId, {
-        type: 'toggle_plugin',
-        pluginName: cleanName,
-        enabled: Boolean(nextEnabled),
-      });
-      if (!res?.ok) {
-        showToast('❌ 操作失败：' + (res?.error || '电脑未响应'));
-        return;
-      }
-      // 乐观更新本地缓存，并立即刷新 Hub 状态等待电脑端回传最新插件列表
-      const host = (hubState.hosts || []).find(h => h.hostId === cleanHostId);
-      const targetPlugin = (host?.bridgeState?.antigravityPlugins || []).find(
-        p => p && (p.dir === cleanName || p.name === cleanName)
-      );
-      if (targetPlugin) {
-        targetPlugin.enabled = Boolean(nextEnabled);
-      }
-      showToast(nextEnabled ? `✅ 已发送启用 ${cleanName} 指令` : `⏸ 已发送停用 ${cleanName} 指令`);
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 700);
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 1800);
-    } catch (err) {
-      showToast('❌ 操作失败：' + ((err && err.message) || err));
-    } finally {
-      togglingPluginKey = '';
-      renderAll();
-      if (document.getElementById('pluginDetailSheet')?.classList.contains('open')) {
-        renderAntigravityPluginSheetBody();
-      }
-    }
-  }
-
-  async function waitForHostCommandResult(cmdId, timeoutMs = 10000) {
-    const cleanId = String(cmdId || '').trim();
-    if (!cleanId) return { ok: false, error: '无效的指令编号' };
-    const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 10000);
-    while (Date.now() < deadline) {
-      await sleepMs(220);
-      try {
-        const res = await apiFetch(`/api/commands/${encodeURIComponent(cleanId)}`);
-        const data = await res.json().catch(() => null);
-        if (data?.ready || data?.command?.status === 'completed') {
-          return data?.result || { ok: false, error: '电脑端未返回结果' };
-        }
-      } catch {
-        // retry until timeout
-      }
-    }
-    return { ok: false, error: '等待电脑端响应超时，请确认电脑在线且已更新至最新版' };
-  }
-
-  function renderAntigravityRevertSheetBody() {
-    const bodyEl = document.getElementById('revertConfirmSheetBody');
-    if (!bodyEl) return;
-    const st = activeRevertState;
-    if (!st) {
-      bodyEl.innerHTML = '';
-      return;
-    }
-    const quoteText = st.msgText ? st.msgText : '(媒体消息)';
-    let previewBoxHtml = '';
-    if (st.loadingPreview) {
-      previewBoxHtml = `
-        <div class="revert-files-box">
-          <div class="revert-preview-status">⏳ 正在查询受影响的代码文件…</div>
-        </div>
-      `;
-    } else if (st.previewError) {
-      previewBoxHtml = `
-        <div class="revert-files-box">
-          <div class="revert-preview-status warn">⚠️ 暂未获取到代码改动预览（${esc(st.previewError)}）。你仍可选择下方操作，或点击取消。</div>
-        </div>
-      `;
-    } else if (Array.isArray(st.previewFiles) && st.previewFiles.length > 0) {
-      const actionLabelMap = {
-        modify: '还原修改',
-        delete: '删除新建',
-        create: '恢复已删',
-      };
-      const rowsHtml = st.previewFiles.map(file => {
-        const kind = file?.actionType === 'delete' || file?.actionType === 'create' ? file.actionType : 'modify';
-        const label = actionLabelMap[kind] || '还原修改';
-        const fileName = file?.basename || file?.path || file?.fileUri || 'unknown';
-        const displayPath = file?.relPath || file?.path || '';
-        return `
-          <div class="revert-file-row">
-            <div class="revert-file-meta">
-              <div class="revert-file-name">${esc(fileName)}</div>
-              ${displayPath && displayPath !== fileName ? `<div class="revert-file-path">${esc(displayPath)}</div>` : ''}
-            </div>
-            <span class="revert-action-chip ${kind}">${label}</span>
-          </div>
-        `;
-      }).join('');
-      previewBoxHtml = `
-        <div class="revert-files-box">
-          <div class="revert-files-header">
-            <span>📁 受影响的代码文件（共 ${st.previewFiles.length} 个）</span>
-          </div>
-          <div class="revert-files-list">${rowsHtml}</div>
-        </div>
-      `;
-    } else {
-      previewBoxHtml = `
-        <div class="revert-files-box">
-          <div class="revert-preview-status clean">✨ 此位置之后没有涉及代码文件改动</div>
-        </div>
-      `;
-    }
-
-    const errorHtml = st.revertError
-      ? `<div class="revert-error-banner">❌ 撤回失败：${esc(st.revertError)}</div>`
-      : '';
-
-    const affectedCount = Array.isArray(st.previewFiles) ? st.previewFiles.length : 0;
-    const revertWithCodeLabel = st.reverting && st.revertingMode === 'with_code'
-      ? '⏳ 正在撤回…'
-      : (affectedCount > 0 ? `↩ 撤回对话并还原代码（${affectedCount} 个文件）` : '↩ 撤回对话并还原代码');
-    const revertChatOnlyLabel = st.reverting && st.revertingMode === 'chat_only'
-      ? '⏳ 正在撤回…'
-      : '💬 仅撤回对话，保留已改代码';
-
-    bodyEl.innerHTML = `
-      <div class="revert-quote-box">
-        <div class="revert-quote-label">目标消息</div>
-        <div class="revert-quote-text">${esc(quoteText)}</div>
-        <div class="revert-hint-line">撤回后，此消息及之后的对话内容将被移除，原消息文本会自动回填到输入框方便你修改重发。</div>
-      </div>
-      ${previewBoxHtml}
-      ${errorHtml}
-      <div class="revert-actions-stack">
-        <button
-          type="button"
-          class="revert-action-btn danger"
-          id="revertWithCodeBtn"
-          ${st.reverting ? 'disabled' : ''}
-          onclick="confirmAntigravityRevert(false)"
-        >${revertWithCodeLabel}</button>
-        <button
-          type="button"
-          class="revert-action-btn secondary"
-          id="revertChatOnlyBtn"
-          ${st.reverting ? 'disabled' : ''}
-          onclick="confirmAntigravityRevert(true)"
-        >${revertChatOnlyLabel}</button>
-        <button
-          type="button"
-          class="revert-action-btn cancel"
-          id="revertCancelBtn"
-          onclick="cancelAntigravityRevertSheet()"
-        >取消</button>
-      </div>
-    `;
-    applyLangToDom(bodyEl, langPref);
-  }
-
-  function cancelAntigravityRevertSheet() {
-    activeRevertState = null;
-    closeSheet('revertConfirmSheet');
-  }
-
-  async function openAntigravityRevertSheet(msgIdx) {
-    const meta = lastRenderedUserMessages[msgIdx];
-    if (!meta || typeof meta.stepIndex !== 'number') {
-      showToast('⚠️ 当前消息不支持撤回');
-      return;
-    }
-    const found = findSessionGlobal(meta.sessionId || activeSessionId);
-    const hostId = meta.hostId || found?.host?.hostId || '';
-    const sessionId = meta.sessionId || found?.session?.id || activeSessionId || '';
-    if (!hostId || !sessionId) {
-      showToast('⚠️ 找不到所属会话或电脑');
-      return;
-    }
-    if (found?.session?.status === 'running') {
-      showToast('⚠️ 任务正在执行中，请先停止后再撤回');
-      return;
-    }
-
-    const previewToken = `rev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    activeRevertState = {
-      previewToken,
-      sessionId,
-      hostId,
-      cwd: meta.cwd || found?.session?.cwd || '',
-      stepIndex: meta.stepIndex,
-      msgText: meta.text || '',
-      loadingPreview: true,
-      previewFiles: [],
-      previewError: '',
-      reverting: false,
-      revertingMode: '',
-      revertError: '',
-    };
-    renderAntigravityRevertSheetBody();
-    openSheet('revertConfirmSheet');
-
-    try {
-      const dispatchRes = await dispatchHostCommand(hostId, {
-        type: 'revert_preview',
-        agentId: sessionId,
-        cwd: activeRevertState.cwd,
-        stepIndex: meta.stepIndex,
-      });
-      if (!activeRevertState || activeRevertState.previewToken !== previewToken) return;
-      if (!dispatchRes || dispatchRes.ok === false) {
-        activeRevertState.loadingPreview = false;
-        activeRevertState.previewError = dispatchRes?.error || '无法联系电脑端';
-        renderAntigravityRevertSheetBody();
-        return;
-      }
-      const cmdId = dispatchRes?.command?.id;
-      const result = await waitForHostCommandResult(cmdId, 14000);
-      if (!activeRevertState || activeRevertState.previewToken !== previewToken) return;
-      activeRevertState.loadingPreview = false;
-      if (result && result.ok !== false) {
-        activeRevertState.previewFiles = Array.isArray(result.files) ? result.files : [];
-        activeRevertState.previewError = '';
-      } else {
-        activeRevertState.previewFiles = [];
-        activeRevertState.previewError = result?.error || '预览请求失败';
-      }
-      renderAntigravityRevertSheetBody();
-    } catch (err) {
-      if (!activeRevertState || activeRevertState.previewToken !== previewToken) return;
-      activeRevertState.loadingPreview = false;
-      activeRevertState.previewError = (err && err.message) || String(err);
-      renderAntigravityRevertSheetBody();
-    }
-  }
-
-  async function confirmAntigravityRevert(conversationOnly = false) {
-    const st = activeRevertState;
-    if (!st || st.reverting) return;
-    const token = st.previewToken;
-    st.reverting = true;
-    st.revertingMode = conversationOnly ? 'chat_only' : 'with_code';
-    st.revertError = '';
-    renderAntigravityRevertSheetBody();
-
-    try {
-      const dispatchRes = await dispatchHostCommand(st.hostId, {
-        type: 'revert_to_step',
-        agentId: st.sessionId,
-        cwd: st.cwd,
-        stepIndex: st.stepIndex,
-        conversationOnly: Boolean(conversationOnly),
-      });
-      if (!activeRevertState || activeRevertState.previewToken !== token) return;
-      if (!dispatchRes || dispatchRes.ok === false) {
-        st.reverting = false;
-        st.revertingMode = '';
-        st.revertError = dispatchRes?.error || '指令发送失败';
-        renderAntigravityRevertSheetBody();
-        return;
-      }
-      const cmdId = dispatchRes?.command?.id;
-      const result = await waitForHostCommandResult(cmdId, 20000);
-      if (!activeRevertState || activeRevertState.previewToken !== token) return;
-      if (!result || result.ok === false) {
-        st.reverting = false;
-        st.revertingMode = '';
-        st.revertError = result?.error || result?.message || '电脑端执行撤回失败';
-        renderAntigravityRevertSheetBody();
-        return;
-      }
-
-      const restoredText = String(st.msgText || '').trim();
-      const targetSessionId = st.sessionId;
-      const revertedCount = Number(result.revertedCount) || (Array.isArray(result.revertedFiles) ? result.revertedFiles.length : 0);
-
-      // Clear local transcript caches so the rolled-back shorter transcript renders cleanly immediately
-      hydratedWireTranscriptBySession.delete(targetSessionId);
-      expandedTranscriptBySession.delete(targetSessionId);
-      hostHydratedSessionRevBySession.delete(targetSessionId);
-      lastRenderedChatKey = '';
-
-      activeRevertState = null;
-      closeSheet('revertConfirmSheet');
-
-      let filledIntoComposer = false;
-      const input = document.getElementById('globalPromptInput');
-      if (restoredText && input && !String(input.value || '').trim()) {
-        input.value = restoredText;
-        writeComposerDraftValue(targetSessionId, restoredText, { savedAt: Date.now() });
-        autoGrowComposer();
-        try {
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.focus();
-        } catch { }
-        filledIntoComposer = true;
-      }
-
-      if (conversationOnly) {
-        showToast(
-          filledIntoComposer
-            ? '✅ 已仅撤回对话（保留已改代码），原消息已回填至输入框'
-            : '✅ 已仅撤回对话（保留已改代码）'
-        );
-      } else if (revertedCount > 0) {
-        showToast(
-          filledIntoComposer
-            ? `✅ 已撤回对话并还原 ${revertedCount} 个代码文件，原消息已回填至输入框`
-            : `✅ 已撤回对话并还原 ${revertedCount} 个代码文件`
-        );
-      } else {
-        showToast(
-          filledIntoComposer
-            ? '✅ 已撤回对话并还原代码，原消息已回填至输入框'
-            : '✅ 已撤回对话并还原代码'
-        );
-      }
-
-      void fetchState({ silent: true, forceFresh: true });
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 650);
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 1600);
-    } catch (err) {
-      if (!activeRevertState || activeRevertState.previewToken !== token) return;
-      st.reverting = false;
-      st.revertingMode = '';
-      st.revertError = (err && err.message) || String(err);
-      renderAntigravityRevertSheetBody();
-    }
-  }
-
-  function openConversationDeepLink(rawConvId) {
-    const cleanId = String(rawConvId || '').trim();
-    if (!cleanId) return;
-    const sessions = getNormalizedSessions();
-    const matched = sessions.find(s =>
-      s.id === cleanId ||
-      s.id === `agy-ide:${cleanId}` ||
-      s.id.endsWith(`:${cleanId}`)
-    );
-    if (matched) {
-      openChat(matched.id);
-      return;
-    }
-    showToast(`💬 未在当前在线列表中找到对话 (${cleanId.slice(0, 8)}…)`);
-  }
+  // ==================== 5-7. 聊天舞台、发送草稿/Outbox、语音朗读与 Antigravity 工具引擎 (已抽离至 chat/*.js) ====================
 
   // ==================== 8. 媒体预览、HTML 沙箱与导出引擎 (已抽离至 media/*.js) ====================
 
@@ -6245,7 +2733,7 @@ export function initHubController() {
     }
   }
 
-  const goalCopilotUi = createGoalCopilotUi({
+  goalCopilotUi = createGoalCopilotUi({
     getToken,
     getActiveSession: () => {
       const f = findSessionGlobal(activeSessionId);
@@ -6267,7 +2755,6 @@ export function initHubController() {
       if (currentTab === 'settings') renderSettingsTab();
     },
   });
-  let lastCopilotSyncedSessionKey = '';
 
   const settingsPanel = createSettingsPanel({
     getState: () => ({
@@ -7389,9 +3876,9 @@ export function initHubController() {
     };
 
     const flushDeferredChatRender = () => {
-      chatTouchDownAt = 0;
-      if (pendingChatRenderAfterTouch && activeSessionId) {
-        pendingChatRenderAfterTouch = false;
+      chatNavCtrl.setChatTouchDownAt(0);
+      if (chatNavCtrl.getPendingChatRenderAfterTouch() && activeSessionId) {
+        chatNavCtrl.setPendingChatRenderAfterTouch(false);
         renderActiveChatStage();
       }
     };
@@ -7495,7 +3982,7 @@ export function initHubController() {
       if (event && event === lastHandledEndEvt) return;
       lastHandledEndEvt = event || null;
       if (!tracking) {
-        if (chatTouchDownAt > 0) flushDeferredChatRender();
+        if (chatNavCtrl.getChatTouchDownAt() > 0) flushDeferredChatRender();
         return;
       }
       tracking = false;
@@ -7517,8 +4004,8 @@ export function initHubController() {
           (effDx >= 30 && velocity >= 0.3) ||
           shouldDismissHorizontalSwipe({ dx: effDx, dy: absDy, width, durationMs }));
       if (dismiss) {
-        chatTouchDownAt = 0;
-        pendingChatRenderAfterTouch = false;
+        chatNavCtrl.setChatTouchDownAt(0);
+        chatNavCtrl.setPendingChatRenderAfterTouch(false);
         resetChatStyle();
         closeMobileChat();
       } else {
@@ -7537,7 +4024,7 @@ export function initHubController() {
       if (isDesktopSplitLayout()) return;
       if (document.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return;
       startedAt = Date.now();
-      chatTouchDownAt = startedAt;
+      chatNavCtrl.setChatTouchDownAt(startedAt);
       if (isInteractiveSwipeExcluded(event.target)) return;
       detachOriginListeners();
       const touch = event.touches[0];
@@ -8407,8 +4894,7 @@ export function initHubController() {
   function hasActiveUserInputInProgress() {
     if (typeof document === 'undefined') return false;
     if (typeof window !== 'undefined' && (window.__dshWalkModeOpen || window.__dshWalkKeepAliveActive)) return true;
-    if (inFlightCommandCount > 0) return true;
-    if (imagePickerActiveUntil > Date.now()) return true;
+    if (outboxCtrl.hasPendingOutboxOrAttachments()) return true;
     if (isVoiceRecording()) return true;
     if (document.body.classList.contains('mobile-chat-open')) return true;
     if (document.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return true;
@@ -8416,95 +4902,10 @@ export function initHubController() {
     if (chatInput && String(chatInput.value || '').trim().length > 0) return true;
     const newInput = document.getElementById('newTaskInput') || document.getElementById('newTaskPromptInput');
     if (newInput && String(newInput.value || '').trim().length > 0) return true;
-    if (composerAttachments.newTask.length > 0) return true;
-    for (const list of chatAttachmentsBySession.values()) {
-      if (Array.isArray(list) && list.length > 0) return true;
-    }
     return false;
   }
 
-  function recoverInterruptedOutboxEntries() {
-    if (!syncEngine.hasLoadedInitialState()) return;
-    let raw = null;
-    try {
-      raw = sessionStorage.getItem(INFLIGHT_OUTBOX_KEY);
-    } catch { }
-    if (!raw) return;
-    let map = null;
-    try {
-      map = JSON.parse(raw);
-    } catch { }
-    if (!map || typeof map !== 'object') return;
-    const now = Date.now();
-    let changed = false;
-    let restoredAny = false;
-    for (const [cmdId, entry] of Object.entries(map)) {
-      if (!entry || now - Number(entry.savedAt || 0) > 15 * 60 * 1000) {
-        delete map[cmdId];
-        changed = true;
-        continue;
-      }
-      if (now - Number(entry.savedAt || 0) < 2500 && inFlightCommandCount > 0) {
-        continue;
-      }
-      const found = findSessionGlobal(entry.sessionId);
-      const delivered = found
-        ? hasCommandOrPromptDelivered(
-          found.session,
-          found.host,
-          cmdId,
-          entry.text || entry.rawText || '',
-          entry.baselineSameUserCount || 0,
-          entry.baselineTotalCount || 0
-        )
-        : false;
-      delete map[cmdId];
-      changed = true;
-      if (delivered) continue;
-      if (entry.rawText) {
-        writeComposerDraftValue(entry.sessionId, entry.rawText, {
-          wireSameCount: entry.baselineSameUserCount || 0,
-          wireTotalCount: entry.baselineTotalCount || 0,
-          savedAt: now,
-          fromErrorRestore: true,
-          cmdId,
-        });
-      }
-      if (Array.isArray(entry.attachments) && entry.attachments.length > 0) {
-        const curList = getAttachmentList('chat', entry.sessionId);
-        if (curList.length === 0) {
-          for (const a of entry.attachments) {
-            if (!a?.dataBase64) continue;
-            const mime = String(a.mimeType || 'image/jpeg');
-            const b64 = String(a.dataBase64);
-            curList.push({
-              name: a.name || 'screenshot.jpg',
-              mimeType: mime,
-              dataBase64: b64,
-              sizeBytes: Number(a.sizeBytes || 0),
-              previewUrl: b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`,
-            });
-          }
-          persistChatAttachmentsDraft(entry.sessionId);
-        }
-      }
-      const optMap = ensureOptimisticMsgsMap();
-      if (optMap[entry.sessionId]) {
-        optMap[entry.sessionId] = optMap[entry.sessionId].filter(it => it.cmdId !== cmdId);
-        persistOptimisticMsgsMap();
-      }
-      restoredAny = true;
-    }
-    if (changed) {
-      try {
-        sessionStorage.setItem(INFLIGHT_OUTBOX_KEY, JSON.stringify(map));
-      } catch { }
-    }
-    if (restoredAny) {
-      showToast('⚠️ 上次发送被页面刷新中断，已为你自动恢复文字与截图草稿');
-      renderAll();
-    }
-  }
+  // recoverInterruptedOutboxEntries 已抽离至 chat/outbox-and-drafts.js
 
   // (实时同步、SSE、快照缓存与 OTA 重载已抽离至 state/sync-engine.js)
 
@@ -9144,7 +5545,7 @@ export function initHubController() {
       if (code) {
         window.__dshSettlingApprovals[code] = { at: Date.now(), decision: 'approve' };
       }
-      lastRenderedChatKey = '';
+      chatStageRenderer.invalidateChatKey();
       renderAll();
       showToast('⏳ 正在将你的选择同步到电脑端...');
       try {
@@ -9159,14 +5560,14 @@ export function initHubController() {
         });
         if (!res || res.ok === false) {
           if (code && window.__dshSettlingApprovals) delete window.__dshSettlingApprovals[code];
-          lastRenderedChatKey = '';
+          chatStageRenderer.invalidateChatKey();
           renderAll();
           showToast('❌ 提交选择失败：' + (res?.error || '请重试'));
           return;
         }
       } catch (err) {
         if (code && window.__dshSettlingApprovals) delete window.__dshSettlingApprovals[code];
-        lastRenderedChatKey = '';
+        chatStageRenderer.invalidateChatKey();
         renderAll();
         showToast('❌ 提交选择异常：' + (err?.message || err));
         return;
@@ -9197,7 +5598,7 @@ export function initHubController() {
       optList.push(optEntry);
       optMap[session.id] = optList.slice(-8);
       persistOptimisticMsgsMap();
-      lastRenderedChatKey = '';
+      chatStageRenderer.invalidateChatKey();
       if (activeSessionId === session.id) renderActiveChatStage();
 
       const chosenChatModel = selectedSessionModels[session.id] || '';
@@ -9293,6 +5694,7 @@ export function initHubController() {
   setupChatScrollWatcher();
   setupInstallHint();
   clearHomeScreenAppBadge();
+  outboxCtrl.attachLifecycleListeners();
   syncEngine.attachLifecycleListeners();
 
   if (isDemoMode) {
@@ -9303,8 +5705,8 @@ export function initHubController() {
       },
       getLang: () => langPref,
       onStateMutated: () => {
-        lastRenderedChatKey = '';
-        lastRenderedComposerKey = '';
+        chatStageRenderer.invalidateChatKey();
+        chatStageRenderer.invalidateComposerKey();
         lastRenderedStripKey = '';
         lastRenderedListKey = '';
         lastRenderedSettingsKey = '';

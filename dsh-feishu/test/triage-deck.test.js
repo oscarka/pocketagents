@@ -341,6 +341,7 @@ test('triage-deck 7: full English mode (lang="en") localizes options, subtitles,
 test('triage-deck 8: Swipe Triage reply card & full-reply modal expose full-text TTS controls and auto-stop wiring', async () => {
   const triageSrc = await readFile(new URL('../../hub/web/src/triage-deck.js', import.meta.url), 'utf8');
   const ctrlSrc = await readFile(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8');
+  const speechSrc = await readFile(new URL('../../hub/web/src/chat/chat-speech-controller.js', import.meta.url), 'utf8');
   assert.ok(triageSrc.includes('renderTriageSpeechControlsHtml(vm, { compact: true })'));
   assert.ok(triageSrc.includes('renderTriageSpeechControlsHtml(vm, { compact: false, includeCopy: true })'));
   assert.ok(triageSrc.includes('🔊 播报全文'));
@@ -351,5 +352,5 @@ test('triage-deck 8: Swipe Triage reply card & full-reply modal expose full-text
   assert.ok(ctrlSrc.includes('TRIAGE_SPEECH_MSG_IDX'));
   assert.ok(ctrlSrc.includes('toggleTriageSpeech'));
   assert.ok(ctrlSrc.includes('upgradeTriageSpeechIfHydrated'));
-  assert.ok(ctrlSrc.includes('triageCtrl?.onSpeechStateChanged?.()'));
+  assert.ok(speechSrc.includes('getTriageCtrl()?.onSpeechStateChanged?.()'));
 });

@@ -152,6 +152,10 @@ test('artifact-display 3: controller & CSS enforce per-session image attachment 
     new URL('../../hub/web/src/controller.js', import.meta.url),
     'utf8',
   )
+  const outboxSrc = await readFile(
+    new URL('../../hub/web/src/chat/outbox-and-drafts.js', import.meta.url),
+    'utf8',
+  )
   const previewSrc = await readFile(
     new URL('../../hub/web/src/media/file-preview-controller.js', import.meta.url),
     'utf8',
@@ -162,8 +166,9 @@ test('artifact-display 3: controller & CSS enforce per-session image attachment 
   )
 
   // Per-session chat attachment isolation
-  assert.match(ctrlSrc, /const chatAttachmentsBySession = new Map\(\)/)
-  assert.match(ctrlSrc, /persistChatAttachmentsDraft\(composerSessionId\)/)
+  assert.match(outboxSrc, /const chatAttachmentsBySession = new Map\(\)/)
+  assert.match(outboxSrc, /persistChatAttachmentsDraft\(composerSessionId\)/)
+  assert.doesNotMatch(outboxSrc, /composerAttachments\.chat\b/)
   assert.doesNotMatch(ctrlSrc, /composerAttachments\.chat\b/)
 
   // Standalone PWA image long-press save + sheet swipe-dismiss image exclusion + 1-tap save button
@@ -177,8 +182,12 @@ test('artifact-display 3: controller & CSS enforce per-session image attachment 
 })
 
 test('artifact-display 4: sent messages never linger or reappear in composer input across iOS IME ghost commits, 5G Load failed drops, or legacy localStorage poisoning', async () => {
-  const ctrlSrc = await readFile(
-    new URL('../../hub/web/src/controller.js', import.meta.url),
+  const actionsSrc = await readFile(
+    new URL('../../hub/web/src/chat/chat-actions.js', import.meta.url),
+    'utf8',
+  )
+  const outboxSrc = await readFile(
+    new URL('../../hub/web/src/chat/outbox-and-drafts.js', import.meta.url),
     'utf8',
   )
   const stageSrc = await readFile(
@@ -190,18 +199,23 @@ test('artifact-display 4: sent messages never linger or reappear in composer inp
   assert.match(stageSrc, /id="chatSendBtn"[\s\S]*?onMouseDown=\{e => \{\s*e\.preventDefault\(\);/)
 
   // 2) sendPromptToActiveSession locks target session before await, blurs mobile IME, clears draft timer, and sets lastSentComposerGuard
-  assert.match(ctrlSrc, /const initialTargetSessionId = activeSessionId;/)
-  assert.match(ctrlSrc, /lastSentComposerGuard = \{/)
-  assert.match(ctrlSrc, /clearComposerDraft\(s\.id\);/)
+  assert.match(actionsSrc, /const initialTargetSessionId = getActiveSessionId\(\);/)
+  assert.match(actionsSrc, /setLastSentComposerGuard\(\{/)
+  assert.match(actionsSrc, /clearComposerDraft\(s\.id\);/)
 
   // 3) Transport exception checks server state before restoring & tags error restores with fromErrorRestore + cmdId
-  assert.match(ctrlSrc, /hasCommandOrPromptDelivered\(/)
-  assert.match(ctrlSrc, /fromErrorRestore:\s*true/)
+  assert.match(actionsSrc, /hasCommandOrPromptDelivered\(/)
+  assert.match(actionsSrc, /fromErrorRestore:\s*true/)
+  assert.match(outboxSrc, /function reconcileDeliveredComposerDraft\(/)
 
+  const rendererSrc = await readFile(
+    new URL('../../hub/web/src/chat/chat-stage-renderer.js', import.meta.url),
+    'utf8',
+  )
   // 4) renderActiveChatStage reconciles delivered drafts before switchComposerSession
   assert.match(
-    ctrlSrc,
-    /reconcileDeliveredComposerDraft\(s,\s*found\.host\);\s*\/\/[^\n]*\n\s*switchComposerSession\(s\.id\);/,
+    rendererSrc,
+    /reconcileDeliveredComposerDraft\(s,\s*found\.host\);\s*switchComposerSession\(s\.id\);/,
   )
 })
 

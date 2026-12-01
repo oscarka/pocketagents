@@ -251,20 +251,21 @@ test('revertAntigravityToStep supports both full code revert and conversationOnl
 
 test('mobile revert sheet includes explicit Cancel button, Antigravity-only guard, and EN i18n', async () => {
   const sheetsSrc = await readFile(resolve(REPO_ROOT, 'hub/web/src/components/Sheets.tsx'), 'utf8')
-  const ctrlSrc = await readFile(resolve(REPO_ROOT, 'hub/web/src/controller.js'), 'utf8')
+  const toolsSrc = await readFile(resolve(REPO_ROOT, 'hub/web/src/chat/antigravity-tools-ui.js'), 'utf8')
+  const stageSrc = await readFile(resolve(REPO_ROOT, 'hub/web/src/chat/chat-stage-renderer.js'), 'utf8')
 
   assert.match(sheetsSrc, /id="revertConfirmSheet"/)
   assert.match(sheetsSrc, /cancelAntigravityRevertSheet/)
 
-  assert.match(ctrlSrc, /isAntigravityRevertEligibleSession/)
-  assert.match(ctrlSrc, /openAntigravityRevertSheet/)
-  assert.match(ctrlSrc, /confirmAntigravityRevert\(false\)/)
-  assert.match(ctrlSrc, /confirmAntigravityRevert\(true\)/)
-  assert.match(ctrlSrc, /id="revertCancelBtn"/)
-  assert.match(ctrlSrc, /onclick="cancelAntigravityRevertSheet\(\)"/)
-  assert.match(ctrlSrc, /hydratedWireTranscriptBySession\.delete\(targetSessionId\)/)
-  assert.match(ctrlSrc, /expandedTranscriptBySession\.delete\(targetSessionId\)/)
-  assert.match(ctrlSrc, /document\.getElementById\('globalPromptInput'\)/)
+  assert.match(stageSrc, /isAntigravityRevertEligibleSession/)
+  assert.match(toolsSrc, /openAntigravityRevertSheet/)
+  assert.match(toolsSrc, /confirmAntigravityRevert\(false\)/)
+  assert.match(toolsSrc, /confirmAntigravityRevert\(true\)/)
+  assert.match(toolsSrc, /id="revertCancelBtn"/)
+  assert.match(toolsSrc, /onclick="cancelAntigravityRevertSheet\(\)"/)
+  assert.match(toolsSrc, /hydratedWireTranscriptBySession\.delete\(targetSessionId\)/)
+  assert.match(toolsSrc, /expandedTranscriptBySession\.delete\(targetSessionId\)/)
+  assert.match(toolsSrc, /getElementById\('globalPromptInput'\)/)
 
   assert.equal(translateZhStringToEn('↩ 撤回到此处'), '↩ Revert here')
   assert.equal(translateZhStringToEn('↩ 撤回对话并还原代码'), '↩ Revert Chat & Code')

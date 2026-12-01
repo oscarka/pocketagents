@@ -218,6 +218,27 @@ test('Wave 0 contract: every inline HTML handler in hub/web/src resolves to an e
     [],
     `Missing critical window API exports: ${missingCritical.join(', ')}`,
   )
+
+  // Every shorthand identifier in controller.js Object.assign(window, {...}) must be declared above it
+  const ctrlSrc = fs.readFileSync(path.join(WEB_SRC, 'controller.js'), 'utf8')
+  const assignMatch = ctrlSrc.match(/Object\.assign\(window,\s*\{([\s\S]*?)\n  \}\);/)
+  assert.ok(assignMatch, 'controller.js must export APIs via Object.assign(window, {...})')
+  const ctrlPrefix = ctrlSrc.slice(0, assignMatch.index)
+  const undeclaredWindowShorthands = []
+  for (const line of assignMatch[1].split('\n')) {
+    const s = line.trim()
+    if (!s || s.startsWith('//') || s.includes(':')) continue
+    const id = s.replace(/,$/, '').trim()
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(id)) continue
+    if (!new RegExp(`\\b${id}\\b`).test(ctrlPrefix)) {
+      undeclaredWindowShorthands.push(id)
+    }
+  }
+  assert.deepEqual(
+    undeclaredWindowShorthands,
+    [],
+    `Undeclared shorthand identifiers in controller.js Object.assign(window): ${undeclaredWindowShorthands.join(', ')}`,
+  )
 })
 
 test('Wave 0 contract: package.json and deploy-vm.sh cover modular hub subdirectories', () => {
