@@ -1374,16 +1374,26 @@ export async function loadDiskSessionsFromDshHome(
       const customTitleForDir = readCustomTitleEntry(customTitles[sessEntry.name])
       const cachedKey = `${Math.round(fileStat.mtimeMs)}:${fileStat.size}:${customTitleForDir?.title || ''}:${customTitleForDir?.updatedAt || 0}`
       const cachedEntry = dshSessionParseCache.get(zstdPath)
-      if (cachedEntry && cachedEntry.cachedKey === cachedKey && cachedEntry.session) {
+      const cacheCoversRequested =
+        !cachedEntry ||
+        maxMessages <= (cachedEntry.cachedTailCap || 120) ||
+        (cachedEntry.totalTranscriptCount || 0) <= (cachedEntry.tailTranscript?.length || 0)
+      if (cachedEntry && cachedEntry.cachedKey === cachedKey && cachedEntry.session && cacheCoversRequested) {
+        // Refresh LRU order on cache hit
+        dshSessionParseCache.delete(zstdPath)
+        dshSessionParseCache.set(zstdPath, cachedEntry)
         if (archivedSet.has(cachedEntry.session.id)) continue
         const customEntry = readCustomTitleEntry(customTitles[cachedEntry.session.id])
         const customOverride =
           customEntry && (!cachedEntry.nativeTitleTime || customEntry.updatedAt === 0 || customEntry.updatedAt >= cachedEntry.nativeTitleTime)
             ? customEntry.title
             : ''
-        const fullTr = Array.isArray(cachedEntry.fullTranscript)
-          ? cachedEntry.fullTranscript
-          : cachedEntry.session.transcript || []
+        const tailTr = Array.isArray(cachedEntry.tailTranscript)
+          ? cachedEntry.tailTranscript
+          : Array.isArray(cachedEntry.fullTranscript)
+            ? cachedEntry.fullTranscript
+            : cachedEntry.session.transcript || []
+        const totalTrCount = Math.max(Number(cachedEntry.totalTranscriptCount) || 0, tailTr.length)
         let hasLockNow = false
         try {
           await stat(join(projPath, sessEntry.name, 'session.lock'))
@@ -1427,9 +1437,9 @@ export async function loadDiskSessionsFromDshHome(
                 ? '🔵 已出结论'
                 : '已完成',
           pendingApproval: pendingApprovalNow || null,
-          messageCount: fullTr.length,
-          totalTranscriptCount: fullTr.length,
-          transcript: fullTr.slice(-maxMessages),
+          messageCount: totalTrCount,
+          totalTranscriptCount: totalTrCount,
+          transcript: tailTr.slice(-maxMessages),
         })
         continue
       }
@@ -1461,7 +1471,7 @@ export async function loadDiskSessionsFromDshHome(
         const title = String(lastNativeTitleEvent?.data?.title || '').trim()
         const nativeTitleTime = Number(lastNativeTitleEvent?.time || 0)
 
-        // Map tool/result outputs by callId so tool/call records include real execution output
+        // Map tool/result outputs by callId so tool/call records include real execution output (capped to avoid pinning megabytes in RAM)
         const toolResultsByCallId = new Map()
         for (const e of lines) {
           if (e.type === 'tool/result') {
@@ -1474,7 +1484,7 @@ export async function loadDiskSessionsFromDshHome(
               .map(b => b.text)
               .join('\n')
               .trim()
-            if (outText) toolResultsByCallId.set(cid, outText)
+            if (outText) toolResultsByCallId.set(cid, outText.slice(0, 4000))
           }
         }
 
@@ -1677,14 +1687,22 @@ export async function loadDiskSessionsFromDshHome(
           totalTranscriptCount: transcript.length,
           transcript: transcript.slice(-maxMessages),
         }
+        const cachedTailCap = Math.max(120, maxMessages)
         dshSessionParseCache.set(zstdPath, {
           cachedKey,
           hasConcluded,
           nativeTitleTime,
           rawPendingInteraction,
-          fullTranscript: transcript,
+          cachedTailCap,
+          totalTranscriptCount: transcript.length,
+          tailTranscript: transcript.slice(-cachedTailCap),
           session: sessionObj,
         })
+        while (dshSessionParseCache.size > 40) {
+          const oldestKey = dshSessionParseCache.keys().next().value
+          if (!oldestKey) break
+          dshSessionParseCache.delete(oldestKey)
+        }
         results.push({ ...sessionObj })
       } catch {
         // ignore unreadable session file

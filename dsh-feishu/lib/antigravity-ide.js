@@ -2414,8 +2414,9 @@ export async function loadAntigravityIdeSessions({
       if (parsed) {
         parsed.pinned = effectivePinned
         sessionParseCache.set(item.convId, { cacheKey, session: parsed })
-        if (sessionParseCache.size > 120) {
+        while (sessionParseCache.size > 45) {
           const oldestKey = sessionParseCache.keys().next().value
+          if (!oldestKey) break
           sessionParseCache.delete(oldestKey)
         }
         if (!parsed.isSubagent) {

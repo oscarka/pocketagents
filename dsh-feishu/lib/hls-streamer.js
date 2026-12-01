@@ -13,12 +13,15 @@ export const DEFAULT_HLS_CACHE_MAX_BYTES = 512 * 1024 * 1024 // 512 MiB cap
 export const DEFAULT_HLS_CACHE_MAX_ENTRIES = 24
 const HLS_ENCODER_IDLE_STOP_MS = 25_000 // Stop background ffmpeg 25s after user stops watching
 const HLS_SWEEP_INTERVAL_MS = 10 * 60 * 1000 // Sweep stale cache directories every 10 minutes
+const HLS_COPY_MAX_FIRST_SEG_BYTES = 750 * 1024 // Fall back to 4s 720p when copy seg_00000 exceeds 750 KiB
+const HLS_COPY_MAX_ANY_SEG_BYTES = 1_100 * 1024 // Fall back to 4s 720p when any copy segment exceeds 1.1 MiB
 
 let defaultFfmpegChecked = false
 let defaultFfmpegAvailable = false
 const customExecFfmpegCache = new WeakMap()
 
 const hlsSessions = new Map() // sessionKey -> HlsSessionState
+const hlsCopyBypassSet = new Set() // `${realFile}:${size}:${mtime}` -> bypass copy mode due to oversized keyframe segments
 const durationCache = new Map() // `${realFile}:${size}:${mtime}` -> number
 const sweepSchedulers = new Set() // dshHome roots with active background sweep timer
 let pruneInFlight = false
@@ -586,14 +589,18 @@ async function ensureSegmentFileOnDisk(
 async function getOrCreateHlsSession(
   realFile,
   info,
-  { videoProbe = null, raw = false, dshHome = '', execImpl = execFileAsync } = {},
+  { videoProbe = null, raw = false, forcePv720 = false, dshHome = '', execImpl = execFileAsync } = {},
 ) {
   ensureHlsCleanupScheduler(dshHome)
   const durationSec = await probeVideoDurationSec(realFile, info, {
     hintDurationSec: Number(videoProbe?.durationSec) || 0,
     execImpl,
   })
-  const useCopy = shouldUseLosslessHlsCopy(info, videoProbe, durationSec, raw)
+  const fileKey = `${realFile}:${info.size}:${Math.round(info.mtimeMs)}`
+  const useCopy =
+    !forcePv720 &&
+    (raw || !hlsCopyBypassSet.has(fileKey)) &&
+    shouldUseLosslessHlsCopy(info, videoProbe, durationSec, raw)
   const mode = useCopy ? 'copy' : 'pv720'
   const hash = createHash('sha1')
     .update(`${realFile}:${info.size}:${Math.round(info.mtimeMs)}:${mode}:hlsv2-${HLS_SEG_SECONDS}s`)
@@ -651,7 +658,8 @@ export async function prepareWorkspaceHlsPlaylist(
     return { ok: false, status: 404, error: 'ffmpeg not available on host' }
   }
   const { realFile, info } = resolvedFile
-  const session = await getOrCreateHlsSession(realFile, info, {
+  const fileKey = `${realFile}:${info.size}:${Math.round(info.mtimeMs)}`
+  let session = await getOrCreateHlsSession(realFile, info, {
     videoProbe,
     raw,
     dshHome,
@@ -686,6 +694,44 @@ export async function prepareWorkspaceHlsPlaylist(
       session.segCount = exactVod.segCount
       session.exactPlaylistReady = true
       await writeFile(join(session.dirPath, 'vod.m3u8'), exactVod.m3u8, 'utf8').catch(() => {})
+
+      // If non-raw lossless copy produced huge GOP segments (e.g. 8.8s / 1.66 MB first chunk),
+      // slow cross-border uplinks stall 20-37s or hit 25s 504 timeouts. Automatically fall back
+      // to crisp 4s 720p segments (~350-450 KB each) for fast start & smooth playback!
+      if (!raw) {
+        let firstSegBytes = 0
+        let maxSegBytes = 0
+        for (let idx = 0; idx < exactVod.segCount; idx += 1) {
+          try {
+            const st = await stat(join(session.dirPath, segFileName(idx)))
+            if (idx === 0) firstSegBytes = st.size
+            if (st.size > maxSegBytes) maxSegBytes = st.size
+          } catch {}
+        }
+        if (firstSegBytes > HLS_COPY_MAX_FIRST_SEG_BYTES || maxSegBytes > HLS_COPY_MAX_ANY_SEG_BYTES) {
+          hlsCopyBypassSet.add(fileKey)
+          while (hlsCopyBypassSet.size > 200) {
+            const oldest = hlsCopyBypassSet.values().next().value
+            if (!oldest) break
+            hlsCopyBypassSet.delete(oldest)
+          }
+          stopSessionEncoder(session)
+          session = await getOrCreateHlsSession(realFile, info, {
+            videoProbe,
+            raw: false,
+            forcePv720: true,
+            dshHome,
+            execImpl,
+          })
+          if (prewarmFirstSegmentMs > 0) {
+            await ensureSegmentFileOnDisk(session, 0, {
+              timeoutMs: prewarmFirstSegmentMs,
+              spawnImpl,
+              platform,
+            }).catch(() => {})
+          }
+        }
+      }
     }
   } else if (prewarmFirstSegmentMs > 0) {
     // Pre-warm segment 0 (~150-350ms) so the player's very first .ts fetch hits warm disk in 0ms!
@@ -701,6 +747,7 @@ export async function prepareWorkspaceHlsPlaylist(
     status: 200,
     mime: 'application/vnd.apple.mpegurl; charset=utf-8',
     mode: session.mode,
+    sessionHash: session.hash,
     durationSec: session.durationSec,
     segCount: session.segCount,
     m3u8: session.m3u8,
@@ -752,6 +799,7 @@ export async function prepareWorkspaceHlsSegment(
     status: 200,
     mime: 'video/mp2t',
     variant: `hls-${session.mode}`,
+    sessionHash: session.hash,
     byteLength: ready.size,
     createBodyStream: () => createReadStream(ready.filePath),
   }
@@ -762,4 +810,5 @@ export function stopAllHlsEncoders() {
     stopSessionEncoder(s)
   }
   hlsSessions.clear()
+  hlsCopyBypassSet.clear()
 }

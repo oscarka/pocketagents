@@ -111,6 +111,155 @@ function redactOutboundBridgeState(state) {
   }
   return state
 }
+
+/**
+ * Compact outbound `bridgeState` before serializing a full heartbeat so slow/lossy uplinks
+ * never stall trying to upload multi-megabyte duplicate tool payloads (e.g. `tools` + `toolCalls`
+ * copied twice across dozens of idle sessions). Preserves full richness for active/hot sessions
+ * and keeps `messageCount`/`totalTranscriptCount` intact so Hub & mobile hydrate older turns on demand.
+ */
+export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.now()) {
+  if (!bridgeState || typeof bridgeState !== 'object') return bridgeState
+  const rawTasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+  const recentActiveCutoffMs = now - 60 * 60 * 1000
+
+  const tasks = rawTasks.map((task, taskIdx) => {
+    if (!task || typeof task !== 'object') return task
+    const isRunningOrApproval = task.status === 'running' || task.status === 'approval'
+    const taskRecentTs = Math.max(
+      Number(task.lastConclusionAt) || 0,
+      Number(task.updatedAt) || 0,
+      Number(task.lastActivity) || 0,
+    )
+    const isHotSession = isRunningOrApproval || taskIdx < 6 || taskRecentTs >= recentActiveCutoffMs
+    const maxMsgs = isHotSession ? 16 : 4
+    const rawTr = Array.isArray(task.transcript) ? task.transcript : []
+    const totalTranscriptCount = Math.max(
+      Number(task.totalTranscriptCount) || 0,
+      Number(task.messageCount) || 0,
+      rawTr.length,
+    )
+
+    let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
+    if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
+      const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
+      if (lastUser) {
+        slicedTr = [
+          {
+            role: 'user',
+            text: typeof lastUser.text === 'string' ? lastUser.text.slice(0, 600) : '',
+            ...(lastUser.time ? { time: lastUser.time } : {}),
+            ...(typeof lastUser.stepIndex === 'number' && Number.isFinite(lastUser.stepIndex)
+              ? { stepIndex: lastUser.stepIndex }
+              : {}),
+          },
+          ...slicedTr.slice(-Math.max(1, maxMsgs - 1)),
+        ]
+      }
+    }
+
+    const recentCutoff = Math.max(0, slicedTr.length - 4)
+    let lastAssistantIdx = -1
+    for (let i = slicedTr.length - 1; i >= 0; i -= 1) {
+      if (slicedTr[i]?.role === 'assistant') {
+        lastAssistantIdx = i
+        break
+      }
+    }
+
+    const compactTranscript = slicedTr.map((m, mIdx) => {
+      if (!m || typeof m !== 'object') return m
+      const { toolCalls: rawToolCalls, tools: rawToolsField, thinking: rawThinking, ...mRest } = m
+      const rawTools = Array.isArray(rawToolsField) && rawToolsField.length > 0
+        ? rawToolsField
+        : Array.isArray(rawToolCalls)
+          ? rawToolCalls
+          : []
+      if (m.role !== 'assistant') {
+        const maxUserText = isHotSession ? 12000 : 2400
+        const text = typeof mRest.text === 'string' && mRest.text.length > maxUserText
+          ? mRest.text.slice(0, maxUserText)
+          : mRest.text
+        return { ...mRest, text }
+      }
+      const isLatestAsst = mIdx === lastAssistantIdx
+      const isHotRecent = isHotSession && (mIdx >= recentCutoff || isLatestAsst)
+      const maxText = isLatestAsst && isHotSession
+        ? 48000
+        : isHotRecent
+          ? 8000
+          : isHotSession
+            ? 2400
+            : isLatestAsst
+              ? 2400
+              : 600
+      const maxThink = isLatestAsst && isHotSession
+        ? 4000
+        : isHotRecent
+          ? 500
+          : 0
+      const maxTools = isLatestAsst && isHotSession
+        ? 16
+        : isHotRecent
+          ? 8
+          : isHotSession
+            ? 4
+            : isLatestAsst
+              ? 2
+              : 0
+      const maxCmd = isLatestAsst && isHotSession ? 500 : isHotRecent ? 160 : 100
+      const text = typeof mRest.text === 'string' && mRest.text.length > maxText
+        ? mRest.text.slice(0, maxText)
+        : mRest.text
+      const thinking = maxThink === 0
+        ? ''
+        : typeof rawThinking === 'string' && rawThinking.length > maxThink
+          ? `${rawThinking.slice(0, maxThink)}\n...(历史思考已折叠)...`
+          : (rawThinking || '')
+      const tools = rawTools.slice(0, maxTools).map(tl =>
+        typeof tl === 'string'
+          ? { name: tl, id: '', summary: '', commandLine: '' }
+          : {
+            name: tl?.name || 'tool',
+            ...(tl?.id ? { id: tl.id } : {}),
+            ...(tl?.summary ? { summary: String(tl.summary).slice(0, 160) } : {}),
+            ...(tl?.commandLine ? { commandLine: String(tl.commandLine).slice(0, maxCmd) } : {}),
+            ...(tl?.status ? { status: tl.status } : {}),
+          },
+      )
+      return {
+        ...mRest,
+        text,
+        ...(thinking ? { thinking } : {}),
+        tools,
+      }
+    })
+
+    const changedFiles = Array.isArray(task.changedFiles)
+      ? (isHotSession ? task.changedFiles.slice(-20) : task.changedFiles.slice(-8))
+      : task.changedFiles
+    const artifacts = Array.isArray(task.artifacts)
+      ? (isHotSession ? task.artifacts.slice(0, 12) : task.artifacts.slice(0, 6))
+      : task.artifacts
+
+    return {
+      ...task,
+      ...(typeof task.lastOutput === 'string' && task.lastOutput.length > (isHotSession ? 1600 : 400)
+        ? { lastOutput: task.lastOutput.slice(0, isHotSession ? 1600 : 400) }
+        : {}),
+      changedFiles,
+      artifacts,
+      messageCount: totalTranscriptCount,
+      totalTranscriptCount,
+      transcript: compactTranscript,
+    }
+  })
+
+  return {
+    ...bridgeState,
+    tasks,
+  }
+}
 import {
   clearCustomSessionTitle,
   collectHostSystemTelemetry,
@@ -294,9 +443,14 @@ export class HubAgent {
     this.cachedAdaptersHealth = []
     this.lastAdaptersHealthAt = 0
     this.executedIds = new Set()
+    this.pendingCommandAcks = new Set()
+    this.lastHeartbeatFailed = false
     this.handledFsReqIds = new Set()
     this.abortedFsReqIds = new Set()
     this.inflightFsUploads = new Map()
+    this.maxConcurrentFsUploads = 2
+    this.activeFsUploadSlots = 0
+    this.fsUploadSlotWaiters = []
     this.webrtcServer = null
     this.prewarmedArtifactMtimes = new Map()
     this.identity = null
@@ -477,6 +631,13 @@ export class HubAgent {
       } catch { }
     }
     this.inflightFsUploads.clear()
+    while (this.fsUploadSlotWaiters.length > 0) {
+      const waiter = this.fsUploadSlotWaiters.shift()
+      try {
+        waiter?.resolve?.(false)
+      } catch { }
+    }
+    this.activeFsUploadSlots = 0
     if (this.followUpTimer) {
       clearTimeout(this.followUpTimer)
       this.followUpTimer = null
@@ -1116,6 +1277,44 @@ export class HubAgent {
         inflight.nodeStream?.destroy?.()
       } catch { }
     }
+    for (let i = this.fsUploadSlotWaiters.length - 1; i >= 0; i -= 1) {
+      if (this.fsUploadSlotWaiters[i]?.reqId === cleanId) {
+        const [waiter] = this.fsUploadSlotWaiters.splice(i, 1)
+        try {
+          waiter?.resolve?.(false)
+        } catch { }
+      }
+    }
+  }
+
+  async acquireFsUploadSlot(reqId) {
+    if (this.disposed || this.abortedFsReqIds.has(reqId)) return false
+    const limit = Math.max(1, Number(this.maxConcurrentFsUploads) || 2)
+    if (this.activeFsUploadSlots < limit) {
+      this.activeFsUploadSlots += 1
+      return true
+    }
+    return new Promise(resolve => {
+      this.fsUploadSlotWaiters.push({ reqId, resolve })
+    })
+  }
+
+  releaseFsUploadSlot() {
+    while (this.fsUploadSlotWaiters.length > 0) {
+      const next = this.fsUploadSlotWaiters.shift()
+      if (!next) continue
+      if (this.disposed || this.abortedFsReqIds.has(next.reqId)) {
+        try {
+          next.resolve(false)
+        } catch { }
+        continue
+      }
+      try {
+        next.resolve(true)
+      } catch { }
+      return
+    }
+    this.activeFsUploadSlots = Math.max(0, this.activeFsUploadSlots - 1)
   }
 
   async handleFastFsRequest(fsReq = {}) {
@@ -1258,6 +1457,11 @@ export class HubAgent {
         'utf8',
       ).toString('base64url')
       if (typeof createBodyStream === 'function' && Number(metaRest.byteLength) > 0) {
+        const acquired = await this.acquireFsUploadSlot(reqId)
+        if (!acquired || this.disposed || this.abortedFsReqIds.has(reqId)) {
+          if (acquired) this.releaseFsUploadSlot()
+          return
+        }
         const nodeStream = createBodyStream()
         const abortController = new AbortController()
         this.inflightFsUploads.set(reqId, { abortController, nodeStream })
@@ -1277,6 +1481,7 @@ export class HubAgent {
           nodeStream.destroy?.()
         } finally {
           this.inflightFsUploads.delete(reqId)
+          this.releaseFsUploadSlot()
         }
         return
       }
@@ -1678,17 +1883,21 @@ export class HubAgent {
           execImpl: this.execImpl,
         })
       } catch { }
-      redactOutboundBridgeState(bridgeState)
-      const bridgeStateSig = this.computeBridgeStateSig(bridgeState)
+      const outboundBridgeState = compactOutboundBridgeStateForHeartbeat(
+        redactOutboundBridgeState(bridgeState),
+        capturedAt,
+      )
+      const bridgeStateSig = this.computeBridgeStateSig(outboundBridgeState)
       const isLiteHeartbeat = Boolean(
         this.lastAckedBridgeStateSig
         && this.lastAckedBridgeStateSig === bridgeStateSig
         && capturedAt - this.lastFullHeartbeatAt < 60_000,
       )
       resultsToSend = this.pendingResults.splice(0)
+      const acksToSend = [...this.pendingCommandAcks]
       const prewarmedFiles = isLiteHeartbeat
         ? []
-        : await this.collectPrewarmedWalkthroughs(bridgeState.tasks)
+        : await this.collectPrewarmedWalkthroughs(outboundBridgeState.tasks)
       const hbPayload = isLiteHeartbeat
         ? {
           hostId: this.config.hostId,
@@ -1697,13 +1906,16 @@ export class HubAgent {
           arch: process.arch,
           identity,
           syncMeta,
+          supportsCommandAck: true,
+          ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
+          ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
           liteHeartbeat: true,
           bridgeStateSig,
-          expectedTaskCount: bridgeState.taskCount,
-          liveApprovalCodes: (bridgeState.approvals || [])
+          expectedTaskCount: outboundBridgeState.taskCount,
+          liveApprovalCodes: (outboundBridgeState.approvals || [])
             .map(a => String(a?.code || '').trim().toUpperCase())
             .filter(Boolean),
-          systemTelemetry: bridgeState.systemTelemetry,
+          systemTelemetry: outboundBridgeState.systemTelemetry,
           commandResults: resultsToSend,
         }
         : {
@@ -1713,8 +1925,11 @@ export class HubAgent {
           arch: process.arch,
           identity,
           syncMeta,
+          supportsCommandAck: true,
+          ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
+          ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
           dshStats,
-          bridgeState,
+          bridgeState: outboundBridgeState,
           bridgeStateSig,
           commandResults: resultsToSend,
           pushSubscriptionsBackup: this.cachedPushSubscriptions,
@@ -1726,9 +1941,12 @@ export class HubAgent {
       const reqHeaders = shouldGzip ? this.headers({ 'content-encoding': 'gzip' }) : this.headers()
       const hbReqStart = Date.now()
       const hbAbort = new AbortController()
+      const effectiveTimeoutMs = isLiteHeartbeat
+        ? this.heartbeatTimeoutMs
+        : (this.heartbeatTimeoutMs >= 10_000 ? Math.max(this.heartbeatTimeoutMs, 22_000) : this.heartbeatTimeoutMs)
       const hbTimeout = setTimeout(() => {
-        hbAbort.abort(new Error(`heartbeat timeout after ${this.heartbeatTimeoutMs}ms`))
-      }, this.heartbeatTimeoutMs)
+        hbAbort.abort(new Error(`heartbeat timeout after ${effectiveTimeoutMs}ms`))
+      }, effectiveTimeoutMs)
       hbTimeout.unref?.()
       let data
       try {
@@ -1740,12 +1958,17 @@ export class HubAgent {
         })
         if (!response.ok) {
           if (resultsToSend.length > 0) this.pendingResults.unshift(...resultsToSend)
+          this.lastHeartbeatFailed = true
           resultsCommitted = true
           return
         }
         this.lastHeartbeatRttMs = Math.max(1, Date.now() - hbReqStart)
         data = await response.json()
         resultsCommitted = true
+        this.lastHeartbeatFailed = false
+        for (const ackId of acksToSend) {
+          this.pendingCommandAcks.delete(ackId)
+        }
       } finally {
         clearTimeout(hbTimeout)
       }
@@ -1777,7 +2000,16 @@ export class HubAgent {
       await this.reconcileFeishuActiveState(data.shouldConnectFeishu !== false, data.activeHostId)
       if (Array.isArray(data.commands) && data.commands.length > 0) {
         let hasFastReadCmd = false
+        const receivedCmdIds = []
         for (const cmd of data.commands) {
+          if (cmd?.id) {
+            this.pendingCommandAcks.add(cmd.id)
+            receivedCmdIds.push(cmd.id)
+            if (this.pendingCommandAcks.size > 500) {
+              const oldest = this.pendingCommandAcks.values().next().value
+              this.pendingCommandAcks.delete(oldest)
+            }
+          }
           if (cmd?.id && this.executedIds.has(cmd.id)) continue
           if (cmd?.id) {
             this.executedIds.add(cmd.id)
@@ -1807,8 +2039,10 @@ export class HubAgent {
         }
         // In live daemon mode, immediately flush read_file / list_files results back to Hub
         // without waiting for a second full disk & RPC scan tick (~500ms saved).
+        // Always set `skipCommandPull: true` so this fast flush NEVER pulls and discards newly queued commands!
         if (this.timer && hasFastReadCmd && this.pendingResults.length > 0) {
           const fastResults = this.pendingResults.splice(0)
+          const fastAcks = [...new Set([...receivedCmdIds, ...fastResults.map(r => r?.id).filter(Boolean)])]
           const fastAbort = new AbortController()
           const fastTimeoutMs = Math.min(this.heartbeatTimeoutMs, 8_000)
           const fastTimeout = setTimeout(() => {
@@ -1825,6 +2059,9 @@ export class HubAgent {
                 platform: process.platform,
                 arch: process.arch,
                 identity,
+                supportsCommandAck: true,
+                skipCommandPull: true,
+                ackedCommandIds: fastAcks,
                 commandResults: fastResults,
               }),
               signal: fastAbort.signal,
@@ -1832,6 +2069,7 @@ export class HubAgent {
             if (!fastRes.ok) {
               this.pendingResults.unshift(...fastResults)
             } else {
+              for (const aid of fastAcks) this.pendingCommandAcks.delete(aid)
               executedAny = false
             }
           } catch {
@@ -1845,6 +2083,7 @@ export class HubAgent {
       if (!resultsCommitted && resultsToSend.length > 0) {
         this.pendingResults.unshift(...resultsToSend)
       }
+      this.lastHeartbeatFailed = true
       this.logger?.warn?.(`dsh-feishu: hub heartbeat error: ${safeError(error)}`)
     } finally {
       this.polling = false

@@ -1313,7 +1313,7 @@ export function initHubController() {
         const remainingOpt = [];
         const renderedOptItems = [];
         for (const opt of optimisticList) {
-          if (!opt || nowMs - opt.time >= 60000) {
+          if (!opt || nowMs - opt.time >= 180000) {
             optMapDirty = true;
             continue;
           }
@@ -4920,8 +4920,8 @@ export function initHubController() {
 
     if (cmdId) {
       (async () => {
-        for (let i = 0; i < 16; i++) {
-          await new Promise(r => setTimeout(r, 350));
+        for (let i = 0; i < 32; i++) {
+          await new Promise(r => setTimeout(r, i < 12 ? 350 : 1500));
           try {
             const res = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
             const data = await res.json();

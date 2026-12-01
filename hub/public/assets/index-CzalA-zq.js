@@ -22891,7 +22891,7 @@ function initHubController() {
 				const remainingOpt = [];
 				const renderedOptItems = [];
 				for (const opt of optimisticList) {
-					if (!opt || nowMs - opt.time >= 6e4) {
+					if (!opt || nowMs - opt.time >= 18e4) {
 						optMapDirty = true;
 						continue;
 					}
@@ -25628,8 +25628,8 @@ function initHubController() {
 		}
 		scheduleFallbackStateSync();
 		if (cmdId) (async () => {
-			for (let i = 0; i < 16; i++) {
-				await new Promise((r) => setTimeout(r, 350));
+			for (let i = 0; i < 32; i++) {
+				await new Promise((r) => setTimeout(r, i < 12 ? 350 : 1500));
 				try {
 					const data = await (await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`)).json();
 					if (data?.ready || data?.command?.status === "completed") {

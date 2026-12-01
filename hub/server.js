@@ -34,6 +34,7 @@ import {
 
 const gzipAsync = promisify(gzip)
 const HUB_MEDIA_CACHE_MAX_ITEM_BYTES = 1.5 * 1024 * 1024
+const HUB_HLS_CACHE_MAX_ITEM_BYTES = 3.5 * 1024 * 1024
 
 function normalizeFsSecurityPath(raw = '') {
   let s = String(raw ?? '').trim().replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '')
@@ -1449,6 +1450,7 @@ export function createHubServer({
             ...(cwd ? { cwd } : {}),
             ...(agentId ? { agentId } : {}),
             ...(raw ? { raw: '1' } : {}),
+            ...(out.meta.sessionHash ? { v: String(out.meta.sessionHash) } : {}),
             ...(effectiveMt ? { mt: effectiveMt } : tokenParam ? { token: tokenParam } : {}),
           }).toString()
           const rewrittenM3u8 = String(out.meta.m3u8).replace(
@@ -1464,6 +1466,33 @@ export function createHubServer({
               ...(out.meta.mode ? { 'x-dsh-hls-mode': String(out.meta.mode) } : {}),
             },
             body: rewrittenM3u8,
+          }
+        }
+
+        const hlsSessionHash = String(urlObj.searchParams.get('v') ?? '').trim()
+        const bypassHlsCache = Boolean(urlObj.searchParams.get('_r') || urlObj.searchParams.get('_rt'))
+        const hlsCacheKey = hub.buildHlsSegmentCacheKey(hostId, {
+          sessionHash: hlsSessionHash,
+          cwd,
+          path: reqPath,
+          raw,
+          segment: hlsItem,
+        })
+        if (hlsCacheKey && !bypassHlsCache) {
+          const cachedSeg = hub.getHlsSegmentCache(hlsCacheKey)
+          if (cachedSeg) {
+            return {
+              status: 200,
+              headers: {
+                'content-type': 'video/mp2t',
+                'content-length': String(cachedSeg.buffer.length),
+                'cache-control': 'private, max-age=3600',
+                'x-accel-buffering': 'no',
+                'x-dsh-hub-cache': '1',
+                ...(cachedSeg.variant ? { 'x-dsh-media-variant': String(cachedSeg.variant) } : {}),
+              },
+              buffer: cachedSeg.buffer,
+            }
           }
         }
 
@@ -1487,6 +1516,15 @@ export function createHubServer({
             json: out.meta || { ok: false, error: 'HLS segment failed' },
           }
         }
+        const effectiveHlsCacheKey =
+          hlsCacheKey ||
+          hub.buildHlsSegmentCacheKey(hostId, {
+            sessionHash: String(out.meta?.sessionHash || ''),
+            cwd,
+            path: reqPath,
+            raw,
+            segment: hlsItem,
+          })
         const segHeaders = {
           'content-type': 'video/mp2t',
           'cache-control': 'private, max-age=3600',
@@ -1495,6 +1533,11 @@ export function createHubServer({
         }
         if (out.stream) {
           const declaredByteLen = Number(out.meta?.byteLength)
+          const canTeeCacheHls =
+            Boolean(effectiveHlsCacheKey) &&
+            Number.isFinite(declaredByteLen) &&
+            declaredByteLen > 0 &&
+            declaredByteLen <= HUB_HLS_CACHE_MAX_ITEM_BYTES
           return {
             status: 200,
             headers: {
@@ -1505,9 +1548,27 @@ export function createHubServer({
             },
             stream: out.stream,
             onStreamDone: out.onStreamDone,
+            ...(canTeeCacheHls
+              ? {
+                expectedBytes: declaredByteLen,
+                cacheMaxBytes: HUB_HLS_CACHE_MAX_ITEM_BYTES,
+                onCompleteBuffer: fullBuf => {
+                  hub.storeHlsSegmentCache(effectiveHlsCacheKey, {
+                    buffer: fullBuf,
+                    variant: out.meta?.variant || '',
+                  })
+                },
+              }
+              : {}),
           }
         }
         const buf = out.buffer ?? Buffer.alloc(0)
+        if (effectiveHlsCacheKey && buf.length > 0 && buf.length <= HUB_HLS_CACHE_MAX_ITEM_BYTES) {
+          hub.storeHlsSegmentCache(effectiveHlsCacheKey, {
+            buffer: buf,
+            variant: out.meta?.variant || '',
+          })
+        }
         return {
           status: 200,
           headers: {
@@ -2495,9 +2556,15 @@ export function createHubServer({
           }
           safeWrite('retry: 1000\n\n')
           const sendHostWake = (targetHostId = '') => {
+            const nowMs = Date.now()
             const hostsLite = [...hub.hosts.values()]
               .filter(h => !targetHostId || h.hostId === targetHostId)
-              .map(h => ({ hostId: h.hostId, pendingCommandsCount: (h.commands || []).length }))
+              .map(h => ({
+                hostId: h.hostId,
+                pendingCommandsCount: (h.commands || []).filter(
+                  c => !c?.deliveredAt || nowMs - c.deliveredAt >= 6_000,
+                ).length,
+              }))
             safeWrite(`event: state\ndata: ${JSON.stringify({ ok: true, mode: 'host', hosts: hostsLite })}\n\n`)
           }
           sendHostWake(watchHostId)
@@ -2833,7 +2900,7 @@ export function createHubServer({
           if (typeof result.onCompleteBuffer === 'function') {
             const cacheTee = createImageCacheTransform(
               Number(result.expectedBytes) || 0,
-              HUB_MEDIA_CACHE_MAX_ITEM_BYTES,
+              Number(result.cacheMaxBytes) || HUB_MEDIA_CACHE_MAX_ITEM_BYTES,
               result.onCompleteBuffer,
             )
             await pipeline(result.stream, cacheTee, res)
@@ -3019,7 +3086,7 @@ export function createHubServer({
           if (
             typeof out.onCompleteBuffer === 'function' &&
             out.buffer.length > 0 &&
-            out.buffer.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES &&
+            out.buffer.length <= (Number(out.cacheMaxBytes) || HUB_MEDIA_CACHE_MAX_ITEM_BYTES) &&
             (!out.expectedBytes || out.buffer.length === out.expectedBytes)
           ) {
             try {

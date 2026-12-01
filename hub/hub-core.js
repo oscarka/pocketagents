@@ -90,6 +90,10 @@ export class HubCore {
     this.mediaStreamCacheBytes = 0
     this.mediaStreamCacheMaxBytes = 24 * 1024 * 1024
     this.mediaStreamCacheMaxEntries = 60
+    this.hlsSegmentCache = new Map()
+    this.hlsSegmentCacheBytes = 0
+    this.hlsSegmentCacheMaxBytes = 32 * 1024 * 1024
+    this.hlsSegmentCacheMaxEntries = 120
     this.lastHostLivenessSig = new Map()
     this.stateSeq = 1
     this._persistInFlight = null
@@ -999,7 +1003,7 @@ export class HubCore {
     const tasks = Array.isArray(record.bridgeState?.tasks) ? record.bridgeState.tasks : []
     const kept = []
     for (const ic of record.inflightCommands) {
-      if (!ic || now - (ic.pulledAt || ic.createdAt || 0) > 25_000) continue
+      if (!ic || now - (ic.pulledAt || ic.createdAt || 0) > 90_000) continue
       const task = tasks.find(t => t && t.id === ic.agentId)
       const tr = Array.isArray(task?.transcript) ? task.transcript : []
       const icText = String(ic.text || '').trim()
@@ -1815,7 +1819,7 @@ export class HubCore {
         lastFsListing: lite ? null : (host.lastFsListing ?? null),
         lastFilePreview: lite ? null : sanitizedPreview,
         lastShareResult: lite ? null : (host.lastShareResult ?? null),
-        pendingCommandsCount: activeCommands.length,
+        pendingCommandsCount: activeCommands.filter(c => !c?.deliveredAt || now - c.deliveredAt >= 6_000).length,
         pendingCommands: activeCommands.map(c => ({
           id: c.id,
           type: c.type,
@@ -1824,6 +1828,7 @@ export class HubCore {
           createdAt: c.createdAt || now,
           expiresAt: c.expiresAt || 0,
           queued: Boolean(c.queued),
+          ...(c.deliveredAt ? { delivering: true } : {}),
         })),
         inflightCommands: this.pruneInflightCommands(host, now).map(ic => ({
           id: ic.id,
@@ -2721,9 +2726,20 @@ export class HubCore {
       }
     }
 
+    const ackedIdSet = new Set()
+    if (Array.isArray(payload.ackedCommandIds)) {
+      for (const aid of payload.ackedCommandIds) {
+        const cleanAck = String(aid || '').trim()
+        if (cleanAck) ackedIdSet.add(cleanAck)
+      }
+    }
     if (Array.isArray(payload.commandResults) && payload.commandResults.length > 0) {
       for (const res of payload.commandResults) {
-        this.totalCommandsExecuted += 1
+        if (res?.id) ackedIdSet.add(String(res.id).trim())
+        const alreadyRecorded = Boolean(res?.id && this.commandResultsById.has(res.id))
+        if (!alreadyRecorded) {
+          this.totalCommandsExecuted += 1
+        }
         this.onCommandResult(hostId, res)
         const lightResForById =
           res && (res.dataBase64 || (typeof res.content === 'string' && res.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS))
@@ -2733,7 +2749,14 @@ export class HubCore {
           lightResForById && Array.isArray(lightResForById.transcript)
             ? (({ transcript, ...rest }) => ({ ...rest, transcriptCount: transcript.length }))(lightResForById)
             : lightResForById
-        record.recentResults.push(lightResForState)
+        const existingIdx = res?.id
+          ? record.recentResults.findIndex(item => item && item.id === res.id)
+          : -1
+        if (existingIdx >= 0) {
+          record.recentResults[existingIdx] = lightResForState
+        } else {
+          record.recentResults.push(lightResForState)
+        }
         if (res?.id) {
           this.commandResultsById.set(res.id, { hostId, ...lightResForById })
           if (this.commandResultsById.size > 300) {
@@ -2745,6 +2768,12 @@ export class HubCore {
       if (record.recentResults.length > 25) {
         record.recentResults.splice(0, record.recentResults.length - 25)
       }
+    }
+    let ackedAnyCommand = false
+    if (ackedIdSet.size > 0 && Array.isArray(record.commands) && record.commands.length > 0) {
+      const beforeLen = record.commands.length
+      record.commands = record.commands.filter(c => !(c?.id && ackedIdSet.has(c.id)))
+      ackedAnyCommand = record.commands.length !== beforeLen
     }
 
     let urgentStateTransition = false
@@ -2788,8 +2817,12 @@ export class HubCore {
       }
     }
 
+    const skipCommandPull = Boolean(payload.skipCommandPull)
+    const supportsCommandAck = Boolean(payload.supportsCommandAck)
+    const afterHeartbeatError = Boolean(payload.afterHeartbeatError)
     const hasCommandActivity = (Array.isArray(payload.commandResults) && payload.commandResults.length > 0)
-      || record.commands.length > 0
+      || ackedAnyCommand
+      || (!skipCommandPull && record.commands.length > 0)
     this.pruneExpiredCommands(record, now)
     if (Array.isArray(payload.commandResults) && payload.commandResults.length > 0 && Array.isArray(record.inflightCommands)) {
       const failedIds = new Set(
@@ -2800,31 +2833,55 @@ export class HubCore {
       }
     }
     this.pruneInflightCommands(record, now)
-    const commands = isStaleSnapshot ? [] : record.commands.splice(0)
-    const fsRequests = isStaleSnapshot ? [] : this.drainPendingFsRequests(hostId)
+    let commands = []
+    if (!isStaleSnapshot && !skipCommandPull) {
+      if (supportsCommandAck) {
+        const curBootId = String(incomingSync?.bootId || '')
+        for (const cmd of record.commands) {
+          if (!cmd) continue
+          const neverDelivered = !cmd.deliveredAt
+          const bootChanged = Boolean(curBootId && cmd.deliveredBootId && cmd.deliveredBootId !== curBootId)
+          const deliveryStale = Boolean(cmd.deliveredAt && now - cmd.deliveredAt >= 6_000)
+          if (neverDelivered || afterHeartbeatError || bootChanged || deliveryStale) {
+            cmd.deliveredAt = now
+            cmd.deliveredBootId = curBootId
+            cmd.deliveryCount = (Number(cmd.deliveryCount) || 0) + 1
+            commands.push(cmd)
+          }
+        }
+      } else {
+        commands = record.commands.splice(0)
+      }
+    }
+    const fsRequests = (isStaleSnapshot || skipCommandPull) ? [] : this.drainPendingFsRequests(hostId)
     for (const cmd of commands) {
       if ((cmd?.type === 'prompt' || cmd?.type === 'steer') && cmd.agentId) {
-        const curTask = (record.bridgeState?.tasks || []).find(t => t && t.id === cmd.agentId)
-        const curTr = Array.isArray(curTask?.transcript) ? curTask.transcript : []
-        const cmdText = String(cmd.text || cmd.prompt || '').trim()
-        const baselineSameCount = curTr.filter(m => {
-          const mText = String(m?.text || '').trim()
-          return m && m.role === 'user' && cmdText && (mText === cmdText || mText.startsWith(`${cmdText}\n`))
-        }).length
-        const baselineTotalCount = Math.max(Number(curTask?.messageCount) || 0, curTr.length)
         record.inflightCommands = record.inflightCommands ?? []
-        record.inflightCommands.push({
-          id: cmd.id,
-          type: cmd.type,
-          agentId: cmd.agentId,
-          text: cmdText,
-          createdAt: cmd.createdAt || now,
-          pulledAt: now,
-          baselineSameCount,
-          baselineTotalCount,
-        })
-        if (record.inflightCommands.length > 15) {
-          record.inflightCommands.splice(0, record.inflightCommands.length - 15)
+        const existingInflight = cmd.id ? record.inflightCommands.find(ic => ic && ic.id === cmd.id) : null
+        if (existingInflight) {
+          existingInflight.pulledAt = now
+        } else {
+          const curTask = (record.bridgeState?.tasks || []).find(t => t && t.id === cmd.agentId)
+          const curTr = Array.isArray(curTask?.transcript) ? curTask.transcript : []
+          const cmdText = String(cmd.text || cmd.prompt || '').trim()
+          const baselineSameCount = curTr.filter(m => {
+            const mText = String(m?.text || '').trim()
+            return m && m.role === 'user' && cmdText && (mText === cmdText || mText.startsWith(`${cmdText}\n`))
+          }).length
+          const baselineTotalCount = Math.max(Number(curTask?.messageCount) || 0, curTr.length)
+          record.inflightCommands.push({
+            id: cmd.id,
+            type: cmd.type,
+            agentId: cmd.agentId,
+            text: cmdText,
+            createdAt: cmd.createdAt || now,
+            pulledAt: now,
+            baselineSameCount,
+            baselineTotalCount,
+          })
+          if (record.inflightCommands.length > 15) {
+            record.inflightCommands.splice(0, record.inflightCommands.length - 15)
+          }
         }
       }
       if (cmd?.type === 'approve' || cmd?.type === 'deny' || cmd?.type === 'approval') {
@@ -4106,6 +4163,65 @@ export class HubCore {
     }
     this.mediaStreamCache.delete(cleanKey)
     this.mediaStreamCache.set(cleanKey, hit)
+    return hit
+  }
+
+  buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, segment = '' } = {}) {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanSeg = String(segment ?? '').trim()
+    const cleanHash = String(sessionHash ?? '').trim()
+    const cleanPath = String(path ?? '').trim()
+    if (!cleanHost || !cleanSeg) return ''
+    if (cleanHash) {
+      return `${cleanHost}::h:${cleanHash}::${cleanSeg}`
+    }
+    if (!cleanPath) return ''
+    const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
+    return `${cleanHost}::${cleanCwd}::${cleanPath}::${raw ? 'raw' : 'std'}::${cleanSeg}`
+  }
+
+  storeHlsSegmentCache(key, entry, ttlMs = 10 * 60_000) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey || !entry || !Buffer.isBuffer(entry.buffer)) return
+    const byteLen = entry.buffer.length
+    if (byteLen === 0 || byteLen > 3.5 * 1024 * 1024) return
+    const existing = this.hlsSegmentCache.get(cleanKey)
+    if (existing) {
+      this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - existing.buffer.length)
+      this.hlsSegmentCache.delete(cleanKey)
+    }
+    this.hlsSegmentCache.set(cleanKey, {
+      buffer: entry.buffer,
+      variant: String(entry.variant || ''),
+      expiresAt: this.now() + ttlMs,
+    })
+    this.hlsSegmentCacheBytes += byteLen
+    while (
+      this.hlsSegmentCache.size > this.hlsSegmentCacheMaxEntries ||
+      this.hlsSegmentCacheBytes > this.hlsSegmentCacheMaxBytes
+    ) {
+      const oldestKey = this.hlsSegmentCache.keys().next().value
+      if (!oldestKey) break
+      const oldest = this.hlsSegmentCache.get(oldestKey)
+      this.hlsSegmentCache.delete(oldestKey)
+      if (oldest) {
+        this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - oldest.buffer.length)
+      }
+    }
+  }
+
+  getHlsSegmentCache(key) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey) return null
+    const hit = this.hlsSegmentCache.get(cleanKey)
+    if (!hit) return null
+    if (this.now() > hit.expiresAt) {
+      this.hlsSegmentCache.delete(cleanKey)
+      this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - hit.buffer.length)
+      return null
+    }
+    this.hlsSegmentCache.delete(cleanKey)
+    this.hlsSegmentCache.set(cleanKey, hit)
     return hit
   }
 
