@@ -28,7 +28,7 @@ for arg in "$@"; do
   esac
 done
 
-if [[ -z "${VM_INSTANCE}" && -z "${SSH_TARGET}" ]]; then
+if [[ "${DRY_RUN}" != "1" && -z "${VM_INSTANCE}" && -z "${SSH_TARGET}" ]]; then
   echo "请配置目标服务器：在 .deploy.env 或环境变量中设置 VM_INSTANCE (GCE) 或 SSH_TARGET=user@ip (通用 VPS)"
   exit 1
 fi
@@ -54,9 +54,16 @@ TMP_TAR="$(mktemp /tmp/dsh-hub-deploy-XXXXXX.tar.gz)"
 REMOTE_TAR="/tmp/dsh-hub-deploy-$(openssl rand -hex 8 2>/dev/null || date +%s)-$$.tar.gz"
 trap 'rm -f "${TMP_TAR}"' EXIT
 
+TAR_HUB_DIRS=()
+for sub in hub/shared hub/core hub/voice; do
+  if [[ -d "${sub}" ]]; then
+    TAR_HUB_DIRS+=("${sub}")
+  fi
+done
+
 COPYFILE_DISABLE=1 tar --no-xattrs --exclude='.DS_Store' -czf "${TMP_TAR}" \
   package.json icon.svg connect-host.sh \
-  hub/*.js hub/*.html hub/public
+  hub/*.js hub/*.html hub/public ${TAR_HUB_DIRS[@]+"${TAR_HUB_DIRS[@]}"}
 
 REMOTE_CMD="sudo mkdir -p '${REMOTE_DIR}' && \
 { sudo find '${REMOTE_DIR}/hub/public/assets' -type f -mtime +7 -delete 2>/dev/null || true; } && \
@@ -70,6 +77,16 @@ curl -fsS http://127.0.0.1:8080/api/health"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
   echo "[DRY RUN] Tarball ready: ${TMP_TAR} ($(du -h "${TMP_TAR}" | cut -f1))"
+  VERIFY_DIR="$(mktemp -d /tmp/dsh-hub-dryrun-XXXXXX)"
+  trap 'rm -rf "${TMP_TAR}" "${VERIFY_DIR}"' EXIT
+  tar -xzf "${TMP_TAR}" -C "${VERIFY_DIR}"
+  NODE_USE_SYSTEM_CA=0 node --check "${VERIFY_DIR}/hub/server.js"
+  NODE_USE_SYSTEM_CA=0 node --input-type=module -e "
+    await import('${VERIFY_DIR}/hub/hub-core.js');
+    await import('${VERIFY_DIR}/hub/voice-copilot.js');
+    console.log('[DRY RUN] Extracted tarball ESM graph verified OK');
+  "
+  echo "[DRY RUN] Included hub subdirs: ${TAR_HUB_DIRS[*]:-(none yet)}"
   echo "[DRY RUN] Target: ${VM_INSTANCE:-${SSH_TARGET}} (${VM_ZONE}) -> ${REMOTE_DIR} (${PUBLIC_URL})"
   exit 0
 fi

@@ -1454,6 +1454,7 @@ const EXACT_ZH_TO_EN = {
   '本地口令': 'Local Commands',
   '手机自带': 'Device Built-in',
   '未开启云端实时流式：听写目前是手机自带': 'Cloud live streaming off: STT is using Device Built-in',
+  '⚠️ 未开启云端实时流式：听写目前是手机自带': '⚠️ Cloud live streaming off: STT is using Device Built-in',
   '去配置实时听写 ›': 'Set Up Live STT ›',
   '不支持云端流式连续对话': 'Cloud streaming hands-free mode unavailable',
   '去换快模型 ›': 'Switch to Faster Model ›',
