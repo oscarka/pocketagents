@@ -122,6 +122,17 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
   if (!bridgeState || typeof bridgeState !== 'object') return bridgeState
   const rawTasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
   const recentActiveCutoffMs = now - 60 * 60 * 1000
+  const topRecentTaskIds = new Set(
+    rawTasks
+      .map(t => ({
+        id: t?.id,
+        ts: Math.max(Number(t?.lastConclusionAt) || 0, Number(t?.updatedAt) || 0, Number(t?.lastActivity) || 0),
+      }))
+      .filter(x => x.id)
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, 8)
+      .map(x => x.id),
+  )
 
   const tasks = rawTasks.map((task, taskIdx) => {
     if (!task || typeof task !== 'object') return task
@@ -131,7 +142,12 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
       Number(task.updatedAt) || 0,
       Number(task.lastActivity) || 0,
     )
-    const isHotSession = isRunningOrApproval || taskIdx < 6 || taskRecentTs >= recentActiveCutoffMs
+    const isHotSession =
+      isRunningOrApproval ||
+      Boolean(task.pinned) ||
+      topRecentTaskIds.has(task.id) ||
+      taskIdx < 6 ||
+      taskRecentTs >= recentActiveCutoffMs
     const maxMsgs = isHotSession ? 16 : 4
     const rawTr = Array.isArray(task.transcript) ? task.transcript : []
     const totalTranscriptCount = Math.max(
@@ -141,6 +157,7 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
     )
 
     let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
+    let outboundTruncated = slicedTr.length < rawTr.length
     if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
       const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
       if (lastUser) {
@@ -177,9 +194,9 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
           : []
       if (m.role !== 'assistant') {
         const maxUserText = isHotSession ? 12000 : 2400
-        const text = typeof mRest.text === 'string' && mRest.text.length > maxUserText
-          ? mRest.text.slice(0, maxUserText)
-          : mRest.text
+        const userTrunc = typeof mRest.text === 'string' && mRest.text.length > maxUserText
+        if (userTrunc) outboundTruncated = true
+        const text = userTrunc ? mRest.text.slice(0, maxUserText) : mRest.text
         return { ...mRest, text }
       }
       const isLatestAsst = mIdx === lastAssistantIdx
@@ -208,9 +225,9 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
               ? 2
               : 0
       const maxCmd = isLatestAsst && isHotSession ? 500 : isHotRecent ? 160 : 100
-      const text = typeof mRest.text === 'string' && mRest.text.length > maxText
-        ? mRest.text.slice(0, maxText)
-        : mRest.text
+      const textTrunc = typeof mRest.text === 'string' && mRest.text.length > maxText
+      if (textTrunc) outboundTruncated = true
+      const text = textTrunc ? mRest.text.slice(0, maxText) : mRest.text
       const thinking = maxThink === 0
         ? ''
         : typeof rawThinking === 'string' && rawThinking.length > maxThink
@@ -251,6 +268,7 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
       artifacts,
       messageCount: totalTranscriptCount,
       totalTranscriptCount,
+      ...(outboundTruncated ? { wireTruncated: true } : {}),
       transcript: compactTranscript,
     }
   })

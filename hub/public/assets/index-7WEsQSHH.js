@@ -19214,6 +19214,107 @@ function reconcileLocalPinnedMapFromState(pinnedMap, state) {
 	}
 	return changed;
 }
+// hub/web/src/state/transcript-merge.js
+var LEGACY_TRUNCATION_LENGTHS = /* @__PURE__ */ new Set([
+	280,
+	600,
+	2e3,
+	2400
+]);
+function getLastAssistantTextLen(transcript) {
+	if (!Array.isArray(transcript)) return 0;
+	for (let i = transcript.length - 1; i >= 0; i -= 1) {
+		const m = transcript[i];
+		if (m && m.role === "assistant" && typeof m.text === "string") return m.text.length;
+	}
+	return 0;
+}
+function isLikelyTruncatedReplyText(transcript) {
+	const len = getLastAssistantTextLen(transcript);
+	return LEGACY_TRUNCATION_LENGTHS.has(len);
+}
+function msgHeadSig(m) {
+	if (!m || typeof m !== "object") return "";
+	return `${m.role || ""}:${String(m.text || "").slice(0, 80)}`;
+}
+function preferRicherMessage(richMsg, wireMsg) {
+	if (!richMsg || !wireMsg || richMsg.role !== wireMsg.role) return wireMsg;
+	const richTxt = String(richMsg.text || "");
+	const wireTxt = String(wireMsg.text || "");
+	const samePrefixTruncated = richTxt.length > wireTxt.length && wireTxt.length >= 60 && richTxt.startsWith(wireTxt.slice(0, Math.min(wireTxt.length, 120)));
+	if (!samePrefixTruncated && !(richTxt === wireTxt)) return wireMsg;
+	const richThinking = typeof richMsg.thinking === "string" ? richMsg.thinking : "";
+	const wireThinking = typeof wireMsg.thinking === "string" ? wireMsg.thinking : "";
+	const richTools = Array.isArray(richMsg.tools) ? richMsg.tools : [];
+	const wireTools = Array.isArray(wireMsg.tools) ? wireMsg.tools : [];
+	const richArtifacts = Array.isArray(richMsg.artifacts) ? richMsg.artifacts : [];
+	const wireArtifacts = Array.isArray(wireMsg.artifacts) ? wireMsg.artifacts : [];
+	return {
+		...wireMsg,
+		text: samePrefixTruncated ? richTxt : wireMsg.text,
+		...richThinking.length > wireThinking.length ? { thinking: richMsg.thinking } : {},
+		...richTools.length > wireTools.length ? { tools: richMsg.tools } : {},
+		...richArtifacts.length > wireArtifacts.length ? { artifacts: richMsg.artifacts } : {}
+	};
+}
+function findTranscriptOverlapIndex(richTr, incomingTr) {
+	if (!Array.isArray(richTr) || !Array.isArray(incomingTr) || incomingTr.length === 0) return -1;
+	const firstSig = msgHeadSig(incomingTr[0]);
+	const secondSig = incomingTr.length > 1 ? msgHeadSig(incomingTr[1]) : null;
+	let fallbackIdx = -1;
+	for (let i = richTr.length - 1; i >= 0; i -= 1) {
+		if (msgHeadSig(richTr[i]) !== firstSig) continue;
+		if (secondSig === null) return i;
+		if (i + 1 < richTr.length && msgHeadSig(richTr[i + 1]) === secondSig) return i;
+		if (fallbackIdx < 0) fallbackIdx = i;
+	}
+	return fallbackIdx;
+}
+function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = false } = {}) {
+	const safeRich = Array.isArray(richTr) ? richTr : [];
+	const safeWire = Array.isArray(wireTr) ? wireTr : [];
+	if (safeRich.length === 0) return [...safeWire];
+	if (safeWire.length === 0) return [...safeRich];
+	const richLastLen = getLastAssistantTextLen(safeRich);
+	const wireLastLen = getLastAssistantTextLen(safeWire);
+	if (sameRev && !isRunning && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) return [...safeRich];
+	const matchIdx = findTranscriptOverlapIndex(safeRich, safeWire);
+	if (matchIdx >= 0) {
+		const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[matchIdx + offset], wm));
+		return [...safeRich.slice(0, matchIdx), ...mergedTail];
+	}
+	const lastRich = safeRich[safeRich.length - 1];
+	const lastRichSig = lastRich ? msgHeadSig(lastRich) : "";
+	const tailIdxInWire = lastRich ? safeWire.findIndex((m) => m && msgHeadSig(m) === lastRichSig) : -1;
+	if (tailIdxInWire >= 0) {
+		const mergedAnchor = preferRicherMessage(lastRich, safeWire[tailIdxInWire]);
+		return [
+			...safeRich.slice(0, -1),
+			mergedAnchor,
+			...safeWire.slice(tailIdxInWire + 1)
+		];
+	}
+	if (sameRev && safeRich.length > safeWire.length) {
+		const extraCount = Math.max(0, safeRich.length - safeWire.length);
+		const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[extraCount + offset], wm));
+		return [...safeRich.slice(0, extraCount), ...mergedTail];
+	}
+	if (safeRich.length === safeWire.length && richLastLen > wireLastLen) return safeWire.map((wm, idx) => preferRicherMessage(safeRich[idx], wm));
+	return [...safeWire];
+}
+function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, task = {}) {
+	if (!hydratedWire || !Array.isArray(hydratedWire.transcript) || hydratedWire.transcript.length === 0) return false;
+	const safeWire = Array.isArray(rawWireTranscript) ? rawWireTranscript : [];
+	const hydratedLen = hydratedWire.transcript.length;
+	const wireLen = safeWire.length;
+	const hydratedLastLen = getLastAssistantTextLen(hydratedWire.transcript);
+	const wireLastLen = getLastAssistantTextLen(safeWire);
+	if (!(hydratedLen > wireLen || hydratedLen === wireLen && hydratedLastLen >= wireLastLen)) return false;
+	const isRunning = task?.status === "running" || task?.status === "approval";
+	if (!task?.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === task.sessionRev) return true;
+	if (!isRunning && (Boolean(task?.wireTruncated) || isLikelyTruncatedReplyText(safeWire))) return true;
+	return false;
+}
 // hub/web/src/utils/image-compress.js
 var MAX_DIMENSION_PX = 1440;
 var MAX_CANVAS_AREA_PX = 36e5;
@@ -24588,6 +24689,7 @@ function initHubController() {
 	const expandedTranscriptBySession = /* @__PURE__ */ new Map();
 	const hydratedWireTranscriptBySession = /* @__PURE__ */ new Map();
 	const hydratingWireSessionIds = /* @__PURE__ */ new Set();
+	const hostHydratedSessionRevBySession = /* @__PURE__ */ new Map();
 	const OPT_MSGS_STORAGE_KEY = "dsh_optimistic_msgs_v1";
 	function ensureOptimisticMsgsMap() {
 		if (!window.__dshOptimisticMsgs) try {
@@ -24656,41 +24758,21 @@ function initHubController() {
 				const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
 				const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
 				let wireTranscript = rawWireTranscript;
-				if (Boolean(hydratedWire && Array.isArray(hydratedWire.transcript) && hydratedWire.transcript.length >= rawWireTranscript.length && (!t.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === t.sessionRev || Boolean(t.wireTruncated) && t.status !== "running" && t.status !== "approval"))) {
-					if (t.status !== "running" && t.status !== "approval") wireTranscript = [...hydratedWire.transcript];
-					else if (hydratedWire.transcript.length > rawWireTranscript.length) {
-						if (rawWireTranscript.length === 0) wireTranscript = [...hydratedWire.transcript];
-						else {
-							const firstLive = rawWireTranscript[0];
-							const matchIdx = hydratedWire.transcript.findIndex((m) => m && m.role === firstLive?.role && String(m.text || "").slice(0, 80) === String(firstLive?.text || "").slice(0, 80));
-							if (matchIdx > 0) wireTranscript = [...hydratedWire.transcript.slice(0, matchIdx), ...rawWireTranscript];
-							else {
-								const extraCount = Math.max(0, hydratedWire.transcript.length - rawWireTranscript.length);
-								wireTranscript = [...hydratedWire.transcript.slice(0, extraCount), ...rawWireTranscript];
-							}
-						}
-					}
+				const isTaskRunningOrApproval = t.status === "running" || t.status === "approval";
+				if (shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, t)) {
+					const sameHydratedRev = !t.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === t.sessionRev;
+					wireTranscript = mergeRicherTranscript(hydratedWire.transcript, rawWireTranscript, {
+						sameRev: sameHydratedRev,
+						isRunning: isTaskRunningOrApproval
+					});
 				}
 				const serverWireTotalCount = Math.max(Number(t.totalTranscriptCount) || 0, Number(t.messageCount) || 0, wireTranscript.length);
 				const expandedEntry = expandedTranscriptBySession.get(t.id);
 				let baseTranscript = [...wireTranscript];
-				if (expandedEntry && Array.isArray(expandedEntry.transcript) && expandedEntry.transcript.length > wireTranscript.length) {
-					if (wireTranscript.length === 0) baseTranscript = [...expandedEntry.transcript];
-					else {
-						const firstWire = wireTranscript[0];
-						const matchIdx = expandedEntry.transcript.findIndex((m) => m && m.role === firstWire?.role && String(m.text || "").slice(0, 80) === String(firstWire?.text || "").slice(0, 80));
-						if (matchIdx > 0) baseTranscript = [...expandedEntry.transcript.slice(0, matchIdx), ...wireTranscript];
-						else {
-							const lastExp = expandedEntry.transcript[expandedEntry.transcript.length - 1];
-							const tailIdxInWire = lastExp ? wireTranscript.findIndex((m) => m && m.role === lastExp.role && String(m.text || "").slice(0, 80) === String(lastExp.text || "").slice(0, 80)) : -1;
-							if (tailIdxInWire >= 0 && tailIdxInWire < wireTranscript.length - 1) baseTranscript = [...expandedEntry.transcript, ...wireTranscript.slice(tailIdxInWire + 1)];
-							else {
-								const extraCount = Math.max(0, expandedEntry.transcript.length - wireTranscript.length);
-								baseTranscript = [...expandedEntry.transcript.slice(0, extraCount), ...wireTranscript];
-							}
-						}
-					}
-				}
+				if (expandedEntry && Array.isArray(expandedEntry.transcript) && (expandedEntry.transcript.length > wireTranscript.length || expandedEntry.transcript.length === wireTranscript.length && getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript))) baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
+					sameRev: false,
+					isRunning: isTaskRunningOrApproval
+				});
 				const pendingPromptCmds = (h.pendingCommands || []).filter((c) => c && c.agentId === t.id && (c.type === "prompt" || c.type === "steer"));
 				const inflightPromptCmds = (h.inflightCommands || []).filter((c) => c && c.agentId === t.id && (c.type === "prompt" || c.type === "steer"));
 				const isHostOnlineNow = isHostLiveOnline(h);
@@ -24860,7 +24942,7 @@ function initHubController() {
 					transcript,
 					_wireTranscript: wireTranscript,
 					_wireTotalCount: serverWireTotalCount,
-					_wireTruncated: Boolean(t.wireTruncated && wireTranscript === rawWireTranscript)
+					_wireTruncated: Boolean(!expandedEntry && !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) && (t.wireTruncated && wireTranscript === rawWireTranscript || isLikelyTruncatedReplyText(wireTranscript)))
 				});
 			}
 		}
@@ -25538,7 +25620,7 @@ function initHubController() {
 		lastRenderedChatKey = "";
 		renderActiveChatStage(found);
 		scheduleChatPaintAndScrollSync(found.session.id);
-		if (found.session._wireTruncated && !expandedTranscriptBySession.has(found.session.id)) hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || "");
+		if ((found.session._wireTruncated || isLikelyTruncatedReplyText(found.session.transcript)) && !expandedTranscriptBySession.has(found.session.id)) hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || "");
 		const box = document.getElementById("chatMessages");
 		if (box && box.scrollHeight - box.scrollTop - box.clientHeight >= 120) setScrollBottomVisible(true);
 		if (!isDesktopSplitLayout()) {
@@ -26023,7 +26105,7 @@ function initHubController() {
 		const found = foundArg && foundArg.session ? foundArg : findSessionGlobal(activeSessionId);
 		if (!found) return;
 		const { session: s } = found;
-		if (s._wireTruncated && !expandedTranscriptBySession.has(s.id) && !(hasLoadedFullState && (s.status === "running" || s.status === "approval"))) hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || "");
+		if ((s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) && !expandedTranscriptBySession.has(s.id) && !(hasLoadedFullState && (s.status === "running" || s.status === "approval"))) hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || "");
 		const chatHeaderTitle = stripRedundantProjectPrefix(s.title, s.project);
 		const copilotSessKey = `${s.hostId || "local"}::${s.id || ""}`;
 		if (copilotSessKey !== lastCopilotSyncedSessionKey) {
@@ -26401,7 +26483,8 @@ function initHubController() {
 			}).join("")}
         </div>
       ` : "";
-			const isColdTruncatedTail = Boolean(s._wireTruncated && !hydratedWireTranscriptBySession.has(s.id) && msgIdx === msgs.length - 1);
+			const hydratedEntryForTail = hydratedWireTranscriptBySession.get(s.id);
+			const isColdTruncatedTail = Boolean(msgIdx === msgs.length - 1 && (hydratingWireSessionIds.has(s.id) || s._wireTruncated && !hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id)));
 			const rawReplyText = m.text ? String(m.text).trim() : "";
 			const cleanReplyText = isColdTruncatedTail && rawReplyText.length >= 250 ? rawReplyText.replace(/\[[^\]]*\]\([^)]*$/, "").replace(/\[[^\]]*$/, "").trimEnd() + "…" : rawReplyText;
 			if (cleanReplyText) lastRenderedAssistantTexts[msgIdx] = cleanReplyText;
@@ -26623,7 +26706,7 @@ function initHubController() {
 		].map((f) => `<button class="followup-pill" onclick="sendQuickFollowup('${escJsStr$1(f)}')">${esc$1(f)}</button>`).join("")}
         </div>
       `;
-		const loadEarlierHtml = Boolean(s._wireTruncated && hydratingWireSessionIds.has(s.id)) ? `<div style="text-align:center;font-size:12px;color:var(--muted);margin:4px 0 10px;">⏳ 正在同步完整对话内容…</div>` : s.omittedTranscriptCount > 0 ? `
+		const loadEarlierHtml = Boolean(hydratingWireSessionIds.has(s.id)) ? `<div style="text-align:center;font-size:12px;color:var(--muted);margin:4px 0 10px;">⏳ 正在同步完整对话内容…</div>` : s.omittedTranscriptCount > 0 ? `
           <div style="display:flex;justify-content:center;margin:4px 0 10px;">
             <button
               type="button"
@@ -26655,8 +26738,13 @@ function initHubController() {
 	}
 	async function hydrateColdSessionTranscript(hostId, sessionId, sessionRev = "") {
 		if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId)) return;
+		const hostObj = (hubState?.hosts || []).find((h) => h && h.hostId === hostId);
+		const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
 		const existing = hydratedWireTranscriptBySession.get(sessionId);
-		if (existing && (!sessionRev || existing.sessionRev === sessionRev || Date.now() - (existing.fetchedAt || 0) < 2e4)) return;
+		const existingStillTruncated = Boolean(existing && !existing.complete && isLikelyTruncatedReplyText(existing.transcript));
+		const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
+		const alreadyTriedHostRecently = Boolean(prevHostAttempt && (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) && Date.now() - (prevHostAttempt.at || 0) < 6e4);
+		if (existing && (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) && (!sessionRev || existing.sessionRev === sessionRev || Date.now() - (existing.fetchedAt || 0) < 2e4)) return;
 		hydratingWireSessionIds.add(sessionId);
 		try {
 			const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1`;
@@ -26677,11 +26765,52 @@ function initHubController() {
 					if (timer) clearTimeout(timer);
 				}
 			}
-			if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > 0) hydratedWireTranscriptBySession.set(sessionId, {
-				transcript: data.transcript,
-				sessionRev: data.sessionRev || sessionRev || "",
-				fetchedAt: Date.now()
-			});
+			const effectiveRev = data?.sessionRev || sessionRev || "";
+			const cloudTr = data?.ok && Array.isArray(data.transcript) ? data.transcript : [];
+			const cloudLooksTruncated = Boolean(!data?.ok || data.maybeTruncated || isLikelyTruncatedReplyText(cloudTr));
+			if (cloudTr.length > 0) {
+				const prevLen = existing?.transcript?.length || 0;
+				const prevLastLen = getLastAssistantTextLen(existing?.transcript);
+				const nextLastLen = getLastAssistantTextLen(cloudTr);
+				if (!existing || cloudTr.length > prevLen || cloudTr.length === prevLen && nextLastLen >= prevLastLen) hydratedWireTranscriptBySession.set(sessionId, {
+					transcript: cloudTr,
+					sessionRev: effectiveRev,
+					fetchedAt: Date.now(),
+					fromHost: false,
+					complete: !cloudLooksTruncated
+				});
+			}
+			if (Boolean(cloudLooksTruncated && hostOnline && !(prevHostAttempt && (!effectiveRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === effectiveRev) && Date.now() - (prevHostAttempt.at || 0) < 6e4))) {
+				hostHydratedSessionRevBySession.set(sessionId, {
+					sessionRev: effectiveRev,
+					at: Date.now()
+				});
+				if (activeSessionId === sessionId) {
+					lastRenderedChatKey = "";
+					renderAll();
+				}
+				try {
+					const cmdId = (await dispatchHostCommand(hostId, {
+						type: "load_full_transcript",
+						agentId: sessionId,
+						maxMessages: 40
+					}))?.command?.id;
+					if (cmdId) for (let i = 0; i < 12; i += 1) {
+						await new Promise((r) => setTimeout(r, 350));
+						const pollData = await (await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`)).json();
+						if (pollData?.ready) {
+							if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) hydratedWireTranscriptBySession.set(sessionId, {
+								transcript: pollData.result.transcript,
+								sessionRev: effectiveRev,
+								fetchedAt: Date.now(),
+								fromHost: true,
+								complete: true
+							});
+							break;
+						}
+					}
+				} catch {}
+			}
 		} catch {} finally {
 			hydratingWireSessionIds.delete(sessionId);
 			if (activeSessionId === sessionId || triageCtrl?.isOpen()) {
@@ -26702,7 +26831,7 @@ function initHubController() {
 			const currentLen = currentSess?.transcript?.length || 0;
 			const data = await (await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript`)).json();
 			const totalExpected = Math.max(Number(data?.totalCount) || 0, Number(currentSess?.totalTranscriptCount) || 0);
-			if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > currentLen && data.hasMore !== true && (totalExpected === 0 || data.transcript.length >= totalExpected)) {
+			if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > currentLen && data.hasMore !== true && data.maybeTruncated !== true && !isLikelyTruncatedReplyText(data.transcript) && (totalExpected === 0 || data.transcript.length >= totalExpected)) {
 				expandedTranscriptBySession.set(sessionId, {
 					transcript: data.transcript,
 					totalCount: totalExpected || data.transcript.length,
@@ -28260,6 +28389,7 @@ function initHubController() {
 			const revertedCount = Number(result.revertedCount) || (Array.isArray(result.revertedFiles) ? result.revertedFiles.length : 0);
 			hydratedWireTranscriptBySession.delete(targetSessionId);
 			expandedTranscriptBySession.delete(targetSessionId);
+			hostHydratedSessionRevBySession.delete(targetSessionId);
 			lastRenderedChatKey = "";
 			activeRevertState = null;
 			closeSheet("revertConfirmSheet");

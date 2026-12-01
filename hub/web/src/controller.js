@@ -98,6 +98,12 @@ import {
   restoreCachedHubStateSnapshot,
   reconcileLocalPinnedMapFromState,
 } from './state/snapshot-cache';
+import {
+  getLastAssistantTextLen,
+  isLikelyTruncatedReplyText,
+  mergeRicherTranscript,
+  shouldKeepHydratedTranscript,
+} from './state/transcript-merge';
 import { compressImageFile } from './utils/image-compress';
 import { compareSemver } from './utils/semver';
 import {
@@ -1140,6 +1146,7 @@ export function initHubController() {
   const expandedTranscriptBySession = new Map();
   const hydratedWireTranscriptBySession = new Map();
   const hydratingWireSessionIds = new Set();
+  const hostHydratedSessionRevBySession = new Map();
   const OPT_MSGS_STORAGE_KEY = 'dsh_optimistic_msgs_v1';
 
   function ensureOptimisticMsgsMap() {
@@ -1239,36 +1246,16 @@ export function initHubController() {
         const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
         const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
         let wireTranscript = rawWireTranscript;
-        const canKeepHydrated = Boolean(
-          hydratedWire &&
-          Array.isArray(hydratedWire.transcript) &&
-          hydratedWire.transcript.length >= rawWireTranscript.length &&
-          (
+        const isTaskRunningOrApproval = t.status === 'running' || t.status === 'approval';
+        if (shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, t)) {
+          const sameHydratedRev =
             !t.sessionRev ||
             !hydratedWire.sessionRev ||
-            hydratedWire.sessionRev === t.sessionRev ||
-            (Boolean(t.wireTruncated) && t.status !== 'running' && t.status !== 'approval')
-          )
-        );
-        if (canKeepHydrated) {
-          if (t.status !== 'running' && t.status !== 'approval') {
-            wireTranscript = [...hydratedWire.transcript];
-          } else if (hydratedWire.transcript.length > rawWireTranscript.length) {
-            if (rawWireTranscript.length === 0) {
-              wireTranscript = [...hydratedWire.transcript];
-            } else {
-              const firstLive = rawWireTranscript[0];
-              const matchIdx = hydratedWire.transcript.findIndex(
-                m => m && m.role === firstLive?.role && String(m.text || '').slice(0, 80) === String(firstLive?.text || '').slice(0, 80)
-              );
-              if (matchIdx > 0) {
-                wireTranscript = [...hydratedWire.transcript.slice(0, matchIdx), ...rawWireTranscript];
-              } else {
-                const extraCount = Math.max(0, hydratedWire.transcript.length - rawWireTranscript.length);
-                wireTranscript = [...hydratedWire.transcript.slice(0, extraCount), ...rawWireTranscript];
-              }
-            }
-          }
+            hydratedWire.sessionRev === t.sessionRev;
+          wireTranscript = mergeRicherTranscript(hydratedWire.transcript, rawWireTranscript, {
+            sameRev: sameHydratedRev,
+            isRunning: isTaskRunningOrApproval,
+          });
         }
         const serverWireTotalCount = Math.max(
           Number(t.totalTranscriptCount) || 0,
@@ -1277,31 +1264,21 @@ export function initHubController() {
         );
         const expandedEntry = expandedTranscriptBySession.get(t.id);
         let baseTranscript = [...wireTranscript];
-        if (expandedEntry && Array.isArray(expandedEntry.transcript) && expandedEntry.transcript.length > wireTranscript.length) {
-          if (wireTranscript.length === 0) {
-            baseTranscript = [...expandedEntry.transcript];
-          } else {
-            const firstWire = wireTranscript[0];
-            const matchIdx = expandedEntry.transcript.findIndex(
-              m => m && m.role === firstWire?.role && String(m.text || '').slice(0, 80) === String(firstWire?.text || '').slice(0, 80)
-            );
-            if (matchIdx > 0) {
-              baseTranscript = [...expandedEntry.transcript.slice(0, matchIdx), ...wireTranscript];
-            } else {
-              const lastExp = expandedEntry.transcript[expandedEntry.transcript.length - 1];
-              const tailIdxInWire = lastExp
-                ? wireTranscript.findIndex(
-                  m => m && m.role === lastExp.role && String(m.text || '').slice(0, 80) === String(lastExp.text || '').slice(0, 80)
-                )
-                : -1;
-              if (tailIdxInWire >= 0 && tailIdxInWire < wireTranscript.length - 1) {
-                baseTranscript = [...expandedEntry.transcript, ...wireTranscript.slice(tailIdxInWire + 1)];
-              } else {
-                const extraCount = Math.max(0, expandedEntry.transcript.length - wireTranscript.length);
-                baseTranscript = [...expandedEntry.transcript.slice(0, extraCount), ...wireTranscript];
-              }
-            }
-          }
+        if (
+          expandedEntry &&
+          Array.isArray(expandedEntry.transcript) &&
+          (
+            expandedEntry.transcript.length > wireTranscript.length ||
+            (
+              expandedEntry.transcript.length === wireTranscript.length &&
+              getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript)
+            )
+          )
+        ) {
+          baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
+            sameRev: false,
+            isRunning: isTaskRunningOrApproval,
+          });
         }
         const pendingPromptCmds = (h.pendingCommands || []).filter(
           c => c && c.agentId === t.id && (c.type === 'prompt' || c.type === 'steer')
@@ -1551,7 +1528,14 @@ export function initHubController() {
           transcript,
           _wireTranscript: wireTranscript,
           _wireTotalCount: serverWireTotalCount,
-          _wireTruncated: Boolean(t.wireTruncated && wireTranscript === rawWireTranscript),
+          _wireTruncated: Boolean(
+            !expandedEntry &&
+            !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) &&
+            (
+              (t.wireTruncated && wireTranscript === rawWireTranscript) ||
+              isLikelyTruncatedReplyText(wireTranscript)
+            )
+          ),
         });
       }
     }
@@ -2433,7 +2417,10 @@ export function initHubController() {
     lastRenderedChatKey = ''; // 切换会话时强制渲染
     renderActiveChatStage(found);
     scheduleChatPaintAndScrollSync(found.session.id);
-    if (found.session._wireTruncated && !expandedTranscriptBySession.has(found.session.id)) {
+    if (
+      (found.session._wireTruncated || isLikelyTruncatedReplyText(found.session.transcript)) &&
+      !expandedTranscriptBySession.has(found.session.id)
+    ) {
       void hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || '');
     }
     // 重新进入上次读到一半的会话时，如果不在底部，直接浮出「最新消息」
@@ -3058,7 +3045,7 @@ export function initHubController() {
     if (!found) return;
     const { session: s } = found;
     if (
-      s._wireTruncated &&
+      (s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) &&
       !expandedTranscriptBySession.has(s.id) &&
       !(hasLoadedFullState && (s.status === 'running' || s.status === 'approval'))
     ) {
@@ -3603,10 +3590,13 @@ export function initHubController() {
       }).join('')}
         </div>
       ` : '';
+      const hydratedEntryForTail = hydratedWireTranscriptBySession.get(s.id);
       const isColdTruncatedTail = Boolean(
-        s._wireTruncated &&
-        !hydratedWireTranscriptBySession.has(s.id) &&
-        msgIdx === msgs.length - 1
+        msgIdx === msgs.length - 1 &&
+        (
+          hydratingWireSessionIds.has(s.id) ||
+          (s._wireTruncated && !hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id))
+        )
       );
       const rawReplyText = m.text ? String(m.text).trim() : '';
       const cleanReplyText = isColdTruncatedTail && rawReplyText.length >= 250
@@ -3848,7 +3838,7 @@ export function initHubController() {
         </div>
       `;
 
-    const isHydratingColdNow = Boolean(s._wireTruncated && hydratingWireSessionIds.has(s.id));
+    const isHydratingColdNow = Boolean(hydratingWireSessionIds.has(s.id));
     const loadEarlierHtml = isHydratingColdNow
       ? `<div style="text-align:center;font-size:12px;color:var(--muted);margin:4px 0 10px;">⏳ 正在同步完整对话内容…</div>`
       : s.omittedTranscriptCount > 0
@@ -3900,8 +3890,25 @@ export function initHubController() {
 
   async function hydrateColdSessionTranscript(hostId, sessionId, sessionRev = '') {
     if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId)) return;
+    const hostObj = (hubState?.hosts || []).find(h => h && h.hostId === hostId);
+    const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
     const existing = hydratedWireTranscriptBySession.get(sessionId);
-    if (existing && (!sessionRev || existing.sessionRev === sessionRev || (Date.now() - (existing.fetchedAt || 0) < 20000))) return;
+    const existingStillTruncated = Boolean(
+      existing && !existing.complete && isLikelyTruncatedReplyText(existing.transcript)
+    );
+    const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
+    const alreadyTriedHostRecently = Boolean(
+      prevHostAttempt &&
+      (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) &&
+      (Date.now() - (prevHostAttempt.at || 0) < 60000)
+    );
+    if (
+      existing &&
+      (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) &&
+      (!sessionRev || existing.sessionRev === sessionRev || (Date.now() - (existing.fetchedAt || 0) < 20000))
+    ) {
+      return;
+    }
     hydratingWireSessionIds.add(sessionId);
     try {
       const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1`;
@@ -3921,12 +3928,74 @@ export function initHubController() {
           if (timer) clearTimeout(timer);
         }
       }
-      if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > 0) {
-        hydratedWireTranscriptBySession.set(sessionId, {
-          transcript: data.transcript,
-          sessionRev: data.sessionRev || sessionRev || '',
-          fetchedAt: Date.now(),
-        });
+      const effectiveRev = data?.sessionRev || sessionRev || '';
+      const cloudTr = data?.ok && Array.isArray(data.transcript) ? data.transcript : [];
+      const cloudLooksTruncated = Boolean(
+        !data?.ok ||
+        data.maybeTruncated ||
+        isLikelyTruncatedReplyText(cloudTr)
+      );
+      if (cloudTr.length > 0) {
+        const prevLen = existing?.transcript?.length || 0;
+        const prevLastLen = getLastAssistantTextLen(existing?.transcript);
+        const nextLastLen = getLastAssistantTextLen(cloudTr);
+        if (!existing || cloudTr.length > prevLen || (cloudTr.length === prevLen && nextLastLen >= prevLastLen)) {
+          hydratedWireTranscriptBySession.set(sessionId, {
+            transcript: cloudTr,
+            sessionRev: effectiveRev,
+            fetchedAt: Date.now(),
+            fromHost: false,
+            complete: !cloudLooksTruncated,
+          });
+        }
+      }
+      // If cloud cache STILL only holds a truncated cold-heartbeat copy (e.g. from an older Mac daemon
+      // or right after a Hub restart), automatically pull the untruncated transcript directly from the
+      // online host daemon via fast-read `load_full_transcript` (~350-700ms).
+      const canFallbackToHost = Boolean(
+        cloudLooksTruncated &&
+        hostOnline &&
+        !(
+          prevHostAttempt &&
+          (!effectiveRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === effectiveRev) &&
+          (Date.now() - (prevHostAttempt.at || 0) < 60000)
+        )
+      );
+      if (canFallbackToHost) {
+        hostHydratedSessionRevBySession.set(sessionId, { sessionRev: effectiveRev, at: Date.now() });
+        if (activeSessionId === sessionId) {
+          lastRenderedChatKey = '';
+          renderAll();
+        }
+        try {
+          const cmdRes = await dispatchHostCommand(hostId, {
+            type: 'load_full_transcript',
+            agentId: sessionId,
+            maxMessages: 40,
+          });
+          const cmdId = cmdRes?.command?.id;
+          if (cmdId) {
+            for (let i = 0; i < 12; i += 1) {
+              await new Promise(r => setTimeout(r, 350));
+              const pollRes = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
+              const pollData = await pollRes.json();
+              if (pollData?.ready) {
+                if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) {
+                  hydratedWireTranscriptBySession.set(sessionId, {
+                    transcript: pollData.result.transcript,
+                    sessionRev: effectiveRev,
+                    fetchedAt: Date.now(),
+                    fromHost: true,
+                    complete: true,
+                  });
+                }
+                break;
+              }
+            }
+          }
+        } catch {
+          // 静默降级，保留云端预览不打扰用户
+        }
       }
     } catch {
       // 静默按需回填云端完整会话缓存，失败时保留预览不打扰用户
@@ -3964,6 +4033,8 @@ export function initHubController() {
         Array.isArray(data.transcript) &&
         data.transcript.length > currentLen &&
         data.hasMore !== true &&
+        data.maybeTruncated !== true &&
+        !isLikelyTruncatedReplyText(data.transcript) &&
         (totalExpected === 0 || data.transcript.length >= totalExpected);
 
       if (hasCompleteInCloud) {
@@ -5910,6 +5981,7 @@ export function initHubController() {
       // Clear local transcript caches so the rolled-back shorter transcript renders cleanly immediately
       hydratedWireTranscriptBySession.delete(targetSessionId);
       expandedTranscriptBySession.delete(targetSessionId);
+      hostHydratedSessionRevBySession.delete(targetSessionId);
       lastRenderedChatKey = '';
 
       activeRevertState = null;

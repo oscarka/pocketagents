@@ -1470,17 +1470,33 @@ export class HubCore {
       return { tasks: [], approvals: [], workspaces: [] }
     }
     const recentActiveCutoffMs = now - 60 * 60 * 1000
-    const tasks = Array.isArray(bridgeState.tasks)
-      ? bridgeState.tasks.map((nextTask, taskIdx) => {
+    const rawTasksArr = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+    // Pick top 8 most recently active sessions across ALL harnesses (not raw array index < 6,
+    // which was hogged by older DSH sessions placed ahead of Antigravity IDE sessions).
+    const topRecentTaskIds = new Set(
+      rawTasksArr
+        .map(t => ({
+          id: t?.id,
+          ts: Math.max(Number(t?.lastConclusionAt) || 0, Number(t?.updatedAt) || 0, Number(t?.lastActivity) || 0),
+        }))
+        .filter(x => x.id)
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 8)
+        .map(x => x.id),
+    )
+    const tasks = rawTasksArr.map((nextTask, taskIdx) => {
         // Server-side transcript & preview budget guard:
-        // Hot sessions (top 6 per host, running/approval, or active/concluded within 60 min) keep 14 messages
-        // and full 48,000-char recent reply budgets so mobile conclusions are NEVER truncated.
-        // Cold historical idle sessions (>60 min old & index >= 6) keep 3 short preview messages
+        // Hot sessions (pinned, top 8 most recent across all harnesses, running/approval, or active within 60 min)
+        // keep 14 messages and full 48,000-char recent reply budgets so mobile conclusions are NEVER truncated.
+        // Cold historical idle sessions (>60 min old & unpinned & outside top 8) keep 3 short preview messages
         // and set `wireTruncated: true` for automatic on-demand full transcript hydration.
         // In `lite` mode (initial mobile /api/state?lite=1 load), idle sessions ship minimal
         // 2-message previews and hydrate full transcripts automatically on tap.
         const isRunningOrApproval =
           nextTask?.status === 'running' || nextTask?.status === 'approval'
+        const isPinnedHot = Boolean(
+          nextTask?.pinned || (nextTask?.id && this.sessionPinState?.get(nextTask.id)?.pinned),
+        )
         const taskRecentTs = Math.max(
           Number(nextTask?.lastConclusionAt) || 0,
           Number(nextTask?.updatedAt) || 0,
@@ -1488,7 +1504,7 @@ export class HubCore {
         )
         const isHotSession =
           isRunningOrApproval ||
-          (!lite && (taskIdx < 6 || taskRecentTs >= recentActiveCutoffMs))
+          (!lite && (isPinnedHot || topRecentTaskIds.has(nextTask?.id) || taskIdx < 6 || taskRecentTs >= recentActiveCutoffMs))
         const maxMsgs = lite ? (isRunningOrApproval ? 6 : 2) : isHotSession ? 14 : 3
         const rawTr = Array.isArray(nextTask?.transcript) ? nextTask.transcript : []
         const totalTranscriptCount = Math.max(Number(nextTask?.messageCount) || 0, rawTr.length)
@@ -1519,7 +1535,7 @@ export class HubCore {
             break
           }
         }
-        let wireTruncated = Boolean((lite || !isHotSession) && slicedTr.length < rawTr.length)
+        let wireTruncated = Boolean(nextTask?.wireTruncated || ((lite || !isHotSession) && slicedTr.length < rawTr.length))
         const compactedTr = slicedTr.map((m, mIdx) => {
           if (!m || typeof m !== 'object') return m
           const { toolCalls: _omitTc, ...mRest } = m
@@ -1565,10 +1581,13 @@ export class HubCore {
           const textTrunc = typeof m.text === 'string' && m.text.length > maxText
           const thinkTrunc = typeof m.thinking === 'string' && m.thinking.length > maxThink
           const toolsTrunc = rawTools.length > maxTools
+          // Also detect legacy cold-heartbeat truncation (2000/2400 chars) sent by unupdated host daemons
+          // that didn't stamp `wireTruncated: true`, so mobile auto-hydrates the full reply on open.
+          const legacyDaemonTrunc = isLatestAsst && typeof m.text === 'string' && [2000, 2400].includes(m.text.length)
           // For full hot sessions (`!lite && isHotSession`), only mark `wireTruncated` when the latest reply
-          // itself exceeded the 48k budget — never for collapsed older thinking/tool traces, so hot chats
-          // open immediately without flashing "全文同步中…" or polling `/transcript` repeatedly.
-          if ((isLatestAsst && textTrunc) || ((!isHotSession || lite) && (textTrunc || thinkTrunc || toolsTrunc))) {
+          // itself exceeded the 48k budget (or looks pre-truncated by an unupdated daemon) — never for collapsed
+          // older thinking/tool traces, so hot chats open immediately without flashing "全文同步中…".
+          if ((isLatestAsst && (textTrunc || legacyDaemonTrunc)) || ((!isHotSession || lite) && (textTrunc || thinkTrunc || toolsTrunc))) {
             wireTruncated = true
           }
           const compactMetaForColdOrLite = (lite || !isHotSession) && !isRunningOrApproval
@@ -1676,7 +1695,6 @@ export class HubCore {
           transcript: compactedTr,
         }
       })
-      : []
 
     return {
       ...bridgeState,
@@ -1694,39 +1712,84 @@ export class HubCore {
     const liveTr = Array.isArray(liveTask?.transcript) ? liveTask.transcript : []
     if (!liveTask && !cached) return null
 
+    const getLastAsstLen = tr => {
+      if (!Array.isArray(tr)) return 0
+      for (let i = tr.length - 1; i >= 0; i -= 1) {
+        if (tr[i]?.role === 'assistant' && typeof tr[i]?.text === 'string') return tr[i].text.length
+      }
+      return 0
+    }
+    const preferRicherMsg = (richMsg, liveMsg) => {
+      if (!richMsg || !liveMsg || richMsg.role !== liveMsg.role) return liveMsg
+      const richTxt = String(richMsg.text || '')
+      const liveTxt = String(liveMsg.text || '')
+      // Never let a truncated cold-heartbeat copy overwrite a fuller cached message that shares the same prefix
+      if (richTxt.length > liveTxt.length && liveTxt.length >= 80 && richTxt.startsWith(liveTxt.slice(0, Math.min(liveTxt.length, 120)))) {
+        return {
+          ...liveMsg,
+          text: richTxt,
+          ...(richMsg.thinking && (!liveMsg.thinking || String(richMsg.thinking).length > String(liveMsg.thinking).length)
+            ? { thinking: richMsg.thinking }
+            : {}),
+          ...(Array.isArray(richMsg.tools) && (!Array.isArray(liveMsg.tools) || richMsg.tools.length > liveMsg.tools.length)
+            ? { tools: richMsg.tools }
+            : {}),
+        }
+      }
+      return liveMsg
+    }
+
+    const msgHeadSig = m => `${m?.role || ''}:${String(m?.text || '').slice(0, 80)}`
+    const findOverlapIdx = (richTr, incomingTr) => {
+      if (!Array.isArray(richTr) || !Array.isArray(incomingTr) || incomingTr.length === 0) return -1
+      const firstSig = msgHeadSig(incomingTr[0])
+      const secondSig = incomingTr.length > 1 ? msgHeadSig(incomingTr[1]) : null
+      let fallbackIdx = -1
+      for (let i = richTr.length - 1; i >= 0; i -= 1) {
+        if (msgHeadSig(richTr[i]) !== firstSig) continue
+        if (secondSig === null) return i
+        if (i + 1 < richTr.length && msgHeadSig(richTr[i + 1]) === secondSig) return i
+        if (fallbackIdx < 0) fallbackIdx = i
+      }
+      return fallbackIdx
+    }
+
     let bestTr = liveTr
     let fromCache = false
     let staleCache = false
-    if (cached && Array.isArray(cached.transcript) && cached.transcript.length > liveTr.length) {
+    const cachedLen = Array.isArray(cached?.transcript) ? cached.transcript.length : 0
+    const cachedLastAsstLen = getLastAsstLen(cached?.transcript)
+    const liveLastAsstLen = getLastAsstLen(liveTr)
+    const cachedMatchesCurrentRev = Boolean(
+      cached && cached.sessionRev && liveTask?.sessionRev && cached.sessionRev === liveTask.sessionRev,
+    )
+    const cachedIsRicher = Boolean(
+      cached &&
+      cachedLen > 0 &&
+      (cachedLen > liveTr.length || (cachedLen === liveTr.length && cachedLastAsstLen > liveLastAsstLen)),
+    )
+    if (cachedIsRicher) {
       fromCache = true
       const revChanged = Boolean(
         cached.sessionRev && liveTask?.sessionRev && cached.sessionRev !== liveTask.sessionRev,
       )
-      if (liveTr.length === 0) {
+      if (liveTr.length === 0 || (cachedMatchesCurrentRev && cachedLastAsstLen >= liveLastAsstLen)) {
         bestTr = [...cached.transcript]
       } else {
-        const firstLive = liveTr[0]
-        const matchIdx = cached.transcript.findIndex(
-          m =>
-            m &&
-            m.role === firstLive?.role &&
-            String(m.text || '').slice(0, 80) === String(firstLive?.text || '').slice(0, 80),
-        )
-        if (matchIdx > 0) {
-          bestTr = [...cached.transcript.slice(0, matchIdx), ...liveTr]
+        const matchIdx = findOverlapIdx(cached.transcript, liveTr)
+        if (matchIdx >= 0) {
+          const mergedTail = liveTr.map((lm, offset) => preferRicherMsg(cached.transcript[matchIdx + offset], lm))
+          bestTr = [...cached.transcript.slice(0, matchIdx), ...mergedTail]
         } else {
           // Append any newer messages from liveTr that aren't at the end of cached.transcript
           const lastCached = cached.transcript.at(-1)
+          const lastCachedSig = lastCached ? msgHeadSig(lastCached) : ''
           const lastCachedMatchInLive = lastCached
-            ? liveTr.findIndex(
-              m =>
-                m &&
-                m.role === lastCached.role &&
-                String(m.text || '').slice(0, 80) === String(lastCached.text || '').slice(0, 80),
-            )
+            ? liveTr.findIndex(m => m && msgHeadSig(m) === lastCachedSig)
             : -1
           if (lastCachedMatchInLive >= 0 && lastCachedMatchInLive < liveTr.length - 1) {
-            bestTr = [...cached.transcript, ...liveTr.slice(lastCachedMatchInLive + 1)]
+            const mergedAnchor = preferRicherMsg(lastCached, liveTr[lastCachedMatchInLive])
+            bestTr = [...cached.transcript.slice(0, -1), mergedAnchor, ...liveTr.slice(lastCachedMatchInLive + 1)]
           } else {
             bestTr = [...cached.transcript]
             if (revChanged) staleCache = true
@@ -1771,6 +1834,16 @@ export class HubCore {
       })
       : bestTr
     const hasMore = outTranscript.length < totalCount || staleCache
+    const lastOutAsstLen = getLastAsstLen(outTranscript)
+    const outTailWasEnrichedByCache = fromCache && lastOutAsstLen > liveLastAsstLen
+    const maybeTruncated = Boolean(
+      !outTailWasEnrichedByCache &&
+      !cachedMatchesCurrentRev &&
+      (
+        [280, 600, 2000, 2400].includes(lastOutAsstLen) ||
+        (!fromCache && liveTask?.wireTruncated)
+      ),
+    )
     return {
       ok: true,
       hostId: cleanHostId,
@@ -1778,6 +1851,7 @@ export class HubCore {
       totalCount,
       hasMore,
       fromCache,
+      maybeTruncated,
       sessionRev: liveTask?.sessionRev || cached?.sessionRev || '',
       transcript: outTranscript,
     }

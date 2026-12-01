@@ -1,0 +1,133 @@
+export const LEGACY_TRUNCATION_LENGTHS = new Set([280, 600, 2000, 2400]);
+
+export function getLastAssistantTextLen(transcript) {
+  if (!Array.isArray(transcript)) return 0;
+  for (let i = transcript.length - 1; i >= 0; i -= 1) {
+    const m = transcript[i];
+    if (m && m.role === 'assistant' && typeof m.text === 'string') {
+      return m.text.length;
+    }
+  }
+  return 0;
+}
+
+export function isLikelyTruncatedReplyText(transcript) {
+  const len = getLastAssistantTextLen(transcript);
+  return LEGACY_TRUNCATION_LENGTHS.has(len);
+}
+
+function msgHeadSig(m) {
+  if (!m || typeof m !== 'object') return '';
+  return `${m.role || ''}:${String(m.text || '').slice(0, 80)}`;
+}
+
+export function preferRicherMessage(richMsg, wireMsg) {
+  if (!richMsg || !wireMsg || richMsg.role !== wireMsg.role) return wireMsg;
+  const richTxt = String(richMsg.text || '');
+  const wireTxt = String(wireMsg.text || '');
+  const samePrefixTruncated =
+    richTxt.length > wireTxt.length &&
+    wireTxt.length >= 60 &&
+    richTxt.startsWith(wireTxt.slice(0, Math.min(wireTxt.length, 120)));
+  const sameText = richTxt === wireTxt;
+  if (!samePrefixTruncated && !sameText) return wireMsg;
+
+  const richThinking = typeof richMsg.thinking === 'string' ? richMsg.thinking : '';
+  const wireThinking = typeof wireMsg.thinking === 'string' ? wireMsg.thinking : '';
+  const richTools = Array.isArray(richMsg.tools) ? richMsg.tools : [];
+  const wireTools = Array.isArray(wireMsg.tools) ? wireMsg.tools : [];
+  const richArtifacts = Array.isArray(richMsg.artifacts) ? richMsg.artifacts : [];
+  const wireArtifacts = Array.isArray(wireMsg.artifacts) ? wireMsg.artifacts : [];
+
+  return {
+    ...wireMsg,
+    text: samePrefixTruncated ? richTxt : wireMsg.text,
+    ...(richThinking.length > wireThinking.length ? { thinking: richMsg.thinking } : {}),
+    ...(richTools.length > wireTools.length ? { tools: richMsg.tools } : {}),
+    ...(richArtifacts.length > wireArtifacts.length ? { artifacts: richMsg.artifacts } : {}),
+  };
+}
+
+export function findTranscriptOverlapIndex(richTr, incomingTr) {
+  if (!Array.isArray(richTr) || !Array.isArray(incomingTr) || incomingTr.length === 0) return -1;
+  const firstSig = msgHeadSig(incomingTr[0]);
+  const secondSig = incomingTr.length > 1 ? msgHeadSig(incomingTr[1]) : null;
+  let fallbackIdx = -1;
+  for (let i = richTr.length - 1; i >= 0; i -= 1) {
+    if (msgHeadSig(richTr[i]) !== firstSig) continue;
+    if (secondSig === null) return i;
+    if (i + 1 < richTr.length && msgHeadSig(richTr[i + 1]) === secondSig) return i;
+    if (fallbackIdx < 0) fallbackIdx = i;
+  }
+  return fallbackIdx;
+}
+
+export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = false } = {}) {
+  const safeRich = Array.isArray(richTr) ? richTr : [];
+  const safeWire = Array.isArray(wireTr) ? wireTr : [];
+  if (safeRich.length === 0) return [...safeWire];
+  if (safeWire.length === 0) return [...safeRich];
+
+  const richLastLen = getLastAssistantTextLen(safeRich);
+  const wireLastLen = getLastAssistantTextLen(safeWire);
+
+  // When revision matches and session is settled, keep the fuller hydrated/expanded snapshot directly
+  // so synthetic 2-message lite previews cannot drop intermediate messages between user & final reply.
+  if (sameRev && !isRunning && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) {
+    return [...safeRich];
+  }
+
+  const matchIdx = findTranscriptOverlapIndex(safeRich, safeWire);
+  if (matchIdx >= 0) {
+    const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[matchIdx + offset], wm));
+    return [...safeRich.slice(0, matchIdx), ...mergedTail];
+  }
+
+  const lastRich = safeRich[safeRich.length - 1];
+  const lastRichSig = lastRich ? msgHeadSig(lastRich) : '';
+  const tailIdxInWire = lastRich
+    ? safeWire.findIndex(m => m && msgHeadSig(m) === lastRichSig)
+    : -1;
+  if (tailIdxInWire >= 0) {
+    const mergedAnchor = preferRicherMessage(lastRich, safeWire[tailIdxInWire]);
+    return [...safeRich.slice(0, -1), mergedAnchor, ...safeWire.slice(tailIdxInWire + 1)];
+  }
+
+  if (sameRev && safeRich.length > safeWire.length) {
+    const extraCount = Math.max(0, safeRich.length - safeWire.length);
+    const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[extraCount + offset], wm));
+    return [...safeRich.slice(0, extraCount), ...mergedTail];
+  }
+
+  if (safeRich.length === safeWire.length && richLastLen > wireLastLen) {
+    return safeWire.map((wm, idx) => preferRicherMessage(safeRich[idx], wm));
+  }
+
+  return [...safeWire];
+}
+
+export function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, task = {}) {
+  if (!hydratedWire || !Array.isArray(hydratedWire.transcript) || hydratedWire.transcript.length === 0) {
+    return false;
+  }
+  const safeWire = Array.isArray(rawWireTranscript) ? rawWireTranscript : [];
+  const hydratedLen = hydratedWire.transcript.length;
+  const wireLen = safeWire.length;
+  const hydratedLastLen = getLastAssistantTextLen(hydratedWire.transcript);
+  const wireLastLen = getLastAssistantTextLen(safeWire);
+  const hasRicherContent =
+    hydratedLen > wireLen ||
+    (hydratedLen === wireLen && hydratedLastLen >= wireLastLen);
+  if (!hasRicherContent) return false;
+
+  const isRunning = task?.status === 'running' || task?.status === 'approval';
+  const sameRev =
+    !task?.sessionRev ||
+    !hydratedWire.sessionRev ||
+    hydratedWire.sessionRev === task.sessionRev;
+  if (sameRev) return true;
+  if (!isRunning && (Boolean(task?.wireTruncated) || isLikelyTruncatedReplyText(safeWire))) {
+    return true;
+  }
+  return false;
+}
