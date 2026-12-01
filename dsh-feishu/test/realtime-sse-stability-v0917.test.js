@@ -266,17 +266,21 @@ test('v0.9.17 SSE /api/events with tp=1&resync=1 eliminates megabyte resync fram
 })
 
 test('v0.9.17 Frontend controller & bundle enforce SSE stability invariants', async () => {
-  const ctrlSrc = await readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
-  assert.match(ctrlSrc, /\/api\/events\?initial=0&delta=1&tp=1&resync=1/)
-  assert.match(ctrlSrc, /addEventListener\('resync'/)
-  assert.match(ctrlSrc, /function scheduleSeqMismatchResync\(/)
-  assert.match(ctrlSrc, /if \(isFullPayload && sseSource && sseUsingLite\)/)
-  assert.match(ctrlSrc, /!\(hasLoadedFullState && \(s\.status === 'running' \|\| s\.status === 'approval'\)\)/)
+  const [ctrlSrc, syncSrc] = await Promise.all([
+    readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
+    readFile(join(process.cwd(), 'hub/web/src/state/sync-engine.js'), 'utf8'),
+  ])
+  const combinedFrontendSrc = `${ctrlSrc}\n${syncSrc}`
+  assert.match(syncSrc, /\/api\/events\?initial=0&delta=1&tp=1&resync=1/)
+  assert.match(syncSrc, /addEventListener\('resync'/)
+  assert.match(syncSrc, /function scheduleSeqMismatchResync\(/)
+  assert.match(syncSrc, /if \(isFullPayload && sseSource && sseUsingLite\)/)
+  assert.match(combinedFrontendSrc, /!\((?:hasLoadedFullState|syncEngine\.hasLoadedFullState\(\)) && \(s\.status === 'running' \|\| s\.status === 'approval'\)\)/)
   assert.match(ctrlSrc, /\/transcript\?compact=1/)
-  assert.match(ctrlSrc, /if \(!hasLoadedInitialState\) return;/)
-  assert.match(ctrlSrc, /sseSource\.readyState === 0 && Date\.now\(\) - lastSseConnectAttemptAt < 15000/)
+  assert.match(syncSrc, /if \(!hasLoadedInitialState\) return;/)
+  assert.match(syncSrc, /sseSource\.readyState === 0 && (?:Date\.now|now)\(\) - lastSseConnectAttemptAt < 15000/)
   assert.match(ctrlSrc, /lastHandledNotifClickId/)
-  assert.match(ctrlSrc, /const needReconnect = !sseConnected \|\| idleMs > 5000;/)
+  assert.match(syncSrc, /const needReconnect = !sseConnected \|\| idleMs > 5000;/)
 
   const serverSrc = await readFile(join(process.cwd(), 'hub/server.js'), 'utf8')
   const focusIdx = serverSrc.indexOf('await client.focus()')

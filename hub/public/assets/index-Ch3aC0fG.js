@@ -18890,207 +18890,556 @@ function renderQrCodeSvg(text, { sizePx = 188, margin = 3 } = {}) {
 	for (let r = 0; r < n; r += 1) for (let c = 0; c < n; c += 1) if (grid[r][c]) path += `M${c + margin},${r + margin}h1v1h-1z`;
 	return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalDim} ${totalDim}" width="${sizePx}" height="${sizePx}" shape-rendering="crispEdges" style="border-radius:14px;background:#ffffff;border:1px solid #e2e8f0;box-shadow:0 4px 14px rgba(15,23,42,0.06);"><rect width="100%" height="100%" fill="#ffffff"/><path d="${path}" fill="#0f172a"/></svg>`;
 }
-// hub/web/src/state/delta-merge.js
-function applyMessagePatch(prevMsg, mp) {
-	if (!prevMsg || typeof prevMsg !== "object" || !mp || typeof mp !== "object") return null;
-	const nextMsg = { ...prevMsg };
-	if (mp.set && typeof mp.set === "object") Object.assign(nextMsg, mp.set);
-	if (mp.append && typeof mp.append === "object") for (const [k, suffix] of Object.entries(mp.append)) {
-		if (typeof nextMsg[k] !== "string" || typeof suffix !== "string") return null;
-		nextMsg[k] = nextMsg[k] + suffix;
-	}
-	if (Array.isArray(mp.toolsAppend) && mp.toolsAppend.length > 0) nextMsg.tools = [...Array.isArray(nextMsg.tools) ? nextMsg.tools : [], ...mp.toolsAppend];
-	if (Array.isArray(mp.del)) for (const k of mp.del) delete nextMsg[k];
-	return nextMsg;
-}
-function applyTaskPatch(prevTask, tp) {
-	if (!prevTask || typeof prevTask !== "object" || !tp || typeof tp !== "object") return null;
-	const nextTask = { ...prevTask };
-	if (tp.set && typeof tp.set === "object") Object.assign(nextTask, tp.set);
-	if (Array.isArray(tp.del)) for (const k of tp.del) delete nextTask[k];
-	if (tp.transcriptPatch && typeof tp.transcriptPatch === "object") {
-		if (!Array.isArray(prevTask.transcript)) return null;
-		const shift = Math.max(0, Number(tp.transcriptPatch.shift) || 0);
-		const keep = Math.max(0, Number(tp.transcriptPatch.keep) || 0);
-		if (shift > prevTask.transcript.length) return null;
-		const shifted = shift > 0 ? prevTask.transcript.slice(shift) : prevTask.transcript;
-		if (keep > shifted.length) return null;
-		const nextTr = shifted.slice(0, keep);
-		if (tp.transcriptPatch.patchAtKeep) {
-			const baseMsg = shifted[keep];
-			if (!baseMsg || typeof baseMsg !== "object") return null;
-			const patchedMsg = applyMessagePatch(baseMsg, tp.transcriptPatch.patchAtKeep);
-			if (!patchedMsg) return null;
-			nextTr.push(patchedMsg);
+// hub/web/src/state/auth-client.js
+function createAuthClient(deps = {}) {
+	const { isDemoMode = false, getDemoSandbox = () => null, closeSSE = () => {}, fetchState = async () => ({ ok: false }), connectSSE = () => {}, setConnectionBanner = () => {}, showToast = () => {}, fetchImpl = (...args) => globalThis.fetch(...args), storage = typeof localStorage !== "undefined" ? localStorage : null, documentRef = typeof document !== "undefined" ? document : null, navigatorRef = typeof navigator !== "undefined" ? navigator : null } = deps;
+	let authLockConfirmed = false;
+	let pendingAuthPollTimer = null;
+	function readStorage(key) {
+		try {
+			return storage ? storage.getItem(key) : null;
+		} catch {
+			return null;
 		}
-		if (Array.isArray(tp.transcriptPatch.tail) && tp.transcriptPatch.tail.length > 0) nextTr.push(...tp.transcriptPatch.tail);
-		nextTask.transcript = nextTr;
 	}
-	return nextTask;
-}
-function applyStateDelta(prevState, delta) {
-	if (!prevState || typeof prevState !== "object" || !Array.isArray(prevState.hosts)) return {
-		ok: false,
-		reason: "missing_base_state"
-	};
-	if (!delta || typeof delta !== "object") return {
-		ok: false,
-		reason: "invalid_delta"
-	};
-	const curSeq = Number(prevState.stateSeq) || 0;
-	const prevSeq = Number(delta.prevSeq) || 0;
-	const nextSeq = Number(delta.stateSeq) || 0;
-	if (!curSeq || !nextSeq) return {
-		ok: false,
-		reason: "uninitialized_seq"
-	};
-	if (curSeq === nextSeq) return {
-		ok: true,
-		state: prevState,
-		noop: true
-	};
-	if (nextSeq < curSeq) {
-		if (curSeq - nextSeq <= 16) return {
-			ok: true,
-			state: prevState,
-			noop: true,
-			stale: true
+	function writeStorage(key, val) {
+		try {
+			if (storage) storage.setItem(key, val);
+		} catch {}
+	}
+	function removeStorage(key) {
+		try {
+			if (storage) storage.removeItem(key);
+		} catch {}
+	}
+	function toggleAuthOverlay(show) {
+		const el = documentRef?.getElementById?.("authOverlay");
+		if (!el || !el.classList) return;
+		if (show) el.classList.add("show");
+		else el.classList.remove("show");
+	}
+	function getToken() {
+		if (isDemoMode) return "";
+		return readStorage("dsh_hub_token") || "";
+	}
+	function authHeaders(extra = {}) {
+		const tk = getToken();
+		const h = {
+			"content-type": "application/json",
+			...extra
 		};
-		return {
-			ok: false,
-			reason: "seq_reset",
-			curSeq,
-			prevSeq,
-			nextSeq
-		};
-	}
-	if (curSeq !== prevSeq) return {
-		ok: false,
-		reason: "seq_mismatch",
-		curSeq,
-		prevSeq,
-		nextSeq
-	};
-	const nextState = { ...prevState };
-	if (delta.top && typeof delta.top === "object") Object.assign(nextState, delta.top);
-	if (Array.isArray(delta.topDeleted)) for (const k of delta.topDeleted) delete nextState[k];
-	nextState.stateSeq = nextSeq;
-	if (delta.now !== void 0) nextState.now = delta.now;
-	const hasHostChanges = Array.isArray(delta.removedHostIds) && delta.removedHostIds.length > 0 || Array.isArray(delta.hosts) && delta.hosts.length > 0 || Array.isArray(delta.hostOrder);
-	const metaOnly = !hasHostChanges && !delta.top && (!Array.isArray(delta.topDeleted) || delta.topDeleted.length === 0);
-	if (!hasHostChanges) return {
-		ok: true,
-		state: nextState,
-		noop: false,
-		metaOnly
-	};
-	const removedHostSet = new Set(Array.isArray(delta.removedHostIds) ? delta.removedHostIds : []);
-	const hostMap = /* @__PURE__ */ new Map();
-	const currentOrder = [];
-	for (const h of prevState.hosts) {
-		if (!h || !h.hostId || removedHostSet.has(h.hostId)) continue;
-		hostMap.set(h.hostId, h);
-		currentOrder.push(h.hostId);
-	}
-	if (Array.isArray(delta.hosts)) for (const patch of delta.hosts) {
-		if (!patch || !patch.hostId) continue;
-		if (patch.fullHost) {
-			if (!hostMap.has(patch.hostId)) currentOrder.push(patch.hostId);
-			hostMap.set(patch.hostId, patch.fullHost);
-			continue;
+		if (tk) {
+			h["authorization"] = "Bearer " + tk;
+			h["x-hub-token"] = tk;
 		}
-		const prevHost = hostMap.get(patch.hostId);
-		if (!prevHost) return {
-			ok: false,
-			reason: "missing_host_for_patch",
-			hostId: patch.hostId
-		};
-		const nextHost = { ...prevHost };
-		if (patch.hostMeta && typeof patch.hostMeta === "object") Object.assign(nextHost, patch.hostMeta);
-		if (Array.isArray(patch.hostMetaDeleted)) for (const k of patch.hostMetaDeleted) delete nextHost[k];
-		if (patch.bridgeMeta || Array.isArray(patch.bridgeMetaDeleted) && patch.bridgeMetaDeleted.length > 0 || Array.isArray(patch.removedTaskIds) && patch.removedTaskIds.length > 0 || Array.isArray(patch.upsertedTasks) && patch.upsertedTasks.length > 0 || Array.isArray(patch.taskPatches) && patch.taskPatches.length > 0 || Array.isArray(patch.taskOrder)) {
-			const prevBridge = prevHost.bridgeState && typeof prevHost.bridgeState === "object" ? prevHost.bridgeState : {
-				tasks: [],
-				approvals: [],
-				workspaces: []
-			};
-			const nextBridge = { ...prevBridge };
-			if (patch.bridgeMeta && typeof patch.bridgeMeta === "object") Object.assign(nextBridge, patch.bridgeMeta);
-			if (Array.isArray(patch.bridgeMetaDeleted)) for (const k of patch.bridgeMetaDeleted) delete nextBridge[k];
-			if (Array.isArray(patch.removedTaskIds) && patch.removedTaskIds.length > 0 || Array.isArray(patch.upsertedTasks) && patch.upsertedTasks.length > 0 || Array.isArray(patch.taskPatches) && patch.taskPatches.length > 0 || Array.isArray(patch.taskOrder)) {
-				const removedTaskSet = new Set(Array.isArray(patch.removedTaskIds) ? patch.removedTaskIds : []);
-				const taskMap = /* @__PURE__ */ new Map();
-				const curTaskOrder = [];
-				for (const t of Array.isArray(prevBridge.tasks) ? prevBridge.tasks : []) {
-					if (!t || !t.id || removedTaskSet.has(t.id)) continue;
-					taskMap.set(t.id, t);
-					curTaskOrder.push(t.id);
-				}
-				if (Array.isArray(patch.upsertedTasks)) for (const ut of patch.upsertedTasks) {
-					if (!ut || !ut.id) continue;
-					if (!taskMap.has(ut.id)) curTaskOrder.push(ut.id);
-					taskMap.set(ut.id, ut);
-				}
-				if (Array.isArray(patch.taskPatches)) for (const tp of patch.taskPatches) {
-					if (!tp || !tp.id) continue;
-					const prevTask = taskMap.get(tp.id);
-					if (!prevTask) return {
-						ok: false,
-						reason: "missing_task_for_patch",
-						hostId: patch.hostId,
-						taskId: tp.id
-					};
-					const patchedTask = applyTaskPatch(prevTask, tp);
-					if (!patchedTask) return {
-						ok: false,
-						reason: "invalid_task_patch",
-						hostId: patch.hostId,
-						taskId: tp.id
-					};
-					taskMap.set(tp.id, patchedTask);
-				}
-				const finalTaskOrder = Array.isArray(patch.taskOrder) ? patch.taskOrder : curTaskOrder;
-				const nextTasks = [];
-				const includedIds = /* @__PURE__ */ new Set();
-				for (const tid of finalTaskOrder) {
-					const taskObj = taskMap.get(tid);
-					if (!taskObj) return {
-						ok: false,
-						reason: "missing_task_in_order",
-						hostId: patch.hostId,
-						taskId: tid
-					};
-					nextTasks.push(taskObj);
-					includedIds.add(tid);
-				}
-				for (const [tid, taskObj] of taskMap.entries()) if (!includedIds.has(tid)) nextTasks.push(taskObj);
-				nextBridge.tasks = nextTasks;
+		return h;
+	}
+	function getOrCreateClientDeviceId() {
+		try {
+			let id = readStorage("dsh_client_device_id") || "";
+			if (!id) {
+				id = "web_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+				writeStorage("dsh_client_device_id", id);
 			}
-			nextHost.bridgeState = nextBridge;
+			return id;
+		} catch {
+			return "web_ephemeral";
 		}
-		hostMap.set(patch.hostId, nextHost);
 	}
-	const finalHostOrder = Array.isArray(delta.hostOrder) ? delta.hostOrder : currentOrder;
-	const nextHosts = [];
-	const addedHosts = /* @__PURE__ */ new Set();
-	for (const hid of finalHostOrder) {
-		const hObj = hostMap.get(hid);
-		if (!hObj) return {
-			ok: false,
-			reason: "missing_host_in_order",
-			hostId: hid
-		};
-		nextHosts.push(hObj);
-		addedHosts.add(hid);
+	function detectClientDeviceName() {
+		const ua = navigatorRef?.userAgent || "";
+		if (/iPhone/i.test(ua)) return "iPhone Safari";
+		if (/iPad/i.test(ua)) return "iPad Safari";
+		if (/Android/i.test(ua)) return "Android 手机";
+		if (/Macintosh/i.test(ua)) return /Chrome/i.test(ua) ? "Mac Chrome" : "Mac Safari";
+		if (/Windows/i.test(ua)) return "Windows 浏览器";
+		return "浏览器设备";
 	}
-	for (const [hid, hObj] of hostMap.entries()) if (!addedHosts.has(hid)) nextHosts.push(hObj);
-	nextState.hosts = nextHosts;
+	function cancelPendingAuthWait() {
+		if (pendingAuthPollTimer) {
+			clearInterval(pendingAuthPollTimer);
+			pendingAuthPollTimer = null;
+		}
+		const box = documentRef?.getElementById?.("authPendingBox");
+		if (box) box.style.display = "none";
+	}
+	function startPendingAuthPolling(requestId, verifyCode) {
+		cancelPendingAuthWait();
+		const box = documentRef?.getElementById?.("authPendingBox");
+		const codeEl = documentRef?.getElementById?.("authPendingCode");
+		const hintEl = documentRef?.getElementById?.("authPendingHint");
+		if (codeEl) codeEl.textContent = String(verifyCode || "");
+		if (hintEl) hintEl.textContent = "已向你的信任手机发送通知，请核对上方 6 位码后在手机点击「允许登录」";
+		if (box) box.style.display = "block";
+		pendingAuthPollTimer = setInterval(async () => {
+			try {
+				const r = await fetchImpl(`/api/auth/device-request/${encodeURIComponent(requestId)}`);
+				const d = await r.json().catch(() => ({}));
+				if (d.status === "approved" && d.token) {
+					cancelPendingAuthWait();
+					authLockConfirmed = false;
+					writeStorage("dsh_hub_token", d.token);
+					if (d.deviceId) writeStorage("dsh_client_device_id", d.deviceId);
+					toggleAuthOverlay(false);
+					showToast("🔓 手机已批准此设备登录");
+					await fetchState({ forceFresh: true });
+					connectSSE();
+				} else if (d.status === "rejected") {
+					cancelPendingAuthWait();
+					showToast("🚫 已在信任手机上拒绝本次登录请求");
+				} else if (d.status === "expired" || r.status === 410) {
+					cancelPendingAuthWait();
+					showToast("⏱️ 登录审批已超时，请重新输入密码发起");
+				}
+			} catch {}
+		}, 2e3);
+	}
+	async function verifyCandidateToken(candidateToken, timeoutMs = 25e3) {
+		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+		const timer = ctrl ? setTimeout(() => {
+			try {
+				ctrl.abort();
+			} catch {}
+		}, timeoutMs) : null;
+		try {
+			const headers = { "content-type": "application/json" };
+			const tk = String(candidateToken ?? "").trim();
+			if (tk) {
+				headers["authorization"] = "Bearer " + tk;
+				headers["x-hub-token"] = tk;
+			}
+			const res = await fetchImpl("/api/auth/verify", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					deviceId: getOrCreateClientDeviceId(),
+					deviceName: detectClientDeviceName()
+				}),
+				...ctrl ? { signal: ctrl.signal } : {}
+			});
+			const data = await res.json().catch(() => ({}));
+			if (res.status === 202 && data?.pendingApproval) return {
+				ok: false,
+				pendingApproval: true,
+				requestId: data.requestId,
+				verifyCode: data.verifyCode,
+				expiresAt: data.expiresAt,
+				error: data.error
+			};
+			if (res.status === 401) return {
+				ok: false,
+				unauthorized: true
+			};
+			if (res.ok && data?.ok) return {
+				ok: true,
+				authRequired: Boolean(data.authRequired),
+				deviceToken: data.deviceToken || "",
+				deviceId: data.deviceId || ""
+			};
+			return {
+				ok: false,
+				unauthorized: false,
+				error: data?.error || `HTTP ${res.status}`
+			};
+		} catch (err) {
+			return {
+				ok: false,
+				unauthorized: false,
+				error: err && err.name === "AbortError" ? "连接超时，请检查网络后重试" : err?.message || "网络异常"
+			};
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+	async function apiFetch(path, options = {}) {
+		const demoSandbox = getDemoSandbox();
+		if (isDemoMode && demoSandbox) {
+			authLockConfirmed = false;
+			toggleAuthOverlay(false);
+			return demoSandbox.handleApiFetch(path, options);
+		}
+		const sentToken = getToken();
+		const res = await fetchImpl(path, {
+			...options,
+			headers: authHeaders(options.headers || {})
+		});
+		if (res.status === 401 || res.status === 403) {
+			let errCode = "";
+			if (res.status === 403) {
+				const errData = await (typeof res.clone === "function" ? res.clone() : res).json().catch(() => ({}));
+				errCode = String(errData?.code || "");
+			}
+			if (res.status === 401 || errCode === "DEVICE_APPROVAL_REQUIRED") {
+				if (getToken() !== sentToken) throw new Error("Superseded");
+				authLockConfirmed = true;
+				closeSSE();
+				toggleAuthOverlay(true);
+				throw new Error("Unauthorized");
+			}
+		}
+		authLockConfirmed = false;
+		toggleAuthOverlay(false);
+		return res;
+	}
+	async function apiFetchWithTimeout(path, options = {}, timeoutMs = 1e4) {
+		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+		const timer = ctrl ? setTimeout(() => {
+			try {
+				ctrl.abort();
+			} catch {}
+		}, timeoutMs) : null;
+		try {
+			return await apiFetch(path, {
+				cache: "no-store",
+				...options,
+				...ctrl ? { signal: ctrl.signal } : {}
+			});
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+	async function submitAuthLogin() {
+		const inputEl = documentRef?.getElementById?.("authTokenInput");
+		const raw = String(inputEl?.value || "").trim();
+		if (!raw) return;
+		cancelPendingAuthWait();
+		const btnEl = documentRef?.querySelector?.("#authOverlay button.primary-block-btn");
+		const origBtnText = btnEl ? btnEl.textContent : "";
+		if (btnEl) {
+			btnEl.disabled = true;
+			btnEl.textContent = "⏳ 正在验证解锁...";
+		}
+		try {
+			if (/^[A-Z0-9]{6}$/i.test(raw)) try {
+				const exRes = await fetchImpl("/api/pairing/exchange", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						code: raw.toUpperCase(),
+						deviceId: getOrCreateClientDeviceId(),
+						deviceName: detectClientDeviceName()
+					})
+				});
+				const exData = await exRes.json().catch(() => ({}));
+				if (exRes.ok && exData.token) {
+					authLockConfirmed = false;
+					writeStorage("dsh_hub_token", exData.token);
+					if (exData.deviceId) writeStorage("dsh_client_device_id", exData.deviceId);
+					toggleAuthOverlay(false);
+					showToast("🔓 配对解锁成功，正在加载数据...");
+					const paired = await fetchState({ forceFresh: true });
+					if (!paired.ok && !paired.superseded) {
+						setConnectionBanner(true);
+						showToast("⚠️ 已解锁，正在同步数据，请稍候…");
+					}
+					connectSSE();
+					return;
+				}
+				if (exRes.status === 429) {
+					showToast("❌ " + (exData.error || "尝试次数过多，请稍后再试"));
+					return;
+				}
+			} catch {}
+			const check = await verifyCandidateToken(raw, 25e3);
+			if (check.pendingApproval && check.requestId) {
+				authLockConfirmed = true;
+				toggleAuthOverlay(true);
+				showToast("🔐 已推送到信任手机，请在手机上点击批准");
+				startPendingAuthPolling(check.requestId, check.verifyCode);
+				return;
+			}
+			if (!check.ok) {
+				if (check.unauthorized) {
+					removeStorage("dsh_hub_token");
+					authLockConfirmed = true;
+					showToast("❌ 访问密码或配对码不正确，请重试");
+					toggleAuthOverlay(true);
+					try {
+						inputEl.select();
+					} catch {}
+				} else showToast("❌ 无法连接总控台：" + (check.error || "网络异常"));
+				return;
+			}
+			authLockConfirmed = false;
+			writeStorage("dsh_hub_token", check.deviceToken || raw);
+			if (check.deviceId) writeStorage("dsh_client_device_id", check.deviceId);
+			toggleAuthOverlay(false);
+			showToast("🔓 解锁成功");
+			const state = await fetchState({ forceFresh: true });
+			connectSSE();
+			if (!state.ok && !state.superseded) {
+				if (state.unauthorized) {
+					removeStorage("dsh_hub_token");
+					authLockConfirmed = true;
+					showToast("❌ 访问密码校验已失效，请重新输入");
+					toggleAuthOverlay(true);
+				} else setConnectionBanner(true);
+			}
+		} finally {
+			if (btnEl) {
+				btnEl.disabled = false;
+				btnEl.textContent = origBtnText;
+			}
+		}
+	}
+	function lockAndLogout() {
+		removeStorage("dsh_hub_token");
+		authLockConfirmed = true;
+		closeSSE();
+		toggleAuthOverlay(true);
+		showToast("🔒 已锁定当前浏览器");
+	}
 	return {
-		ok: true,
-		state: nextState,
-		noop: false,
-		metaOnly
+		getToken,
+		authHeaders,
+		isAuthLockConfirmed: () => authLockConfirmed,
+		setAuthLockConfirmed: (val) => {
+			authLockConfirmed = Boolean(val);
+		},
+		getOrCreateClientDeviceId,
+		detectClientDeviceName,
+		cancelPendingAuthWait,
+		startPendingAuthPolling,
+		verifyCandidateToken,
+		apiFetch,
+		apiFetchWithTimeout,
+		submitAuthLogin,
+		lockAndLogout
 	};
+}
+// hub/web/src/utils/session-labels.js
+function escapeAttr(str) {
+	return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function renderHarnessBadgeHtml(harness = "dsh", variant = "row", titleText = "") {
+	const symId = harness === "antigravity-ide" ? "dsh-icon-ide" : harness === "workbuddy" ? "dsh-icon-workbuddy" : harness === "codex" ? "dsh-icon-codex" : harness === "claude" ? "dsh-icon-claude" : harness === "doubao" ? "dsh-icon-doubao" : "dsh-icon-dsh";
+	const titleAttr = titleText ? ` title="${escapeAttr(titleText)}"` : "";
+	return `<span class="harness-icon-badge ${escapeAttr(variant)}"${titleAttr}><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#${symId}"/></svg></span>`;
+}
+function stripRedundantProjectPrefix(rawTitle, rawProject) {
+	const title = String(rawTitle || "").trim();
+	const project = String(rawProject || "").trim();
+	if (!title || !project) return title;
+	const prefix = `${project} / `;
+	if (title.startsWith(prefix)) return title.slice(prefix.length).trim() || title;
+	return title;
+}
+function formatCompactProjectLabel(rawProject, nowDate = /* @__PURE__ */ new Date()) {
+	const raw = String(rawProject || "").trim();
+	if (!raw) return "默认工作区";
+	const m = /^(\d{4})[-_](\d{1,2})[-_](\d{1,2})(?:[-_T](\d{1,2})[-_:](\d{2})(?:[-_:](\d{2}))?)?$/.exec(raw);
+	if (m) {
+		const y = Number(m[1]);
+		const mo = Number(m[2]);
+		const d = Number(m[3]);
+		if (y >= 2020 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+			const isSameYear = nowDate.getFullYear() === y;
+			const isSameDay = isSameYear && nowDate.getMonth() + 1 === mo && nowDate.getDate() === d;
+			const hasTime = m[4] != null && m[5] != null;
+			const mmdd = `${String(mo).padStart(2, "0")}/${String(d).padStart(2, "0")}`;
+			if (isSameDay && hasTime) return `${Number(m[4])}:${String(m[5]).padStart(2, "0")}`;
+			const hhmmPadded = hasTime ? `${String(Number(m[4])).padStart(2, "0")}:${String(m[5]).padStart(2, "0")}` : "";
+			if (isSameYear) return hasTime ? `${mmdd} ${hhmmPadded}` : mmdd;
+			return hasTime ? `${y}/${mmdd} ${hhmmPadded}` : `${y}/${mmdd}`;
+		}
+	}
+	return raw;
+}
+function normalizeDeviceModelShort(rawModel, { compact = false } = {}) {
+	const clean = String(rawModel || "").trim();
+	if (!clean) return "";
+	if (/^macbook[\s-]*air\b/i.test(clean)) return "Air";
+	if (/^macbook[\s-]*pro\b/i.test(clean)) return "MBP";
+	if (/^mac[\s-]*mini\b/i.test(clean)) return compact ? "Mini" : "Mac mini";
+	if (/^mac[\s-]*studio\b/i.test(clean)) return "Studio";
+	if (/^mac[\s-]*pro\b/i.test(clean)) return compact ? "Pro" : "Mac Pro";
+	if (/^imac\b/i.test(clean)) return "iMac";
+	return clean;
+}
+function buildShortHostNameMap(hosts = []) {
+	const parsed = (hosts || []).map((h) => {
+		const raw = String(h?.hostName || h?.hostId || "").trim().replace(/\.(local|lan)$/i, "");
+		let owner = "";
+		let device = raw;
+		const zhSplit = /^(.+?)的\s*(.+)$/.exec(raw);
+		const enSplit = !zhSplit ? /^(.+?)(?:'s|’s)\s+(.+)$/i.exec(raw) : null;
+		if (zhSplit) {
+			owner = zhSplit[1].trim();
+			device = zhSplit[2].trim();
+		} else if (enSplit) {
+			owner = enSplit[1].trim();
+			device = enSplit[2].trim();
+		} else {
+			const slugMac = /^([a-z0-9_-]+?)(?:-|de)(MacBook[- ]?Air|MacBook[- ]?Pro|Mac[- ]?mini|Mac[- ]?Studio|iMac|Mac[- ]?Pro)$/i.exec(raw);
+			if (slugMac) {
+				owner = slugMac[1].trim();
+				device = slugMac[2].replace(/-/g, " ").trim();
+			}
+		}
+		let shortBase = "";
+		let compactBase = "";
+		if (/^(电脑|pc|computer|laptop|host)$/i.test(device) && owner) {
+			shortBase = owner;
+			compactBase = owner;
+		} else {
+			shortBase = normalizeDeviceModelShort(device, { compact: false }) || raw;
+			compactBase = normalizeDeviceModelShort(device, { compact: true }) || shortBase;
+		}
+		return {
+			hostId: h?.hostId || raw,
+			raw,
+			owner,
+			shortBase,
+			compactBase
+		};
+	});
+	const baseCounts = {};
+	for (const item of parsed) baseCounts[item.compactBase] = (baseCounts[item.compactBase] || 0) + 1;
+	const provisional = parsed.map((item) => {
+		if (baseCounts[item.compactBase] > 1 && item.owner) {
+			const cleanOwner = item.owner.length > 6 ? item.owner.slice(0, 6) : item.owner;
+			return {
+				...item,
+				label: `${cleanOwner}·${item.compactBase}`
+			};
+		}
+		return {
+			...item,
+			label: item.shortBase
+		};
+	});
+	const labelCounts = {};
+	for (const item of provisional) labelCounts[item.label] = (labelCounts[item.label] || 0) + 1;
+	const map = {};
+	for (const item of provisional) if (labelCounts[item.label] > 1 && item.owner.length > 6) {
+		const tailOwner = `${item.owner.slice(0, 4)}…${item.owner.slice(-1)}`;
+		map[item.hostId] = `${tailOwner}·${item.compactBase}`;
+	} else map[item.hostId] = item.label;
+	return map;
+}
+/**
+* Compute session list sort priority:
+* 1. Pinned (`pinned: true`) always stays fixed at the very top of the list (10 + base state priority)
+* 2. Needs Approval / Choice (`status === 'approval'`) -> 4
+* 3. Unread Conclusion / Unread Interrupted (`hasUnreadConclusion || isUnreadInterrupted`) -> 3
+* 4. Actively Running / Queued (`status === 'running' || queuedCount > 0`) -> 2
+* 5. Read / Idle historical conversations -> 0 (sorted by `updatedAt` desc)
+*/
+function computeSessionSortPriority(s) {
+	if (!s) return 0;
+	let base = 0;
+	if (s.status === "approval") base = 4;
+	else if (s.hasUnreadConclusion || s.isUnreadInterrupted) base = 3;
+	else if (s.status === "running" || (Number(s.queuedCount) || 0) > 0) base = 2;
+	return s.pinned ? 10 + base : base;
+}
+/**
+* Compute a stable sort timestamp that prevents running sessions from leapfrogging
+* each other every few seconds as tool calls bump `updatedAt`:
+* - `approval`: anchored on approval creation time (fallback lastUserInputAt / updatedAt)
+* - `hasUnreadConclusion` / `isUnreadInterrupted`: anchored on conclusion / interruption time
+* - `running` / queued: anchored on explicit `sortTime` or `lastUserInputAt` (when the user
+*   started the current turn), staying steady while tools execute
+* - `idle`: normal `updatedAt` desc
+*/
+function computeSessionSortTime(s) {
+	if (!s) return 0;
+	const explicit = Number(s.sortTime) || 0;
+	if (explicit > 0) return explicit;
+	if (s.status === "approval") return Number(s.approvalObj?.createdAt) || Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
+	if (s.hasUnreadConclusion) return Math.max(Number(s.lastConclusionAt) || 0, Number(s.updatedAt) || 0);
+	if (s.isUnreadInterrupted) return Math.max(Number(s.lastInterruptedAt) || 0, Number(s.updatedAt) || 0);
+	if (s.status === "running" || (Number(s.queuedCount) || 0) > 0) return Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
+	return Number(s.updatedAt) || 0;
+}
+function sortNormalizedSessions(list = []) {
+	return [...list].sort((a, b) => {
+		const pa = computeSessionSortPriority(a);
+		const pb = computeSessionSortPriority(b);
+		if (pa !== pb) return pb - pa;
+		const tb = computeSessionSortTime(b);
+		const ta = computeSessionSortTime(a);
+		if (tb !== ta) return tb - ta;
+		return String(a?.id || "").localeCompare(String(b?.id || ""));
+	});
+}
+var HARNESS_CAPABILITY_MATRIX = [
+	{
+		id: "dsh",
+		label: "DSH",
+		canView: true,
+		canPrompt: true,
+		canStop: true,
+		approveState: "supported",
+		canSteer: true
+	},
+	{
+		id: "antigravity-ide",
+		label: "Antigravity IDE",
+		canView: true,
+		canPrompt: true,
+		canStop: true,
+		approveState: "supported",
+		canSteer: true
+	},
+	{
+		id: "codex",
+		label: "Codex",
+		canView: true,
+		canPrompt: true,
+		canStop: true,
+		approveState: "supported",
+		canSteer: true
+	},
+	{
+		id: "workbuddy",
+		label: "WorkBuddy",
+		canView: true,
+		canPrompt: true,
+		canStop: true,
+		approveState: "supported",
+		canSteer: true
+	},
+	{
+		id: "claude",
+		label: "Claude Code",
+		canView: true,
+		canPrompt: true,
+		canStop: true,
+		approveState: "supported",
+		canSteer: false
+	},
+	{
+		id: "doubao",
+		label: "豆包电脑版",
+		canView: true,
+		canPrompt: false,
+		canStop: false,
+		approveState: "unsupported",
+		canSteer: false
+	}
+];
+function renderCapabilityMatrixRowsHtml(rows = HARNESS_CAPABILITY_MATRIX) {
+	return rows.map((row, idx) => {
+		const borderStyle = idx < rows.length - 1 ? " style=\"border-bottom:1px solid var(--hairline);\"" : "";
+		const viewCell = row.canView ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
+		const promptCell = row.canPrompt ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
+		const stopCell = row.canStop ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
+		const approveCell = row.approveState === "supported" ? "<td>✅</td>" : row.approveState === "planned" ? "<td style=\"color:var(--muted);\">计划中</td>" : "<td style=\"color:var(--muted);\">—</td>";
+		const steerCell = row.canSteer ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
+		return `<tr${borderStyle}>
+                    <td style="text-align:left;padding:7px 4px;font-weight:700;"><span style="display:inline-flex;align-items:center;gap:6px;">${renderHarnessBadgeHtml(row.id, "inline")}<span>${escapeAttr(row.label)}</span></span></td>
+                    ${viewCell}${promptCell}${stopCell}${approveCell}${steerCell}
+                  </tr>`;
+	}).join("\n");
+}
+/**
+* Single source of truth for whether a host is actively reachable right now
+* (within the 1-minute heartbeat window).
+*/
+function isHostLiveOnline(host) {
+	if (!host || typeof host !== "object") return false;
+	return host.online !== false && host.activelyConnected !== false;
 }
 // hub/shared/session-policy.js
 var DEFAULT_HEAVY_TASK_FIELDS = Object.freeze([
@@ -19323,6 +19672,1365 @@ function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, task = {}
 	if (!task?.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === task.sessionRev) return true;
 	if (!isRunning && (Boolean(task?.wireTruncated) || isLikelyTruncatedReplyText(safeWire))) return true;
 	return false;
+}
+// hub/web/src/state/session-store.js
+var OPT_MSGS_STORAGE_KEY = "dsh_optimistic_msgs_v1";
+function matchesOptimisticUserText(msgText, opt) {
+	const m = String(msgText || "").trim();
+	if (!m) return false;
+	const full = String((typeof opt === "object" ? opt?.text : opt) || "").trim();
+	const raw = String((typeof opt === "object" ? opt?.rawText || opt?.text : opt) || "").trim();
+	return Boolean(full && m === full || raw && (m === raw || m.startsWith(`${raw}\n`)));
+}
+function hasOptimisticSyncedToWire(wireTranscript, serverTotalCount, opt) {
+	if (!Array.isArray(wireTranscript) || wireTranscript.length === 0) return false;
+	let sameCount = 0;
+	let lastMatchIdx = -1;
+	for (let i = 0; i < wireTranscript.length; i += 1) {
+		const m = wireTranscript[i];
+		if (m && m.role === "user" && matchesOptimisticUserText(m.text, opt)) {
+			sameCount += 1;
+			lastMatchIdx = i;
+		}
+	}
+	if (lastMatchIdx < 0) return false;
+	const baseSame = typeof opt?.baselineSameUserCount === "number" ? opt.baselineSameUserCount : 0;
+	const baseTotal = typeof opt?.baselineTotalCount === "number" ? opt.baselineTotalCount : 0;
+	if (baseSame === 0) return true;
+	if (sameCount > baseSame) return true;
+	if (serverTotalCount > baseTotal && lastMatchIdx >= Math.max(0, wireTranscript.length - 3)) return true;
+	return false;
+}
+function formatHostTelemetry(host) {
+	const sys = host?.bridgeState?.systemTelemetry || host?.systemTelemetry || null;
+	const power = sys?.power || null;
+	const net = sys?.network || null;
+	const isOnline = Boolean(host && host.online !== false && host.activelyConnected !== false);
+	const powerIcon = power?.icon || (power?.hasBattery ? "🔋" : "🔌");
+	const powerShort = power?.shortLabel || (power?.hasBattery && power?.percent != null ? `${power.percent}%` : power ? "电源直供" : "供电正常");
+	const powerDetail = power?.label || (power ? powerShort : "供电正常");
+	const netIcon = net?.icon || "📶";
+	const rttStr = net?.rttMs ? `${net.rttMs}ms` : "";
+	const netShort = net?.shortLabel || `${net?.kindLabel || "网络"}${rttStr ? ` ${rttStr}` : ""}`;
+	const netDetail = net?.label || `${net?.kindLabel || "在线"}${net?.localIp ? ` (${net.localIp})` : ""}${rttStr ? ` · ${rttStr}` : ""}`;
+	const lowBattery = Boolean(power?.lowBattery);
+	const slowNet = Boolean(net?.rttMs && net.rttMs > 600);
+	return {
+		hasTelemetry: Boolean(sys),
+		isOnline,
+		lowBattery,
+		slowNet,
+		powerIcon,
+		powerShort,
+		powerDetail,
+		netIcon,
+		netShort,
+		netDetail,
+		compactBadge: `${powerIcon} ${powerShort} · ${netIcon} ${netShort}`,
+		fullLine: `${powerIcon} ${powerDetail} · ${netIcon} ${netDetail}`
+	};
+}
+function getHostProjects(host) {
+	if (!host) return [];
+	const map = /* @__PURE__ */ new Map();
+	for (const w of host.bridgeState?.workspaces || []) if (w.cwd) {
+		const name = w.name || w.cwd.split("/").filter(Boolean).pop() || w.cwd;
+		map.set(name, w.cwd);
+	}
+	for (const t of host.bridgeState?.tasks || []) if (t.cwd) {
+		const name = t.project || t.cwd.split("/").filter(Boolean).pop() || t.cwd;
+		if (!map.has(name)) map.set(name, t.cwd);
+	}
+	if (map.size === 0) map.set("默认工作区", "");
+	return [...map.entries()].map(([name, cwd]) => ({
+		name,
+		cwd
+	}));
+}
+function createSessionStore(deps = {}) {
+	const { isDemoMode = false, apiFetch = async () => ({ ok: false }), saveCachedSnapshot = () => {}, getCurrentHostId = () => "ALL_HOSTS", getActiveSessionId = () => "", isChatOpenNow = () => {
+		if (typeof document === "undefined") return false;
+		return document.visibilityState !== "hidden" && (Boolean(document.getElementById("chatFullscreen")?.classList.contains("open")) || Boolean(document.body?.classList?.contains("DesktopSplitMode")));
+	}, storage = typeof localStorage !== "undefined" ? localStorage : null, sessionStoreRef = typeof sessionStorage !== "undefined" ? sessionStorage : null, windowRef = typeof window !== "undefined" ? window : null, now = () => Date.now() } = deps;
+	let hubState = {
+		hosts: [],
+		activeHostId: "",
+		migrations: [],
+		shares: [],
+		pushSubscriptions: [],
+		apnsDevices: [],
+		apnsConfig: null
+	};
+	const pinnedMap = {};
+	const seenMap = {};
+	const seenSigMap = {};
+	if (!isDemoMode && storage) {
+		try {
+			Object.assign(pinnedMap, JSON.parse(storage.getItem("dsh_pinned_v4") || "{}") || {});
+		} catch {}
+		try {
+			Object.assign(seenMap, JSON.parse(storage.getItem("dsh_seen_v4") || "{}") || {});
+		} catch {}
+		try {
+			Object.assign(seenSigMap, JSON.parse(storage.getItem("dsh_seen_sig_v1") || "{}") || {});
+		} catch {}
+	}
+	const expandedTranscriptBySession = /* @__PURE__ */ new Map();
+	const hydratedWireTranscriptBySession = /* @__PURE__ */ new Map();
+	const hydratingWireSessionIds = /* @__PURE__ */ new Set();
+	const hostHydratedSessionRevBySession = /* @__PURE__ */ new Map();
+	const runningSortAnchorBySession = /* @__PURE__ */ new Map();
+	let legacyPinsMigratedThisSession = false;
+	let fallbackOptimisticMsgs = {};
+	const subscribers = /* @__PURE__ */ new Set();
+	function persistPinnedMap() {
+		if (isDemoMode || !storage) return;
+		try {
+			storage.setItem("dsh_pinned_v4", JSON.stringify(pinnedMap));
+		} catch {}
+	}
+	function persistSeenMaps() {
+		if (isDemoMode || !storage) return;
+		try {
+			storage.setItem("dsh_seen_v4", JSON.stringify(seenMap));
+			storage.setItem("dsh_seen_sig_v1", JSON.stringify(seenSigMap));
+		} catch {}
+	}
+	function ensureOptimisticMsgsMap() {
+		if (windowRef) {
+			if (!windowRef.__dshOptimisticMsgs) try {
+				const raw = sessionStoreRef ? sessionStoreRef.getItem(OPT_MSGS_STORAGE_KEY) : null;
+				windowRef.__dshOptimisticMsgs = raw ? JSON.parse(raw) || {} : {};
+			} catch {
+				windowRef.__dshOptimisticMsgs = {};
+			}
+			return windowRef.__dshOptimisticMsgs;
+		}
+		return fallbackOptimisticMsgs;
+	}
+	function persistOptimisticMsgsMap() {
+		try {
+			const data = windowRef ? windowRef.__dshOptimisticMsgs || {} : fallbackOptimisticMsgs;
+			if (sessionStoreRef) sessionStoreRef.setItem(OPT_MSGS_STORAGE_KEY, JSON.stringify(data));
+		} catch {}
+	}
+	function setHubState(nextState, { reconcilePins = true } = {}) {
+		hubState = nextState || {
+			hosts: [],
+			activeHostId: "",
+			migrations: [],
+			shares: [],
+			pushSubscriptions: [],
+			apnsDevices: [],
+			apnsConfig: null
+		};
+		if (reconcilePins && !isDemoMode && reconcileLocalPinnedMapFromState(pinnedMap, hubState)) persistPinnedMap();
+		for (const listener of subscribers) try {
+			listener(hubState);
+		} catch {}
+		return hubState;
+	}
+	function subscribe(listener) {
+		if (typeof listener !== "function") return () => {};
+		subscribers.add(listener);
+		return () => {
+			subscribers.delete(listener);
+		};
+	}
+	function syncSessionReadToServer(sessionId, sig, at) {
+		if (!sessionId) return;
+		const readTs = Number(at) || now();
+		hubState.sessionReadState = hubState.sessionReadState || {};
+		hubState.sessionReadState[sessionId] = {
+			unread: false,
+			sig: String(sig || ""),
+			at: readTs
+		};
+		try {
+			if (windowRef && typeof CustomEvent === "function") windowRef.dispatchEvent(new CustomEvent("dsh:session-read", { detail: {
+				sessionId: String(sessionId),
+				readTs
+			} }));
+		} catch {}
+		apiFetch("/api/sessions/read", {
+			method: "POST",
+			body: JSON.stringify({
+				sessionId,
+				sig: String(sig || ""),
+				at: readTs
+			})
+		}).catch(() => {});
+	}
+	function syncSessionPinToServer(sessionId, hostId, pinned) {
+		if (!sessionId) return;
+		const isPinned = Boolean(pinned);
+		const ts = now();
+		hubState.sessionPinState = hubState.sessionPinState || {};
+		hubState.sessionPinState[sessionId] = {
+			pinned: isPinned,
+			at: ts,
+			source: "client"
+		};
+		if (isPinned) pinnedMap[sessionId] = true;
+		else delete pinnedMap[sessionId];
+		persistPinnedMap();
+		saveCachedSnapshot(hubState, { force: true });
+		apiFetch("/api/sessions/pin", {
+			method: "POST",
+			body: JSON.stringify({
+				sessionId,
+				hostId: String(hostId || ""),
+				pinned: isPinned,
+				at: ts
+			})
+		}).catch(() => {});
+	}
+	function maybeMigrateLegacyLocalPinsToServer() {
+		if (legacyPinsMigratedThisSession) return;
+		if (!hubState || !Array.isArray(hubState.hosts) || hubState.hosts.length === 0) return;
+		legacyPinsMigratedThisSession = true;
+		try {
+			if (storage && storage.getItem("dsh_pinned_migrated_v1") === "1") return;
+			const srvPins = hubState.sessionPinState || {};
+			for (const [sid, val] of Object.entries(pinnedMap || {})) {
+				if (!val || Object.prototype.hasOwnProperty.call(srvPins, sid)) continue;
+				syncSessionPinToServer(sid, (hubState.hosts || []).find((h) => Array.isArray(h?.bridgeState?.tasks) && h.bridgeState.tasks.some((t) => t && t.id === sid))?.hostId || "", true);
+			}
+			if (storage) storage.setItem("dsh_pinned_migrated_v1", "1");
+		} catch {}
+	}
+	function getNormalizedSessions(opts = {}) {
+		const filterHostId = opts.hostId !== void 0 ? opts.hostId : getCurrentHostId();
+		const activeSessionId = opts.activeSessionId !== void 0 ? opts.activeSessionId : getActiveSessionId();
+		const chatOpenNow = opts.isChatOpenNow !== void 0 ? Boolean(opts.isChatOpenNow) : Boolean(isChatOpenNow());
+		const list = [];
+		const optMap = ensureOptimisticMsgsMap();
+		let optMapDirty = false;
+		const nowMs = now();
+		for (const h of hubState.hosts || []) {
+			if (filterHostId && filterHostId !== "ALL_HOSTS" && h.hostId !== filterHostId) continue;
+			const tasks = h.bridgeState?.tasks || [];
+			const localSettling = windowRef && windowRef.__dshSettlingApprovals || {};
+			const approvals = (h.bridgeState?.approvals || []).map((a) => {
+				if (a?.code && localSettling[a.code] && nowMs - localSettling[a.code].at < 45e3 && !a.lastError) return {
+					...a,
+					settling: true,
+					settlingDecision: localSettling[a.code].decision
+				};
+				return a;
+			});
+			for (const t of tasks) {
+				if (t?.isSubagent || t?.origin === "subagent" || t?.parentConversationId) continue;
+				if (String(t?.harness || "") === "antigravity-ide" && Array.isArray(t?.transcript) && t.transcript.length > 0 && !t.transcript.some((m) => m?.role === "user")) continue;
+				if (/^workbuddy:\d+$/.test(String(t?.id || "").trim()) && (!Array.isArray(t?.transcript) || t.transcript.length === 0) && !(Number(t?.messageCount) > 0) && t?.status !== "running" && t?.status !== "approval" && !t?.pendingApproval) continue;
+				const ts = t.updatedAt || t.lastActivity || 0;
+				const pendingApp = approvals.find((a) => a.agentId === t.id);
+				const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
+				const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
+				let wireTranscript = rawWireTranscript;
+				const isTaskRunningOrApproval = t.status === "running" || t.status === "approval";
+				if (shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, t)) {
+					const sameHydratedRev = !t.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === t.sessionRev;
+					wireTranscript = mergeRicherTranscript(hydratedWire.transcript, rawWireTranscript, {
+						sameRev: sameHydratedRev,
+						isRunning: isTaskRunningOrApproval
+					});
+				}
+				const serverWireTotalCount = Math.max(Number(t.totalTranscriptCount) || 0, Number(t.messageCount) || 0, wireTranscript.length);
+				const expandedEntry = expandedTranscriptBySession.get(t.id);
+				let baseTranscript = [...wireTranscript];
+				if (expandedEntry && Array.isArray(expandedEntry.transcript) && (expandedEntry.transcript.length > wireTranscript.length || expandedEntry.transcript.length === wireTranscript.length && getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript))) baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
+					sameRev: false,
+					isRunning: isTaskRunningOrApproval
+				});
+				const pendingPromptCmds = (h.pendingCommands || []).filter((c) => c && c.agentId === t.id && (c.type === "prompt" || c.type === "steer"));
+				const inflightPromptCmds = (h.inflightCommands || []).filter((c) => c && c.agentId === t.id && (c.type === "prompt" || c.type === "steer"));
+				const isHostOnlineNow = isHostLiveOnline(h);
+				const queuedCmds = pendingPromptCmds.filter((c) => c.queued || !isHostOnlineNow);
+				const dispatchingCmds = pendingPromptCmds.filter((c) => !c.queued && isHostOnlineNow);
+				const expiredCmds = (h.recentResults || []).filter((r) => r && r.expired && (r.type === "prompt" || r.type === "steer") && r.agentId === t.id && r.text);
+				const cancelledOrFailedIds = new Set((h.recentResults || []).filter((r) => r && r.id && (r.cancelled || r.ok === false)).map((r) => r.id));
+				const optimisticList = optMap[t.id] || [];
+				const serverConcludedAt = t.status === "idle" && !t.isMidTurn ? Math.max(Number(t.lastConclusionAt) || 0, t.turnState === "conclusion" ? Number(t.updatedAt) || 0 : 0) : 0;
+				const remainingOpt = [];
+				const renderedOptItems = [];
+				for (const opt of optimisticList) {
+					if (!opt || nowMs - opt.time >= 18e4) {
+						optMapDirty = true;
+						continue;
+					}
+					if (Boolean(t.status === "idle" && !t.isMidTurn && (serverConcludedAt > 0 && serverConcludedAt > (opt.time || 0) || typeof opt.baselineTotalCount === "number" && serverWireTotalCount >= opt.baselineTotalCount + 2)) || opt.cmdId && cancelledOrFailedIds.has(opt.cmdId) || hasOptimisticSyncedToWire(wireTranscript, serverWireTotalCount, opt) || expiredCmds.some((ec) => opt.cmdId && ec.id === opt.cmdId || matchesOptimisticUserText(ec.text, opt))) {
+						optMapDirty = true;
+						continue;
+					}
+					remainingOpt.push(opt);
+					if (queuedCmds.some((qc) => opt.cmdId && qc.id === opt.cmdId || matchesOptimisticUserText(qc.text, opt))) continue;
+					renderedOptItems.push(opt);
+					baseTranscript.push({
+						role: "user",
+						text: opt.text,
+						time: opt.time,
+						optId: opt.id
+					});
+				}
+				for (const dc of [...dispatchingCmds, ...inflightPromptCmds]) {
+					const alreadyRendered = renderedOptItems.some((opt) => opt.cmdId && dc.id && opt.cmdId === dc.id || matchesOptimisticUserText(dc.text, opt));
+					const alreadySynced = hasOptimisticSyncedToWire(wireTranscript, serverWireTotalCount, {
+						text: dc.text,
+						rawText: dc.text,
+						baselineSameUserCount: typeof dc.baselineSameCount === "number" ? dc.baselineSameCount : 0,
+						baselineTotalCount: typeof dc.baselineTotalCount === "number" ? dc.baselineTotalCount : 0
+					});
+					if (!alreadyRendered && !alreadySynced) {
+						renderedOptItems.push({
+							cmdId: dc.id || "",
+							text: dc.text,
+							rawText: dc.text
+						});
+						baseTranscript.push({
+							role: "user",
+							text: dc.text,
+							time: dc.createdAt || nowMs
+						});
+					}
+				}
+				for (const ec of expiredCmds) if (nowMs - (ec.at || 0) <= 18e5) baseTranscript.push({
+					role: "user",
+					text: ec.text,
+					time: ec.createdAt || ec.at || nowMs,
+					expiredCmdId: ec.id,
+					expiredError: ec.error || "电脑超过 10 分钟未上线，该指令已超时未执行"
+				});
+				for (const qc of queuedCmds) baseTranscript.push({
+					role: "user",
+					text: qc.text,
+					time: qc.createdAt || nowMs,
+					queuedCmdId: qc.id,
+					expiresAt: qc.expiresAt || 0
+				});
+				if (optMap[t.id]) {
+					if (remainingOpt.length > 0) optMap[t.id] = remainingOpt;
+					else {
+						delete optMap[t.id];
+						optMapDirty = true;
+					}
+				}
+				const transcript = baseTranscript;
+				const lastMsg = transcript.length > 0 ? transcript[transcript.length - 1] : null;
+				const project = t.project || (t.cwd ? t.cwd.split("/").filter(Boolean).pop() : "默认工作区") || "默认工作区";
+				const activeInflightCmds = inflightPromptCmds.filter((ic) => {
+					if (t.status === "idle" && !t.isMidTurn) {
+						if (serverConcludedAt > 0 && serverConcludedAt > (ic.createdAt || 0)) return false;
+						if (typeof ic.baselineTotalCount === "number" && serverWireTotalCount >= ic.baselineTotalCount + 2) return false;
+					}
+					return true;
+				});
+				const hasActiveInflight = isHostOnlineNow && (dispatchingCmds.length > 0 || activeInflightCmds.length > 0 || renderedOptItems.length > 0);
+				const status = pendingApp ? "approval" : t.status === "running" || hasActiveInflight ? "running" : t.status || "idle";
+				const queuedCount = queuedCmds.length;
+				const rawIdStr = String(t.id || "");
+				const harness = t.harness || (rawIdStr.startsWith("agy-ide:") ? "antigravity-ide" : rawIdStr.startsWith("codex:") ? "codex" : rawIdStr.startsWith("workbuddy:") ? "workbuddy" : rawIdStr.startsWith("doubao:") ? "doubao" : rawIdStr.startsWith("claude:") ? "claude" : "dsh");
+				const harnessLabel = t.harnessLabel || (harness === "antigravity-ide" ? "Antigravity IDE" : harness === "codex" ? "Codex" : harness === "workbuddy" ? "WorkBuddy" : harness === "doubao" ? "豆包电脑版" : harness === "claude" ? "Claude Code" : "DeepSeek Harness");
+				const isStalledMidTurn = Boolean(status === "idle" && (t.isMidTurn || lastMsg?.isToolStepOnly));
+				let lastConclusionAt = Number(t.lastConclusionAt) || 0;
+				if (!lastConclusionAt && status === "idle" && !isStalledMidTurn && lastMsg?.role === "assistant" && Boolean(lastMsg?.text)) lastConclusionAt = ts;
+				const lastInterruptedAt = Number(t.lastInterruptedAt) || 0;
+				const turnState = status === "approval" ? "approval" : status === "running" ? "running" : t.turnState === "interrupted" ? "interrupted" : t.turnState === "conclusion" || lastConclusionAt > 0 ? "conclusion" : "idle";
+				const latestMsgText = String(lastMsg?.text || "").trim();
+				const rawPreview = status === "running" ? t.runningSummary || latestMsgText || t.lastOutput || "正在思考与执行任务..." : status === "approval" ? pendingApp?.promptTitle || pendingApp?.reason || latestMsgText || t.lastOutput || "等待你批准工具执行" : latestMsgText || t.lastOutput || t.cwd || "点击查看对话详情";
+				const changedFiles = Array.isArray(t.changedFiles) ? t.changedFiles : Array.isArray(pendingApp?.changedFiles) ? pendingApp.changedFiles : [];
+				const artifacts = Array.isArray(t.artifacts) ? t.artifacts : Array.isArray(pendingApp?.artifacts) ? pendingApp.artifacts : [];
+				const totalTranscriptCount = Math.max(Number(t.totalTranscriptCount) || 0, Number(t.messageCount) || 0, transcript.length);
+				const omittedTranscriptCount = expandedEntry ? 0 : Math.max(0, Number(t.omittedTranscriptCount) || totalTranscriptCount - wireTranscript.length);
+				const cleanPrev = cleanPreviewText(String(rawPreview || "").slice(0, 360)) || "点击查看对话详情";
+				const msgCountVal = totalTranscriptCount || transcript.length || 0;
+				const conclusionSig = `${turnState}:${msgCountVal}:${cleanPrev.slice(0, 80)}`;
+				let lastUserInputAt = Number(t.lastUserInputAt) || 0;
+				if (!lastUserInputAt && Array.isArray(transcript) && transcript.length > 0) for (let i = transcript.length - 1; i >= 0; i -= 1) {
+					const m = transcript[i];
+					if (m && m.role === "user" && Number(m.time) > 0) {
+						lastUserInputAt = Number(m.time);
+						break;
+					}
+				}
+				let sortTime = 0;
+				if (status === "running" || queuedCount > 0) {
+					if (lastUserInputAt > 0) {
+						sortTime = lastUserInputAt;
+						runningSortAnchorBySession.set(t.id, lastUserInputAt);
+					} else if (runningSortAnchorBySession.has(t.id)) sortTime = runningSortAnchorBySession.get(t.id);
+					else {
+						sortTime = ts;
+						runningSortAnchorBySession.set(t.id, ts);
+					}
+				} else runningSortAnchorBySession.delete(t.id);
+				list.push({
+					id: t.id,
+					hostId: h.hostId,
+					hostName: h.hostName || h.hostId,
+					hostOnline: isHostOnlineNow,
+					hostLastSeen: Number(h.lastSeen) || 0,
+					harness,
+					harnessLabel,
+					controlMode: t.controlMode || "managed",
+					capabilities: t.capabilities || null,
+					stateMeta: t.stateMeta || null,
+					sessionRev: t.sessionRev || "",
+					title: t.title || "未命名会话",
+					project,
+					cwd: t.cwd || "",
+					status,
+					turnState,
+					lastConclusionAt,
+					lastInterruptedAt,
+					lastUserInputAt,
+					sortTime,
+					conclusionSig,
+					approvalObj: pendingApp || null,
+					changedFiles,
+					artifacts,
+					queuedCount,
+					msgCount: msgCountVal,
+					totalTranscriptCount,
+					omittedTranscriptCount,
+					hasMoreTranscript: Boolean(omittedTranscriptCount > 0 || t.hasMoreTranscript && !expandedEntry),
+					updatedAt: ts,
+					timeLabel: formatTime(ts),
+					pinned: hubState.sessionPinState && Object.prototype.hasOwnProperty.call(hubState.sessionPinState, t.id) ? Boolean(hubState.sessionPinState[t.id]?.pinned) : typeof t.pinned === "boolean" ? t.pinned : Boolean(pinnedMap[t.id]),
+					unread: false,
+					hasUnreadConclusion: false,
+					isUnreadInterrupted: false,
+					isRecentActive: false,
+					lastRole: lastMsg?.role || "assistant",
+					lastIsToolStepOnly: Boolean(lastMsg?.isToolStepOnly),
+					isStalledMidTurn,
+					lastPreview: cleanPrev,
+					rawLastPreview: rawPreview,
+					runningSummary: String(t.runningSummary || ""),
+					activeSubagents: Array.isArray(t.activeSubagents) ? t.activeSubagents : [],
+					transcript,
+					_wireTranscript: wireTranscript,
+					_wireTotalCount: serverWireTotalCount,
+					_wireTruncated: Boolean(!expandedEntry && !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) && (t.wireTruncated && wireTranscript === rawWireTranscript || isLikelyTruncatedReplyText(wireTranscript)))
+				});
+			}
+		}
+		if (optMapDirty) persistOptimisticMsgsMap();
+		maybeMigrateLegacyLocalPinsToServer();
+		const sortedByTime = [...list].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+		let seenDirty = false;
+		const serverReadMap = hubState.sessionReadState || {};
+		sortedByTime.forEach((s) => {
+			const srvRead = serverReadMap[s.id];
+			const srvSigStr = String(srvRead?.sig || "");
+			const isLegacyNonConclusionSrvRead = /^(?:running|approval):/.test(srvSigStr);
+			if (srvRead && !srvRead.unread && !isLegacyNonConclusionSrvRead) {
+				if (srvRead.at && (!seenMap[s.id] || srvRead.at > seenMap[s.id])) {
+					seenMap[s.id] = srvRead.at;
+					seenDirty = true;
+				}
+				if (srvSigStr && seenSigMap[s.id] !== srvSigStr && (!seenMap[s.id] || srvRead.at >= seenMap[s.id])) {
+					seenSigMap[s.id] = srvSigStr;
+					seenDirty = true;
+				}
+			}
+			if (s.status === "running" || s.status === "approval") {
+				if (!seenMap[s.id]) {
+					seenMap[s.id] = s.lastConclusionAt || 1;
+					seenDirty = true;
+				}
+				s.hasUnreadConclusion = false;
+				s.isUnreadInterrupted = false;
+				s.unread = false;
+				return;
+			}
+			const effectiveConclusionAt = Math.max(Number(s.lastConclusionAt) || 0, s.turnState === "conclusion" ? Number(s.updatedAt) || 0 : 0);
+			if (s.id === activeSessionId && chatOpenNow) {
+				const maxTs = Math.max(seenMap[s.id] || 0, s.updatedAt || 0, effectiveConclusionAt);
+				if (seenMap[s.id] !== maxTs || s.turnState === "conclusion" && seenSigMap[s.id] !== s.conclusionSig) {
+					seenMap[s.id] = maxTs;
+					if (s.turnState === "conclusion") {
+						seenSigMap[s.id] = s.conclusionSig;
+						if (!srvRead || srvRead.unread || srvRead.sig !== s.conclusionSig) syncSessionReadToServer(s.id, s.conclusionSig, maxTs);
+					}
+					seenDirty = true;
+				}
+			}
+			if (!seenMap[s.id]) {
+				if (srvRead?.unread && s.turnState === "conclusion" && s.id !== activeSessionId) seenMap[s.id] = Math.max(1, (effectiveConclusionAt || s.updatedAt || 2) - 1e3);
+				else {
+					seenMap[s.id] = Math.max(s.updatedAt || 0, effectiveConclusionAt, nowMs);
+					if (s.turnState === "conclusion") seenSigMap[s.id] = s.conclusionSig;
+				}
+				seenDirty = true;
+			}
+			const seenAt = Number(seenMap[s.id]) || 0;
+			const seenSig = String(seenSigMap[s.id] || "");
+			const isCurrentOpen = s.id === activeSessionId && chatOpenNow;
+			const serverSaysUnread = Boolean(srvRead?.unread && s.conclusionSig !== seenSig);
+			s.hasUnreadConclusion = !isCurrentOpen && s.turnState === "conclusion" && s.conclusionSig !== seenSig && (serverSaysUnread || effectiveConclusionAt > 0 && effectiveConclusionAt > seenAt);
+			s.isUnreadInterrupted = !isCurrentOpen && s.turnState === "interrupted" && (s.lastInterruptedAt || s.updatedAt) > seenAt;
+			s.unread = s.hasUnreadConclusion || s.isUnreadInterrupted;
+		});
+		if (seenDirty && !isDemoMode) persistSeenMaps();
+		return sortNormalizedSessions(list);
+	}
+	function findSessionGlobal(sessionId, opts = {}) {
+		const found = getNormalizedSessions({
+			...opts,
+			hostId: "ALL_HOSTS"
+		}).find((s) => s.id === sessionId);
+		if (!found) return null;
+		return {
+			session: found,
+			host: (hubState.hosts || []).find((h) => h.hostId === found.hostId)
+		};
+	}
+	return {
+		getHubState: () => hubState,
+		setHubState,
+		subscribe,
+		pinnedMap,
+		seenMap,
+		seenSigMap,
+		persistPinnedMap,
+		persistSeenMaps,
+		expandedTranscriptBySession,
+		hydratedWireTranscriptBySession,
+		hydratingWireSessionIds,
+		hostHydratedSessionRevBySession,
+		runningSortAnchorBySession,
+		ensureOptimisticMsgsMap,
+		persistOptimisticMsgsMap,
+		syncSessionReadToServer,
+		syncSessionPinToServer,
+		maybeMigrateLegacyLocalPinsToServer,
+		getNormalizedSessions,
+		findSessionGlobal
+	};
+}
+// hub/web/src/state/delta-merge.js
+function applyMessagePatch(prevMsg, mp) {
+	if (!prevMsg || typeof prevMsg !== "object" || !mp || typeof mp !== "object") return null;
+	const nextMsg = { ...prevMsg };
+	if (mp.set && typeof mp.set === "object") Object.assign(nextMsg, mp.set);
+	if (mp.append && typeof mp.append === "object") for (const [k, suffix] of Object.entries(mp.append)) {
+		if (typeof nextMsg[k] !== "string" || typeof suffix !== "string") return null;
+		nextMsg[k] = nextMsg[k] + suffix;
+	}
+	if (Array.isArray(mp.toolsAppend) && mp.toolsAppend.length > 0) nextMsg.tools = [...Array.isArray(nextMsg.tools) ? nextMsg.tools : [], ...mp.toolsAppend];
+	if (Array.isArray(mp.del)) for (const k of mp.del) delete nextMsg[k];
+	return nextMsg;
+}
+function applyTaskPatch(prevTask, tp) {
+	if (!prevTask || typeof prevTask !== "object" || !tp || typeof tp !== "object") return null;
+	const nextTask = { ...prevTask };
+	if (tp.set && typeof tp.set === "object") Object.assign(nextTask, tp.set);
+	if (Array.isArray(tp.del)) for (const k of tp.del) delete nextTask[k];
+	if (tp.transcriptPatch && typeof tp.transcriptPatch === "object") {
+		if (!Array.isArray(prevTask.transcript)) return null;
+		const shift = Math.max(0, Number(tp.transcriptPatch.shift) || 0);
+		const keep = Math.max(0, Number(tp.transcriptPatch.keep) || 0);
+		if (shift > prevTask.transcript.length) return null;
+		const shifted = shift > 0 ? prevTask.transcript.slice(shift) : prevTask.transcript;
+		if (keep > shifted.length) return null;
+		const nextTr = shifted.slice(0, keep);
+		if (tp.transcriptPatch.patchAtKeep) {
+			const baseMsg = shifted[keep];
+			if (!baseMsg || typeof baseMsg !== "object") return null;
+			const patchedMsg = applyMessagePatch(baseMsg, tp.transcriptPatch.patchAtKeep);
+			if (!patchedMsg) return null;
+			nextTr.push(patchedMsg);
+		}
+		if (Array.isArray(tp.transcriptPatch.tail) && tp.transcriptPatch.tail.length > 0) nextTr.push(...tp.transcriptPatch.tail);
+		nextTask.transcript = nextTr;
+	}
+	return nextTask;
+}
+function applyStateDelta(prevState, delta) {
+	if (!prevState || typeof prevState !== "object" || !Array.isArray(prevState.hosts)) return {
+		ok: false,
+		reason: "missing_base_state"
+	};
+	if (!delta || typeof delta !== "object") return {
+		ok: false,
+		reason: "invalid_delta"
+	};
+	const curSeq = Number(prevState.stateSeq) || 0;
+	const prevSeq = Number(delta.prevSeq) || 0;
+	const nextSeq = Number(delta.stateSeq) || 0;
+	if (!curSeq || !nextSeq) return {
+		ok: false,
+		reason: "uninitialized_seq"
+	};
+	if (curSeq === nextSeq) return {
+		ok: true,
+		state: prevState,
+		noop: true
+	};
+	if (nextSeq < curSeq) {
+		if (curSeq - nextSeq <= 16) return {
+			ok: true,
+			state: prevState,
+			noop: true,
+			stale: true
+		};
+		return {
+			ok: false,
+			reason: "seq_reset",
+			curSeq,
+			prevSeq,
+			nextSeq
+		};
+	}
+	if (curSeq !== prevSeq) return {
+		ok: false,
+		reason: "seq_mismatch",
+		curSeq,
+		prevSeq,
+		nextSeq
+	};
+	const nextState = { ...prevState };
+	if (delta.top && typeof delta.top === "object") Object.assign(nextState, delta.top);
+	if (Array.isArray(delta.topDeleted)) for (const k of delta.topDeleted) delete nextState[k];
+	nextState.stateSeq = nextSeq;
+	if (delta.now !== void 0) nextState.now = delta.now;
+	const hasHostChanges = Array.isArray(delta.removedHostIds) && delta.removedHostIds.length > 0 || Array.isArray(delta.hosts) && delta.hosts.length > 0 || Array.isArray(delta.hostOrder);
+	const metaOnly = !hasHostChanges && !delta.top && (!Array.isArray(delta.topDeleted) || delta.topDeleted.length === 0);
+	if (!hasHostChanges) return {
+		ok: true,
+		state: nextState,
+		noop: false,
+		metaOnly
+	};
+	const removedHostSet = new Set(Array.isArray(delta.removedHostIds) ? delta.removedHostIds : []);
+	const hostMap = /* @__PURE__ */ new Map();
+	const currentOrder = [];
+	for (const h of prevState.hosts) {
+		if (!h || !h.hostId || removedHostSet.has(h.hostId)) continue;
+		hostMap.set(h.hostId, h);
+		currentOrder.push(h.hostId);
+	}
+	if (Array.isArray(delta.hosts)) for (const patch of delta.hosts) {
+		if (!patch || !patch.hostId) continue;
+		if (patch.fullHost) {
+			if (!hostMap.has(patch.hostId)) currentOrder.push(patch.hostId);
+			hostMap.set(patch.hostId, patch.fullHost);
+			continue;
+		}
+		const prevHost = hostMap.get(patch.hostId);
+		if (!prevHost) return {
+			ok: false,
+			reason: "missing_host_for_patch",
+			hostId: patch.hostId
+		};
+		const nextHost = { ...prevHost };
+		if (patch.hostMeta && typeof patch.hostMeta === "object") Object.assign(nextHost, patch.hostMeta);
+		if (Array.isArray(patch.hostMetaDeleted)) for (const k of patch.hostMetaDeleted) delete nextHost[k];
+		if (patch.bridgeMeta || Array.isArray(patch.bridgeMetaDeleted) && patch.bridgeMetaDeleted.length > 0 || Array.isArray(patch.removedTaskIds) && patch.removedTaskIds.length > 0 || Array.isArray(patch.upsertedTasks) && patch.upsertedTasks.length > 0 || Array.isArray(patch.taskPatches) && patch.taskPatches.length > 0 || Array.isArray(patch.taskOrder)) {
+			const prevBridge = prevHost.bridgeState && typeof prevHost.bridgeState === "object" ? prevHost.bridgeState : {
+				tasks: [],
+				approvals: [],
+				workspaces: []
+			};
+			const nextBridge = { ...prevBridge };
+			if (patch.bridgeMeta && typeof patch.bridgeMeta === "object") Object.assign(nextBridge, patch.bridgeMeta);
+			if (Array.isArray(patch.bridgeMetaDeleted)) for (const k of patch.bridgeMetaDeleted) delete nextBridge[k];
+			if (Array.isArray(patch.removedTaskIds) && patch.removedTaskIds.length > 0 || Array.isArray(patch.upsertedTasks) && patch.upsertedTasks.length > 0 || Array.isArray(patch.taskPatches) && patch.taskPatches.length > 0 || Array.isArray(patch.taskOrder)) {
+				const removedTaskSet = new Set(Array.isArray(patch.removedTaskIds) ? patch.removedTaskIds : []);
+				const taskMap = /* @__PURE__ */ new Map();
+				const curTaskOrder = [];
+				for (const t of Array.isArray(prevBridge.tasks) ? prevBridge.tasks : []) {
+					if (!t || !t.id || removedTaskSet.has(t.id)) continue;
+					taskMap.set(t.id, t);
+					curTaskOrder.push(t.id);
+				}
+				if (Array.isArray(patch.upsertedTasks)) for (const ut of patch.upsertedTasks) {
+					if (!ut || !ut.id) continue;
+					if (!taskMap.has(ut.id)) curTaskOrder.push(ut.id);
+					taskMap.set(ut.id, ut);
+				}
+				if (Array.isArray(patch.taskPatches)) for (const tp of patch.taskPatches) {
+					if (!tp || !tp.id) continue;
+					const prevTask = taskMap.get(tp.id);
+					if (!prevTask) return {
+						ok: false,
+						reason: "missing_task_for_patch",
+						hostId: patch.hostId,
+						taskId: tp.id
+					};
+					const patchedTask = applyTaskPatch(prevTask, tp);
+					if (!patchedTask) return {
+						ok: false,
+						reason: "invalid_task_patch",
+						hostId: patch.hostId,
+						taskId: tp.id
+					};
+					taskMap.set(tp.id, patchedTask);
+				}
+				const finalTaskOrder = Array.isArray(patch.taskOrder) ? patch.taskOrder : curTaskOrder;
+				const nextTasks = [];
+				const includedIds = /* @__PURE__ */ new Set();
+				for (const tid of finalTaskOrder) {
+					const taskObj = taskMap.get(tid);
+					if (!taskObj) return {
+						ok: false,
+						reason: "missing_task_in_order",
+						hostId: patch.hostId,
+						taskId: tid
+					};
+					nextTasks.push(taskObj);
+					includedIds.add(tid);
+				}
+				for (const [tid, taskObj] of taskMap.entries()) if (!includedIds.has(tid)) nextTasks.push(taskObj);
+				nextBridge.tasks = nextTasks;
+			}
+			nextHost.bridgeState = nextBridge;
+		}
+		hostMap.set(patch.hostId, nextHost);
+	}
+	const finalHostOrder = Array.isArray(delta.hostOrder) ? delta.hostOrder : currentOrder;
+	const nextHosts = [];
+	const addedHosts = /* @__PURE__ */ new Set();
+	for (const hid of finalHostOrder) {
+		const hObj = hostMap.get(hid);
+		if (!hObj) return {
+			ok: false,
+			reason: "missing_host_in_order",
+			hostId: hid
+		};
+		nextHosts.push(hObj);
+		addedHosts.add(hid);
+	}
+	for (const [hid, hObj] of hostMap.entries()) if (!addedHosts.has(hid)) nextHosts.push(hObj);
+	nextState.hosts = nextHosts;
+	return {
+		ok: true,
+		state: nextState,
+		noop: false,
+		metaOnly
+	};
+}
+// hub/web/src/state/sync-engine.js
+function detectLoadedBundleBuild(documentRef = typeof document !== "undefined" ? document : null) {
+	if (!documentRef || typeof documentRef.querySelectorAll !== "function") return "";
+	try {
+		const scripts = documentRef.querySelectorAll("script[src]");
+		for (const sc of scripts) {
+			const src = sc.getAttribute("src") || "";
+			const m = /\/assets\/index-([A-Za-z0-9_-]+)\.js/.exec(src);
+			if (m && m[1]) return m[1];
+		}
+	} catch {}
+	return "";
+}
+function createSyncEngine(deps = {}) {
+	const { isDemoMode = false, urlParams = null, getToken = () => "", isAuthLockConfirmed = () => false, setAuthLockConfirmed = () => {}, apiFetch = async () => ({ ok: false }), getHubState = () => ({ hosts: [] }), setHubState = () => {}, getActiveSessionId = () => "", preservePreviewUiState = () => {}, renderAccessApprovalBanner = () => {}, recoverInterruptedOutboxEntries = () => {}, renderAll = () => {}, flushPendingDeepLink = () => {}, ensureLocalPushSubscriptionSynced = async () => {}, hasActiveUserInputInProgress = () => false, clearHomeScreenAppBadge = () => {}, onSseConnectGoalCopilotProbe = () => {}, EventSourceImpl = typeof EventSource !== "undefined" ? EventSource : null, storage = typeof localStorage !== "undefined" ? localStorage : null, sessionStoreRef = typeof sessionStorage !== "undefined" ? sessionStorage : null, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, navigatorRef = typeof navigator !== "undefined" ? navigator : null, now = () => Date.now() } = deps;
+	let initialUiBuild = detectLoadedBundleBuild(documentRef);
+	const bootedFromHashedBundle = Boolean(initialUiBuild);
+	let lastSavedStateCacheAt = 0;
+	let pendingBackgroundUiReload = false;
+	let pendingTargetUiBuild = "";
+	let hasLoadedInitialState = false;
+	let hasLoadedFullState = false;
+	let fullStateUpgradeQueued = false;
+	let stateFetchInFlight = false;
+	let inFlightStatePromise = null;
+	let inFlightStateToken = "";
+	let inFlightNeedsFollowup = false;
+	let lastStateFetchAt = 0;
+	let stateFetchSeq = 0;
+	let consecutiveStateFetchFailures = 0;
+	let sseSource = null;
+	let sseConnected = false;
+	let sseUsingLite = false;
+	let sseReconnectTimer = null;
+	let sseErrorCount = 0;
+	let lastSseConnectAttemptAt = 0;
+	let lastSeqMismatchResyncAt = 0;
+	let seqMismatchResyncTimer = null;
+	let lastSseEventAt = 0;
+	let lastSseStateAt = 0;
+	let sseRotatingUntil = 0;
+	let watchdogTimer = null;
+	function setConnectionBanner(disconnected, message = "") {
+		const banner = documentRef?.getElementById?.("connectionStatusBanner");
+		if (!banner) return;
+		if (disconnected) {
+			banner.textContent = message || "⚠️ 网络连接中断，正在自动重连… 点此立即重试";
+			banner.style.display = "flex";
+		} else banner.style.display = "none";
+	}
+	function saveCachedHubStateSnapshot(state, { force = false } = {}) {
+		if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
+		const ts = now();
+		if (!force && ts - lastSavedStateCacheAt < 5e3) return;
+		lastSavedStateCacheAt = ts;
+		try {
+			const payload = buildCachedHubStateSnapshot(state, ts);
+			if (storage) storage.setItem("dsh_hub_state_cache_v1", JSON.stringify(payload));
+		} catch {}
+	}
+	function loadCachedHubStateSnapshot() {
+		if (isDemoMode || !storage) return null;
+		try {
+			const raw = storage.getItem("dsh_hub_state_cache_v1");
+			if (!raw) return null;
+			return restoreCachedHubStateSnapshot(JSON.parse(raw), now());
+		} catch {}
+		return null;
+	}
+	function closeSSE() {
+		if (sseReconnectTimer) {
+			clearTimeout(sseReconnectTimer);
+			sseReconnectTimer = null;
+		}
+		if (seqMismatchResyncTimer) {
+			clearTimeout(seqMismatchResyncTimer);
+			seqMismatchResyncTimer = null;
+		}
+		if (sseSource) {
+			try {
+				sseSource.close();
+			} catch {}
+			sseSource = null;
+		}
+		sseConnected = false;
+	}
+	function reloadWithFreshAppShell(targetBuild = "") {
+		if (!windowRef || !windowRef.location) return;
+		if (targetBuild) try {
+			if (sessionStoreRef && sessionStoreRef.getItem("dsh_reloaded_ui_build") === targetBuild) return;
+			if (sessionStoreRef) sessionStoreRef.setItem("dsh_reloaded_ui_build", targetBuild);
+		} catch {}
+		saveCachedHubStateSnapshot(getHubState(), { force: true });
+		closeSSE();
+		try {
+			const nextUrl = new URL(windowRef.location.href);
+			nextUrl.searchParams.set("_r", String(now()));
+			windowRef.location.replace(nextUrl.toString());
+			return;
+		} catch {}
+		if (typeof windowRef.location.reload === "function") windowRef.location.reload();
+	}
+	function triggerAppShellUpgradeReload(nextBuild) {
+		if (!nextBuild || nextBuild === "dev") return;
+		pendingTargetUiBuild = nextBuild;
+		const walkBusy = Boolean(windowRef && (windowRef.__dshWalkModeOpen || windowRef.__dshWalkKeepAliveActive));
+		if (!hasActiveUserInputInProgress() && !walkBusy) {
+			reloadWithFreshAppShell(nextBuild);
+			return;
+		}
+		pendingBackgroundUiReload = true;
+	}
+	function handleSwUpdated(nextBuild) {
+		const cleanBuild = String(nextBuild || "").trim();
+		if (cleanBuild && cleanBuild !== "dev" && initialUiBuild && cleanBuild !== initialUiBuild) triggerAppShellUpgradeReload(cleanBuild);
+	}
+	function applyHubState(nextState, { skipCache = false } = {}) {
+		const incomingBuild = String(nextState?.build?.uiBuild || "").trim();
+		if (incomingBuild && incomingBuild !== "dev") {
+			if (!initialUiBuild) initialUiBuild = incomingBuild;
+			else if (initialUiBuild !== incomingBuild) {
+				const staleBootMismatch = bootedFromHashedBundle;
+				initialUiBuild = incomingBuild;
+				const isHidden = Boolean(documentRef && documentRef.visibilityState === "hidden");
+				const walkKeepAlive = Boolean(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen));
+				if ((staleBootMismatch || isHidden) && !hasActiveUserInputInProgress() && !walkKeepAlive) {
+					reloadWithFreshAppShell(incomingBuild);
+					return;
+				}
+				pendingTargetUiBuild = incomingBuild;
+				pendingBackgroundUiReload = true;
+			}
+		}
+		preservePreviewUiState(nextState);
+		setHubState(nextState);
+		renderAccessApprovalBanner();
+		try {
+			if (windowRef) {
+				windowRef.__dshLastHubState = nextState;
+				windowRef.__dshActiveSessionId = getActiveSessionId();
+				if (typeof CustomEvent === "function" && typeof windowRef.dispatchEvent === "function") windowRef.dispatchEvent(new CustomEvent("dsh:hub-state", { detail: nextState }));
+			}
+		} catch {}
+		if (!skipCache) saveCachedHubStateSnapshot(nextState);
+	}
+	async function fetchStateOnceWithTimeout(timeoutMs = 3e4) {
+		if (!hasLoadedInitialState) {
+			const preloaded = windowRef ? windowRef.__dshPreloadState : null;
+			if (preloaded) {
+				windowRef.__dshPreloadState = null;
+				if (preloaded.token === getToken() && now() - (preloaded.startedAt || 0) < 25e3) {
+					const preRes = await preloaded.promise;
+					if (preRes?.__status === 401) {
+						setAuthLockConfirmed(true);
+						closeSSE();
+						documentRef?.getElementById?.("authOverlay")?.classList?.add("show");
+						throw new Error("Unauthorized");
+					}
+					if (preRes?.__status === 200 && preRes.data) {
+						setAuthLockConfirmed(false);
+						documentRef?.getElementById?.("authOverlay")?.classList?.remove("show");
+						return preRes.data;
+					}
+				}
+			}
+		}
+		const useFullEndpoint = hasLoadedInitialState;
+		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+		const timer = ctrl ? setTimeout(() => {
+			try {
+				ctrl.abort();
+			} catch {}
+		}, timeoutMs) : null;
+		try {
+			const json = await (await apiFetch(useFullEndpoint ? "/api/state" : "/api/state?lite=1", ctrl ? { signal: ctrl.signal } : {})).json();
+			if (json && typeof json === "object" && useFullEndpoint) json.__isFullState = true;
+			return json;
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+	async function runSingleStateFetch({ silent = false } = {}) {
+		const mySeq = ++stateFetchSeq;
+		stateFetchInFlight = true;
+		try {
+			let data = null;
+			let lastErr = null;
+			for (let attempt = 0; attempt < 2; attempt += 1) try {
+				data = await fetchStateOnceWithTimeout(3e4);
+				lastErr = null;
+				break;
+			} catch (err) {
+				lastErr = err;
+				const msg = err && err.message ? err.message : String(err);
+				if (msg === "Unauthorized" || msg === "Superseded") throw err;
+				if (mySeq < stateFetchSeq) return {
+					ok: true,
+					superseded: true
+				};
+				if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
+			}
+			if (lastErr) throw lastErr;
+			if (mySeq < stateFetchSeq) return {
+				ok: true,
+				superseded: true
+			};
+			if (data && data.ok) {
+				const isFullPayload = Boolean(data.__isFullState);
+				delete data.__isFullState;
+				hasLoadedInitialState = true;
+				if (isFullPayload) hasLoadedFullState = true;
+				lastStateFetchAt = now();
+				consecutiveStateFetchFailures = 0;
+				setConnectionBanner(false);
+				applyHubState(data);
+				if (isFullPayload) recoverInterruptedOutboxEntries();
+				renderAll();
+				flushPendingDeepLink();
+				ensureLocalPushSubscriptionSynced();
+				if (isFullPayload && sseSource && sseUsingLite) connectSSE();
+				else if (!hasLoadedFullState && !fullStateUpgradeQueued) {
+					fullStateUpgradeQueued = true;
+					setTimeout(() => {
+						fullStateUpgradeQueued = false;
+						if ((getToken() || !isAuthLockConfirmed()) && !hasLoadedFullState) fetchState({
+							silent: true,
+							forceFresh: true
+						});
+					}, 120);
+				}
+				return { ok: true };
+			}
+			return {
+				ok: false,
+				error: data && data.error || "服务端返回异常"
+			};
+		} catch (err) {
+			if (mySeq < stateFetchSeq) return {
+				ok: true,
+				superseded: true
+			};
+			const message = err && err.message ? err.message : String(err);
+			if (message === "Superseded") return {
+				ok: true,
+				superseded: true
+			};
+			if (message !== "Unauthorized") {
+				consecutiveStateFetchFailures += 1;
+				const sseHealthy = sseConnected && now() - lastSseEventAt < 3e4;
+				if (Boolean(navigatorRef && navigatorRef.onLine === false) || !sseHealthy && (!silent || consecutiveStateFetchFailures >= 2)) setConnectionBanner(true);
+			}
+			return {
+				ok: false,
+				unauthorized: message === "Unauthorized",
+				error: message
+			};
+		} finally {
+			if (mySeq === stateFetchSeq) stateFetchInFlight = false;
+		}
+	}
+	async function fetchState(opts = {}) {
+		if (isDemoMode) return {
+			ok: true,
+			demo: true
+		};
+		const silent = Boolean(opts && typeof opts === "object" && opts.silent);
+		const forceFresh = Boolean(opts && typeof opts === "object" && opts.forceFresh);
+		const reqToken = getToken();
+		if (inFlightStatePromise) {
+			if (reqToken !== inFlightStateToken) {
+				stateFetchSeq += 1;
+				inFlightStatePromise = null;
+				inFlightNeedsFollowup = false;
+			} else {
+				if (forceFresh) inFlightNeedsFollowup = true;
+				return inFlightStatePromise;
+			}
+		}
+		inFlightStateToken = reqToken;
+		const currentPromise = (async () => {
+			let res = await runSingleStateFetch({ silent });
+			if (inFlightNeedsFollowup && res?.ok && getToken() === reqToken) {
+				inFlightNeedsFollowup = false;
+				res = await runSingleStateFetch({ silent: true });
+			}
+			inFlightNeedsFollowup = false;
+			return res;
+		})();
+		inFlightStatePromise = currentPromise;
+		try {
+			return await currentPromise;
+		} finally {
+			if (inFlightStatePromise === currentPromise) inFlightStatePromise = null;
+		}
+	}
+	function scheduleFallbackStateSync() {
+		const triggeredAt = now();
+		if (!sseConnected) {
+			setTimeout(() => {
+				fetchState({
+					silent: true,
+					forceFresh: true
+				});
+			}, 250);
+			setTimeout(() => {
+				fetchState({
+					silent: true,
+					forceFresh: true
+				});
+			}, 900);
+			return;
+		}
+		setTimeout(() => {
+			if (lastSseStateAt < triggeredAt) fetchState({
+				silent: true,
+				forceFresh: true
+			});
+		}, 900);
+	}
+	function scheduleSeqMismatchResync() {
+		const nowMs = now();
+		if (stateFetchInFlight) {
+			inFlightNeedsFollowup = true;
+			return;
+		}
+		if (nowMs - lastSeqMismatchResyncAt >= 1200) {
+			lastSeqMismatchResyncAt = nowMs;
+			fetchState({
+				silent: true,
+				forceFresh: true
+			});
+			return;
+		}
+		if (!seqMismatchResyncTimer) {
+			const waitMs = Math.max(200, 1200 - (nowMs - lastSeqMismatchResyncAt));
+			seqMismatchResyncTimer = setTimeout(() => {
+				seqMismatchResyncTimer = null;
+				if (!stateFetchInFlight) {
+					lastSeqMismatchResyncAt = now();
+					fetchState({
+						silent: true,
+						forceFresh: true
+					});
+				} else inFlightNeedsFollowup = true;
+			}, waitMs);
+		}
+	}
+	function isBackgroundSyncPaused() {
+		return Boolean(documentRef && documentRef.visibilityState === "hidden" && !(windowRef && windowRef.__dshWalkKeepAliveActive));
+	}
+	function connectSSE() {
+		if (isDemoMode) return;
+		if (urlParams && urlParams.get("nosse") === "1") return;
+		if (!getToken() && isAuthLockConfirmed()) return;
+		if (!EventSourceImpl) return;
+		onSseConnectGoalCopilotProbe();
+		const prevSseEventAt = lastSseEventAt;
+		closeSSE();
+		const tk = getToken();
+		const currentState = getHubState();
+		const knownSeq = hasLoadedInitialState ? Number(currentState?.stateSeq || 0) : 0;
+		sseUsingLite = !hasLoadedFullState;
+		const url = "/api/events?initial=0&delta=1&tp=1&resync=1" + (sseUsingLite ? "&lite=1" : "") + (knownSeq > 0 ? "&seq=" + encodeURIComponent(String(knownSeq)) : "") + (tk ? "&token=" + encodeURIComponent(tk) : "");
+		try {
+			lastSseConnectAttemptAt = now();
+			const thisSource = new EventSourceImpl(url);
+			sseSource = thisSource;
+			thisSource.onopen = () => {
+				if (sseSource !== thisSource) return;
+				sseConnected = true;
+				sseRotatingUntil = 0;
+				sseErrorCount = 0;
+				lastSseEventAt = now();
+				consecutiveStateFetchFailures = 0;
+				setConnectionBanner(false);
+				if (!stateFetchInFlight && (!hasLoadedInitialState || prevSseEventAt > 0 && now() - prevSseEventAt > 15e3 && now() - lastStateFetchAt > 4e3)) fetchState({ silent: hasLoadedInitialState });
+			};
+			thisSource.onerror = () => {
+				if (sseSource !== thisSource) return;
+				sseConnected = false;
+				closeSSE();
+				if (isDemoMode || !getToken() && isAuthLockConfirmed()) return;
+				if (isBackgroundSyncPaused()) return;
+				sseErrorCount = Math.min(sseErrorCount + 1, 6);
+				const backoffMs = Math.min(12e3, Math.round(1e3 * Math.pow(1.6, sseErrorCount - 1)));
+				sseReconnectTimer = setTimeout(() => {
+					sseReconnectTimer = null;
+					if (!sseConnected && !isBackgroundSyncPaused()) connectSSE();
+				}, backoffMs);
+			};
+			thisSource.addEventListener("ping", (evt) => {
+				if (sseSource !== thisSource) return;
+				sseConnected = true;
+				sseRotatingUntil = 0;
+				sseErrorCount = 0;
+				lastSseEventAt = now();
+				consecutiveStateFetchFailures = 0;
+				setConnectionBanner(false);
+				try {
+					if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastStateFetchAt > 4e3) {
+						const pingData = JSON.parse(evt.data);
+						const serverSeq = Number(pingData?.stateSeq || 0);
+						const localSeq = Number(getHubState()?.stateSeq || 0);
+						if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) fetchState({
+							silent: true,
+							forceFresh: true
+						});
+					}
+				} catch {}
+			});
+			thisSource.addEventListener("resync", () => {
+				if (sseSource !== thisSource) return;
+				sseConnected = true;
+				sseRotatingUntil = 0;
+				sseErrorCount = 0;
+				lastSseEventAt = now();
+				consecutiveStateFetchFailures = 0;
+				setConnectionBanner(false);
+				fetchState({
+					silent: true,
+					forceFresh: true
+				});
+			});
+			thisSource.addEventListener("rotate", () => {
+				if (sseSource !== thisSource) return;
+				sseRotatingUntil = now() + 5e3;
+				connectSSE();
+			});
+			thisSource.addEventListener("state_delta", (evt) => {
+				if (sseSource !== thisSource) return;
+				try {
+					sseConnected = true;
+					sseRotatingUntil = 0;
+					sseErrorCount = 0;
+					const nowEvt = now();
+					lastSseEventAt = nowEvt;
+					consecutiveStateFetchFailures = 0;
+					setConnectionBanner(false);
+					if (!hasLoadedInitialState) {
+						inFlightNeedsFollowup = true;
+						if (!stateFetchInFlight) fetchState({
+							silent: true,
+							forceFresh: true
+						});
+						return;
+					}
+					const delta = JSON.parse(evt.data);
+					const merged = applyStateDelta(getHubState(), delta);
+					if (!merged.ok) {
+						scheduleSeqMismatchResync();
+						return;
+					}
+					lastSseStateAt = nowEvt;
+					if (!merged.noop) {
+						lastStateFetchAt = nowEvt;
+						applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
+						if (!merged.metaOnly) {
+							renderAll();
+							flushPendingDeepLink();
+						}
+					}
+				} catch {}
+			});
+			thisSource.addEventListener("state", (evt) => {
+				if (sseSource !== thisSource) return;
+				try {
+					sseConnected = true;
+					sseRotatingUntil = 0;
+					sseErrorCount = 0;
+					const nowEvt = now();
+					lastSseEventAt = nowEvt;
+					lastSseStateAt = nowEvt;
+					consecutiveStateFetchFailures = 0;
+					setConnectionBanner(false);
+					const data = JSON.parse(evt.data);
+					if (data.ok) {
+						hasLoadedInitialState = true;
+						lastStateFetchAt = nowEvt;
+						applyHubState(data);
+						renderAll();
+						flushPendingDeepLink();
+					}
+				} catch {}
+			});
+		} catch {}
+	}
+	function manualReconnectNow() {
+		setConnectionBanner(true, "🔄 正在重新连接总控台…");
+		closeSSE();
+		fetchState({ forceFresh: true }).finally(() => {
+			connectSSE();
+		});
+	}
+	function resumeForegroundSync({ resetTransforms = false } = {}) {
+		clearHomeScreenAppBadge();
+		if (resetTransforms && documentRef) {
+			const chatEl = documentRef.getElementById("chatFullscreen");
+			if (chatEl && chatEl.style) {
+				chatEl.style.transition = "";
+				chatEl.style.transform = "";
+			}
+		}
+		if (!getToken() || isAuthLockConfirmed()) return;
+		const idleMs = now() - lastSseEventAt;
+		const needReconnect = !sseConnected || idleMs > 5e3;
+		const needFetch = needReconnect || idleMs > 1500;
+		if (needReconnect) closeSSE();
+		if (needFetch) fetchState({
+			silent: true,
+			forceFresh: true
+		}).finally(() => {
+			if (isBackgroundSyncPaused()) return;
+			if (needReconnect || !sseConnected) connectSSE();
+		});
+		else if (needReconnect) connectSSE();
+	}
+	function handlePushNotificationSync({ onAfterFetch = null, coalesceIfInFlight = false } = {}) {
+		const needSse = !sseConnected || now() - lastSseEventAt > 4e3;
+		if (needSse) closeSSE();
+		if (coalesceIfInFlight && stateFetchInFlight) {
+			inFlightNeedsFollowup = true;
+			if (needSse) inFlightStatePromise?.finally(() => {
+				if (!sseConnected) connectSSE();
+			});
+			return;
+		}
+		fetchState({
+			silent: true,
+			forceFresh: true
+		}).finally(() => {
+			if (typeof onAfterFetch === "function") onAfterFetch();
+			if (needSse || !sseConnected) connectSSE();
+		});
+	}
+	function runWatchdogTick() {
+		if (now() < sseRotatingUntil) return;
+		if (!hasLoadedInitialState) return;
+		if (!getToken() && isAuthLockConfirmed()) return;
+		if (isBackgroundSyncPaused()) return;
+		if (Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15e3)) return;
+		const staleSse = !sseConnected || lastSseEventAt > 0 && now() - lastSseEventAt > 35e3;
+		if (!stateFetchInFlight && staleSse) fetchState({ silent: true }).finally(() => {
+			if (!Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15e3) && (!sseConnected || lastSseEventAt > 0 && now() - lastSseEventAt > 35e3) && !sseReconnectTimer) connectSSE();
+		});
+		else if (!stateFetchInFlight && !sseSource && !sseConnected && !sseReconnectTimer) connectSSE();
+	}
+	function attachLifecycleListeners() {
+		if (windowRef) {
+			windowRef.addEventListener("online", () => {
+				setConnectionBanner(false);
+				closeSSE();
+				fetchState({
+					silent: true,
+					forceFresh: true
+				}).finally(() => {
+					if (!isBackgroundSyncPaused()) connectSSE();
+				});
+			});
+			windowRef.addEventListener("offline", () => {
+				closeSSE();
+				setConnectionBanner(true, "⚠️ 当前手机网络已断开，恢复网络后将自动重连");
+			});
+			windowRef.addEventListener("pagehide", () => {
+				saveCachedHubStateSnapshot(getHubState(), { force: true });
+			});
+			windowRef.addEventListener("focus", () => {
+				clearHomeScreenAppBadge();
+			});
+			windowRef.addEventListener("pageshow", (evt) => {
+				resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted) });
+			});
+		}
+		if (documentRef) documentRef.addEventListener("visibilitychange", () => {
+			if (documentRef.visibilityState === "visible") resumeForegroundSync();
+			else {
+				saveCachedHubStateSnapshot(getHubState(), { force: true });
+				if (pendingBackgroundUiReload && !hasActiveUserInputInProgress() && !(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen))) {
+					pendingBackgroundUiReload = false;
+					reloadWithFreshAppShell(pendingTargetUiBuild);
+				}
+			}
+		});
+	}
+	function startWatchdog(intervalMs = 5e3) {
+		if (watchdogTimer) clearInterval(watchdogTimer);
+		watchdogTimer = setInterval(runWatchdogTick, intervalMs);
+		return watchdogTimer;
+	}
+	function stopWatchdog() {
+		if (watchdogTimer) {
+			clearInterval(watchdogTimer);
+			watchdogTimer = null;
+		}
+	}
+	return {
+		setConnectionBanner,
+		saveCachedHubStateSnapshot,
+		loadCachedHubStateSnapshot,
+		reloadWithFreshAppShell,
+		triggerAppShellUpgradeReload,
+		handleSwUpdated,
+		applyHubState,
+		fetchState,
+		scheduleFallbackStateSync,
+		scheduleSeqMismatchResync,
+		connectSSE,
+		closeSSE,
+		manualReconnectNow,
+		resumeForegroundSync,
+		handlePushNotificationSync,
+		attachLifecycleListeners,
+		startWatchdog,
+		stopWatchdog,
+		runWatchdogTick,
+		isSseConnected: () => sseConnected,
+		getLastSseEventAt: () => lastSseEventAt,
+		hasLoadedInitialState: () => hasLoadedInitialState,
+		hasLoadedFullState: () => hasLoadedFullState,
+		isPendingBackgroundUiReload: () => pendingBackgroundUiReload
+	};
 }
 // hub/web/src/utils/image-compress.js
 var MAX_DIMENSION_PX = 1440;
@@ -20352,240 +22060,6 @@ function computeSpeechResumeOffset({ fullText = "", docLang = "zh", segmentBaseO
 	}
 	const maxSafe = Math.max(0, text.length - (docLang === "en" ? 5 : 2));
 	return snapToCleanSpeechOffset(text, Math.min(estimatedOffset, maxSafe));
-}
-// hub/web/src/utils/session-labels.js
-function escapeAttr(str) {
-	return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function renderHarnessBadgeHtml(harness = "dsh", variant = "row", titleText = "") {
-	const symId = harness === "antigravity-ide" ? "dsh-icon-ide" : harness === "workbuddy" ? "dsh-icon-workbuddy" : harness === "codex" ? "dsh-icon-codex" : harness === "claude" ? "dsh-icon-claude" : harness === "doubao" ? "dsh-icon-doubao" : "dsh-icon-dsh";
-	const titleAttr = titleText ? ` title="${escapeAttr(titleText)}"` : "";
-	return `<span class="harness-icon-badge ${escapeAttr(variant)}"${titleAttr}><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#${symId}"/></svg></span>`;
-}
-function stripRedundantProjectPrefix(rawTitle, rawProject) {
-	const title = String(rawTitle || "").trim();
-	const project = String(rawProject || "").trim();
-	if (!title || !project) return title;
-	const prefix = `${project} / `;
-	if (title.startsWith(prefix)) return title.slice(prefix.length).trim() || title;
-	return title;
-}
-function formatCompactProjectLabel(rawProject, nowDate = /* @__PURE__ */ new Date()) {
-	const raw = String(rawProject || "").trim();
-	if (!raw) return "默认工作区";
-	const m = /^(\d{4})[-_](\d{1,2})[-_](\d{1,2})(?:[-_T](\d{1,2})[-_:](\d{2})(?:[-_:](\d{2}))?)?$/.exec(raw);
-	if (m) {
-		const y = Number(m[1]);
-		const mo = Number(m[2]);
-		const d = Number(m[3]);
-		if (y >= 2020 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-			const isSameYear = nowDate.getFullYear() === y;
-			const isSameDay = isSameYear && nowDate.getMonth() + 1 === mo && nowDate.getDate() === d;
-			const hasTime = m[4] != null && m[5] != null;
-			const mmdd = `${String(mo).padStart(2, "0")}/${String(d).padStart(2, "0")}`;
-			if (isSameDay && hasTime) return `${Number(m[4])}:${String(m[5]).padStart(2, "0")}`;
-			const hhmmPadded = hasTime ? `${String(Number(m[4])).padStart(2, "0")}:${String(m[5]).padStart(2, "0")}` : "";
-			if (isSameYear) return hasTime ? `${mmdd} ${hhmmPadded}` : mmdd;
-			return hasTime ? `${y}/${mmdd} ${hhmmPadded}` : `${y}/${mmdd}`;
-		}
-	}
-	return raw;
-}
-function normalizeDeviceModelShort(rawModel, { compact = false } = {}) {
-	const clean = String(rawModel || "").trim();
-	if (!clean) return "";
-	if (/^macbook[\s-]*air\b/i.test(clean)) return "Air";
-	if (/^macbook[\s-]*pro\b/i.test(clean)) return "MBP";
-	if (/^mac[\s-]*mini\b/i.test(clean)) return compact ? "Mini" : "Mac mini";
-	if (/^mac[\s-]*studio\b/i.test(clean)) return "Studio";
-	if (/^mac[\s-]*pro\b/i.test(clean)) return compact ? "Pro" : "Mac Pro";
-	if (/^imac\b/i.test(clean)) return "iMac";
-	return clean;
-}
-function buildShortHostNameMap(hosts = []) {
-	const parsed = (hosts || []).map((h) => {
-		const raw = String(h?.hostName || h?.hostId || "").trim().replace(/\.(local|lan)$/i, "");
-		let owner = "";
-		let device = raw;
-		const zhSplit = /^(.+?)的\s*(.+)$/.exec(raw);
-		const enSplit = !zhSplit ? /^(.+?)(?:'s|’s)\s+(.+)$/i.exec(raw) : null;
-		if (zhSplit) {
-			owner = zhSplit[1].trim();
-			device = zhSplit[2].trim();
-		} else if (enSplit) {
-			owner = enSplit[1].trim();
-			device = enSplit[2].trim();
-		} else {
-			const slugMac = /^([a-z0-9_-]+?)(?:-|de)(MacBook[- ]?Air|MacBook[- ]?Pro|Mac[- ]?mini|Mac[- ]?Studio|iMac|Mac[- ]?Pro)$/i.exec(raw);
-			if (slugMac) {
-				owner = slugMac[1].trim();
-				device = slugMac[2].replace(/-/g, " ").trim();
-			}
-		}
-		let shortBase = "";
-		let compactBase = "";
-		if (/^(电脑|pc|computer|laptop|host)$/i.test(device) && owner) {
-			shortBase = owner;
-			compactBase = owner;
-		} else {
-			shortBase = normalizeDeviceModelShort(device, { compact: false }) || raw;
-			compactBase = normalizeDeviceModelShort(device, { compact: true }) || shortBase;
-		}
-		return {
-			hostId: h?.hostId || raw,
-			raw,
-			owner,
-			shortBase,
-			compactBase
-		};
-	});
-	const baseCounts = {};
-	for (const item of parsed) baseCounts[item.compactBase] = (baseCounts[item.compactBase] || 0) + 1;
-	const provisional = parsed.map((item) => {
-		if (baseCounts[item.compactBase] > 1 && item.owner) {
-			const cleanOwner = item.owner.length > 6 ? item.owner.slice(0, 6) : item.owner;
-			return {
-				...item,
-				label: `${cleanOwner}·${item.compactBase}`
-			};
-		}
-		return {
-			...item,
-			label: item.shortBase
-		};
-	});
-	const labelCounts = {};
-	for (const item of provisional) labelCounts[item.label] = (labelCounts[item.label] || 0) + 1;
-	const map = {};
-	for (const item of provisional) if (labelCounts[item.label] > 1 && item.owner.length > 6) {
-		const tailOwner = `${item.owner.slice(0, 4)}…${item.owner.slice(-1)}`;
-		map[item.hostId] = `${tailOwner}·${item.compactBase}`;
-	} else map[item.hostId] = item.label;
-	return map;
-}
-/**
-* Compute session list sort priority:
-* 1. Pinned (`pinned: true`) always stays fixed at the very top of the list (10 + base state priority)
-* 2. Needs Approval / Choice (`status === 'approval'`) -> 4
-* 3. Unread Conclusion / Unread Interrupted (`hasUnreadConclusion || isUnreadInterrupted`) -> 3
-* 4. Actively Running / Queued (`status === 'running' || queuedCount > 0`) -> 2
-* 5. Read / Idle historical conversations -> 0 (sorted by `updatedAt` desc)
-*/
-function computeSessionSortPriority(s) {
-	if (!s) return 0;
-	let base = 0;
-	if (s.status === "approval") base = 4;
-	else if (s.hasUnreadConclusion || s.isUnreadInterrupted) base = 3;
-	else if (s.status === "running" || (Number(s.queuedCount) || 0) > 0) base = 2;
-	return s.pinned ? 10 + base : base;
-}
-/**
-* Compute a stable sort timestamp that prevents running sessions from leapfrogging
-* each other every few seconds as tool calls bump `updatedAt`:
-* - `approval`: anchored on approval creation time (fallback lastUserInputAt / updatedAt)
-* - `hasUnreadConclusion` / `isUnreadInterrupted`: anchored on conclusion / interruption time
-* - `running` / queued: anchored on explicit `sortTime` or `lastUserInputAt` (when the user
-*   started the current turn), staying steady while tools execute
-* - `idle`: normal `updatedAt` desc
-*/
-function computeSessionSortTime(s) {
-	if (!s) return 0;
-	const explicit = Number(s.sortTime) || 0;
-	if (explicit > 0) return explicit;
-	if (s.status === "approval") return Number(s.approvalObj?.createdAt) || Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
-	if (s.hasUnreadConclusion) return Math.max(Number(s.lastConclusionAt) || 0, Number(s.updatedAt) || 0);
-	if (s.isUnreadInterrupted) return Math.max(Number(s.lastInterruptedAt) || 0, Number(s.updatedAt) || 0);
-	if (s.status === "running" || (Number(s.queuedCount) || 0) > 0) return Number(s.lastUserInputAt) || Number(s.updatedAt) || 0;
-	return Number(s.updatedAt) || 0;
-}
-function sortNormalizedSessions(list = []) {
-	return [...list].sort((a, b) => {
-		const pa = computeSessionSortPriority(a);
-		const pb = computeSessionSortPriority(b);
-		if (pa !== pb) return pb - pa;
-		const tb = computeSessionSortTime(b);
-		const ta = computeSessionSortTime(a);
-		if (tb !== ta) return tb - ta;
-		return String(a?.id || "").localeCompare(String(b?.id || ""));
-	});
-}
-var HARNESS_CAPABILITY_MATRIX = [
-	{
-		id: "dsh",
-		label: "DSH",
-		canView: true,
-		canPrompt: true,
-		canStop: true,
-		approveState: "supported",
-		canSteer: true
-	},
-	{
-		id: "antigravity-ide",
-		label: "Antigravity IDE",
-		canView: true,
-		canPrompt: true,
-		canStop: true,
-		approveState: "supported",
-		canSteer: true
-	},
-	{
-		id: "codex",
-		label: "Codex",
-		canView: true,
-		canPrompt: true,
-		canStop: true,
-		approveState: "supported",
-		canSteer: true
-	},
-	{
-		id: "workbuddy",
-		label: "WorkBuddy",
-		canView: true,
-		canPrompt: true,
-		canStop: true,
-		approveState: "supported",
-		canSteer: true
-	},
-	{
-		id: "claude",
-		label: "Claude Code",
-		canView: true,
-		canPrompt: true,
-		canStop: true,
-		approveState: "supported",
-		canSteer: false
-	},
-	{
-		id: "doubao",
-		label: "豆包电脑版",
-		canView: true,
-		canPrompt: false,
-		canStop: false,
-		approveState: "unsupported",
-		canSteer: false
-	}
-];
-function renderCapabilityMatrixRowsHtml(rows = HARNESS_CAPABILITY_MATRIX) {
-	return rows.map((row, idx) => {
-		const borderStyle = idx < rows.length - 1 ? " style=\"border-bottom:1px solid var(--hairline);\"" : "";
-		const viewCell = row.canView ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
-		const promptCell = row.canPrompt ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
-		const stopCell = row.canStop ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
-		const approveCell = row.approveState === "supported" ? "<td>✅</td>" : row.approveState === "planned" ? "<td style=\"color:var(--muted);\">计划中</td>" : "<td style=\"color:var(--muted);\">—</td>";
-		const steerCell = row.canSteer ? "<td>✅</td>" : "<td style=\"color:var(--muted);\">—</td>";
-		return `<tr${borderStyle}>
-                    <td style="text-align:left;padding:7px 4px;font-weight:700;"><span style="display:inline-flex;align-items:center;gap:6px;">${renderHarnessBadgeHtml(row.id, "inline")}<span>${escapeAttr(row.label)}</span></span></td>
-                    ${viewCell}${promptCell}${stopCell}${approveCell}${steerCell}
-                  </tr>`;
-	}).join("\n");
-}
-/**
-* Single source of truth for whether a host is actively reachable right now
-* (within the 1-minute heartbeat window).
-*/
-function isHostLiveOnline(host) {
-	if (!host || typeof host !== "object") return false;
-	return host.online !== false && host.activelyConnected !== false;
 }
 // hub/web/src/triage-deck.js
 function esc(s) {
@@ -23695,276 +25169,58 @@ function initHubController() {
 			history.replaceState(null, "", cleanUrl);
 		} catch {}
 	}
-	function getToken() {
-		if (isDemoMode) return "";
-		return localStorage.getItem("dsh_hub_token") || "";
-	}
-	function authHeaders(extra = {}) {
-		const tk = getToken();
-		const h = {
-			"content-type": "application/json",
-			...extra
-		};
-		if (tk) {
-			h["authorization"] = "Bearer " + tk;
-			h["x-hub-token"] = tk;
-		}
-		return h;
-	}
-	let authLockConfirmed = false;
-	function getOrCreateClientDeviceId() {
-		try {
-			let id = localStorage.getItem("dsh_client_device_id") || "";
-			if (!id) {
-				id = "web_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-				localStorage.setItem("dsh_client_device_id", id);
-			}
-			return id;
-		} catch {
-			return "web_ephemeral";
-		}
-	}
-	function detectClientDeviceName() {
-		const ua = navigator.userAgent || "";
-		if (/iPhone/i.test(ua)) return "iPhone Safari";
-		if (/iPad/i.test(ua)) return "iPad Safari";
-		if (/Android/i.test(ua)) return "Android 手机";
-		if (/Macintosh/i.test(ua)) return /Chrome/i.test(ua) ? "Mac Chrome" : "Mac Safari";
-		if (/Windows/i.test(ua)) return "Windows 浏览器";
-		return "浏览器设备";
-	}
-	let pendingAuthPollTimer = null;
-	function cancelPendingAuthWait() {
-		if (pendingAuthPollTimer) {
-			clearInterval(pendingAuthPollTimer);
-			pendingAuthPollTimer = null;
-		}
-		const box = document.getElementById("authPendingBox");
-		if (box) box.style.display = "none";
-	}
-	function startPendingAuthPolling(requestId, verifyCode) {
-		cancelPendingAuthWait();
-		const box = document.getElementById("authPendingBox");
-		const codeEl = document.getElementById("authPendingCode");
-		const hintEl = document.getElementById("authPendingHint");
-		if (codeEl) codeEl.textContent = String(verifyCode || "");
-		if (hintEl) hintEl.textContent = "已向你的信任手机发送通知，请核对上方 6 位码后在手机点击「允许登录」";
-		if (box) box.style.display = "block";
-		pendingAuthPollTimer = setInterval(async () => {
-			try {
-				const r = await fetch(`/api/auth/device-request/${encodeURIComponent(requestId)}`);
-				const d = await r.json().catch(() => ({}));
-				if (d.status === "approved" && d.token) {
-					cancelPendingAuthWait();
-					authLockConfirmed = false;
-					localStorage.setItem("dsh_hub_token", d.token);
-					if (d.deviceId) localStorage.setItem("dsh_client_device_id", d.deviceId);
-					document.getElementById("authOverlay")?.classList.remove("show");
-					showToast("🔓 手机已批准此设备登录");
-					await fetchState({ forceFresh: true });
-					connectSSE();
-				} else if (d.status === "rejected") {
-					cancelPendingAuthWait();
-					showToast("🚫 已在信任手机上拒绝本次登录请求");
-				} else if (d.status === "expired" || r.status === 410) {
-					cancelPendingAuthWait();
-					showToast("⏱️ 登录审批已超时，请重新输入密码发起");
-				}
-			} catch {}
-		}, 2e3);
-	}
-	async function verifyCandidateToken(candidateToken, timeoutMs = 25e3) {
-		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-		const timer = ctrl ? setTimeout(() => {
-			try {
-				ctrl.abort();
-			} catch {}
-		}, timeoutMs) : null;
-		try {
-			const headers = { "content-type": "application/json" };
-			const tk = String(candidateToken ?? "").trim();
-			if (tk) {
-				headers["authorization"] = "Bearer " + tk;
-				headers["x-hub-token"] = tk;
-			}
-			const res = await fetch("/api/auth/verify", {
-				method: "POST",
-				headers,
-				body: JSON.stringify({
-					deviceId: getOrCreateClientDeviceId(),
-					deviceName: detectClientDeviceName()
-				}),
-				...ctrl ? { signal: ctrl.signal } : {}
-			});
-			const data = await res.json().catch(() => ({}));
-			if (res.status === 202 && data?.pendingApproval) return {
-				ok: false,
-				pendingApproval: true,
-				requestId: data.requestId,
-				verifyCode: data.verifyCode,
-				expiresAt: data.expiresAt,
-				error: data.error
-			};
-			if (res.status === 401) return {
-				ok: false,
-				unauthorized: true
-			};
-			if (res.ok && data?.ok) return {
-				ok: true,
-				authRequired: Boolean(data.authRequired),
-				deviceToken: data.deviceToken || "",
-				deviceId: data.deviceId || ""
-			};
-			return {
-				ok: false,
-				unauthorized: false,
-				error: data?.error || `HTTP ${res.status}`
-			};
-		} catch (err) {
-			return {
-				ok: false,
-				unauthorized: false,
-				error: err && err.name === "AbortError" ? "连接超时，请检查网络后重试" : err?.message || "网络异常"
-			};
-		} finally {
-			if (timer) clearTimeout(timer);
-		}
-	}
-	async function apiFetch(path, options = {}) {
-		if (isDemoMode && demoSandbox) {
-			authLockConfirmed = false;
-			document.getElementById("authOverlay")?.classList.remove("show");
-			return demoSandbox.handleApiFetch(path, options);
-		}
-		const sentToken = getToken();
-		const res = await fetch(path, {
-			...options,
-			headers: authHeaders(options.headers || {})
-		});
-		if (res.status === 401 || res.status === 403) {
-			let errCode = "";
-			if (res.status === 403) {
-				const errData = await res.clone().json().catch(() => ({}));
-				errCode = String(errData?.code || "");
-			}
-			if (res.status === 401 || errCode === "DEVICE_APPROVAL_REQUIRED") {
-				if (getToken() !== sentToken) throw new Error("Superseded");
-				authLockConfirmed = true;
-				closeSSE();
-				document.getElementById("authOverlay").classList.add("show");
-				throw new Error("Unauthorized");
-			}
-		}
-		authLockConfirmed = false;
-		document.getElementById("authOverlay").classList.remove("show");
-		return res;
-	}
-	async function submitAuthLogin() {
-		const inputEl = document.getElementById("authTokenInput");
-		const raw = inputEl.value.trim();
-		if (!raw) return;
-		cancelPendingAuthWait();
-		const btnEl = document.querySelector("#authOverlay button.primary-block-btn");
-		const origBtnText = btnEl ? btnEl.textContent : "";
-		if (btnEl) {
-			btnEl.disabled = true;
-			btnEl.textContent = "⏳ 正在验证解锁...";
-		}
-		try {
-			if (/^[A-Z0-9]{6}$/i.test(raw)) try {
-				const exRes = await fetch("/api/pairing/exchange", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({
-						code: raw.toUpperCase(),
-						deviceId: getOrCreateClientDeviceId(),
-						deviceName: detectClientDeviceName()
-					})
-				});
-				const exData = await exRes.json().catch(() => ({}));
-				if (exRes.ok && exData.token) {
-					authLockConfirmed = false;
-					localStorage.setItem("dsh_hub_token", exData.token);
-					if (exData.deviceId) localStorage.setItem("dsh_client_device_id", exData.deviceId);
-					document.getElementById("authOverlay").classList.remove("show");
-					showToast("🔓 配对解锁成功，正在加载数据...");
-					const paired = await fetchState({ forceFresh: true });
-					if (!paired.ok && !paired.superseded) {
-						setConnectionBanner(true);
-						showToast("⚠️ 已解锁，正在同步数据，请稍候…");
-					}
-					connectSSE();
-					return;
-				}
-				if (exRes.status === 429) {
-					showToast("❌ " + (exData.error || "尝试次数过多，请稍后再试"));
-					return;
-				}
-			} catch {}
-			const check = await verifyCandidateToken(raw, 25e3);
-			if (check.pendingApproval && check.requestId) {
-				authLockConfirmed = true;
-				document.getElementById("authOverlay").classList.add("show");
-				showToast("🔐 已推送到信任手机，请在手机上点击批准");
-				startPendingAuthPolling(check.requestId, check.verifyCode);
-				return;
-			}
-			if (!check.ok) {
-				if (check.unauthorized) {
-					localStorage.removeItem("dsh_hub_token");
-					authLockConfirmed = true;
-					showToast("❌ 访问密码或配对码不正确，请重试");
-					document.getElementById("authOverlay").classList.add("show");
-					try {
-						inputEl.select();
-					} catch {}
-				} else showToast("❌ 无法连接总控台：" + (check.error || "网络异常"));
-				return;
-			}
-			authLockConfirmed = false;
-			localStorage.setItem("dsh_hub_token", check.deviceToken || raw);
-			if (check.deviceId) localStorage.setItem("dsh_client_device_id", check.deviceId);
-			document.getElementById("authOverlay").classList.remove("show");
-			showToast("🔓 解锁成功");
-			const state = await fetchState({ forceFresh: true });
-			connectSSE();
-			if (!state.ok && !state.superseded) {
-				if (state.unauthorized) {
-					localStorage.removeItem("dsh_hub_token");
-					authLockConfirmed = true;
-					showToast("❌ 访问密码校验已失效，请重新输入");
-					document.getElementById("authOverlay").classList.add("show");
-				} else setConnectionBanner(true);
-			}
-		} finally {
-			if (btnEl) {
-				btnEl.disabled = false;
-				btnEl.textContent = origBtnText;
-			}
-		}
-	}
-	function lockAndLogout() {
-		localStorage.removeItem("dsh_hub_token");
-		authLockConfirmed = true;
-		closeSSE();
-		document.getElementById("authOverlay").classList.add("show");
-		showToast("🔒 已锁定当前浏览器");
-	}
-	let hubState = {
-		hosts: [],
-		activeHostId: "",
-		migrations: [],
-		shares: [],
-		pushSubscriptions: [],
-		apnsDevices: [],
-		apnsConfig: null
-	};
+	let syncEngine = null;
 	let currentHostId = "ALL_HOSTS";
 	let currentProject = "ALL";
 	let currentTab = "chats";
 	let searchQuery = "";
 	let activeSessionId = "";
 	let desktopStageMode = "chat";
+	const authClient = createAuthClient({
+		isDemoMode,
+		getDemoSandbox: () => demoSandbox,
+		closeSSE: () => syncEngine?.closeSSE(),
+		fetchState: (opts) => syncEngine ? syncEngine.fetchState(opts) : Promise.resolve({ ok: false }),
+		connectSSE: () => syncEngine?.connectSSE(),
+		setConnectionBanner: (disconnected, msg) => syncEngine?.setConnectionBanner(disconnected, msg),
+		showToast: (msg) => showToast(msg)
+	});
+	const { getToken, authHeaders, getOrCreateClientDeviceId, detectClientDeviceName, cancelPendingAuthWait, startPendingAuthPolling, verifyCandidateToken, apiFetch, apiFetchWithTimeout, submitAuthLogin, lockAndLogout } = authClient;
+	const sessionStore = createSessionStore({
+		isDemoMode,
+		apiFetch,
+		saveCachedSnapshot: (st, opts) => syncEngine?.saveCachedHubStateSnapshot(st, opts),
+		getCurrentHostId: () => currentHostId,
+		getActiveSessionId: () => activeSessionId
+	});
+	let hubState = sessionStore.getHubState();
+	sessionStore.subscribe((next) => {
+		hubState = next;
+	});
+	const { pinnedMap, seenMap, seenSigMap, expandedTranscriptBySession, hydratedWireTranscriptBySession, hydratingWireSessionIds, hostHydratedSessionRevBySession, runningSortAnchorBySession, ensureOptimisticMsgsMap, persistOptimisticMsgsMap, syncSessionReadToServer, syncSessionPinToServer, maybeMigrateLegacyLocalPinsToServer, getNormalizedSessions, findSessionGlobal } = sessionStore;
+	syncEngine = createSyncEngine({
+		isDemoMode,
+		urlParams,
+		getToken,
+		isAuthLockConfirmed: () => authClient.isAuthLockConfirmed(),
+		setAuthLockConfirmed: (val) => authClient.setAuthLockConfirmed(val),
+		apiFetch,
+		getHubState: () => sessionStore.getHubState(),
+		setHubState: (next) => sessionStore.setHubState(next),
+		getActiveSessionId: () => activeSessionId,
+		preservePreviewUiState: (next) => preservePreviewUiState(next),
+		renderAccessApprovalBanner: () => renderAccessApprovalBanner(),
+		recoverInterruptedOutboxEntries: () => recoverInterruptedOutboxEntries(),
+		renderAll: () => renderAll(),
+		flushPendingDeepLink: () => flushPendingDeepLink(),
+		ensureLocalPushSubscriptionSynced: () => ensureLocalPushSubscriptionSynced(),
+		hasActiveUserInputInProgress: () => hasActiveUserInputInProgress(),
+		clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
+		onSseConnectGoalCopilotProbe: () => {
+			if (typeof goalCopilotUi !== "undefined" && !goalCopilotUi.getPluginConfig().loaded) goalCopilotUi.refreshConfig({ probeHealth: true });
+		}
+	});
+	const { setConnectionBanner, saveCachedHubStateSnapshot, loadCachedHubStateSnapshot, reloadWithFreshAppShell, triggerAppShellUpgradeReload, applyHubState, fetchState, scheduleFallbackStateSync, scheduleSeqMismatchResync, connectSSE, closeSSE, manualReconnectNow, resumeForegroundSync } = syncEngine;
 	const overlayStack = [];
 	let suppressPopstateCount = 0;
 	let lastRenderedChatKey = "";
@@ -24420,7 +25676,7 @@ function initHubController() {
 	function setLangPreference$1(nextLang) {
 		langPref = setLangPreference(nextLang);
 		if (isDemoMode) {
-			hubState = createDemoHubState(langPref);
+			sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
 			updateDemoBannerCopy();
 		}
 		lastRenderedChatKey = "";
@@ -24439,21 +25695,9 @@ function initHubController() {
 		setLangPreference$1(langPref === "en" ? "zh" : "en");
 	}
 	setTimeout(() => applyLangToDom(document.body, langPref), 0);
-	let pinnedMap = {};
-	let seenMap = {};
-	let seenSigMap = {};
 	let triageCtrl = null;
 	let addHostPanelExpanded = false;
 	let expandedHostCardIds = {};
-	try {
-		if (!isDemoMode) pinnedMap = JSON.parse(localStorage.getItem("dsh_pinned_v4") || "{}");
-	} catch {}
-	try {
-		if (!isDemoMode) seenMap = JSON.parse(localStorage.getItem("dsh_seen_v4") || "{}");
-	} catch {}
-	try {
-		if (!isDemoMode) seenSigMap = JSON.parse(localStorage.getItem("dsh_seen_sig_v1") || "{}");
-	} catch {}
 	let readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
 	let completedReadingSigs = isDemoMode ? {} : loadCompletedReadingSigs();
 	let approvalReturnCtx = null;
@@ -24577,71 +25821,6 @@ function initHubController() {
 		approvalReturnCtx = null;
 		renderChatReturnBanner("");
 	}
-	function syncSessionReadToServer(sessionId, sig, at) {
-		if (!sessionId) return;
-		const readTs = Number(at) || Date.now();
-		hubState.sessionReadState = hubState.sessionReadState || {};
-		hubState.sessionReadState[sessionId] = {
-			unread: false,
-			sig: String(sig || ""),
-			at: readTs
-		};
-		try {
-			window.dispatchEvent(new CustomEvent("dsh:session-read", { detail: {
-				sessionId: String(sessionId),
-				readTs
-			} }));
-		} catch {}
-		apiFetch("/api/sessions/read", {
-			method: "POST",
-			body: JSON.stringify({
-				sessionId,
-				sig: String(sig || ""),
-				at: readTs
-			})
-		}).catch(() => {});
-	}
-	let legacyPinsMigratedThisSession = false;
-	function syncSessionPinToServer(sessionId, hostId, pinned) {
-		if (!sessionId) return;
-		const isPinned = Boolean(pinned);
-		const now = Date.now();
-		hubState.sessionPinState = hubState.sessionPinState || {};
-		hubState.sessionPinState[sessionId] = {
-			pinned: isPinned,
-			at: now,
-			source: "client"
-		};
-		if (isPinned) pinnedMap[sessionId] = true;
-		else delete pinnedMap[sessionId];
-		try {
-			if (!isDemoMode) localStorage.setItem("dsh_pinned_v4", JSON.stringify(pinnedMap));
-		} catch {}
-		saveCachedHubStateSnapshot(hubState, { force: true });
-		apiFetch("/api/sessions/pin", {
-			method: "POST",
-			body: JSON.stringify({
-				sessionId,
-				hostId: String(hostId || ""),
-				pinned: isPinned,
-				at: now
-			})
-		}).catch(() => {});
-	}
-	function maybeMigrateLegacyLocalPinsToServer() {
-		if (legacyPinsMigratedThisSession) return;
-		if (!hubState || !Array.isArray(hubState.hosts) || hubState.hosts.length === 0) return;
-		legacyPinsMigratedThisSession = true;
-		try {
-			if (localStorage.getItem("dsh_pinned_migrated_v1") === "1") return;
-			const srvPins = hubState.sessionPinState || {};
-			for (const [sid, val] of Object.entries(pinnedMap || {})) {
-				if (!val || Object.prototype.hasOwnProperty.call(srvPins, sid)) continue;
-				syncSessionPinToServer(sid, (hubState.hosts || []).find((h) => Array.isArray(h?.bridgeState?.tasks) && h.bridgeState.tasks.some((t) => t && t.id === sid))?.hostId || "", true);
-			}
-			localStorage.setItem("dsh_pinned_migrated_v1", "1");
-		} catch {}
-	}
 	function dismissLiveBanner() {
 		renderSessionList();
 	}
@@ -24695,394 +25874,13 @@ function initHubController() {
 		clearTimeout(window.__toastTimer);
 		window.__toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
 	}
-	const expandedTranscriptBySession = /* @__PURE__ */ new Map();
-	const hydratedWireTranscriptBySession = /* @__PURE__ */ new Map();
-	const hydratingWireSessionIds = /* @__PURE__ */ new Set();
-	const hostHydratedSessionRevBySession = /* @__PURE__ */ new Map();
-	const OPT_MSGS_STORAGE_KEY = "dsh_optimistic_msgs_v1";
-	function ensureOptimisticMsgsMap() {
-		if (!window.__dshOptimisticMsgs) try {
-			const raw = sessionStorage.getItem(OPT_MSGS_STORAGE_KEY);
-			window.__dshOptimisticMsgs = raw ? JSON.parse(raw) || {} : {};
-		} catch {
-			window.__dshOptimisticMsgs = {};
-		}
-		return window.__dshOptimisticMsgs;
-	}
-	function persistOptimisticMsgsMap() {
-		try {
-			sessionStorage.setItem(OPT_MSGS_STORAGE_KEY, JSON.stringify(window.__dshOptimisticMsgs || {}));
-		} catch {}
-	}
-	function matchesOptimisticUserText(msgText, opt) {
-		const m = String(msgText || "").trim();
-		if (!m) return false;
-		const full = String((typeof opt === "object" ? opt?.text : opt) || "").trim();
-		const raw = String((typeof opt === "object" ? opt?.rawText || opt?.text : opt) || "").trim();
-		return Boolean(full && m === full || raw && (m === raw || m.startsWith(`${raw}\n`)));
-	}
-	function hasOptimisticSyncedToWire(wireTranscript, serverTotalCount, opt) {
-		if (!Array.isArray(wireTranscript) || wireTranscript.length === 0) return false;
-		let sameCount = 0;
-		let lastMatchIdx = -1;
-		for (let i = 0; i < wireTranscript.length; i += 1) {
-			const m = wireTranscript[i];
-			if (m && m.role === "user" && matchesOptimisticUserText(m.text, opt)) {
-				sameCount += 1;
-				lastMatchIdx = i;
-			}
-		}
-		if (lastMatchIdx < 0) return false;
-		const baseSame = typeof opt?.baselineSameUserCount === "number" ? opt.baselineSameUserCount : 0;
-		const baseTotal = typeof opt?.baselineTotalCount === "number" ? opt.baselineTotalCount : 0;
-		if (baseSame === 0) return true;
-		if (sameCount > baseSame) return true;
-		if (serverTotalCount > baseTotal && lastMatchIdx >= Math.max(0, wireTranscript.length - 3)) return true;
-		return false;
-	}
-	const runningSortAnchorBySession = /* @__PURE__ */ new Map();
-	function getNormalizedSessions() {
-		const list = [];
-		const optMap = ensureOptimisticMsgsMap();
-		let optMapDirty = false;
-		const isChatOpenNow = (typeof document === "undefined" || document.visibilityState !== "hidden") && (document.getElementById("chatFullscreen")?.classList.contains("open") || document.body.classList.contains("DesktopSplitMode"));
-		for (const h of hubState.hosts || []) {
-			if (currentHostId && currentHostId !== "ALL_HOSTS" && h.hostId !== currentHostId) continue;
-			const tasks = h.bridgeState?.tasks || [];
-			const localSettling = window.__dshSettlingApprovals || {};
-			const approvals = (h.bridgeState?.approvals || []).map((a) => {
-				if (a?.code && localSettling[a.code] && Date.now() - localSettling[a.code].at < 45e3 && !a.lastError) return {
-					...a,
-					settling: true,
-					settlingDecision: localSettling[a.code].decision
-				};
-				return a;
-			});
-			for (const t of tasks) {
-				if (t?.isSubagent || t?.origin === "subagent" || t?.parentConversationId) continue;
-				if (String(t?.harness || "") === "antigravity-ide" && Array.isArray(t?.transcript) && t.transcript.length > 0 && !t.transcript.some((m) => m?.role === "user")) continue;
-				if (/^workbuddy:\d+$/.test(String(t?.id || "").trim()) && (!Array.isArray(t?.transcript) || t.transcript.length === 0) && !(Number(t?.messageCount) > 0) && t?.status !== "running" && t?.status !== "approval" && !t?.pendingApproval) continue;
-				const ts = t.updatedAt || t.lastActivity || 0;
-				const pendingApp = approvals.find((a) => a.agentId === t.id);
-				const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
-				const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
-				let wireTranscript = rawWireTranscript;
-				const isTaskRunningOrApproval = t.status === "running" || t.status === "approval";
-				if (shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, t)) {
-					const sameHydratedRev = !t.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === t.sessionRev;
-					wireTranscript = mergeRicherTranscript(hydratedWire.transcript, rawWireTranscript, {
-						sameRev: sameHydratedRev,
-						isRunning: isTaskRunningOrApproval
-					});
-				}
-				const serverWireTotalCount = Math.max(Number(t.totalTranscriptCount) || 0, Number(t.messageCount) || 0, wireTranscript.length);
-				const expandedEntry = expandedTranscriptBySession.get(t.id);
-				let baseTranscript = [...wireTranscript];
-				if (expandedEntry && Array.isArray(expandedEntry.transcript) && (expandedEntry.transcript.length > wireTranscript.length || expandedEntry.transcript.length === wireTranscript.length && getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript))) baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
-					sameRev: false,
-					isRunning: isTaskRunningOrApproval
-				});
-				const pendingPromptCmds = (h.pendingCommands || []).filter((c) => c && c.agentId === t.id && (c.type === "prompt" || c.type === "steer"));
-				const inflightPromptCmds = (h.inflightCommands || []).filter((c) => c && c.agentId === t.id && (c.type === "prompt" || c.type === "steer"));
-				const isHostOnlineNow = isHostLiveOnline(h);
-				const queuedCmds = pendingPromptCmds.filter((c) => c.queued || !isHostOnlineNow);
-				const dispatchingCmds = pendingPromptCmds.filter((c) => !c.queued && isHostOnlineNow);
-				const expiredCmds = (h.recentResults || []).filter((r) => r && r.expired && (r.type === "prompt" || r.type === "steer") && r.agentId === t.id && r.text);
-				const cancelledOrFailedIds = new Set((h.recentResults || []).filter((r) => r && r.id && (r.cancelled || r.ok === false)).map((r) => r.id));
-				const optimisticList = optMap[t.id] || [];
-				const nowMs = Date.now();
-				const serverConcludedAt = t.status === "idle" && !t.isMidTurn ? Math.max(Number(t.lastConclusionAt) || 0, t.turnState === "conclusion" ? Number(t.updatedAt) || 0 : 0) : 0;
-				const remainingOpt = [];
-				const renderedOptItems = [];
-				for (const opt of optimisticList) {
-					if (!opt || nowMs - opt.time >= 18e4) {
-						optMapDirty = true;
-						continue;
-					}
-					if (Boolean(t.status === "idle" && !t.isMidTurn && (serverConcludedAt > 0 && serverConcludedAt > (opt.time || 0) || typeof opt.baselineTotalCount === "number" && serverWireTotalCount >= opt.baselineTotalCount + 2)) || opt.cmdId && cancelledOrFailedIds.has(opt.cmdId) || hasOptimisticSyncedToWire(wireTranscript, serverWireTotalCount, opt) || expiredCmds.some((ec) => opt.cmdId && ec.id === opt.cmdId || matchesOptimisticUserText(ec.text, opt))) {
-						optMapDirty = true;
-						continue;
-					}
-					remainingOpt.push(opt);
-					if (queuedCmds.some((qc) => opt.cmdId && qc.id === opt.cmdId || matchesOptimisticUserText(qc.text, opt))) continue;
-					renderedOptItems.push(opt);
-					baseTranscript.push({
-						role: "user",
-						text: opt.text,
-						time: opt.time,
-						optId: opt.id
-					});
-				}
-				for (const dc of [...dispatchingCmds, ...inflightPromptCmds]) {
-					const alreadyRendered = renderedOptItems.some((opt) => opt.cmdId && dc.id && opt.cmdId === dc.id || matchesOptimisticUserText(dc.text, opt));
-					const alreadySynced = hasOptimisticSyncedToWire(wireTranscript, serverWireTotalCount, {
-						text: dc.text,
-						rawText: dc.text,
-						baselineSameUserCount: typeof dc.baselineSameCount === "number" ? dc.baselineSameCount : 0,
-						baselineTotalCount: typeof dc.baselineTotalCount === "number" ? dc.baselineTotalCount : 0
-					});
-					if (!alreadyRendered && !alreadySynced) {
-						renderedOptItems.push({
-							cmdId: dc.id || "",
-							text: dc.text,
-							rawText: dc.text
-						});
-						baseTranscript.push({
-							role: "user",
-							text: dc.text,
-							time: dc.createdAt || nowMs
-						});
-					}
-				}
-				for (const ec of expiredCmds) if (nowMs - (ec.at || 0) <= 18e5) baseTranscript.push({
-					role: "user",
-					text: ec.text,
-					time: ec.createdAt || ec.at || nowMs,
-					expiredCmdId: ec.id,
-					expiredError: ec.error || "电脑超过 10 分钟未上线，该指令已超时未执行"
-				});
-				for (const qc of queuedCmds) baseTranscript.push({
-					role: "user",
-					text: qc.text,
-					time: qc.createdAt || nowMs,
-					queuedCmdId: qc.id,
-					expiresAt: qc.expiresAt || 0
-				});
-				if (optMap[t.id]) {
-					if (remainingOpt.length > 0) optMap[t.id] = remainingOpt;
-					else {
-						delete optMap[t.id];
-						optMapDirty = true;
-					}
-				}
-				const transcript = baseTranscript;
-				const lastMsg = transcript.length > 0 ? transcript[transcript.length - 1] : null;
-				const project = t.project || (t.cwd ? t.cwd.split("/").filter(Boolean).pop() : "默认工作区") || "默认工作区";
-				const activeInflightCmds = inflightPromptCmds.filter((ic) => {
-					if (t.status === "idle" && !t.isMidTurn) {
-						if (serverConcludedAt > 0 && serverConcludedAt > (ic.createdAt || 0)) return false;
-						if (typeof ic.baselineTotalCount === "number" && serverWireTotalCount >= ic.baselineTotalCount + 2) return false;
-					}
-					return true;
-				});
-				const hasActiveInflight = isHostOnlineNow && (dispatchingCmds.length > 0 || activeInflightCmds.length > 0 || renderedOptItems.length > 0);
-				const status = pendingApp ? "approval" : t.status === "running" || hasActiveInflight ? "running" : t.status || "idle";
-				const queuedCount = queuedCmds.length;
-				const rawIdStr = String(t.id || "");
-				const harness = t.harness || (rawIdStr.startsWith("agy-ide:") ? "antigravity-ide" : rawIdStr.startsWith("codex:") ? "codex" : rawIdStr.startsWith("workbuddy:") ? "workbuddy" : rawIdStr.startsWith("doubao:") ? "doubao" : rawIdStr.startsWith("claude:") ? "claude" : "dsh");
-				const harnessLabel = t.harnessLabel || (harness === "antigravity-ide" ? "Antigravity IDE" : harness === "codex" ? "Codex" : harness === "workbuddy" ? "WorkBuddy" : harness === "doubao" ? "豆包电脑版" : harness === "claude" ? "Claude Code" : "DeepSeek Harness");
-				const isStalledMidTurn = Boolean(status === "idle" && (t.isMidTurn || lastMsg?.isToolStepOnly));
-				let lastConclusionAt = Number(t.lastConclusionAt) || 0;
-				if (!lastConclusionAt && status === "idle" && !isStalledMidTurn && lastMsg?.role === "assistant" && Boolean(lastMsg?.text)) lastConclusionAt = ts;
-				const lastInterruptedAt = Number(t.lastInterruptedAt) || 0;
-				const turnState = status === "approval" ? "approval" : status === "running" ? "running" : t.turnState === "interrupted" ? "interrupted" : t.turnState === "conclusion" || lastConclusionAt > 0 ? "conclusion" : "idle";
-				const latestMsgText = String(lastMsg?.text || "").trim();
-				const rawPreview = status === "running" ? t.runningSummary || latestMsgText || t.lastOutput || "正在思考与执行任务..." : status === "approval" ? pendingApp?.promptTitle || pendingApp?.reason || latestMsgText || t.lastOutput || "等待你批准工具执行" : latestMsgText || t.lastOutput || t.cwd || "点击查看对话详情";
-				const changedFiles = Array.isArray(t.changedFiles) ? t.changedFiles : Array.isArray(pendingApp?.changedFiles) ? pendingApp.changedFiles : [];
-				const artifacts = Array.isArray(t.artifacts) ? t.artifacts : Array.isArray(pendingApp?.artifacts) ? pendingApp.artifacts : [];
-				const totalTranscriptCount = Math.max(Number(t.totalTranscriptCount) || 0, Number(t.messageCount) || 0, transcript.length);
-				const omittedTranscriptCount = expandedEntry ? 0 : Math.max(0, Number(t.omittedTranscriptCount) || totalTranscriptCount - wireTranscript.length);
-				const cleanPrev = cleanPreviewText(String(rawPreview || "").slice(0, 360)) || "点击查看对话详情";
-				const msgCountVal = totalTranscriptCount || transcript.length || 0;
-				const conclusionSig = `${turnState}:${msgCountVal}:${cleanPrev.slice(0, 80)}`;
-				let lastUserInputAt = Number(t.lastUserInputAt) || 0;
-				if (!lastUserInputAt && Array.isArray(transcript) && transcript.length > 0) for (let i = transcript.length - 1; i >= 0; i -= 1) {
-					const m = transcript[i];
-					if (m && m.role === "user" && Number(m.time) > 0) {
-						lastUserInputAt = Number(m.time);
-						break;
-					}
-				}
-				let sortTime = 0;
-				if (status === "running" || queuedCount > 0) {
-					if (lastUserInputAt > 0) {
-						sortTime = lastUserInputAt;
-						runningSortAnchorBySession.set(t.id, lastUserInputAt);
-					} else if (runningSortAnchorBySession.has(t.id)) sortTime = runningSortAnchorBySession.get(t.id);
-					else {
-						sortTime = ts;
-						runningSortAnchorBySession.set(t.id, ts);
-					}
-				} else runningSortAnchorBySession.delete(t.id);
-				list.push({
-					id: t.id,
-					hostId: h.hostId,
-					hostName: h.hostName || h.hostId,
-					hostOnline: isHostOnlineNow,
-					hostLastSeen: Number(h.lastSeen) || 0,
-					harness,
-					harnessLabel,
-					controlMode: t.controlMode || "managed",
-					capabilities: t.capabilities || null,
-					stateMeta: t.stateMeta || null,
-					sessionRev: t.sessionRev || "",
-					title: t.title || "未命名会话",
-					project,
-					cwd: t.cwd || "",
-					status,
-					turnState,
-					lastConclusionAt,
-					lastInterruptedAt,
-					lastUserInputAt,
-					sortTime,
-					conclusionSig,
-					approvalObj: pendingApp || null,
-					changedFiles,
-					artifacts,
-					queuedCount,
-					msgCount: msgCountVal,
-					totalTranscriptCount,
-					omittedTranscriptCount,
-					hasMoreTranscript: Boolean(omittedTranscriptCount > 0 || t.hasMoreTranscript && !expandedEntry),
-					updatedAt: ts,
-					timeLabel: formatTime(ts),
-					pinned: hubState.sessionPinState && Object.prototype.hasOwnProperty.call(hubState.sessionPinState, t.id) ? Boolean(hubState.sessionPinState[t.id]?.pinned) : typeof t.pinned === "boolean" ? t.pinned : Boolean(pinnedMap[t.id]),
-					unread: false,
-					hasUnreadConclusion: false,
-					isUnreadInterrupted: false,
-					isRecentActive: false,
-					lastRole: lastMsg?.role || "assistant",
-					lastIsToolStepOnly: Boolean(lastMsg?.isToolStepOnly),
-					isStalledMidTurn,
-					lastPreview: cleanPrev,
-					rawLastPreview: rawPreview,
-					runningSummary: String(t.runningSummary || ""),
-					activeSubagents: Array.isArray(t.activeSubagents) ? t.activeSubagents : [],
-					transcript,
-					_wireTranscript: wireTranscript,
-					_wireTotalCount: serverWireTotalCount,
-					_wireTruncated: Boolean(!expandedEntry && !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) && (t.wireTruncated && wireTranscript === rawWireTranscript || isLikelyTruncatedReplyText(wireTranscript)))
-				});
-			}
-		}
-		if (optMapDirty) persistOptimisticMsgsMap();
-		maybeMigrateLegacyLocalPinsToServer();
-		const sortedByTime = [...list].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-		let seenDirty = false;
-		const serverReadMap = hubState.sessionReadState || {};
-		sortedByTime.forEach((s) => {
-			const srvRead = serverReadMap[s.id];
-			const srvSigStr = String(srvRead?.sig || "");
-			const isLegacyNonConclusionSrvRead = /^(?:running|approval):/.test(srvSigStr);
-			if (srvRead && !srvRead.unread && !isLegacyNonConclusionSrvRead) {
-				if (srvRead.at && (!seenMap[s.id] || srvRead.at > seenMap[s.id])) {
-					seenMap[s.id] = srvRead.at;
-					seenDirty = true;
-				}
-				if (srvSigStr && seenSigMap[s.id] !== srvSigStr && (!seenMap[s.id] || srvRead.at >= seenMap[s.id])) {
-					seenSigMap[s.id] = srvSigStr;
-					seenDirty = true;
-				}
-			}
-			if (s.status === "running" || s.status === "approval") {
-				if (!seenMap[s.id]) {
-					seenMap[s.id] = s.lastConclusionAt || 1;
-					seenDirty = true;
-				}
-				s.hasUnreadConclusion = false;
-				s.isUnreadInterrupted = false;
-				s.unread = false;
-				return;
-			}
-			const effectiveConclusionAt = Math.max(Number(s.lastConclusionAt) || 0, s.turnState === "conclusion" ? Number(s.updatedAt) || 0 : 0);
-			if (s.id === activeSessionId && isChatOpenNow) {
-				const maxTs = Math.max(seenMap[s.id] || 0, s.updatedAt || 0, effectiveConclusionAt);
-				if (seenMap[s.id] !== maxTs || s.turnState === "conclusion" && seenSigMap[s.id] !== s.conclusionSig) {
-					seenMap[s.id] = maxTs;
-					if (s.turnState === "conclusion") {
-						seenSigMap[s.id] = s.conclusionSig;
-						if (!srvRead || srvRead.unread || srvRead.sig !== s.conclusionSig) syncSessionReadToServer(s.id, s.conclusionSig, maxTs);
-					}
-					seenDirty = true;
-				}
-			}
-			if (!seenMap[s.id]) {
-				if (srvRead?.unread && s.turnState === "conclusion" && s.id !== activeSessionId) seenMap[s.id] = Math.max(1, (effectiveConclusionAt || s.updatedAt || 2) - 1e3);
-				else {
-					seenMap[s.id] = Math.max(s.updatedAt || 0, effectiveConclusionAt, Date.now());
-					if (s.turnState === "conclusion") seenSigMap[s.id] = s.conclusionSig;
-				}
-				seenDirty = true;
-			}
-			const seenAt = Number(seenMap[s.id]) || 0;
-			const seenSig = String(seenSigMap[s.id] || "");
-			const isCurrentOpen = s.id === activeSessionId && isChatOpenNow;
-			const serverSaysUnread = Boolean(srvRead?.unread && s.conclusionSig !== seenSig);
-			s.hasUnreadConclusion = !isCurrentOpen && s.turnState === "conclusion" && s.conclusionSig !== seenSig && (serverSaysUnread || effectiveConclusionAt > 0 && effectiveConclusionAt > seenAt);
-			s.isUnreadInterrupted = !isCurrentOpen && s.turnState === "interrupted" && (s.lastInterruptedAt || s.updatedAt) > seenAt;
-			s.unread = s.hasUnreadConclusion || s.isUnreadInterrupted;
-		});
-		if (seenDirty && !isDemoMode) try {
-			localStorage.setItem("dsh_seen_v4", JSON.stringify(seenMap));
-			localStorage.setItem("dsh_seen_sig_v1", JSON.stringify(seenSigMap));
-		} catch {}
-		return sortNormalizedSessions(list);
-	}
-	function findSessionGlobal(sessionId) {
-		const prevHost = currentHostId;
-		currentHostId = "ALL_HOSTS";
-		const all = getNormalizedSessions();
-		currentHostId = prevHost;
-		const found = all.find((s) => s.id === sessionId);
-		if (!found) return null;
-		return {
-			session: found,
-			host: (hubState.hosts || []).find((h) => h.hostId === found.hostId)
-		};
-	}
-	function formatHostTelemetry(host) {
-		const sys = host?.bridgeState?.systemTelemetry || host?.systemTelemetry || null;
-		const power = sys?.power || null;
-		const net = sys?.network || null;
-		const isOnline = Boolean(host && host.online !== false && host.activelyConnected !== false);
-		const powerIcon = power?.icon || (power?.hasBattery ? "🔋" : "🔌");
-		const powerShort = power?.shortLabel || (power?.hasBattery && power?.percent != null ? `${power.percent}%` : power ? "电源直供" : "供电正常");
-		const powerDetail = power?.label || (power ? powerShort : "供电正常");
-		const netIcon = net?.icon || "📶";
-		const rttStr = net?.rttMs ? `${net.rttMs}ms` : "";
-		const netShort = net?.shortLabel || `${net?.kindLabel || "网络"}${rttStr ? ` ${rttStr}` : ""}`;
-		const netDetail = net?.label || `${net?.kindLabel || "在线"}${net?.localIp ? ` (${net.localIp})` : ""}${rttStr ? ` · ${rttStr}` : ""}`;
-		const lowBattery = Boolean(power?.lowBattery);
-		const slowNet = Boolean(net?.rttMs && net.rttMs > 600);
-		return {
-			hasTelemetry: Boolean(sys),
-			isOnline,
-			lowBattery,
-			slowNet,
-			powerIcon,
-			powerShort,
-			powerDetail,
-			netIcon,
-			netShort,
-			netDetail,
-			compactBadge: `${powerIcon} ${powerShort} · ${netIcon} ${netShort}`,
-			fullLine: `${powerIcon} ${powerDetail} · ${netIcon} ${netDetail}`
-		};
-	}
-	function getHostProjects(host) {
-		if (!host) return [];
-		const map = /* @__PURE__ */ new Map();
-		for (const w of host.bridgeState?.workspaces || []) if (w.cwd) {
-			const name = w.name || w.cwd.split("/").filter(Boolean).pop() || w.cwd;
-			map.set(name, w.cwd);
-		}
-		for (const t of host.bridgeState?.tasks || []) if (t.cwd) {
-			const name = t.project || t.cwd.split("/").filter(Boolean).pop() || t.cwd;
-			if (!map.has(name)) map.set(name, t.cwd);
-		}
-		if (map.size === 0) map.set("默认工作区", "");
-		return [...map.entries()].map(([name, cwd]) => ({
-			name,
-			cwd
-		}));
-	}
 	function renderAll() {
 		const hosts = hubState.hosts || [];
 		if (!currentHostId || currentHostId !== "ALL_HOSTS" && !hosts.some((h) => h.hostId === currentHostId)) currentHostId = hubState.activeHostId && hosts.some((h) => h.hostId === hubState.activeHostId) ? hubState.activeHostId : hosts[0]?.hostId || "ALL_HOSTS";
 		const totalSessions = hosts.reduce((acc, h) => acc + (h.bridgeState?.tasks || []).length, 0);
 		const currentHostObj = hosts.find((h) => h.hostId === currentHostId);
 		const dotEl = document.getElementById("topHostDot");
-		if (Boolean(getToken()) && !authLockConfirmed && !hasLoadedInitialState && hosts.length === 0) {
+		if (Boolean(getToken()) && !authClient.isAuthLockConfirmed() && !syncEngine.hasLoadedInitialState() && hosts.length === 0) {
 			dotEl.className = "status-dot";
 			document.getElementById("topHostName").textContent = "正在同步设备…";
 		} else if (hosts.length === 0) {
@@ -25259,7 +26057,7 @@ function initHubController() {
 			const bm = getReadingBookmark(readingBookmarks, s.id);
 			return `${s.id}:${s.harness}:${s.hostOnline !== false ? 1 : 0}:${s.status}:${s.approvalObj?.kind || ""}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ""}:${s.queuedCount || 0}:${s.hasUnreadConclusion ? 1 : 0}:${s.isUnreadInterrupted ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.pinned ? 1 : 0}:${bm ? `${bm.mode}:${bm.percent}` : ""}:${s.id === activeSessionId ? 1 : 0}:${s.title}:${s.project}:${s.lastRole}:${s.lastPreview}:${s.timeLabel}`;
 		}).join("|");
-		const isInitialSyncPending = Boolean(getToken()) && !authLockConfirmed && !hasLoadedInitialState && (hubState.hosts || []).length === 0;
+		const isInitialSyncPending = Boolean(getToken()) && !authClient.isAuthLockConfirmed() && !syncEngine.hasLoadedInitialState() && (hubState.hosts || []).length === 0;
 		const enrollSig = `${hubState.enrollment?.code || ""}:${hubState.enrollment?.joinedCount || 0}:${isInitialSyncPending ? "sync" : "ready"}`;
 		const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}#${rowsSig}`;
 		if (listKey === lastRenderedListKey && viewport.querySelector(".session-list")) return;
@@ -26114,7 +26912,7 @@ function initHubController() {
 		const found = foundArg && foundArg.session ? foundArg : findSessionGlobal(activeSessionId);
 		if (!found) return;
 		const { session: s } = found;
-		if ((s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) && !expandedTranscriptBySession.has(s.id) && !(hasLoadedFullState && (s.status === "running" || s.status === "approval"))) hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || "");
+		if ((s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) && !expandedTranscriptBySession.has(s.id) && !(syncEngine.hasLoadedFullState() && (s.status === "running" || s.status === "approval"))) hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || "");
 		const chatHeaderTitle = stripRedundantProjectPrefix(s.title, s.project);
 		const copilotSessKey = `${s.hostId || "local"}::${s.id || ""}`;
 		if (copilotSessKey !== lastCopilotSyncedSessionKey) {
@@ -26970,23 +27768,6 @@ function initHubController() {
 			}).observe(box);
 		} catch {}
 	}
-	async function apiFetchWithTimeout(path, options = {}, timeoutMs = 1e4) {
-		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-		const timer = ctrl ? setTimeout(() => {
-			try {
-				ctrl.abort();
-			} catch {}
-		}, timeoutMs) : null;
-		try {
-			return await apiFetch(path, {
-				cache: "no-store",
-				...options,
-				...ctrl ? { signal: ctrl.signal } : {}
-			});
-		} finally {
-			if (timer) clearTimeout(timer);
-		}
-	}
 	let inFlightCommandCount = 0;
 	let imagePickerActiveUntil = 0;
 	const INFLIGHT_OUTBOX_KEY = "dsh_inflight_outbox_v1";
@@ -27402,7 +28183,7 @@ function initHubController() {
 			stopVoiceInput();
 		} else if (document.visibilityState === "visible") {
 			fetchState();
-			if (!sseConnected || Date.now() - lastSseEventAt > 15e3) connectSSE();
+			if (!syncEngine.isSseConnected() || Date.now() - syncEngine.getLastSseEventAt() > 15e3) connectSSE();
 		}
 	});
 	async function cancelQueuedCommand(cmdId) {
@@ -27931,7 +28712,8 @@ function initHubController() {
 			}
 		}
 		if (!rawPath) return;
-		const found = findSessionGlobal(!document.getElementById("chatFullscreen")?.classList.contains("open") && triageCtrl?.isOpen() && triageCtrl?.getTopSessionId?.() || activeSessionId);
+		const effectiveSid = !document.getElementById("chatFullscreen")?.classList.contains("open") && triageCtrl?.isOpen() && triageCtrl?.getTopSessionId?.() || activeSessionId;
+		const found = findSessionGlobal(effectiveSid);
 		if (!found) return;
 		drawerChangedFilesSessionId = null;
 		const sessionArts = Array.isArray(found.session.artifacts) ? found.session.artifacts : [];
@@ -33108,7 +33890,7 @@ function initHubController() {
 				try {
 					navigator.serviceWorker?.getRegistration?.().then((r) => r?.update?.()).catch(() => {});
 				} catch {}
-				if (!sseConnected) connectSSE();
+				if (!syncEngine.isSseConnected()) connectSSE();
 				fetchState({
 					silent: true,
 					forceFresh: true
@@ -33282,37 +34064,14 @@ function initHubController() {
 					pendingDeepLinkHostId = String(hostId || "").trim();
 					pendingDeepLinkTaskId = String(agentId || "").trim();
 				}
-				const needSse = !sseConnected || Date.now() - lastSseEventAt > 4e3;
-				if (needSse) closeSSE();
-				fetchState({
-					silent: true,
-					forceFresh: true
-				}).finally(() => {
+				syncEngine.handlePushNotificationSync({ onAfterFetch: () => {
 					if (agentId && activeSessionId !== agentId) tryOpenDeepLinkTarget({
 						hostId,
 						agentId
 					});
-					if (needSse || !sseConnected) connectSSE();
-				});
-			} else if (msg && msg.type === "PUSH_RECEIVED") {
-				const needSse = !sseConnected || Date.now() - lastSseEventAt > 4e3;
-				if (needSse) closeSSE();
-				if (!stateFetchInFlight) fetchState({
-					silent: true,
-					forceFresh: true
-				}).finally(() => {
-					if (needSse || !sseConnected) connectSSE();
-				});
-				else {
-					inFlightNeedsFollowup = true;
-					if (needSse) inFlightStatePromise?.finally(() => {
-						if (!sseConnected) connectSSE();
-					});
-				}
-			} else if (msg && msg.type === "DSH_SW_UPDATED") {
-				const nextBuild = String(msg.uiBuild || "").trim();
-				if (nextBuild && nextBuild !== "dev" && initialUiBuild && nextBuild !== initialUiBuild) triggerAppShellUpgradeReload(nextBuild);
-			}
+				} });
+			} else if (msg && msg.type === "PUSH_RECEIVED") syncEngine.handlePushNotificationSync({ coalesceIfInFlight: true });
+			else if (msg && msg.type === "DSH_SW_UPDATED") syncEngine.handleSwUpdated(msg.uiBuild);
 		});
 		if (typeof navigator.serviceWorker.register === "function" && typeof window !== "undefined" && window.location && (window.location.protocol === "https:" || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")) setTimeout(() => {
 			try {
@@ -33320,50 +34079,6 @@ function initHubController() {
 			} catch {}
 		}, 1200);
 	} catch {}
-	function setConnectionBanner(disconnected, message = "") {
-		const banner = document.getElementById("connectionStatusBanner");
-		if (!banner) return;
-		if (disconnected) {
-			banner.textContent = message || "⚠️ 网络连接中断，正在自动重连… 点此立即重试";
-			banner.style.display = "flex";
-		} else banner.style.display = "none";
-	}
-	function detectLoadedBundleBuild() {
-		if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return "";
-		try {
-			const scripts = document.querySelectorAll("script[src]");
-			for (const sc of scripts) {
-				const src = sc.getAttribute("src") || "";
-				const m = /\/assets\/index-([A-Za-z0-9_-]+)\.js/.exec(src);
-				if (m && m[1]) return m[1];
-			}
-		} catch {}
-		return "";
-	}
-	let initialUiBuild = detectLoadedBundleBuild();
-	const bootedFromHashedBundle = Boolean(initialUiBuild);
-	let lastSavedStateCacheAt = 0;
-	function saveCachedHubStateSnapshot(state, { force = false } = {}) {
-		if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
-		const now = Date.now();
-		if (!force && now - lastSavedStateCacheAt < 5e3) return;
-		lastSavedStateCacheAt = now;
-		try {
-			const payload = buildCachedHubStateSnapshot(state, now);
-			localStorage.setItem("dsh_hub_state_cache_v1", JSON.stringify(payload));
-		} catch {}
-	}
-	function loadCachedHubStateSnapshot() {
-		if (isDemoMode) return null;
-		try {
-			const raw = localStorage.getItem("dsh_hub_state_cache_v1");
-			if (!raw) return null;
-			return restoreCachedHubStateSnapshot(JSON.parse(raw), Date.now());
-		} catch {}
-		return null;
-	}
-	let pendingBackgroundUiReload = false;
-	let pendingTargetUiBuild = "";
 	function hasActiveUserInputInProgress() {
 		if (typeof document === "undefined") return false;
 		if (typeof window !== "undefined" && (window.__dshWalkModeOpen || window.__dshWalkKeepAliveActive)) return true;
@@ -33381,7 +34096,7 @@ function initHubController() {
 		return false;
 	}
 	function recoverInterruptedOutboxEntries() {
-		if (!hasLoadedInitialState) return;
+		if (!syncEngine.hasLoadedInitialState()) return;
 		let raw = null;
 		try {
 			raw = sessionStorage.getItem(INFLIGHT_OUTBOX_KEY);
@@ -33446,460 +34161,6 @@ function initHubController() {
 			showToast("⚠️ 上次发送被页面刷新中断，已为你自动恢复文字与截图草稿");
 			renderAll();
 		}
-	}
-	function reloadWithFreshAppShell(targetBuild = "") {
-		if (typeof window === "undefined" || !window.location) return;
-		if (targetBuild) try {
-			if (sessionStorage.getItem("dsh_reloaded_ui_build") === targetBuild) return;
-			sessionStorage.setItem("dsh_reloaded_ui_build", targetBuild);
-		} catch {}
-		saveCachedHubStateSnapshot(hubState, { force: true });
-		closeSSE();
-		try {
-			const nextUrl = new URL(window.location.href);
-			nextUrl.searchParams.set("_r", String(Date.now()));
-			window.location.replace(nextUrl.toString());
-			return;
-		} catch {}
-		if (typeof window.location.reload === "function") window.location.reload();
-	}
-	function triggerAppShellUpgradeReload(nextBuild) {
-		if (!nextBuild || nextBuild === "dev") return;
-		pendingTargetUiBuild = nextBuild;
-		const walkBusy = typeof window !== "undefined" && Boolean(window.__dshWalkModeOpen || window.__dshWalkKeepAliveActive);
-		if (!hasActiveUserInputInProgress() && !walkBusy) {
-			reloadWithFreshAppShell(nextBuild);
-			return;
-		}
-		pendingBackgroundUiReload = true;
-	}
-	function applyHubState(nextState, { skipCache = false } = {}) {
-		const incomingBuild = String(nextState?.build?.uiBuild || "").trim();
-		if (incomingBuild && incomingBuild !== "dev") {
-			if (!initialUiBuild) initialUiBuild = incomingBuild;
-			else if (initialUiBuild !== incomingBuild) {
-				const staleBootMismatch = bootedFromHashedBundle;
-				initialUiBuild = incomingBuild;
-				const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-				const walkKeepAlive = typeof window !== "undefined" && Boolean(window.__dshWalkKeepAliveActive || window.__dshWalkModeOpen);
-				if ((staleBootMismatch || isHidden) && !hasActiveUserInputInProgress() && !walkKeepAlive) {
-					reloadWithFreshAppShell(incomingBuild);
-					return;
-				}
-				pendingTargetUiBuild = incomingBuild;
-				pendingBackgroundUiReload = true;
-			}
-		}
-		preservePreviewUiState(nextState);
-		hubState = nextState;
-		if (!isDemoMode && reconcileLocalPinnedMapFromState(pinnedMap, nextState)) try {
-			localStorage.setItem("dsh_pinned_v4", JSON.stringify(pinnedMap));
-		} catch {}
-		renderAccessApprovalBanner();
-		try {
-			window.__dshLastHubState = nextState;
-			window.__dshActiveSessionId = activeSessionId;
-			window.dispatchEvent(new CustomEvent("dsh:hub-state", { detail: nextState }));
-		} catch {}
-		if (!skipCache) saveCachedHubStateSnapshot(nextState);
-	}
-	let hasLoadedInitialState = false;
-	let hasLoadedFullState = false;
-	let fullStateUpgradeQueued = false;
-	let stateFetchInFlight = false;
-	let inFlightStatePromise = null;
-	let inFlightStateToken = "";
-	let inFlightNeedsFollowup = false;
-	let lastStateFetchAt = 0;
-	let stateFetchSeq = 0;
-	let consecutiveStateFetchFailures = 0;
-	let sseSource = null;
-	let sseConnected = false;
-	let sseUsingLite = false;
-	let sseReconnectTimer = null;
-	let sseErrorCount = 0;
-	let lastSseConnectAttemptAt = 0;
-	let lastSeqMismatchResyncAt = 0;
-	let seqMismatchResyncTimer = null;
-	let lastSseEventAt = 0;
-	let lastSseStateAt = 0;
-	let sseRotatingUntil = 0;
-	async function fetchStateOnceWithTimeout(timeoutMs = 3e4) {
-		if (!hasLoadedInitialState) {
-			const preloaded = typeof window !== "undefined" ? window.__dshPreloadState : null;
-			if (preloaded) {
-				window.__dshPreloadState = null;
-				if (preloaded.token === getToken() && Date.now() - (preloaded.startedAt || 0) < 25e3) {
-					const preRes = await preloaded.promise;
-					if (preRes?.__status === 401) {
-						authLockConfirmed = true;
-						closeSSE();
-						document.getElementById("authOverlay")?.classList.add("show");
-						throw new Error("Unauthorized");
-					}
-					if (preRes?.__status === 200 && preRes.data) {
-						authLockConfirmed = false;
-						document.getElementById("authOverlay")?.classList.remove("show");
-						return preRes.data;
-					}
-				}
-			}
-		}
-		const useFullEndpoint = hasLoadedInitialState;
-		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-		const timer = ctrl ? setTimeout(() => {
-			try {
-				ctrl.abort();
-			} catch {}
-		}, timeoutMs) : null;
-		try {
-			const json = await (await apiFetch(useFullEndpoint ? "/api/state" : "/api/state?lite=1", ctrl ? { signal: ctrl.signal } : {})).json();
-			if (json && typeof json === "object" && useFullEndpoint) json.__isFullState = true;
-			return json;
-		} finally {
-			if (timer) clearTimeout(timer);
-		}
-	}
-	async function runSingleStateFetch({ silent = false } = {}) {
-		const mySeq = ++stateFetchSeq;
-		stateFetchInFlight = true;
-		try {
-			let data = null;
-			let lastErr = null;
-			for (let attempt = 0; attempt < 2; attempt += 1) try {
-				data = await fetchStateOnceWithTimeout(3e4);
-				lastErr = null;
-				break;
-			} catch (err) {
-				lastErr = err;
-				const msg = err && err.message ? err.message : String(err);
-				if (msg === "Unauthorized" || msg === "Superseded") throw err;
-				if (mySeq < stateFetchSeq) return {
-					ok: true,
-					superseded: true
-				};
-				if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
-			}
-			if (lastErr) throw lastErr;
-			if (mySeq < stateFetchSeq) return {
-				ok: true,
-				superseded: true
-			};
-			if (data && data.ok) {
-				const isFullPayload = Boolean(data.__isFullState);
-				delete data.__isFullState;
-				hasLoadedInitialState = true;
-				if (isFullPayload) hasLoadedFullState = true;
-				lastStateFetchAt = Date.now();
-				consecutiveStateFetchFailures = 0;
-				setConnectionBanner(false);
-				applyHubState(data);
-				if (isFullPayload) recoverInterruptedOutboxEntries();
-				renderAll();
-				flushPendingDeepLink();
-				ensureLocalPushSubscriptionSynced();
-				if (isFullPayload && sseSource && sseUsingLite) connectSSE();
-				else if (!hasLoadedFullState && !fullStateUpgradeQueued) {
-					fullStateUpgradeQueued = true;
-					setTimeout(() => {
-						fullStateUpgradeQueued = false;
-						if ((getToken() || !authLockConfirmed) && !hasLoadedFullState) fetchState({
-							silent: true,
-							forceFresh: true
-						});
-					}, 120);
-				}
-				return { ok: true };
-			}
-			return {
-				ok: false,
-				error: data && data.error || "服务端返回异常"
-			};
-		} catch (err) {
-			if (mySeq < stateFetchSeq) return {
-				ok: true,
-				superseded: true
-			};
-			const message = err && err.message ? err.message : String(err);
-			if (message === "Superseded") return {
-				ok: true,
-				superseded: true
-			};
-			if (message !== "Unauthorized") {
-				consecutiveStateFetchFailures += 1;
-				const sseHealthy = sseConnected && Date.now() - lastSseEventAt < 3e4;
-				if (typeof navigator !== "undefined" && navigator.onLine === false || !sseHealthy && (!silent || consecutiveStateFetchFailures >= 2)) setConnectionBanner(true);
-			}
-			return {
-				ok: false,
-				unauthorized: message === "Unauthorized",
-				error: message
-			};
-		} finally {
-			if (mySeq === stateFetchSeq) stateFetchInFlight = false;
-		}
-	}
-	async function fetchState(opts = {}) {
-		if (isDemoMode) return {
-			ok: true,
-			demo: true
-		};
-		const silent = Boolean(opts && typeof opts === "object" && opts.silent);
-		const forceFresh = Boolean(opts && typeof opts === "object" && opts.forceFresh);
-		const reqToken = getToken();
-		if (inFlightStatePromise) {
-			if (reqToken !== inFlightStateToken) {
-				stateFetchSeq += 1;
-				inFlightStatePromise = null;
-				inFlightNeedsFollowup = false;
-			} else {
-				if (forceFresh) inFlightNeedsFollowup = true;
-				return inFlightStatePromise;
-			}
-		}
-		inFlightStateToken = reqToken;
-		const currentPromise = (async () => {
-			let res = await runSingleStateFetch({ silent });
-			if (inFlightNeedsFollowup && res?.ok && getToken() === reqToken) {
-				inFlightNeedsFollowup = false;
-				res = await runSingleStateFetch({ silent: true });
-			}
-			inFlightNeedsFollowup = false;
-			return res;
-		})();
-		inFlightStatePromise = currentPromise;
-		try {
-			return await currentPromise;
-		} finally {
-			if (inFlightStatePromise === currentPromise) inFlightStatePromise = null;
-		}
-	}
-	function scheduleFallbackStateSync() {
-		const triggeredAt = Date.now();
-		if (!sseConnected) {
-			setTimeout(() => {
-				fetchState({
-					silent: true,
-					forceFresh: true
-				});
-			}, 250);
-			setTimeout(() => {
-				fetchState({
-					silent: true,
-					forceFresh: true
-				});
-			}, 900);
-			return;
-		}
-		setTimeout(() => {
-			if (lastSseStateAt < triggeredAt) fetchState({
-				silent: true,
-				forceFresh: true
-			});
-		}, 900);
-	}
-	function closeSSE() {
-		if (sseReconnectTimer) {
-			clearTimeout(sseReconnectTimer);
-			sseReconnectTimer = null;
-		}
-		if (seqMismatchResyncTimer) {
-			clearTimeout(seqMismatchResyncTimer);
-			seqMismatchResyncTimer = null;
-		}
-		if (sseSource) {
-			try {
-				sseSource.close();
-			} catch {}
-			sseSource = null;
-		}
-		sseConnected = false;
-	}
-	function scheduleSeqMismatchResync() {
-		const nowMs = Date.now();
-		if (stateFetchInFlight) {
-			inFlightNeedsFollowup = true;
-			return;
-		}
-		if (nowMs - lastSeqMismatchResyncAt >= 1200) {
-			lastSeqMismatchResyncAt = nowMs;
-			fetchState({
-				silent: true,
-				forceFresh: true
-			});
-			return;
-		}
-		if (!seqMismatchResyncTimer) {
-			const waitMs = Math.max(200, 1200 - (nowMs - lastSeqMismatchResyncAt));
-			seqMismatchResyncTimer = setTimeout(() => {
-				seqMismatchResyncTimer = null;
-				if (!stateFetchInFlight) {
-					lastSeqMismatchResyncAt = Date.now();
-					fetchState({
-						silent: true,
-						forceFresh: true
-					});
-				} else inFlightNeedsFollowup = true;
-			}, waitMs);
-		}
-	}
-	function connectSSE() {
-		if (isDemoMode) return;
-		if (urlParams.get("nosse") === "1") return;
-		if (!getToken() && authLockConfirmed) return;
-		if (typeof goalCopilotUi !== "undefined" && !goalCopilotUi.getPluginConfig().loaded) goalCopilotUi.refreshConfig({ probeHealth: true });
-		const prevSseEventAt = lastSseEventAt;
-		closeSSE();
-		const tk = getToken();
-		const knownSeq = hasLoadedInitialState ? Number(hubState?.stateSeq || 0) : 0;
-		sseUsingLite = !hasLoadedFullState;
-		const url = "/api/events?initial=0&delta=1&tp=1&resync=1" + (sseUsingLite ? "&lite=1" : "") + (knownSeq > 0 ? "&seq=" + encodeURIComponent(String(knownSeq)) : "") + (tk ? "&token=" + encodeURIComponent(tk) : "");
-		try {
-			lastSseConnectAttemptAt = Date.now();
-			const thisSource = new EventSource(url);
-			sseSource = thisSource;
-			thisSource.onopen = () => {
-				if (sseSource !== thisSource) return;
-				sseConnected = true;
-				sseRotatingUntil = 0;
-				sseErrorCount = 0;
-				lastSseEventAt = Date.now();
-				consecutiveStateFetchFailures = 0;
-				setConnectionBanner(false);
-				if (!stateFetchInFlight && (!hasLoadedInitialState || prevSseEventAt > 0 && Date.now() - prevSseEventAt > 15e3 && Date.now() - lastStateFetchAt > 4e3)) fetchState({ silent: hasLoadedInitialState });
-			};
-			thisSource.onerror = () => {
-				if (sseSource !== thisSource) return;
-				sseConnected = false;
-				closeSSE();
-				if (isDemoMode || !getToken() && authLockConfirmed) return;
-				if (typeof document !== "undefined" && document.visibilityState === "hidden" && !(typeof window !== "undefined" && window.__dshWalkKeepAliveActive)) return;
-				sseErrorCount = Math.min(sseErrorCount + 1, 6);
-				const backoffMs = Math.min(12e3, Math.round(1e3 * Math.pow(1.6, sseErrorCount - 1)));
-				sseReconnectTimer = setTimeout(() => {
-					sseReconnectTimer = null;
-					const stillPaused = typeof document !== "undefined" && document.visibilityState === "hidden" && !(typeof window !== "undefined" && window.__dshWalkKeepAliveActive);
-					if (!sseConnected && !stillPaused) connectSSE();
-				}, backoffMs);
-			};
-			thisSource.addEventListener("ping", (evt) => {
-				if (sseSource !== thisSource) return;
-				sseConnected = true;
-				sseRotatingUntil = 0;
-				sseErrorCount = 0;
-				lastSseEventAt = Date.now();
-				consecutiveStateFetchFailures = 0;
-				setConnectionBanner(false);
-				try {
-					if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && Date.now() - lastStateFetchAt > 4e3) {
-						const pingData = JSON.parse(evt.data);
-						const serverSeq = Number(pingData?.stateSeq || 0);
-						const localSeq = Number(hubState?.stateSeq || 0);
-						if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) fetchState({
-							silent: true,
-							forceFresh: true
-						});
-					}
-				} catch {}
-			});
-			thisSource.addEventListener("resync", () => {
-				if (sseSource !== thisSource) return;
-				sseConnected = true;
-				sseRotatingUntil = 0;
-				sseErrorCount = 0;
-				lastSseEventAt = Date.now();
-				consecutiveStateFetchFailures = 0;
-				setConnectionBanner(false);
-				fetchState({
-					silent: true,
-					forceFresh: true
-				});
-			});
-			thisSource.addEventListener("rotate", () => {
-				if (sseSource !== thisSource) return;
-				sseRotatingUntil = Date.now() + 5e3;
-				connectSSE();
-			});
-			thisSource.addEventListener("state_delta", (evt) => {
-				if (sseSource !== thisSource) return;
-				try {
-					sseConnected = true;
-					sseRotatingUntil = 0;
-					sseErrorCount = 0;
-					const nowEvt = Date.now();
-					lastSseEventAt = nowEvt;
-					consecutiveStateFetchFailures = 0;
-					setConnectionBanner(false);
-					if (!hasLoadedInitialState) {
-						inFlightNeedsFollowup = true;
-						if (!stateFetchInFlight) fetchState({
-							silent: true,
-							forceFresh: true
-						});
-						return;
-					}
-					const delta = JSON.parse(evt.data);
-					const merged = applyStateDelta(hubState, delta);
-					if (!merged.ok) {
-						scheduleSeqMismatchResync();
-						return;
-					}
-					lastSseStateAt = nowEvt;
-					if (!merged.noop) {
-						lastStateFetchAt = nowEvt;
-						applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
-						if (!merged.metaOnly) {
-							renderAll();
-							flushPendingDeepLink();
-						}
-					}
-				} catch {}
-			});
-			thisSource.addEventListener("state", (evt) => {
-				if (sseSource !== thisSource) return;
-				try {
-					sseConnected = true;
-					sseRotatingUntil = 0;
-					sseErrorCount = 0;
-					const nowEvt = Date.now();
-					lastSseEventAt = nowEvt;
-					lastSseStateAt = nowEvt;
-					consecutiveStateFetchFailures = 0;
-					setConnectionBanner(false);
-					const data = JSON.parse(evt.data);
-					if (data.ok) {
-						hasLoadedInitialState = true;
-						lastStateFetchAt = nowEvt;
-						applyHubState(data);
-						renderAll();
-						flushPendingDeepLink();
-					}
-				} catch {}
-			});
-		} catch {}
-	}
-	function manualReconnectNow() {
-		setConnectionBanner(true, "🔄 正在重新连接总控台…");
-		closeSSE();
-		fetchState({ forceFresh: true }).finally(() => {
-			connectSSE();
-		});
-	}
-	if (typeof window !== "undefined") {
-		window.addEventListener("online", () => {
-			setConnectionBanner(false);
-			closeSSE();
-			fetchState({
-				silent: true,
-				forceFresh: true
-			}).finally(() => {
-				if (!(typeof document !== "undefined" && document.visibilityState === "hidden" && !(typeof window !== "undefined" && window.__dshWalkKeepAliveActive))) connectSSE();
-			});
-		});
-		window.addEventListener("offline", () => {
-			closeSSE();
-			setConnectionBanner(true, "⚠️ 当前手机网络已断开，恢复网络后将自动重连");
-		});
 	}
 	function renderAccessApprovalBanner() {
 		const slot = document.getElementById("accessApprovalBannerSlot");
@@ -34636,55 +34897,12 @@ function initHubController() {
 	setupChatScrollWatcher();
 	setupInstallHint();
 	clearHomeScreenAppBadge();
-	function resumeForegroundSync({ resetTransforms = false } = {}) {
-		clearHomeScreenAppBadge();
-		if (resetTransforms && typeof document !== "undefined") {
-			const chatEl = document.getElementById("chatFullscreen");
-			if (chatEl && chatEl.style) {
-				chatEl.style.transition = "";
-				chatEl.style.transform = "";
-			}
-		}
-		if (!getToken() || authLockConfirmed) return;
-		const idleMs = Date.now() - lastSseEventAt;
-		const needReconnect = !sseConnected || idleMs > 5e3;
-		const needFetch = needReconnect || idleMs > 1500;
-		if (needReconnect) closeSSE();
-		if (needFetch) fetchState({
-			silent: true,
-			forceFresh: true
-		}).finally(() => {
-			if (typeof document !== "undefined" && document.visibilityState === "hidden" && !(typeof window !== "undefined" && window.__dshWalkKeepAliveActive)) return;
-			if (needReconnect || !sseConnected) connectSSE();
-		});
-		else if (needReconnect) connectSSE();
-	}
-	if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => {
-		if (document.visibilityState === "visible") resumeForegroundSync();
-		else {
-			saveCachedHubStateSnapshot(hubState, { force: true });
-			if (pendingBackgroundUiReload && !hasActiveUserInputInProgress() && !(typeof window !== "undefined" && (window.__dshWalkKeepAliveActive || window.__dshWalkModeOpen))) {
-				pendingBackgroundUiReload = false;
-				reloadWithFreshAppShell(pendingTargetUiBuild);
-			}
-		}
-	});
-	if (typeof window !== "undefined") {
-		window.addEventListener("pagehide", () => {
-			saveCachedHubStateSnapshot(hubState, { force: true });
-		});
-		window.addEventListener("focus", () => {
-			clearHomeScreenAppBadge();
-		});
-		window.addEventListener("pageshow", (evt) => {
-			resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted) });
-		});
-	}
+	syncEngine.attachLifecycleListeners();
 	if (isDemoMode) {
 		demoSandbox = createDemoSandbox({
-			getHubState: () => hubState,
+			getHubState: () => sessionStore.getHubState(),
 			setHubState: (next) => {
-				hubState = next;
+				sessionStore.setHubState(next, { reconcilePins: false });
 			},
 			getLang: () => langPref,
 			onStateMutated: () => {
@@ -34698,8 +34916,8 @@ function initHubController() {
 			},
 			showToast
 		});
-		hubState = createDemoHubState(langPref);
-		authLockConfirmed = false;
+		sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
+		authClient.setAuthLockConfirmed(false);
 		document.getElementById("authOverlay")?.classList.remove("show");
 		updateDemoBannerCopy();
 		try {
@@ -34711,7 +34929,7 @@ function initHubController() {
 	}
 	if (getToken()) {
 		const cachedSnapshot = loadCachedHubStateSnapshot();
-		if (cachedSnapshot) hubState = cachedSnapshot;
+		if (cachedSnapshot) sessionStore.setHubState(cachedSnapshot);
 	}
 	try {
 		initWechatVoiceMode();
@@ -34726,15 +34944,15 @@ function initHubController() {
 			});
 			const exData = await exRes.json().catch(() => ({}));
 			if (exRes.ok && exData.token) {
-				authLockConfirmed = false;
+				authClient.setAuthLockConfirmed(false);
 				localStorage.setItem("dsh_hub_token", exData.token);
 				showToast("🔓 扫码登录成功");
 			} else {
-				authLockConfirmed = !getToken();
+				authClient.setAuthLockConfirmed(!getToken());
 				showToast("⚠️ 扫码配对码已过期或无效，请重新扫码");
 			}
 		} catch {}
-		if (getToken() || !authLockConfirmed) {
+		if (getToken() || !authClient.isAuthLockConfirmed()) {
 			await fetchState();
 			connectSSE();
 		} else document.getElementById("authOverlay")?.classList.add("show");
@@ -34742,34 +34960,23 @@ function initHubController() {
 	else if (getToken()) (async () => {
 		await fetchState();
 		goalCopilotUi.refreshConfig({ probeHealth: true });
-		if (getToken() && !authLockConfirmed) connectSSE();
+		if (getToken() && !authClient.isAuthLockConfirmed()) connectSSE();
 	})();
 	else {
 		document.getElementById("authOverlay")?.classList.add("show");
-		authLockConfirmed = true;
+		authClient.setAuthLockConfirmed(true);
 		(async () => {
 			const check = await verifyCandidateToken("", 15e3);
 			if (getToken()) return;
 			if (check.ok && !check.authRequired) {
-				authLockConfirmed = false;
+				authClient.setAuthLockConfirmed(false);
 				document.getElementById("authOverlay")?.classList.remove("show");
 				await fetchState();
 				connectSSE();
 			}
 		})();
 	}
-	setInterval(() => {
-		if (Date.now() < sseRotatingUntil) return;
-		if (!hasLoadedInitialState) return;
-		if (!getToken() && authLockConfirmed) return;
-		if (typeof document !== "undefined" && document.visibilityState === "hidden" && !(typeof window !== "undefined" && window.__dshWalkKeepAliveActive)) return;
-		if (Boolean(sseSource && sseSource.readyState === 0 && Date.now() - lastSseConnectAttemptAt < 15e3)) return;
-		const staleSse = !sseConnected || lastSseEventAt > 0 && Date.now() - lastSseEventAt > 35e3;
-		if (!stateFetchInFlight && staleSse) fetchState({ silent: true }).finally(() => {
-			if (!Boolean(sseSource && sseSource.readyState === 0 && Date.now() - lastSseConnectAttemptAt < 15e3) && (!sseConnected || lastSseEventAt > 0 && Date.now() - lastSseEventAt > 35e3) && !sseReconnectTimer) connectSSE();
-		});
-		else if (!stateFetchInFlight && !sseSource && !sseConnected && !sseReconnectTimer) connectSSE();
-	}, 5e3);
+	syncEngine.startWatchdog(5e3);
 }
 // hub/web/src/main.tsx
 var root = document.getElementById("app");

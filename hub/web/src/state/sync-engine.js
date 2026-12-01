@@ -1,0 +1,714 @@
+// Realtime Sync Engine: /api/state lite->full hydration, granular SSE delta streaming,
+// sequence-gap resync coalescing, snapshot cache persistence, foreground wake recovery,
+// and safe OTA App-Shell upgrade reload coordination.
+// Extracted from controller.js (Wave 2) with explicit dependency injection.
+
+import { applyStateDelta } from './delta-merge.js';
+import { buildCachedHubStateSnapshot, restoreCachedHubStateSnapshot } from './snapshot-cache.js';
+
+export function detectLoadedBundleBuild(documentRef = typeof document !== 'undefined' ? document : null) {
+  if (!documentRef || typeof documentRef.querySelectorAll !== 'function') return '';
+  try {
+    const scripts = documentRef.querySelectorAll('script[src]');
+    for (const sc of scripts) {
+      const src = sc.getAttribute('src') || '';
+      const m = /\/assets\/index-([A-Za-z0-9_-]+)\.js/.exec(src);
+      if (m && m[1]) return m[1];
+    }
+  } catch { }
+  return '';
+}
+
+export function createSyncEngine(deps = {}) {
+  const {
+    isDemoMode = false,
+    urlParams = null,
+    getToken = () => '',
+    isAuthLockConfirmed = () => false,
+    setAuthLockConfirmed = () => {},
+    apiFetch = async () => ({ ok: false }),
+    getHubState = () => ({ hosts: [] }),
+    setHubState = () => {},
+    getActiveSessionId = () => '',
+    preservePreviewUiState = () => {},
+    renderAccessApprovalBanner = () => {},
+    recoverInterruptedOutboxEntries = () => {},
+    renderAll = () => {},
+    flushPendingDeepLink = () => {},
+    ensureLocalPushSubscriptionSynced = async () => {},
+    hasActiveUserInputInProgress = () => false,
+    clearHomeScreenAppBadge = () => {},
+    onSseConnectGoalCopilotProbe = () => {},
+    EventSourceImpl = typeof EventSource !== 'undefined' ? EventSource : null,
+    storage = typeof localStorage !== 'undefined' ? localStorage : null,
+    sessionStoreRef = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+    documentRef = typeof document !== 'undefined' ? document : null,
+    windowRef = typeof window !== 'undefined' ? window : null,
+    navigatorRef = typeof navigator !== 'undefined' ? navigator : null,
+    now = () => Date.now(),
+  } = deps;
+
+  let initialUiBuild = detectLoadedBundleBuild(documentRef);
+  const bootedFromHashedBundle = Boolean(initialUiBuild);
+  let lastSavedStateCacheAt = 0;
+  let pendingBackgroundUiReload = false;
+  let pendingTargetUiBuild = '';
+
+  let hasLoadedInitialState = false;
+  let hasLoadedFullState = false;
+  let fullStateUpgradeQueued = false;
+  let stateFetchInFlight = false;
+  let inFlightStatePromise = null;
+  let inFlightStateToken = '';
+  let inFlightNeedsFollowup = false;
+  let lastStateFetchAt = 0;
+  let stateFetchSeq = 0;
+  let consecutiveStateFetchFailures = 0;
+
+  let sseSource = null;
+  let sseConnected = false;
+  let sseUsingLite = false;
+  let sseReconnectTimer = null;
+  let sseErrorCount = 0;
+  let lastSseConnectAttemptAt = 0;
+  let lastSeqMismatchResyncAt = 0;
+  let seqMismatchResyncTimer = null;
+  let lastSseEventAt = 0;
+  let lastSseStateAt = 0;
+  let sseRotatingUntil = 0;
+  let watchdogTimer = null;
+
+  function setConnectionBanner(disconnected, message = '') {
+    const banner = documentRef?.getElementById?.('connectionStatusBanner');
+    if (!banner) return;
+    if (disconnected) {
+      banner.textContent = message || '⚠️ 网络连接中断，正在自动重连… 点此立即重试';
+      banner.style.display = 'flex';
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+
+  function saveCachedHubStateSnapshot(state, { force = false } = {}) {
+    if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
+    const ts = now();
+    if (!force && ts - lastSavedStateCacheAt < 5000) return;
+    lastSavedStateCacheAt = ts;
+    try {
+      const payload = buildCachedHubStateSnapshot(state, ts);
+      if (storage) storage.setItem('dsh_hub_state_cache_v1', JSON.stringify(payload));
+    } catch { }
+  }
+
+  function loadCachedHubStateSnapshot() {
+    if (isDemoMode || !storage) return null;
+    try {
+      const raw = storage.getItem('dsh_hub_state_cache_v1');
+      if (!raw) return null;
+      return restoreCachedHubStateSnapshot(JSON.parse(raw), now());
+    } catch { }
+    return null;
+  }
+
+  function closeSSE() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (seqMismatchResyncTimer) {
+      clearTimeout(seqMismatchResyncTimer);
+      seqMismatchResyncTimer = null;
+    }
+    if (sseSource) {
+      try { sseSource.close(); } catch { }
+      sseSource = null;
+    }
+    sseConnected = false;
+  }
+
+  function reloadWithFreshAppShell(targetBuild = '') {
+    if (!windowRef || !windowRef.location) return;
+    if (targetBuild) {
+      try {
+        if (sessionStoreRef && sessionStoreRef.getItem('dsh_reloaded_ui_build') === targetBuild) return;
+        if (sessionStoreRef) sessionStoreRef.setItem('dsh_reloaded_ui_build', targetBuild);
+      } catch { }
+    }
+    saveCachedHubStateSnapshot(getHubState(), { force: true });
+    closeSSE();
+    try {
+      const nextUrl = new URL(windowRef.location.href);
+      nextUrl.searchParams.set('_r', String(now()));
+      windowRef.location.replace(nextUrl.toString());
+      return;
+    } catch { }
+    if (typeof windowRef.location.reload === 'function') {
+      windowRef.location.reload();
+    }
+  }
+
+  function triggerAppShellUpgradeReload(nextBuild) {
+    if (!nextBuild || nextBuild === 'dev') return;
+    pendingTargetUiBuild = nextBuild;
+    const walkBusy = Boolean(windowRef && (windowRef.__dshWalkModeOpen || windowRef.__dshWalkKeepAliveActive));
+    if (!hasActiveUserInputInProgress() && !walkBusy) {
+      reloadWithFreshAppShell(nextBuild);
+      return;
+    }
+    pendingBackgroundUiReload = true;
+  }
+
+  function handleSwUpdated(nextBuild) {
+    const cleanBuild = String(nextBuild || '').trim();
+    if (cleanBuild && cleanBuild !== 'dev' && initialUiBuild && cleanBuild !== initialUiBuild) {
+      triggerAppShellUpgradeReload(cleanBuild);
+    }
+  }
+
+  function applyHubState(nextState, { skipCache = false } = {}) {
+    const incomingBuild = String(nextState?.build?.uiBuild || '').trim();
+    if (incomingBuild && incomingBuild !== 'dev') {
+      if (!initialUiBuild) {
+        initialUiBuild = incomingBuild;
+      } else if (initialUiBuild !== incomingBuild) {
+        const staleBootMismatch = bootedFromHashedBundle;
+        initialUiBuild = incomingBuild;
+        const isHidden = Boolean(documentRef && documentRef.visibilityState === 'hidden');
+        const walkKeepAlive = Boolean(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen));
+        if ((staleBootMismatch || isHidden) && !hasActiveUserInputInProgress() && !walkKeepAlive) {
+          reloadWithFreshAppShell(incomingBuild);
+          return;
+        }
+        pendingTargetUiBuild = incomingBuild;
+        pendingBackgroundUiReload = true;
+      }
+    }
+    preservePreviewUiState(nextState);
+    setHubState(nextState);
+    renderAccessApprovalBanner();
+    try {
+      if (windowRef) {
+        windowRef.__dshLastHubState = nextState;
+        windowRef.__dshActiveSessionId = getActiveSessionId();
+        if (typeof CustomEvent === 'function' && typeof windowRef.dispatchEvent === 'function') {
+          windowRef.dispatchEvent(new CustomEvent('dsh:hub-state', { detail: nextState }));
+        }
+      }
+    } catch { }
+    if (!skipCache) {
+      saveCachedHubStateSnapshot(nextState);
+    }
+  }
+
+  async function fetchStateOnceWithTimeout(timeoutMs = 30000) {
+    if (!hasLoadedInitialState) {
+      const preloaded = windowRef ? windowRef.__dshPreloadState : null;
+      if (preloaded) {
+        windowRef.__dshPreloadState = null;
+        if (preloaded.token === getToken() && now() - (preloaded.startedAt || 0) < 25000) {
+          const preRes = await preloaded.promise;
+          if (preRes?.__status === 401) {
+            setAuthLockConfirmed(true);
+            closeSSE();
+            documentRef?.getElementById?.('authOverlay')?.classList?.add('show');
+            throw new Error('Unauthorized');
+          }
+          if (preRes?.__status === 200 && preRes.data) {
+            setAuthLockConfirmed(false);
+            documentRef?.getElementById?.('authOverlay')?.classList?.remove('show');
+            return preRes.data;
+          }
+        }
+      }
+    }
+    const useFullEndpoint = hasLoadedInitialState;
+    const canAbort = typeof AbortController === 'function';
+    const ctrl = canAbort ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
+    try {
+      const res = await apiFetch(
+        useFullEndpoint ? '/api/state' : '/api/state?lite=1',
+        ctrl ? { signal: ctrl.signal } : {}
+      );
+      const json = await res.json();
+      if (json && typeof json === 'object' && useFullEndpoint) {
+        json.__isFullState = true;
+      }
+      return json;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function runSingleStateFetch({ silent = false } = {}) {
+    const mySeq = ++stateFetchSeq;
+    stateFetchInFlight = true;
+    try {
+      let data = null;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          data = await fetchStateOnceWithTimeout(30000);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const msg = err && err.message ? err.message : String(err);
+          if (msg === 'Unauthorized' || msg === 'Superseded') throw err;
+          if (mySeq < stateFetchSeq) {
+            return { ok: true, superseded: true };
+          }
+          if (attempt === 0) {
+            await new Promise(r => setTimeout(r, 350));
+          }
+        }
+      }
+      if (lastErr) throw lastErr;
+      if (mySeq < stateFetchSeq) {
+        return { ok: true, superseded: true };
+      }
+      if (data && data.ok) {
+        const isFullPayload = Boolean(data.__isFullState);
+        delete data.__isFullState;
+        hasLoadedInitialState = true;
+        if (isFullPayload) {
+          hasLoadedFullState = true;
+        }
+        lastStateFetchAt = now();
+        consecutiveStateFetchFailures = 0;
+        setConnectionBanner(false);
+        applyHubState(data);
+        if (isFullPayload) {
+          recoverInterruptedOutboxEntries();
+        }
+        renderAll();
+        flushPendingDeepLink();
+        void ensureLocalPushSubscriptionSynced();
+        if (isFullPayload && sseSource && sseUsingLite) {
+          connectSSE();
+        } else if (!hasLoadedFullState && !fullStateUpgradeQueued) {
+          // 首屏用 lite=1 实现 0.2s 秒开列表后，立即在后台静默拉取一次完整热会话状态（48,000 字无截断），
+          // 使得用户点开任何近期会话时第 0 秒就是 100% 完整正文，彻底消灭点进会话 1 秒后内容突变与跳动！
+          fullStateUpgradeQueued = true;
+          setTimeout(() => {
+            fullStateUpgradeQueued = false;
+            if ((getToken() || !isAuthLockConfirmed()) && !hasLoadedFullState) {
+              void fetchState({ silent: true, forceFresh: true });
+            }
+          }, 120);
+        }
+        return { ok: true };
+      }
+      return { ok: false, error: (data && data.error) || '服务端返回异常' };
+    } catch (err) {
+      if (mySeq < stateFetchSeq) {
+        return { ok: true, superseded: true };
+      }
+      const message = err && err.message ? err.message : String(err);
+      if (message === 'Superseded') {
+        return { ok: true, superseded: true };
+      }
+      if (message !== 'Unauthorized') {
+        consecutiveStateFetchFailures += 1;
+        const sseHealthy = sseConnected && (now() - lastSseEventAt < 30000);
+        const browserOffline = Boolean(navigatorRef && navigatorRef.onLine === false);
+        if (browserOffline || (!sseHealthy && (!silent || consecutiveStateFetchFailures >= 2))) {
+          setConnectionBanner(true);
+        }
+      }
+      return { ok: false, unauthorized: message === 'Unauthorized', error: message };
+    } finally {
+      if (mySeq === stateFetchSeq) {
+        stateFetchInFlight = false;
+      }
+    }
+  }
+
+  async function fetchState(opts = {}) {
+    if (isDemoMode) {
+      return { ok: true, demo: true };
+    }
+    const silent = Boolean(opts && typeof opts === 'object' && opts.silent);
+    const forceFresh = Boolean(opts && typeof opts === 'object' && opts.forceFresh);
+    const reqToken = getToken();
+    if (inFlightStatePromise) {
+      if (reqToken !== inFlightStateToken) {
+        stateFetchSeq += 1;
+        inFlightStatePromise = null;
+        inFlightNeedsFollowup = false;
+      } else {
+        if (forceFresh) {
+          inFlightNeedsFollowup = true;
+        }
+        return inFlightStatePromise;
+      }
+    }
+    inFlightStateToken = reqToken;
+    const currentPromise = (async () => {
+      let res = await runSingleStateFetch({ silent });
+      if (inFlightNeedsFollowup && res?.ok && getToken() === reqToken) {
+        inFlightNeedsFollowup = false;
+        res = await runSingleStateFetch({ silent: true });
+      }
+      inFlightNeedsFollowup = false;
+      return res;
+    })();
+    inFlightStatePromise = currentPromise;
+    try {
+      return await currentPromise;
+    } finally {
+      if (inFlightStatePromise === currentPromise) {
+        inFlightStatePromise = null;
+      }
+    }
+  }
+
+  function scheduleFallbackStateSync() {
+    const triggeredAt = now();
+    if (!sseConnected) {
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 250);
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
+      return;
+    }
+    setTimeout(() => {
+      if (lastSseStateAt < triggeredAt) {
+        void fetchState({ silent: true, forceFresh: true });
+      }
+    }, 900);
+  }
+
+  function scheduleSeqMismatchResync() {
+    const nowMs = now();
+    if (stateFetchInFlight) {
+      inFlightNeedsFollowup = true;
+      return;
+    }
+    if (nowMs - lastSeqMismatchResyncAt >= 1200) {
+      lastSeqMismatchResyncAt = nowMs;
+      void fetchState({ silent: true, forceFresh: true });
+      return;
+    }
+    if (!seqMismatchResyncTimer) {
+      const waitMs = Math.max(200, 1200 - (nowMs - lastSeqMismatchResyncAt));
+      seqMismatchResyncTimer = setTimeout(() => {
+        seqMismatchResyncTimer = null;
+        if (!stateFetchInFlight) {
+          lastSeqMismatchResyncAt = now();
+          void fetchState({ silent: true, forceFresh: true });
+        } else {
+          inFlightNeedsFollowup = true;
+        }
+      }, waitMs);
+    }
+  }
+
+  function isBackgroundSyncPaused() {
+    return Boolean(
+      documentRef &&
+      documentRef.visibilityState === 'hidden' &&
+      !(windowRef && windowRef.__dshWalkKeepAliveActive)
+    );
+  }
+
+  function connectSSE() {
+    if (isDemoMode) return;
+    if (urlParams && urlParams.get('nosse') === '1') return;
+    if (!getToken() && isAuthLockConfirmed()) return;
+    if (!EventSourceImpl) return;
+    onSseConnectGoalCopilotProbe();
+    const prevSseEventAt = lastSseEventAt;
+    closeSSE();
+    const tk = getToken();
+    const currentState = getHubState();
+    const knownSeq = hasLoadedInitialState ? Number(currentState?.stateSeq || 0) : 0;
+    sseUsingLite = !hasLoadedFullState;
+    const url =
+      '/api/events?initial=0&delta=1&tp=1&resync=1' +
+      (sseUsingLite ? '&lite=1' : '') +
+      (knownSeq > 0 ? '&seq=' + encodeURIComponent(String(knownSeq)) : '') +
+      (tk ? '&token=' + encodeURIComponent(tk) : '');
+    try {
+      lastSseConnectAttemptAt = now();
+      const thisSource = new EventSourceImpl(url);
+      sseSource = thisSource;
+      thisSource.onopen = () => {
+        if (sseSource !== thisSource) return;
+        sseConnected = true;
+        sseRotatingUntil = 0;
+        sseErrorCount = 0;
+        lastSseEventAt = now();
+        consecutiveStateFetchFailures = 0;
+        setConnectionBanner(false);
+        if (
+          !stateFetchInFlight &&
+          (!hasLoadedInitialState ||
+            (prevSseEventAt > 0 && now() - prevSseEventAt > 15000 && now() - lastStateFetchAt > 4000))
+        ) {
+          void fetchState({ silent: hasLoadedInitialState });
+        }
+      };
+      thisSource.onerror = () => {
+        if (sseSource !== thisSource) return;
+        sseConnected = false;
+        closeSSE();
+        if (isDemoMode || (!getToken() && isAuthLockConfirmed())) return;
+        if (isBackgroundSyncPaused()) return;
+        sseErrorCount = Math.min(sseErrorCount + 1, 6);
+        const backoffMs = Math.min(12000, Math.round(1000 * Math.pow(1.6, sseErrorCount - 1)));
+        sseReconnectTimer = setTimeout(() => {
+          sseReconnectTimer = null;
+          if (!sseConnected && !isBackgroundSyncPaused()) {
+            connectSSE();
+          }
+        }, backoffMs);
+      };
+      thisSource.addEventListener('ping', evt => {
+        if (sseSource !== thisSource) return;
+        sseConnected = true;
+        sseRotatingUntil = 0;
+        sseErrorCount = 0;
+        lastSseEventAt = now();
+        consecutiveStateFetchFailures = 0;
+        setConnectionBanner(false);
+        try {
+          if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastStateFetchAt > 4000) {
+            const pingData = JSON.parse(evt.data);
+            const serverSeq = Number(pingData?.stateSeq || 0);
+            const localSeq = Number(getHubState()?.stateSeq || 0);
+            if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+              void fetchState({ silent: true, forceFresh: true });
+            }
+          }
+        } catch { }
+      });
+      thisSource.addEventListener('resync', () => {
+        if (sseSource !== thisSource) return;
+        sseConnected = true;
+        sseRotatingUntil = 0;
+        sseErrorCount = 0;
+        lastSseEventAt = now();
+        consecutiveStateFetchFailures = 0;
+        setConnectionBanner(false);
+        void fetchState({ silent: true, forceFresh: true });
+      });
+      thisSource.addEventListener('rotate', () => {
+        if (sseSource !== thisSource) return;
+        sseRotatingUntil = now() + 5000;
+        connectSSE();
+      });
+      thisSource.addEventListener('state_delta', evt => {
+        if (sseSource !== thisSource) return;
+        try {
+          sseConnected = true;
+          sseRotatingUntil = 0;
+          sseErrorCount = 0;
+          const nowEvt = now();
+          lastSseEventAt = nowEvt;
+          consecutiveStateFetchFailures = 0;
+          setConnectionBanner(false);
+          if (!hasLoadedInitialState) {
+            inFlightNeedsFollowup = true;
+            if (!stateFetchInFlight) {
+              void fetchState({ silent: true, forceFresh: true });
+            }
+            return;
+          }
+          const delta = JSON.parse(evt.data);
+          const merged = applyStateDelta(getHubState(), delta);
+          if (!merged.ok) {
+            scheduleSeqMismatchResync();
+            return;
+          }
+          lastSseStateAt = nowEvt;
+          if (!merged.noop) {
+            lastStateFetchAt = nowEvt;
+            applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
+            if (!merged.metaOnly) {
+              renderAll();
+              flushPendingDeepLink();
+            }
+          }
+        } catch { }
+      });
+      thisSource.addEventListener('state', evt => {
+        if (sseSource !== thisSource) return;
+        try {
+          sseConnected = true;
+          sseRotatingUntil = 0;
+          sseErrorCount = 0;
+          const nowEvt = now();
+          lastSseEventAt = nowEvt;
+          lastSseStateAt = nowEvt;
+          consecutiveStateFetchFailures = 0;
+          setConnectionBanner(false);
+          const data = JSON.parse(evt.data);
+          if (data.ok) {
+            hasLoadedInitialState = true;
+            lastStateFetchAt = nowEvt;
+            applyHubState(data);
+            renderAll();
+            flushPendingDeepLink();
+          }
+        } catch { }
+      });
+    } catch { }
+  }
+
+  function manualReconnectNow() {
+    setConnectionBanner(true, '🔄 正在重新连接总控台…');
+    closeSSE();
+    void fetchState({ forceFresh: true }).finally(() => {
+      connectSSE();
+    });
+  }
+
+  function resumeForegroundSync({ resetTransforms = false } = {}) {
+    clearHomeScreenAppBadge();
+    if (resetTransforms && documentRef) {
+      const chatEl = documentRef.getElementById('chatFullscreen');
+      if (chatEl && chatEl.style) {
+        chatEl.style.transition = '';
+        chatEl.style.transform = '';
+      }
+    }
+    if (!getToken() || isAuthLockConfirmed()) return;
+    const idleMs = now() - lastSseEventAt;
+    const needReconnect = !sseConnected || idleMs > 5000;
+    const needFetch = needReconnect || idleMs > 1500;
+    if (needReconnect) {
+      closeSSE();
+    }
+    if (needFetch) {
+      void fetchState({ silent: true, forceFresh: true }).finally(() => {
+        if (isBackgroundSyncPaused()) return;
+        if (needReconnect || !sseConnected) {
+          connectSSE();
+        }
+      });
+    } else if (needReconnect) {
+      connectSSE();
+    }
+  }
+
+  function handlePushNotificationSync({ onAfterFetch = null, coalesceIfInFlight = false } = {}) {
+    const needSse = !sseConnected || now() - lastSseEventAt > 4000;
+    if (needSse) closeSSE();
+    if (coalesceIfInFlight && stateFetchInFlight) {
+      inFlightNeedsFollowup = true;
+      if (needSse) {
+        void inFlightStatePromise?.finally(() => {
+          if (!sseConnected) connectSSE();
+        });
+      }
+      return;
+    }
+    void fetchState({ silent: true, forceFresh: true }).finally(() => {
+      if (typeof onAfterFetch === 'function') onAfterFetch();
+      if (needSse || !sseConnected) connectSSE();
+    });
+  }
+
+  function runWatchdogTick() {
+    if (now() < sseRotatingUntil) return;
+    if (!hasLoadedInitialState) return;
+    if (!getToken() && isAuthLockConfirmed()) return;
+    if (isBackgroundSyncPaused()) return;
+    const sseConnecting = Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15000);
+    if (sseConnecting) return;
+    const staleSse = !sseConnected || (lastSseEventAt > 0 && now() - lastSseEventAt > 35000);
+    if (!stateFetchInFlight && staleSse) {
+      void fetchState({ silent: true }).finally(() => {
+        const stillConnecting = Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15000);
+        if (!stillConnecting && (!sseConnected || (lastSseEventAt > 0 && now() - lastSseEventAt > 35000)) && !sseReconnectTimer) {
+          connectSSE();
+        }
+      });
+    } else if (!stateFetchInFlight && !sseSource && !sseConnected && !sseReconnectTimer) {
+      connectSSE();
+    }
+  }
+
+  function attachLifecycleListeners() {
+    if (windowRef) {
+      windowRef.addEventListener('online', () => {
+        setConnectionBanner(false);
+        closeSSE();
+        void fetchState({ silent: true, forceFresh: true }).finally(() => {
+          if (!isBackgroundSyncPaused()) {
+            connectSSE();
+          }
+        });
+      });
+      windowRef.addEventListener('offline', () => {
+        closeSSE();
+        setConnectionBanner(true, '⚠️ 当前手机网络已断开，恢复网络后将自动重连');
+      });
+      windowRef.addEventListener('pagehide', () => {
+        saveCachedHubStateSnapshot(getHubState(), { force: true });
+      });
+      windowRef.addEventListener('focus', () => {
+        clearHomeScreenAppBadge();
+      });
+      windowRef.addEventListener('pageshow', evt => {
+        resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted) });
+      });
+    }
+    if (documentRef) {
+      documentRef.addEventListener('visibilitychange', () => {
+        if (documentRef.visibilityState === 'visible') {
+          resumeForegroundSync();
+        } else {
+          saveCachedHubStateSnapshot(getHubState(), { force: true });
+          if (
+            pendingBackgroundUiReload &&
+            !hasActiveUserInputInProgress() &&
+            !(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen))
+          ) {
+            pendingBackgroundUiReload = false;
+            reloadWithFreshAppShell(pendingTargetUiBuild);
+          }
+        }
+      });
+    }
+  }
+
+  function startWatchdog(intervalMs = 5000) {
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    watchdogTimer = setInterval(runWatchdogTick, intervalMs);
+    return watchdogTimer;
+  }
+
+  function stopWatchdog() {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  return {
+    setConnectionBanner,
+    saveCachedHubStateSnapshot,
+    loadCachedHubStateSnapshot,
+    reloadWithFreshAppShell,
+    triggerAppShellUpgradeReload,
+    handleSwUpdated,
+    applyHubState,
+    fetchState,
+    scheduleFallbackStateSync,
+    scheduleSeqMismatchResync,
+    connectSSE,
+    closeSSE,
+    manualReconnectNow,
+    resumeForegroundSync,
+    handlePushNotificationSync,
+    attachLifecycleListeners,
+    startWatchdog,
+    stopWatchdog,
+    runWatchdogTick,
+    isSseConnected: () => sseConnected,
+    getLastSseEventAt: () => lastSseEventAt,
+    hasLoadedInitialState: () => hasLoadedInitialState,
+    hasLoadedFullState: () => hasLoadedFullState,
+    isPendingBackgroundUiReload: () => pendingBackgroundUiReload,
+  };
+}

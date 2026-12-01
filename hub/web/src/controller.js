@@ -92,17 +92,18 @@ import {
   applyLangToDom,
   translateZhStringToEn,
 } from './utils/i18n';
-import { applyStateDelta } from './state/delta-merge';
+import { createAuthClient } from './state/auth-client';
 import {
-  buildCachedHubStateSnapshot,
-  restoreCachedHubStateSnapshot,
-  reconcileLocalPinnedMapFromState,
-} from './state/snapshot-cache';
+  createSessionStore,
+  formatHostTelemetry,
+  getHostProjects,
+  hasOptimisticSyncedToWire,
+  matchesOptimisticUserText,
+} from './state/session-store';
+import { createSyncEngine } from './state/sync-engine';
 import {
   getLastAssistantTextLen,
   isLikelyTruncatedReplyText,
-  mergeRicherTranscript,
-  shouldKeepHydratedTranscript,
 } from './state/transcript-merge';
 import { compressImageFile } from './utils/image-compress';
 import { compareSemver } from './utils/semver';
@@ -174,277 +175,8 @@ export function initHubController() {
     try { history.replaceState(null, '', cleanUrl); } catch { }
   }
 
-  function getToken() {
-    if (isDemoMode) return '';
-    return localStorage.getItem('dsh_hub_token') || '';
-  }
-
-  function authHeaders(extra = {}) {
-    const tk = getToken();
-    const h = { 'content-type': 'application/json', ...extra };
-    if (tk) {
-      h['authorization'] = 'Bearer ' + tk;
-      h['x-hub-token'] = tk;
-    }
-    return h;
-  }
-
-  let authLockConfirmed = false;
-
-  function getOrCreateClientDeviceId() {
-    try {
-      let id = localStorage.getItem('dsh_client_device_id') || '';
-      if (!id) {
-        id = 'web_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-        localStorage.setItem('dsh_client_device_id', id);
-      }
-      return id;
-    } catch {
-      return 'web_ephemeral';
-    }
-  }
-
-  function detectClientDeviceName() {
-    const ua = navigator.userAgent || '';
-    if (/iPhone/i.test(ua)) return 'iPhone Safari';
-    if (/iPad/i.test(ua)) return 'iPad Safari';
-    if (/Android/i.test(ua)) return 'Android 手机';
-    if (/Macintosh/i.test(ua)) return /Chrome/i.test(ua) ? 'Mac Chrome' : 'Mac Safari';
-    if (/Windows/i.test(ua)) return 'Windows 浏览器';
-    return '浏览器设备';
-  }
-
-  let pendingAuthPollTimer = null;
-  function cancelPendingAuthWait() {
-    if (pendingAuthPollTimer) {
-      clearInterval(pendingAuthPollTimer);
-      pendingAuthPollTimer = null;
-    }
-    const box = document.getElementById('authPendingBox');
-    if (box) box.style.display = 'none';
-  }
-
-  function startPendingAuthPolling(requestId, verifyCode) {
-    cancelPendingAuthWait();
-    const box = document.getElementById('authPendingBox');
-    const codeEl = document.getElementById('authPendingCode');
-    const hintEl = document.getElementById('authPendingHint');
-    if (codeEl) codeEl.textContent = String(verifyCode || '');
-    if (hintEl) hintEl.textContent = '已向你的信任手机发送通知，请核对上方 6 位码后在手机点击「允许登录」';
-    if (box) box.style.display = 'block';
-
-    pendingAuthPollTimer = setInterval(async () => {
-      try {
-        const r = await fetch(`/api/auth/device-request/${encodeURIComponent(requestId)}`);
-        const d = await r.json().catch(() => ({}));
-        if (d.status === 'approved' && d.token) {
-          cancelPendingAuthWait();
-          authLockConfirmed = false;
-          localStorage.setItem('dsh_hub_token', d.token);
-          if (d.deviceId) localStorage.setItem('dsh_client_device_id', d.deviceId);
-          document.getElementById('authOverlay')?.classList.remove('show');
-          showToast('🔓 手机已批准此设备登录');
-          await fetchState({ forceFresh: true });
-          connectSSE();
-        } else if (d.status === 'rejected') {
-          cancelPendingAuthWait();
-          showToast('🚫 已在信任手机上拒绝本次登录请求');
-        } else if (d.status === 'expired' || r.status === 410) {
-          cancelPendingAuthWait();
-          showToast('⏱️ 登录审批已超时，请重新输入密码发起');
-        }
-      } catch { }
-    }, 2000);
-  }
-
-  async function verifyCandidateToken(candidateToken, timeoutMs = 25000) {
-    const canAbort = typeof AbortController === 'function';
-    const ctrl = canAbort ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
-    try {
-      const headers = { 'content-type': 'application/json' };
-      const tk = String(candidateToken ?? '').trim();
-      if (tk) {
-        headers['authorization'] = 'Bearer ' + tk;
-        headers['x-hub-token'] = tk;
-      }
-      const res = await fetch('/api/auth/verify', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          deviceId: getOrCreateClientDeviceId(),
-          deviceName: detectClientDeviceName(),
-        }),
-        ...(ctrl ? { signal: ctrl.signal } : {}),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 202 && data?.pendingApproval) {
-        return {
-          ok: false,
-          pendingApproval: true,
-          requestId: data.requestId,
-          verifyCode: data.verifyCode,
-          expiresAt: data.expiresAt,
-          error: data.error,
-        };
-      }
-      if (res.status === 401) {
-        return { ok: false, unauthorized: true };
-      }
-      if (res.ok && data?.ok) {
-        return {
-          ok: true,
-          authRequired: Boolean(data.authRequired),
-          deviceToken: data.deviceToken || '',
-          deviceId: data.deviceId || '',
-        };
-      }
-      return { ok: false, unauthorized: false, error: data?.error || `HTTP ${res.status}` };
-    } catch (err) {
-      const msg = err && err.name === 'AbortError' ? '连接超时，请检查网络后重试' : (err?.message || '网络异常');
-      return { ok: false, unauthorized: false, error: msg };
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  async function apiFetch(path, options = {}) {
-    if (isDemoMode && demoSandbox) {
-      authLockConfirmed = false;
-      document.getElementById('authOverlay')?.classList.remove('show');
-      return demoSandbox.handleApiFetch(path, options);
-    }
-    const sentToken = getToken();
-    const res = await fetch(path, {
-      ...options,
-      headers: authHeaders(options.headers || {}),
-    });
-    if (res.status === 401 || res.status === 403) {
-      let errCode = '';
-      if (res.status === 403) {
-        const cloned = res.clone();
-        const errData = await cloned.json().catch(() => ({}));
-        errCode = String(errData?.code || '');
-      }
-      if (res.status === 401 || errCode === 'DEVICE_APPROVAL_REQUIRED') {
-        if (getToken() !== sentToken) {
-          throw new Error('Superseded');
-        }
-        authLockConfirmed = true;
-        closeSSE();
-        document.getElementById('authOverlay').classList.add('show');
-        throw new Error('Unauthorized');
-      }
-    }
-    authLockConfirmed = false;
-    document.getElementById('authOverlay').classList.remove('show');
-    return res;
-  }
-
-  async function submitAuthLogin() {
-    const inputEl = document.getElementById('authTokenInput');
-    const raw = inputEl.value.trim();
-    if (!raw) return;
-    cancelPendingAuthWait();
-    const btnEl = document.querySelector('#authOverlay button.primary-block-btn');
-    const origBtnText = btnEl ? btnEl.textContent : '';
-    if (btnEl) {
-      btnEl.disabled = true;
-      btnEl.textContent = '⏳ 正在验证解锁...';
-    }
-    try {
-      // 如果输入的是 6 位配对码，先尝试配对交换
-      if (/^[A-Z0-9]{6}$/i.test(raw)) {
-        try {
-          const exRes = await fetch('/api/pairing/exchange', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              code: raw.toUpperCase(),
-              deviceId: getOrCreateClientDeviceId(),
-              deviceName: detectClientDeviceName(),
-            }),
-          });
-          const exData = await exRes.json().catch(() => ({}));
-          if (exRes.ok && exData.token) {
-            authLockConfirmed = false;
-            localStorage.setItem('dsh_hub_token', exData.token);
-            if (exData.deviceId) localStorage.setItem('dsh_client_device_id', exData.deviceId);
-            document.getElementById('authOverlay').classList.remove('show');
-            showToast('🔓 配对解锁成功，正在加载数据...');
-            const paired = await fetchState({ forceFresh: true });
-            if (!paired.ok && !paired.superseded) {
-              setConnectionBanner(true);
-              showToast('⚠️ 已解锁，正在同步数据，请稍候…');
-            }
-            connectSSE();
-            return;
-          }
-          if (exRes.status === 429) {
-            showToast('❌ ' + (exData.error || '尝试次数过多，请稍后再试'));
-            return;
-          }
-        } catch { }
-      }
-
-      // 先走轻量 /api/auth/verify（几十字节）快速验密，支持新设备手机审批流
-      const check = await verifyCandidateToken(raw, 25000);
-      if (check.pendingApproval && check.requestId) {
-        authLockConfirmed = true;
-        document.getElementById('authOverlay').classList.add('show');
-        showToast('🔐 已推送到信任手机，请在手机上点击批准');
-        startPendingAuthPolling(check.requestId, check.verifyCode);
-        return;
-      }
-      if (!check.ok) {
-        if (check.unauthorized) {
-          localStorage.removeItem('dsh_hub_token');
-          authLockConfirmed = true;
-          showToast('❌ 访问密码或配对码不正确，请重试');
-          document.getElementById('authOverlay').classList.add('show');
-          try { inputEl.select(); } catch { }
-        } else {
-          showToast('❌ 无法连接总控台：' + (check.error || '网络异常'));
-        }
-        return;
-      }
-
-      authLockConfirmed = false;
-      // 优先保存设备专属签名令牌 dev_...，避免长期在浏览器保存主密码
-      localStorage.setItem('dsh_hub_token', check.deviceToken || raw);
-      if (check.deviceId) localStorage.setItem('dsh_client_device_id', check.deviceId);
-      document.getElementById('authOverlay').classList.remove('show');
-      showToast('🔓 解锁成功');
-      const state = await fetchState({ forceFresh: true });
-      connectSSE();
-      if (!state.ok && !state.superseded) {
-        if (state.unauthorized) {
-          localStorage.removeItem('dsh_hub_token');
-          authLockConfirmed = true;
-          showToast('❌ 访问密码校验已失效，请重新输入');
-          document.getElementById('authOverlay').classList.add('show');
-        } else {
-          setConnectionBanner(true);
-        }
-      }
-    } finally {
-      if (btnEl) {
-        btnEl.disabled = false;
-        btnEl.textContent = origBtnText;
-      }
-    }
-  }
-
-  function lockAndLogout() {
-    localStorage.removeItem('dsh_hub_token');
-    authLockConfirmed = true;
-    closeSSE();
-    document.getElementById('authOverlay').classList.add('show');
-    showToast('🔒 已锁定当前浏览器');
-  }
-
-  // ==================== 2. 全局状态与持久化偏好 ====================
-  let hubState = { hosts: [], activeHostId: '', migrations: [], shares: [], pushSubscriptions: [], apnsDevices: [], apnsConfig: null };
+  // ==================== 1. 鉴权、状态中心与实时同步引擎 (Wave 2 模块化装配) ====================
+  let syncEngine = null;
   let currentHostId = 'ALL_HOSTS';
   let currentProject = 'ALL';
   let currentTab = 'chats';
@@ -452,6 +184,100 @@ export function initHubController() {
   let activeSessionId = '';
   let activeSessionHostId = '';
   let desktopStageMode = 'chat';
+
+  const authClient = createAuthClient({
+    isDemoMode,
+    getDemoSandbox: () => demoSandbox,
+    closeSSE: () => syncEngine?.closeSSE(),
+    fetchState: opts => (syncEngine ? syncEngine.fetchState(opts) : Promise.resolve({ ok: false })),
+    connectSSE: () => syncEngine?.connectSSE(),
+    setConnectionBanner: (disconnected, msg) => syncEngine?.setConnectionBanner(disconnected, msg),
+    showToast: msg => showToast(msg),
+  });
+  const {
+    getToken,
+    authHeaders,
+    getOrCreateClientDeviceId,
+    detectClientDeviceName,
+    cancelPendingAuthWait,
+    startPendingAuthPolling,
+    verifyCandidateToken,
+    apiFetch,
+    apiFetchWithTimeout,
+    submitAuthLogin,
+    lockAndLogout,
+  } = authClient;
+
+  const sessionStore = createSessionStore({
+    isDemoMode,
+    apiFetch,
+    saveCachedSnapshot: (st, opts) => syncEngine?.saveCachedHubStateSnapshot(st, opts),
+    getCurrentHostId: () => currentHostId,
+    getActiveSessionId: () => activeSessionId,
+  });
+  let hubState = sessionStore.getHubState();
+  sessionStore.subscribe(next => {
+    hubState = next;
+  });
+  const {
+    pinnedMap,
+    seenMap,
+    seenSigMap,
+    expandedTranscriptBySession,
+    hydratedWireTranscriptBySession,
+    hydratingWireSessionIds,
+    hostHydratedSessionRevBySession,
+    runningSortAnchorBySession,
+    ensureOptimisticMsgsMap,
+    persistOptimisticMsgsMap,
+    syncSessionReadToServer,
+    syncSessionPinToServer,
+    maybeMigrateLegacyLocalPinsToServer,
+    getNormalizedSessions,
+    findSessionGlobal,
+  } = sessionStore;
+
+  syncEngine = createSyncEngine({
+    isDemoMode,
+    urlParams,
+    getToken,
+    isAuthLockConfirmed: () => authClient.isAuthLockConfirmed(),
+    setAuthLockConfirmed: val => authClient.setAuthLockConfirmed(val),
+    apiFetch,
+    getHubState: () => sessionStore.getHubState(),
+    setHubState: next => sessionStore.setHubState(next),
+    getActiveSessionId: () => activeSessionId,
+    preservePreviewUiState: next => preservePreviewUiState(next),
+    renderAccessApprovalBanner: () => renderAccessApprovalBanner(),
+    recoverInterruptedOutboxEntries: () => recoverInterruptedOutboxEntries(),
+    renderAll: () => renderAll(),
+    flushPendingDeepLink: () => flushPendingDeepLink(),
+    ensureLocalPushSubscriptionSynced: () => ensureLocalPushSubscriptionSynced(),
+    hasActiveUserInputInProgress: () => hasActiveUserInputInProgress(),
+    clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
+    onSseConnectGoalCopilotProbe: () => {
+      if (typeof goalCopilotUi !== 'undefined' && !goalCopilotUi.getPluginConfig().loaded) {
+        void goalCopilotUi.refreshConfig({ probeHealth: true });
+      }
+    },
+  });
+  const {
+    setConnectionBanner,
+    saveCachedHubStateSnapshot,
+    loadCachedHubStateSnapshot,
+    reloadWithFreshAppShell,
+    triggerAppShellUpgradeReload,
+    applyHubState,
+    fetchState,
+    scheduleFallbackStateSync,
+    scheduleSeqMismatchResync,
+    connectSSE,
+    closeSSE,
+    manualReconnectNow,
+    resumeForegroundSync,
+  } = syncEngine;
+
+  // ==================== 2. 全局 UI 状态与持久化偏好 ====================
 
   // 浮层历史栈：打开二级页面/抽屉时压入一条 history，返回键与手势都能逐层退出
   const overlayStack = [];
@@ -843,7 +669,7 @@ export function initHubController() {
   function setLangPreference(nextLang) {
     langPref = persistLangPref(nextLang);
     if (isDemoMode) {
-      hubState = createDemoHubState(langPref);
+      sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
       updateDemoBannerCopy();
     }
     lastRenderedChatKey = '';
@@ -864,17 +690,10 @@ export function initHubController() {
   }
   setTimeout(() => applyLangToDom(document.body, langPref), 0);
 
-  // 置顶与已读记录（含内容签名防刷新重复弹出未读 + 服务端跨设备已读同步）
-  let pinnedMap = {};
-  let seenMap = {};
-  let seenSigMap = {};
   let triageCtrl = null;
   let addHostPanelExpanded = false;
   let expandedHostCardIds = {};
   let liveBannerDismissed = false;
-  try { if (!isDemoMode) pinnedMap = JSON.parse(localStorage.getItem('dsh_pinned_v4') || '{}'); } catch { }
-  try { if (!isDemoMode) seenMap = JSON.parse(localStorage.getItem('dsh_seen_v4') || '{}'); } catch { }
-  try { if (!isDemoMode) seenSigMap = JSON.parse(localStorage.getItem('dsh_seen_sig_v1') || '{}'); } catch { }
 
   // ---- 阅读进度续读、待读标记与审批一键返回状态 ----
   let readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
@@ -1015,60 +834,6 @@ export function initHubController() {
     renderChatReturnBanner('');
   }
 
-  function syncSessionReadToServer(sessionId, sig, at) {
-    if (!sessionId) return;
-    const readTs = Number(at) || Date.now();
-    hubState.sessionReadState = hubState.sessionReadState || {};
-    hubState.sessionReadState[sessionId] = { unread: false, sig: String(sig || ''), at: readTs };
-    try {
-      window.dispatchEvent(new CustomEvent('dsh:session-read', { detail: { sessionId: String(sessionId), readTs } }));
-    } catch { }
-    void apiFetch('/api/sessions/read', {
-      method: 'POST',
-      body: JSON.stringify({ sessionId, sig: String(sig || ''), at: readTs }),
-    }).catch(() => { });
-  }
-
-  let legacyPinsMigratedThisSession = false;
-  function syncSessionPinToServer(sessionId, hostId, pinned) {
-    if (!sessionId) return;
-    const isPinned = Boolean(pinned);
-    const now = Date.now();
-    hubState.sessionPinState = hubState.sessionPinState || {};
-    hubState.sessionPinState[sessionId] = { pinned: isPinned, at: now, source: 'client' };
-    if (isPinned) pinnedMap[sessionId] = true;
-    else delete pinnedMap[sessionId];
-    try { if (!isDemoMode) localStorage.setItem('dsh_pinned_v4', JSON.stringify(pinnedMap)); } catch { }
-    saveCachedHubStateSnapshot(hubState, { force: true });
-    void apiFetch('/api/sessions/pin', {
-      method: 'POST',
-      body: JSON.stringify({
-        sessionId,
-        hostId: String(hostId || ''),
-        pinned: isPinned,
-        at: now,
-      }),
-    }).catch(() => { });
-  }
-
-  function maybeMigrateLegacyLocalPinsToServer() {
-    if (legacyPinsMigratedThisSession) return;
-    if (!hubState || !Array.isArray(hubState.hosts) || hubState.hosts.length === 0) return;
-    legacyPinsMigratedThisSession = true;
-    try {
-      if (localStorage.getItem('dsh_pinned_migrated_v1') === '1') return;
-      const srvPins = hubState.sessionPinState || {};
-      for (const [sid, val] of Object.entries(pinnedMap || {})) {
-        if (!val || Object.prototype.hasOwnProperty.call(srvPins, sid)) continue;
-        const ownerHost = (hubState.hosts || []).find(h =>
-          Array.isArray(h?.bridgeState?.tasks) && h.bridgeState.tasks.some(t => t && t.id === sid)
-        );
-        syncSessionPinToServer(sid, ownerHost?.hostId || '', true);
-      }
-      localStorage.setItem('dsh_pinned_migrated_v1', '1');
-    } catch { }
-  }
-
   function dismissLiveBanner() {
     liveBannerDismissed = true;
     renderSessionList();
@@ -1142,558 +907,7 @@ export function initHubController() {
     window.__toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
   }
 
-  // ==================== 3. 数据聚合与扁平化 ====================
-  const expandedTranscriptBySession = new Map();
-  const hydratedWireTranscriptBySession = new Map();
-  const hydratingWireSessionIds = new Set();
-  const hostHydratedSessionRevBySession = new Map();
-  const OPT_MSGS_STORAGE_KEY = 'dsh_optimistic_msgs_v1';
-
-  function ensureOptimisticMsgsMap() {
-    if (!window.__dshOptimisticMsgs) {
-      try {
-        const raw = sessionStorage.getItem(OPT_MSGS_STORAGE_KEY);
-        window.__dshOptimisticMsgs = raw ? JSON.parse(raw) || {} : {};
-      } catch {
-        window.__dshOptimisticMsgs = {};
-      }
-    }
-    return window.__dshOptimisticMsgs;
-  }
-
-  function persistOptimisticMsgsMap() {
-    try {
-      sessionStorage.setItem(OPT_MSGS_STORAGE_KEY, JSON.stringify(window.__dshOptimisticMsgs || {}));
-    } catch { }
-  }
-
-  function matchesOptimisticUserText(msgText, opt) {
-    const m = String(msgText || '').trim();
-    if (!m) return false;
-    const full = String((typeof opt === 'object' ? opt?.text : opt) || '').trim();
-    const raw = String((typeof opt === 'object' ? (opt?.rawText || opt?.text) : opt) || '').trim();
-    return Boolean((full && m === full) || (raw && (m === raw || m.startsWith(`${raw}\n`))));
-  }
-
-  function hasOptimisticSyncedToWire(wireTranscript, serverTotalCount, opt) {
-    if (!Array.isArray(wireTranscript) || wireTranscript.length === 0) return false;
-    let sameCount = 0;
-    let lastMatchIdx = -1;
-    for (let i = 0; i < wireTranscript.length; i += 1) {
-      const m = wireTranscript[i];
-      if (m && m.role === 'user' && matchesOptimisticUserText(m.text, opt)) {
-        sameCount += 1;
-        lastMatchIdx = i;
-      }
-    }
-    if (lastMatchIdx < 0) return false;
-    const baseSame = typeof opt?.baselineSameUserCount === 'number' ? opt.baselineSameUserCount : 0;
-    const baseTotal = typeof opt?.baselineTotalCount === 'number' ? opt.baselineTotalCount : 0;
-    if (baseSame === 0) return true;
-    if (sameCount > baseSame) return true;
-    if (serverTotalCount > baseTotal && lastMatchIdx >= Math.max(0, wireTranscript.length - 3)) return true;
-    return false;
-  }
-
-  // Freeze each actively running session's sort timestamp to its latest user prompt (or first-seen running timestamp)
-  // so concurrent running sessions don't leapfrog each other every few seconds as tool steps advance `updatedAt`.
-  const runningSortAnchorBySession = new Map();
-
-  function getNormalizedSessions() {
-    const list = [];
-    const optMap = ensureOptimisticMsgsMap();
-    let optMapDirty = false;
-    const isPageVisibleNow = typeof document === 'undefined' || document.visibilityState !== 'hidden';
-    const isChatOpenNow = isPageVisibleNow && (
-      document.getElementById('chatFullscreen')?.classList.contains('open')
-      || document.body.classList.contains('DesktopSplitMode')
-    );
-
-    for (const h of hubState.hosts || []) {
-      if (currentHostId && currentHostId !== 'ALL_HOSTS' && h.hostId !== currentHostId) continue;
-      const tasks = h.bridgeState?.tasks || [];
-      const localSettling = window.__dshSettlingApprovals || {};
-      const approvals = (h.bridgeState?.approvals || []).map(a => {
-        if (a?.code && localSettling[a.code] && Date.now() - localSettling[a.code].at < 45000 && !a.lastError) {
-          return { ...a, settling: true, settlingDecision: localSettling[a.code].decision };
-        }
-        return a;
-      });
-      for (const t of tasks) {
-        if (t?.isSubagent || t?.origin === 'subagent' || t?.parentConversationId) {
-          continue;
-        }
-        if (
-          String(t?.harness || '') === 'antigravity-ide' &&
-          Array.isArray(t?.transcript) &&
-          t.transcript.length > 0 &&
-          !t.transcript.some(m => m?.role === 'user')
-        ) {
-          continue;
-        }
-        if (
-          /^workbuddy:\d+$/.test(String(t?.id || '').trim()) &&
-          (!Array.isArray(t?.transcript) || t.transcript.length === 0) &&
-          !(Number(t?.messageCount) > 0) &&
-          t?.status !== 'running' &&
-          t?.status !== 'approval' &&
-          !t?.pendingApproval
-        ) {
-          continue;
-        }
-        const ts = t.updatedAt || t.lastActivity || 0;
-        const pendingApp = approvals.find(a => a.agentId === t.id);
-        const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
-        const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
-        let wireTranscript = rawWireTranscript;
-        const isTaskRunningOrApproval = t.status === 'running' || t.status === 'approval';
-        if (shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, t)) {
-          const sameHydratedRev =
-            !t.sessionRev ||
-            !hydratedWire.sessionRev ||
-            hydratedWire.sessionRev === t.sessionRev;
-          wireTranscript = mergeRicherTranscript(hydratedWire.transcript, rawWireTranscript, {
-            sameRev: sameHydratedRev,
-            isRunning: isTaskRunningOrApproval,
-          });
-        }
-        const serverWireTotalCount = Math.max(
-          Number(t.totalTranscriptCount) || 0,
-          Number(t.messageCount) || 0,
-          wireTranscript.length
-        );
-        const expandedEntry = expandedTranscriptBySession.get(t.id);
-        let baseTranscript = [...wireTranscript];
-        if (
-          expandedEntry &&
-          Array.isArray(expandedEntry.transcript) &&
-          (
-            expandedEntry.transcript.length > wireTranscript.length ||
-            (
-              expandedEntry.transcript.length === wireTranscript.length &&
-              getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript)
-            )
-          )
-        ) {
-          baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
-            sameRev: false,
-            isRunning: isTaskRunningOrApproval,
-          });
-        }
-        const pendingPromptCmds = (h.pendingCommands || []).filter(
-          c => c && c.agentId === t.id && (c.type === 'prompt' || c.type === 'steer')
-        );
-        const inflightPromptCmds = (h.inflightCommands || []).filter(
-          c => c && c.agentId === t.id && (c.type === 'prompt' || c.type === 'steer')
-        );
-        const isHostOnlineNow = isHostLiveOnline(h);
-        const queuedCmds = pendingPromptCmds.filter(c => c.queued || !isHostOnlineNow);
-        const dispatchingCmds = pendingPromptCmds.filter(c => !c.queued && isHostOnlineNow);
-        const expiredCmds = (h.recentResults || []).filter(
-          r => r && r.expired && (r.type === 'prompt' || r.type === 'steer') && r.agentId === t.id && r.text
-        );
-        const cancelledOrFailedIds = new Set(
-          (h.recentResults || [])
-            .filter(r => r && r.id && (r.cancelled || r.ok === false))
-            .map(r => r.id)
-        );
-        const optimisticList = optMap[t.id] || [];
-        const nowMs = Date.now();
-        const serverConcludedAt = t.status === 'idle' && !t.isMidTurn
-          ? Math.max(Number(t.lastConclusionAt) || 0, t.turnState === 'conclusion' ? (Number(t.updatedAt) || 0) : 0)
-          : 0;
-        const remainingOpt = [];
-        const renderedOptItems = [];
-        for (const opt of optimisticList) {
-          if (!opt || nowMs - opt.time >= 180000) {
-            optMapDirty = true;
-            continue;
-          }
-          const concludedSinceOpt = Boolean(
-            t.status === 'idle' &&
-            !t.isMidTurn &&
-            ((serverConcludedAt > 0 && serverConcludedAt > (opt.time || 0)) ||
-              (typeof opt.baselineTotalCount === 'number' && serverWireTotalCount >= opt.baselineTotalCount + 2))
-          );
-          if (
-            concludedSinceOpt ||
-            (opt.cmdId && cancelledOrFailedIds.has(opt.cmdId)) ||
-            hasOptimisticSyncedToWire(wireTranscript, serverWireTotalCount, opt) ||
-            expiredCmds.some(ec => (opt.cmdId && ec.id === opt.cmdId) || matchesOptimisticUserText(ec.text, opt))
-          ) {
-            // 仅当服务端真实对话流已落盘同步，或指令被取消/超时失败时，才从乐观缓存移除；
-            // 绝不在进入 pendingCommands 时提前清除，彻底消除「Host 拉走指令 ~ 落盘心跳返回」空窗期消息消失再重现！
-            optMapDirty = true;
-            continue;
-          }
-          remainingOpt.push(opt);
-          if (queuedCmds.some(qc => (opt.cmdId && qc.id === opt.cmdId) || matchesOptimisticUserText(qc.text, opt))) {
-            continue;
-          }
-          renderedOptItems.push(opt);
-          baseTranscript.push({ role: 'user', text: opt.text, time: opt.time, optId: opt.id });
-        }
-        for (const dc of [...dispatchingCmds, ...inflightPromptCmds]) {
-          const alreadyRendered = renderedOptItems.some(
-            opt => (opt.cmdId && dc.id && opt.cmdId === dc.id) || matchesOptimisticUserText(dc.text, opt)
-          );
-          const alreadySynced = hasOptimisticSyncedToWire(wireTranscript, serverWireTotalCount, {
-            text: dc.text,
-            rawText: dc.text,
-            baselineSameUserCount: typeof dc.baselineSameCount === 'number' ? dc.baselineSameCount : 0,
-            baselineTotalCount: typeof dc.baselineTotalCount === 'number' ? dc.baselineTotalCount : 0,
-          });
-          if (!alreadyRendered && !alreadySynced) {
-            renderedOptItems.push({ cmdId: dc.id || '', text: dc.text, rawText: dc.text });
-            baseTranscript.push({
-              role: 'user',
-              text: dc.text,
-              time: dc.createdAt || nowMs,
-            });
-          }
-        }
-        for (const ec of expiredCmds) {
-          if (nowMs - (ec.at || 0) <= 30 * 60 * 1000) {
-            baseTranscript.push({
-              role: 'user',
-              text: ec.text,
-              time: ec.createdAt || ec.at || nowMs,
-              expiredCmdId: ec.id,
-              expiredError: ec.error || '电脑超过 10 分钟未上线，该指令已超时未执行',
-            });
-          }
-        }
-        for (const qc of queuedCmds) {
-          baseTranscript.push({
-            role: 'user',
-            text: qc.text,
-            time: qc.createdAt || nowMs,
-            queuedCmdId: qc.id,
-            expiresAt: qc.expiresAt || 0,
-          });
-        }
-        if (optMap[t.id]) {
-          if (remainingOpt.length > 0) {
-            optMap[t.id] = remainingOpt;
-          } else {
-            delete optMap[t.id];
-            optMapDirty = true;
-          }
-        }
-        const transcript = baseTranscript;
-        const lastMsg = transcript.length > 0 ? transcript[transcript.length - 1] : null;
-        const project = t.project || (t.cwd ? t.cwd.split('/').filter(Boolean).pop() : '默认工作区') || '默认工作区';
-        const activeInflightCmds = inflightPromptCmds.filter(ic => {
-          if (t.status === 'idle' && !t.isMidTurn) {
-            if (serverConcludedAt > 0 && serverConcludedAt > (ic.createdAt || 0)) return false;
-            if (typeof ic.baselineTotalCount === 'number' && serverWireTotalCount >= ic.baselineTotalCount + 2) return false;
-          }
-          return true;
-        });
-        const hasActiveInflight = isHostOnlineNow && (dispatchingCmds.length > 0 || activeInflightCmds.length > 0 || renderedOptItems.length > 0);
-        const status = pendingApp
-          ? 'approval'
-          : (t.status === 'running' || hasActiveInflight ? 'running' : (t.status || 'idle'));
-        const queuedCount = queuedCmds.length;
-        const rawIdStr = String(t.id || '');
-        const harness = t.harness || (
-          rawIdStr.startsWith('agy-ide:') ? 'antigravity-ide' :
-            rawIdStr.startsWith('codex:') ? 'codex' :
-              rawIdStr.startsWith('workbuddy:') ? 'workbuddy' :
-                rawIdStr.startsWith('doubao:') ? 'doubao' :
-                  rawIdStr.startsWith('claude:') ? 'claude' : 'dsh'
-        );
-        const harnessLabel = t.harnessLabel || (
-          harness === 'antigravity-ide' ? 'Antigravity IDE' :
-            harness === 'codex' ? 'Codex' :
-              harness === 'workbuddy' ? 'WorkBuddy' :
-                harness === 'doubao' ? '豆包电脑版' :
-                  harness === 'claude' ? 'Claude Code' : 'DeepSeek Harness'
-        );
-
-        const isStalledMidTurn = Boolean(status === 'idle' && (t.isMidTurn || lastMsg?.isToolStepOnly));
-        let lastConclusionAt = Number(t.lastConclusionAt) || 0;
-        if (!lastConclusionAt && status === 'idle' && !isStalledMidTurn && lastMsg?.role === 'assistant' && Boolean(lastMsg?.text)) {
-          lastConclusionAt = ts;
-        }
-        const lastInterruptedAt = Number(t.lastInterruptedAt) || 0;
-        const turnState = status === 'approval'
-          ? 'approval'
-          : status === 'running'
-            ? 'running'
-            : t.turnState === 'interrupted'
-              ? 'interrupted'
-              : (t.turnState === 'conclusion' || lastConclusionAt > 0)
-                ? 'conclusion'
-                : 'idle';
-
-        const latestMsgText = String(lastMsg?.text || '').trim();
-        const rawPreview = status === 'running'
-          ? (t.runningSummary || latestMsgText || t.lastOutput || '正在思考与执行任务...')
-          : status === 'approval'
-            ? (pendingApp?.promptTitle || pendingApp?.reason || latestMsgText || t.lastOutput || '等待你批准工具执行')
-            : (latestMsgText || t.lastOutput || t.cwd || '点击查看对话详情');
-
-        const changedFiles = Array.isArray(t.changedFiles)
-          ? t.changedFiles
-          : (Array.isArray(pendingApp?.changedFiles) ? pendingApp.changedFiles : []);
-        const artifacts = Array.isArray(t.artifacts)
-          ? t.artifacts
-          : (Array.isArray(pendingApp?.artifacts) ? pendingApp.artifacts : []);
-
-        const totalTranscriptCount = Math.max(
-          Number(t.totalTranscriptCount) || 0,
-          Number(t.messageCount) || 0,
-          transcript.length
-        );
-        const omittedTranscriptCount = expandedEntry
-          ? 0
-          : Math.max(0, Number(t.omittedTranscriptCount) || (totalTranscriptCount - wireTranscript.length));
-
-        const cleanPrev = cleanPreviewText(String(rawPreview || '').slice(0, 360)) || '点击查看对话详情';
-        const msgCountVal = totalTranscriptCount || transcript.length || 0;
-        const conclusionSig = `${turnState}:${msgCountVal}:${cleanPrev.slice(0, 80)}`;
-
-        let lastUserInputAt = Number(t.lastUserInputAt) || 0;
-        if (!lastUserInputAt && Array.isArray(transcript) && transcript.length > 0) {
-          for (let i = transcript.length - 1; i >= 0; i -= 1) {
-            const m = transcript[i];
-            if (m && m.role === 'user' && Number(m.time) > 0) {
-              lastUserInputAt = Number(m.time);
-              break;
-            }
-          }
-        }
-        let sortTime = 0;
-        if (status === 'running' || queuedCount > 0) {
-          if (lastUserInputAt > 0) {
-            sortTime = lastUserInputAt;
-            runningSortAnchorBySession.set(t.id, lastUserInputAt);
-          } else if (runningSortAnchorBySession.has(t.id)) {
-            sortTime = runningSortAnchorBySession.get(t.id);
-          } else {
-            sortTime = ts;
-            runningSortAnchorBySession.set(t.id, ts);
-          }
-        } else {
-          runningSortAnchorBySession.delete(t.id);
-        }
-
-        list.push({
-          id: t.id,
-          hostId: h.hostId,
-          hostName: h.hostName || h.hostId,
-          hostOnline: isHostOnlineNow,
-          hostLastSeen: Number(h.lastSeen) || 0,
-          harness,
-          harnessLabel,
-          controlMode: t.controlMode || 'managed',
-          capabilities: t.capabilities || null,
-          stateMeta: t.stateMeta || null,
-          sessionRev: t.sessionRev || '',
-          title: t.title || '未命名会话',
-          project,
-          cwd: t.cwd || '',
-          status,
-          turnState,
-          lastConclusionAt,
-          lastInterruptedAt,
-          lastUserInputAt,
-          sortTime,
-          conclusionSig,
-          approvalObj: pendingApp || null,
-          changedFiles,
-          artifacts,
-          queuedCount,
-          msgCount: msgCountVal,
-          totalTranscriptCount,
-          omittedTranscriptCount,
-          hasMoreTranscript: Boolean(omittedTranscriptCount > 0 || (t.hasMoreTranscript && !expandedEntry)),
-          updatedAt: ts,
-          timeLabel: formatTime(ts),
-          pinned: (hubState.sessionPinState && Object.prototype.hasOwnProperty.call(hubState.sessionPinState, t.id))
-            ? Boolean(hubState.sessionPinState[t.id]?.pinned)
-            : (typeof t.pinned === 'boolean' ? t.pinned : Boolean(pinnedMap[t.id])),
-          unread: false,
-          hasUnreadConclusion: false,
-          isUnreadInterrupted: false,
-          isRecentActive: false,
-          lastRole: lastMsg?.role || 'assistant',
-          lastIsToolStepOnly: Boolean(lastMsg?.isToolStepOnly),
-          isStalledMidTurn,
-          lastPreview: cleanPrev,
-          rawLastPreview: rawPreview,
-          runningSummary: String(t.runningSummary || ''),
-          activeSubagents: Array.isArray(t.activeSubagents) ? t.activeSubagents : [],
-          transcript,
-          _wireTranscript: wireTranscript,
-          _wireTotalCount: serverWireTotalCount,
-          _wireTruncated: Boolean(
-            !expandedEntry &&
-            !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) &&
-            (
-              (t.wireTruncated && wireTranscript === rawWireTranscript) ||
-              isLikelyTruncatedReplyText(wireTranscript)
-            )
-          ),
-        });
-      }
-    }
-    if (optMapDirty) {
-      persistOptimisticMsgsMap();
-    }
-
-    maybeMigrateLegacyLocalPinsToServer();
-    const sortedByTime = [...list].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
-    // 仅针对「真正完结给出最终结论」或「异常断流中断」计算统一的未读态（🔵 已出结论）
-    // 同时结合本地 localStorage 与服务端 sessionReadState + 结论内容签名，确保点击已读后刷新绝不重复变回未读
-    let seenDirty = false;
-    const serverReadMap = hubState.sessionReadState || {};
-    sortedByTime.forEach((s) => {
-      const srvRead = serverReadMap[s.id];
-      const srvSigStr = String(srvRead?.sig || '');
-      const isLegacyNonConclusionSrvRead = /^(?:running|approval):/.test(srvSigStr);
-      if (srvRead && !srvRead.unread && !isLegacyNonConclusionSrvRead) {
-        if (srvRead.at && (!seenMap[s.id] || srvRead.at > seenMap[s.id])) {
-          seenMap[s.id] = srvRead.at;
-          seenDirty = true;
-        }
-        if (srvSigStr && seenSigMap[s.id] !== srvSigStr && (!seenMap[s.id] || srvRead.at >= seenMap[s.id])) {
-          seenSigMap[s.id] = srvSigStr;
-          seenDirty = true;
-        }
-      }
-
-      if (s.status === 'running' || s.status === 'approval') {
-        if (!seenMap[s.id]) {
-          seenMap[s.id] = s.lastConclusionAt || 1;
-          seenDirty = true;
-        }
-        s.hasUnreadConclusion = false;
-        s.isUnreadInterrupted = false;
-        s.unread = false;
-        return;
-      }
-
-      const effectiveConclusionAt = Math.max(
-        Number(s.lastConclusionAt) || 0,
-        s.turnState === 'conclusion' ? (Number(s.updatedAt) || 0) : 0
-      );
-
-      if (s.id === activeSessionId && isChatOpenNow) {
-        const maxTs = Math.max(seenMap[s.id] || 0, s.updatedAt || 0, effectiveConclusionAt);
-        if (seenMap[s.id] !== maxTs || (s.turnState === 'conclusion' && seenSigMap[s.id] !== s.conclusionSig)) {
-          seenMap[s.id] = maxTs;
-          if (s.turnState === 'conclusion') {
-            seenSigMap[s.id] = s.conclusionSig;
-            if (!srvRead || srvRead.unread || srvRead.sig !== s.conclusionSig) {
-              syncSessionReadToServer(s.id, s.conclusionSig, maxTs);
-            }
-          }
-          seenDirty = true;
-        }
-      }
-
-      // 首次加载时：除服务端明确标记为新完结未读 (srvRead.unread === true) 的会话外，旧历史完结会话自动归入已读基线
-      if (!seenMap[s.id]) {
-        if (srvRead?.unread && s.turnState === 'conclusion' && s.id !== activeSessionId) {
-          seenMap[s.id] = Math.max(1, (effectiveConclusionAt || s.updatedAt || 2) - 1000);
-        } else {
-          seenMap[s.id] = Math.max(s.updatedAt || 0, effectiveConclusionAt, Date.now());
-          if (s.turnState === 'conclusion') {
-            seenSigMap[s.id] = s.conclusionSig;
-          }
-        }
-        seenDirty = true;
-      }
-
-      const seenAt = Number(seenMap[s.id]) || 0;
-      const seenSig = String(seenSigMap[s.id] || '');
-      const isCurrentOpen = s.id === activeSessionId && isChatOpenNow;
-      const serverSaysUnread = Boolean(srvRead?.unread && s.conclusionSig !== seenSig);
-      s.hasUnreadConclusion = !isCurrentOpen
-        && s.turnState === 'conclusion'
-        && s.conclusionSig !== seenSig
-        && (serverSaysUnread || (effectiveConclusionAt > 0 && effectiveConclusionAt > seenAt));
-      s.isUnreadInterrupted = !isCurrentOpen
-        && s.turnState === 'interrupted'
-        && (s.lastInterruptedAt || s.updatedAt) > seenAt;
-      s.unread = s.hasUnreadConclusion || s.isUnreadInterrupted;
-    });
-
-    if (seenDirty && !isDemoMode) {
-      try {
-        localStorage.setItem('dsh_seen_v4', JSON.stringify(seenMap));
-        localStorage.setItem('dsh_seen_sig_v1', JSON.stringify(seenSigMap));
-      } catch { }
-    }
-
-    // 优先级排序：1. 置顶(📌 固定最顶部，组内仍按紧急度排) → 2. 待授权(黄) → 3. 已出结论/中断未读(蓝/橙) → 4. 运行中(绿) → 5. 最新时间
-    return sortNormalizedSessions(list);
-  }
-
-  function findSessionGlobal(sessionId) {
-    const prevHost = currentHostId;
-    currentHostId = 'ALL_HOSTS';
-    const all = getNormalizedSessions();
-    currentHostId = prevHost;
-    const found = all.find(s => s.id === sessionId);
-    if (!found) return null;
-    const host = (hubState.hosts || []).find(h => h.hostId === found.hostId);
-    return { session: found, host };
-  }
-
-  function formatHostTelemetry(host) {
-    const sys = host?.bridgeState?.systemTelemetry || host?.systemTelemetry || null;
-    const power = sys?.power || null;
-    const net = sys?.network || null;
-    const isOnline = Boolean(host && host.online !== false && host.activelyConnected !== false);
-    const powerIcon = power?.icon || (power?.hasBattery ? '🔋' : '🔌');
-    const powerShort = power?.shortLabel || (power?.hasBattery && power?.percent != null ? `${power.percent}%` : (power ? '电源直供' : '供电正常'));
-    const powerDetail = power?.label || (power ? powerShort : '供电正常');
-    const netIcon = net?.icon || '📶';
-    const rttStr = net?.rttMs ? `${net.rttMs}ms` : '';
-    const netShort = net?.shortLabel || `${net?.kindLabel || '网络'}${rttStr ? ` ${rttStr}` : ''}`;
-    const netDetail = net?.label || `${net?.kindLabel || '在线'}${net?.localIp ? ` (${net.localIp})` : ''}${rttStr ? ` · ${rttStr}` : ''}`;
-    const lowBattery = Boolean(power?.lowBattery);
-    const slowNet = Boolean(net?.rttMs && net.rttMs > 600);
-    return {
-      hasTelemetry: Boolean(sys),
-      isOnline,
-      lowBattery,
-      slowNet,
-      powerIcon,
-      powerShort,
-      powerDetail,
-      netIcon,
-      netShort,
-      netDetail,
-      compactBadge: `${powerIcon} ${powerShort} · ${netIcon} ${netShort}`,
-      fullLine: `${powerIcon} ${powerDetail} · ${netIcon} ${netDetail}`,
-    };
-  }
-
-  function getHostProjects(host) {
-    if (!host) return [];
-    const map = new Map();
-    for (const w of host.bridgeState?.workspaces || []) {
-      if (w.cwd) {
-        const name = w.name || w.cwd.split('/').filter(Boolean).pop() || w.cwd;
-        map.set(name, w.cwd);
-      }
-    }
-    for (const t of host.bridgeState?.tasks || []) {
-      if (t.cwd) {
-        const name = t.project || t.cwd.split('/').filter(Boolean).pop() || t.cwd;
-        if (!map.has(name)) map.set(name, t.cwd);
-      }
-    }
-    if (map.size === 0) {
-      map.set('默认工作区', '');
-    }
-    return [...map.entries()].map(([name, cwd]) => ({ name, cwd }));
-  }
+  // ==================== 3. 数据聚合与扁平化 (已抽离至 state/session-store.js) ====================
 
   // ==================== 4. 界面主渲染流程 ====================
   function renderAll() {
@@ -1708,7 +922,7 @@ export function initHubController() {
     const currentHostObj = hosts.find(h => h.hostId === currentHostId);
 
     const dotEl = document.getElementById('topHostDot');
-    const isInitialSyncPending = Boolean(getToken()) && !authLockConfirmed && !hasLoadedInitialState && hosts.length === 0;
+    const isInitialSyncPending = Boolean(getToken()) && !authClient.isAuthLockConfirmed() && !syncEngine.hasLoadedInitialState() && hosts.length === 0;
     if (isInitialSyncPending) {
       dotEl.className = 'status-dot';
       document.getElementById('topHostName').textContent = '正在同步设备…';
@@ -1928,7 +1142,7 @@ export function initHubController() {
         return `${s.id}:${s.harness}:${s.hostOnline !== false ? 1 : 0}:${s.status}:${s.approvalObj?.kind || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${s.queuedCount || 0}:${s.hasUnreadConclusion ? 1 : 0}:${s.isUnreadInterrupted ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.pinned ? 1 : 0}:${bm ? `${bm.mode}:${bm.percent}` : ''}:${s.id === activeSessionId ? 1 : 0}:${s.title}:${s.project}:${s.lastRole}:${s.lastPreview}:${s.timeLabel}`;
       })
       .join('|');
-    const isInitialSyncPending = Boolean(getToken()) && !authLockConfirmed && !hasLoadedInitialState && (hubState.hosts || []).length === 0;
+    const isInitialSyncPending = Boolean(getToken()) && !authClient.isAuthLockConfirmed() && !syncEngine.hasLoadedInitialState() && (hubState.hosts || []).length === 0;
     const enrollSig = `${hubState.enrollment?.code || ''}:${hubState.enrollment?.joinedCount || 0}:${isInitialSyncPending ? 'sync' : 'ready'}`;
     const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}#${rowsSig}`;
     if (listKey === lastRenderedListKey && viewport.querySelector('.session-list')) return;
@@ -3047,7 +2261,7 @@ export function initHubController() {
     if (
       (s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) &&
       !expandedTranscriptBySession.has(s.id) &&
-      !(hasLoadedFullState && (s.status === 'running' || s.status === 'approval'))
+      !(syncEngine.hasLoadedFullState() && (s.status === 'running' || s.status === 'approval'))
     ) {
       void hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || '');
     }
@@ -4212,27 +3426,6 @@ export function initHubController() {
   }
 
   // ==================== 6. 发送指令 / 实时插话 / 停止 / 审批 ====================
-  async function apiFetchWithTimeout(path, options = {}, timeoutMs = 10000) {
-    const canAbort = typeof AbortController === 'function';
-    const ctrl = canAbort ? new AbortController() : null;
-    const timer = ctrl
-      ? setTimeout(() => {
-        try {
-          ctrl.abort();
-        } catch { }
-      }, timeoutMs)
-      : null;
-    try {
-      return await apiFetch(path, {
-        cache: 'no-store',
-        ...options,
-        ...(ctrl ? { signal: ctrl.signal } : {}),
-      });
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
   let inFlightCommandCount = 0;
   let imagePickerActiveUntil = 0;
   const INFLIGHT_OUTBOX_KEY = 'dsh_inflight_outbox_v1';
@@ -4774,7 +3967,7 @@ export function initHubController() {
       stopVoiceInput();
     } else if (document.visibilityState === 'visible') {
       fetchState();
-      if (!sseConnected || Date.now() - lastSseEventAt > 15000) {
+      if (!syncEngine.isSseConnected() || Date.now() - syncEngine.getLastSseEventAt() > 15000) {
         connectSSE();
       }
     }
@@ -11550,7 +10743,7 @@ export function initHubController() {
         try {
           navigator.serviceWorker?.getRegistration?.().then(r => r?.update?.()).catch(() => { });
         } catch { }
-        if (!sseConnected) connectSSE();
+        if (!syncEngine.isSseConnected()) connectSSE();
         void fetchState({ silent: true, forceFresh: true }).finally(() => {
           label.textContent = en ? '✅ Synced' : '✅ 已同步最新状态';
           setTimeout(collapseSlot, 360);
@@ -11746,34 +10939,17 @@ export function initHubController() {
             pendingDeepLinkHostId = String(hostId || '').trim();
             pendingDeepLinkTaskId = String(agentId || '').trim();
           }
-          const needSse = !sseConnected || Date.now() - lastSseEventAt > 4000;
-          if (needSse) closeSSE();
-          void fetchState({ silent: true, forceFresh: true }).finally(() => {
-            if (agentId && activeSessionId !== agentId) {
-              tryOpenDeepLinkTarget({ hostId, agentId });
-            }
-            if (needSse || !sseConnected) connectSSE();
+          syncEngine.handlePushNotificationSync({
+            onAfterFetch: () => {
+              if (agentId && activeSessionId !== agentId) {
+                tryOpenDeepLinkTarget({ hostId, agentId });
+              }
+            },
           });
         } else if (msg && msg.type === 'PUSH_RECEIVED') {
-          const needSse = !sseConnected || Date.now() - lastSseEventAt > 4000;
-          if (needSse) closeSSE();
-          if (!stateFetchInFlight) {
-            void fetchState({ silent: true, forceFresh: true }).finally(() => {
-              if (needSse || !sseConnected) connectSSE();
-            });
-          } else {
-            inFlightNeedsFollowup = true;
-            if (needSse) {
-              void inFlightStatePromise?.finally(() => {
-                if (!sseConnected) connectSSE();
-              });
-            }
-          }
+          syncEngine.handlePushNotificationSync({ coalesceIfInFlight: true });
         } else if (msg && msg.type === 'DSH_SW_UPDATED') {
-          const nextBuild = String(msg.uiBuild || '').trim();
-          if (nextBuild && nextBuild !== 'dev' && initialUiBuild && nextBuild !== initialUiBuild) {
-            triggerAppShellUpgradeReload(nextBuild);
-          }
+          syncEngine.handleSwUpdated(msg.uiBuild);
         }
       });
       // Proactively register App-Shell Service Worker after boot so subsequent opens (even right
@@ -11792,58 +10968,6 @@ export function initHubController() {
       }
     } catch { }
   }
-
-  function setConnectionBanner(disconnected, message = '') {
-    const banner = document.getElementById('connectionStatusBanner');
-    if (!banner) return;
-    if (disconnected) {
-      banner.textContent = message || '⚠️ 网络连接中断，正在自动重连… 点此立即重试';
-      banner.style.display = 'flex';
-    } else {
-      banner.style.display = 'none';
-    }
-  }
-
-  function detectLoadedBundleBuild() {
-    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return '';
-    try {
-      const scripts = document.querySelectorAll('script[src]');
-      for (const sc of scripts) {
-        const src = sc.getAttribute('src') || '';
-        const m = /\/assets\/index-([A-Za-z0-9_-]+)\.js/.exec(src);
-        if (m && m[1]) return m[1];
-      }
-    } catch { }
-    return '';
-  }
-
-  let initialUiBuild = detectLoadedBundleBuild();
-  const bootedFromHashedBundle = Boolean(initialUiBuild);
-  let lastSavedStateCacheAt = 0;
-
-  function saveCachedHubStateSnapshot(state, { force = false } = {}) {
-    if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
-    const now = Date.now();
-    if (!force && now - lastSavedStateCacheAt < 5000) return;
-    lastSavedStateCacheAt = now;
-    try {
-      const payload = buildCachedHubStateSnapshot(state, now);
-      localStorage.setItem('dsh_hub_state_cache_v1', JSON.stringify(payload));
-    } catch { }
-  }
-
-  function loadCachedHubStateSnapshot() {
-    if (isDemoMode) return null;
-    try {
-      const raw = localStorage.getItem('dsh_hub_state_cache_v1');
-      if (!raw) return null;
-      return restoreCachedHubStateSnapshot(JSON.parse(raw), Date.now());
-    } catch { }
-    return null;
-  }
-
-  let pendingBackgroundUiReload = false;
-  let pendingTargetUiBuild = '';
 
   function hasActiveUserInputInProgress() {
     if (typeof document === 'undefined') return false;
@@ -11865,7 +10989,7 @@ export function initHubController() {
   }
 
   function recoverInterruptedOutboxEntries() {
-    if (!hasLoadedInitialState) return;
+    if (!syncEngine.hasLoadedInitialState()) return;
     let raw = null;
     try {
       raw = sessionStorage.getItem(INFLIGHT_OUTBOX_KEY);
@@ -11947,492 +11071,7 @@ export function initHubController() {
     }
   }
 
-  function reloadWithFreshAppShell(targetBuild = '') {
-    if (typeof window === 'undefined' || !window.location) return;
-    if (targetBuild) {
-      try {
-        if (sessionStorage.getItem('dsh_reloaded_ui_build') === targetBuild) return;
-        sessionStorage.setItem('dsh_reloaded_ui_build', targetBuild);
-      } catch { }
-    }
-    saveCachedHubStateSnapshot(hubState, { force: true });
-    closeSSE();
-    try {
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set('_r', String(Date.now()));
-      window.location.replace(nextUrl.toString());
-      return;
-    } catch { }
-    if (typeof window.location.reload === 'function') {
-      window.location.reload();
-    }
-  }
-
-  function triggerAppShellUpgradeReload(nextBuild) {
-    if (!nextBuild || nextBuild === 'dev') return;
-    pendingTargetUiBuild = nextBuild;
-    const walkBusy = typeof window !== 'undefined' && Boolean(window.__dshWalkModeOpen || window.__dshWalkKeepAliveActive);
-    if (!hasActiveUserInputInProgress() && !walkBusy) {
-      reloadWithFreshAppShell(nextBuild);
-      return;
-    }
-    pendingBackgroundUiReload = true;
-  }
-
-  function applyHubState(nextState, { skipCache = false } = {}) {
-    const incomingBuild = String(nextState?.build?.uiBuild || '').trim();
-    if (incomingBuild && incomingBuild !== 'dev') {
-      if (!initialUiBuild) {
-        initialUiBuild = incomingBuild;
-      } else if (initialUiBuild !== incomingBuild) {
-        const staleBootMismatch = bootedFromHashedBundle;
-        initialUiBuild = incomingBuild;
-        const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-        const walkKeepAlive = typeof window !== 'undefined' && Boolean(window.__dshWalkKeepAliveActive || window.__dshWalkModeOpen);
-        if ((staleBootMismatch || isHidden) && !hasActiveUserInputInProgress() && !walkKeepAlive) {
-          reloadWithFreshAppShell(incomingBuild);
-          return;
-        }
-        pendingTargetUiBuild = incomingBuild;
-        pendingBackgroundUiReload = true;
-      }
-    }
-    preservePreviewUiState(nextState);
-    hubState = nextState;
-    if (!isDemoMode && reconcileLocalPinnedMapFromState(pinnedMap, nextState)) {
-      try { localStorage.setItem('dsh_pinned_v4', JSON.stringify(pinnedMap)); } catch { }
-    }
-    renderAccessApprovalBanner();
-    try {
-      window.__dshLastHubState = nextState;
-      window.__dshActiveSessionId = activeSessionId;
-      window.dispatchEvent(new CustomEvent('dsh:hub-state', { detail: nextState }));
-    } catch { }
-    if (!skipCache) {
-      saveCachedHubStateSnapshot(nextState);
-    }
-  }
-  let hasLoadedInitialState = false;
-  let hasLoadedFullState = false;
-  let fullStateUpgradeQueued = false;
-  let stateFetchInFlight = false;
-  let inFlightStatePromise = null;
-  let inFlightStateToken = '';
-  let inFlightNeedsFollowup = false;
-  let lastStateFetchAt = 0;
-  let stateFetchSeq = 0;
-  let consecutiveStateFetchFailures = 0;
-  let sseSource = null;
-  let sseConnected = false;
-  let sseUsingLite = false;
-  let sseReconnectTimer = null;
-  let sseErrorCount = 0;
-  let lastSseConnectAttemptAt = 0;
-  let lastSeqMismatchResyncAt = 0;
-  let seqMismatchResyncTimer = null;
-  let lastSseEventAt = 0;
-  let lastSseStateAt = 0;
-  let sseRotatingUntil = 0;
-
-  async function fetchStateOnceWithTimeout(timeoutMs = 30000) {
-    if (!hasLoadedInitialState) {
-      const preloaded = typeof window !== 'undefined' ? window.__dshPreloadState : null;
-      if (preloaded) {
-        window.__dshPreloadState = null;
-        if (preloaded.token === getToken() && Date.now() - (preloaded.startedAt || 0) < 25000) {
-          const preRes = await preloaded.promise;
-          if (preRes?.__status === 401) {
-            authLockConfirmed = true;
-            closeSSE();
-            document.getElementById('authOverlay')?.classList.add('show');
-            throw new Error('Unauthorized');
-          }
-          if (preRes?.__status === 200 && preRes.data) {
-            authLockConfirmed = false;
-            document.getElementById('authOverlay')?.classList.remove('show');
-            return preRes.data;
-          }
-        }
-      }
-    }
-    const useFullEndpoint = hasLoadedInitialState;
-    const canAbort = typeof AbortController === 'function';
-    const ctrl = canAbort ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
-    try {
-      const res = await apiFetch(
-        useFullEndpoint ? '/api/state' : '/api/state?lite=1',
-        ctrl ? { signal: ctrl.signal } : {}
-      );
-      const json = await res.json();
-      if (json && typeof json === 'object' && useFullEndpoint) {
-        json.__isFullState = true;
-      }
-      return json;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  async function runSingleStateFetch({ silent = false } = {}) {
-    const mySeq = ++stateFetchSeq;
-    stateFetchInFlight = true;
-    try {
-      let data = null;
-      let lastErr = null;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          data = await fetchStateOnceWithTimeout(30000);
-          lastErr = null;
-          break;
-        } catch (err) {
-          lastErr = err;
-          const msg = err && err.message ? err.message : String(err);
-          if (msg === 'Unauthorized' || msg === 'Superseded') throw err;
-          if (mySeq < stateFetchSeq) {
-            return { ok: true, superseded: true };
-          }
-          if (attempt === 0) {
-            await new Promise(r => setTimeout(r, 350));
-          }
-        }
-      }
-      if (lastErr) throw lastErr;
-      if (mySeq < stateFetchSeq) {
-        return { ok: true, superseded: true };
-      }
-      if (data && data.ok) {
-        const isFullPayload = Boolean(data.__isFullState);
-        delete data.__isFullState;
-        hasLoadedInitialState = true;
-        if (isFullPayload) {
-          hasLoadedFullState = true;
-        }
-        lastStateFetchAt = Date.now();
-        consecutiveStateFetchFailures = 0;
-        setConnectionBanner(false);
-        applyHubState(data);
-        if (isFullPayload) {
-          recoverInterruptedOutboxEntries();
-        }
-        renderAll();
-        flushPendingDeepLink();
-        void ensureLocalPushSubscriptionSynced();
-        if (isFullPayload && sseSource && sseUsingLite) {
-          connectSSE();
-        } else if (!hasLoadedFullState && !fullStateUpgradeQueued) {
-          // 首屏用 lite=1 实现 0.2s 秒开列表后，立即在后台静默拉取一次完整热会话状态（48,000 字无截断），
-          // 使得用户点开任何近期会话时第 0 秒就是 100% 完整正文，彻底消灭点进会话 1 秒后内容突变与跳动！
-          fullStateUpgradeQueued = true;
-          setTimeout(() => {
-            fullStateUpgradeQueued = false;
-            if ((getToken() || !authLockConfirmed) && !hasLoadedFullState) {
-              void fetchState({ silent: true, forceFresh: true });
-            }
-          }, 120);
-        }
-        return { ok: true };
-      }
-      return { ok: false, error: (data && data.error) || '服务端返回异常' };
-    } catch (err) {
-      if (mySeq < stateFetchSeq) {
-        return { ok: true, superseded: true };
-      }
-      const message = err && err.message ? err.message : String(err);
-      if (message === 'Superseded') {
-        return { ok: true, superseded: true };
-      }
-      if (message !== 'Unauthorized') {
-        consecutiveStateFetchFailures += 1;
-        const sseHealthy = sseConnected && (Date.now() - lastSseEventAt < 30000);
-        const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-        if (browserOffline || (!sseHealthy && (!silent || consecutiveStateFetchFailures >= 2))) {
-          setConnectionBanner(true);
-        }
-      }
-      return { ok: false, unauthorized: message === 'Unauthorized', error: message };
-    } finally {
-      if (mySeq === stateFetchSeq) {
-        stateFetchInFlight = false;
-      }
-    }
-  }
-
-  async function fetchState(opts = {}) {
-    if (isDemoMode) {
-      return { ok: true, demo: true };
-    }
-    const silent = Boolean(opts && typeof opts === 'object' && opts.silent);
-    const forceFresh = Boolean(opts && typeof opts === 'object' && opts.forceFresh);
-    const reqToken = getToken();
-    if (inFlightStatePromise) {
-      if (reqToken !== inFlightStateToken) {
-        // Token changed since the previous fetch started (e.g., user unlocked after unauth poll):
-        // invalidate the stale promise so login doesn't inherit a 401 result.
-        stateFetchSeq += 1;
-        inFlightStatePromise = null;
-        inFlightNeedsFollowup = false;
-      } else {
-        if (forceFresh) {
-          inFlightNeedsFollowup = true;
-        }
-        return inFlightStatePromise;
-      }
-    }
-    inFlightStateToken = reqToken;
-    const currentPromise = (async () => {
-      let res = await runSingleStateFetch({ silent });
-      if (inFlightNeedsFollowup && res?.ok && getToken() === reqToken) {
-        inFlightNeedsFollowup = false;
-        res = await runSingleStateFetch({ silent: true });
-      }
-      inFlightNeedsFollowup = false;
-      return res;
-    })();
-    inFlightStatePromise = currentPromise;
-    try {
-      return await currentPromise;
-    } finally {
-      if (inFlightStatePromise === currentPromise) {
-        inFlightStatePromise = null;
-      }
-    }
-  }
-
-  function scheduleFallbackStateSync() {
-    const triggeredAt = Date.now();
-    if (!sseConnected) {
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 250);
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
-      return;
-    }
-    setTimeout(() => {
-      if (lastSseStateAt < triggeredAt) {
-        void fetchState({ silent: true, forceFresh: true });
-      }
-    }, 900);
-  }
-
-  function closeSSE() {
-    if (sseReconnectTimer) {
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = null;
-    }
-    if (seqMismatchResyncTimer) {
-      clearTimeout(seqMismatchResyncTimer);
-      seqMismatchResyncTimer = null;
-    }
-    if (sseSource) {
-      try {
-        sseSource.close();
-      } catch { }
-      sseSource = null;
-    }
-    sseConnected = false;
-  }
-
-  function scheduleSeqMismatchResync() {
-    const nowMs = Date.now();
-    if (stateFetchInFlight) {
-      inFlightNeedsFollowup = true;
-      return;
-    }
-    if (nowMs - lastSeqMismatchResyncAt >= 1200) {
-      lastSeqMismatchResyncAt = nowMs;
-      void fetchState({ silent: true, forceFresh: true });
-      return;
-    }
-    if (!seqMismatchResyncTimer) {
-      const waitMs = Math.max(200, 1200 - (nowMs - lastSeqMismatchResyncAt));
-      seqMismatchResyncTimer = setTimeout(() => {
-        seqMismatchResyncTimer = null;
-        if (!stateFetchInFlight) {
-          lastSeqMismatchResyncAt = Date.now();
-          void fetchState({ silent: true, forceFresh: true });
-        } else {
-          inFlightNeedsFollowup = true;
-        }
-      }, waitMs);
-    }
-  }
-
-  function connectSSE() {
-    if (isDemoMode) return;
-    if (urlParams.get('nosse') === '1') return;
-    if (!getToken() && authLockConfirmed) return;
-    if (typeof goalCopilotUi !== 'undefined' && !goalCopilotUi.getPluginConfig().loaded) {
-      void goalCopilotUi.refreshConfig({ probeHealth: true });
-    }
-    const prevSseEventAt = lastSseEventAt;
-    closeSSE();
-    const tk = getToken();
-    const knownSeq = hasLoadedInitialState ? Number(hubState?.stateSeq || 0) : 0;
-    sseUsingLite = !hasLoadedFullState;
-    const url =
-      '/api/events?initial=0&delta=1&tp=1&resync=1' +
-      (sseUsingLite ? '&lite=1' : '') +
-      (knownSeq > 0 ? '&seq=' + encodeURIComponent(String(knownSeq)) : '') +
-      (tk ? '&token=' + encodeURIComponent(tk) : '');
-    try {
-      lastSseConnectAttemptAt = Date.now();
-      const thisSource = new EventSource(url);
-      sseSource = thisSource;
-      thisSource.onopen = () => {
-        if (sseSource !== thisSource) return;
-        sseConnected = true;
-        sseRotatingUntil = 0;
-        sseErrorCount = 0;
-        lastSseEventAt = Date.now();
-        consecutiveStateFetchFailures = 0;
-        setConnectionBanner(false);
-        // 仅当尚未加载初始状态，或重连前曾断流超过 15s 且刚未拉取过新状态时才补拉 /api/state
-        if (
-          !stateFetchInFlight &&
-          (!hasLoadedInitialState ||
-            (prevSseEventAt > 0 && Date.now() - prevSseEventAt > 15000 && Date.now() - lastStateFetchAt > 4000))
-        ) {
-          void fetchState({ silent: hasLoadedInitialState });
-        }
-      };
-      thisSource.onerror = () => {
-        if (sseSource !== thisSource) return;
-        sseConnected = false;
-        // 立即关闭失效的 EventSource，禁止浏览器拿着半小时前的旧 ?seq= 死循环重连；
-        // 改由我们用最新的 hubState.stateSeq 进行可控退避重建。
-        closeSSE();
-        if (isDemoMode || (!getToken() && authLockConfirmed)) return;
-        const bgSyncPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden' && !(typeof window !== 'undefined' && window.__dshWalkKeepAliveActive);
-        if (bgSyncPaused) return;
-        sseErrorCount = Math.min(sseErrorCount + 1, 6);
-        const backoffMs = Math.min(12000, Math.round(1000 * Math.pow(1.6, sseErrorCount - 1)));
-        sseReconnectTimer = setTimeout(() => {
-          sseReconnectTimer = null;
-          const stillPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden' && !(typeof window !== 'undefined' && window.__dshWalkKeepAliveActive);
-          if (!sseConnected && !stillPaused) {
-            connectSSE();
-          }
-        }, backoffMs);
-      };
-      thisSource.addEventListener('ping', evt => {
-        if (sseSource !== thisSource) return;
-        sseConnected = true;
-        sseRotatingUntil = 0;
-        sseErrorCount = 0;
-        lastSseEventAt = Date.now();
-        consecutiveStateFetchFailures = 0;
-        setConnectionBanner(false);
-        try {
-          if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && Date.now() - lastStateFetchAt > 4000) {
-            const pingData = JSON.parse(evt.data);
-            const serverSeq = Number(pingData?.stateSeq || 0);
-            const localSeq = Number(hubState?.stateSeq || 0);
-            if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
-              void fetchState({ silent: true, forceFresh: true });
-            }
-          }
-        } catch { }
-      });
-      thisSource.addEventListener('resync', () => {
-        if (sseSource !== thisSource) return;
-        sseConnected = true;
-        sseRotatingUntil = 0;
-        sseErrorCount = 0;
-        lastSseEventAt = Date.now();
-        consecutiveStateFetchFailures = 0;
-        setConnectionBanner(false);
-        // 服务端已将增量基线对齐到最新 stateSeq，前端通过 gzip 压缩的 /api/state 轻量拉齐，彻底告别 1.6MB 无压缩 SSE 巨帧
-        void fetchState({ silent: true, forceFresh: true });
-      });
-      thisSource.addEventListener('rotate', () => {
-        if (sseSource !== thisSource) return;
-        // 服务端在 Cloud Run 300s 超时前（240s）主动优雅轮转 SSE，前端立即平滑换新流，零报错零断档
-        sseRotatingUntil = Date.now() + 5000;
-        connectSSE();
-      });
-      thisSource.addEventListener('state_delta', evt => {
-        if (sseSource !== thisSource) return;
-        try {
-          sseConnected = true;
-          sseRotatingUntil = 0;
-          sseErrorCount = 0;
-          const nowEvt = Date.now();
-          lastSseEventAt = nowEvt;
-          consecutiveStateFetchFailures = 0;
-          setConnectionBanner(false);
-          if (!hasLoadedInitialState) {
-            inFlightNeedsFollowup = true;
-            if (!stateFetchInFlight) {
-              void fetchState({ silent: true, forceFresh: true });
-            }
-            return;
-          }
-          const delta = JSON.parse(evt.data);
-          const merged = applyStateDelta(hubState, delta);
-          if (!merged.ok) {
-            // 序号断档或服务端重启：绝不静默丢包，立刻调度 /api/state 对齐
-            scheduleSeqMismatchResync();
-            return;
-          }
-          lastSseStateAt = nowEvt;
-          if (!merged.noop) {
-            lastStateFetchAt = nowEvt;
-            applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
-            if (!merged.metaOnly) {
-              renderAll();
-              flushPendingDeepLink();
-            }
-          }
-        } catch { }
-      });
-      thisSource.addEventListener('state', evt => {
-        if (sseSource !== thisSource) return;
-        try {
-          sseConnected = true;
-          sseRotatingUntil = 0;
-          sseErrorCount = 0;
-          const nowEvt = Date.now();
-          lastSseEventAt = nowEvt;
-          lastSseStateAt = nowEvt;
-          consecutiveStateFetchFailures = 0;
-          setConnectionBanner(false);
-          const data = JSON.parse(evt.data);
-          if (data.ok) {
-            hasLoadedInitialState = true;
-            lastStateFetchAt = nowEvt;
-            applyHubState(data);
-            renderAll();
-            flushPendingDeepLink();
-          }
-        } catch { }
-      });
-    } catch { }
-  }
-
-  function manualReconnectNow() {
-    setConnectionBanner(true, '🔄 正在重新连接总控台…');
-    closeSSE();
-    void fetchState({ forceFresh: true }).finally(() => {
-      connectSSE();
-    });
-  }
-
-  // 网络恢复/断开时自动重连 SSE (#11)
-  if (typeof window !== 'undefined') {
-    window.addEventListener('online', () => {
-      setConnectionBanner(false);
-      closeSSE();
-      void fetchState({ silent: true, forceFresh: true }).finally(() => {
-        const bgSyncPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden' && !(typeof window !== 'undefined' && window.__dshWalkKeepAliveActive);
-        if (!bgSyncPaused) {
-          connectSSE();
-        }
-      });
-    });
-    window.addEventListener('offline', () => {
-      closeSSE();
-      setConnectionBanner(true, '⚠️ 当前手机网络已断开，恢复网络后将自动重连');
-    });
-  }
+  // (实时同步、SSE、快照缓存与 OTA 重载已抽离至 state/sync-engine.js)
 
   function renderAccessApprovalBanner() {
     const slot = document.getElementById('accessApprovalBannerSlot');
@@ -13219,70 +11858,13 @@ export function initHubController() {
   setupChatScrollWatcher();
   setupInstallHint();
   clearHomeScreenAppBadge();
-  function resumeForegroundSync({ resetTransforms = false } = {}) {
-    clearHomeScreenAppBadge();
-    if (resetTransforms && typeof document !== 'undefined') {
-      const chatEl = document.getElementById('chatFullscreen');
-      if (chatEl && chatEl.style) {
-        chatEl.style.transition = '';
-        chatEl.style.transform = '';
-      }
-    }
-    if (!getToken() || authLockConfirmed) return;
-    const idleMs = Date.now() - lastSseEventAt;
-    const needReconnect = !sseConnected || idleMs > 5000;
-    const needFetch = needReconnect || idleMs > 1500;
-    if (needReconnect) {
-      closeSSE();
-    }
-    if (needFetch) {
-      // 先拉取最新 gzip 压缩的 /api/state 拿到最新 stateSeq，再建立 SSE 连接，
-      // 彻底消除切回前台时 /api/state 与旧 seq SSE 并发撞车及 seq_mismatch
-      void fetchState({ silent: true, forceFresh: true }).finally(() => {
-        const bgSyncPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden' && !(typeof window !== 'undefined' && window.__dshWalkKeepAliveActive);
-        if (bgSyncPaused) return;
-        if (needReconnect || !sseConnected) {
-          connectSSE();
-        }
-      });
-    } else if (needReconnect) {
-      connectSSE();
-    }
-  }
+  syncEngine.attachLifecycleListeners();
 
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        resumeForegroundSync();
-      } else {
-        saveCachedHubStateSnapshot(hubState, { force: true });
-        if (
-          pendingBackgroundUiReload &&
-          !hasActiveUserInputInProgress() &&
-          !(typeof window !== 'undefined' && (window.__dshWalkKeepAliveActive || window.__dshWalkModeOpen))
-        ) {
-          pendingBackgroundUiReload = false;
-          reloadWithFreshAppShell(pendingTargetUiBuild);
-        }
-      }
-    });
-  }
-  if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', () => {
-      saveCachedHubStateSnapshot(hubState, { force: true });
-    });
-    window.addEventListener('focus', () => {
-      clearHomeScreenAppBadge();
-    });
-    window.addEventListener('pageshow', evt => {
-      resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted) });
-    });
-  }
   if (isDemoMode) {
     demoSandbox = createDemoSandbox({
-      getHubState: () => hubState,
+      getHubState: () => sessionStore.getHubState(),
       setHubState: next => {
-        hubState = next;
+        sessionStore.setHubState(next, { reconcilePins: false });
       },
       getLang: () => langPref,
       onStateMutated: () => {
@@ -13297,8 +11879,8 @@ export function initHubController() {
       },
       showToast,
     });
-    hubState = createDemoHubState(langPref);
-    authLockConfirmed = false;
+    sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
+    authClient.setAuthLockConfirmed(false);
     document.getElementById('authOverlay')?.classList.remove('show');
     updateDemoBannerCopy();
     try {
@@ -13313,7 +11895,7 @@ export function initHubController() {
   if (getToken()) {
     const cachedSnapshot = loadCachedHubStateSnapshot();
     if (cachedSnapshot) {
-      hubState = cachedSnapshot;
+      sessionStore.setHubState(cachedSnapshot);
     }
   }
   try {
@@ -13331,15 +11913,15 @@ export function initHubController() {
         });
         const exData = await exRes.json().catch(() => ({}));
         if (exRes.ok && exData.token) {
-          authLockConfirmed = false;
+          authClient.setAuthLockConfirmed(false);
           localStorage.setItem('dsh_hub_token', exData.token);
           showToast('🔓 扫码登录成功');
         } else {
-          authLockConfirmed = !getToken();
+          authClient.setAuthLockConfirmed(!getToken());
           showToast('⚠️ 扫码配对码已过期或无效，请重新扫码');
         }
       } catch { }
-      if (getToken() || !authLockConfirmed) {
+      if (getToken() || !authClient.isAuthLockConfirmed()) {
         await fetchState();
         connectSSE();
       } else {
@@ -13350,19 +11932,19 @@ export function initHubController() {
     (async () => {
       await fetchState();
       void goalCopilotUi.refreshConfig({ probeHealth: true });
-      if (getToken() && !authLockConfirmed) {
+      if (getToken() && !authClient.isAuthLockConfirmed()) {
         connectSSE();
       }
     })();
   } else {
     // 首次未登录：立即展示锁屏输入框并用超轻 /api/auth/verify 探测是否开启无密模式，绝不发无意义 /api/state 与 SSE 401 轮询风暴
     document.getElementById('authOverlay')?.classList.add('show');
-    authLockConfirmed = true;
+    authClient.setAuthLockConfirmed(true);
     (async () => {
       const check = await verifyCandidateToken('', 15000);
       if (getToken()) return;
       if (check.ok && !check.authRequired) {
-        authLockConfirmed = false;
+        authClient.setAuthLockConfirmed(false);
         document.getElementById('authOverlay')?.classList.remove('show');
         await fetchState();
         connectSSE();
@@ -13370,23 +11952,5 @@ export function initHubController() {
     })();
   }
   // 服务端每 12s 发送 event: ping；跳过 240s 优雅轮转窗口，仅当已完成首屏同步且 SSE 真正断开或超过 35s 无事件时静默兜底轮询并自愈重连
-  setInterval(() => {
-    if (Date.now() < sseRotatingUntil) return;
-    if (!hasLoadedInitialState) return;
-    if (!getToken() && authLockConfirmed) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !(typeof window !== 'undefined' && window.__dshWalkKeepAliveActive)) return;
-    const sseConnecting = Boolean(sseSource && sseSource.readyState === 0 && Date.now() - lastSseConnectAttemptAt < 15000);
-    if (sseConnecting) return;
-    const staleSse = !sseConnected || (lastSseEventAt > 0 && Date.now() - lastSseEventAt > 35000);
-    if (!stateFetchInFlight && staleSse) {
-      void fetchState({ silent: true }).finally(() => {
-        const stillConnecting = Boolean(sseSource && sseSource.readyState === 0 && Date.now() - lastSseConnectAttemptAt < 15000);
-        if (!stillConnecting && (!sseConnected || (lastSseEventAt > 0 && Date.now() - lastSseEventAt > 35000)) && !sseReconnectTimer) {
-          connectSSE();
-        }
-      });
-    } else if (!stateFetchInFlight && !sseSource && !sseConnected && !sseReconnectTimer) {
-      connectSSE();
-    }
-  }, 5000);
+  syncEngine.startWatchdog(5000);
 }

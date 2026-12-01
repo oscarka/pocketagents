@@ -452,11 +452,12 @@ test('v0.9.45 native zero-WebView background briefing, /api/voice/diag ring buff
   assert.equal(capped.json.events.length, 120)
   assert.ok(capped.json.events[0].detail.length <= 320)
 
-  // 4. Web controller protects Walk Mode from Service Worker / SSE auto-reload wipeout
+  // 4. Web controller & sync-engine protect Walk Mode from Service Worker / SSE auto-reload wipeout
   const rootDir = resolve(process.cwd())
   const controllerSrc = readFileSync(resolve(rootDir, 'hub/web/src/controller.js'), 'utf8')
+  const syncEngineSrc = readFileSync(resolve(rootDir, 'hub/web/src/state/sync-engine.js'), 'utf8')
   assert.match(controllerSrc, /hasActiveUserInputInProgress\(\)[\s\S]{0,220}__dshWalkModeOpen \|\| window\.__dshWalkKeepAliveActive/)
-  assert.match(controllerSrc, /triggerAppShellUpgradeReload\(nextBuild\)[\s\S]{0,280}walkBusy/)
+  assert.match(syncEngineSrc, /triggerAppShellUpgradeReload\(nextBuild\)[\s\S]{0,280}walkBusy/)
   assert.match(controllerSrc, /__dshGetVoiceAuthToken:\s*\(\)\s*=>\s*getToken\(\)/)
 
   // 5. Walk Mode frontend syncs native context, delegates hidden briefings, and deduplicates atomically
