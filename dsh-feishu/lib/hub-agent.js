@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { checkAccessibilityPermission, getTurboNativeBinaryPath, TurboController } from '../../dsh-turbo/index.js'
+import { getTaskRecentTimestamp, pickTopRecentTaskIds } from '../../hub/shared/session-policy.js'
 import {
   AntigravityAcpClient,
   detectAntigravityHostStatus,
@@ -122,26 +123,12 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
   if (!bridgeState || typeof bridgeState !== 'object') return bridgeState
   const rawTasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
   const recentActiveCutoffMs = now - 60 * 60 * 1000
-  const topRecentTaskIds = new Set(
-    rawTasks
-      .map(t => ({
-        id: t?.id,
-        ts: Math.max(Number(t?.lastConclusionAt) || 0, Number(t?.updatedAt) || 0, Number(t?.lastActivity) || 0),
-      }))
-      .filter(x => x.id)
-      .sort((a, b) => b.ts - a.ts)
-      .slice(0, 8)
-      .map(x => x.id),
-  )
+  const topRecentTaskIds = pickTopRecentTaskIds(rawTasks, 8)
 
   const tasks = rawTasks.map((task, taskIdx) => {
     if (!task || typeof task !== 'object') return task
     const isRunningOrApproval = task.status === 'running' || task.status === 'approval'
-    const taskRecentTs = Math.max(
-      Number(task.lastConclusionAt) || 0,
-      Number(task.updatedAt) || 0,
-      Number(task.lastActivity) || 0,
-    )
+    const taskRecentTs = getTaskRecentTimestamp(task)
     const isHotSession =
       isRunningOrApproval ||
       Boolean(task.pinned) ||

@@ -1,7 +1,9 @@
 // Lossless-metadata localStorage cache serializer/restorer for instant 0ms first paint.
-// Preserves server-authoritative `sessionPinState`, `sessionReadState`, per-task `pinned`
-// & `lastUserInputAt`, host liveness (`lastSeen`, `activelyConnected`), and `approvals`
-// so reloads / PWA resumes / OTA refreshes NEVER flash stale local pins or wrong order.
+// Preserves server-authoritative `sessionPinState`, `sessionReadState`, per-task metadata
+// (default-passthrough via shared `compactTaskPreservingMetadata`, never dropping future scalar fields),
+// host liveness (`lastSeen`, `activelyConnected`), and `approvals` so reloads / PWA resumes / OTA refreshes
+// NEVER flash stale local pins or wrong order.
+import { compactTaskPreservingMetadata } from '../../../shared/session-policy.js';
 
 export function buildCachedHubStateSnapshot(state, now = Date.now()) {
   const compactHosts = (state?.hosts || []).map(h => ({
@@ -42,24 +44,8 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
               artifacts: m.artifacts || [],
             };
           });
-          return {
-            id: t.id,
-            rawId: t.rawId,
-            shortId: t.shortId,
-            harness: t.harness,
-            harnessLabel: t.harnessLabel,
-            model: t.model,
-            title: t.title,
-            status: t.status,
-            turnState: t.turnState,
-            statusLabel: t.statusLabel,
-            project: t.project,
-            cwd: t.cwd,
-            ...(typeof t.pinned === 'boolean' ? { pinned: t.pinned } : {}),
-            lastActivity: t.lastActivity,
-            updatedAt: t.updatedAt,
+          return compactTaskPreservingMetadata(t, {
             ...(Number(t.lastUserInputAt) > 0 ? { lastUserInputAt: Number(t.lastUserInputAt) } : {}),
-            lastConclusionAt: t.lastConclusionAt,
             ...(Number(t.lastInterruptedAt) > 0 ? { lastInterruptedAt: Number(t.lastInterruptedAt) } : {}),
             lastOutput: String(t.lastOutput || '').slice(0, 260),
             runningSummary: String(t.runningSummary || '').slice(0, 200),
@@ -74,7 +60,7 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
             ),
             wireTruncated: cacheSliced,
             transcript: cachedTranscript,
-          };
+          });
         }),
       }
       : { tasks: [], approvals: [] },

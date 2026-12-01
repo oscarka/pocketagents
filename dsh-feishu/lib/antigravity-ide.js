@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { fastScanBrainDirs, sendNativeKeystroke } from '../../dsh-turbo/index.js'
 import { detectMacSystemProxyEnv, findOfficialAgyCliPath } from './antigravity-acp.js'
 import { cleanForChat, redactText } from './redact.js'
+import { capSessionsPreservingImportant } from '../../hub/shared/session-policy.js'
 
 const execFileAsync = promisify(execFile)
 const sessionParseCache = new Map()
@@ -2543,21 +2544,9 @@ export async function loadAntigravityIdeSessions({
   }
 
   const stabilized = sessions.map(s => applyStateHysteresis(s, highConfidenceSessionStates, now, 12_000))
-  stabilized.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
-  if (stabilized.length <= maxSessions) {
-    return stabilized
-  }
-  const topSlice = stabilized.slice(0, maxSessions)
-  const topIds = new Set(topSlice.map(s => s.id))
-  const overflowImportant = stabilized
-    .slice(maxSessions)
-    .filter(s => (s.pinned || s.status === 'approval' || s.status === 'running') && !topIds.has(s.id))
-  if (overflowImportant.length === 0) {
-    return topSlice
-  }
-  const keptIdleCount = Math.max(0, maxSessions - overflowImportant.length)
-  return [...overflowImportant, ...topSlice.slice(0, keptIdleCount)]
-    .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
+  return capSessionsPreservingImportant(stabilized, maxSessions, {
+    getSortKey: s => Number(s?.lastActivity || 0),
+  })
 }
 
 let cachedPsNorm = ''

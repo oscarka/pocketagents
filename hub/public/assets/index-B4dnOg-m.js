@@ -19092,6 +19092,30 @@ function applyStateDelta(prevState, delta) {
 		metaOnly
 	};
 }
+// hub/shared/session-policy.js
+var DEFAULT_HEAVY_TASK_FIELDS = Object.freeze([
+	"toolCalls",
+	"recentActivity",
+	"rawSteps",
+	"debugTrace"
+]);
+/**
+* Default-passthrough metadata compactor: preserves EVERY scalar & metadata field on `task`
+* (preventing silent field drops when new attributes like `pinned` or `lastUserInputAt` are added),
+* stripping only explicit heavy/transient fields and applying compacted overrides.
+*/
+function compactTaskPreservingMetadata(task, overrides = {}, options = {}) {
+	if (!task || typeof task !== "object") return overrides && typeof overrides === "object" ? { ...overrides } : {};
+	const omitSet = new Set(Array.isArray(options.omitFields) ? options.omitFields : DEFAULT_HEAVY_TASK_FIELDS);
+	const out = {};
+	for (const [k, v] of Object.entries(task)) {
+		if (omitSet.has(k) || v === void 0) continue;
+		out[k] = v;
+	}
+	if (overrides && typeof overrides === "object") for (const [k, v] of Object.entries(overrides)) if (v === void 0) delete out[k];
+	else out[k] = v;
+	return out;
+}
 // hub/web/src/state/snapshot-cache.js
 function buildCachedHubStateSnapshot(state, now = Date.now()) {
 	const compactHosts = (state?.hosts || []).map((h) => ({
@@ -19129,24 +19153,8 @@ function buildCachedHubStateSnapshot(state, now = Date.now()) {
 						artifacts: m.artifacts || []
 					};
 				});
-				return {
-					id: t.id,
-					rawId: t.rawId,
-					shortId: t.shortId,
-					harness: t.harness,
-					harnessLabel: t.harnessLabel,
-					model: t.model,
-					title: t.title,
-					status: t.status,
-					turnState: t.turnState,
-					statusLabel: t.statusLabel,
-					project: t.project,
-					cwd: t.cwd,
-					...typeof t.pinned === "boolean" ? { pinned: t.pinned } : {},
-					lastActivity: t.lastActivity,
-					updatedAt: t.updatedAt,
+				return compactTaskPreservingMetadata(t, {
 					...Number(t.lastUserInputAt) > 0 ? { lastUserInputAt: Number(t.lastUserInputAt) } : {},
-					lastConclusionAt: t.lastConclusionAt,
 					...Number(t.lastInterruptedAt) > 0 ? { lastInterruptedAt: Number(t.lastInterruptedAt) } : {},
 					lastOutput: String(t.lastOutput || "").slice(0, 260),
 					runningSummary: String(t.runningSummary || "").slice(0, 200),
@@ -19158,7 +19166,7 @@ function buildCachedHubStateSnapshot(state, now = Date.now()) {
 					omittedTranscriptCount: Math.max(0, (t.totalTranscriptCount || t.messageCount || srcTr.length) - cachedTranscript.length),
 					wireTruncated: cacheSliced,
 					transcript: cachedTranscript
-				};
+				});
 			})
 		} : {
 			tasks: [],

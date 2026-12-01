@@ -10,6 +10,7 @@ import {
   formatHumanToolLabel,
   stripRedundantProjectPrefixForPush,
 } from '../../hub/push-formatter.js'
+import { capSessionsPreservingImportant } from '../../hub/shared/session-policy.js'
 import {
   consumePendingDshInteractionResponse,
   createNewAgentSession,
@@ -2269,15 +2270,7 @@ export class FeishuBridge {
       taskCount: all.length,
       workspaces: [...workspaceSet].slice(0, 12),
       tasks: (() => {
-        const capped = all.length <= 30
-          ? all
-          : (() => {
-            const top = all.slice(0, 30)
-            const topIds = new Set(top.map(a => a.id))
-            const extraPinned = all.slice(30).filter(a => a?.pinned && !topIds.has(a.id))
-            if (extraPinned.length === 0) return top
-            return [...extraPinned, ...top.slice(0, Math.max(0, 30 - extraPinned.length))]
-          })()
+        const capped = capSessionsPreservingImportant(all, 30, { preserveOrder: true })
         return capped.map(agent => {
         const pendingApp = approvalByAgent.get(agent.id) || null
         const st = pendingApp ? 'approval' : String(agent.status ?? 'unknown')

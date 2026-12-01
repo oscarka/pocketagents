@@ -4,6 +4,12 @@ import { dirname } from 'node:path'
 import { generateOrLoadVapidKeys, sendWebPushNotification } from './web-push.js'
 import { getApnsPublicStatus, sendApnsNotification } from './apns-push.js'
 import { formatWebPushNotification, shouldSuppressTaskPush } from './push-formatter.js'
+import {
+  compactTaskPreservingMetadata,
+  getTaskRecentTimestamp,
+  isLowConfidencePinDrop,
+  pickTopRecentTaskIds,
+} from './shared/session-policy.js'
 
 const ONLINE_TTL_MS = 60_000
 const ACTIVE_HEARTBEAT_WINDOW_MS = 60_000
@@ -1473,17 +1479,7 @@ export class HubCore {
     const rawTasksArr = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
     // Pick top 8 most recently active sessions across ALL harnesses (not raw array index < 6,
     // which was hogged by older DSH sessions placed ahead of Antigravity IDE sessions).
-    const topRecentTaskIds = new Set(
-      rawTasksArr
-        .map(t => ({
-          id: t?.id,
-          ts: Math.max(Number(t?.lastConclusionAt) || 0, Number(t?.updatedAt) || 0, Number(t?.lastActivity) || 0),
-        }))
-        .filter(x => x.id)
-        .sort((a, b) => b.ts - a.ts)
-        .slice(0, 8)
-        .map(x => x.id),
-    )
+    const topRecentTaskIds = pickTopRecentTaskIds(rawTasksArr, 8)
     const tasks = rawTasksArr.map((nextTask, taskIdx) => {
         // Server-side transcript & preview budget guard:
         // Hot sessions (pinned, top 8 most recent across all harnesses, running/approval, or active within 60 min)
@@ -1497,11 +1493,7 @@ export class HubCore {
         const isPinnedHot = Boolean(
           nextTask?.pinned || (nextTask?.id && this.sessionPinState?.get(nextTask.id)?.pinned),
         )
-        const taskRecentTs = Math.max(
-          Number(nextTask?.lastConclusionAt) || 0,
-          Number(nextTask?.updatedAt) || 0,
-          Number(nextTask?.lastActivity) || 0,
-        )
+        const taskRecentTs = getTaskRecentTimestamp(nextTask)
         const isHotSession =
           isRunningOrApproval ||
           (!lite && (isPinnedHot || topRecentTaskIds.has(nextTask?.id) || taskIdx < 6 || taskRecentTs >= recentActiveCutoffMs))
@@ -1652,8 +1644,7 @@ export class HubCore {
             wireTruncated = true
           }
         }
-        return {
-          ...nextTask,
+        return compactTaskPreservingMetadata(nextTask, {
           ...(compactTaskMeta ? { recentActivity: undefined } : {}),
           ...(compactTaskMeta && rawChangedFiles
             ? {
@@ -1693,7 +1684,7 @@ export class HubCore {
           hasMoreTranscript: omittedTranscriptCount > 0,
           wireTruncated,
           transcript: compactedTr,
-        }
+        }, { omitFields: compactTaskMeta ? ['recentActivity', 'toolCalls'] : ['toolCalls'] })
       })
 
     return {
@@ -2996,13 +2987,7 @@ export class HubCore {
         // Guard against transient Connect-RPC timeouts on Antigravity IDE (where `hasLiveSummary === false`
         // and the session has no local `.pbtxt` file, temporarily reporting `pinned: false`):
         // never let a low-confidence fallback heartbeat wipe out an active pinned session.
-        const isLowConfidenceAgyPinDrop = Boolean(
-          t.harness === 'antigravity-ide' &&
-          t.hasLiveSummary === false &&
-          t.stateMeta?.source !== 'ls-rpc' &&
-          curPin?.pinned === true &&
-          t.pinned === false,
-        )
+        const isLowConfidenceAgyPinDrop = isLowConfidencePinDrop(t, curPin)
         if (isLowConfidenceAgyPinDrop) {
           t.pinned = true
           continue
