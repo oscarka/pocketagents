@@ -93,6 +93,11 @@ import {
   translateZhStringToEn,
 } from './utils/i18n';
 import { applyStateDelta } from './state/delta-merge';
+import {
+  buildCachedHubStateSnapshot,
+  restoreCachedHubStateSnapshot,
+  reconcileLocalPinnedMapFromState,
+} from './state/snapshot-cache';
 import { compressImageFile } from './utils/image-compress';
 import { compareSemver } from './utils/semver';
 import {
@@ -1025,8 +1030,10 @@ export function initHubController() {
     const now = Date.now();
     hubState.sessionPinState = hubState.sessionPinState || {};
     hubState.sessionPinState[sessionId] = { pinned: isPinned, at: now, source: 'client' };
-    pinnedMap[sessionId] = isPinned;
+    if (isPinned) pinnedMap[sessionId] = true;
+    else delete pinnedMap[sessionId];
     try { if (!isDemoMode) localStorage.setItem('dsh_pinned_v4', JSON.stringify(pinnedMap)); } catch { }
+    saveCachedHubStateSnapshot(hubState, { force: true });
     void apiFetch('/api/sessions/pin', {
       method: 'POST',
       body: JSON.stringify({
@@ -11742,84 +11749,14 @@ export function initHubController() {
   const bootedFromHashedBundle = Boolean(initialUiBuild);
   let lastSavedStateCacheAt = 0;
 
-  function saveCachedHubStateSnapshot(state) {
-    if (isDemoMode) return;
+  function saveCachedHubStateSnapshot(state, { force = false } = {}) {
+    if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
     const now = Date.now();
-    if (now - lastSavedStateCacheAt < 5000) return;
+    if (!force && now - lastSavedStateCacheAt < 5000) return;
     lastSavedStateCacheAt = now;
     try {
-      const compactHosts = (state?.hosts || []).map(h => ({
-        hostId: h.hostId,
-        hostName: h.hostName,
-        online: h.online,
-        lastSeenAt: h.lastSeenAt,
-        bridgeState: h.bridgeState
-          ? {
-            workspaces: h.bridgeState.workspaces || [],
-            modelCatalog: h.bridgeState.modelCatalog || {},
-            turbo: h.bridgeState.turbo || null,
-            systemTelemetry: h.bridgeState.systemTelemetry || null,
-            tasks: (h.bridgeState.tasks || []).map((t, tIdx) => {
-              const isRecentSlot = tIdx < 8;
-              const maxCachedLen = isRecentSlot ? 24000 : 600;
-              const srcTr = Array.isArray(t.transcript) ? t.transcript : [];
-              const slicedCacheTr = srcTr.slice(-(isRecentSlot ? 6 : 2));
-              let cacheSliced = Boolean(t.wireTruncated || (!isRecentSlot && srcTr.length > slicedCacheTr.length));
-              const cachedTranscript = slicedCacheTr.map(m => {
-                const rawText = String(m?.text || '');
-                if (rawText.length > maxCachedLen) cacheSliced = true;
-                return {
-                  index: m.index,
-                  role: m.role,
-                  text: rawText.slice(0, maxCachedLen),
-                  time: m.time,
-                  ...(isRecentSlot && m.thinking ? { thinking: String(m.thinking).slice(0, 2000) } : {}),
-                  ...(isRecentSlot && Array.isArray(m.tools) && m.tools.length > 0 ? { tools: m.tools.slice(0, 8) } : {}),
-                  artifacts: m.artifacts || [],
-                };
-              });
-              return {
-                id: t.id,
-                rawId: t.rawId,
-                shortId: t.shortId,
-                harness: t.harness,
-                harnessLabel: t.harnessLabel,
-                model: t.model,
-                title: t.title,
-                status: t.status,
-                turnState: t.turnState,
-                statusLabel: t.statusLabel,
-                project: t.project,
-                cwd: t.cwd,
-                lastActivity: t.lastActivity,
-                updatedAt: t.updatedAt,
-                lastConclusionAt: t.lastConclusionAt,
-                lastOutput: String(t.lastOutput || '').slice(0, 260),
-                runningSummary: String(t.runningSummary || '').slice(0, 200),
-                pendingApproval: t.pendingApproval || null,
-                changedFiles: Array.isArray(t.changedFiles) ? t.changedFiles.slice(-8) : [],
-                artifacts: t.artifacts || [],
-                messageCount: t.messageCount || 0,
-                totalTranscriptCount: t.totalTranscriptCount || t.messageCount || srcTr.length,
-                omittedTranscriptCount: Math.max(
-                  0,
-                  (t.totalTranscriptCount || t.messageCount || srcTr.length) - cachedTranscript.length
-                ),
-                wireTruncated: cacheSliced,
-                transcript: cachedTranscript,
-              };
-            }),
-          }
-          : { tasks: [] },
-      }));
-      localStorage.setItem(
-        'dsh_hub_state_cache_v1',
-        JSON.stringify({
-          cachedAt: now,
-          activeHostId: state?.activeHostId || '',
-          hosts: compactHosts,
-        })
-      );
+      const payload = buildCachedHubStateSnapshot(state, now);
+      localStorage.setItem('dsh_hub_state_cache_v1', JSON.stringify(payload));
     } catch { }
   }
 
@@ -11828,21 +11765,7 @@ export function initHubController() {
     try {
       const raw = localStorage.getItem('dsh_hub_state_cache_v1');
       if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (
-        parsed &&
-        Array.isArray(parsed.hosts) &&
-        parsed.hosts.length > 0 &&
-        Number(parsed.cachedAt || 0) > Date.now() - 60 * 60 * 1000
-      ) {
-        return {
-          hosts: parsed.hosts,
-          activeHostId: parsed.activeHostId || '',
-          migrations: [],
-          shares: [],
-          pushSubscriptions: [],
-        };
-      }
+      return restoreCachedHubStateSnapshot(JSON.parse(raw), Date.now());
     } catch { }
     return null;
   }
@@ -11960,6 +11883,7 @@ export function initHubController() {
         sessionStorage.setItem('dsh_reloaded_ui_build', targetBuild);
       } catch { }
     }
+    saveCachedHubStateSnapshot(hubState, { force: true });
     closeSSE();
     try {
       const nextUrl = new URL(window.location.href);
@@ -12003,6 +11927,9 @@ export function initHubController() {
     }
     preservePreviewUiState(nextState);
     hubState = nextState;
+    if (!isDemoMode && reconcileLocalPinnedMapFromState(pinnedMap, nextState)) {
+      try { localStorage.setItem('dsh_pinned_v4', JSON.stringify(pinnedMap)); } catch { }
+    }
     renderAccessApprovalBanner();
     try {
       window.__dshLastHubState = nextState;
@@ -13255,18 +13182,23 @@ export function initHubController() {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         resumeForegroundSync();
-      } else if (
-        document.visibilityState === 'hidden' &&
-        pendingBackgroundUiReload &&
-        !hasActiveUserInputInProgress() &&
-        !(typeof window !== 'undefined' && (window.__dshWalkKeepAliveActive || window.__dshWalkModeOpen))
-      ) {
-        pendingBackgroundUiReload = false;
-        reloadWithFreshAppShell(pendingTargetUiBuild);
+      } else {
+        saveCachedHubStateSnapshot(hubState, { force: true });
+        if (
+          pendingBackgroundUiReload &&
+          !hasActiveUserInputInProgress() &&
+          !(typeof window !== 'undefined' && (window.__dshWalkKeepAliveActive || window.__dshWalkModeOpen))
+        ) {
+          pendingBackgroundUiReload = false;
+          reloadWithFreshAppShell(pendingTargetUiBuild);
+        }
       }
     });
   }
   if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', () => {
+      saveCachedHubStateSnapshot(hubState, { force: true });
+    });
     window.addEventListener('focus', () => {
       clearHomeScreenAppBadge();
     });

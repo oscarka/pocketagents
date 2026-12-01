@@ -14,6 +14,11 @@ import {
   applyStateHysteresis,
   loadAntigravityIdeSessions,
 } from '../lib/antigravity-ide.js'
+import {
+  buildCachedHubStateSnapshot,
+  restoreCachedHubStateSnapshot,
+  reconcileLocalPinnedMapFromState,
+} from '../../hub/web/src/state/snapshot-cache.js'
 
 test('v0.9.54 anti-jitter sort: concurrent running sessions stay rock-steady by lastUserInputAt instead of leapfrogging on updatedAt ticks', () => {
   const mkRunning = (id, lastUserInputAt, updatedAt, pinned = true) => ({
@@ -212,4 +217,88 @@ test('v0.9.54 Antigravity discovery & hysteresis: older pinned sessions are resc
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('v0.9.55 snapshot cache & localStorage pin reconciliation: 0ms reload never flashes stale dsh_pinned_v4 ghost pins or drops IDE pins', () => {
+  const now = 1_796_109_600_000
+  const liveState = {
+    activeHostId: 'ccdemacbook-air',
+    sessionPinState: {
+      'agy-ide:google-run': { pinned: true, at: now - 1000, source: 'harness' },
+      'agy-ide:storm': { pinned: true, at: now - 2000, source: 'harness' },
+      'agy-ide:pocket': { pinned: true, at: now - 3000, source: 'client', converged: true },
+      'agy-ide:ppt-project': { pinned: false, at: now - 5000, source: 'harness' },
+    },
+    sessionReadState: {
+      'agy-ide:pocket': { unread: false, sig: 'conclusion:10:done', at: now - 100 },
+    },
+    hosts: [
+      {
+        hostId: 'ccdemacbook-air',
+        hostName: 'cc的MacBook Air',
+        online: true,
+        lastSeen: now - 500,
+        activelyConnected: true,
+        bridgeState: {
+          approvals: [{ code: 'AP-1', agentId: 'agy-ide:storm' }],
+          tasks: [
+            {
+              id: 'agy-ide:google-run',
+              title: 'Google Run',
+              pinned: true,
+              status: 'running',
+              updatedAt: now - 200,
+              lastUserInputAt: now - 60_000,
+              transcript: [{ role: 'user', text: 'check', time: now - 60_000 }],
+            },
+            {
+              id: 'agy-ide:storm',
+              title: '暴风2026',
+              pinned: true,
+              status: 'running',
+              updatedAt: now - 100,
+              lastUserInputAt: now - 30_000,
+              transcript: [{ role: 'user', text: 'render', time: now - 30_000 }],
+            },
+            {
+              id: 'agy-ide:ppt-project',
+              title: 'PPT Project',
+              pinned: false,
+              status: 'idle',
+              updatedAt: now - 4 * 3600_000,
+              transcript: [],
+            },
+          ],
+        },
+      },
+    ],
+  }
+
+  // 1. Legacy localStorage `pinnedMap` had stale PPT Project=true and lacked IDE-pinned 暴风2026
+  const legacyPinnedMap = {
+    'agy-ide:google-run': true,
+    'agy-ide:ppt-project': true,
+  }
+  const changed = reconcileLocalPinnedMapFromState(legacyPinnedMap, liveState)
+  assert.equal(changed, true)
+  assert.equal(Boolean(legacyPinnedMap['agy-ide:ppt-project']), false, 'Stale unpinned ghost PPT Project must be purged')
+  assert.equal(legacyPinnedMap['agy-ide:storm'], true)
+  assert.equal(legacyPinnedMap['agy-ide:pocket'], true)
+  assert.equal(legacyPinnedMap['agy-ide:google-run'], true)
+
+  // 2. Snapshot cache round-trip preserves sessionPinState, sessionReadState, task.pinned, task.lastUserInputAt, lastSeen & approvals
+  const serialized = JSON.stringify(buildCachedHubStateSnapshot(liveState, now))
+  const restored = restoreCachedHubStateSnapshot(JSON.parse(serialized), now + 1000)
+  assert.ok(restored)
+  assert.equal(restored.sessionPinState['agy-ide:storm']?.pinned, true)
+  assert.equal(restored.sessionPinState['agy-ide:ppt-project']?.pinned, false)
+  assert.equal(restored.sessionReadState['agy-ide:pocket']?.unread, false)
+  assert.equal(restored.hosts[0].lastSeen, now - 500)
+  assert.equal(restored.hosts[0].activelyConnected, true)
+  assert.equal(restored.hosts[0].bridgeState.approvals.length, 1)
+  const cachedStorm = restored.hosts[0].bridgeState.tasks.find(t => t.id === 'agy-ide:storm')
+  const cachedPpt = restored.hosts[0].bridgeState.tasks.find(t => t.id === 'agy-ide:ppt-project')
+  assert.equal(cachedStorm.pinned, true)
+  assert.equal(cachedStorm.lastUserInputAt, now - 30_000)
+  assert.equal(cachedPpt.pinned, false)
 })
