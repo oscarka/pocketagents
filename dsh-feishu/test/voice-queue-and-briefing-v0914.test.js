@@ -461,7 +461,11 @@ test('v0.9.45 native zero-WebView background briefing, /api/voice/diag ring buff
   assert.match(controllerSrc, /__dshGetVoiceAuthToken:\s*\(\)\s*=>\s*getToken\(\)/)
 
   // 5. Walk Mode frontend syncs native context, delegates hidden briefings, and deduplicates atomically
-  const voiceSheetsSrc = readFileSync(resolve(rootDir, 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8')
+  const voiceSheetsSrc = [
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/walkHelpers.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkWindowBridge.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkBriefingAndQueue.ts'), 'utf8'),
+  ].join('\n')
   const walkAudioSrc = readFileSync(resolve(rootDir, 'hub/web/src/voice/walkAudio.ts'), 'utf8')
   assert.match(voiceSheetsSrc, /buildWalkNativeExtraOpts/)
   assert.match(voiceSheetsSrc, /__dshOnNativeBackgroundBriefingsSynced/)
@@ -491,7 +495,13 @@ test('v0.9.48 Walk Mode auto-listen after briefing: synchronous walkPhaseRef upd
   const { readFileSync } = await import('node:fs')
   const { resolve } = await import('node:path')
   const rootDir = resolve(process.cwd())
-  const walkSrc = readFileSync(resolve(rootDir, 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8')
+  const walkSrc = [
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkSessionContext.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkWindowBridge.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkBriefingAndQueue.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkAudioPipeline.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkStreamAndBench.ts'), 'utf8'),
+  ].join('\n')
   const walkAudioSrc = readFileSync(resolve(rootDir, 'hub/web/src/voice/walkAudio.ts'), 'utf8')
 
   // 1. setWalkPhase & setWalkOpen MUST update their refs synchronously before Preact renders

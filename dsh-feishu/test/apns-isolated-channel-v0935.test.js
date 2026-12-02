@@ -192,7 +192,7 @@ test('v0.9.35 Web UI isolates native APNs route from Safari Web Push and transla
     readFile(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/features/push-and-security-controller.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/server.js'), 'utf8'),
-    readFile(resolve(process.cwd(), 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8'),
+    readFile(resolve(process.cwd(), 'hub/web/src/voice/useWalkWindowBridge.ts'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/voice/walkAudio.ts'), 'utf8'),
   ])
   assert.match(serverSrc, /\/api\/push\/apns\/subscribe/)

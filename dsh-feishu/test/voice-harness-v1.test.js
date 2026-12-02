@@ -207,7 +207,14 @@ test('Voice Harness v1: multi-turn new-task validation with NEW workspace creati
 test('Voice Harness v1 UI contracts: center AI hero icon without text label, docked AI tab, speed pill, queue bar, and draft card', () => {
   const rootDir = resolve(process.cwd())
   const bottomTabsSrc = readFileSync(resolve(rootDir, 'hub/web/src/components/BottomTabs.tsx'), 'utf8')
-  const walkSrc = readFileSync(resolve(rootDir, 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8')
+  const walkSrc = [
+    readFileSync(resolve(rootDir, 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/components/walk/WalkCanvas.tsx'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/components/walk/WalkQueueAndTriageCard.tsx'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/components/walk/WalkDraftAndPinCard.tsx'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkAudioPipeline.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkStreamAndBench.ts'), 'utf8'),
+  ].join('\n')
   const ctrlSrc = readFileSync(resolve(rootDir, 'hub/web/src/controller.js'), 'utf8')
 
   assert.match(bottomTabsSrc, /id="tab-ai"/)

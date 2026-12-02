@@ -701,7 +701,14 @@ test('v0.9.23 VoiceCopilot testCredential supports unsaved draft testing, SSRF &
 test('v0.9.29 native iOS shell audio bridge hooks and background SSE keepalive exemption', async () => {
   const fs = await import('node:fs');
   const walkAudioSrc = fs.readFileSync(new URL('../../hub/web/src/voice/walkAudio.ts', import.meta.url), 'utf8');
-  const voiceSheetsSrc = fs.readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8');
+  const voiceSheetsSrc = [
+    fs.readFileSync(new URL('../../hub/web/src/voice/walkHelpers.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkCanvas.tsx', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkMiniBar.tsx', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkPrefsSheet.tsx', import.meta.url), 'utf8'),
+  ].join('\n');
   const controllerSrc = fs.readFileSync(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8');
 
   assert.match(walkAudioSrc, /export function getNativeAudioBridge\(/);
@@ -852,7 +859,14 @@ test('v0.9.37 Walk Mode Option A follows Light/Dark/System theme variables and t
   const fs = await import('node:fs');
   const { translateZhStringToEn } = await import('../../hub/web/src/utils/i18n.js');
   const cssSrc = fs.readFileSync(new URL('../../hub/web/src/styles/app.css', import.meta.url), 'utf8');
-  const voiceSheetsSrc = fs.readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8');
+  const voiceSheetsSrc = [
+    fs.readFileSync(new URL('../../hub/web/src/voice/walkHelpers.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkCanvas.tsx', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkMiniBar.tsx', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkPrefsSheet.tsx', import.meta.url), 'utf8'),
+  ].join('\n');
 
   assert.match(cssSrc, /--walk-canvas:\s*#ffffff/);
   assert.match(cssSrc, /:root\[data-theme="dark"\] \.walk-mode-overlay/);
@@ -937,7 +951,14 @@ test('v0.9.40 Walk Mode Mini Bar, TopBar shortcut, Doubao TTS wake priority, and
   assert.equal(llmCalled, 0);
   assert.ok(verbRes.spokenReply.length > 300, `expected verbatim > 300 chars, got ${verbRes.spokenReply.length}`);
 
-  const voiceSheetsSrc = fs.readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8');
+  const voiceSheetsSrc = [
+    fs.readFileSync(new URL('../../hub/web/src/voice/walkHelpers.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkCanvas.tsx', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkMiniBar.tsx', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../../hub/web/src/components/walk/WalkPrefsSheet.tsx', import.meta.url), 'utf8'),
+  ].join('\n');
   const topBarSrc = fs.readFileSync(new URL('../../hub/web/src/components/TopBar.tsx', import.meta.url), 'utf8');
   assert.match(voiceSheetsSrc, /id="walkMinimizeBtn"/);
   assert.match(voiceSheetsSrc, /id="walkMiniBar"/);
@@ -1125,7 +1146,7 @@ test('v0.9.41 cloud TTS skips punctuation-only chunks, retries transient Seed-TT
   const [speechSrc, walkAudioSrc, sheetsSrc] = await Promise.all([
     readFile(resolve(process.cwd(), 'hub/web/src/chat/chat-speech-controller.js'), 'utf8'),
     readFile(resolve(process.cwd(), 'hub/web/src/voice/walkAudio.ts'), 'utf8'),
-    readFile(resolve(process.cwd(), 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8'),
+    readFile(resolve(process.cwd(), 'hub/web/src/voice/useWalkWindowBridge.ts'), 'utf8'),
   ]);
   assert.match(speechSrc, /__dshVoiceByokCanSpeak/);
   assert.match(speechSrc, /__dshVoiceByokStopSpeak/);

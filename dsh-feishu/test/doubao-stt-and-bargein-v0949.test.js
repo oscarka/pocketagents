@@ -157,7 +157,11 @@ test('v0.9.49 Frontend Chat Hold-to-Talk, Triage Deck, and Walk Mode barge-in wi
   const rootDir = resolve(process.cwd())
   const holdSrc = readFileSync(resolve(rootDir, 'hub/web/src/hooks/useVoiceInput.ts'), 'utf8')
   const triageSrc = readFileSync(resolve(rootDir, 'hub/web/src/triage-deck.js'), 'utf8')
-  const walkSrc = readFileSync(resolve(rootDir, 'hub/web/src/components/VoiceCopilotSheets.tsx'), 'utf8')
+  const walkSrc = [
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkSessionContext.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/voice/useWalkAudioPipeline.ts'), 'utf8'),
+    readFileSync(resolve(rootDir, 'hub/web/src/components/walk/WalkCanvas.tsx'), 'utf8'),
+  ].join('\n')
 
   assert.match(holdSrc, /__dshVoiceByokStt/)
   assert.match(holdSrc, /stopAndTranscribe\(\{\s*tailGraceMs:\s*150\s*\}\)/)

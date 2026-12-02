@@ -942,7 +942,11 @@ test('End-to-end /api/voice/stream Route B supports mid-playback barge-in after 
 test('Walk Mode streaming auto-standby, background yield, fast iOS post-briefing reply, and monotonic keep-alive contracts', async () => {
   const { readFileSync } = await import('node:fs')
   const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
-  const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
+  const walkSrc = [
+    readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkStreamAndBench.ts', import.meta.url), 'utf8'),
+  ].join('\n')
 
   assert.match(streamSrc, /idleStandbyMs/, 'streamAudio must support auto-silence standby timer')
   assert.match(streamSrc, /onIdleStandby/, 'streamAudio must invoke onIdleStandby callback on silence timeout')
@@ -1075,7 +1079,11 @@ test('End-to-end /api/voice/stream mode=stt_only uses cumulative result_type=ful
 test('Dictation first-sentence capture contracts: echoCancellation=false, warm worklet reuse, conditional iOS keep-alive release, and mic-ready UI', async () => {
   const { readFileSync } = await import('node:fs')
   const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
-  const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
+  const walkSrc = [
+    readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkStreamAndBench.ts', import.meta.url), 'utf8'),
+  ].join('\n')
   const holdSrc = readFileSync(new URL('../../hub/web/src/hooks/useVoiceInput.ts', import.meta.url), 'utf8')
 
   assert.match(streamSrc, /micReady:\s*true/, 'AudioWorklet must signal micReady on first CoreAudio buffer')
@@ -1174,7 +1182,11 @@ test('Pre-warmed /api/voice/stream WebSocket handles ping/pong cleanly before st
 test('Option 1 dictation speed-up contracts: WS pre-warm pool, 15s warm mic reuse, visibility/close release, and strictly ZERO chime', async () => {
   const { readFileSync } = await import('node:fs')
   const streamSrc = readFileSync(new URL('../../hub/web/src/voice/streamAudio.ts', import.meta.url), 'utf8')
-  const walkSrc = readFileSync(new URL('../../hub/web/src/components/VoiceCopilotSheets.tsx', import.meta.url), 'utf8')
+  const walkSrc = [
+    readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkStreamAndBench.ts', import.meta.url), 'utf8'),
+  ].join('\n')
   const navSrc = readFileSync(new URL('../../hub/web/src/chat/chat-reading-and-nav.js', import.meta.url), 'utf8')
   const holdSrc = readFileSync(new URL('../../hub/web/src/hooks/useVoiceInput.ts', import.meta.url), 'utf8')
   const gwSrc = readFileSync(new URL('../../hub/voice-stream-gateway.js', import.meta.url), 'utf8')

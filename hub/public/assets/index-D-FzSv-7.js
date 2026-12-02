@@ -1372,6 +1372,2628 @@ n.vnode = function(t) {
 		writable: !0
 	}), t.$$typeof = P, Q && Q(t);
 };
+// hub/web/src/voice/walkAudio.ts
+function getNativeAudioBridge() {
+	try {
+		if (typeof window === "undefined") return null;
+		const api = window.__dshNativeAudio;
+		return api && typeof api === "object" ? api : null;
+	} catch {
+		return null;
+	}
+}
+function isNativeIosShell() {
+	try {
+		if (typeof window === "undefined") return false;
+		return Boolean(window.__dshNativeShell?.platform === "ios-native" || window.__dshNativeAudio?.platform === "ios-native");
+	} catch {
+		return false;
+	}
+}
+async function setWalkBackgroundKeepAlive(active, duckMusic = true, keepMicWarm = false, proactiveBriefing = "approvals", useCloudTts = false, extraOpts) {
+	try {
+		if (typeof window !== "undefined") window.__dshWalkKeepAliveActive = Boolean(active);
+		const bridge = getNativeAudioBridge();
+		if (!bridge?.setBackgroundKeepAlive) return false;
+		return Boolean(await bridge.setBackgroundKeepAlive(Boolean(active), Boolean(duckMusic), Boolean(keepMicWarm), String(proactiveBriefing || "approvals"), Boolean(useCloudTts), extraOpts));
+	} catch {
+		return false;
+	}
+}
+function hasNativeZeroWebViewBackgroundBriefing() {
+	try {
+		const bridge = getNativeAudioBridge();
+		return Boolean(bridge && typeof bridge.speakBackgroundBriefing === "function");
+	} catch {
+		return false;
+	}
+}
+async function claimNativeBriefingKey(key) {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (!bridge?.claimBriefingKey || !key) return true;
+		return Boolean(await bridge.claimBriefingKey(key));
+	} catch {
+		return true;
+	}
+}
+async function delegateNativeBackgroundBriefing(item) {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (!bridge?.speakBackgroundBriefing) return false;
+		return Boolean(await bridge.speakBackgroundBriefing(item));
+	} catch {
+		return false;
+	}
+}
+async function drainNativeSpokenBriefings() {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (!bridge?.drainNativeSpokenBriefings) return [];
+		const list = await bridge.drainNativeSpokenBriefings();
+		return Array.isArray(list) ? list : [];
+	} catch {
+		return [];
+	}
+}
+async function canNativeAutoListenNow() {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (!bridge?.canAutoListenNow) return typeof document === "undefined" ? true : document.visibilityState !== "hidden" || isNativeIosShell();
+		return Boolean(await bridge.canAutoListenNow());
+	} catch {
+		return false;
+	}
+}
+function notifyNativeBackgroundWakeDone() {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (bridge?.notifyBackgroundWakeDone) bridge.notifyBackgroundWakeDone().catch(() => {});
+	} catch {}
+}
+function setNativePlaybackVolume(volume) {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (bridge?.setPlaybackVolume) {
+			const clamped = Math.max(.05, Math.min(1, Number(volume) || 1));
+			bridge.setPlaybackVolume(clamped).catch(() => {});
+		}
+	} catch {}
+}
+function postNativeVoiceDiag(event, detail = "", latencyMs = 0) {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (bridge?.postDiagEvent) bridge.postDiagEvent(String(event || "web_log"), String(detail || ""), Number(latencyMs) || 0).catch(() => {});
+	} catch {}
+}
+/**
+* Tell the native iOS shell that WKWebView is awake and actively generating cloud TTS
+* (e.g. Doubao / Volcengine Seed-TTS), cancelling the premature native Siri fallback timer.
+* Backward-compatible with PocketAgentsShell v1.1.1 via empty playBase64Audio disarm!
+*/
+function claimNativeBackgroundWakeForCloudTts() {
+	try {
+		const bridge = getNativeAudioBridge();
+		if (!bridge) return;
+		if (bridge.claimBackgroundWakeForCloudTts) bridge.claimBackgroundWakeForCloudTts().catch(() => {});
+		else if (bridge.playBase64Audio) bridge.playBase64Audio("", "audio/mpeg", {
+			duckMusic: false,
+			keepSessionAfter: false
+		}).catch(() => {});
+	} catch {}
+}
+/**
+* Configure the W3C / iOS Safari 16.4+ Audio Session API (`navigator.audioSession`).
+* - `'ambient'`: idle listening to Apple Music / Spotify at full stereo quality
+* - `'transient'`: short spoken prompt that ducks background music volume and auto-restores after
+* - `'play-and-record'`: full-duplex AirPods microphone + speaker voice interaction
+* - `'auto'`: release explicit audio session override when closing Walk Mode
+*/
+function setWalkAudioSessionMode(mode) {
+	if (isNativeIosShell()) return true;
+	try {
+		const as = typeof navigator !== "undefined" ? navigator.audioSession : null;
+		if (!as) return false;
+		if (as.type !== mode) as.type = mode;
+		return true;
+	} catch {
+		return false;
+	}
+}
+var sharedAudioCtx = null;
+var walkStreamAudioActive = false;
+/**
+* Mark whether full-duplex WebSocket streaming audio (`getUserMedia` + Web Audio output)
+* is currently active. While active inside the native iOS shell, we MUST NOT call Swift's
+* `nativeBridge.playEarcon` / `stopPlayback(true)` because they reconfigure `AVAudioSession`
+* to `.playback`, which immediately mutes/interrupts WebKit's live `getUserMedia` microphone!
+*/
+function setWalkStreamAudioActive(active) {
+	walkStreamAudioActive = Boolean(active);
+}
+function getAudioContext() {
+	if (typeof window === "undefined") return null;
+	const Ctor = window.AudioContext || window.webkitAudioContext;
+	if (!Ctor) return null;
+	try {
+		if (!sharedAudioCtx || sharedAudioCtx.state === "closed") sharedAudioCtx = new Ctor();
+		if (sharedAudioCtx && sharedAudioCtx.state === "suspended") sharedAudioCtx.resume().catch(() => {});
+		return sharedAudioCtx;
+	} catch {
+		return null;
+	}
+}
+function playEarcon(kind) {
+	const nativeBridge = getNativeAudioBridge();
+	if (nativeBridge?.playEarcon && !walkStreamAudioActive) {
+		nativeBridge.playEarcon(kind).catch(() => {});
+		return;
+	}
+	const ctx = getAudioContext();
+	if (!ctx) return;
+	try {
+		const now = ctx.currentTime;
+		const playTone = (freq, startOffset, dur, vol = .08, type = "sine") => {
+			const osc = ctx.createOscillator();
+			const gain = ctx.createGain();
+			osc.type = type;
+			osc.frequency.setValueAtTime(freq, now + startOffset);
+			gain.gain.setValueAtTime(1e-4, now + startOffset);
+			gain.gain.exponentialRampToValueAtTime(vol, now + startOffset + .015);
+			gain.gain.exponentialRampToValueAtTime(1e-4, now + startOffset + dur);
+			osc.connect(gain);
+			gain.connect(ctx.destination);
+			osc.start(now + startOffset);
+			osc.stop(now + startOffset + dur + .02);
+		};
+		if (kind === "listen") {
+			playTone(587.33, 0, .09, .07);
+			playTone(880, .07, .11, .07);
+		} else if (kind === "done") {
+			playTone(523.25, 0, .11, .08);
+			playTone(783.99, .1, .16, .08);
+		} else if (kind === "approval") {
+			playTone(659.25, 0, .1, .085, "triangle");
+			playTone(880, .11, .12, .085, "triangle");
+			playTone(1046.5, .23, .16, .07, "triangle");
+		} else if (kind === "pin_ok") {
+			playTone(698.46, 0, .09, .08);
+			playTone(1046.5, .09, .16, .09);
+		} else if (kind === "alert") {
+			playTone(392, 0, .14, .09, "triangle");
+			playTone(311.13, .15, .18, .09, "triangle");
+		}
+	} catch {}
+}
+function downsampleFloat32To16kInt16(input, inputSampleRate, targetRate = 16e3) {
+	if (!input.length) return /* @__PURE__ */ new Int16Array(0);
+	if (inputSampleRate === targetRate) {
+		const out = new Int16Array(input.length);
+		for (let i = 0; i < input.length; i += 1) {
+			const s = Math.max(-1, Math.min(1, input[i]));
+			out[i] = s < 0 ? s * 32768 : s * 32767;
+		}
+		return out;
+	}
+	const ratio = inputSampleRate / targetRate;
+	const outLength = Math.max(1, Math.round(input.length / ratio));
+	const out = new Int16Array(outLength);
+	for (let i = 0; i < outLength; i += 1) {
+		const pos = i * ratio;
+		const idx = Math.floor(pos);
+		const frac = pos - idx;
+		const s0 = input[idx] || 0;
+		const s1 = input[Math.min(idx + 1, input.length - 1)] || s0;
+		const val = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
+		out[i] = val < 0 ? val * 32768 : val * 32767;
+	}
+	return out;
+}
+function encodeInt16ToWavBytes(samples, sampleRate = 16e3) {
+	const dataBytes = samples.length * 2;
+	const buf = new ArrayBuffer(44 + dataBytes);
+	const view = new DataView(buf);
+	const writeStr = (offset, str) => {
+		for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
+	};
+	writeStr(0, "RIFF");
+	view.setUint32(4, 36 + dataBytes, true);
+	writeStr(8, "WAVE");
+	writeStr(12, "fmt ");
+	view.setUint32(16, 16, true);
+	view.setUint16(20, 1, true);
+	view.setUint16(22, 1, true);
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true);
+	view.setUint16(32, 2, true);
+	view.setUint16(34, 16, true);
+	writeStr(36, "data");
+	view.setUint32(40, dataBytes, true);
+	let offset = 44;
+	for (let i = 0; i < samples.length; i += 1) {
+		view.setInt16(offset, samples[i], true);
+		offset += 2;
+	}
+	return new Uint8Array(buf);
+}
+function uint8ToBase64(bytes) {
+	let binary = "";
+	const chunk = 32768;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		const slice = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+		binary += String.fromCharCode.apply(null, Array.from(slice));
+	}
+	return btoa(binary);
+}
+var AdaptiveLevelVad = class {
+	autoVad;
+	vadSilenceMs;
+	startedAt;
+	frames = 0;
+	minLvl = 1;
+	maxLvl = 0;
+	noiseFloor = .08;
+	jsHadSpeech = false;
+	jsPeakLvl = 0;
+	initSamples = [];
+	calibrated = false;
+	speechStreak = 0;
+	lastSpeechAt = 0;
+	recentWindow = [];
+	constructor({ autoVad = true, vadSilenceMs = 900, now = Date.now() } = {}) {
+		this.autoVad = Boolean(autoVad);
+		this.vadSilenceMs = Math.max(450, Number(vadSilenceMs) || 900);
+		this.startedAt = now;
+	}
+	getStats(now = Date.now()) {
+		return {
+			frames: this.frames,
+			minLvl: this.frames > 0 ? Math.round(this.minLvl * 1e3) / 1e3 : 0,
+			maxLvl: Math.round(this.maxLvl * 1e3) / 1e3,
+			noiseFloor: Math.round(this.noiseFloor * 1e3) / 1e3,
+			jsHadSpeech: this.jsHadSpeech,
+			jsPeakLvl: Math.round(this.jsPeakLvl * 1e3) / 1e3,
+			durMs: Math.max(0, Math.round(now - this.startedAt))
+		};
+	}
+	push(rawLvl, now = Date.now()) {
+		const lvl = Math.max(0, Math.min(1, Number(rawLvl) || 0));
+		this.frames += 1;
+		if (lvl < this.minLvl) this.minLvl = lvl;
+		if (lvl > this.maxLvl) this.maxLvl = lvl;
+		const elapsed = now - this.startedAt;
+		this.recentWindow.push({
+			t: now,
+			lvl
+		});
+		const windowKeepMs = this.vadSilenceMs + 250;
+		while (this.recentWindow.length > 0 && now - this.recentWindow[0].t > windowKeepMs) this.recentWindow.shift();
+		if (elapsed < 120) return {
+			shouldStop: false,
+			reason: ""
+		};
+		if (!this.calibrated && elapsed < 280) {
+			this.initSamples.push(lvl);
+			if (lvl >= .55) {
+				this.calibrated = true;
+				this.jsHadSpeech = true;
+				this.jsPeakLvl = Math.max(this.jsPeakLvl, lvl);
+				this.lastSpeechAt = now;
+			}
+			return {
+				shouldStop: false,
+				reason: ""
+			};
+		}
+		if (!this.calibrated) {
+			this.calibrated = true;
+			if (this.initSamples.length > 0) {
+				const sorted = [...this.initSamples].sort((a, b) => a - b);
+				const lowSample = sorted[Math.floor(sorted.length * .35)] ?? sorted[0];
+				this.noiseFloor = Math.min(.28, Math.max(.01, lowSample));
+			}
+		}
+		const speechStartThr = Math.min(.45, Math.max(.11, this.noiseFloor * 1.9 + .055));
+		const speechKeepThr = Math.min(.36, Math.max(.085, this.noiseFloor * 1.45 + .035));
+		if (!this.jsHadSpeech) {
+			if (lvl < speechStartThr) {
+				this.speechStreak = 0;
+				this.noiseFloor = lvl < this.noiseFloor ? this.noiseFloor * .72 + lvl * .28 : Math.min(.28, this.noiseFloor * .94 + lvl * .06);
+			} else {
+				this.speechStreak += 1;
+				this.jsPeakLvl = Math.max(this.jsPeakLvl, lvl);
+				if (this.speechStreak >= 2 || lvl >= speechStartThr + .1) {
+					this.jsHadSpeech = true;
+					this.lastSpeechAt = now;
+				}
+			}
+			return {
+				shouldStop: false,
+				reason: ""
+			};
+		}
+		if (lvl > this.jsPeakLvl) this.jsPeakLvl = lvl;
+		if (lvl >= Math.max(speechKeepThr, Math.min(.22, this.jsPeakLvl * .24))) this.lastSpeechAt = now;
+		if (!this.autoVad || elapsed < 650) return {
+			shouldStop: false,
+			reason: ""
+		};
+		if (now - this.lastSpeechAt >= this.vadSilenceMs) return {
+			shouldStop: true,
+			reason: "js_vad_silence"
+		};
+		if (this.jsPeakLvl >= .35 && this.recentWindow.length >= 8) {
+			if (this.recentWindow[this.recentWindow.length - 1].t - this.recentWindow[0].t >= this.vadSilenceMs) {
+				let wMin = 1;
+				let wMax = 0;
+				for (const p of this.recentWindow) {
+					if (p.lvl < wMin) wMin = p.lvl;
+					if (p.lvl > wMax) wMax = p.lvl;
+				}
+				if (wMax <= this.jsPeakLvl * .45 && wMax - wMin <= .075) return {
+					shouldStop: true,
+					reason: "js_vad_agc_plateau"
+				};
+			}
+		}
+		return {
+			shouldStop: false,
+			reason: ""
+		};
+	}
+};
+var WalkWavRecorder = class {
+	stream = null;
+	audioCtx = null;
+	sourceNode = null;
+	procNode = null;
+	silentGain = null;
+	chunks = [];
+	sampleRate = 48e3;
+	startedAt = 0;
+	hadSpeech = false;
+	lastVoiceAt = 0;
+	active = false;
+	stoppingNative = false;
+	nativeMode = false;
+	nativeUnsubs = [];
+	nativeVad = null;
+	nativeProbeTimer = null;
+	nativeNoSpeechTimer = null;
+	maxTimer = null;
+	noSpeechTimer = null;
+	onAutoStop = null;
+	clearNativeTimers() {
+		if (this.nativeProbeTimer) {
+			clearTimeout(this.nativeProbeTimer);
+			this.nativeProbeTimer = null;
+		}
+		if (this.nativeNoSpeechTimer) {
+			clearTimeout(this.nativeNoSpeechTimer);
+			this.nativeNoSpeechTimer = null;
+		}
+	}
+	clearNativeListeners() {
+		this.clearNativeTimers();
+		for (const fn of this.nativeUnsubs) try {
+			fn();
+		} catch {}
+		this.nativeUnsubs = [];
+	}
+	isRecording() {
+		return this.active;
+	}
+	getLastStats() {
+		if (this.nativeVad) return this.nativeVad.getStats();
+		return {
+			frames: this.chunks.length,
+			minLvl: 0,
+			maxLvl: 0,
+			noiseFloor: 0,
+			jsHadSpeech: this.hadSpeech,
+			jsPeakLvl: 0,
+			durMs: this.startedAt ? Math.max(0, Date.now() - this.startedAt) : 0
+		};
+	}
+	async start(opts = {}) {
+		if (this.active) return;
+		const nativeBridge = getNativeAudioBridge();
+		if (nativeBridge?.startRecording) {
+			this.active = true;
+			this.stoppingNative = false;
+			this.nativeMode = true;
+			this.startedAt = Date.now();
+			this.onAutoStop = opts.onAutoStop || null;
+			this.clearNativeListeners();
+			const autoVad = Boolean(opts.autoVad);
+			const vadSilenceMs = Math.max(450, Number(opts.vadSilenceMs) || 900);
+			const noSpeechTimeoutMs = Number(opts.noSpeechTimeoutMs) || 0;
+			const vad = new AdaptiveLevelVad({
+				autoVad,
+				vadSilenceMs
+			});
+			this.nativeVad = vad;
+			let delivered = false;
+			const deliverOnce = (res, reason, silentTimeout = false) => {
+				if (delivered) return;
+				delivered = true;
+				this.active = false;
+				this.stoppingNative = false;
+				this.nativeMode = false;
+				this.clearNativeListeners();
+				if (res && this.onAutoStop) this.onAutoStop({
+					...res,
+					hadSpeech: Boolean(res.hadSpeech || vad.jsHadSpeech),
+					silentTimeout: Boolean(res.silentTimeout || silentTimeout),
+					stopReason: res.stopReason || reason
+				});
+			};
+			const triggerNativeAdaptiveStop = async (reason, silentTimeout = false) => {
+				if (!this.active || this.stoppingNative || delivered) return;
+				this.stoppingNative = true;
+				this.clearNativeTimers();
+				try {
+					const res = nativeBridge.stopRecording ? await nativeBridge.stopRecording() : null;
+					if (!delivered) {
+						if (res && typeof res === "object" && res.wavBase64) deliverOnce(res, reason, silentTimeout);
+						else deliverOnce({
+							wavBase64: "",
+							byteLength: 0,
+							durationMs: vad.getStats().durMs,
+							sampleRate: 16e3,
+							hadSpeech: false,
+							silentTimeout: true,
+							stopReason: reason
+						}, reason, true);
+					}
+				} catch {
+					if (!delivered) {
+						this.active = false;
+						this.stoppingNative = false;
+						this.nativeMode = false;
+						this.clearNativeListeners();
+					}
+				}
+			};
+			if (nativeBridge.on) {
+				this.nativeUnsubs.push(nativeBridge.on("level", (detail) => {
+					if (!this.active || this.stoppingNative) return;
+					const lvl = typeof detail === "number" ? detail : Number(detail?.level || 0);
+					opts.onLevel?.(lvl);
+					const decision = vad.push(lvl);
+					if (decision.shouldStop) triggerNativeAdaptiveStop(decision.reason, false);
+				}));
+				this.nativeUnsubs.push(nativeBridge.on("recordingAutoStop", (detail) => {
+					if (delivered) return;
+					deliverOnce(detail, detail?.silentTimeout ? "native_no_speech_timeout" : "native_vad", Boolean(detail?.silentTimeout));
+				}));
+			}
+			this.nativeProbeTimer = setTimeout(() => {
+				if (!this.active || this.stoppingNative) return;
+				const st = vad.getStats();
+				const deadTap = st.frames === 0;
+				opts.onMicProbe?.({
+					...st,
+					deadTap
+				});
+			}, 2500);
+			if (noSpeechTimeoutMs >= 1500) this.nativeNoSpeechTimer = setTimeout(() => {
+				if (!this.active || this.stoppingNative) return;
+				if (!vad.jsHadSpeech) triggerNativeAdaptiveStop("js_no_speech_timeout", true);
+			}, noSpeechTimeoutMs + 350);
+			try {
+				await nativeBridge.startRecording({
+					autoVad,
+					vadSilenceMs,
+					noSpeechTimeoutMs,
+					maxDurationMs: Math.max(3e3, Number(opts.maxDurationMs) || 25e3)
+				});
+				return;
+			} catch (err) {
+				this.active = false;
+				this.stoppingNative = false;
+				this.nativeMode = false;
+				this.clearNativeListeners();
+				throw err;
+			}
+		}
+		if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风采集（需 HTTPS 或 localhost 环境）");
+		setWalkAudioSessionMode("play-and-record");
+		const audioConstraints = { audio: {
+			channelCount: 1,
+			echoCancellation: true,
+			noiseSuppression: true,
+			autoGainControl: true
+		} };
+		let stream;
+		try {
+			stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+		} catch (err) {
+			if (/audiosession|category|compatible with audio capture/i.test(String(err?.message || ""))) {
+				setWalkAudioSessionMode("auto");
+				stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+			} else throw err;
+		}
+		const Ctor = window.AudioContext || window.webkitAudioContext;
+		if (!Ctor) {
+			stream.getTracks().forEach((t) => t.stop());
+			throw new Error("当前浏览器不支持 WebAudio 音频处理");
+		}
+		const ctx = new Ctor();
+		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+		this.stream = stream;
+		this.audioCtx = ctx;
+		this.sampleRate = ctx.sampleRate || 48e3;
+		this.chunks = [];
+		this.startedAt = Date.now();
+		this.hadSpeech = false;
+		this.lastVoiceAt = this.startedAt;
+		this.active = true;
+		this.onAutoStop = opts.onAutoStop || null;
+		const autoVad = Boolean(opts.autoVad);
+		const vadSilenceMs = Math.max(400, Number(opts.vadSilenceMs) || 850);
+		const maxDurationMs = Math.max(3e3, Number(opts.maxDurationMs) || 25e3);
+		const source = ctx.createMediaStreamSource(stream);
+		const proc = ctx.createScriptProcessor(4096, 1, 1);
+		const silentGain = ctx.createGain();
+		silentGain.gain.value = 0;
+		proc.onaudioprocess = (ev) => {
+			if (!this.active) return;
+			const input = ev.inputBuffer.getChannelData(0);
+			const copy = new Float32Array(input.length);
+			copy.set(input);
+			this.chunks.push(copy);
+			let sumSq = 0;
+			for (let i = 0; i < copy.length; i += 1) sumSq += copy[i] * copy[i];
+			const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
+			const normalizedLevel = Math.min(1, rms * 7.5);
+			opts.onLevel?.(normalizedLevel);
+			const now = Date.now();
+			if (rms > .012) {
+				this.hadSpeech = true;
+				this.lastVoiceAt = now;
+			} else if (autoVad && this.hadSpeech && now - this.startedAt > 550 && now - this.lastVoiceAt >= vadSilenceMs) {
+				const res = this.stop();
+				if (res && this.onAutoStop) this.onAutoStop(res);
+			}
+		};
+		source.connect(proc);
+		proc.connect(silentGain);
+		silentGain.connect(ctx.destination);
+		this.sourceNode = source;
+		this.procNode = proc;
+		this.silentGain = silentGain;
+		const noSpeechTimeoutMs = Number(opts.noSpeechTimeoutMs) || 0;
+		if (noSpeechTimeoutMs >= 1500) this.noSpeechTimer = setTimeout(() => {
+			if (!this.active || this.hadSpeech) return;
+			const res = this.stop();
+			if (res && this.onAutoStop) this.onAutoStop({
+				...res,
+				silentTimeout: true
+			});
+		}, noSpeechTimeoutMs);
+		this.maxTimer = setTimeout(() => {
+			if (!this.active) return;
+			const res = this.stop();
+			if (res && this.onAutoStop) this.onAutoStop(res);
+		}, maxDurationMs);
+	}
+	async stopAsync() {
+		if (!this.active) return null;
+		if (this.nativeMode) {
+			this.active = false;
+			this.nativeMode = false;
+			this.clearNativeListeners();
+			const nativeBridge = getNativeAudioBridge();
+			if (!nativeBridge?.stopRecording) return null;
+			try {
+				const res = await nativeBridge.stopRecording();
+				return res && typeof res === "object" && res.wavBase64 ? res : null;
+			} catch {
+				return null;
+			}
+		}
+		return this.stop();
+	}
+	stop() {
+		if (!this.active) return null;
+		if (this.nativeMode) {
+			this.active = false;
+			this.nativeMode = false;
+			this.clearNativeListeners();
+			getNativeAudioBridge()?.stopRecording?.().catch(() => {});
+			return null;
+		}
+		this.active = false;
+		if (this.maxTimer) {
+			clearTimeout(this.maxTimer);
+			this.maxTimer = null;
+		}
+		if (this.noSpeechTimer) {
+			clearTimeout(this.noSpeechTimer);
+			this.noSpeechTimer = null;
+		}
+		const durationMs = Math.max(0, Date.now() - this.startedAt);
+		const hadSpeech = this.hadSpeech;
+		const srcRate = this.sampleRate;
+		const chunks = this.chunks;
+		this.chunks = [];
+		try {
+			this.procNode?.disconnect();
+			this.sourceNode?.disconnect();
+			this.silentGain?.disconnect();
+		} catch {}
+		try {
+			this.stream?.getTracks().forEach((t) => t.stop());
+		} catch {}
+		try {
+			this.audioCtx?.close();
+		} catch {}
+		this.procNode = null;
+		this.sourceNode = null;
+		this.silentGain = null;
+		this.stream = null;
+		this.audioCtx = null;
+		let totalLen = 0;
+		for (const c of chunks) totalLen += c.length;
+		const merged = new Float32Array(totalLen);
+		let offset = 0;
+		for (const c of chunks) {
+			merged.set(c, offset);
+			offset += c.length;
+		}
+		const wavBytes = encodeInt16ToWavBytes(downsampleFloat32To16kInt16(merged, srcRate, 16e3), 16e3);
+		return {
+			wavBase64: uint8ToBase64(wavBytes),
+			byteLength: wavBytes.length,
+			durationMs,
+			sampleRate: 16e3,
+			hadSpeech
+		};
+	}
+};
+var WalkBargeInMonitor = class {
+	active = false;
+	nativeMode = false;
+	nativeUnsubs = [];
+	stream = null;
+	audioCtx = null;
+	sourceNode = null;
+	procNode = null;
+	silentGain = null;
+	clearNativeListeners() {
+		for (const fn of this.nativeUnsubs) try {
+			fn();
+		} catch {}
+		this.nativeUnsubs = [];
+	}
+	isActive() {
+		return this.active;
+	}
+	async start(opts) {
+		if (this.active) return true;
+		const minSpeechMs = Math.max(250, Number(opts.minSpeechMs) || 420);
+		const vadSilenceMs = Math.max(450, Number(opts.vadSilenceMs) || 700);
+		const maxDurationMs = Math.max(3e3, Number(opts.maxDurationMs) || 1e4);
+		const rmsThreshold = Number(opts.rmsThreshold) || .028;
+		const nativeBridge = getNativeAudioBridge();
+		if (isNativeIosShell()) {
+			if (!nativeBridge?.startBargeInMonitor || !nativeBridge.on) return false;
+			this.active = true;
+			this.nativeMode = true;
+			this.clearNativeListeners();
+			this.nativeUnsubs.push(nativeBridge.on("bargeInCandidate", (detail) => {
+				if (!this.active) return;
+				if (detail && typeof detail === "object" && detail.wavBase64) opts.onCandidate(detail);
+			}));
+			try {
+				if (!await nativeBridge.startBargeInMonitor({
+					minSpeechMs,
+					vadSilenceMs,
+					maxDurationMs,
+					rmsThreshold
+				})) {
+					this.active = false;
+					this.nativeMode = false;
+					this.clearNativeListeners();
+					return false;
+				}
+				return true;
+			} catch {
+				this.active = false;
+				this.nativeMode = false;
+				this.clearNativeListeners();
+				return false;
+			}
+		}
+		if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return false;
+		try {
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+				channelCount: 1,
+				echoCancellation: true,
+				noiseSuppression: true,
+				autoGainControl: true
+			} });
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (!Ctor) {
+				stream.getTracks().forEach((t) => t.stop());
+				return false;
+			}
+			const ctx = new Ctor();
+			if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+			const sampleRate = ctx.sampleRate || 48e3;
+			const preRollMaxSamples = Math.round(sampleRate * .35);
+			let preRoll = [];
+			let preRollSamples = 0;
+			let capturing = false;
+			let speechStreakMs = 0;
+			let captureStartedAt = 0;
+			let lastVoiceAt = 0;
+			let capturedChunks = [];
+			const flushCaptured = () => {
+				if (!capturing || !capturedChunks.length) return;
+				const durationMs = Math.max(0, Date.now() - captureStartedAt);
+				const chunks = capturedChunks;
+				capturing = false;
+				speechStreakMs = 0;
+				capturedChunks = [];
+				preRoll = [];
+				preRollSamples = 0;
+				let total = 0;
+				for (const c of chunks) total += c.length;
+				const merged = new Float32Array(total);
+				let offset = 0;
+				for (const c of chunks) {
+					merged.set(c, offset);
+					offset += c.length;
+				}
+				const wavBytes = encodeInt16ToWavBytes(downsampleFloat32To16kInt16(merged, sampleRate, 16e3), 16e3);
+				opts.onCandidate({
+					wavBase64: uint8ToBase64(wavBytes),
+					byteLength: wavBytes.length,
+					durationMs,
+					sampleRate: 16e3,
+					hadSpeech: true
+				});
+			};
+			const source = ctx.createMediaStreamSource(stream);
+			const proc = ctx.createScriptProcessor(2048, 1, 1);
+			const silentGain = ctx.createGain();
+			silentGain.gain.value = 0;
+			proc.onaudioprocess = (ev) => {
+				if (!this.active) return;
+				const input = ev.inputBuffer.getChannelData(0);
+				const copy = new Float32Array(input.length);
+				copy.set(input);
+				const frameMs = copy.length / sampleRate * 1e3;
+				let sumSq = 0;
+				for (let i = 0; i < copy.length; i += 1) sumSq += copy[i] * copy[i];
+				const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
+				const now = Date.now();
+				if (!capturing) {
+					preRoll.push(copy);
+					preRollSamples += copy.length;
+					while (preRollSamples > preRollMaxSamples && preRoll.length > 1) {
+						const removed = preRoll.shift();
+						preRollSamples -= removed.length;
+					}
+					if (rms >= rmsThreshold) {
+						speechStreakMs += frameMs;
+						if (speechStreakMs >= minSpeechMs) {
+							capturing = true;
+							captureStartedAt = now;
+							lastVoiceAt = now;
+							capturedChunks = preRoll.slice();
+							preRoll = [];
+							preRollSamples = 0;
+						}
+					} else speechStreakMs = Math.max(0, speechStreakMs - frameMs * 1.5);
+				} else {
+					capturedChunks.push(copy);
+					if (rms >= rmsThreshold * .65) lastVoiceAt = now;
+					if (now - lastVoiceAt >= vadSilenceMs || now - captureStartedAt >= maxDurationMs) flushCaptured();
+				}
+			};
+			source.connect(proc);
+			proc.connect(silentGain);
+			silentGain.connect(ctx.destination);
+			this.stream = stream;
+			this.audioCtx = ctx;
+			this.sourceNode = source;
+			this.procNode = proc;
+			this.silentGain = silentGain;
+			this.active = true;
+			this.nativeMode = false;
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	stop() {
+		if (!this.active) return;
+		this.active = false;
+		if (this.nativeMode) {
+			this.nativeMode = false;
+			this.clearNativeListeners();
+			getNativeAudioBridge()?.stopBargeInMonitor?.().catch(() => {});
+			return;
+		}
+		try {
+			this.procNode?.disconnect();
+			this.sourceNode?.disconnect();
+			this.silentGain?.disconnect();
+		} catch {}
+		try {
+			this.stream?.getTracks().forEach((t) => t.stop());
+		} catch {}
+		try {
+			this.audioCtx?.close();
+		} catch {}
+		this.procNode = null;
+		this.sourceNode = null;
+		this.silentGain = null;
+		this.stream = null;
+		this.audioCtx = null;
+	}
+};
+var WalkSpeechPlayer = class {
+	runId = 0;
+	activeAudio = null;
+	activeSource = null;
+	activeGain = null;
+	playbackCtx = null;
+	activeObjectUrl = "";
+	abortCtrl = null;
+	playing = false;
+	currentVolume = 1;
+	setVolume(volume) {
+		const v = Math.max(.05, Math.min(1, Number(volume) || 1));
+		this.currentVolume = v;
+		try {
+			if (this.activeAudio) this.activeAudio.volume = v;
+			if (this.activeGain) this.activeGain.gain.value = v;
+		} catch {}
+		setNativePlaybackVolume(v);
+	}
+	currentPlaybackRate = 1;
+	setPlaybackRate(rate) {
+		const r = Math.max(.75, Math.min(2, Math.round((Number(rate) || 1) * 20) / 20));
+		this.currentPlaybackRate = r;
+		if (this.activeSource) try {
+			this.activeSource.playbackRate.value = r;
+		} catch {}
+		if (this.activeAudio) try {
+			this.activeAudio.playbackRate = r;
+		} catch {}
+		return r;
+	}
+	getPlaybackRate() {
+		return this.currentPlaybackRate;
+	}
+	/**
+	* Call synchronously inside a user tap/click handler BEFORE any async fetch()
+	* so iOS Safari / Home-Screen PWA unlocks audio playback reliably across async TTS calls.
+	*/
+	unlockAudio() {
+		try {
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (!Ctor) return;
+			if (!this.playbackCtx || this.playbackCtx.state === "closed") this.playbackCtx = new Ctor();
+			if (this.playbackCtx.state === "suspended") this.playbackCtx.resume().catch(() => {});
+			const buf = this.playbackCtx.createBuffer(1, 1, 22050);
+			const src = this.playbackCtx.createBufferSource();
+			src.buffer = buf;
+			src.connect(this.playbackCtx.destination);
+			src.start(0);
+		} catch {}
+	}
+	isPlaying() {
+		return this.playing;
+	}
+	stop() {
+		this.runId += 1;
+		this.playing = false;
+		if (this.abortCtrl) {
+			try {
+				this.abortCtrl.abort();
+			} catch {}
+			this.abortCtrl = null;
+		}
+		if (this.activeSource) {
+			try {
+				this.activeSource.onended = null;
+				this.activeSource.stop();
+				this.activeSource.disconnect();
+			} catch {}
+			this.activeSource = null;
+		}
+		if (this.activeAudio) {
+			try {
+				this.activeAudio.pause();
+				this.activeAudio.src = "";
+			} catch {}
+			this.activeAudio = null;
+		}
+		if (this.activeObjectUrl) {
+			try {
+				URL.revokeObjectURL(this.activeObjectUrl);
+			} catch {}
+			this.activeObjectUrl = "";
+		}
+		try {
+			if (typeof window !== "undefined" && window.speechSynthesis) window.speechSynthesis.cancel();
+		} catch {}
+		const nativeBridge = getNativeAudioBridge();
+		if (nativeBridge?.stopPlayback && !walkStreamAudioActive) nativeBridge.stopPlayback(true).catch(() => {});
+	}
+	async playAudioBase64(base64, mimeType = "audio/mpeg", opts = {}) {
+		const myRun = this.runId;
+		try {
+			if (typeof window !== "undefined" && window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) window.speechSynthesis.cancel();
+		} catch {}
+		const nativeBridge = getNativeAudioBridge();
+		if (nativeBridge?.playBase64Audio) try {
+			const ok = await nativeBridge.playBase64Audio(base64, mimeType || "audio/mpeg", {
+				duckMusic: opts.duckMusic !== false,
+				keepSessionAfter: Boolean(opts.keepSessionAfter)
+			});
+			return Boolean(ok) && this.runId === myRun;
+		} catch {
+			return false;
+		}
+		const bin = atob(base64);
+		const bytes = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+		if (this.playbackCtx && this.playbackCtx.state !== "closed") try {
+			if (this.playbackCtx.state === "suspended") await this.playbackCtx.resume().catch(() => {});
+			const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+			const decoded = await new Promise((resolve, reject) => {
+				const maybePromise = this.playbackCtx.decodeAudioData(arrayBuf, (b) => resolve(b), (err) => reject(err || /* @__PURE__ */ new Error("decode failed")));
+				if (maybePromise && typeof maybePromise.then === "function") maybePromise.then(resolve, reject);
+			});
+			if (this.runId !== myRun) return false;
+			return await new Promise((resolve) => {
+				const src = this.playbackCtx.createBufferSource();
+				const gain = this.playbackCtx.createGain();
+				gain.gain.value = this.currentVolume;
+				src.buffer = decoded;
+				try {
+					src.playbackRate.value = this.currentPlaybackRate;
+				} catch {}
+				src.connect(gain);
+				gain.connect(this.playbackCtx.destination);
+				this.activeSource = src;
+				this.activeGain = gain;
+				src.onended = () => {
+					if (this.activeSource === src) {
+						this.activeSource = null;
+						this.activeGain = null;
+					}
+					resolve(this.runId === myRun);
+				};
+				src.start(0);
+			});
+		} catch {}
+		const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
+		const url = URL.createObjectURL(blob);
+		if (this.runId !== myRun) {
+			URL.revokeObjectURL(url);
+			return false;
+		}
+		this.activeObjectUrl = url;
+		const audio = new Audio(url);
+		audio.playsInline = true;
+		try {
+			audio.playbackRate = this.currentPlaybackRate;
+		} catch {}
+		this.activeAudio = audio;
+		return new Promise((resolve) => {
+			const cleanup = (ok) => {
+				if (this.activeAudio === audio) this.activeAudio = null;
+				if (this.activeObjectUrl === url) {
+					URL.revokeObjectURL(url);
+					this.activeObjectUrl = "";
+				}
+				resolve(ok);
+			};
+			audio.onended = () => cleanup(true);
+			audio.onerror = () => cleanup(false);
+			const p = audio.play();
+			if (p && typeof p.catch === "function") p.catch(() => cleanup(false));
+		});
+	}
+	async speakNativeBrowser(text, rate = 1, opts = {}) {
+		const myRun = this.runId;
+		const nativeBridge = getNativeAudioBridge();
+		if (nativeBridge?.speakSystemText) try {
+			const ok = await nativeBridge.speakSystemText(text, rate, {
+				duckMusic: opts.duckMusic !== false,
+				keepSessionAfter: Boolean(opts.keepSessionAfter)
+			});
+			return Boolean(ok) && this.runId === myRun;
+		} catch {
+			return false;
+		}
+		return new Promise((resolve) => {
+			if (typeof window === "undefined" || !window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") {
+				resolve(false);
+				return;
+			}
+			try {
+				window.speechSynthesis.cancel();
+				const u = new SpeechSynthesisUtterance(text);
+				u.lang = /[\u4e00-\u9fa5]/.test(text) ? "zh-CN" : "en-US";
+				u.rate = Math.max(.6, Math.min(2, Number(rate) || 1));
+				u.onend = () => resolve(this.runId === myRun);
+				u.onerror = () => resolve(false);
+				window.speechSynthesis.speak(u);
+			} catch {
+				resolve(false);
+			}
+		});
+	}
+	async speakChunksProgressive(chunks, { useCloudTts, fetchTts, speechRate = 1, duckMusicMode = false, keepAudioSessionAfter = false, allowNativeFallback = false, onFirstLatency, onStateChange, onCloudTtsError }) {
+		this.stop();
+		this.setPlaybackRate(speechRate);
+		const list = (chunks || []).map((c) => String(c || "").trim()).filter((c) => Boolean(c) && /[\p{L}\p{N}]/u.test(c));
+		if (list.length === 0) return;
+		const myRun = this.runId;
+		const ctrl = new AbortController();
+		this.abortCtrl = ctrl;
+		this.playing = true;
+		if (duckMusicMode) setWalkAudioSessionMode("transient");
+		onStateChange?.(true);
+		const fetchChunkWithRetry = async (text) => {
+			const delays = [
+				0,
+				450,
+				1e3
+			];
+			let lastRes = {
+				ok: false,
+				error: "TTS failed"
+			};
+			for (let attempt = 0; attempt < delays.length; attempt += 1) {
+				if (this.runId !== myRun || ctrl.signal.aborted) return {
+					ok: false,
+					aborted: true
+				};
+				if (delays[attempt] > 0) {
+					await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+					if (this.runId !== myRun || ctrl.signal.aborted) return {
+						ok: false,
+						aborted: true
+					};
+				}
+				try {
+					const r = await fetchTts(text, ctrl.signal);
+					if (r?.skippedEmpty || r?.ok && r.audioBase64 || r?.useBrowserSpeech) return r;
+					lastRes = r || { ok: false };
+				} catch (err) {
+					if (ctrl.signal.aborted || err?.name === "AbortError") return {
+						ok: false,
+						aborted: true
+					};
+					lastRes = {
+						ok: false,
+						error: String(err?.message || "network error")
+					};
+				}
+			}
+			return lastRes;
+		};
+		try {
+			if (!useCloudTts) {
+				await this.speakNativeBrowser(list.join(" "), speechRate, {
+					duckMusic: duckMusicMode,
+					keepSessionAfter: keepAudioSessionAfter
+				});
+				return;
+			}
+			let anyCloudPlayed = false;
+			let reportedCloudErr = false;
+			let nextPromise = fetchChunkWithRetry(list[0]);
+			for (let i = 0; i < list.length; i += 1) {
+				if (this.runId !== myRun) break;
+				const res = await nextPromise;
+				if (this.runId !== myRun || res?.aborted) break;
+				if (i + 1 < list.length) nextPromise = fetchChunkWithRetry(list[i + 1]);
+				else nextPromise = null;
+				if (i === 0 && typeof res?.latencyMs === "number") onFirstLatency?.(res.latencyMs);
+				if (res?.skippedEmpty) continue;
+				const chunkOpts = {
+					duckMusic: duckMusicMode,
+					keepSessionAfter: keepAudioSessionAfter || i + 1 < list.length
+				};
+				if (res?.ok && res.audioBase64) {
+					if (await this.playAudioBase64(res.audioBase64, res.mimeType || "audio/mpeg", chunkOpts)) anyCloudPlayed = true;
+					else if (this.runId === myRun && !anyCloudPlayed && allowNativeFallback) await this.speakNativeBrowser(list[i], speechRate, chunkOpts);
+				} else if (this.runId === myRun) {
+					if (!anyCloudPlayed && allowNativeFallback) await this.speakNativeBrowser(list[i], speechRate, chunkOpts);
+					else if (!reportedCloudErr) {
+						reportedCloudErr = true;
+						onCloudTtsError?.(String(res?.error || "云端语音合成暂时失败，已跳过该段"));
+					}
+				}
+			}
+		} finally {
+			if (this.runId === myRun) {
+				this.playing = false;
+				this.abortCtrl = null;
+				if (duckMusicMode && !keepAudioSessionAfter) setWalkAudioSessionMode("ambient");
+				onStateChange?.(false);
+			}
+		}
+	}
+};
+var WalkWakeLockManager = class {
+	sentinel = null;
+	wanted = false;
+	visHandler = null;
+	isActive() {
+		return Boolean(this.sentinel);
+	}
+	async enable() {
+		this.wanted = true;
+		if (!this.visHandler && typeof document !== "undefined") {
+			this.visHandler = () => {
+				if (this.wanted && document.visibilityState === "visible") this._acquire();
+			};
+			document.addEventListener("visibilitychange", this.visHandler);
+		}
+		return this._acquire();
+	}
+	async _acquire() {
+		try {
+			const wl = navigator?.wakeLock;
+			if (!wl || typeof wl.request !== "function") return false;
+			this.sentinel = await wl.request("screen");
+			this.sentinel?.addEventListener?.("release", () => {
+				this.sentinel = null;
+			});
+			return true;
+		} catch {
+			this.sentinel = null;
+			return false;
+		}
+	}
+	async disable() {
+		this.wanted = false;
+		if (this.visHandler && typeof document !== "undefined") {
+			document.removeEventListener("visibilitychange", this.visHandler);
+			this.visHandler = null;
+		}
+		if (this.sentinel) {
+			try {
+				await this.sentinel.release();
+			} catch {}
+			this.sentinel = null;
+		}
+	}
+};
+function bindWalkMediaSession(handlers) {
+	if (isNativeIosShell()) return () => {};
+	const ms = typeof navigator !== "undefined" ? navigator.mediaSession : null;
+	if (!ms || typeof ms.setActionHandler !== "function") return () => {};
+	try {
+		if (typeof window.MediaMetadata === "function") ms.metadata = new window.MediaMetadata({
+			title: "PocketAgents 随行语音总管",
+			artist: "Walk Mode · AirPods Ready",
+			album: "Hands-Free AI Copilot"
+		});
+		ms.setActionHandler("play", () => handlers.onToggleListen());
+		ms.setActionHandler("pause", () => handlers.onStopSpeaking());
+		ms.setActionHandler("nexttrack", () => handlers.onNextBriefing());
+		ms.setActionHandler("previoustrack", () => handlers.onToggleListen());
+	} catch {}
+	return () => {
+		try {
+			ms.setActionHandler("play", null);
+			ms.setActionHandler("pause", null);
+			ms.setActionHandler("nexttrack", null);
+			ms.setActionHandler("previoustrack", null);
+		} catch {}
+	};
+}
+// hub/web/src/voice/provider-routing.js
+var PROTOCOL_LABELS = {
+	native: "手机自带免费",
+	openai_compat: "OpenAI 兼容",
+	gemini: "Gemini 原生",
+	volcengine_voice: "火山豆包语音",
+	volcengine_asr: "火山听写",
+	volcengine_tts: "火山播报",
+	dashscope: "阿里云百炼",
+	deepgram: "Deepgram"
+};
+var STAGE_CAPABILITIES = {
+	openai_compat: [
+		"stt",
+		"brain",
+		"tts",
+		"realtime"
+	],
+	gemini: [
+		"stt",
+		"brain",
+		"tts"
+	],
+	volcengine_voice: [
+		"stt",
+		"tts",
+		"realtime"
+	],
+	volcengine_asr: ["stt"],
+	volcengine_tts: ["tts"],
+	dashscope: [
+		"stt",
+		"brain",
+		"realtime"
+	],
+	deepgram: ["stt"]
+};
+var BUILTIN_PROVIDER_DIRECTORY = [
+	{
+		key: "volcengine_voice",
+		name: "火山豆包语音（识别 / 合成 / Seeduplex）",
+		label: "火山豆包语音",
+		provider: "volcengine_voice",
+		baseUrl: "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+		keyPlaceholder: "粘贴火山「豆包语音」API Key（同一把 Key 管听和说）",
+		keyHelp: "在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。",
+		defaultModels: [
+			{
+				id: "m_volc_asr2",
+				model: "volc.seedasr.sauc.duration",
+				label: "豆包流式识别 2.0",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "m_volc_auc2",
+				model: "volc.seedasr.auc",
+				label: "豆包录音识别 2.0",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "m_volc_tts3",
+				model: "doubao-seed-tts-3.0",
+				label: "豆包团子 3.0",
+				kind: "tts",
+				voice: "multi_female_tuanzi_v3_uranus_bigtts"
+			}
+		],
+		presetHints: [
+			{
+				label: "+ 流式识别 2.0",
+				model: "volc.seedasr.sauc.duration",
+				displayName: "豆包流式识别 2.0",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				label: "+ 豆包合成 3.0",
+				model: "doubao-seed-tts-3.0",
+				displayName: "豆包团子 3.0",
+				kind: "tts",
+				voice: "multi_female_tuanzi_v3_uranus_bigtts"
+			},
+			{
+				label: "+ 豆包合成 2.0",
+				model: "seed-tts-2.0",
+				displayName: "豆包合成 2.0",
+				kind: "tts",
+				voice: "zh_female_vv_uranus_bigtts"
+			},
+			{
+				label: "+ 录音识别 2.0",
+				model: "volc.seedasr.auc",
+				displayName: "豆包录音识别 2.0",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				label: "+ Seeduplex (预留)",
+				model: "doubao-seeduplex",
+				displayName: "豆包 Seeduplex",
+				kind: "realtime",
+				voice: ""
+			}
+		]
+	},
+	{
+		key: "ark",
+		name: "火山方舟 Ark（DeepSeek / 豆包语言模型）",
+		label: "火山方舟 Ark",
+		provider: "openai_compat",
+		baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+		keyPlaceholder: "粘贴火山方舟 API Key",
+		keyHelp: "在火山方舟控制台创建 API Key，适合充当「组合模式」里的极速大脑（Flash / Lite）。",
+		defaultModels: [{
+			id: "m_ark_flash",
+			model: "deepseek-v4-1-flash-261017",
+			label: "DeepSeek Flash",
+			kind: "brain",
+			voice: ""
+		}],
+		presetHints: [
+			{
+				label: "+ DeepSeek Flash",
+				model: "deepseek-v4-1-flash-261017",
+				displayName: "DeepSeek Flash",
+				kind: "brain",
+				voice: ""
+			},
+			{
+				label: "+ 豆包 2.0 Lite",
+				model: "doubao-seed-2-0-lite-260215",
+				displayName: "豆包 2.0 Lite",
+				kind: "brain",
+				voice: ""
+			},
+			{
+				label: "+ DeepSeek V3",
+				model: "deepseek-v3-250324",
+				displayName: "DeepSeek V3",
+				kind: "brain",
+				voice: ""
+			}
+		]
+	},
+	{
+		key: "deepseek",
+		name: "DeepSeek 官方（语言模型）",
+		label: "DeepSeek 官方",
+		provider: "openai_compat",
+		baseUrl: "https://api.deepseek.com/v1",
+		keyPlaceholder: "粘贴 DeepSeek API Key（sk-...）",
+		keyHelp: "从 platform.deepseek.com 获取，性价比极高的语音大脑。",
+		defaultModels: [{
+			id: "m_ds_chat",
+			model: "deepseek-chat",
+			label: "DeepSeek Chat",
+			kind: "brain",
+			voice: ""
+		}],
+		presetHints: [{
+			label: "+ deepseek-chat",
+			model: "deepseek-chat",
+			displayName: "DeepSeek Chat",
+			kind: "brain",
+			voice: ""
+		}, {
+			label: "+ deepseek-reasoner",
+			model: "deepseek-reasoner",
+			displayName: "DeepSeek Reasoner",
+			kind: "brain",
+			voice: ""
+		}]
+	},
+	{
+		key: "openai",
+		name: "OpenAI 官方（语言 / 识别 / 合成 / Realtime）",
+		label: "OpenAI 官方",
+		provider: "openai_compat",
+		baseUrl: "https://api.openai.com/v1",
+		keyPlaceholder: "粘贴 OpenAI API Key（sk-proj-...）",
+		keyHelp: "1 把 OpenAI 官方 Key 即可按需用于组合模式（听/想/说）或端到端 Realtime 极速通话。",
+		defaultModels: [
+			{
+				id: "m_oai_brain",
+				model: "gpt-4o-mini",
+				label: "GPT-4o Mini",
+				kind: "brain",
+				voice: ""
+			},
+			{
+				id: "m_oai_stt",
+				model: "gpt-4o-mini-transcribe",
+				label: "OpenAI 实时听写",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "m_oai_tts",
+				model: "gpt-4o-mini-tts",
+				label: "OpenAI 语音合成",
+				kind: "tts",
+				voice: "shimmer"
+			},
+			{
+				id: "m_oai_rt",
+				model: "gpt-realtime-mini",
+				label: "OpenAI Realtime",
+				kind: "realtime",
+				voice: "shimmer"
+			}
+		],
+		presetHints: [
+			{
+				label: "+ gpt-4o-mini",
+				model: "gpt-4o-mini",
+				displayName: "GPT-4o Mini",
+				kind: "brain",
+				voice: ""
+			},
+			{
+				label: "+ 实时听写",
+				model: "gpt-4o-mini-transcribe",
+				displayName: "OpenAI 实时听写",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				label: "+ 语音合成",
+				model: "gpt-4o-mini-tts",
+				displayName: "OpenAI 语音合成",
+				kind: "tts",
+				voice: "shimmer"
+			},
+			{
+				label: "+ Realtime 实时",
+				model: "gpt-realtime-mini",
+				displayName: "OpenAI Realtime",
+				kind: "realtime",
+				voice: "shimmer"
+			}
+		]
+	},
+	{
+		key: "dashscope",
+		name: "阿里云百炼（千问实时听写 / Omni / 语言）",
+		label: "阿里云百炼",
+		provider: "dashscope",
+		baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		keyPlaceholder: "粘贴阿里云百炼 API Key（sk-...）",
+		keyHelp: "1 把百炼 Key 既可只当「流式听写」，也可一键开启「Qwen Omni 端到端实时通话」。",
+		defaultModels: [
+			{
+				id: "m_qwen_stt",
+				model: "qwen3-asr-flash-realtime",
+				label: "千问实时听写",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "m_qwen_rt",
+				model: "qwen3.8-omni-flash-realtime",
+				label: "千问 Omni 实时",
+				kind: "realtime",
+				voice: "Tina"
+			},
+			{
+				id: "m_qwen_llm",
+				model: "qwen-flash",
+				label: "千问 Flash",
+				kind: "brain",
+				voice: ""
+			}
+		],
+		presetHints: [
+			{
+				label: "+ 千问实时听写",
+				model: "qwen3-asr-flash-realtime",
+				displayName: "千问实时听写",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				label: "+ 千问 Omni 实时",
+				model: "qwen3.8-omni-flash-realtime",
+				displayName: "千问 Omni 实时",
+				kind: "realtime",
+				voice: "Tina"
+			},
+			{
+				label: "+ 千问 Flash",
+				model: "qwen-flash",
+				displayName: "千问 Flash",
+				kind: "brain",
+				voice: ""
+			}
+		]
+	},
+	{
+		key: "deepgram",
+		name: "Deepgram（全球流式听写 · Nova-3）",
+		label: "Deepgram",
+		provider: "deepgram",
+		baseUrl: "https://api.deepgram.com/v1",
+		keyPlaceholder: "粘贴 Deepgram API Key",
+		keyHelp: "全球首选流式实时听写，新账号送 $200 额度，中英混杂与编程术语极准。",
+		defaultModels: [{
+			id: "m_dg_nova3",
+			model: "nova-3",
+			label: "Nova-3 多语种流式",
+			kind: "stt",
+			voice: ""
+		}],
+		presetHints: [{
+			label: "+ nova-3",
+			model: "nova-3",
+			displayName: "Nova-3 多语种流式",
+			kind: "stt",
+			voice: ""
+		}, {
+			label: "+ nova-2",
+			model: "nova-2",
+			displayName: "Nova-2 流式",
+			kind: "stt",
+			voice: ""
+		}]
+	},
+	{
+		key: "gemini",
+		name: "Google Gemini（语言 / 识别 / 合成）",
+		label: "Google Gemini",
+		provider: "gemini",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		keyPlaceholder: "粘贴 Gemini API Key（AIza...）",
+		keyHelp: "支持语言模型思考、录音听写和 Gemini 语音合成。",
+		defaultModels: [{
+			id: "m_gem_llm",
+			model: "gemini-2.5-flash",
+			label: "Gemini 2.5 Flash",
+			kind: "brain",
+			voice: ""
+		}, {
+			id: "m_gem_tts",
+			model: "gemini-2.5-flash-preview-tts",
+			label: "Gemini 语音合成",
+			kind: "tts",
+			voice: "Kore"
+		}],
+		presetHints: [{
+			label: "+ gemini-2.5-flash",
+			model: "gemini-2.5-flash",
+			displayName: "Gemini 2.5 Flash",
+			kind: "brain",
+			voice: ""
+		}, {
+			label: "+ gemini-2.5-tts",
+			model: "gemini-2.5-flash-preview-tts",
+			displayName: "Gemini 语音合成",
+			kind: "tts",
+			voice: "Kore"
+		}]
+	},
+	{
+		key: "siliconflow",
+		name: "硅基流动（OpenAI 兼容）",
+		label: "硅基流动",
+		provider: "openai_compat",
+		baseUrl: "https://api.siliconflow.cn/v1",
+		keyPlaceholder: "粘贴 SiliconFlow API Key（sk-...）",
+		keyHelp: "国内高速聚合接口，支持点「获取可用模型」自动拉取。",
+		defaultModels: [{
+			id: "m_sf_ds",
+			model: "deepseek-ai/DeepSeek-V3",
+			label: "DeepSeek-V3",
+			kind: "brain",
+			voice: ""
+		}],
+		presetHints: [{
+			label: "+ DeepSeek-V3",
+			model: "deepseek-ai/DeepSeek-V3",
+			displayName: "DeepSeek-V3",
+			kind: "brain",
+			voice: ""
+		}, {
+			label: "+ Qwen2.5-72B",
+			model: "Qwen/Qwen2.5-72B-Instruct",
+			displayName: "Qwen2.5-72B",
+			kind: "brain",
+			voice: ""
+		}]
+	},
+	{
+		key: "openrouter",
+		name: "OpenRouter（全球多模型聚合）",
+		label: "OpenRouter",
+		provider: "openai_compat",
+		baseUrl: "https://openrouter.ai/api/v1",
+		keyPlaceholder: "粘贴 OpenRouter API Key（sk-or-...）",
+		keyHelp: "一把 Key 路由 Claude / GPT / DeepSeek / Gemini 等主流大脑。",
+		defaultModels: [{
+			id: "m_or_mini",
+			model: "openai/gpt-4o-mini",
+			label: "GPT-4o Mini",
+			kind: "brain",
+			voice: ""
+		}],
+		presetHints: [{
+			label: "+ openai/gpt-4o-mini",
+			model: "openai/gpt-4o-mini",
+			displayName: "GPT-4o Mini",
+			kind: "brain",
+			voice: ""
+		}, {
+			label: "+ anthropic/claude-3.5-haiku",
+			model: "anthropic/claude-3.5-haiku",
+			displayName: "Claude 3.5 Haiku",
+			kind: "brain",
+			voice: ""
+		}]
+	}
+];
+var TTS_VOICE_OPTIONS = {
+	volcengine_voice: [
+		{
+			label: "团子 3.0 女声",
+			value: "multi_female_tuanzi_v3_uranus_bigtts"
+		},
+		{
+			label: "vv 自然女声 (2.0)",
+			value: "zh_female_vv_uranus_bigtts"
+		},
+		{
+			label: "小荷 温柔女声 (2.0)",
+			value: "zh_female_xiaohe_uranus_bigtts"
+		},
+		{
+			label: "阳光男声 (2.0)",
+			value: "zh_male_m191_uranus_bigtts"
+		}
+	],
+	volcengine_tts: [
+		{
+			label: "vv 自然女声",
+			value: "zh_female_vv_uranus_bigtts"
+		},
+		{
+			label: "小荷 温柔女声",
+			value: "zh_female_xiaohe_uranus_bigtts"
+		},
+		{
+			label: "阳光男声",
+			value: "zh_male_m191_uranus_bigtts"
+		},
+		{
+			label: "涛诚 稳重男声",
+			value: "zh_male_taocheng_uranus_bigtts"
+		}
+	],
+	dashscope: [
+		{
+			label: "Tina (自然女声)",
+			value: "Tina"
+		},
+		{
+			label: "Cherry (清甜女声)",
+			value: "Cherry"
+		},
+		{
+			label: "Serena (知性女声)",
+			value: "Serena"
+		},
+		{
+			label: "Ethan (温和男声)",
+			value: "Ethan"
+		}
+	],
+	gemini: [
+		{
+			label: "Kore (知性女声)",
+			value: "Kore"
+		},
+		{
+			label: "Puck (轻快)",
+			value: "Puck"
+		},
+		{
+			label: "Aoede (柔和)",
+			value: "Aoede"
+		},
+		{
+			label: "Zephyr (清亮)",
+			value: "Zephyr"
+		}
+	],
+	openai_compat: [
+		{
+			label: "shimmer (自然)",
+			value: "shimmer"
+		},
+		{
+			label: "alloy (中性)",
+			value: "alloy"
+		},
+		{
+			label: "nova (清晰女声)",
+			value: "nova"
+		},
+		{
+			label: "coral (自然)",
+			value: "coral"
+		}
+	]
+};
+function providerSupportsStage(provider, stage) {
+	return (STAGE_CAPABILITIES[String(provider || "")] || []).includes(stage);
+}
+/**
+* Returns the effective editable model entries for a credential.
+* Honors explicit `cred.models` if present, otherwise synthesizes clean entries from legacy fields.
+*/
+function getCredentialModels(cred) {
+	if (!cred) return [];
+	if (Array.isArray(cred.models) && cred.models.length > 0) return cred.models.filter((m) => m && m.model).map((m, idx) => ({
+		id: String(m.id || `m_${idx + 1}`),
+		model: String(m.model).trim(),
+		label: String(m.label || m.model).trim(),
+		kind: String(m.kind || "brain").toLowerCase(),
+		voice: String(m.voice || "").trim()
+	}));
+	const p = String(cred.provider || "").toLowerCase();
+	if (p === "volcengine_voice") {
+		const res = String(cred.resourceId || "volc.seedasr.sauc.duration").trim();
+		const list = [{
+			id: "legacy_stt",
+			model: res,
+			label: res.includes(".sauc") ? "豆包流式识别 2.0" : res,
+			kind: "stt",
+			voice: ""
+		}];
+		if (cred.defaultVoice || /3\.0|seed-tts/i.test(String(cred.defaultModel || ""))) {
+			const tm = String(cred.defaultModel || "doubao-seed-tts-3.0").trim();
+			list.push({
+				id: "legacy_tts",
+				model: tm,
+				label: /3\.0/i.test(tm) ? "豆包合成 3.0" : "豆包合成 2.0",
+				kind: "tts",
+				voice: String(cred.defaultVoice || "multi_female_tuanzi_v3_uranus_bigtts")
+			});
+		}
+		return list;
+	}
+	if (p === "volcengine_asr") {
+		const res = String(cred.resourceId || "volc.bigasr.auc_turbo").trim();
+		return [{
+			id: "legacy_asr",
+			model: res,
+			label: res.includes(".sauc") ? "豆包流式识别 2.0" : res,
+			kind: "stt",
+			voice: ""
+		}];
+	}
+	if (p === "volcengine_tts") {
+		const res = String(cred.resourceId || "seed-tts-2.0").trim();
+		return [{
+			id: "legacy_tts",
+			model: res,
+			label: /3\.0/i.test(res) ? "豆包合成 3.0" : res,
+			kind: "tts",
+			voice: String(cred.defaultVoice || (/3\.0/i.test(res) ? "multi_female_tuanzi_v3_uranus_bigtts" : "zh_female_vv_uranus_bigtts"))
+		}];
+	}
+	if (p === "deepgram") {
+		const m = String(cred.defaultModel || "nova-3").trim();
+		return [{
+			id: "legacy_dg",
+			model: m,
+			label: m,
+			kind: "stt",
+			voice: ""
+		}];
+	}
+	if (p === "dashscope") {
+		const m = String(cred.defaultModel || "qwen3-asr-flash-realtime").trim();
+		return [
+			{
+				id: "legacy_ds_stt",
+				model: /asr/i.test(m) ? m : "qwen3-asr-flash-realtime",
+				label: "千问实时听写",
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "legacy_ds_rt",
+				model: /omni/i.test(m) ? m : "qwen3.8-omni-flash-realtime",
+				label: "千问 Omni 实时",
+				kind: "realtime",
+				voice: String(cred.defaultVoice || "Tina")
+			},
+			{
+				id: "legacy_ds_llm",
+				model: !/asr|omni|realtime/i.test(m) ? m : "qwen-flash",
+				label: "千问 Flash",
+				kind: "brain",
+				voice: ""
+			}
+		];
+	}
+	if (p === "gemini") {
+		const m = String(cred.defaultModel || "gemini-2.5-flash").trim();
+		return [
+			{
+				id: "legacy_gem_llm",
+				model: m,
+				label: m,
+				kind: "brain",
+				voice: ""
+			},
+			{
+				id: "legacy_gem_stt",
+				model: m,
+				label: `${m} (听写)`,
+				kind: "stt",
+				voice: ""
+			},
+			{
+				id: "legacy_gem_tts",
+				model: /tts/i.test(m) ? m : "gemini-2.5-flash-preview-tts",
+				label: "Gemini 合成",
+				kind: "tts",
+				voice: String(cred.defaultVoice || "Kore")
+			}
+		];
+	}
+	const host = extractHostFromUrl(cred.baseUrl).toLowerCase();
+	const m = String(cred.defaultModel || "").trim();
+	if (host === "api.openai.com") return [
+		{
+			id: "legacy_oai_llm",
+			model: m || "gpt-4o-mini",
+			label: m || "gpt-4o-mini",
+			kind: "brain",
+			voice: ""
+		},
+		{
+			id: "legacy_oai_stt",
+			model: "gpt-4o-mini-transcribe",
+			label: "OpenAI 实时听写",
+			kind: "stt",
+			voice: ""
+		},
+		{
+			id: "legacy_oai_tts",
+			model: "gpt-4o-mini-tts",
+			label: "OpenAI 合成",
+			kind: "tts",
+			voice: String(cred.defaultVoice || "shimmer")
+		},
+		{
+			id: "legacy_oai_rt",
+			model: "gpt-realtime-mini",
+			label: "OpenAI Realtime",
+			kind: "realtime",
+			voice: String(cred.defaultVoice || "shimmer")
+		}
+	];
+	const inferredKind = /whisper|transcribe|\basr\b|sensevoice/i.test(m) ? "stt" : /\btts\b|speech|cosyvoice/i.test(m) ? "tts" : /realtime|omni/i.test(m) ? "realtime" : "brain";
+	return [{
+		id: "legacy_oai_single",
+		model: m || inferDefaultBrainModel(cred),
+		label: m || inferDefaultBrainModel(cred),
+		kind: inferredKind,
+		voice: inferredKind === "tts" ? String(cred.defaultVoice || "alloy") : ""
+	}];
+}
+/**
+* Returns the distinct capability kinds supported by a concrete credential: subset of ['brain', 'stt', 'tts', 'realtime'].
+*/
+function getCredentialCapabilities(cred) {
+	if (!cred) return [];
+	const models = getCredentialModels(cred);
+	const kinds = new Set(models.map((m) => m.kind));
+	return [
+		"brain",
+		"stt",
+		"tts",
+		"realtime"
+	].filter((k) => kinds.has(k));
+}
+function findBuiltinPresetForCredential(cred) {
+	if (!cred) return null;
+	const p = String(cred.provider || "").toLowerCase();
+	const host = extractHostFromUrl(cred.baseUrl).toLowerCase();
+	if (p === "volcengine_voice") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "volcengine_voice") || null;
+	if (p === "dashscope") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "dashscope") || null;
+	if (p === "deepgram") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "deepgram") || null;
+	if (p === "gemini") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "gemini") || null;
+	if (p === "openai_compat") {
+		if (host === "api.openai.com") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "openai") || null;
+		if (host.includes("deepseek.com")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "deepseek") || null;
+		if (host.includes("volces.com") || host.includes("ark.")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "ark") || null;
+		if (host.includes("siliconflow")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "siliconflow") || null;
+		if (host.includes("openrouter.ai")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "openrouter") || null;
+	}
+	return null;
+}
+function isModelIdStreamingStt(provider = "", modelId = "", baseUrl = "") {
+	const p = String(provider || "").toLowerCase();
+	const m = String(modelId || "").toLowerCase();
+	const u = String(baseUrl || "").toLowerCase();
+	if (p === "dashscope" || p === "deepgram") return true;
+	if (p === "volcengine_asr" || p === "volcengine_voice") return m.includes(".sauc") || u.includes("/sauc/");
+	if (p === "openai_compat") return extractHostFromUrl(baseUrl).toLowerCase() === "api.openai.com" || /realtime|stream/i.test(m);
+	return false;
+}
+/**
+* Builds clean dropdown options for a given Control Center stage ('stt' | 'brain' | 'tts' | 'realtime').
+* Value is `'cred:<id>'` when a provider has 1 model of that kind, or `'cred:<id>::<model>'` when multiple exist.
+*/
+function getStageModelOptions(stage, credentials = []) {
+	const options = [];
+	for (const cred of credentials || []) {
+		if (!cred || cred.enabled === false) continue;
+		const matchedModels = getCredentialModels(cred).filter((m) => m.kind === stage);
+		if (matchedModels.length === 0) continue;
+		const decorateStt = (text, modelId) => {
+			if (stage !== "stt") return text;
+			const tag = isModelIdStreamingStt(cred.provider, modelId, cred.baseUrl) ? "流式" : "录音";
+			return text.includes(tag) ? text : `${text} (${tag})`;
+		};
+		if (matchedModels.length === 1) {
+			const m = matchedModels[0];
+			const display = decorateStt(m.label && m.label !== m.model ? m.label : cred.label, m.model);
+			options.push({
+				value: `cred:${cred.id}`,
+				credId: cred.id,
+				model: m.model,
+				voice: m.voice || cred.defaultVoice || "",
+				streaming: stage === "stt" ? isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl) : false,
+				label: display,
+				shortLabel: m.label || cred.label,
+				cred
+			});
+		} else for (const m of matchedModels) {
+			const rawDisplay = m.label && m.label !== m.model ? m.label : `${cred.label} · ${m.model}`;
+			options.push({
+				value: `cred:${cred.id}::${m.model}`,
+				credId: cred.id,
+				model: m.model,
+				voice: m.voice || cred.defaultVoice || "",
+				streaming: stage === "stt" ? isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl) : false,
+				label: decorateStt(rawDisplay, m.model),
+				shortLabel: m.label || m.model,
+				cred
+			});
+		}
+	}
+	return options;
+}
+function getStageModelSelectValue(stageCfg, stage, credentials = []) {
+	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return "native";
+	const matched = resolveStageCred(stageCfg, credentials);
+	if (!matched) return `missing:${stageCfg.provider}`;
+	const kindModels = getCredentialModels(matched).filter((m) => m.kind === stage);
+	if (kindModels.length > 1) {
+		const exact = kindModels.find((m) => m.model === stageCfg.model);
+		return `cred:${matched.id}::${(exact || kindModels[0]).model}`;
+	}
+	return `cred:${matched.id}`;
+}
+function extractHostFromUrl(rawUrl = "") {
+	const s = String(rawUrl || "").trim();
+	if (!s) return "";
+	try {
+		return new URL(s).host;
+	} catch {
+		return s.replace(/^https?:\/\//i, "").split("/")[0] || s;
+	}
+}
+function inferDefaultBrainModel(cred) {
+	if (!cred) return "rule-router";
+	if (cred.provider === "dashscope") {
+		const m = String(cred.defaultModel || "").trim();
+		return m && !/asr|omni|realtime/i.test(m) ? m : "qwen-flash";
+	}
+	if (cred.defaultModel && String(cred.defaultModel).trim()) return String(cred.defaultModel).trim();
+	if (cred.provider === "gemini") return "gemini-2.5-flash";
+	const u = String(cred.baseUrl || "").toLowerCase();
+	if (u.includes("deepseek")) return "deepseek-chat";
+	if (u.includes("volces.com") || u.includes("ark.")) return "doubao-seed-2-0-lite-260215";
+	if (u.includes("groq.com")) return "llama-3.3-70b-versatile";
+	if (u.includes("siliconflow")) return "deepseek-ai/DeepSeek-V3";
+	if (u.includes("11434") || u.includes("ollama")) return "qwen2.5:7b";
+	return "gpt-4o-mini";
+}
+function inferStageModelForCred(cred, stage) {
+	if (!cred) {
+		if (stage === "stt") return "browser-web-speech";
+		if (stage === "brain") return "rule-router";
+		return "browser-speech-synthesis";
+	}
+	if (Array.isArray(cred.models) && cred.models.length > 0) {
+		const exact = cred.models.find((item) => item && item.kind === stage && item.model);
+		if (exact) return String(exact.model).trim();
+	}
+	const m = String(cred.defaultModel || "").trim();
+	if (cred.provider === "volcengine_voice") {
+		if (stage === "tts") return String(cred.defaultModel || "doubao-seed-tts-3.0").trim() || "doubao-seed-tts-3.0";
+		if (stage === "realtime") return "doubao-seeduplex";
+		return String(cred.resourceId || "").trim() || "volc.seedasr.sauc.duration";
+	}
+	if (cred.provider === "volcengine_asr") return String(cred.resourceId || "").trim() || "volc.bigasr.auc_turbo";
+	if (cred.provider === "volcengine_tts") return String(cred.resourceId || "").trim() || "seed-tts-2.0";
+	if (cred.provider === "dashscope") {
+		if (stage === "stt") return /asr/i.test(m) ? m : "qwen3-asr-flash-realtime";
+		if (stage === "realtime") return /omni/i.test(m) ? m : "qwen3.8-omni-flash-realtime";
+		return inferDefaultBrainModel(cred);
+	}
+	if (cred.provider === "deepgram") return m || "nova-3";
+	if (cred.provider === "gemini") {
+		if (stage === "tts") return /tts/i.test(m) ? m : "gemini-2.5-flash-preview-tts";
+		return m || "gemini-2.5-flash";
+	}
+	if (stage === "stt") {
+		if (/whisper|transcribe|asr|audio|sensevoice/i.test(m)) return m;
+		return "gpt-4o-mini-transcribe";
+	}
+	if (stage === "realtime") return /realtime/i.test(m) ? m : "gpt-realtime-mini";
+	if (stage === "tts") {
+		if (/tts|speech|cosyvoice|fish/i.test(m)) return m;
+		return "gpt-4o-mini-tts";
+	}
+	return inferDefaultBrainModel(cred);
+}
+function inferStageVoiceForCred(cred, prevVoice = "", modelId = "") {
+	if (!cred) return "system-default";
+	if (Array.isArray(cred.models) && cred.models.length > 0) {
+		const match = modelId && cred.models.find((item) => item && item.kind === "tts" && item.model === modelId && item.voice) || cred.models.find((item) => item && item.kind === "tts" && item.voice);
+		if (match?.voice) return String(match.voice).trim();
+	}
+	const v = String(cred.defaultVoice || "").trim();
+	if (v) return v;
+	const pv = String(prevVoice || "").trim();
+	if (cred.provider === "volcengine_tts" || cred.provider === "volcengine_voice") {
+		if (/3\.0/i.test(String(modelId || cred.resourceId || cred.defaultModel || "")) || /voice\.cn-beijing\.volces\.com|text-to-speech/i.test(String(cred.baseUrl || ""))) return pv && pv.includes("_v3_") ? pv : "multi_female_tuanzi_v3_uranus_bigtts";
+		return pv && pv.startsWith("zh_") ? pv : "zh_female_vv_uranus_bigtts";
+	}
+	if (cred.provider === "gemini") return pv && [
+		"Kore",
+		"Puck",
+		"Aoede",
+		"Zephyr",
+		"Fenrir"
+	].includes(pv) ? pv : "Kore";
+	if (cred.provider === "openai_compat") return pv && pv !== "system-default" ? pv : "alloy";
+	return "system-default";
+}
+/**
+* Resolves a stage config to a concrete PublicCredential from credentials[], or null if native / missing.
+*/
+function resolveStageCred(stageCfg, credentials = []) {
+	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return null;
+	const list = Array.isArray(credentials) ? credentials : [];
+	if (stageCfg.credId) {
+		const exact = list.find((c) => c.id === stageCfg.credId);
+		if (exact) return exact;
+	}
+	const active = list.find((c) => c.provider === stageCfg.provider && c.active);
+	if (active) return active;
+	return list.find((c) => c.provider === stageCfg.provider) || null;
+}
+/**
+* Returns select dropdown value: 'native' | 'cred:<id>' | 'missing:<provider>'
+*/
+function getStageSelectValue(stageCfg, credentials = []) {
+	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return "native";
+	const matched = resolveStageCred(stageCfg, credentials);
+	if (matched) return `cred:${matched.id}`;
+	return `missing:${stageCfg.provider}`;
+}
+/**
+* Returns which stages ('stt' | 'brain' | 'tts') currently resolve to a given credential id.
+*/
+function getCredentialActiveRoles(credId, activeProfile, credentials = []) {
+	if (!credId || !activeProfile || activeProfile.id === "native") return [];
+	const roles = [];
+	for (const stage of [
+		"stt",
+		"brain",
+		"tts"
+	]) {
+		const resolved = resolveStageCred(activeProfile[stage], credentials);
+		if (resolved && resolved.id === credId) roles.push(stage);
+	}
+	return roles;
+}
+function buildStageConfigFromSelectValue(selectVal, stage, credentials = [], prevStage = null) {
+	const val = String(selectVal || "native");
+	if (!val || val === "native" || !val.startsWith("cred:")) {
+		if (stage === "stt") return {
+			provider: "native",
+			credId: "",
+			model: "browser-web-speech",
+			language: "zh-CN",
+			thinkingLevel: "default",
+			fallbackChain: []
+		};
+		if (stage === "brain") return {
+			provider: "native",
+			credId: "",
+			model: "rule-router",
+			thinkingLevel: "off",
+			maxTokens: 256
+		};
+		return {
+			provider: "native",
+			credId: "",
+			model: "browser-speech-synthesis",
+			voice: "system-default",
+			format: "mp3",
+			speed: 1
+		};
+	}
+	const rawRest = val.slice(5);
+	const sepIdx = rawRest.indexOf("::");
+	const credId = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
+	const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : "";
+	const cred = (credentials || []).find((c) => c.id === credId);
+	if (!cred) return buildStageConfigFromSelectValue("native", stage, credentials, prevStage);
+	const matchedEntry = explicitModel ? getCredentialModels(cred).find((m) => m.kind === stage && m.model === explicitModel) || null : null;
+	const model = explicitModel || inferStageModelForCred(cred, stage);
+	if (stage === "stt") return {
+		provider: cred.provider,
+		credId: cred.id,
+		model,
+		language: prevStage?.language || "zh-CN",
+		thinkingLevel: cred.provider === "gemini" ? "low" : "default",
+		fallbackChain: []
+	};
+	if (stage === "brain") return {
+		provider: cred.provider,
+		credId: cred.id,
+		model,
+		thinkingLevel: "off",
+		maxTokens: 320
+	};
+	return {
+		provider: cred.provider,
+		credId: cred.id,
+		model,
+		voice: matchedEntry?.voice || inferStageVoiceForCred(cred, prevStage?.voice, model),
+		format: "mp3",
+		speed: prevStage?.speed || 1
+	};
+}
+function shortStageLabel(stageCfg, credentials = []) {
+	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return "手机免费";
+	const cred = resolveStageCred(stageCfg, credentials);
+	if (cred?.label) return cred.label;
+	return PROTOCOL_LABELS[stageCfg.provider] || stageCfg.provider;
+}
+function buildAutoProfileName(stt, brain, tts, credentials = []) {
+	if (stt.provider === "native" && brain.provider === "native" && tts.provider === "native") return "系统原生语音（免 Key 免费）";
+	const sttCred = resolveStageCred(stt, credentials);
+	const brainCred = resolveStageCred(brain, credentials);
+	const ttsCred = resolveStageCred(tts, credentials);
+	if (sttCred && brainCred && ttsCred && sttCred.id === brainCred.id && brainCred.id === ttsCred.id) return `全能 · ${sttCred.label}`;
+	if (stt.provider === "native" && tts.provider === "native" && brainCred) return `免费听说 + ${brainCred.label}`;
+	if (brainCred) {
+		const voiceLabel = ttsCred?.label || sttCred?.label || "";
+		return voiceLabel ? `${voiceLabel} + ${brainCred.label}` : brainCred.label;
+	}
+	const parts = [];
+	if (stt.provider !== "native") parts.push(shortStageLabel(stt, credentials));
+	if (tts.provider !== "native" && ttsCred?.id !== sttCred?.id) parts.push(shortStageLabel(tts, credentials));
+	return parts.join(" + ") || "自定义语音路由";
+}
+/**
+* Builds the exact payload to persist a routing change across stt / brain / tts.
+* Returns { isNativeOnly: true } if all 3 stages are native, or { isNativeOnly: false, profilePayload }.
+*/
+function buildRoutingProfilePayload({ sttVal, brainVal, ttsVal, credentials = [], existingProfiles = [], activeProfile = null }) {
+	const stt = buildStageConfigFromSelectValue(sttVal, "stt", credentials, activeProfile?.stt);
+	const brain = buildStageConfigFromSelectValue(brainVal, "brain", credentials, activeProfile?.brain);
+	const tts = buildStageConfigFromSelectValue(ttsVal, "tts", credentials, activeProfile?.tts);
+	if (stt.provider === "native" && brain.provider === "native" && tts.provider === "native") return {
+		isNativeOnly: true,
+		stt,
+		brain,
+		tts
+	};
+	const name = buildAutoProfileName(stt, brain, tts, credentials);
+	return {
+		isNativeOnly: false,
+		profilePayload: {
+			id: (activeProfile && !activeProfile.builtin ? activeProfile : (existingProfiles || []).find((p) => !p.builtin) || null)?.id || "",
+			name,
+			stt,
+			brain,
+			tts,
+			activate: true
+		}
+	};
+}
+/**
+* Computes smart default stage assignment when clicking "设为默认" on a single Provider card
+* or checking "保存后立即设为默认" when adding a new Provider.
+*/
+function computeSmartDefaultSelection(cred, currentSelection, extraPairedTtsCred = null) {
+	const next = {
+		sttVal: currentSelection.sttVal || "native",
+		brainVal: currentSelection.brainVal || "native",
+		ttsVal: currentSelection.ttsVal || "native"
+	};
+	if (!cred) return next;
+	const val = `cred:${cred.id}`;
+	if (cred.provider === "volcengine_voice") {
+		const caps = getCredentialCapabilities(cred);
+		if (caps.includes("stt")) next.sttVal = val;
+		if (caps.includes("tts")) next.ttsVal = val;
+		return next;
+	}
+	if (cred.provider === "gemini") {
+		next.sttVal = val;
+		next.brainVal = val;
+		next.ttsVal = val;
+		return next;
+	}
+	if (cred.provider === "volcengine_asr" || cred.provider === "deepgram") {
+		next.sttVal = val;
+		if (cred.provider === "volcengine_asr" && extraPairedTtsCred?.id) next.ttsVal = `cred:${extraPairedTtsCred.id}`;
+		return next;
+	}
+	if (cred.provider === "dashscope") {
+		next.sttVal = val;
+		if (next.brainVal === "native") next.brainVal = val;
+		return next;
+	}
+	if (cred.provider === "volcengine_tts") {
+		next.ttsVal = val;
+		return next;
+	}
+	next.brainVal = val;
+	if (extractHostFromUrl(cred.baseUrl).toLowerCase() === "api.openai.com") {
+		next.sttVal = val;
+		next.ttsVal = val;
+	}
+	return next;
+}
+/**
+* Computes fallback routing selection when a credential is deleted so activeProfile never breaks.
+*/
+function computeSelectionAfterDelete(deletedCredId, activeProfile, remainingCredentials = []) {
+	const cur = {
+		sttVal: getStageSelectValue(activeProfile?.stt, remainingCredentials),
+		brainVal: getStageSelectValue(activeProfile?.brain, remainingCredentials),
+		ttsVal: getStageSelectValue(activeProfile?.tts, remainingCredentials)
+	};
+	let affected = false;
+	for (const [stage, key] of [
+		["stt", "sttVal"],
+		["brain", "brainVal"],
+		["tts", "ttsVal"]
+	]) {
+		const st = activeProfile?.[stage];
+		if (st && st.provider !== "native") {
+			const wasDirectMatch = st.credId === deletedCredId;
+			const isNowMissing = cur[key].startsWith("missing:");
+			if (wasDirectMatch || isNowMissing) {
+				affected = true;
+				const fallbackCred = (remainingCredentials || []).find((c) => c.provider === st.provider && c.enabled !== false);
+				cur[key] = fallbackCred ? `cred:${fallbackCred.id}` : "native";
+			}
+		}
+	}
+	return {
+		affected,
+		nextSelection: cur
+	};
+}
+/**
+* Ultra-concise right-side value for Apple-native single-line Settings row ("边走边听").
+*/
+function formatVoiceCompactValue(voiceCfg, opts = {}) {
+	if (opts?.walkActive) return "已开启";
+	if (!voiceCfg || !voiceCfg.activeProfile) return "默认";
+	const prof = voiceCfg.activeProfile;
+	const creds = Array.isArray(voiceCfg.credentials) ? voiceCfg.credentials : [];
+	if (prof.id === "native" || prof.stt?.provider === "native" && prof.brain?.provider === "native" && prof.tts?.provider === "native") return "默认";
+	const sttCred = resolveStageCred(prof.stt, creds);
+	const brainCred = resolveStageCred(prof.brain, creds);
+	const ttsCred = resolveStageCred(prof.tts, creds);
+	return sttCred || brainCred || ttsCred ? "已配置" : "默认";
+}
+/**
+* Ultra-concise right-side value for global "AI 模型与供应商" row on Settings Home.
+*/
+function formatModelsCompactValue(voiceCfg) {
+	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
+	if (creds.length === 0) return "去添加";
+	return `${creds.length} 个供应商`;
+}
+/**
+* Ultra-concise right-side value for independent "聊天语音" row on Settings Home.
+*/
+function formatChatVoiceCompactValue(voiceCfg) {
+	const prefs = voiceCfg?.prefs || {};
+	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
+	const activeProf = voiceCfg?.activeProfile || null;
+	const resolveLegacyTarget = (raw, stage) => {
+		const s = String(raw || "native").trim();
+		if (s === "follow_walk") {
+			const st = activeProf?.[stage];
+			if (!st || !st.provider || st.provider === "native") return "native";
+			const cid = String(st.credId || "").trim();
+			const matched = cid && creds.find((c) => c.id === cid) || creds.find((c) => c.provider === st.provider && c.active) || creds.find((c) => c.provider === st.provider);
+			return matched ? `cred:${matched.id}` : "native";
+		}
+		return s || "native";
+	};
+	const sttTarget = resolveLegacyTarget(prefs.chatSttTarget || (prefs.useByokForChatStt ? "follow_walk" : "native"), "stt");
+	const ttsTarget = resolveLegacyTarget(prefs.chatTtsTarget || (prefs.useByokForChatTts ? "follow_walk" : "native"), "tts");
+	const hasValidCloudCred = (target) => {
+		if (!target || target === "native" || !target.startsWith("cred:")) return false;
+		const raw = target.slice(5);
+		const id = raw.includes("::") ? raw.slice(0, raw.indexOf("::")) : raw;
+		return creds.some((c) => c.id === id);
+	};
+	return hasValidCloudCred(sttTarget) || hasValidCloudCred(ttsTarget) ? "已配置" : "默认";
+}
+/**
+* Resolve a concrete stageOverride config for an independent feature route (`'native' | 'follow_walk' | 'cred:<id>' | 'cred:<id>::<model>'`).
+* Returns `null` when the feature should fall back to free device-native speech.
+*/
+function resolveFeatureStageConfig(target, stage, activeProfile, credentials = []) {
+	const clean = String(target || "native").trim();
+	if (!clean || clean === "native") return null;
+	if (clean === "follow_walk") {
+		const st = activeProfile?.[stage];
+		if (!st || !st.provider || st.provider === "native") return null;
+		return { ...st };
+	}
+	if (clean.startsWith("cred:")) {
+		const rawRest = clean.slice(5);
+		const sepIdx = rawRest.indexOf("::");
+		const cid = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
+		const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : "";
+		const cred = (credentials || []).find((c) => c.id === cid);
+		if (!cred || !providerSupportsStage(cred.provider, stage)) return null;
+		const matchedEntry = explicitModel ? getCredentialModels(cred).find((m) => m.kind === stage && m.model === explicitModel) || null : null;
+		if (stage === "stt") return {
+			provider: cred.provider,
+			credId: cred.id,
+			model: explicitModel || inferStageModelForCred(cred, "stt"),
+			language: "zh-CN",
+			thinkingLevel: "low",
+			fallbackChain: []
+		};
+		if (stage === "tts") {
+			const model = explicitModel || inferStageModelForCred(cred, "tts");
+			return {
+				provider: cred.provider,
+				credId: cred.id,
+				model,
+				voice: matchedEntry?.voice || inferStageVoiceForCred(cred, "", model),
+				format: "mp3",
+				speed: 1
+			};
+		}
+		return {
+			provider: cred.provider,
+			credId: cred.id,
+			model: explicitModel || inferDefaultBrainModel(cred),
+			thinkingLevel: "off",
+			maxTokens: 320
+		};
+	}
+	return null;
+}
+function isCredentialRealtimeCapable(cred) {
+	if (!cred) return false;
+	if (cred.provider === "dashscope") return true;
+	if (cred.provider === "openai_compat") {
+		if (extractHostFromUrl(cred.baseUrl).toLowerCase() === "api.openai.com") return true;
+		return Array.isArray(cred.models) && cred.models.some((m) => m && m.kind === "realtime");
+	}
+	return false;
+}
+function isCredentialStreamingStt(cred, stageCfg = null) {
+	if (!cred) return false;
+	if (cred.provider === "dashscope" || cred.provider === "deepgram") return true;
+	if (cred.provider === "volcengine_asr" || cred.provider === "volcengine_voice") {
+		const catalogStt = Array.isArray(cred.models) ? cred.models.find((m) => m && m.kind === "stt")?.model || "" : "";
+		const resId = String(stageCfg?.model || catalogStt || cred.resourceId || "").toLowerCase();
+		const url = String(cred.baseUrl || "").toLowerCase();
+		return resId.includes(".sauc") || url.includes("/sauc/");
+	}
+	if (cred.provider === "openai_compat") return extractHostFromUrl(cred.baseUrl).toLowerCase() === "api.openai.com";
+	return false;
+}
+function resolveClientStreamCapability(voiceCfg) {
+	const prefs = voiceCfg?.prefs || {};
+	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
+	const prof = voiceCfg?.activeProfile || null;
+	if (String(prefs.voiceMode || "pipeline").toLowerCase() === "realtime") {
+		const cred = prefs.realtimeCredId && creds.find((c) => c.id === prefs.realtimeCredId) || creds.find((c) => isCredentialRealtimeCapable(c)) || null;
+		if (!cred) return {
+			supported: false,
+			mode: "realtime",
+			label: "",
+			reason: "请先添加阿里云百炼或 OpenAI 官方 Key"
+		};
+		return {
+			supported: true,
+			mode: "realtime",
+			label: cred.provider === "dashscope" ? `一键全包 · ${prefs.realtimeModel || "Qwen Omni"}` : `一键全包 · ${prefs.realtimeModel || "OpenAI Realtime"}`,
+			credId: cred.id,
+			reason: ""
+		};
+	}
+	if (prefs.streamingSttEnabled === false) return {
+		supported: false,
+		mode: "pipeline",
+		label: "",
+		reason: "已关闭实时流式听写"
+	};
+	const sttCred = resolveStageCred(prof?.stt, creds);
+	if (!sttCred || !isCredentialStreamingStt(sttCred, prof?.stt)) return {
+		supported: false,
+		mode: "pipeline",
+		label: "",
+		reason: sttCred?.provider === "volcengine_asr" || sttCred?.provider === "volcengine_voice" ? "当前为火山录音版（auc），把模型 ID 切为 volc.seedasr.sauc.duration 即可开启实时流式免提" : "配置豆包流式 2.0 / 阿里云百炼 / Deepgram / OpenAI 即可开启实时流式免提"
+	};
+	return {
+		supported: true,
+		mode: "pipeline",
+		label: `实时流式 · ${sttCred.provider === "volcengine_asr" || sttCred.provider === "volcengine_voice" ? "豆包流式 2.0" : sttCred.provider === "dashscope" ? "千问实时听写" : sttCred.provider === "deepgram" ? "Deepgram 流式" : "OpenAI 实时听写"}`,
+		credId: sttCred.id,
+		reason: ""
+	};
+}
+/**
+* Full human-readable combination diagnostic used by BOTH AI Hub main screen and Settings.
+* Explicitly tells the user which slots are compatible, which slot blocks live streaming,
+* whether a slow reasoning brain model is selected, and gives a 1-click fix target.
+*/
+function diagnoseVoiceCombination(voiceCfg) {
+	const prefs = voiceCfg?.prefs || {};
+	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
+	const prof = voiceCfg?.activeProfile || null;
+	if ((String(prefs.voiceMode || "pipeline").toLowerCase() === "realtime" ? "realtime" : "pipeline") === "realtime") {
+		const rtCred = prefs.realtimeCredId && creds.find((c) => c.id === prefs.realtimeCredId) || creds.find((c) => isCredentialRealtimeCapable(c)) || null;
+		if (!rtCred) return {
+			mode: "realtime",
+			streamReady: false,
+			level: "error",
+			headline: "当前密钥池没有支持「一键全包」的模型",
+			detail: "现有的豆包 / DeepSeek / 方舟密钥不支持一键全包通话；请添加「阿里云百炼」或「OpenAI 官方」Key，或切回「自由混搭」复用现有大脑与播报。",
+			shortBanner: "⚠️ 尚未配置支持「一键全包」的百炼或 OpenAI Key",
+			actionLabel: "去添加百炼 / OpenAI Key ›",
+			actionTarget: "add_realtime",
+			editCredId: "",
+			slots: null
+		};
+		const modelName = prefs.realtimeModel || (rtCred.provider === "dashscope" ? "qwen3.8-omni-flash-realtime" : "gpt-realtime-mini");
+		return {
+			mode: "realtime",
+			streamReady: true,
+			level: "ok",
+			headline: `一键全包实时通话已就绪（${rtCred.label} · ${modelName}）`,
+			detail: "1 把 Key 全包听+想+说，边说边出字幕、随时插嘴打断；写代码依然用你电脑上的 Agent。",
+			shortBanner: "",
+			actionLabel: "",
+			actionTarget: "",
+			editCredId: "",
+			slots: null
+		};
+	}
+	const sttCred = resolveStageCred(prof?.stt, creds);
+	const brainCred = resolveStageCred(prof?.brain, creds);
+	const ttsCred = resolveStageCred(prof?.tts, creds);
+	const brainModel = String(prof?.brain?.model || brainCred?.defaultModel || "").trim();
+	const isSlowBrain = Boolean(brainCred && /(?:reasoner|-r1\b|\bo1\b|\bo3\b|thinking)/i.test(brainModel));
+	const brainSlot = !brainCred ? {
+		ok: true,
+		slowWarning: false,
+		badge: "本机基础口令",
+		note: "仅支持基础口令；选任意大模型即可自然对话"
+	} : isSlowBrain ? {
+		ok: true,
+		slowWarning: true,
+		badge: "⚠️ 思考模型较慢",
+		note: `${brainCred.label} (${brainModel}) 可混搭，但语音回复会慢几秒，建议换 Flash / Chat`
+	} : {
+		ok: true,
+		slowWarning: false,
+		badge: "✅ 可混搭",
+		note: `${brainCred.label}${brainModel ? ` (${brainModel})` : ""} 已就绪`
+	};
+	const ttsSlot = !ttsCred ? {
+		ok: true,
+		badge: "手机自带播报",
+		note: "可正常搭配，选豆包/OpenAI 配音更自然"
+	} : {
+		ok: true,
+		badge: "✅ 可混搭",
+		note: `${ttsCred.label} 已就绪`
+	};
+	if (!sttCred) return {
+		mode: "pipeline",
+		streamReady: false,
+		level: "warn",
+		headline: "当前听写为「手机自带」，未开启云端实时流式",
+		detail: `大脑（${brainCred ? brainCred.label : "本地口令"}）和播报（${ttsCred ? ttsCred.label : "手机自带"}）都可以正常组合；把「听写」换成豆包流式 2.0、阿里云百炼或 Deepgram 即可边说边出字幕。`,
+		shortBanner: "未开启云端实时流式：听写目前是手机自带",
+		actionLabel: "去配置实时听写 ›",
+		actionTarget: "open_walk",
+		editCredId: "",
+		slots: {
+			stt: {
+				ok: false,
+				streaming: false,
+				badge: "手机自带",
+				note: "不支持云端流式连续对话"
+			},
+			brain: brainSlot,
+			tts: ttsSlot
+		}
+	};
+	if (isCredentialStreamingStt(sttCred, prof?.stt)) {
+		const earLabel = sttCred.provider === "volcengine_asr" || sttCred.provider === "volcengine_voice" ? "豆包流式 2.0" : sttCred.provider === "dashscope" ? "千问实时听写" : sttCred.provider === "deepgram" ? "Deepgram 流式" : "OpenAI 实时听写";
+		return {
+			mode: "pipeline",
+			streamReady: true,
+			level: isSlowBrain ? "warn" : "ok",
+			headline: `实时流式免提已就绪（${earLabel}）`,
+			detail: isSlowBrain ? `听写（${sttCred.label}）✅ 和播报 ✅ 已就绪，但大脑（${brainModel}）是深度思考模型，回复可能偏慢，建议换 Flash/Chat。` : `听写（${sttCred.label}）+ 大脑（${brainCred ? brainCred.label : "本地口令"}）+ 播报（${ttsCred ? ttsCred.label : "手机自带"}）组合兼容，边说边出字幕、随时插嘴打断。`,
+			shortBanner: isSlowBrain ? `大脑（${brainModel}）是思考模型，回复会偏慢` : "",
+			actionLabel: isSlowBrain ? "去换快模型 ›" : "",
+			actionTarget: isSlowBrain ? "open_walk" : "",
+			editCredId: "",
+			slots: {
+				stt: {
+					ok: true,
+					streaming: true,
+					badge: "⚡ 流式实时",
+					note: `${earLabel} 已就绪`
+				},
+				brain: brainSlot,
+				tts: ttsSlot
+			}
+		};
+	}
+	if (sttCred.provider === "volcengine_asr" || sttCred.provider === "volcengine_voice") {
+		const curRes = String(prof?.stt?.model || sttCred.resourceId || "volc.seedasr.auc");
+		return {
+			mode: "pipeline",
+			streamReady: false,
+			level: "warn",
+			headline: "当前还是旧录音模式（未开启实时流式）",
+			detail: `你的大脑（${brainCred ? brainCred.label : "本地"}）✅ 和播报（${ttsCred ? ttsCred.label : "手机"}）✅ 都可以直接组合不用换！唯独听写「${sttCred.label}」还是旧录音版（${curRes}），把它改成流式 2.0（volc.seedasr.sauc.duration）就能实时通话。`,
+			shortBanner: `听写「${sttCred.label}」仍是旧录音版（${curRes}），暂未开启实时流式`,
+			actionLabel: `把「${sttCred.label}」改流式 2.0 ›`,
+			actionTarget: "edit_stt",
+			editCredId: sttCred.id,
+			slots: {
+				stt: {
+					ok: false,
+					streaming: false,
+					badge: "⚠️ 旧录音版",
+					note: `当前为 ${curRes}，需切到 volc.seedasr.sauc.duration`
+				},
+				brain: brainSlot,
+				tts: ttsSlot
+			}
+		};
+	}
+	return {
+		mode: "pipeline",
+		streamReady: false,
+		level: "warn",
+		headline: `听写「${sttCred.label}」仅支持录音上传，不支持实时流式`,
+		detail: `大脑（${brainCred ? brainCred.label : "本地"}）✅ 和播报（${ttsCred ? ttsCred.label : "手机"}）✅ 都能继续复用；如需边说边出字幕的免提通话，请把「听写」换成豆包流式 2.0、阿里云百炼、Deepgram 或 OpenAI 官方。`,
+		shortBanner: `听写「${sttCred.label}」仅支持旧录音模式，未开启实时流式`,
+		actionLabel: "去更换流式听写 ›",
+		actionTarget: "open_walk",
+		editCredId: "",
+		slots: {
+			stt: {
+				ok: false,
+				streaming: false,
+				badge: "⚠️ 仅录音版",
+				note: "不支持实时流式协议"
+			},
+			brain: brainSlot,
+			tts: ttsSlot
+		}
+	};
+}
 // hub/web/src/utils/i18n.js
 var EXACT_ZH_TO_EN = {
 	"🔒 DSH 远控总控台": "🔒 DSH Remote Control Hub",
@@ -3437,5055 +6059,6 @@ function applyLangToDom(root = typeof document !== "undefined" ? document.body :
 		node = walker.nextNode();
 	}
 }
-// hub/web/src/voice/walkAudio.ts
-function getNativeAudioBridge() {
-	try {
-		if (typeof window === "undefined") return null;
-		const api = window.__dshNativeAudio;
-		return api && typeof api === "object" ? api : null;
-	} catch {
-		return null;
-	}
-}
-function isNativeIosShell() {
-	try {
-		if (typeof window === "undefined") return false;
-		return Boolean(window.__dshNativeShell?.platform === "ios-native" || window.__dshNativeAudio?.platform === "ios-native");
-	} catch {
-		return false;
-	}
-}
-async function setWalkBackgroundKeepAlive(active, duckMusic = true, keepMicWarm = false, proactiveBriefing = "approvals", useCloudTts = false, extraOpts) {
-	try {
-		if (typeof window !== "undefined") window.__dshWalkKeepAliveActive = Boolean(active);
-		const bridge = getNativeAudioBridge();
-		if (!bridge?.setBackgroundKeepAlive) return false;
-		return Boolean(await bridge.setBackgroundKeepAlive(Boolean(active), Boolean(duckMusic), Boolean(keepMicWarm), String(proactiveBriefing || "approvals"), Boolean(useCloudTts), extraOpts));
-	} catch {
-		return false;
-	}
-}
-function hasNativeZeroWebViewBackgroundBriefing() {
-	try {
-		const bridge = getNativeAudioBridge();
-		return Boolean(bridge && typeof bridge.speakBackgroundBriefing === "function");
-	} catch {
-		return false;
-	}
-}
-async function claimNativeBriefingKey(key) {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (!bridge?.claimBriefingKey || !key) return true;
-		return Boolean(await bridge.claimBriefingKey(key));
-	} catch {
-		return true;
-	}
-}
-async function delegateNativeBackgroundBriefing(item) {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (!bridge?.speakBackgroundBriefing) return false;
-		return Boolean(await bridge.speakBackgroundBriefing(item));
-	} catch {
-		return false;
-	}
-}
-async function drainNativeSpokenBriefings() {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (!bridge?.drainNativeSpokenBriefings) return [];
-		const list = await bridge.drainNativeSpokenBriefings();
-		return Array.isArray(list) ? list : [];
-	} catch {
-		return [];
-	}
-}
-async function canNativeAutoListenNow() {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (!bridge?.canAutoListenNow) return typeof document === "undefined" ? true : document.visibilityState !== "hidden" || isNativeIosShell();
-		return Boolean(await bridge.canAutoListenNow());
-	} catch {
-		return false;
-	}
-}
-function notifyNativeBackgroundWakeDone() {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (bridge?.notifyBackgroundWakeDone) bridge.notifyBackgroundWakeDone().catch(() => {});
-	} catch {}
-}
-function setNativePlaybackVolume(volume) {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (bridge?.setPlaybackVolume) {
-			const clamped = Math.max(.05, Math.min(1, Number(volume) || 1));
-			bridge.setPlaybackVolume(clamped).catch(() => {});
-		}
-	} catch {}
-}
-function postNativeVoiceDiag(event, detail = "", latencyMs = 0) {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (bridge?.postDiagEvent) bridge.postDiagEvent(String(event || "web_log"), String(detail || ""), Number(latencyMs) || 0).catch(() => {});
-	} catch {}
-}
-/**
-* Tell the native iOS shell that WKWebView is awake and actively generating cloud TTS
-* (e.g. Doubao / Volcengine Seed-TTS), cancelling the premature native Siri fallback timer.
-* Backward-compatible with PocketAgentsShell v1.1.1 via empty playBase64Audio disarm!
-*/
-function claimNativeBackgroundWakeForCloudTts() {
-	try {
-		const bridge = getNativeAudioBridge();
-		if (!bridge) return;
-		if (bridge.claimBackgroundWakeForCloudTts) bridge.claimBackgroundWakeForCloudTts().catch(() => {});
-		else if (bridge.playBase64Audio) bridge.playBase64Audio("", "audio/mpeg", {
-			duckMusic: false,
-			keepSessionAfter: false
-		}).catch(() => {});
-	} catch {}
-}
-/**
-* Configure the W3C / iOS Safari 16.4+ Audio Session API (`navigator.audioSession`).
-* - `'ambient'`: idle listening to Apple Music / Spotify at full stereo quality
-* - `'transient'`: short spoken prompt that ducks background music volume and auto-restores after
-* - `'play-and-record'`: full-duplex AirPods microphone + speaker voice interaction
-* - `'auto'`: release explicit audio session override when closing Walk Mode
-*/
-function setWalkAudioSessionMode(mode) {
-	if (isNativeIosShell()) return true;
-	try {
-		const as = typeof navigator !== "undefined" ? navigator.audioSession : null;
-		if (!as) return false;
-		if (as.type !== mode) as.type = mode;
-		return true;
-	} catch {
-		return false;
-	}
-}
-var sharedAudioCtx = null;
-var walkStreamAudioActive = false;
-/**
-* Mark whether full-duplex WebSocket streaming audio (`getUserMedia` + Web Audio output)
-* is currently active. While active inside the native iOS shell, we MUST NOT call Swift's
-* `nativeBridge.playEarcon` / `stopPlayback(true)` because they reconfigure `AVAudioSession`
-* to `.playback`, which immediately mutes/interrupts WebKit's live `getUserMedia` microphone!
-*/
-function setWalkStreamAudioActive(active) {
-	walkStreamAudioActive = Boolean(active);
-}
-function getAudioContext() {
-	if (typeof window === "undefined") return null;
-	const Ctor = window.AudioContext || window.webkitAudioContext;
-	if (!Ctor) return null;
-	try {
-		if (!sharedAudioCtx || sharedAudioCtx.state === "closed") sharedAudioCtx = new Ctor();
-		if (sharedAudioCtx && sharedAudioCtx.state === "suspended") sharedAudioCtx.resume().catch(() => {});
-		return sharedAudioCtx;
-	} catch {
-		return null;
-	}
-}
-function playEarcon(kind) {
-	const nativeBridge = getNativeAudioBridge();
-	if (nativeBridge?.playEarcon && !walkStreamAudioActive) {
-		nativeBridge.playEarcon(kind).catch(() => {});
-		return;
-	}
-	const ctx = getAudioContext();
-	if (!ctx) return;
-	try {
-		const now = ctx.currentTime;
-		const playTone = (freq, startOffset, dur, vol = .08, type = "sine") => {
-			const osc = ctx.createOscillator();
-			const gain = ctx.createGain();
-			osc.type = type;
-			osc.frequency.setValueAtTime(freq, now + startOffset);
-			gain.gain.setValueAtTime(1e-4, now + startOffset);
-			gain.gain.exponentialRampToValueAtTime(vol, now + startOffset + .015);
-			gain.gain.exponentialRampToValueAtTime(1e-4, now + startOffset + dur);
-			osc.connect(gain);
-			gain.connect(ctx.destination);
-			osc.start(now + startOffset);
-			osc.stop(now + startOffset + dur + .02);
-		};
-		if (kind === "listen") {
-			playTone(587.33, 0, .09, .07);
-			playTone(880, .07, .11, .07);
-		} else if (kind === "done") {
-			playTone(523.25, 0, .11, .08);
-			playTone(783.99, .1, .16, .08);
-		} else if (kind === "approval") {
-			playTone(659.25, 0, .1, .085, "triangle");
-			playTone(880, .11, .12, .085, "triangle");
-			playTone(1046.5, .23, .16, .07, "triangle");
-		} else if (kind === "pin_ok") {
-			playTone(698.46, 0, .09, .08);
-			playTone(1046.5, .09, .16, .09);
-		} else if (kind === "alert") {
-			playTone(392, 0, .14, .09, "triangle");
-			playTone(311.13, .15, .18, .09, "triangle");
-		}
-	} catch {}
-}
-function downsampleFloat32To16kInt16(input, inputSampleRate, targetRate = 16e3) {
-	if (!input.length) return /* @__PURE__ */ new Int16Array(0);
-	if (inputSampleRate === targetRate) {
-		const out = new Int16Array(input.length);
-		for (let i = 0; i < input.length; i += 1) {
-			const s = Math.max(-1, Math.min(1, input[i]));
-			out[i] = s < 0 ? s * 32768 : s * 32767;
-		}
-		return out;
-	}
-	const ratio = inputSampleRate / targetRate;
-	const outLength = Math.max(1, Math.round(input.length / ratio));
-	const out = new Int16Array(outLength);
-	for (let i = 0; i < outLength; i += 1) {
-		const pos = i * ratio;
-		const idx = Math.floor(pos);
-		const frac = pos - idx;
-		const s0 = input[idx] || 0;
-		const s1 = input[Math.min(idx + 1, input.length - 1)] || s0;
-		const val = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-		out[i] = val < 0 ? val * 32768 : val * 32767;
-	}
-	return out;
-}
-function encodeInt16ToWavBytes(samples, sampleRate = 16e3) {
-	const dataBytes = samples.length * 2;
-	const buf = new ArrayBuffer(44 + dataBytes);
-	const view = new DataView(buf);
-	const writeStr = (offset, str) => {
-		for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
-	};
-	writeStr(0, "RIFF");
-	view.setUint32(4, 36 + dataBytes, true);
-	writeStr(8, "WAVE");
-	writeStr(12, "fmt ");
-	view.setUint32(16, 16, true);
-	view.setUint16(20, 1, true);
-	view.setUint16(22, 1, true);
-	view.setUint32(24, sampleRate, true);
-	view.setUint32(28, sampleRate * 2, true);
-	view.setUint16(32, 2, true);
-	view.setUint16(34, 16, true);
-	writeStr(36, "data");
-	view.setUint32(40, dataBytes, true);
-	let offset = 44;
-	for (let i = 0; i < samples.length; i += 1) {
-		view.setInt16(offset, samples[i], true);
-		offset += 2;
-	}
-	return new Uint8Array(buf);
-}
-function uint8ToBase64(bytes) {
-	let binary = "";
-	const chunk = 32768;
-	for (let i = 0; i < bytes.length; i += chunk) {
-		const slice = bytes.subarray(i, Math.min(i + chunk, bytes.length));
-		binary += String.fromCharCode.apply(null, Array.from(slice));
-	}
-	return btoa(binary);
-}
-var AdaptiveLevelVad = class {
-	autoVad;
-	vadSilenceMs;
-	startedAt;
-	frames = 0;
-	minLvl = 1;
-	maxLvl = 0;
-	noiseFloor = .08;
-	jsHadSpeech = false;
-	jsPeakLvl = 0;
-	initSamples = [];
-	calibrated = false;
-	speechStreak = 0;
-	lastSpeechAt = 0;
-	recentWindow = [];
-	constructor({ autoVad = true, vadSilenceMs = 900, now = Date.now() } = {}) {
-		this.autoVad = Boolean(autoVad);
-		this.vadSilenceMs = Math.max(450, Number(vadSilenceMs) || 900);
-		this.startedAt = now;
-	}
-	getStats(now = Date.now()) {
-		return {
-			frames: this.frames,
-			minLvl: this.frames > 0 ? Math.round(this.minLvl * 1e3) / 1e3 : 0,
-			maxLvl: Math.round(this.maxLvl * 1e3) / 1e3,
-			noiseFloor: Math.round(this.noiseFloor * 1e3) / 1e3,
-			jsHadSpeech: this.jsHadSpeech,
-			jsPeakLvl: Math.round(this.jsPeakLvl * 1e3) / 1e3,
-			durMs: Math.max(0, Math.round(now - this.startedAt))
-		};
-	}
-	push(rawLvl, now = Date.now()) {
-		const lvl = Math.max(0, Math.min(1, Number(rawLvl) || 0));
-		this.frames += 1;
-		if (lvl < this.minLvl) this.minLvl = lvl;
-		if (lvl > this.maxLvl) this.maxLvl = lvl;
-		const elapsed = now - this.startedAt;
-		this.recentWindow.push({
-			t: now,
-			lvl
-		});
-		const windowKeepMs = this.vadSilenceMs + 250;
-		while (this.recentWindow.length > 0 && now - this.recentWindow[0].t > windowKeepMs) this.recentWindow.shift();
-		if (elapsed < 120) return {
-			shouldStop: false,
-			reason: ""
-		};
-		if (!this.calibrated && elapsed < 280) {
-			this.initSamples.push(lvl);
-			if (lvl >= .55) {
-				this.calibrated = true;
-				this.jsHadSpeech = true;
-				this.jsPeakLvl = Math.max(this.jsPeakLvl, lvl);
-				this.lastSpeechAt = now;
-			}
-			return {
-				shouldStop: false,
-				reason: ""
-			};
-		}
-		if (!this.calibrated) {
-			this.calibrated = true;
-			if (this.initSamples.length > 0) {
-				const sorted = [...this.initSamples].sort((a, b) => a - b);
-				const lowSample = sorted[Math.floor(sorted.length * .35)] ?? sorted[0];
-				this.noiseFloor = Math.min(.28, Math.max(.01, lowSample));
-			}
-		}
-		const speechStartThr = Math.min(.45, Math.max(.11, this.noiseFloor * 1.9 + .055));
-		const speechKeepThr = Math.min(.36, Math.max(.085, this.noiseFloor * 1.45 + .035));
-		if (!this.jsHadSpeech) {
-			if (lvl < speechStartThr) {
-				this.speechStreak = 0;
-				this.noiseFloor = lvl < this.noiseFloor ? this.noiseFloor * .72 + lvl * .28 : Math.min(.28, this.noiseFloor * .94 + lvl * .06);
-			} else {
-				this.speechStreak += 1;
-				this.jsPeakLvl = Math.max(this.jsPeakLvl, lvl);
-				if (this.speechStreak >= 2 || lvl >= speechStartThr + .1) {
-					this.jsHadSpeech = true;
-					this.lastSpeechAt = now;
-				}
-			}
-			return {
-				shouldStop: false,
-				reason: ""
-			};
-		}
-		if (lvl > this.jsPeakLvl) this.jsPeakLvl = lvl;
-		if (lvl >= Math.max(speechKeepThr, Math.min(.22, this.jsPeakLvl * .24))) this.lastSpeechAt = now;
-		if (!this.autoVad || elapsed < 650) return {
-			shouldStop: false,
-			reason: ""
-		};
-		if (now - this.lastSpeechAt >= this.vadSilenceMs) return {
-			shouldStop: true,
-			reason: "js_vad_silence"
-		};
-		if (this.jsPeakLvl >= .35 && this.recentWindow.length >= 8) {
-			if (this.recentWindow[this.recentWindow.length - 1].t - this.recentWindow[0].t >= this.vadSilenceMs) {
-				let wMin = 1;
-				let wMax = 0;
-				for (const p of this.recentWindow) {
-					if (p.lvl < wMin) wMin = p.lvl;
-					if (p.lvl > wMax) wMax = p.lvl;
-				}
-				if (wMax <= this.jsPeakLvl * .45 && wMax - wMin <= .075) return {
-					shouldStop: true,
-					reason: "js_vad_agc_plateau"
-				};
-			}
-		}
-		return {
-			shouldStop: false,
-			reason: ""
-		};
-	}
-};
-var WalkWavRecorder = class {
-	stream = null;
-	audioCtx = null;
-	sourceNode = null;
-	procNode = null;
-	silentGain = null;
-	chunks = [];
-	sampleRate = 48e3;
-	startedAt = 0;
-	hadSpeech = false;
-	lastVoiceAt = 0;
-	active = false;
-	stoppingNative = false;
-	nativeMode = false;
-	nativeUnsubs = [];
-	nativeVad = null;
-	nativeProbeTimer = null;
-	nativeNoSpeechTimer = null;
-	maxTimer = null;
-	noSpeechTimer = null;
-	onAutoStop = null;
-	clearNativeTimers() {
-		if (this.nativeProbeTimer) {
-			clearTimeout(this.nativeProbeTimer);
-			this.nativeProbeTimer = null;
-		}
-		if (this.nativeNoSpeechTimer) {
-			clearTimeout(this.nativeNoSpeechTimer);
-			this.nativeNoSpeechTimer = null;
-		}
-	}
-	clearNativeListeners() {
-		this.clearNativeTimers();
-		for (const fn of this.nativeUnsubs) try {
-			fn();
-		} catch {}
-		this.nativeUnsubs = [];
-	}
-	isRecording() {
-		return this.active;
-	}
-	getLastStats() {
-		if (this.nativeVad) return this.nativeVad.getStats();
-		return {
-			frames: this.chunks.length,
-			minLvl: 0,
-			maxLvl: 0,
-			noiseFloor: 0,
-			jsHadSpeech: this.hadSpeech,
-			jsPeakLvl: 0,
-			durMs: this.startedAt ? Math.max(0, Date.now() - this.startedAt) : 0
-		};
-	}
-	async start(opts = {}) {
-		if (this.active) return;
-		const nativeBridge = getNativeAudioBridge();
-		if (nativeBridge?.startRecording) {
-			this.active = true;
-			this.stoppingNative = false;
-			this.nativeMode = true;
-			this.startedAt = Date.now();
-			this.onAutoStop = opts.onAutoStop || null;
-			this.clearNativeListeners();
-			const autoVad = Boolean(opts.autoVad);
-			const vadSilenceMs = Math.max(450, Number(opts.vadSilenceMs) || 900);
-			const noSpeechTimeoutMs = Number(opts.noSpeechTimeoutMs) || 0;
-			const vad = new AdaptiveLevelVad({
-				autoVad,
-				vadSilenceMs
-			});
-			this.nativeVad = vad;
-			let delivered = false;
-			const deliverOnce = (res, reason, silentTimeout = false) => {
-				if (delivered) return;
-				delivered = true;
-				this.active = false;
-				this.stoppingNative = false;
-				this.nativeMode = false;
-				this.clearNativeListeners();
-				if (res && this.onAutoStop) this.onAutoStop({
-					...res,
-					hadSpeech: Boolean(res.hadSpeech || vad.jsHadSpeech),
-					silentTimeout: Boolean(res.silentTimeout || silentTimeout),
-					stopReason: res.stopReason || reason
-				});
-			};
-			const triggerNativeAdaptiveStop = async (reason, silentTimeout = false) => {
-				if (!this.active || this.stoppingNative || delivered) return;
-				this.stoppingNative = true;
-				this.clearNativeTimers();
-				try {
-					const res = nativeBridge.stopRecording ? await nativeBridge.stopRecording() : null;
-					if (!delivered) {
-						if (res && typeof res === "object" && res.wavBase64) deliverOnce(res, reason, silentTimeout);
-						else deliverOnce({
-							wavBase64: "",
-							byteLength: 0,
-							durationMs: vad.getStats().durMs,
-							sampleRate: 16e3,
-							hadSpeech: false,
-							silentTimeout: true,
-							stopReason: reason
-						}, reason, true);
-					}
-				} catch {
-					if (!delivered) {
-						this.active = false;
-						this.stoppingNative = false;
-						this.nativeMode = false;
-						this.clearNativeListeners();
-					}
-				}
-			};
-			if (nativeBridge.on) {
-				this.nativeUnsubs.push(nativeBridge.on("level", (detail) => {
-					if (!this.active || this.stoppingNative) return;
-					const lvl = typeof detail === "number" ? detail : Number(detail?.level || 0);
-					opts.onLevel?.(lvl);
-					const decision = vad.push(lvl);
-					if (decision.shouldStop) triggerNativeAdaptiveStop(decision.reason, false);
-				}));
-				this.nativeUnsubs.push(nativeBridge.on("recordingAutoStop", (detail) => {
-					if (delivered) return;
-					deliverOnce(detail, detail?.silentTimeout ? "native_no_speech_timeout" : "native_vad", Boolean(detail?.silentTimeout));
-				}));
-			}
-			this.nativeProbeTimer = setTimeout(() => {
-				if (!this.active || this.stoppingNative) return;
-				const st = vad.getStats();
-				const deadTap = st.frames === 0;
-				opts.onMicProbe?.({
-					...st,
-					deadTap
-				});
-			}, 2500);
-			if (noSpeechTimeoutMs >= 1500) this.nativeNoSpeechTimer = setTimeout(() => {
-				if (!this.active || this.stoppingNative) return;
-				if (!vad.jsHadSpeech) triggerNativeAdaptiveStop("js_no_speech_timeout", true);
-			}, noSpeechTimeoutMs + 350);
-			try {
-				await nativeBridge.startRecording({
-					autoVad,
-					vadSilenceMs,
-					noSpeechTimeoutMs,
-					maxDurationMs: Math.max(3e3, Number(opts.maxDurationMs) || 25e3)
-				});
-				return;
-			} catch (err) {
-				this.active = false;
-				this.stoppingNative = false;
-				this.nativeMode = false;
-				this.clearNativeListeners();
-				throw err;
-			}
-		}
-		if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风采集（需 HTTPS 或 localhost 环境）");
-		setWalkAudioSessionMode("play-and-record");
-		const audioConstraints = { audio: {
-			channelCount: 1,
-			echoCancellation: true,
-			noiseSuppression: true,
-			autoGainControl: true
-		} };
-		let stream;
-		try {
-			stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
-		} catch (err) {
-			if (/audiosession|category|compatible with audio capture/i.test(String(err?.message || ""))) {
-				setWalkAudioSessionMode("auto");
-				stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
-			} else throw err;
-		}
-		const Ctor = window.AudioContext || window.webkitAudioContext;
-		if (!Ctor) {
-			stream.getTracks().forEach((t) => t.stop());
-			throw new Error("当前浏览器不支持 WebAudio 音频处理");
-		}
-		const ctx = new Ctor();
-		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-		this.stream = stream;
-		this.audioCtx = ctx;
-		this.sampleRate = ctx.sampleRate || 48e3;
-		this.chunks = [];
-		this.startedAt = Date.now();
-		this.hadSpeech = false;
-		this.lastVoiceAt = this.startedAt;
-		this.active = true;
-		this.onAutoStop = opts.onAutoStop || null;
-		const autoVad = Boolean(opts.autoVad);
-		const vadSilenceMs = Math.max(400, Number(opts.vadSilenceMs) || 850);
-		const maxDurationMs = Math.max(3e3, Number(opts.maxDurationMs) || 25e3);
-		const source = ctx.createMediaStreamSource(stream);
-		const proc = ctx.createScriptProcessor(4096, 1, 1);
-		const silentGain = ctx.createGain();
-		silentGain.gain.value = 0;
-		proc.onaudioprocess = (ev) => {
-			if (!this.active) return;
-			const input = ev.inputBuffer.getChannelData(0);
-			const copy = new Float32Array(input.length);
-			copy.set(input);
-			this.chunks.push(copy);
-			let sumSq = 0;
-			for (let i = 0; i < copy.length; i += 1) sumSq += copy[i] * copy[i];
-			const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
-			const normalizedLevel = Math.min(1, rms * 7.5);
-			opts.onLevel?.(normalizedLevel);
-			const now = Date.now();
-			if (rms > .012) {
-				this.hadSpeech = true;
-				this.lastVoiceAt = now;
-			} else if (autoVad && this.hadSpeech && now - this.startedAt > 550 && now - this.lastVoiceAt >= vadSilenceMs) {
-				const res = this.stop();
-				if (res && this.onAutoStop) this.onAutoStop(res);
-			}
-		};
-		source.connect(proc);
-		proc.connect(silentGain);
-		silentGain.connect(ctx.destination);
-		this.sourceNode = source;
-		this.procNode = proc;
-		this.silentGain = silentGain;
-		const noSpeechTimeoutMs = Number(opts.noSpeechTimeoutMs) || 0;
-		if (noSpeechTimeoutMs >= 1500) this.noSpeechTimer = setTimeout(() => {
-			if (!this.active || this.hadSpeech) return;
-			const res = this.stop();
-			if (res && this.onAutoStop) this.onAutoStop({
-				...res,
-				silentTimeout: true
-			});
-		}, noSpeechTimeoutMs);
-		this.maxTimer = setTimeout(() => {
-			if (!this.active) return;
-			const res = this.stop();
-			if (res && this.onAutoStop) this.onAutoStop(res);
-		}, maxDurationMs);
-	}
-	async stopAsync() {
-		if (!this.active) return null;
-		if (this.nativeMode) {
-			this.active = false;
-			this.nativeMode = false;
-			this.clearNativeListeners();
-			const nativeBridge = getNativeAudioBridge();
-			if (!nativeBridge?.stopRecording) return null;
-			try {
-				const res = await nativeBridge.stopRecording();
-				return res && typeof res === "object" && res.wavBase64 ? res : null;
-			} catch {
-				return null;
-			}
-		}
-		return this.stop();
-	}
-	stop() {
-		if (!this.active) return null;
-		if (this.nativeMode) {
-			this.active = false;
-			this.nativeMode = false;
-			this.clearNativeListeners();
-			getNativeAudioBridge()?.stopRecording?.().catch(() => {});
-			return null;
-		}
-		this.active = false;
-		if (this.maxTimer) {
-			clearTimeout(this.maxTimer);
-			this.maxTimer = null;
-		}
-		if (this.noSpeechTimer) {
-			clearTimeout(this.noSpeechTimer);
-			this.noSpeechTimer = null;
-		}
-		const durationMs = Math.max(0, Date.now() - this.startedAt);
-		const hadSpeech = this.hadSpeech;
-		const srcRate = this.sampleRate;
-		const chunks = this.chunks;
-		this.chunks = [];
-		try {
-			this.procNode?.disconnect();
-			this.sourceNode?.disconnect();
-			this.silentGain?.disconnect();
-		} catch {}
-		try {
-			this.stream?.getTracks().forEach((t) => t.stop());
-		} catch {}
-		try {
-			this.audioCtx?.close();
-		} catch {}
-		this.procNode = null;
-		this.sourceNode = null;
-		this.silentGain = null;
-		this.stream = null;
-		this.audioCtx = null;
-		let totalLen = 0;
-		for (const c of chunks) totalLen += c.length;
-		const merged = new Float32Array(totalLen);
-		let offset = 0;
-		for (const c of chunks) {
-			merged.set(c, offset);
-			offset += c.length;
-		}
-		const wavBytes = encodeInt16ToWavBytes(downsampleFloat32To16kInt16(merged, srcRate, 16e3), 16e3);
-		return {
-			wavBase64: uint8ToBase64(wavBytes),
-			byteLength: wavBytes.length,
-			durationMs,
-			sampleRate: 16e3,
-			hadSpeech
-		};
-	}
-};
-var WalkBargeInMonitor = class {
-	active = false;
-	nativeMode = false;
-	nativeUnsubs = [];
-	stream = null;
-	audioCtx = null;
-	sourceNode = null;
-	procNode = null;
-	silentGain = null;
-	clearNativeListeners() {
-		for (const fn of this.nativeUnsubs) try {
-			fn();
-		} catch {}
-		this.nativeUnsubs = [];
-	}
-	isActive() {
-		return this.active;
-	}
-	async start(opts) {
-		if (this.active) return true;
-		const minSpeechMs = Math.max(250, Number(opts.minSpeechMs) || 420);
-		const vadSilenceMs = Math.max(450, Number(opts.vadSilenceMs) || 700);
-		const maxDurationMs = Math.max(3e3, Number(opts.maxDurationMs) || 1e4);
-		const rmsThreshold = Number(opts.rmsThreshold) || .028;
-		const nativeBridge = getNativeAudioBridge();
-		if (isNativeIosShell()) {
-			if (!nativeBridge?.startBargeInMonitor || !nativeBridge.on) return false;
-			this.active = true;
-			this.nativeMode = true;
-			this.clearNativeListeners();
-			this.nativeUnsubs.push(nativeBridge.on("bargeInCandidate", (detail) => {
-				if (!this.active) return;
-				if (detail && typeof detail === "object" && detail.wavBase64) opts.onCandidate(detail);
-			}));
-			try {
-				if (!await nativeBridge.startBargeInMonitor({
-					minSpeechMs,
-					vadSilenceMs,
-					maxDurationMs,
-					rmsThreshold
-				})) {
-					this.active = false;
-					this.nativeMode = false;
-					this.clearNativeListeners();
-					return false;
-				}
-				return true;
-			} catch {
-				this.active = false;
-				this.nativeMode = false;
-				this.clearNativeListeners();
-				return false;
-			}
-		}
-		if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return false;
-		try {
-			const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-				channelCount: 1,
-				echoCancellation: true,
-				noiseSuppression: true,
-				autoGainControl: true
-			} });
-			const Ctor = window.AudioContext || window.webkitAudioContext;
-			if (!Ctor) {
-				stream.getTracks().forEach((t) => t.stop());
-				return false;
-			}
-			const ctx = new Ctor();
-			if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-			const sampleRate = ctx.sampleRate || 48e3;
-			const preRollMaxSamples = Math.round(sampleRate * .35);
-			let preRoll = [];
-			let preRollSamples = 0;
-			let capturing = false;
-			let speechStreakMs = 0;
-			let captureStartedAt = 0;
-			let lastVoiceAt = 0;
-			let capturedChunks = [];
-			const flushCaptured = () => {
-				if (!capturing || !capturedChunks.length) return;
-				const durationMs = Math.max(0, Date.now() - captureStartedAt);
-				const chunks = capturedChunks;
-				capturing = false;
-				speechStreakMs = 0;
-				capturedChunks = [];
-				preRoll = [];
-				preRollSamples = 0;
-				let total = 0;
-				for (const c of chunks) total += c.length;
-				const merged = new Float32Array(total);
-				let offset = 0;
-				for (const c of chunks) {
-					merged.set(c, offset);
-					offset += c.length;
-				}
-				const wavBytes = encodeInt16ToWavBytes(downsampleFloat32To16kInt16(merged, sampleRate, 16e3), 16e3);
-				opts.onCandidate({
-					wavBase64: uint8ToBase64(wavBytes),
-					byteLength: wavBytes.length,
-					durationMs,
-					sampleRate: 16e3,
-					hadSpeech: true
-				});
-			};
-			const source = ctx.createMediaStreamSource(stream);
-			const proc = ctx.createScriptProcessor(2048, 1, 1);
-			const silentGain = ctx.createGain();
-			silentGain.gain.value = 0;
-			proc.onaudioprocess = (ev) => {
-				if (!this.active) return;
-				const input = ev.inputBuffer.getChannelData(0);
-				const copy = new Float32Array(input.length);
-				copy.set(input);
-				const frameMs = copy.length / sampleRate * 1e3;
-				let sumSq = 0;
-				for (let i = 0; i < copy.length; i += 1) sumSq += copy[i] * copy[i];
-				const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
-				const now = Date.now();
-				if (!capturing) {
-					preRoll.push(copy);
-					preRollSamples += copy.length;
-					while (preRollSamples > preRollMaxSamples && preRoll.length > 1) {
-						const removed = preRoll.shift();
-						preRollSamples -= removed.length;
-					}
-					if (rms >= rmsThreshold) {
-						speechStreakMs += frameMs;
-						if (speechStreakMs >= minSpeechMs) {
-							capturing = true;
-							captureStartedAt = now;
-							lastVoiceAt = now;
-							capturedChunks = preRoll.slice();
-							preRoll = [];
-							preRollSamples = 0;
-						}
-					} else speechStreakMs = Math.max(0, speechStreakMs - frameMs * 1.5);
-				} else {
-					capturedChunks.push(copy);
-					if (rms >= rmsThreshold * .65) lastVoiceAt = now;
-					if (now - lastVoiceAt >= vadSilenceMs || now - captureStartedAt >= maxDurationMs) flushCaptured();
-				}
-			};
-			source.connect(proc);
-			proc.connect(silentGain);
-			silentGain.connect(ctx.destination);
-			this.stream = stream;
-			this.audioCtx = ctx;
-			this.sourceNode = source;
-			this.procNode = proc;
-			this.silentGain = silentGain;
-			this.active = true;
-			this.nativeMode = false;
-			return true;
-		} catch {
-			return false;
-		}
-	}
-	stop() {
-		if (!this.active) return;
-		this.active = false;
-		if (this.nativeMode) {
-			this.nativeMode = false;
-			this.clearNativeListeners();
-			getNativeAudioBridge()?.stopBargeInMonitor?.().catch(() => {});
-			return;
-		}
-		try {
-			this.procNode?.disconnect();
-			this.sourceNode?.disconnect();
-			this.silentGain?.disconnect();
-		} catch {}
-		try {
-			this.stream?.getTracks().forEach((t) => t.stop());
-		} catch {}
-		try {
-			this.audioCtx?.close();
-		} catch {}
-		this.procNode = null;
-		this.sourceNode = null;
-		this.silentGain = null;
-		this.stream = null;
-		this.audioCtx = null;
-	}
-};
-var WalkSpeechPlayer = class {
-	runId = 0;
-	activeAudio = null;
-	activeSource = null;
-	activeGain = null;
-	playbackCtx = null;
-	activeObjectUrl = "";
-	abortCtrl = null;
-	playing = false;
-	currentVolume = 1;
-	setVolume(volume) {
-		const v = Math.max(.05, Math.min(1, Number(volume) || 1));
-		this.currentVolume = v;
-		try {
-			if (this.activeAudio) this.activeAudio.volume = v;
-			if (this.activeGain) this.activeGain.gain.value = v;
-		} catch {}
-		setNativePlaybackVolume(v);
-	}
-	currentPlaybackRate = 1;
-	setPlaybackRate(rate) {
-		const r = Math.max(.75, Math.min(2, Math.round((Number(rate) || 1) * 20) / 20));
-		this.currentPlaybackRate = r;
-		if (this.activeSource) try {
-			this.activeSource.playbackRate.value = r;
-		} catch {}
-		if (this.activeAudio) try {
-			this.activeAudio.playbackRate = r;
-		} catch {}
-		return r;
-	}
-	getPlaybackRate() {
-		return this.currentPlaybackRate;
-	}
-	/**
-	* Call synchronously inside a user tap/click handler BEFORE any async fetch()
-	* so iOS Safari / Home-Screen PWA unlocks audio playback reliably across async TTS calls.
-	*/
-	unlockAudio() {
-		try {
-			const Ctor = window.AudioContext || window.webkitAudioContext;
-			if (!Ctor) return;
-			if (!this.playbackCtx || this.playbackCtx.state === "closed") this.playbackCtx = new Ctor();
-			if (this.playbackCtx.state === "suspended") this.playbackCtx.resume().catch(() => {});
-			const buf = this.playbackCtx.createBuffer(1, 1, 22050);
-			const src = this.playbackCtx.createBufferSource();
-			src.buffer = buf;
-			src.connect(this.playbackCtx.destination);
-			src.start(0);
-		} catch {}
-	}
-	isPlaying() {
-		return this.playing;
-	}
-	stop() {
-		this.runId += 1;
-		this.playing = false;
-		if (this.abortCtrl) {
-			try {
-				this.abortCtrl.abort();
-			} catch {}
-			this.abortCtrl = null;
-		}
-		if (this.activeSource) {
-			try {
-				this.activeSource.onended = null;
-				this.activeSource.stop();
-				this.activeSource.disconnect();
-			} catch {}
-			this.activeSource = null;
-		}
-		if (this.activeAudio) {
-			try {
-				this.activeAudio.pause();
-				this.activeAudio.src = "";
-			} catch {}
-			this.activeAudio = null;
-		}
-		if (this.activeObjectUrl) {
-			try {
-				URL.revokeObjectURL(this.activeObjectUrl);
-			} catch {}
-			this.activeObjectUrl = "";
-		}
-		try {
-			if (typeof window !== "undefined" && window.speechSynthesis) window.speechSynthesis.cancel();
-		} catch {}
-		const nativeBridge = getNativeAudioBridge();
-		if (nativeBridge?.stopPlayback && !walkStreamAudioActive) nativeBridge.stopPlayback(true).catch(() => {});
-	}
-	async playAudioBase64(base64, mimeType = "audio/mpeg", opts = {}) {
-		const myRun = this.runId;
-		try {
-			if (typeof window !== "undefined" && window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) window.speechSynthesis.cancel();
-		} catch {}
-		const nativeBridge = getNativeAudioBridge();
-		if (nativeBridge?.playBase64Audio) try {
-			const ok = await nativeBridge.playBase64Audio(base64, mimeType || "audio/mpeg", {
-				duckMusic: opts.duckMusic !== false,
-				keepSessionAfter: Boolean(opts.keepSessionAfter)
-			});
-			return Boolean(ok) && this.runId === myRun;
-		} catch {
-			return false;
-		}
-		const bin = atob(base64);
-		const bytes = new Uint8Array(bin.length);
-		for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-		if (this.playbackCtx && this.playbackCtx.state !== "closed") try {
-			if (this.playbackCtx.state === "suspended") await this.playbackCtx.resume().catch(() => {});
-			const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-			const decoded = await new Promise((resolve, reject) => {
-				const maybePromise = this.playbackCtx.decodeAudioData(arrayBuf, (b) => resolve(b), (err) => reject(err || /* @__PURE__ */ new Error("decode failed")));
-				if (maybePromise && typeof maybePromise.then === "function") maybePromise.then(resolve, reject);
-			});
-			if (this.runId !== myRun) return false;
-			return await new Promise((resolve) => {
-				const src = this.playbackCtx.createBufferSource();
-				const gain = this.playbackCtx.createGain();
-				gain.gain.value = this.currentVolume;
-				src.buffer = decoded;
-				try {
-					src.playbackRate.value = this.currentPlaybackRate;
-				} catch {}
-				src.connect(gain);
-				gain.connect(this.playbackCtx.destination);
-				this.activeSource = src;
-				this.activeGain = gain;
-				src.onended = () => {
-					if (this.activeSource === src) {
-						this.activeSource = null;
-						this.activeGain = null;
-					}
-					resolve(this.runId === myRun);
-				};
-				src.start(0);
-			});
-		} catch {}
-		const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
-		const url = URL.createObjectURL(blob);
-		if (this.runId !== myRun) {
-			URL.revokeObjectURL(url);
-			return false;
-		}
-		this.activeObjectUrl = url;
-		const audio = new Audio(url);
-		audio.playsInline = true;
-		try {
-			audio.playbackRate = this.currentPlaybackRate;
-		} catch {}
-		this.activeAudio = audio;
-		return new Promise((resolve) => {
-			const cleanup = (ok) => {
-				if (this.activeAudio === audio) this.activeAudio = null;
-				if (this.activeObjectUrl === url) {
-					URL.revokeObjectURL(url);
-					this.activeObjectUrl = "";
-				}
-				resolve(ok);
-			};
-			audio.onended = () => cleanup(true);
-			audio.onerror = () => cleanup(false);
-			const p = audio.play();
-			if (p && typeof p.catch === "function") p.catch(() => cleanup(false));
-		});
-	}
-	async speakNativeBrowser(text, rate = 1, opts = {}) {
-		const myRun = this.runId;
-		const nativeBridge = getNativeAudioBridge();
-		if (nativeBridge?.speakSystemText) try {
-			const ok = await nativeBridge.speakSystemText(text, rate, {
-				duckMusic: opts.duckMusic !== false,
-				keepSessionAfter: Boolean(opts.keepSessionAfter)
-			});
-			return Boolean(ok) && this.runId === myRun;
-		} catch {
-			return false;
-		}
-		return new Promise((resolve) => {
-			if (typeof window === "undefined" || !window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") {
-				resolve(false);
-				return;
-			}
-			try {
-				window.speechSynthesis.cancel();
-				const u = new SpeechSynthesisUtterance(text);
-				u.lang = /[\u4e00-\u9fa5]/.test(text) ? "zh-CN" : "en-US";
-				u.rate = Math.max(.6, Math.min(2, Number(rate) || 1));
-				u.onend = () => resolve(this.runId === myRun);
-				u.onerror = () => resolve(false);
-				window.speechSynthesis.speak(u);
-			} catch {
-				resolve(false);
-			}
-		});
-	}
-	async speakChunksProgressive(chunks, { useCloudTts, fetchTts, speechRate = 1, duckMusicMode = false, keepAudioSessionAfter = false, allowNativeFallback = false, onFirstLatency, onStateChange, onCloudTtsError }) {
-		this.stop();
-		this.setPlaybackRate(speechRate);
-		const list = (chunks || []).map((c) => String(c || "").trim()).filter((c) => Boolean(c) && /[\p{L}\p{N}]/u.test(c));
-		if (list.length === 0) return;
-		const myRun = this.runId;
-		const ctrl = new AbortController();
-		this.abortCtrl = ctrl;
-		this.playing = true;
-		if (duckMusicMode) setWalkAudioSessionMode("transient");
-		onStateChange?.(true);
-		const fetchChunkWithRetry = async (text) => {
-			const delays = [
-				0,
-				450,
-				1e3
-			];
-			let lastRes = {
-				ok: false,
-				error: "TTS failed"
-			};
-			for (let attempt = 0; attempt < delays.length; attempt += 1) {
-				if (this.runId !== myRun || ctrl.signal.aborted) return {
-					ok: false,
-					aborted: true
-				};
-				if (delays[attempt] > 0) {
-					await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
-					if (this.runId !== myRun || ctrl.signal.aborted) return {
-						ok: false,
-						aborted: true
-					};
-				}
-				try {
-					const r = await fetchTts(text, ctrl.signal);
-					if (r?.skippedEmpty || r?.ok && r.audioBase64 || r?.useBrowserSpeech) return r;
-					lastRes = r || { ok: false };
-				} catch (err) {
-					if (ctrl.signal.aborted || err?.name === "AbortError") return {
-						ok: false,
-						aborted: true
-					};
-					lastRes = {
-						ok: false,
-						error: String(err?.message || "network error")
-					};
-				}
-			}
-			return lastRes;
-		};
-		try {
-			if (!useCloudTts) {
-				await this.speakNativeBrowser(list.join(" "), speechRate, {
-					duckMusic: duckMusicMode,
-					keepSessionAfter: keepAudioSessionAfter
-				});
-				return;
-			}
-			let anyCloudPlayed = false;
-			let reportedCloudErr = false;
-			let nextPromise = fetchChunkWithRetry(list[0]);
-			for (let i = 0; i < list.length; i += 1) {
-				if (this.runId !== myRun) break;
-				const res = await nextPromise;
-				if (this.runId !== myRun || res?.aborted) break;
-				if (i + 1 < list.length) nextPromise = fetchChunkWithRetry(list[i + 1]);
-				else nextPromise = null;
-				if (i === 0 && typeof res?.latencyMs === "number") onFirstLatency?.(res.latencyMs);
-				if (res?.skippedEmpty) continue;
-				const chunkOpts = {
-					duckMusic: duckMusicMode,
-					keepSessionAfter: keepAudioSessionAfter || i + 1 < list.length
-				};
-				if (res?.ok && res.audioBase64) {
-					if (await this.playAudioBase64(res.audioBase64, res.mimeType || "audio/mpeg", chunkOpts)) anyCloudPlayed = true;
-					else if (this.runId === myRun && !anyCloudPlayed && allowNativeFallback) await this.speakNativeBrowser(list[i], speechRate, chunkOpts);
-				} else if (this.runId === myRun) {
-					if (!anyCloudPlayed && allowNativeFallback) await this.speakNativeBrowser(list[i], speechRate, chunkOpts);
-					else if (!reportedCloudErr) {
-						reportedCloudErr = true;
-						onCloudTtsError?.(String(res?.error || "云端语音合成暂时失败，已跳过该段"));
-					}
-				}
-			}
-		} finally {
-			if (this.runId === myRun) {
-				this.playing = false;
-				this.abortCtrl = null;
-				if (duckMusicMode && !keepAudioSessionAfter) setWalkAudioSessionMode("ambient");
-				onStateChange?.(false);
-			}
-		}
-	}
-};
-var WalkWakeLockManager = class {
-	sentinel = null;
-	wanted = false;
-	visHandler = null;
-	isActive() {
-		return Boolean(this.sentinel);
-	}
-	async enable() {
-		this.wanted = true;
-		if (!this.visHandler && typeof document !== "undefined") {
-			this.visHandler = () => {
-				if (this.wanted && document.visibilityState === "visible") this._acquire();
-			};
-			document.addEventListener("visibilitychange", this.visHandler);
-		}
-		return this._acquire();
-	}
-	async _acquire() {
-		try {
-			const wl = navigator?.wakeLock;
-			if (!wl || typeof wl.request !== "function") return false;
-			this.sentinel = await wl.request("screen");
-			this.sentinel?.addEventListener?.("release", () => {
-				this.sentinel = null;
-			});
-			return true;
-		} catch {
-			this.sentinel = null;
-			return false;
-		}
-	}
-	async disable() {
-		this.wanted = false;
-		if (this.visHandler && typeof document !== "undefined") {
-			document.removeEventListener("visibilitychange", this.visHandler);
-			this.visHandler = null;
-		}
-		if (this.sentinel) {
-			try {
-				await this.sentinel.release();
-			} catch {}
-			this.sentinel = null;
-		}
-	}
-};
-function bindWalkMediaSession(handlers) {
-	if (isNativeIosShell()) return () => {};
-	const ms = typeof navigator !== "undefined" ? navigator.mediaSession : null;
-	if (!ms || typeof ms.setActionHandler !== "function") return () => {};
-	try {
-		if (typeof window.MediaMetadata === "function") ms.metadata = new window.MediaMetadata({
-			title: "PocketAgents 随行语音总管",
-			artist: "Walk Mode · AirPods Ready",
-			album: "Hands-Free AI Copilot"
-		});
-		ms.setActionHandler("play", () => handlers.onToggleListen());
-		ms.setActionHandler("pause", () => handlers.onStopSpeaking());
-		ms.setActionHandler("nexttrack", () => handlers.onNextBriefing());
-		ms.setActionHandler("previoustrack", () => handlers.onToggleListen());
-	} catch {}
-	return () => {
-		try {
-			ms.setActionHandler("play", null);
-			ms.setActionHandler("pause", null);
-			ms.setActionHandler("nexttrack", null);
-			ms.setActionHandler("previoustrack", null);
-		} catch {}
-	};
-}
-// hub/voice-bargein-gate.js
-var PURE_VOCAL_FILLER_RE = /^(?:嗯+|啊+|哦+|喔+|噢+|呃+|额+|唉+|哎+|诶+|欸+|哈+|呵+|嘿+|喂+|唔+|啧+|咳+|呀+|嘛+|吧+|嗯哼|嗯嗯|啊啊|哦哦|哈哈|呵呵|那个|就是|什么|对对|是吗|uh+|um+|ah+|oh+|hmm+|huh+|mhm+)$/i;
-var CASUAL_NON_APPROVAL_FILLER_RE = /^(?:好吧|行吧|yeah|ok|okay)$/i;
-var SEMANTIC_APPROVAL_DECISION_RE = /^(?:嗯)?(?:可以[呀啊吧的啦]?|行[呀啊吧啦]?|好的|好吧|好[呀啊啦]|没问题|没啥问题|执行吧|跑吧|让它跑吧?|过吧?|准了?|ok|okay|yes|yep|yeah|sure|goahead|soundsgood|doit|allowit|不行|不要|算了|先别|别跑|别执行|不让|不准|no|nope|dont|nevermind)$/i;
-var EXPLICIT_COMMAND_RE = /(放行|批准|同意|允许|通过|拒绝|驳回|不同意|别执行|不要执行|取消|跳过|停止|停一下|停下来|别说了|闭嘴|暂停|先不聊了|不聊了|挂断|结束对话|停止监听|暂停监听|退下|待命|下一条|下一个|上一条|上一个|重说|再说一遍|重播|重听|加速|快一点|快点|提速|减速|慢一点|慢点|放慢|倍速|原速|继续|新建|确认码|选第|第[一二三四1234]|一号|二号|三号|四号|帮我|查看|汇报|进度|待审批|修改|改成|不要|先听审批|审批优先|先听结论|结论优先|稍后|\b(?:approve|allow|deny|reject|confirm|stop|skip|cancel|next|prev|previous|pause|resume|continue|repeat|replay|faster|slower|speed\s*up|slow\s*down|normal\s*speed|later|not\s+now|approvals?\s*first|results?\s*first|conclusions?\s*first|new\s+task|create\s+(?:a\s+)?(?:new\s+)?task|status|option\s*\d|number\s*\d|hang\s*up)\b|\d{3})/i;
-var STOP_ONLY_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|知道了|stop|skip|pause|shutup|bequiet|holdon|wait)$/i;
-var STREAM_INTERRUPT_CUE_RE = /^(?:停|停下|停止|停一下|停下来|等等|等一下|等会|等会儿|打断|打断一下|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|好了|够了|行了|换一个|不对|不是|取消|不用了|稍后|stop|wait|holdon|cancel|skip|pause|shutup|bequiet|notnow|later|nevermind|excuseme)/i;
-var STREAM_PURE_STOP_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|不用说了|好了|够了|行了|不用了|打断|打断一下|stop|skip|pause|shutup|bequiet)$/i;
-var SHORT_COMMAND_ECHO_EXEMPT_RE = /^(?:(?:[一二三四1234]号)?(?:放行|批准|同意|允许|通过|拒绝|驳回|不同意|取消|继续|稍后)|(?:放行|批准|拒绝|驳回)[一二三四1234]号|先听审批|审批优先|先听结论|结论优先|先听结果|结果优先|继续播报|(?:approve|allow|deny|reject|cancel|confirm|continue|resume|later|notnow|repeat|replay|faster|slower|approvals?first|results?first|conclusions?first|approvals?|results?|conclusions?)(?:number)?[1-4]?)$/i;
-var STREAM_ECHO_EXEMPT_CMD_RE = SHORT_COMMAND_ECHO_EXEMPT_RE;
-function normalizeForEchoCompare(raw = "") {
-	return String(raw || "").toLowerCase().replace(/[\s`*_#>\-—~·.,，。！？!?：:;；、"'“”‘’()（）[\]【】]/g, "");
-}
-function computeBigramOverlap(candidateNorm, spokenNorm) {
-	if (!candidateNorm || !spokenNorm) return 0;
-	if (candidateNorm.length < 2) return spokenNorm.includes(candidateNorm) ? 1 : 0;
-	const spokenBigrams = /* @__PURE__ */ new Set();
-	for (let i = 0; i < spokenNorm.length - 1; i += 1) spokenBigrams.add(spokenNorm.slice(i, i + 2));
-	let hits = 0;
-	const total = candidateNorm.length - 1;
-	for (let i = 0; i < total; i += 1) if (spokenBigrams.has(candidateNorm.slice(i, i + 2))) hits += 1;
-	return total > 0 ? hits / total : 0;
-}
-/**
-* Evaluate whether an STT transcript captured DURING Walk Mode TTS playback
-* represents a genuine, intentional user interruption rather than noise, backchannel, or TTS echo.
-*
-* Returns `{ accept: boolean, reason: string, stopOnly?: boolean, cleaned: string }`.
-*/
-function evaluateBargeInUtterance(transcript = "", currentlySpokenText = "", opts = {}) {
-	const cleaned = String(transcript || "").trim();
-	const norm = normalizeForEchoCompare(cleaned);
-	const hasPendingApproval = Boolean(opts?.hasPendingApproval);
-	if (!norm) return {
-		accept: false,
-		reason: "empty",
-		cleaned: ""
-	};
-	if (PURE_VOCAL_FILLER_RE.test(norm)) return {
-		accept: false,
-		reason: "filler",
-		cleaned
-	};
-	if (hasPendingApproval && !/[吗呢？?]$/.test(cleaned) && SEMANTIC_APPROVAL_DECISION_RE.test(norm)) return {
-		accept: true,
-		reason: "semantic_approval_decision",
-		stopOnly: false,
-		cleaned
-	};
-	if (CASUAL_NON_APPROVAL_FILLER_RE.test(norm)) return {
-		accept: false,
-		reason: "filler",
-		cleaned
-	};
-	if (STOP_ONLY_RE.test(norm)) return {
-		accept: true,
-		reason: "stop_command",
-		stopOnly: true,
-		cleaned
-	};
-	const isExplicitCommand = EXPLICIT_COMMAND_RE.test(cleaned);
-	const spokenNorm = normalizeForEchoCompare(currentlySpokenText);
-	const isEchoExemptCmd = SHORT_COMMAND_ECHO_EXEMPT_RE.test(norm) || isExplicitCommand && norm.length <= 5;
-	if (spokenNorm && norm.length >= 4 && !isEchoExemptCmd) {
-		if (spokenNorm.includes(norm)) return {
-			accept: false,
-			reason: "tts_echo_substring",
-			cleaned
-		};
-		if (computeBigramOverlap(norm, spokenNorm) >= .62) return {
-			accept: false,
-			reason: "tts_echo_overlap",
-			cleaned
-		};
-	}
-	if (isExplicitCommand) return {
-		accept: true,
-		reason: "explicit_command",
-		stopOnly: false,
-		cleaned
-	};
-	if (norm.length >= 4) return {
-		accept: true,
-		reason: "substantive_speech",
-		stopOnly: false,
-		cleaned
-	};
-	return {
-		accept: false,
-		reason: "too_short_non_command",
-		cleaned
-	};
-}
-/**
-* Low-latency streaming barge-in evaluator shared by client (`streamAudio.ts`) and server
-* (`voice-stream-gateway.js`) during full-duplex live streaming (Route B / Route A).
-*
-* Balances two goals:
-* 1. Instant cut-off (<300ms) when user genuinely speaks or says an interrupt cue ("停", "等一下", "不对", "帮我...")
-* 2. Echo-bleed immunity when using phone speaker (rejects partials/finals that match the AI's currently spoken reply).
-*
-* Returns `{ interrupt: boolean, isEcho: boolean, stopOnly: boolean, reason: string, cleaned: string }`.
-*/
-function evaluateStreamingBargeIn(transcript = "", currentlySpokenText = "", opts = {}) {
-	const cleaned = String(transcript || "").trim();
-	const norm = normalizeForEchoCompare(cleaned);
-	const isFinal = Boolean(opts?.isFinal);
-	const hasPendingApproval = Boolean(opts?.hasPendingApproval);
-	if (!norm) return {
-		interrupt: false,
-		isEcho: false,
-		stopOnly: false,
-		reason: "empty",
-		cleaned: ""
-	};
-	if (PURE_VOCAL_FILLER_RE.test(norm)) return {
-		interrupt: false,
-		isEcho: false,
-		stopOnly: false,
-		reason: "filler",
-		cleaned
-	};
-	if (STREAM_PURE_STOP_RE.test(norm)) return {
-		interrupt: true,
-		isEcho: false,
-		stopOnly: true,
-		reason: "stream_stop_cue",
-		cleaned
-	};
-	if (STREAM_INTERRUPT_CUE_RE.test(norm)) return {
-		interrupt: true,
-		isEcho: false,
-		stopOnly: false,
-		reason: "stream_interrupt_cue",
-		cleaned
-	};
-	if (hasPendingApproval && !/[吗呢？?]$/.test(cleaned) && SEMANTIC_APPROVAL_DECISION_RE.test(norm)) return {
-		interrupt: true,
-		isEcho: false,
-		stopOnly: false,
-		reason: "semantic_approval_decision",
-		cleaned
-	};
-	const isExplicitCommand = EXPLICIT_COMMAND_RE.test(cleaned);
-	const spokenNorm = normalizeForEchoCompare(currentlySpokenText);
-	if (spokenNorm && !STREAM_ECHO_EXEMPT_CMD_RE.test(norm)) {
-		if (norm.length >= 2 && spokenNorm.includes(norm)) return {
-			interrupt: false,
-			isEcho: true,
-			stopOnly: false,
-			reason: "tts_echo_substring",
-			cleaned
-		};
-		if (norm.length >= 4 && computeBigramOverlap(norm, spokenNorm) >= .6) return {
-			interrupt: false,
-			isEcho: true,
-			stopOnly: false,
-			reason: "tts_echo_overlap",
-			cleaned
-		};
-	}
-	if (isExplicitCommand) return {
-		interrupt: true,
-		isEcho: false,
-		stopOnly: false,
-		reason: "explicit_command",
-		cleaned
-	};
-	if (!isFinal && CASUAL_NON_APPROVAL_FILLER_RE.test(norm)) return {
-		interrupt: false,
-		isEcho: false,
-		stopOnly: false,
-		reason: "filler",
-		cleaned
-	};
-	if (/[\u3400-\u9fff\uf900-\ufaff]/.test(norm) && norm.length >= 2 || norm.length >= 4) return {
-		interrupt: true,
-		isEcho: false,
-		stopOnly: false,
-		reason: "stream_user_speech",
-		cleaned
-	};
-	return {
-		interrupt: false,
-		isEcho: false,
-		stopOnly: false,
-		reason: "too_short",
-		cleaned
-	};
-}
-// hub/voice-briefing-coordinator.js
-function normalizeVoiceLang(langHint = "", sampleText = "") {
-	const text = String(sampleText || "").trim();
-	if (text) {
-		if (/[\u3400-\u9fff\uf900-\ufaff]/.test(text)) return "zh";
-		if ((text.match(/[A-Za-z]/g) || []).length >= 4 && !/^(?:ok|okay|air|mini|codex|claude|dsh)$/i.test(text)) return "en";
-	}
-	const hint = String(langHint || "").trim().toLowerCase();
-	if (hint === "en" || hint.startsWith("en-") || hint.startsWith("en_")) return "en";
-	if (hint === "zh" || hint.startsWith("zh-") || hint.startsWith("zh_")) return "zh";
-	return "zh";
-}
-var EN_ORDINAL_MAP = {
-	first: 1,
-	one: 1,
-	second: 2,
-	two: 2,
-	third: 3,
-	three: 3,
-	fourth: 4,
-	four: 4,
-	fifth: 5,
-	five: 5
-};
-var ZH_ORDINAL_MAP = {
-	一: 1,
-	二: 2,
-	两: 2,
-	三: 3,
-	四: 4,
-	五: 5
-};
-/**
-* Deterministic 0ms bilingual parser for post-busy / multi-item briefing triage replies.
-* Returns `{ kind: 'approvals_first' | 'completed_first' | 'continue_all' | 'defer' | 'pick_index', index?: number }`
-* or `null` if the user spoke an unrelated command (e.g. creating a task or checking another host).
-*/
-function parseTriageDecision(utter = "", langHint = "") {
-	const raw = String(utter || "").trim();
-	if (!raw || raw.length > 60) return null;
-	const lower = raw.toLowerCase();
-	const compactZh = raw.replace(/[，,。！!？?~～\s]+/g, "");
-	if (/(?:新建|创建|发给|告诉它|帮我查|查看|修改|删除|重命名|切换模型|放行|批准|同意|允许|拒绝|驳回|确认码)/i.test(compactZh) || /\b(?:create\s+(?:a\s+)?(?:new\s+)?task|new\s+task|start\s+(?:a\s+)?task|tell\s+it|approve|reject|deny|delete|rename|switch\s+model|what(?:'s| is)\s+running)\b/i.test(lower)) return null;
-	if (/^(?:稍后|稍后再说|稍后再播|等会|等会儿|等一下|一会再说|一会儿再说|待会|待会儿|先别|先别播|先别念|先不用|不用了|先不听|不听|不听了|先放着|先收着|我还在忙|还在忙|忙着呢|现在不方便|不方便|先暂停|暂停|算了|不要)[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:later|maybe later|not now|hold on|wait|wait a bit|i(?:'m| am)?\s*(?:still\s+)?busy|busy|pause|skip for now|defer|no|nope|not yet|remind me later)[.!?\s]*$/i.test(lower)) return { kind: "defer" };
-	if (/^(?:先听|先说|先播|先看|先处理|先念|听|说|播)?(?:待)?审批(?:优先|吧|好了|先)?[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:approvals?\s*first|start\s+with\s+approvals?|hear\s+approvals?|do\s+approvals?|pending\s+approvals?|approvals?\s*please|approvals?)[.!?\s]*$/i.test(lower)) return { kind: "approvals_first" };
-	if (/^(?:先听|先说|先播|先看|先念|听|说|播)?(?:任务)?(?:结论|结果|完成|已完成|总结|摘要)(?:优先|吧|好了|先)?[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:(?:results?|conclusions?|completed|summaries?)\s*first|start\s+with\s+(?:results?|conclusions?|completed)|hear\s+(?:results?|conclusions?)|(?:results?|conclusions?|completed)\s*please|results?|conclusions?)[.!?\s]*$/i.test(lower)) return { kind: "completed_first" };
-	const zhPick = /^(?:先听|听|播|说|看)?(?:第)?([1-5一二两三四五])(?:条|个|号|项)[吧啊呀啦呢哦]*$/.exec(compactZh);
-	if (zhPick) {
-		const idx = /^\d$/.test(zhPick[1]) ? Number(zhPick[1]) : ZH_ORDINAL_MAP[zhPick[1]] || 0;
-		if (idx >= 1 && idx <= 5) return {
-			kind: "pick_index",
-			index: idx
-		};
-	}
-	const enPick = /^(?:play\s+|hear\s+|read\s+|start\s+with\s+)?(?:number\s+|item\s+|#)?([1-5]|first|second|third|fourth|fifth)(?:\s+one)?[.!?\s]*$/i.exec(lower);
-	if (enPick) {
-		const token = enPick[1].toLowerCase();
-		const idx = /^\d$/.test(token) ? Number(token) : EN_ORDINAL_MAP[token] || 0;
-		if (idx >= 1 && idx <= 5) return {
-			kind: "pick_index",
-			index: idx
-		};
-	}
-	if (/^(?:嗯|哦)?(?:继续|继续吧|继续播|继续播报|继续念|接着播|接着念|开始|开始吧|开始播|可以|可以继续|可以听|方便|方便了|有空了|不忙了|我不忙了|忙完了|没事了|行|好的|好|说吧|念吧|播吧|全部|全部继续|全部播报|都听|都播|一起听|按顺序|按顺序播)[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:yes|yeah|yep|sure|ok|okay|continue|go\s+ahead|go\s+on|resume|play\s+all|read\s+all|all\s+of\s+them|all|start|ready|i(?:'m| am)\s+(?:free|ready|done)|free\s+now)[.!?\s]*$/i.test(lower)) return { kind: "continue_all" };
-	return null;
-}
-/**
-* Format a crisp, natural 1-2 sentence secretary check-in prompt in Chinese or English.
-*/
-function formatTriagePrompt({ approvalCount = 0, completedCount = 0, hasInterrupted = false, afterCategoryDone = "", lang = "zh" } = {}) {
-	const isEn = normalizeVoiceLang(lang) === "en";
-	const a = Math.max(0, Number(approvalCount) || 0);
-	const c = Math.max(0, Number(completedCount) || 0);
-	if (a + c === 0) return "";
-	if (afterCategoryDone === "approval" && c > 0) {
-		if (isEn) return `Approvals are all done. You still have ${c} completed result${c > 1 ? "s" : ""} — want to hear ${c > 1 ? "them" : "it"} now, or later?`;
-		return `待审批都处理完了，还有 ${c} 条任务新结论，现在听还是稍后？`;
-	}
-	if (afterCategoryDone === "completed" && a > 0) {
-		if (isEn) return `Results are all done. You still have ${a} pending approval${a > 1 ? "s" : ""} — ready to review ${a > 1 ? "them" : "it"} now, or later?`;
-		return `新结论都播完了，还有 ${a} 条待审批，现在处理还是稍后？`;
-	}
-	if (a > 0 && c > 0) {
-		if (isEn) return `Are you free now? ${hasInterrupted ? "The interrupted item is still waiting. " : ""}You have ${a} pending approval${a > 1 ? "s" : ""} and ${c} completed result${c > 1 ? "s" : ""}. Want approvals first, results first, or later?`;
-		return `现在方便听播报吗？${hasInterrupted ? "刚才没说完那条还在，目前共攒了" : "刚攒了"} ${a} 条待审批、${c} 条新结论。先听审批、先听结论，还是稍后再说？`;
-	}
-	if (a > 0) {
-		if (isEn) {
-			if (a === 1 && hasInterrupted) return "Are you free now? Your interrupted approval is still pending. Continue now, or later?";
-			return `Are you free now? You have ${a} pending approval${a > 1 ? "s" : ""}. Should I continue now or wait until later?`;
-		}
-		if (a === 1 && hasInterrupted) return "现在有空了吗？刚才那条待审批还没决定，现在继续听还是稍后？";
-		return `现在方便听吗？目前有 ${a} 条待审批，现在继续播报还是稍后？`;
-	}
-	if (isEn) {
-		if (c === 1 && hasInterrupted) return "Are you free now? Your interrupted task summary is still waiting. Continue now, or later?";
-		return `Are you free now? You have ${c} completed task result${c > 1 ? "s" : ""}. Should I read ${c > 1 ? "them" : "it"} now or later?`;
-	}
-	if (c === 1 && hasInterrupted) return "现在有空了吗？刚才那条任务结论还没说完，现在继续听还是稍后？";
-	return `现在方便听吗？有 ${c} 条任务出了新结论，现在播报还是稍后？`;
-}
-function approvalIdentityKey(item) {
-	if (!item || item.kind !== "approval") return "";
-	const host = String(item.hostId || "").trim();
-	const code = String(item.code || "").trim().toUpperCase();
-	return host && code ? `${host}:${code}` : String(item.key || "");
-}
-function completedAgentKey(item) {
-	if (!item || item.kind !== "completed") return "";
-	const host = String(item.hostId || "").trim();
-	const agent = String(item.agentId || "").trim();
-	return host && agent ? `${host}:${agent}` : "";
-}
-var VoiceBriefingCoordinator = class {
-	constructor({ maxInbox = 20, now = () => Date.now() } = {}) {
-		this.maxInbox = Math.max(4, Number(maxInbox) || 20);
-		this.now = now;
-		this.mode = "idle";
-		this.inbox = [];
-		this.activeItem = null;
-		this.drainApproved = false;
-		this.drainCategoryOnly = "";
-		this.hadBusyInterruption = false;
-		this.triageSignature = "";
-		this.lastTriagePrompt = "";
-		this.lastTriageAskedAt = 0;
-	}
-	clear() {
-		this.mode = "idle";
-		this.inbox = [];
-		this.activeItem = null;
-		this.drainApproved = false;
-		this.drainCategoryOnly = "";
-		this.hadBusyInterruption = false;
-		this.triageSignature = "";
-		this.lastTriagePrompt = "";
-		this.lastTriageAskedAt = 0;
-	}
-	_normalizeItem(raw = {}) {
-		const kind = raw.kind === "completed" ? "completed" : "approval";
-		const hostId = String(raw.hostId || "").trim();
-		const code = String(raw.code || "").trim().toUpperCase();
-		const agentId = String(raw.agentId || "").trim();
-		const key = String(raw.key || (kind === "approval" ? `${hostId}:${code}` : `${hostId}:${agentId}:${raw.conclusionAt || this.now()}`)).trim();
-		return {
-			id: String(raw.id || `qi_${this.now()}_${Math.random().toString(36).slice(2, 6)}`),
-			kind,
-			key,
-			hostId,
-			hostName: String(raw.hostName || hostId || "").trim(),
-			code,
-			agentId,
-			title: String(raw.title || code || "").trim(),
-			conclusionAt: Number(raw.conclusionAt) || 0,
-			interrupted: Boolean(raw.interrupted),
-			createdAt: Number(raw.createdAt) || this.now(),
-			...raw.spokenText ? { spokenText: String(raw.spokenText) } : {},
-			...Array.isArray(raw.spokenChunks) ? { spokenChunks: raw.spokenChunks } : {}
-		};
-	}
-	_trimInbox() {
-		while (this.inbox.length > this.maxInbox) {
-			const dropIdx = this.inbox.findIndex((it) => it.kind === "completed" && !it.interrupted);
-			if (dropIdx >= 0) this.inbox.splice(dropIdx, 1);
-			else this.inbox.shift();
-		}
-	}
-	enqueue(rawItem, { isUserBusy = false } = {}) {
-		const item = this._normalizeItem(rawItem);
-		if (!item.key) return {
-			added: false,
-			item: null
-		};
-		if (this.activeItem) {
-			if (this.activeItem.key === item.key) return {
-				added: false,
-				item: this.activeItem
-			};
-			if (item.kind === "approval" && approvalIdentityKey(this.activeItem) === approvalIdentityKey(item)) return {
-				added: false,
-				item: this.activeItem
-			};
-		}
-		const existingIdx = this.inbox.findIndex((it) => {
-			if (it.key === item.key) return true;
-			if (item.kind === "approval" && it.kind === "approval") return approvalIdentityKey(it) === approvalIdentityKey(item);
-			if (item.kind === "completed" && it.kind === "completed") {
-				const ak = completedAgentKey(item);
-				return Boolean(ak && completedAgentKey(it) === ak);
-			}
-			return false;
-		});
-		if (existingIdx >= 0) {
-			const prev = this.inbox[existingIdx];
-			if (item.kind === "completed" && item.key !== prev.key) {
-				this.inbox[existingIdx] = {
-					...prev,
-					key: item.key,
-					title: item.title || prev.title,
-					conclusionAt: item.conclusionAt || prev.conclusionAt,
-					createdAt: item.createdAt,
-					spokenText: void 0,
-					spokenChunks: void 0
-				};
-				return {
-					added: true,
-					updated: true,
-					item: this.inbox[existingIdx]
-				};
-			}
-			return {
-				added: false,
-				item: prev
-			};
-		}
-		if (item.kind === "approval") {
-			const firstCompleted = this.inbox.findIndex((it) => it.kind !== "approval");
-			if (firstCompleted >= 0) this.inbox.splice(firstCompleted, 0, item);
-			else this.inbox.push(item);
-		} else this.inbox.push(item);
-		this._trimInbox();
-		if (isUserBusy) {
-			this.hadBusyInterruption = true;
-			if (this.mode === "idle" || this.mode === "awaiting_triage") {
-				this.mode = "busy_deferred";
-				this.triageSignature = "";
-			}
-		}
-		return {
-			added: true,
-			item
-		};
-	}
-	markUserBusy() {
-		this.hadBusyInterruption = true;
-		this.drainApproved = false;
-		if (this.mode === "awaiting_triage") {
-			this.mode = "busy_deferred";
-			this.triageSignature = "";
-		}
-	}
-	markSpeaking(item) {
-		this.activeItem = item || null;
-		this.mode = "speaking";
-	}
-	finishSpeaking(itemId = "") {
-		if (!itemId || !this.activeItem || this.activeItem.id === itemId) this.activeItem = null;
-		if (this.mode === "speaking") this.mode = "idle";
-	}
-	/**
-	* Called when a briefing is interrupted mid-playback without the user resolving it
-	* (e.g. user barges in to create a task, ask a question, or tap Stop).
-	* Preserves the interrupted item at the front of the inbox so nothing is ever lost.
-	*/
-	markInterruptedUnresolved(rawItem = null, { byStopOnly = false } = {}) {
-		const item = rawItem || this.activeItem;
-		this.activeItem = null;
-		if (item) {
-			const normalized = this._normalizeItem({
-				...item,
-				interrupted: true
-			});
-			const dupIdx = this.inbox.findIndex((it) => it.key === normalized.key || normalized.kind === "approval" && approvalIdentityKey(it) === approvalIdentityKey(normalized) || normalized.kind === "completed" && completedAgentKey(normalized) && completedAgentKey(it) === completedAgentKey(normalized));
-			if (dupIdx >= 0) this.inbox.splice(dupIdx, 1);
-			this.inbox.unshift(normalized);
-			this._trimInbox();
-		}
-		this.drainApproved = false;
-		this.drainCategoryOnly = "";
-		this.triageSignature = "";
-		if (byStopOnly) this.mode = "paused";
-		else {
-			this.hadBusyInterruption = true;
-			this.mode = "busy_deferred";
-		}
-	}
-	/**
-	* Real-time self-cleaning: purges approvals that were manually resolved on phone/PC
-	* and completed conclusions that were manually opened/read or resumed running.
-	*/
-	reconcile({ activeApprovalKeys = null, handledApprovalKeys = null, readSessionIds = null, readSessionTimestamps = null, runningSessionKeys = null } = {}) {
-		const isStale = (it) => {
-			if (!it) return true;
-			if (it.kind === "approval") {
-				const ak = approvalIdentityKey(it);
-				if (handledApprovalKeys && ak && handledApprovalKeys.has(ak)) return true;
-				if (activeApprovalKeys && ak && !activeApprovalKeys.has(ak)) return true;
-				return false;
-			}
-			if (it.kind === "completed") {
-				const agentKey = completedAgentKey(it);
-				if (runningSessionKeys && agentKey && runningSessionKeys.has(agentKey)) return true;
-				if (readSessionIds) {
-					if (it.agentId && readSessionIds.has(it.agentId)) return true;
-					if (agentKey && readSessionIds.has(agentKey)) return true;
-				}
-				if (readSessionTimestamps && it.agentId) {
-					const readTs = readSessionTimestamps instanceof Map ? Number(readSessionTimestamps.get(it.agentId) || 0) : Number(readSessionTimestamps[it.agentId] || 0);
-					const itemTs = Number(it.conclusionAt) > 0 ? Number(it.conclusionAt) : Number(it.createdAt || 0);
-					if (readTs > 0 && itemTs > 0 && readTs >= itemTs) return true;
-				}
-			}
-			return false;
-		};
-		const removed = [];
-		const kept = [];
-		for (const it of this.inbox) if (isStale(it)) removed.push(it);
-		else kept.push(it);
-		this.inbox = kept;
-		const activeItemStale = Boolean(this.activeItem && isStale(this.activeItem));
-		if (this.inbox.length === 0) {
-			this.drainApproved = false;
-			this.drainCategoryOnly = "";
-			this.hadBusyInterruption = false;
-			this.triageSignature = "";
-			if (this.mode === "awaiting_triage" || this.mode === "busy_deferred") this.mode = "idle";
-		} else if (removed.length > 0 && this.mode === "awaiting_triage") this.triageSignature = "";
-		return {
-			removed,
-			remainingCount: this.inbox.length,
-			activeItemStale
-		};
-	}
-	_getCounts() {
-		let approvals = 0;
-		let completed = 0;
-		let hasInterrupted = false;
-		for (const it of this.inbox) {
-			if (it.kind === "approval") approvals += 1;
-			else completed += 1;
-			if (it.interrupted) hasInterrupted = true;
-		}
-		return {
-			approvals,
-			completed,
-			total: this.inbox.length,
-			hasInterrupted
-		};
-	}
-	/**
-	* Decide the next safe action right now:
-	* - `{ action: 'wait', reason }` if busy, speaking, paused, or already awaiting triage
-	* - `{ action: 'idle' }` if inbox is empty
-	* - `{ action: 'speak_item', item }` if smooth single idle arrival OR draining user-approved queue
-	* - `{ action: 'ask_triage', spokenReply, counts, afterCategoryDone }` if user just returned from
-	*   busy/interruption, OR >= 2 items accumulated, OR chosen category finished with other items left.
-	*/
-	decideNextAction({ isUserBusy = false, lang = "zh" } = {}) {
-		if (isUserBusy) {
-			if (this.inbox.length > 0) this.hadBusyInterruption = true;
-			return {
-				action: "wait",
-				reason: "user_busy"
-			};
-		}
-		if (this.mode === "speaking") return {
-			action: "wait",
-			reason: "speaking"
-		};
-		if (this.mode === "paused") return {
-			action: "wait",
-			reason: "paused"
-		};
-		if (this.inbox.length === 0) {
-			this.drainApproved = false;
-			this.drainCategoryOnly = "";
-			this.hadBusyInterruption = false;
-			this.triageSignature = "";
-			if (this.mode !== "idle") this.mode = "idle";
-			return { action: "idle" };
-		}
-		if (this.mode === "awaiting_triage") return {
-			action: "wait",
-			reason: "awaiting_triage"
-		};
-		const counts = this._getCounts();
-		if (this.drainCategoryOnly) {
-			const nextIdx = this.inbox.findIndex((it) => it.kind === this.drainCategoryOnly);
-			if (nextIdx >= 0) {
-				const [item] = this.inbox.splice(nextIdx, 1);
-				this.markSpeaking(item);
-				return {
-					action: "speak_item",
-					item
-				};
-			}
-			const finishedCategory = this.drainCategoryOnly;
-			this.drainApproved = false;
-			this.drainCategoryOnly = "";
-			this.mode = "awaiting_triage";
-			const spokenReply = formatTriagePrompt({
-				approvalCount: counts.approvals,
-				completedCount: counts.completed,
-				hasInterrupted: counts.hasInterrupted,
-				afterCategoryDone: finishedCategory,
-				lang
-			});
-			this.lastTriagePrompt = spokenReply;
-			this.lastTriageAskedAt = this.now();
-			this.triageSignature = `${finishedCategory}:${counts.approvals}:${counts.completed}`;
-			return {
-				action: "ask_triage",
-				spokenReply,
-				counts,
-				afterCategoryDone: finishedCategory
-			};
-		}
-		if (this.drainApproved && !this.hadBusyInterruption && this.mode === "idle") {
-			const item = this.inbox.shift();
-			this.markSpeaking(item);
-			return {
-				action: "speak_item",
-				item
-			};
-		}
-		if (this.inbox.length === 1 && !this.hadBusyInterruption && !counts.hasInterrupted && this.mode === "idle") {
-			const item = this.inbox.shift();
-			this.markSpeaking(item);
-			return {
-				action: "speak_item",
-				item
-			};
-		}
-		this.mode = "awaiting_triage";
-		const spokenReply = formatTriagePrompt({
-			approvalCount: counts.approvals,
-			completedCount: counts.completed,
-			hasInterrupted: counts.hasInterrupted,
-			afterCategoryDone: "",
-			lang
-		});
-		this.lastTriagePrompt = spokenReply;
-		this.lastTriageAskedAt = this.now();
-		this.triageSignature = `main:${counts.approvals}:${counts.completed}:${counts.hasInterrupted ? 1 : 0}`;
-		return {
-			action: "ask_triage",
-			spokenReply,
-			counts,
-			afterCategoryDone: ""
-		};
-	}
-	/**
-	* Apply a user triage choice (either parsed object or raw spoken text).
-	* Returns `{ handled: false }` if the text is NOT a triage reply (so caller runs normal Brain turn).
-	*/
-	applyTriageDecision(decisionOrText, { lang = "zh" } = {}) {
-		const decision = typeof decisionOrText === "string" ? parseTriageDecision(decisionOrText, lang) : decisionOrText;
-		if (!decision || !decision.kind) return { handled: false };
-		const isEn = normalizeVoiceLang(lang, typeof decisionOrText === "string" ? decisionOrText : "") === "en";
-		const counts = this._getCounts();
-		if (decision.kind === "defer") {
-			this.mode = "paused";
-			this.drainApproved = false;
-			this.drainCategoryOnly = "";
-			this.hadBusyInterruption = false;
-			this.triageSignature = "";
-			return {
-				handled: true,
-				decisionKind: "defer",
-				spokenReply: isEn ? counts.total > 0 ? `Got it. I'll hold ${counts.total === 1 ? "this update" : `these ${counts.total} updates`} until you're ready.` : "Got it. Briefings are paused." : counts.total > 0 ? `好的，这 ${counts.total} 条先替你收着，有空时叫我继续播报就行。` : "好的，已暂停播报。",
-				nextItem: null
-			};
-		}
-		if (this.inbox.length === 0) {
-			this.mode = "idle";
-			this.drainApproved = false;
-			this.drainCategoryOnly = "";
-			this.hadBusyInterruption = false;
-			return {
-				handled: true,
-				decisionKind: decision.kind,
-				spokenReply: isEn ? "Everything in the queue has already been handled." : "队列里的条目已经都处理完了。",
-				nextItem: null
-			};
-		}
-		if (decision.kind === "pick_index") {
-			const idx = Math.max(0, Math.min(this.inbox.length - 1, (Number(decision.index) || 1) - 1));
-			const [picked] = this.inbox.splice(idx, 1);
-			this.hadBusyInterruption = false;
-			this.drainApproved = false;
-			this.drainCategoryOnly = "";
-			this.triageSignature = "";
-			this.markSpeaking(picked);
-			return {
-				handled: true,
-				decisionKind: "pick_index",
-				nextItem: picked
-			};
-		}
-		if (decision.kind === "approvals_first") {
-			const approvals = this.inbox.filter((it) => it.kind === "approval");
-			const completed = this.inbox.filter((it) => it.kind !== "approval");
-			this.inbox = [...approvals, ...completed];
-			this.drainApproved = true;
-			this.drainCategoryOnly = approvals.length > 0 && completed.length > 0 ? "approval" : "";
-			this.hadBusyInterruption = false;
-			this.triageSignature = "";
-			if (approvals.length === 0) {
-				const nextItem = this.inbox.shift();
-				this.markSpeaking(nextItem);
-				return {
-					handled: true,
-					decisionKind: "approvals_first",
-					spokenPrefix: isEn ? "There are no pending approvals left. Reading results next." : "现在没有待审批了，我先播新结论。",
-					nextItem
-				};
-			}
-			const nextItem = this.inbox.shift();
-			this.markSpeaking(nextItem);
-			return {
-				handled: true,
-				decisionKind: "approvals_first",
-				nextItem
-			};
-		}
-		if (decision.kind === "completed_first") {
-			const completed = this.inbox.filter((it) => it.kind === "completed");
-			const approvals = this.inbox.filter((it) => it.kind !== "completed");
-			this.inbox = [...completed, ...approvals];
-			this.drainApproved = true;
-			this.drainCategoryOnly = completed.length > 0 && approvals.length > 0 ? "completed" : "";
-			this.hadBusyInterruption = false;
-			this.triageSignature = "";
-			if (completed.length === 0) {
-				const nextItem = this.inbox.shift();
-				this.markSpeaking(nextItem);
-				return {
-					handled: true,
-					decisionKind: "completed_first",
-					spokenPrefix: isEn ? "There are no completed results waiting. Starting approvals." : "现在没有待播的新结论了，我先播待审批。",
-					nextItem
-				};
-			}
-			const nextItem = this.inbox.shift();
-			this.markSpeaking(nextItem);
-			return {
-				handled: true,
-				decisionKind: "completed_first",
-				nextItem
-			};
-		}
-		const approvals = this.inbox.filter((it) => it.kind === "approval");
-		const completed = this.inbox.filter((it) => it.kind !== "approval");
-		this.inbox = [...approvals, ...completed];
-		this.drainApproved = true;
-		this.drainCategoryOnly = "";
-		this.hadBusyInterruption = false;
-		this.triageSignature = "";
-		const nextItem = this.inbox.shift();
-		this.markSpeaking(nextItem);
-		return {
-			handled: true,
-			decisionKind: "continue_all",
-			nextItem
-		};
-	}
-	pause() {
-		this.mode = "paused";
-		this.drainApproved = false;
-		this.drainCategoryOnly = "";
-		this.triageSignature = "";
-	}
-	resume({ lang = "zh" } = {}) {
-		if (this.mode === "paused") this.mode = "idle";
-		this.hadBusyInterruption = false;
-		if (this.inbox.length === 0) {
-			this.drainApproved = false;
-			return { action: "idle" };
-		}
-		const counts = this._getCounts();
-		if (counts.approvals > 0 && counts.completed > 0) {
-			this.drainApproved = false;
-			this.mode = "awaiting_triage";
-			const spokenReply = formatTriagePrompt({
-				approvalCount: counts.approvals,
-				completedCount: counts.completed,
-				hasInterrupted: counts.hasInterrupted,
-				lang
-			});
-			this.lastTriagePrompt = spokenReply;
-			this.lastTriageAskedAt = this.now();
-			return {
-				action: "ask_triage",
-				spokenReply,
-				counts
-			};
-		}
-		this.drainApproved = true;
-		const item = this.inbox.shift();
-		this.markSpeaking(item);
-		return {
-			action: "speak_item",
-			item
-		};
-	}
-	getSnapshot() {
-		const counts = this._getCounts();
-		return {
-			mode: this.mode,
-			activeItem: this.activeItem ? { ...this.activeItem } : null,
-			inbox: this.inbox.map((it) => ({ ...it })),
-			approvalCount: counts.approvals,
-			completedCount: counts.completed,
-			totalCount: counts.total,
-			hasInterrupted: counts.hasInterrupted,
-			awaitingTriage: this.mode === "awaiting_triage",
-			paused: this.mode === "paused",
-			lastTriagePrompt: this.lastTriagePrompt
-		};
-	}
-};
-// hub/web/src/voice/streamAudio.ts
-var PCM16_WORKLET_CODE = `
-class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.pending = [];
-    this.cursor = 0;
-    this.output = [];
-    this.ratio = sampleRate / 16000;
-    this.notifiedReady = false;
-  }
-
-  process(inputs) {
-    const channel = inputs[0]?.[0];
-    if (!channel || channel.length === 0) return true;
-    if (!this.notifiedReady) {
-      this.notifiedReady = true;
-      this.port.postMessage({ micReady: true });
-    }
-    for (let i = 0; i < channel.length; i += 1) {
-      this.pending.push(channel[i]);
-    }
-    while (this.cursor + this.ratio <= this.pending.length) {
-      let value;
-      if (this.ratio >= 1) {
-        const start = Math.floor(this.cursor);
-        const end = Math.max(start + 1, Math.floor(this.cursor + this.ratio));
-        let sum = 0;
-        for (let i = start; i < end; i += 1) sum += this.pending[i];
-        value = sum / (end - start);
-      } else {
-        const start = Math.floor(this.cursor);
-        const frac = this.cursor - start;
-        const next = Math.min(start + 1, this.pending.length - 1);
-        value = this.pending[start] * (1 - frac) + this.pending[next] * frac;
-      }
-      this.output.push(Math.max(-1, Math.min(1, value)));
-      this.cursor += this.ratio;
-
-      // 1600 samples = 100ms @ 16kHz = 3200 bytes PCM16
-      if (this.output.length >= 1600) {
-        const pcm = new Int16Array(1600);
-        let peak = 0;
-        for (let i = 0; i < 1600; i += 1) {
-          const s = this.output[i];
-          const a = Math.abs(s);
-          if (a > peak) peak = a;
-          pcm[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-        }
-        this.output.splice(0, 1600);
-        this.port.postMessage({ level: peak, pcm16: pcm.buffer }, [pcm.buffer]);
-      }
-    }
-    const consumed = Math.floor(this.cursor);
-    if (consumed > 0) {
-      this.pending.splice(0, consumed);
-      this.cursor -= consumed;
-    }
-    return true;
-  }
-}
-registerProcessor('pocketagents-pcm16-input', PocketAgentsPcm16Processor);
-`;
-var cachedWorkletBlobUrl = "";
-function getWorkletBlobUrl() {
-	if (!cachedWorkletBlobUrl && typeof Blob !== "undefined" && typeof URL !== "undefined") {
-		const blob = new Blob([PCM16_WORKLET_CODE], { type: "application/javascript" });
-		cachedWorkletBlobUrl = URL.createObjectURL(blob);
-	}
-	return cachedWorkletBlobUrl;
-}
-var MAX_PRE_READY_PCM_FRAMES = 80;
-var MAX_DICTATION_PRE_READY_FRAMES = 80;
-var PREWARM_WS_IDLE_TTL_MS = 45e3;
-var PREWARM_WS_PING_INTERVAL_MS = 2e4;
-var WARM_DICTATION_MIC_TTL_MS = 15e3;
-var sharedDictationCtx = null;
-var sharedDictationWorkletMap = /* @__PURE__ */ new WeakMap();
-var prewarmedWs = null;
-var prewarmedWsUrl = "";
-var prewarmedWsIdleTimer = null;
-var prewarmedWsPingTimer = null;
-var warmDictationStream = null;
-var warmDictationReleaseTimer = null;
-var warmDictationReleaseHook = null;
-var streamLifecycleBound = false;
-function buildVoiceStreamWsUrl(authToken) {
-	const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-	const tok = encodeURIComponent(String(authToken || "").trim());
-	return `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
-}
-function clearPrewarmWsTimers() {
-	if (prewarmedWsIdleTimer) {
-		clearTimeout(prewarmedWsIdleTimer);
-		prewarmedWsIdleTimer = null;
-	}
-	if (prewarmedWsPingTimer) {
-		clearInterval(prewarmedWsPingTimer);
-		prewarmedWsPingTimer = null;
-	}
-}
-function closePrewarmedVoiceStreamSocket() {
-	clearPrewarmWsTimers();
-	const ws = prewarmedWs;
-	prewarmedWs = null;
-	prewarmedWsUrl = "";
-	if (ws) try {
-		ws.onopen = null;
-		ws.onmessage = null;
-		ws.onerror = null;
-		ws.onclose = null;
-		if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(1e3, "prewarm_close");
-	} catch {}
-}
-function releaseWarmDictationMic() {
-	if (warmDictationReleaseTimer) {
-		clearTimeout(warmDictationReleaseTimer);
-		warmDictationReleaseTimer = null;
-	}
-	const stream = warmDictationStream;
-	warmDictationStream = null;
-	const hook = warmDictationReleaseHook;
-	warmDictationReleaseHook = null;
-	if (stream) for (const t of stream.getTracks()) try {
-		t.onended = null;
-		t.stop();
-	} catch {}
-	if (hook) try {
-		hook();
-	} catch {}
-}
-function ensureStreamLifecycleListeners() {
-	if (streamLifecycleBound || typeof document === "undefined" || typeof window === "undefined") return;
-	streamLifecycleBound = true;
-	document.addEventListener("visibilitychange", () => {
-		if (document.visibilityState === "hidden") {
-			releaseWarmDictationMic();
-			closePrewarmedVoiceStreamSocket();
-		}
-	});
-	window.addEventListener("pagehide", () => {
-		releaseWarmDictationMic();
-		closePrewarmedVoiceStreamSocket();
-	});
-}
-function prewarmVoiceStreamSocket(authToken) {
-	if (typeof window === "undefined" || typeof WebSocket === "undefined") return;
-	if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-	ensureStreamLifecycleListeners();
-	const wsUrl = buildVoiceStreamWsUrl(authToken);
-	if (prewarmedWs && prewarmedWsUrl === wsUrl && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)) {
-		if (prewarmedWsIdleTimer) clearTimeout(prewarmedWsIdleTimer);
-		prewarmedWsIdleTimer = setTimeout(() => closePrewarmedVoiceStreamSocket(), PREWARM_WS_IDLE_TTL_MS);
-		return;
-	}
-	closePrewarmedVoiceStreamSocket();
-	let ws;
-	try {
-		ws = new WebSocket(wsUrl);
-	} catch {
-		return;
-	}
-	ws.binaryType = "arraybuffer";
-	prewarmedWs = ws;
-	prewarmedWsUrl = wsUrl;
-	ws.onopen = () => {
-		if (prewarmedWs !== ws) return;
-		if (prewarmedWsPingTimer) clearInterval(prewarmedWsPingTimer);
-		prewarmedWsPingTimer = setInterval(() => {
-			if (prewarmedWs !== ws || ws.readyState !== WebSocket.OPEN) {
-				clearPrewarmWsTimers();
-				return;
-			}
-			try {
-				ws.send(JSON.stringify({ type: "ping" }));
-			} catch {}
-		}, PREWARM_WS_PING_INTERVAL_MS);
-	};
-	ws.onerror = () => {
-		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
-	};
-	ws.onclose = () => {
-		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
-	};
-	prewarmedWsIdleTimer = setTimeout(() => {
-		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
-	}, PREWARM_WS_IDLE_TTL_MS);
-}
-function takePrewarmedVoiceStreamSocket(wsUrl) {
-	ensureStreamLifecycleListeners();
-	if (prewarmedWs && prewarmedWsUrl === wsUrl && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)) {
-		const ws = prewarmedWs;
-		prewarmedWs = null;
-		prewarmedWsUrl = "";
-		clearPrewarmWsTimers();
-		ws.onopen = null;
-		ws.onmessage = null;
-		ws.onerror = null;
-		ws.onclose = null;
-		ws.binaryType = "arraybuffer";
-		return {
-			ws,
-			reused: true
-		};
-	}
-	closePrewarmedVoiceStreamSocket();
-	const ws = new WebSocket(wsUrl);
-	ws.binaryType = "arraybuffer";
-	return {
-		ws,
-		reused: false
-	};
-}
-function takeWarmDictationMic() {
-	if (warmDictationReleaseTimer) {
-		clearTimeout(warmDictationReleaseTimer);
-		warmDictationReleaseTimer = null;
-	}
-	const stream = warmDictationStream;
-	warmDictationStream = null;
-	warmDictationReleaseHook = null;
-	if (!stream) return null;
-	const tracks = stream.getAudioTracks();
-	if (tracks.length === 0 || tracks.every((t) => t.readyState !== "live")) {
-		for (const t of stream.getTracks()) try {
-			t.onended = null;
-			t.stop();
-		} catch {}
-		return null;
-	}
-	for (const t of tracks) try {
-		t.onended = null;
-		t.enabled = true;
-	} catch {}
-	return stream;
-}
-function stashWarmDictationMic(stream, onRelease) {
-	if (!stream) return;
-	const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-	const liveTracks = stream.getAudioTracks().filter((t) => t.readyState === "live");
-	if (isHidden || liveTracks.length === 0) {
-		for (const t of stream.getTracks()) try {
-			t.onended = null;
-			t.stop();
-		} catch {}
-		if (onRelease) try {
-			onRelease();
-		} catch {}
-		return;
-	}
-	if (warmDictationStream && warmDictationStream !== stream) releaseWarmDictationMic();
-	ensureStreamLifecycleListeners();
-	for (const t of liveTracks) try {
-		t.enabled = false;
-		t.onended = () => {
-			if (warmDictationStream === stream) releaseWarmDictationMic();
-		};
-	} catch {}
-	warmDictationStream = stream;
-	warmDictationReleaseHook = onRelease || null;
-	if (warmDictationReleaseTimer) clearTimeout(warmDictationReleaseTimer);
-	warmDictationReleaseTimer = setTimeout(() => {
-		if (warmDictationStream === stream) releaseWarmDictationMic();
-	}, WARM_DICTATION_MIC_TTL_MS);
-}
-function acquireWarmDictationContext() {
-	const Ctor = window.AudioContext || window.webkitAudioContext;
-	if (!Ctor) return null;
-	const st = sharedDictationCtx ? String(sharedDictationCtx.state || "") : "";
-	if (!sharedDictationCtx || st === "closed" || st === "interrupted") {
-		if (sharedDictationCtx && st !== "closed") try {
-			sharedDictationCtx.close();
-		} catch {}
-		sharedDictationCtx = new Ctor();
-	}
-	return sharedDictationCtx;
-}
-function ensureDictationWorkletLoaded(ctx) {
-	if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") return Promise.resolve(false);
-	const existing = sharedDictationWorkletMap.get(ctx);
-	if (existing) return existing;
-	const p = ctx.audioWorklet.addModule(getWorkletBlobUrl()).then(() => true).catch(() => {
-		sharedDictationWorkletMap.delete(ctx);
-		return false;
-	});
-	sharedDictationWorkletMap.set(ctx, p);
-	return p;
-}
-function decodeBase64ToBytes(b64) {
-	const clean = String(b64 || "").replace(/^data:[^;]+;base64,/i, "").trim();
-	const bin = atob(clean);
-	const out = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
-	return out;
-}
-function downsampleFloat32ToPcm16(input, inRate, outRate = 16e3) {
-	if (input.length === 0) return {
-		pcm: /* @__PURE__ */ new Int16Array(0),
-		level: 0
-	};
-	const ratio = Math.max(.25, inRate / outRate);
-	const outLen = Math.max(1, Math.floor(input.length / ratio));
-	const pcm = new Int16Array(outLen);
-	let peak = 0;
-	for (let i = 0; i < outLen; i += 1) {
-		const start = Math.floor(i * ratio);
-		const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-		let sum = 0;
-		for (let j = start; j < end; j += 1) sum += input[j];
-		const sample = Math.max(-1, Math.min(1, sum / (end - start)));
-		const a = Math.abs(sample);
-		if (a > peak) peak = a;
-		pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
-	}
-	return {
-		pcm,
-		level: peak
-	};
-}
-/**
-* Unified full-duplex Web Audio output queue for BOTH:
-* - Route A: raw 24kHz PCM16 frames (Qwen Omni / OpenAI Realtime)
-* - Route B: encoded MP3/WAV TTS chunks decoded via `AudioContext.decodeAudioData`
-*
-* Playing exclusively inside WebKit's Web Audio `AudioContext` avoids calling Swift's
-* `nativeBridge.playBase64Audio` (which switches `AVAudioSession` to `.playback` and kills
-* WKWebView's live `getUserMedia` mic stream), preserving hardware AEC and <1ms synchronous barge-in!
-*/
-var StreamAudioOutputPlayer = class {
-	ctx = null;
-	nextTime = 0;
-	activeNodes = /* @__PURE__ */ new Set();
-	encodedQueue = [];
-	drainingEncoded = false;
-	fallbackAudio = null;
-	fallbackUrl = "";
-	playGen = 0;
-	playbackRate = 1;
-	speaking = false;
-	onSpeakingChange;
-	constructor(onSpeakingChange) {
-		this.onSpeakingChange = onSpeakingChange;
-	}
-	emitSpeaking(next) {
-		if (this.speaking === next) return;
-		this.speaking = next;
-		this.onSpeakingChange?.(next);
-	}
-	isSpeaking() {
-		return this.speaking || this.activeNodes.size > 0 || this.drainingEncoded || this.encodedQueue.length > 0 || Boolean(this.fallbackAudio);
-	}
-	ensureContext() {
-		if (typeof window === "undefined") return null;
-		const Ctor = window.AudioContext || window.webkitAudioContext;
-		if (!Ctor) return null;
-		if (!this.ctx || this.ctx.state === "closed") {
-			const ctx = new Ctor();
-			ctx.onstatechange = () => {
-				if (this.ctx === ctx && ctx.state === "suspended" && this.activeNodes.size > 0) ctx.resume().catch(() => {});
-			};
-			this.ctx = ctx;
-		}
-		if (this.ctx && this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
-		return this.ctx;
-	}
-	/**
-	* Call synchronously inside user tap handler so iOS Safari / WKWebView unlocks audio output.
-	*/
-	unlock() {
-		try {
-			const ctx = this.ensureContext();
-			if (!ctx) return;
-			const buf = ctx.createBuffer(1, 1, 22050);
-			const src = ctx.createBufferSource();
-			src.buffer = buf;
-			src.connect(ctx.destination);
-			src.start(0);
-		} catch {}
-	}
-	setPlaybackRate(rate) {
-		this.playbackRate = Math.max(.75, Math.min(2, Number(rate) || 1));
-		for (const node of this.activeNodes) try {
-			node.playbackRate.value = this.playbackRate;
-		} catch {}
-		if (this.fallbackAudio) try {
-			this.fallbackAudio.playbackRate = this.playbackRate;
-		} catch {}
-	}
-	scheduleAudioBuffer(ctx, audioBuf, gen) {
-		if (gen !== this.playGen) return;
-		const src = ctx.createBufferSource();
-		src.buffer = audioBuf;
-		try {
-			src.playbackRate.value = this.playbackRate;
-		} catch {}
-		src.connect(ctx.destination);
-		const now = ctx.currentTime;
-		const startAt = Math.max(now + .015, this.nextTime);
-		const dur = audioBuf.duration / this.playbackRate;
-		this.nextTime = startAt + dur;
-		this.activeNodes.add(src);
-		this.emitSpeaking(true);
-		src.onended = () => {
-			this.activeNodes.delete(src);
-			if (this.activeNodes.size === 0 && !this.drainingEncoded && this.encodedQueue.length === 0 && !this.fallbackAudio) this.emitSpeaking(false);
-		};
-		try {
-			src.start(startAt);
-		} catch {
-			this.activeNodes.delete(src);
-			if (this.activeNodes.size === 0 && !this.drainingEncoded && this.encodedQueue.length === 0 && !this.fallbackAudio) this.emitSpeaking(false);
-		}
-	}
-	enqueuePcm16Base64(b64, sampleRate = 24e3) {
-		const ctx = this.ensureContext();
-		if (!ctx || !b64) return;
-		const bytes = decodeBase64ToBytes(b64);
-		const sampleCount = Math.floor(bytes.byteLength / 2);
-		if (sampleCount <= 0) return;
-		const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
-		const floats = new Float32Array(sampleCount);
-		for (let i = 0; i < sampleCount; i += 1) floats[i] = view.getInt16(i * 2, true) / 32768;
-		const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
-		audioBuf.copyToChannel(floats, 0);
-		this.scheduleAudioBuffer(ctx, audioBuf, this.playGen);
-	}
-	enqueueEncodedBase64(b64, mimeType = "audio/mpeg") {
-		if (!b64) return;
-		this.encodedQueue.push({
-			audioBase64: b64,
-			mimeType,
-			gen: this.playGen
-		});
-		this.emitSpeaking(true);
-		this._drainEncodedQueue();
-	}
-	async _playHtmlAudioFallback(bytes, mimeType, gen) {
-		if (gen !== this.playGen) return;
-		const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)], { type: mimeType || "audio/mpeg" });
-		const url = URL.createObjectURL(blob);
-		if (gen !== this.playGen) {
-			URL.revokeObjectURL(url);
-			return;
-		}
-		this.fallbackUrl = url;
-		const audio = new Audio(url);
-		audio.playsInline = true;
-		try {
-			audio.playbackRate = this.playbackRate;
-		} catch {}
-		this.fallbackAudio = audio;
-		await new Promise((resolve) => {
-			const done = () => {
-				if (this.fallbackAudio === audio) this.fallbackAudio = null;
-				if (this.fallbackUrl === url) {
-					URL.revokeObjectURL(url);
-					this.fallbackUrl = "";
-				}
-				resolve();
-			};
-			audio.onended = done;
-			audio.onerror = done;
-			const p = audio.play();
-			if (p && typeof p.catch === "function") p.catch(done);
-		});
-	}
-	async _drainEncodedQueue() {
-		if (this.drainingEncoded) return;
-		this.drainingEncoded = true;
-		try {
-			while (this.encodedQueue.length > 0) {
-				const item = this.encodedQueue.shift();
-				if (item.gen !== this.playGen) continue;
-				const bytes = decodeBase64ToBytes(item.audioBase64);
-				if (!bytes.byteLength) continue;
-				const ctx = this.ensureContext();
-				let scheduled = false;
-				if (ctx && ctx.state !== "closed") try {
-					if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-					const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-					const decoded = await new Promise((resolve, reject) => {
-						const maybePromise = ctx.decodeAudioData(arrayBuf, (b) => resolve(b), (err) => reject(err || /* @__PURE__ */ new Error("decode failed")));
-						if (maybePromise && typeof maybePromise.then === "function") maybePromise.then(resolve, reject);
-					});
-					if (item.gen !== this.playGen) continue;
-					this.scheduleAudioBuffer(ctx, decoded, item.gen);
-					scheduled = true;
-				} catch {}
-				if (!scheduled && item.gen === this.playGen) await this._playHtmlAudioFallback(bytes, item.mimeType, item.gen);
-			}
-		} finally {
-			this.drainingEncoded = false;
-			if (this.activeNodes.size === 0 && this.encodedQueue.length === 0 && !this.fallbackAudio) this.emitSpeaking(false);
-		}
-	}
-	clear() {
-		this.playGen += 1;
-		this.encodedQueue = [];
-		for (const node of this.activeNodes) try {
-			node.onended = null;
-			node.stop();
-			node.disconnect();
-		} catch {}
-		this.activeNodes.clear();
-		if (this.fallbackAudio) {
-			try {
-				this.fallbackAudio.onended = null;
-				this.fallbackAudio.onerror = null;
-				this.fallbackAudio.pause();
-				this.fallbackAudio.src = "";
-			} catch {}
-			this.fallbackAudio = null;
-		}
-		if (this.fallbackUrl) {
-			try {
-				URL.revokeObjectURL(this.fallbackUrl);
-			} catch {}
-			this.fallbackUrl = "";
-		}
-		if (this.ctx) this.nextTime = this.ctx.currentTime;
-		else this.nextTime = 0;
-		this.emitSpeaking(false);
-	}
-	dispose() {
-		this.clear();
-		if (this.ctx) {
-			try {
-				this.ctx.close();
-			} catch {}
-			this.ctx = null;
-		}
-	}
-};
-var WalkVoiceStreamClient = class {
-	ws = null;
-	micStream = null;
-	inputCtx = null;
-	usingSharedCtx = false;
-	sourceNode = null;
-	muteGain = null;
-	workletNode = null;
-	scriptNode = null;
-	outputPlayer = null;
-	speechPlayer = null;
-	cb = {};
-	active = false;
-	ready = false;
-	currentEpoch = 1;
-	mode = "pipeline";
-	speechRate = 1;
-	preReadyPcmQueue = [];
-	activeReplyText = "";
-	hasPendingApproval = false;
-	lastReportedSpeaking = false;
-	userSpeaking = false;
-	thinking = false;
-	idleStandbyMs = 0;
-	idleTimer = null;
-	isActive() {
-		return this.active;
-	}
-	isReady() {
-		return this.active && this.ready;
-	}
-	isSpeaking() {
-		return Boolean(this.outputPlayer?.isSpeaking());
-	}
-	isUserSpeaking() {
-		return this.userSpeaking;
-	}
-	getMode() {
-		return this.mode;
-	}
-	_clearIdleTimer() {
-		if (this.idleTimer) {
-			clearTimeout(this.idleTimer);
-			this.idleTimer = null;
-		}
-	}
-	_armIdleTimer() {
-		this._clearIdleTimer();
-		if (!this.active || !this.ready || this.idleStandbyMs < 3e3) return;
-		if (this.thinking || this.isSpeaking()) return;
-		const ms = this.idleStandbyMs;
-		this.idleTimer = setTimeout(() => {
-			this.idleTimer = null;
-			if (!this.active || this.thinking || this.isSpeaking()) return;
-			const onIdle = this.cb.onIdleStandby;
-			this.stop();
-			onIdle?.(ms);
-		}, ms);
-	}
-	setPlaybackRate(rate) {
-		this.speechRate = Math.max(.75, Math.min(2, Number(rate) || 1));
-		this.outputPlayer?.setPlaybackRate(this.speechRate);
-		this.speechPlayer?.setPlaybackRate(this.speechRate);
-	}
-	_syncSpeakingState(speaking) {
-		if (this.lastReportedSpeaking === speaking) return;
-		this.lastReportedSpeaking = speaking;
-		if (speaking) this._clearIdleTimer();
-		else if (this.active && this.ready && !this.thinking) this._armIdleTimer();
-		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) try {
-			this.ws.send(JSON.stringify({
-				type: "speaking_state",
-				speaking
-			}));
-		} catch {}
-		if (this.active) this.cb.onSpeakingChange?.(speaking);
-	}
-	_flushPreReadyQueue() {
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyPcmQueue.length === 0) return 0;
-		const count = this.preReadyPcmQueue.length;
-		const frames = this.preReadyPcmQueue;
-		this.preReadyPcmQueue = [];
-		for (const buf of frames) if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(buf);
-		return count;
-	}
-	async start(opts) {
-		this.stop();
-		const startT0 = Date.now();
-		this.active = true;
-		this.ready = false;
-		this.preReadyPcmQueue = [];
-		this.activeReplyText = "";
-		this.hasPendingApproval = Boolean(opts.focusedApproval);
-		this.lastReportedSpeaking = false;
-		this.userSpeaking = false;
-		this.thinking = false;
-		this.idleStandbyMs = Math.max(0, Number(opts.idleStandbyMs) || 0);
-		this._clearIdleTimer();
-		this.cb = opts.callbacks || {};
-		this.speechPlayer = opts.speechPlayer || null;
-		this.speechRate = Math.max(.75, Math.min(2, Number(opts.speechRate) || 1));
-		if (!navigator?.mediaDevices?.getUserMedia) {
-			this.active = false;
-			throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
-		}
-		releaseWarmDictationMic();
-		setWalkStreamAudioActive(true);
-		this.outputPlayer = new StreamAudioOutputPlayer((speaking) => {
-			this._syncSpeakingState(speaking);
-		});
-		this.outputPlayer.setPlaybackRate(this.speechRate);
-		this.outputPlayer.unlock();
-		const warmCtx = acquireWarmDictationContext();
-		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
-		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
-		let readyInfo = null;
-		let wsMs = 0;
-		let micMs = 0;
-		let flushedEarlyFrames = 0;
-		const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
-		const wsReadyPromise = new Promise((resolve, reject) => {
-			let settled = false;
-			const startPayload = JSON.stringify({
-				type: "start",
-				voiceSessionId: opts.voiceSessionId,
-				profileId: opts.profileId || "",
-				mode: opts.mode || "auto",
-				activeHostId: opts.activeHostId || "",
-				activeSessionId: opts.activeSessionId || "",
-				focusedApproval: opts.focusedApproval || null,
-				lang: opts.lang || "zh",
-				triagePending: Boolean(opts.triagePending)
-			});
-			const timer = setTimeout(() => {
-				if (!settled) {
-					settled = true;
-					reject(/* @__PURE__ */ new Error("连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理"));
-				}
-			}, 15e3);
-			const attachSocket = (ws, allowFreshRetry) => {
-				this.ws = ws;
-				ws.onmessage = (ev) => {
-					if (typeof ev.data !== "string") return;
-					let msg;
-					try {
-						msg = JSON.parse(ev.data);
-					} catch {
-						return;
-					}
-					if (!msg || typeof msg !== "object") return;
-					if (msg.type === "pong") return;
-					if (msg.type === "ready") {
-						this.ready = true;
-						wsMs = Math.max(0, Date.now() - startT0);
-						this.mode = msg.mode === "realtime" ? "realtime" : "pipeline";
-						if (typeof msg.epoch === "number") this.currentEpoch = msg.epoch;
-						flushedEarlyFrames += this._flushPreReadyQueue();
-						readyInfo = {
-							mode: this.mode,
-							adapter: String(msg.adapter || ""),
-							providerLabel: String(msg.providerLabel || ""),
-							model: String(msg.model || ""),
-							voice: String(msg.voice || ""),
-							connectMs: Number(msg.connectMs) || 0
-						};
-						if (!settled) {
-							settled = true;
-							clearTimeout(timer);
-							resolve();
-						}
-						return;
-					}
-					if (msg.type === "error") {
-						const errText = String(msg.message || "实时语音通道异常");
-						if (!settled && msg.fatal) {
-							settled = true;
-							clearTimeout(timer);
-							reject(new Error(errText));
-							return;
-						}
-						this.cb.onError?.(errText, Boolean(msg.fatal));
-						if (msg.fatal) this.stop();
-						return;
-					}
-					this._handleServerEvent(msg);
-				};
-				const retryOrFail = (errMsg) => {
-					if (settled) return;
-					if (allowFreshRetry && this.active) {
-						try {
-							ws.onopen = null;
-							ws.onmessage = null;
-							ws.onerror = null;
-							ws.onclose = null;
-							ws.close();
-						} catch {}
-						const fresh = new WebSocket(wsUrl);
-						fresh.binaryType = "arraybuffer";
-						attachSocket(fresh, false);
-						return;
-					}
-					settled = true;
-					clearTimeout(timer);
-					reject(new Error(errMsg));
-				};
-				ws.onerror = () => retryOrFail("无法建立实时语音 WebSocket 连接");
-				ws.onclose = () => {
-					if (!settled) {
-						retryOrFail("实时语音连接已断开");
-						return;
-					}
-					clearTimeout(timer);
-					const wasActive = this.active;
-					this._cleanupMediaAndSocket();
-					if (wasActive) this.cb.onClose?.();
-				};
-				const sendStart = () => {
-					try {
-						ws.send(startPayload);
-					} catch {
-						retryOrFail("实时语音连接发送初始化失败");
-					}
-				};
-				if (ws.readyState === WebSocket.OPEN) sendStart();
-				else ws.onopen = sendStart;
-			};
-			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
-			attachSocket(initialWs, reused);
-		});
-		const micReadyPromise = (async () => {
-			if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-				this.active = false;
-				return;
-			}
-			if (opts.beforeMicStart) try {
-				await opts.beforeMicStart();
-			} catch {}
-			if (!this.active || typeof document !== "undefined" && document.visibilityState === "hidden") {
-				this.active = false;
-				return;
-			}
-			const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-				channelCount: 1,
-				echoCancellation: true,
-				noiseSuppression: true,
-				autoGainControl: true
-			} });
-			if (!this.active || typeof document !== "undefined" && document.visibilityState === "hidden") {
-				stream.getTracks().forEach((t) => {
-					try {
-						t.stop();
-					} catch {}
-				});
-				this.active = false;
-				return;
-			}
-			this.micStream = stream;
-			const audioTrack = stream.getAudioTracks()[0];
-			if (audioTrack) {
-				audioTrack.onmute = () => {
-					this.cb.onDiag?.("stream_mic_muted", `ios=${isNativeIosShell() ? 1 : 0}`);
-				};
-				audioTrack.onunmute = () => {
-					this.cb.onDiag?.("stream_mic_unmuted", `ios=${isNativeIosShell() ? 1 : 0}`);
-					if (this.inputCtx && this.inputCtx.state === "suspended") this.inputCtx.resume().catch(() => {});
-				};
-				audioTrack.onended = () => {
-					this.cb.onDiag?.("stream_mic_ended", `active=${this.active ? 1 : 0}`);
-				};
-			}
-			await this._startPcmCapture(warmCtx, resumeWarmP, workletReadyP);
-			micMs = Math.max(0, Date.now() - startT0);
-			if (this.ready) flushedEarlyFrames += this._flushPreReadyQueue();
-		})();
-		try {
-			await Promise.all([wsReadyPromise, micReadyPromise]);
-		} catch (err) {
-			this.stop();
-			throw err;
-		}
-		if (!this.active) {
-			this.stop();
-			return;
-		}
-		flushedEarlyFrames += this._flushPreReadyQueue();
-		this._armIdleTimer();
-		if (readyInfo) this.cb.onReady?.({
-			...readyInfo,
-			micMs,
-			wsMs,
-			totalMs: Math.max(0, Date.now() - startT0),
-			bufferedFrames: flushedEarlyFrames
-		});
-	}
-	async _startPcmCapture(warmCtx, resumeWarmP, workletReadyP) {
-		if (!this.micStream || !this.active) return;
-		await resumeWarmP;
-		let workletLoaded = await workletReadyP;
-		if (!this.micStream || !this.active) return;
-		let ctx = warmCtx;
-		let isShared = Boolean(ctx);
-		const st = ctx ? String(ctx.state || "") : "";
-		if (!ctx || st === "closed" || st === "interrupted") {
-			const Ctor = window.AudioContext || window.webkitAudioContext;
-			if (!Ctor) throw new Error("浏览器不支持 Web Audio");
-			ctx = new Ctor();
-			sharedDictationCtx = ctx;
-			isShared = true;
-			workletLoaded = await ensureDictationWorkletLoaded(ctx);
-		}
-		if (!this.micStream || !this.active) return;
-		this.inputCtx = ctx;
-		this.usingSharedCtx = isShared;
-		ctx.onstatechange = () => {
-			if (this.active && this.inputCtx === ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
-		};
-		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-		if (!this.micStream || !this.active) return;
-		const source = ctx.createMediaStreamSource(this.micStream);
-		const muteGain = ctx.createGain();
-		muteGain.gain.value = 0;
-		this.sourceNode = source;
-		this.muteGain = muteGain;
-		const sendPcmBuffer = (buf, level) => {
-			if (!this.active) return;
-			this.cb.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
-			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
-				if (this.preReadyPcmQueue.length > 0) this._flushPreReadyQueue();
-				this.ws.send(buf);
-			} else {
-				this.preReadyPcmQueue.push(buf);
-				if (this.preReadyPcmQueue.length > MAX_PRE_READY_PCM_FRAMES) this.preReadyPcmQueue.shift();
-			}
-		};
-		if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
-			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
-			this.workletNode = node;
-			node.port.onmessage = (ev) => {
-				const payload = ev.data;
-				if (payload?.pcm16 instanceof ArrayBuffer) sendPcmBuffer(payload.pcm16, Number(payload.level) || 0);
-			};
-			source.connect(node);
-			node.connect(muteGain);
-			muteGain.connect(ctx.destination);
-			return;
-		} catch {}
-		const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
-		this.scriptNode = scriptNode;
-		scriptNode.onaudioprocess = (ev) => {
-			if (!this.active) return;
-			const { pcm, level } = downsampleFloat32ToPcm16(ev.inputBuffer.getChannelData(0), ctx.sampleRate, 16e3);
-			if (pcm.byteLength > 0) sendPcmBuffer(pcm.buffer, level);
-		};
-		source.connect(scriptNode);
-		scriptNode.connect(muteGain);
-		muteGain.connect(ctx.destination);
-	}
-	_clearAudioOutput() {
-		this.outputPlayer?.clear();
-		this.speechPlayer?.stop();
-		this._syncSpeakingState(false);
-	}
-	_handleServerEvent(msg) {
-		const evEpoch = typeof msg.epoch === "number" ? msg.epoch : this.currentEpoch;
-		switch (msg.type) {
-			case "clear_output":
-				if (typeof msg.epoch === "number") {
-					if (msg.reason === "new_turn" || msg.epoch >= this.currentEpoch) this.currentEpoch = msg.epoch;
-				}
-				this._clearAudioOutput();
-				if (msg.reason === "speech_barge_in" || msg.reason === "vad_speech_started") this.cb.onBargeIn?.(String(msg.reason || "server_barge_in"), "");
-				break;
-			case "speech_started":
-				this.userSpeaking = true;
-				this._armIdleTimer();
-				this.cb.onSpeechStarted?.();
-				break;
-			case "speech_stopped":
-				this.userSpeaking = false;
-				this._armIdleTimer();
-				this.cb.onSpeechStopped?.();
-				break;
-			case "transcript_partial": {
-				const text = String(msg.text || "");
-				if (this.isSpeaking() && text.trim()) {
-					const verdict = evaluateStreamingBargeIn(text, this.activeReplyText, {
-						isFinal: false,
-						hasPendingApproval: this.hasPendingApproval
-					});
-					if (verdict.isEcho) return;
-					if (verdict.interrupt) this.bargeIn({
-						auto: true,
-						reason: verdict.reason,
-						text: verdict.cleaned
-					});
-				}
-				if (text.trim()) {
-					this.userSpeaking = true;
-					this._armIdleTimer();
-				}
-				this.cb.onPartial?.(text);
-				break;
-			}
-			case "transcript_final":
-				this.userSpeaking = false;
-				this._armIdleTimer();
-				this.cb.onFinal?.(String(msg.text || ""), Number(msg.sttMs) || 0);
-				break;
-			case "turn_thinking":
-				this.thinking = true;
-				this._clearIdleTimer();
-				this.cb.onThinking?.(String(msg.text || ""));
-				break;
-			case "turn_result": {
-				this.thinking = false;
-				const turn = msg.turn;
-				const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(" ") : "";
-				const spoken = String(chunks || turn?.spokenReply || "").trim();
-				if (spoken) this.activeReplyText = spoken;
-				if (turn?.nextFocusedApproval !== void 0) this.hasPendingApproval = Boolean(turn.nextFocusedApproval);
-				this.cb.onTurnResult?.(turn, Boolean(msg.fromRealtimeTool));
-				if (!this.isSpeaking()) this._armIdleTimer();
-				break;
-			}
-			case "assistant_delta": {
-				const delta = String(msg.delta || "");
-				if (delta) this.activeReplyText += delta;
-				this.cb.onAssistantDelta?.(delta);
-				break;
-			}
-			case "assistant_done": {
-				const full = String(msg.text || "");
-				if (full) this.activeReplyText = full;
-				this.cb.onAssistantDone?.(full);
-				break;
-			}
-			case "audio_chunk":
-				if (evEpoch < this.currentEpoch) return;
-				this.thinking = false;
-				this._clearIdleTimer();
-				if (msg.format === "pcm16") this.outputPlayer?.enqueuePcm16Base64(String(msg.audioBase64 || ""), Number(msg.sampleRate) || 24e3);
-				else if (msg.audioBase64) this.outputPlayer?.enqueueEncodedBase64(String(msg.audioBase64), String(msg.mimeType || "audio/mpeg"));
-				break;
-			case "audio_done":
-				this.thinking = false;
-				if (msg.useNativeTts || !this.isSpeaking()) {
-					this._syncSpeakingState(false);
-					this._armIdleTimer();
-				}
-		}
-	}
-	bargeIn(opts) {
-		const prevEpoch = this.currentEpoch;
-		this.currentEpoch += 1;
-		this.thinking = false;
-		this._clearAudioOutput();
-		this._armIdleTimer();
-		if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({
-			type: "barge_in",
-			epoch: prevEpoch,
-			auto: Boolean(opts?.auto)
-		}));
-		this.cb.onBargeIn?.(opts?.reason || "manual", opts?.text || "");
-	}
-	sendContext(ctx) {
-		if (ctx.focusedApproval !== void 0) this.hasPendingApproval = Boolean(ctx.focusedApproval);
-		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) this.ws.send(JSON.stringify({
-			type: "context",
-			...ctx
-		}));
-	}
-	speakChunks(chunks, spokenReply = "") {
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
-		const list = (Array.isArray(chunks) ? chunks : []).map((c) => String(c || "").trim()).filter(Boolean);
-		const full = String(spokenReply || list.join(" ")).trim();
-		if (list.length === 0 && !full) return false;
-		this.activeReplyText = full;
-		this._clearIdleTimer();
-		this.ws.send(JSON.stringify({
-			type: "speak_chunks",
-			chunks: list.length > 0 ? list : [full],
-			spokenReply: full
-		}));
-		return true;
-	}
-	sendTextTurn(text) {
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
-		this.ws.send(JSON.stringify({
-			type: "text_turn",
-			text
-		}));
-		return true;
-	}
-	_cleanupMediaAndSocket() {
-		this._clearIdleTimer();
-		this.active = false;
-		this.ready = false;
-		this.userSpeaking = false;
-		this.thinking = false;
-		this.preReadyPcmQueue = [];
-		this.activeReplyText = "";
-		this.lastReportedSpeaking = false;
-		setWalkStreamAudioActive(false);
-		this.outputPlayer?.dispose();
-		this.outputPlayer = null;
-		if (this.sourceNode) {
-			try {
-				this.sourceNode.disconnect();
-			} catch {}
-			this.sourceNode = null;
-		}
-		if (this.workletNode) {
-			try {
-				this.workletNode.port.onmessage = null;
-				this.workletNode.disconnect();
-			} catch {}
-			this.workletNode = null;
-		}
-		if (this.scriptNode) {
-			try {
-				this.scriptNode.onaudioprocess = null;
-				this.scriptNode.disconnect();
-			} catch {}
-			this.scriptNode = null;
-		}
-		if (this.muteGain) {
-			try {
-				this.muteGain.disconnect();
-			} catch {}
-			this.muteGain = null;
-		}
-		if (this.inputCtx) {
-			const ctx = this.inputCtx;
-			const isShared = this.usingSharedCtx;
-			this.inputCtx = null;
-			this.usingSharedCtx = false;
-			try {
-				ctx.onstatechange = null;
-				if (isShared && ctx.state !== "closed") ctx.suspend().catch(() => {});
-				else if (ctx.state !== "closed") ctx.close().catch(() => {});
-			} catch {}
-		}
-		if (this.micStream) {
-			for (const t of this.micStream.getTracks()) try {
-				t.onmute = null;
-				t.onunmute = null;
-				t.onended = null;
-				t.stop();
-			} catch {}
-			this.micStream = null;
-		}
-		if (this.ws) {
-			try {
-				if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "stop" }));
-				this.ws.onopen = null;
-				this.ws.onmessage = null;
-				this.ws.onerror = null;
-				this.ws.onclose = null;
-				this.ws.close();
-			} catch {}
-			this.ws = null;
-		}
-	}
-	stop() {
-		this._cleanupMediaAndSocket();
-		this.cb.onLevel?.(0);
-		this.cb.onSpeakingChange?.(false);
-	}
-};
-/**
-* Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
-* Reuses a pre-warmed standby `/api/voice/stream` WebSocket and a 15-second warm microphone
-* between consecutive turns (with zero earcon/chime), buffers early PCM frames while connecting
-* (up to 8s), streams live cumulative words into `onPartial`, and releases the mic immediately
-* on chat close, app background, Walk Mode, or 15s idle to preserve Hi-Fi music playback.
-*/
-var WalkStreamDictationSession = class {
-	opts;
-	ws = null;
-	micStream = null;
-	inputCtx = null;
-	usingSharedCtx = false;
-	sourceNode = null;
-	muteGain = null;
-	workletNode = null;
-	scriptNode = null;
-	active = false;
-	cancelled = false;
-	stopped = false;
-	ready = false;
-	cumulativeMode = false;
-	micReadyFired = false;
-	usedWarmMic = false;
-	usedWarmWs = false;
-	readyPromise = null;
-	preReadyQueue = [];
-	preBufferedPeak = 0;
-	sentAudioFrames = 0;
-	committedParts = [];
-	livePartial = "";
-	sttDoneFullText = "";
-	lastError = "";
-	finishResolver = null;
-	finishSettleTimer = null;
-	startedAt = 0;
-	micOpenedAt = 0;
-	firstFrameAt = 0;
-	wsReadyAt = 0;
-	firstPartialAt = 0;
-	constructor(opts) {
-		this.opts = opts;
-	}
-	_markMicReady() {
-		if (this.micReadyFired || this.cancelled || !this.active) return;
-		this.micReadyFired = true;
-		const now = Date.now();
-		if (!this.firstFrameAt) this.firstFrameAt = now;
-		const micMs = Math.max(0, now - this.startedAt);
-		try {
-			this.opts.onMicReady?.({ micMs });
-		} catch {}
-	}
-	_composeText() {
-		if (this.cumulativeMode) return (this.livePartial || this.committedParts.join("")).trim();
-		const joined = this.committedParts.join("").trim();
-		const tail = this.livePartial.trim();
-		if (!joined) return tail;
-		if (!tail) return joined;
-		if (joined.endsWith(tail)) return joined;
-		return `${joined}${/[a-zA-Z0-9]$/.test(joined) && /^[a-zA-Z0-9]/.test(tail) ? " " : ""}${tail}`;
-	}
-	_emitLive() {
-		if (this.cancelled) return;
-		const text = this._composeText();
-		if (text) {
-			if (!this.firstPartialAt) this.firstPartialAt = Date.now();
-			this.opts.onPartial?.(text);
-		}
-	}
-	_flushPreReady() {
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyQueue.length === 0) return;
-		const list = this.preReadyQueue;
-		this.preReadyQueue = [];
-		for (const buf of list) if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-			this.ws.send(buf);
-			this.sentAudioFrames += 1;
-		}
-	}
-	_stopMicOnly({ keepWarm = false } = {}) {
-		if (this.sourceNode) {
-			try {
-				this.sourceNode.disconnect();
-			} catch {}
-			this.sourceNode = null;
-		}
-		if (this.workletNode) {
-			try {
-				this.workletNode.port.onmessage = null;
-				this.workletNode.disconnect();
-			} catch {}
-			this.workletNode = null;
-		}
-		if (this.scriptNode) {
-			try {
-				this.scriptNode.onaudioprocess = null;
-				this.scriptNode.disconnect();
-			} catch {}
-			this.scriptNode = null;
-		}
-		if (this.muteGain) {
-			try {
-				this.muteGain.disconnect();
-			} catch {}
-			this.muteGain = null;
-		}
-		if (this.inputCtx) {
-			const ctx = this.inputCtx;
-			const isShared = this.usingSharedCtx;
-			this.inputCtx = null;
-			this.usingSharedCtx = false;
-			try {
-				ctx.onstatechange = null;
-				if (isShared && ctx.state !== "closed") ctx.suspend().catch(() => {});
-				else if (ctx.state !== "closed") ctx.close().catch(() => {});
-			} catch {}
-		}
-		if (this.micStream) {
-			const stream = this.micStream;
-			this.micStream = null;
-			if (keepWarm && this.opts.keepWarmMic !== false && !this.cancelled) stashWarmDictationMic(stream, this.opts.onWarmMicReleased || null);
-			else {
-				for (const t of stream.getTracks()) try {
-					t.onended = null;
-					t.stop();
-				} catch {}
-				try {
-					this.opts.onWarmMicReleased?.();
-				} catch {}
-			}
-		}
-	}
-	_teardownAll({ keepWarm = false } = {}) {
-		this.active = false;
-		this.ready = false;
-		if (this.finishSettleTimer) {
-			clearTimeout(this.finishSettleTimer);
-			this.finishSettleTimer = null;
-		}
-		this._stopMicOnly({ keepWarm });
-		this.preReadyQueue = [];
-		setWalkStreamAudioActive(false);
-		if (this.ws) {
-			try {
-				if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "stop" }));
-				this.ws.onopen = null;
-				this.ws.onmessage = null;
-				this.ws.onerror = null;
-				this.ws.onclose = null;
-				this.ws.close();
-			} catch {}
-			this.ws = null;
-		}
-	}
-	async start() {
-		if (this.cancelled || this.stopped || this.active) return;
-		if (!navigator?.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
-		this.active = true;
-		this.startedAt = Date.now();
-		this.micOpenedAt = 0;
-		this.firstFrameAt = 0;
-		this.wsReadyAt = 0;
-		this.firstPartialAt = 0;
-		this.micReadyFired = false;
-		this.usedWarmMic = false;
-		this.usedWarmWs = false;
-		this.cumulativeMode = false;
-		this.committedParts = [];
-		this.livePartial = "";
-		this.sttDoneFullText = "";
-		this.lastError = "";
-		this.preReadyQueue = [];
-		this.preBufferedPeak = 0;
-		this.sentAudioFrames = 0;
-		setWalkStreamAudioActive(true);
-		const warmCtx = acquireWarmDictationContext();
-		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
-		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
-		const wsUrl = buildVoiceStreamWsUrl(this.opts.authToken);
-		const startPayload = JSON.stringify({
-			type: "start",
-			mode: "stt_only",
-			profileId: this.opts.profileId || "",
-			lang: this.opts.lang || "zh",
-			sttOverride: this.opts.sttOverride || null
-		});
-		this.readyPromise = new Promise((resolve, reject) => {
-			let settled = false;
-			const timer = setTimeout(() => {
-				if (!settled) {
-					settled = true;
-					this.lastError = "连接实时语音听写超时";
-					reject(new Error(this.lastError));
-				}
-			}, 12e3);
-			const attachSocket = (ws, allowFreshRetry) => {
-				this.ws = ws;
-				ws.onmessage = (ev) => {
-					if (typeof ev.data !== "string") return;
-					let msg;
-					try {
-						msg = JSON.parse(ev.data);
-					} catch {
-						return;
-					}
-					if (!msg || typeof msg !== "object") return;
-					if (msg.type === "pong") return;
-					if (msg.type === "ready") {
-						this.ready = true;
-						this.cumulativeMode = Boolean(msg.cumulative);
-						this.wsReadyAt = Date.now();
-						this._flushPreReady();
-						if (!settled) {
-							settled = true;
-							clearTimeout(timer);
-							resolve();
-						}
-						return;
-					}
-					if (msg.type === "transcript_partial") {
-						const t = String(msg.text || "").trim();
-						if (t) {
-							this.livePartial = t;
-							this._emitLive();
-						}
-						return;
-					}
-					if (msg.type === "transcript_final") {
-						const t = String(msg.text || "").trim();
-						if (t) {
-							if (this.cumulativeMode) this.livePartial = t;
-							else {
-								if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
-								this.livePartial = "";
-							}
-							this._emitLive();
-						}
-						if (this.stopped && this.finishResolver) {
-							if (this.finishSettleTimer) clearTimeout(this.finishSettleTimer);
-							this.finishSettleTimer = setTimeout(() => {
-								this.finishSettleTimer = null;
-								const r = this.finishResolver;
-								this.finishResolver = null;
-								r?.();
-							}, 160);
-						}
-						return;
-					}
-					if (msg.type === "stt_done") {
-						const full = String(msg.text || "").trim();
-						if (full) this.sttDoneFullText = full;
-						if (this.finishResolver) {
-							if (this.finishSettleTimer) {
-								clearTimeout(this.finishSettleTimer);
-								this.finishSettleTimer = null;
-							}
-							const r = this.finishResolver;
-							this.finishResolver = null;
-							r();
-						}
-						return;
-					}
-					if (msg.type === "error") {
-						const errText = String(msg.message || "实时听写连接异常");
-						this.lastError = errText;
-						this.opts.onError?.(errText);
-						if (!settled && msg.fatal) {
-							settled = true;
-							clearTimeout(timer);
-							reject(new Error(errText));
-						} else if (msg.fatal && this.finishResolver) {
-							const r = this.finishResolver;
-							this.finishResolver = null;
-							r();
-						}
-					}
-				};
-				const retryOrFail = (errMsg) => {
-					if (settled) return;
-					if (allowFreshRetry && this.active && !this.cancelled) {
-						this.usedWarmWs = false;
-						try {
-							ws.onopen = null;
-							ws.onmessage = null;
-							ws.onerror = null;
-							ws.onclose = null;
-							ws.close();
-						} catch {}
-						const fresh = new WebSocket(wsUrl);
-						fresh.binaryType = "arraybuffer";
-						attachSocket(fresh, false);
-						return;
-					}
-					settled = true;
-					clearTimeout(timer);
-					this.lastError = this.lastError || errMsg;
-					reject(new Error(this.lastError));
-				};
-				ws.onerror = () => retryOrFail("无法建立实时语音听写连接");
-				ws.onclose = () => {
-					if (!settled) {
-						retryOrFail("实时听写连接已断开");
-						return;
-					}
-					clearTimeout(timer);
-					if (this.finishResolver) {
-						const r = this.finishResolver;
-						this.finishResolver = null;
-						r();
-					}
-				};
-				const sendStart = () => {
-					try {
-						ws.send(startPayload);
-					} catch {
-						retryOrFail("实时听写连接发送初始化失败");
-					}
-				};
-				if (ws.readyState === WebSocket.OPEN) sendStart();
-				else ws.onopen = sendStart;
-			};
-			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
-			this.usedWarmWs = reused;
-			attachSocket(initialWs, reused);
-		});
-		this.readyPromise.catch(() => {});
-		let stream = null;
-		if (this.opts.beforeMicStart) {
-			releaseWarmDictationMic();
-			try {
-				await this.opts.beforeMicStart();
-			} catch {}
-		} else {
-			stream = takeWarmDictationMic();
-			if (stream) {
-				this.usedWarmMic = true;
-				this.micOpenedAt = Date.now();
-			}
-		}
-		if (this.cancelled || this.stopped) {
-			if (stream) stream.getTracks().forEach((t) => {
-				try {
-					t.stop();
-				} catch {}
-			});
-			this._teardownAll({ keepWarm: false });
-			return;
-		}
-		if (!stream) {
-			stream = await navigator.mediaDevices.getUserMedia({ audio: {
-				channelCount: 1,
-				echoCancellation: false,
-				noiseSuppression: true,
-				autoGainControl: true
-			} });
-			this.micOpenedAt = Date.now();
-		}
-		if (this.cancelled || this.stopped) {
-			stream.getTracks().forEach((t) => {
-				try {
-					t.stop();
-				} catch {}
-			});
-			this._teardownAll({ keepWarm: false });
-			return;
-		}
-		this.micStream = stream;
-		await resumeWarmP;
-		let workletLoaded = await workletReadyP;
-		if (this.cancelled || this.stopped) {
-			this._teardownAll({ keepWarm: false });
-			return;
-		}
-		let ctx = warmCtx;
-		let isShared = Boolean(ctx);
-		const ctxState = ctx ? String(ctx.state || "") : "";
-		if (!ctx || ctxState === "closed" || ctxState === "interrupted") {
-			const Ctor = window.AudioContext || window.webkitAudioContext;
-			if (!Ctor) {
-				this._teardownAll({ keepWarm: false });
-				throw new Error("浏览器不支持 Web Audio");
-			}
-			ctx = new Ctor();
-			sharedDictationCtx = ctx;
-			isShared = true;
-			workletLoaded = await ensureDictationWorkletLoaded(ctx);
-		}
-		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-		if (this.cancelled || this.stopped) {
-			this._teardownAll({ keepWarm: false });
-			return;
-		}
-		this.inputCtx = ctx;
-		this.usingSharedCtx = isShared;
-		const source = ctx.createMediaStreamSource(stream);
-		const muteGain = ctx.createGain();
-		muteGain.gain.value = 0;
-		this.sourceNode = source;
-		this.muteGain = muteGain;
-		const pushFrame = (buf, level) => {
-			if (!this.active || this.cancelled) return;
-			if (!this.firstFrameAt) this.firstFrameAt = Date.now();
-			this._markMicReady();
-			this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
-			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
-				if (this.preReadyQueue.length > 0) this._flushPreReady();
-				this.ws.send(buf);
-				this.sentAudioFrames += 1;
-			} else {
-				this.preReadyQueue.push(buf);
-				if (this.preReadyQueue.length > this.preBufferedPeak) this.preBufferedPeak = this.preReadyQueue.length;
-				if (this.preReadyQueue.length > MAX_DICTATION_PRE_READY_FRAMES) this.preReadyQueue.shift();
-			}
-		};
-		if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
-			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
-			this.workletNode = node;
-			node.port.onmessage = (ev) => {
-				const payload = ev.data;
-				if (payload?.micReady) this._markMicReady();
-				if (payload?.pcm16 instanceof ArrayBuffer) pushFrame(payload.pcm16, Number(payload.level) || 0);
-			};
-			source.connect(node);
-			node.connect(muteGain);
-			muteGain.connect(ctx.destination);
-			return;
-		} catch {}
-		const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
-		this.scriptNode = scriptNode;
-		scriptNode.onaudioprocess = (ev) => {
-			if (!this.active || this.cancelled) return;
-			const { pcm, level } = downsampleFloat32ToPcm16(ev.inputBuffer.getChannelData(0), ctx.sampleRate, 16e3);
-			if (pcm.byteLength > 0) pushFrame(pcm.buffer, level);
-		};
-		source.connect(scriptNode);
-		scriptNode.connect(muteGain);
-		muteGain.connect(ctx.destination);
-	}
-	cancel() {
-		this.cancelled = true;
-		this.stopped = true;
-		if (this.finishResolver) {
-			const r = this.finishResolver;
-			this.finishResolver = null;
-			r();
-		}
-		this._teardownAll({ keepWarm: false });
-	}
-	async stopAndTranscribe({ tailGraceMs = 180 } = {}) {
-		if (this.cancelled) {
-			this._teardownAll({ keepWarm: false });
-			return {
-				ok: true,
-				text: "",
-				silence: true,
-				cancelled: true,
-				streaming: true
-			};
-		}
-		if (this.stopped) return {
-			ok: true,
-			text: this._composeText(),
-			silence: !this._composeText(),
-			streaming: true
-		};
-		this.stopped = true;
-		const stopT0 = Date.now();
-		if (tailGraceMs > 0) await new Promise((resolve) => setTimeout(resolve, tailGraceMs));
-		if (this.cancelled) {
-			this._teardownAll({ keepWarm: false });
-			return {
-				ok: true,
-				text: "",
-				silence: true,
-				cancelled: true,
-				streaming: true
-			};
-		}
-		this._stopMicOnly({ keepWarm: true });
-		if (!this.ready && this.readyPromise) await Promise.race([this.readyPromise.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2500))]);
-		this._flushPreReady();
-		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready && this.sentAudioFrames > 0) await new Promise((resolve) => {
-			const hardTimer = setTimeout(() => {
-				this.finishResolver = null;
-				resolve();
-			}, 2400);
-			this.finishResolver = () => {
-				clearTimeout(hardTimer);
-				resolve();
-			};
-			try {
-				this.ws.send(JSON.stringify({ type: "finish" }));
-			} catch {
-				clearTimeout(hardTimer);
-				this.finishResolver = null;
-				resolve();
-			}
-		});
-		const composed = this._composeText();
-		const finalText = (this.cumulativeMode ? this.sttDoneFullText || composed : this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
-		const err = this.lastError;
-		const micMs = this.micOpenedAt > 0 ? Math.max(0, this.micOpenedAt - this.startedAt) : -1;
-		const firstFrameMs = this.firstFrameAt > 0 ? Math.max(0, this.firstFrameAt - this.startedAt) : -1;
-		const wsMs = this.wsReadyAt > 0 ? Math.max(0, this.wsReadyAt - this.startedAt) : -1;
-		const firstPartialMs = this.firstPartialAt > 0 ? Math.max(0, this.firstPartialAt - this.startedAt) : -1;
-		try {
-			this.opts.onDiag?.("dictation_metrics", `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} warmMic=${this.usedWarmMic ? 1 : 0} warmWs=${this.usedWarmWs ? 1 : 0} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`);
-		} catch {}
-		this._teardownAll({ keepWarm: true });
-		if (!this.cancelled && (typeof document === "undefined" || document.visibilityState !== "hidden")) prewarmVoiceStreamSocket(this.opts.authToken);
-		if (!finalText && err) return {
-			ok: false,
-			error: err,
-			streaming: true
-		};
-		return {
-			ok: true,
-			text: finalText,
-			silence: !finalText,
-			latencyMs: Math.max(0, Date.now() - stopT0),
-			streaming: true
-		};
-	}
-};
-// hub/web/src/voice/provider-routing.js
-var PROTOCOL_LABELS = {
-	native: "手机自带免费",
-	openai_compat: "OpenAI 兼容",
-	gemini: "Gemini 原生",
-	volcengine_voice: "火山豆包语音",
-	volcengine_asr: "火山听写",
-	volcengine_tts: "火山播报",
-	dashscope: "阿里云百炼",
-	deepgram: "Deepgram"
-};
-var STAGE_CAPABILITIES = {
-	openai_compat: [
-		"stt",
-		"brain",
-		"tts",
-		"realtime"
-	],
-	gemini: [
-		"stt",
-		"brain",
-		"tts"
-	],
-	volcengine_voice: [
-		"stt",
-		"tts",
-		"realtime"
-	],
-	volcengine_asr: ["stt"],
-	volcengine_tts: ["tts"],
-	dashscope: [
-		"stt",
-		"brain",
-		"realtime"
-	],
-	deepgram: ["stt"]
-};
-var BUILTIN_PROVIDER_DIRECTORY = [
-	{
-		key: "volcengine_voice",
-		name: "火山豆包语音（识别 / 合成 / Seeduplex）",
-		label: "火山豆包语音",
-		provider: "volcengine_voice",
-		baseUrl: "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
-		keyPlaceholder: "粘贴火山「豆包语音」API Key（同一把 Key 管听和说）",
-		keyHelp: "在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。",
-		defaultModels: [
-			{
-				id: "m_volc_asr2",
-				model: "volc.seedasr.sauc.duration",
-				label: "豆包流式识别 2.0",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				id: "m_volc_auc2",
-				model: "volc.seedasr.auc",
-				label: "豆包录音识别 2.0",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				id: "m_volc_tts3",
-				model: "doubao-seed-tts-3.0",
-				label: "豆包团子 3.0",
-				kind: "tts",
-				voice: "multi_female_tuanzi_v3_uranus_bigtts"
-			}
-		],
-		presetHints: [
-			{
-				label: "+ 流式识别 2.0",
-				model: "volc.seedasr.sauc.duration",
-				displayName: "豆包流式识别 2.0",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				label: "+ 豆包合成 3.0",
-				model: "doubao-seed-tts-3.0",
-				displayName: "豆包团子 3.0",
-				kind: "tts",
-				voice: "multi_female_tuanzi_v3_uranus_bigtts"
-			},
-			{
-				label: "+ 豆包合成 2.0",
-				model: "seed-tts-2.0",
-				displayName: "豆包合成 2.0",
-				kind: "tts",
-				voice: "zh_female_vv_uranus_bigtts"
-			},
-			{
-				label: "+ 录音识别 2.0",
-				model: "volc.seedasr.auc",
-				displayName: "豆包录音识别 2.0",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				label: "+ Seeduplex (预留)",
-				model: "doubao-seeduplex",
-				displayName: "豆包 Seeduplex",
-				kind: "realtime",
-				voice: ""
-			}
-		]
-	},
-	{
-		key: "ark",
-		name: "火山方舟 Ark（DeepSeek / 豆包语言模型）",
-		label: "火山方舟 Ark",
-		provider: "openai_compat",
-		baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
-		keyPlaceholder: "粘贴火山方舟 API Key",
-		keyHelp: "在火山方舟控制台创建 API Key，适合充当「组合模式」里的极速大脑（Flash / Lite）。",
-		defaultModels: [{
-			id: "m_ark_flash",
-			model: "deepseek-v4-1-flash-261017",
-			label: "DeepSeek Flash",
-			kind: "brain",
-			voice: ""
-		}],
-		presetHints: [
-			{
-				label: "+ DeepSeek Flash",
-				model: "deepseek-v4-1-flash-261017",
-				displayName: "DeepSeek Flash",
-				kind: "brain",
-				voice: ""
-			},
-			{
-				label: "+ 豆包 2.0 Lite",
-				model: "doubao-seed-2-0-lite-260215",
-				displayName: "豆包 2.0 Lite",
-				kind: "brain",
-				voice: ""
-			},
-			{
-				label: "+ DeepSeek V3",
-				model: "deepseek-v3-250324",
-				displayName: "DeepSeek V3",
-				kind: "brain",
-				voice: ""
-			}
-		]
-	},
-	{
-		key: "deepseek",
-		name: "DeepSeek 官方（语言模型）",
-		label: "DeepSeek 官方",
-		provider: "openai_compat",
-		baseUrl: "https://api.deepseek.com/v1",
-		keyPlaceholder: "粘贴 DeepSeek API Key（sk-...）",
-		keyHelp: "从 platform.deepseek.com 获取，性价比极高的语音大脑。",
-		defaultModels: [{
-			id: "m_ds_chat",
-			model: "deepseek-chat",
-			label: "DeepSeek Chat",
-			kind: "brain",
-			voice: ""
-		}],
-		presetHints: [{
-			label: "+ deepseek-chat",
-			model: "deepseek-chat",
-			displayName: "DeepSeek Chat",
-			kind: "brain",
-			voice: ""
-		}, {
-			label: "+ deepseek-reasoner",
-			model: "deepseek-reasoner",
-			displayName: "DeepSeek Reasoner",
-			kind: "brain",
-			voice: ""
-		}]
-	},
-	{
-		key: "openai",
-		name: "OpenAI 官方（语言 / 识别 / 合成 / Realtime）",
-		label: "OpenAI 官方",
-		provider: "openai_compat",
-		baseUrl: "https://api.openai.com/v1",
-		keyPlaceholder: "粘贴 OpenAI API Key（sk-proj-...）",
-		keyHelp: "1 把 OpenAI 官方 Key 即可按需用于组合模式（听/想/说）或端到端 Realtime 极速通话。",
-		defaultModels: [
-			{
-				id: "m_oai_brain",
-				model: "gpt-4o-mini",
-				label: "GPT-4o Mini",
-				kind: "brain",
-				voice: ""
-			},
-			{
-				id: "m_oai_stt",
-				model: "gpt-4o-mini-transcribe",
-				label: "OpenAI 实时听写",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				id: "m_oai_tts",
-				model: "gpt-4o-mini-tts",
-				label: "OpenAI 语音合成",
-				kind: "tts",
-				voice: "shimmer"
-			},
-			{
-				id: "m_oai_rt",
-				model: "gpt-realtime-mini",
-				label: "OpenAI Realtime",
-				kind: "realtime",
-				voice: "shimmer"
-			}
-		],
-		presetHints: [
-			{
-				label: "+ gpt-4o-mini",
-				model: "gpt-4o-mini",
-				displayName: "GPT-4o Mini",
-				kind: "brain",
-				voice: ""
-			},
-			{
-				label: "+ 实时听写",
-				model: "gpt-4o-mini-transcribe",
-				displayName: "OpenAI 实时听写",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				label: "+ 语音合成",
-				model: "gpt-4o-mini-tts",
-				displayName: "OpenAI 语音合成",
-				kind: "tts",
-				voice: "shimmer"
-			},
-			{
-				label: "+ Realtime 实时",
-				model: "gpt-realtime-mini",
-				displayName: "OpenAI Realtime",
-				kind: "realtime",
-				voice: "shimmer"
-			}
-		]
-	},
-	{
-		key: "dashscope",
-		name: "阿里云百炼（千问实时听写 / Omni / 语言）",
-		label: "阿里云百炼",
-		provider: "dashscope",
-		baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-		keyPlaceholder: "粘贴阿里云百炼 API Key（sk-...）",
-		keyHelp: "1 把百炼 Key 既可只当「流式听写」，也可一键开启「Qwen Omni 端到端实时通话」。",
-		defaultModels: [
-			{
-				id: "m_qwen_stt",
-				model: "qwen3-asr-flash-realtime",
-				label: "千问实时听写",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				id: "m_qwen_rt",
-				model: "qwen3.8-omni-flash-realtime",
-				label: "千问 Omni 实时",
-				kind: "realtime",
-				voice: "Tina"
-			},
-			{
-				id: "m_qwen_llm",
-				model: "qwen-flash",
-				label: "千问 Flash",
-				kind: "brain",
-				voice: ""
-			}
-		],
-		presetHints: [
-			{
-				label: "+ 千问实时听写",
-				model: "qwen3-asr-flash-realtime",
-				displayName: "千问实时听写",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				label: "+ 千问 Omni 实时",
-				model: "qwen3.8-omni-flash-realtime",
-				displayName: "千问 Omni 实时",
-				kind: "realtime",
-				voice: "Tina"
-			},
-			{
-				label: "+ 千问 Flash",
-				model: "qwen-flash",
-				displayName: "千问 Flash",
-				kind: "brain",
-				voice: ""
-			}
-		]
-	},
-	{
-		key: "deepgram",
-		name: "Deepgram（全球流式听写 · Nova-3）",
-		label: "Deepgram",
-		provider: "deepgram",
-		baseUrl: "https://api.deepgram.com/v1",
-		keyPlaceholder: "粘贴 Deepgram API Key",
-		keyHelp: "全球首选流式实时听写，新账号送 $200 额度，中英混杂与编程术语极准。",
-		defaultModels: [{
-			id: "m_dg_nova3",
-			model: "nova-3",
-			label: "Nova-3 多语种流式",
-			kind: "stt",
-			voice: ""
-		}],
-		presetHints: [{
-			label: "+ nova-3",
-			model: "nova-3",
-			displayName: "Nova-3 多语种流式",
-			kind: "stt",
-			voice: ""
-		}, {
-			label: "+ nova-2",
-			model: "nova-2",
-			displayName: "Nova-2 流式",
-			kind: "stt",
-			voice: ""
-		}]
-	},
-	{
-		key: "gemini",
-		name: "Google Gemini（语言 / 识别 / 合成）",
-		label: "Google Gemini",
-		provider: "gemini",
-		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-		keyPlaceholder: "粘贴 Gemini API Key（AIza...）",
-		keyHelp: "支持语言模型思考、录音听写和 Gemini 语音合成。",
-		defaultModels: [{
-			id: "m_gem_llm",
-			model: "gemini-2.5-flash",
-			label: "Gemini 2.5 Flash",
-			kind: "brain",
-			voice: ""
-		}, {
-			id: "m_gem_tts",
-			model: "gemini-2.5-flash-preview-tts",
-			label: "Gemini 语音合成",
-			kind: "tts",
-			voice: "Kore"
-		}],
-		presetHints: [{
-			label: "+ gemini-2.5-flash",
-			model: "gemini-2.5-flash",
-			displayName: "Gemini 2.5 Flash",
-			kind: "brain",
-			voice: ""
-		}, {
-			label: "+ gemini-2.5-tts",
-			model: "gemini-2.5-flash-preview-tts",
-			displayName: "Gemini 语音合成",
-			kind: "tts",
-			voice: "Kore"
-		}]
-	},
-	{
-		key: "siliconflow",
-		name: "硅基流动（OpenAI 兼容）",
-		label: "硅基流动",
-		provider: "openai_compat",
-		baseUrl: "https://api.siliconflow.cn/v1",
-		keyPlaceholder: "粘贴 SiliconFlow API Key（sk-...）",
-		keyHelp: "国内高速聚合接口，支持点「获取可用模型」自动拉取。",
-		defaultModels: [{
-			id: "m_sf_ds",
-			model: "deepseek-ai/DeepSeek-V3",
-			label: "DeepSeek-V3",
-			kind: "brain",
-			voice: ""
-		}],
-		presetHints: [{
-			label: "+ DeepSeek-V3",
-			model: "deepseek-ai/DeepSeek-V3",
-			displayName: "DeepSeek-V3",
-			kind: "brain",
-			voice: ""
-		}, {
-			label: "+ Qwen2.5-72B",
-			model: "Qwen/Qwen2.5-72B-Instruct",
-			displayName: "Qwen2.5-72B",
-			kind: "brain",
-			voice: ""
-		}]
-	},
-	{
-		key: "openrouter",
-		name: "OpenRouter（全球多模型聚合）",
-		label: "OpenRouter",
-		provider: "openai_compat",
-		baseUrl: "https://openrouter.ai/api/v1",
-		keyPlaceholder: "粘贴 OpenRouter API Key（sk-or-...）",
-		keyHelp: "一把 Key 路由 Claude / GPT / DeepSeek / Gemini 等主流大脑。",
-		defaultModels: [{
-			id: "m_or_mini",
-			model: "openai/gpt-4o-mini",
-			label: "GPT-4o Mini",
-			kind: "brain",
-			voice: ""
-		}],
-		presetHints: [{
-			label: "+ openai/gpt-4o-mini",
-			model: "openai/gpt-4o-mini",
-			displayName: "GPT-4o Mini",
-			kind: "brain",
-			voice: ""
-		}, {
-			label: "+ anthropic/claude-3.5-haiku",
-			model: "anthropic/claude-3.5-haiku",
-			displayName: "Claude 3.5 Haiku",
-			kind: "brain",
-			voice: ""
-		}]
-	}
-];
-var TTS_VOICE_OPTIONS = {
-	volcengine_voice: [
-		{
-			label: "团子 3.0 女声",
-			value: "multi_female_tuanzi_v3_uranus_bigtts"
-		},
-		{
-			label: "vv 自然女声 (2.0)",
-			value: "zh_female_vv_uranus_bigtts"
-		},
-		{
-			label: "小荷 温柔女声 (2.0)",
-			value: "zh_female_xiaohe_uranus_bigtts"
-		},
-		{
-			label: "阳光男声 (2.0)",
-			value: "zh_male_m191_uranus_bigtts"
-		}
-	],
-	volcengine_tts: [
-		{
-			label: "vv 自然女声",
-			value: "zh_female_vv_uranus_bigtts"
-		},
-		{
-			label: "小荷 温柔女声",
-			value: "zh_female_xiaohe_uranus_bigtts"
-		},
-		{
-			label: "阳光男声",
-			value: "zh_male_m191_uranus_bigtts"
-		},
-		{
-			label: "涛诚 稳重男声",
-			value: "zh_male_taocheng_uranus_bigtts"
-		}
-	],
-	dashscope: [
-		{
-			label: "Tina (自然女声)",
-			value: "Tina"
-		},
-		{
-			label: "Cherry (清甜女声)",
-			value: "Cherry"
-		},
-		{
-			label: "Serena (知性女声)",
-			value: "Serena"
-		},
-		{
-			label: "Ethan (温和男声)",
-			value: "Ethan"
-		}
-	],
-	gemini: [
-		{
-			label: "Kore (知性女声)",
-			value: "Kore"
-		},
-		{
-			label: "Puck (轻快)",
-			value: "Puck"
-		},
-		{
-			label: "Aoede (柔和)",
-			value: "Aoede"
-		},
-		{
-			label: "Zephyr (清亮)",
-			value: "Zephyr"
-		}
-	],
-	openai_compat: [
-		{
-			label: "shimmer (自然)",
-			value: "shimmer"
-		},
-		{
-			label: "alloy (中性)",
-			value: "alloy"
-		},
-		{
-			label: "nova (清晰女声)",
-			value: "nova"
-		},
-		{
-			label: "coral (自然)",
-			value: "coral"
-		}
-	]
-};
-function providerSupportsStage(provider, stage) {
-	return (STAGE_CAPABILITIES[String(provider || "")] || []).includes(stage);
-}
-/**
-* Returns the effective editable model entries for a credential.
-* Honors explicit `cred.models` if present, otherwise synthesizes clean entries from legacy fields.
-*/
-function getCredentialModels(cred) {
-	if (!cred) return [];
-	if (Array.isArray(cred.models) && cred.models.length > 0) return cred.models.filter((m) => m && m.model).map((m, idx) => ({
-		id: String(m.id || `m_${idx + 1}`),
-		model: String(m.model).trim(),
-		label: String(m.label || m.model).trim(),
-		kind: String(m.kind || "brain").toLowerCase(),
-		voice: String(m.voice || "").trim()
-	}));
-	const p = String(cred.provider || "").toLowerCase();
-	if (p === "volcengine_voice") {
-		const res = String(cred.resourceId || "volc.seedasr.sauc.duration").trim();
-		const list = [{
-			id: "legacy_stt",
-			model: res,
-			label: res.includes(".sauc") ? "豆包流式识别 2.0" : res,
-			kind: "stt",
-			voice: ""
-		}];
-		if (cred.defaultVoice || /3\.0|seed-tts/i.test(String(cred.defaultModel || ""))) {
-			const tm = String(cred.defaultModel || "doubao-seed-tts-3.0").trim();
-			list.push({
-				id: "legacy_tts",
-				model: tm,
-				label: /3\.0/i.test(tm) ? "豆包合成 3.0" : "豆包合成 2.0",
-				kind: "tts",
-				voice: String(cred.defaultVoice || "multi_female_tuanzi_v3_uranus_bigtts")
-			});
-		}
-		return list;
-	}
-	if (p === "volcengine_asr") {
-		const res = String(cred.resourceId || "volc.bigasr.auc_turbo").trim();
-		return [{
-			id: "legacy_asr",
-			model: res,
-			label: res.includes(".sauc") ? "豆包流式识别 2.0" : res,
-			kind: "stt",
-			voice: ""
-		}];
-	}
-	if (p === "volcengine_tts") {
-		const res = String(cred.resourceId || "seed-tts-2.0").trim();
-		return [{
-			id: "legacy_tts",
-			model: res,
-			label: /3\.0/i.test(res) ? "豆包合成 3.0" : res,
-			kind: "tts",
-			voice: String(cred.defaultVoice || (/3\.0/i.test(res) ? "multi_female_tuanzi_v3_uranus_bigtts" : "zh_female_vv_uranus_bigtts"))
-		}];
-	}
-	if (p === "deepgram") {
-		const m = String(cred.defaultModel || "nova-3").trim();
-		return [{
-			id: "legacy_dg",
-			model: m,
-			label: m,
-			kind: "stt",
-			voice: ""
-		}];
-	}
-	if (p === "dashscope") {
-		const m = String(cred.defaultModel || "qwen3-asr-flash-realtime").trim();
-		return [
-			{
-				id: "legacy_ds_stt",
-				model: /asr/i.test(m) ? m : "qwen3-asr-flash-realtime",
-				label: "千问实时听写",
-				kind: "stt",
-				voice: ""
-			},
-			{
-				id: "legacy_ds_rt",
-				model: /omni/i.test(m) ? m : "qwen3.8-omni-flash-realtime",
-				label: "千问 Omni 实时",
-				kind: "realtime",
-				voice: String(cred.defaultVoice || "Tina")
-			},
-			{
-				id: "legacy_ds_llm",
-				model: !/asr|omni|realtime/i.test(m) ? m : "qwen-flash",
-				label: "千问 Flash",
-				kind: "brain",
-				voice: ""
-			}
-		];
-	}
-	if (p === "gemini") {
-		const m = String(cred.defaultModel || "gemini-2.5-flash").trim();
-		return [
-			{
-				id: "legacy_gem_llm",
-				model: m,
-				label: m,
-				kind: "brain",
-				voice: ""
-			},
-			{
-				id: "legacy_gem_stt",
-				model: m,
-				label: `${m} (听写)`,
-				kind: "stt",
-				voice: ""
-			},
-			{
-				id: "legacy_gem_tts",
-				model: /tts/i.test(m) ? m : "gemini-2.5-flash-preview-tts",
-				label: "Gemini 合成",
-				kind: "tts",
-				voice: String(cred.defaultVoice || "Kore")
-			}
-		];
-	}
-	const host = extractHostFromUrl(cred.baseUrl).toLowerCase();
-	const m = String(cred.defaultModel || "").trim();
-	if (host === "api.openai.com") return [
-		{
-			id: "legacy_oai_llm",
-			model: m || "gpt-4o-mini",
-			label: m || "gpt-4o-mini",
-			kind: "brain",
-			voice: ""
-		},
-		{
-			id: "legacy_oai_stt",
-			model: "gpt-4o-mini-transcribe",
-			label: "OpenAI 实时听写",
-			kind: "stt",
-			voice: ""
-		},
-		{
-			id: "legacy_oai_tts",
-			model: "gpt-4o-mini-tts",
-			label: "OpenAI 合成",
-			kind: "tts",
-			voice: String(cred.defaultVoice || "shimmer")
-		},
-		{
-			id: "legacy_oai_rt",
-			model: "gpt-realtime-mini",
-			label: "OpenAI Realtime",
-			kind: "realtime",
-			voice: String(cred.defaultVoice || "shimmer")
-		}
-	];
-	const inferredKind = /whisper|transcribe|\basr\b|sensevoice/i.test(m) ? "stt" : /\btts\b|speech|cosyvoice/i.test(m) ? "tts" : /realtime|omni/i.test(m) ? "realtime" : "brain";
-	return [{
-		id: "legacy_oai_single",
-		model: m || inferDefaultBrainModel(cred),
-		label: m || inferDefaultBrainModel(cred),
-		kind: inferredKind,
-		voice: inferredKind === "tts" ? String(cred.defaultVoice || "alloy") : ""
-	}];
-}
-/**
-* Returns the distinct capability kinds supported by a concrete credential: subset of ['brain', 'stt', 'tts', 'realtime'].
-*/
-function getCredentialCapabilities(cred) {
-	if (!cred) return [];
-	const models = getCredentialModels(cred);
-	const kinds = new Set(models.map((m) => m.kind));
-	return [
-		"brain",
-		"stt",
-		"tts",
-		"realtime"
-	].filter((k) => kinds.has(k));
-}
-function findBuiltinPresetForCredential(cred) {
-	if (!cred) return null;
-	const p = String(cred.provider || "").toLowerCase();
-	const host = extractHostFromUrl(cred.baseUrl).toLowerCase();
-	if (p === "volcengine_voice") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "volcengine_voice") || null;
-	if (p === "dashscope") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "dashscope") || null;
-	if (p === "deepgram") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "deepgram") || null;
-	if (p === "gemini") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "gemini") || null;
-	if (p === "openai_compat") {
-		if (host === "api.openai.com") return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "openai") || null;
-		if (host.includes("deepseek.com")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "deepseek") || null;
-		if (host.includes("volces.com") || host.includes("ark.")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "ark") || null;
-		if (host.includes("siliconflow")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "siliconflow") || null;
-		if (host.includes("openrouter.ai")) return BUILTIN_PROVIDER_DIRECTORY.find((d) => d.key === "openrouter") || null;
-	}
-	return null;
-}
-function isModelIdStreamingStt(provider = "", modelId = "", baseUrl = "") {
-	const p = String(provider || "").toLowerCase();
-	const m = String(modelId || "").toLowerCase();
-	const u = String(baseUrl || "").toLowerCase();
-	if (p === "dashscope" || p === "deepgram") return true;
-	if (p === "volcengine_asr" || p === "volcengine_voice") return m.includes(".sauc") || u.includes("/sauc/");
-	if (p === "openai_compat") return extractHostFromUrl(baseUrl).toLowerCase() === "api.openai.com" || /realtime|stream/i.test(m);
-	return false;
-}
-/**
-* Builds clean dropdown options for a given Control Center stage ('stt' | 'brain' | 'tts' | 'realtime').
-* Value is `'cred:<id>'` when a provider has 1 model of that kind, or `'cred:<id>::<model>'` when multiple exist.
-*/
-function getStageModelOptions(stage, credentials = []) {
-	const options = [];
-	for (const cred of credentials || []) {
-		if (!cred || cred.enabled === false) continue;
-		const matchedModels = getCredentialModels(cred).filter((m) => m.kind === stage);
-		if (matchedModels.length === 0) continue;
-		const decorateStt = (text, modelId) => {
-			if (stage !== "stt") return text;
-			const tag = isModelIdStreamingStt(cred.provider, modelId, cred.baseUrl) ? "流式" : "录音";
-			return text.includes(tag) ? text : `${text} (${tag})`;
-		};
-		if (matchedModels.length === 1) {
-			const m = matchedModels[0];
-			const display = decorateStt(m.label && m.label !== m.model ? m.label : cred.label, m.model);
-			options.push({
-				value: `cred:${cred.id}`,
-				credId: cred.id,
-				model: m.model,
-				voice: m.voice || cred.defaultVoice || "",
-				streaming: stage === "stt" ? isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl) : false,
-				label: display,
-				shortLabel: m.label || cred.label,
-				cred
-			});
-		} else for (const m of matchedModels) {
-			const rawDisplay = m.label && m.label !== m.model ? m.label : `${cred.label} · ${m.model}`;
-			options.push({
-				value: `cred:${cred.id}::${m.model}`,
-				credId: cred.id,
-				model: m.model,
-				voice: m.voice || cred.defaultVoice || "",
-				streaming: stage === "stt" ? isModelIdStreamingStt(cred.provider, m.model, cred.baseUrl) : false,
-				label: decorateStt(rawDisplay, m.model),
-				shortLabel: m.label || m.model,
-				cred
-			});
-		}
-	}
-	return options;
-}
-function getStageModelSelectValue(stageCfg, stage, credentials = []) {
-	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return "native";
-	const matched = resolveStageCred(stageCfg, credentials);
-	if (!matched) return `missing:${stageCfg.provider}`;
-	const kindModels = getCredentialModels(matched).filter((m) => m.kind === stage);
-	if (kindModels.length > 1) {
-		const exact = kindModels.find((m) => m.model === stageCfg.model);
-		return `cred:${matched.id}::${(exact || kindModels[0]).model}`;
-	}
-	return `cred:${matched.id}`;
-}
-function extractHostFromUrl(rawUrl = "") {
-	const s = String(rawUrl || "").trim();
-	if (!s) return "";
-	try {
-		return new URL(s).host;
-	} catch {
-		return s.replace(/^https?:\/\//i, "").split("/")[0] || s;
-	}
-}
-function inferDefaultBrainModel(cred) {
-	if (!cred) return "rule-router";
-	if (cred.provider === "dashscope") {
-		const m = String(cred.defaultModel || "").trim();
-		return m && !/asr|omni|realtime/i.test(m) ? m : "qwen-flash";
-	}
-	if (cred.defaultModel && String(cred.defaultModel).trim()) return String(cred.defaultModel).trim();
-	if (cred.provider === "gemini") return "gemini-2.5-flash";
-	const u = String(cred.baseUrl || "").toLowerCase();
-	if (u.includes("deepseek")) return "deepseek-chat";
-	if (u.includes("volces.com") || u.includes("ark.")) return "doubao-seed-2-0-lite-260215";
-	if (u.includes("groq.com")) return "llama-3.3-70b-versatile";
-	if (u.includes("siliconflow")) return "deepseek-ai/DeepSeek-V3";
-	if (u.includes("11434") || u.includes("ollama")) return "qwen2.5:7b";
-	return "gpt-4o-mini";
-}
-function inferStageModelForCred(cred, stage) {
-	if (!cred) {
-		if (stage === "stt") return "browser-web-speech";
-		if (stage === "brain") return "rule-router";
-		return "browser-speech-synthesis";
-	}
-	if (Array.isArray(cred.models) && cred.models.length > 0) {
-		const exact = cred.models.find((item) => item && item.kind === stage && item.model);
-		if (exact) return String(exact.model).trim();
-	}
-	const m = String(cred.defaultModel || "").trim();
-	if (cred.provider === "volcengine_voice") {
-		if (stage === "tts") return String(cred.defaultModel || "doubao-seed-tts-3.0").trim() || "doubao-seed-tts-3.0";
-		if (stage === "realtime") return "doubao-seeduplex";
-		return String(cred.resourceId || "").trim() || "volc.seedasr.sauc.duration";
-	}
-	if (cred.provider === "volcengine_asr") return String(cred.resourceId || "").trim() || "volc.bigasr.auc_turbo";
-	if (cred.provider === "volcengine_tts") return String(cred.resourceId || "").trim() || "seed-tts-2.0";
-	if (cred.provider === "dashscope") {
-		if (stage === "stt") return /asr/i.test(m) ? m : "qwen3-asr-flash-realtime";
-		if (stage === "realtime") return /omni/i.test(m) ? m : "qwen3.8-omni-flash-realtime";
-		return inferDefaultBrainModel(cred);
-	}
-	if (cred.provider === "deepgram") return m || "nova-3";
-	if (cred.provider === "gemini") {
-		if (stage === "tts") return /tts/i.test(m) ? m : "gemini-2.5-flash-preview-tts";
-		return m || "gemini-2.5-flash";
-	}
-	if (stage === "stt") {
-		if (/whisper|transcribe|asr|audio|sensevoice/i.test(m)) return m;
-		return "gpt-4o-mini-transcribe";
-	}
-	if (stage === "realtime") return /realtime/i.test(m) ? m : "gpt-realtime-mini";
-	if (stage === "tts") {
-		if (/tts|speech|cosyvoice|fish/i.test(m)) return m;
-		return "gpt-4o-mini-tts";
-	}
-	return inferDefaultBrainModel(cred);
-}
-function inferStageVoiceForCred(cred, prevVoice = "", modelId = "") {
-	if (!cred) return "system-default";
-	if (Array.isArray(cred.models) && cred.models.length > 0) {
-		const match = modelId && cred.models.find((item) => item && item.kind === "tts" && item.model === modelId && item.voice) || cred.models.find((item) => item && item.kind === "tts" && item.voice);
-		if (match?.voice) return String(match.voice).trim();
-	}
-	const v = String(cred.defaultVoice || "").trim();
-	if (v) return v;
-	const pv = String(prevVoice || "").trim();
-	if (cred.provider === "volcengine_tts" || cred.provider === "volcengine_voice") {
-		if (/3\.0/i.test(String(modelId || cred.resourceId || cred.defaultModel || "")) || /voice\.cn-beijing\.volces\.com|text-to-speech/i.test(String(cred.baseUrl || ""))) return pv && pv.includes("_v3_") ? pv : "multi_female_tuanzi_v3_uranus_bigtts";
-		return pv && pv.startsWith("zh_") ? pv : "zh_female_vv_uranus_bigtts";
-	}
-	if (cred.provider === "gemini") return pv && [
-		"Kore",
-		"Puck",
-		"Aoede",
-		"Zephyr",
-		"Fenrir"
-	].includes(pv) ? pv : "Kore";
-	if (cred.provider === "openai_compat") return pv && pv !== "system-default" ? pv : "alloy";
-	return "system-default";
-}
-/**
-* Resolves a stage config to a concrete PublicCredential from credentials[], or null if native / missing.
-*/
-function resolveStageCred(stageCfg, credentials = []) {
-	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return null;
-	const list = Array.isArray(credentials) ? credentials : [];
-	if (stageCfg.credId) {
-		const exact = list.find((c) => c.id === stageCfg.credId);
-		if (exact) return exact;
-	}
-	const active = list.find((c) => c.provider === stageCfg.provider && c.active);
-	if (active) return active;
-	return list.find((c) => c.provider === stageCfg.provider) || null;
-}
-/**
-* Returns select dropdown value: 'native' | 'cred:<id>' | 'missing:<provider>'
-*/
-function getStageSelectValue(stageCfg, credentials = []) {
-	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return "native";
-	const matched = resolveStageCred(stageCfg, credentials);
-	if (matched) return `cred:${matched.id}`;
-	return `missing:${stageCfg.provider}`;
-}
-/**
-* Returns which stages ('stt' | 'brain' | 'tts') currently resolve to a given credential id.
-*/
-function getCredentialActiveRoles(credId, activeProfile, credentials = []) {
-	if (!credId || !activeProfile || activeProfile.id === "native") return [];
-	const roles = [];
-	for (const stage of [
-		"stt",
-		"brain",
-		"tts"
-	]) {
-		const resolved = resolveStageCred(activeProfile[stage], credentials);
-		if (resolved && resolved.id === credId) roles.push(stage);
-	}
-	return roles;
-}
-function buildStageConfigFromSelectValue(selectVal, stage, credentials = [], prevStage = null) {
-	const val = String(selectVal || "native");
-	if (!val || val === "native" || !val.startsWith("cred:")) {
-		if (stage === "stt") return {
-			provider: "native",
-			credId: "",
-			model: "browser-web-speech",
-			language: "zh-CN",
-			thinkingLevel: "default",
-			fallbackChain: []
-		};
-		if (stage === "brain") return {
-			provider: "native",
-			credId: "",
-			model: "rule-router",
-			thinkingLevel: "off",
-			maxTokens: 256
-		};
-		return {
-			provider: "native",
-			credId: "",
-			model: "browser-speech-synthesis",
-			voice: "system-default",
-			format: "mp3",
-			speed: 1
-		};
-	}
-	const rawRest = val.slice(5);
-	const sepIdx = rawRest.indexOf("::");
-	const credId = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
-	const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : "";
-	const cred = (credentials || []).find((c) => c.id === credId);
-	if (!cred) return buildStageConfigFromSelectValue("native", stage, credentials, prevStage);
-	const matchedEntry = explicitModel ? getCredentialModels(cred).find((m) => m.kind === stage && m.model === explicitModel) || null : null;
-	const model = explicitModel || inferStageModelForCred(cred, stage);
-	if (stage === "stt") return {
-		provider: cred.provider,
-		credId: cred.id,
-		model,
-		language: prevStage?.language || "zh-CN",
-		thinkingLevel: cred.provider === "gemini" ? "low" : "default",
-		fallbackChain: []
-	};
-	if (stage === "brain") return {
-		provider: cred.provider,
-		credId: cred.id,
-		model,
-		thinkingLevel: "off",
-		maxTokens: 320
-	};
-	return {
-		provider: cred.provider,
-		credId: cred.id,
-		model,
-		voice: matchedEntry?.voice || inferStageVoiceForCred(cred, prevStage?.voice, model),
-		format: "mp3",
-		speed: prevStage?.speed || 1
-	};
-}
-function shortStageLabel(stageCfg, credentials = []) {
-	if (!stageCfg || !stageCfg.provider || stageCfg.provider === "native") return "手机免费";
-	const cred = resolveStageCred(stageCfg, credentials);
-	if (cred?.label) return cred.label;
-	return PROTOCOL_LABELS[stageCfg.provider] || stageCfg.provider;
-}
-function buildAutoProfileName(stt, brain, tts, credentials = []) {
-	if (stt.provider === "native" && brain.provider === "native" && tts.provider === "native") return "系统原生语音（免 Key 免费）";
-	const sttCred = resolveStageCred(stt, credentials);
-	const brainCred = resolveStageCred(brain, credentials);
-	const ttsCred = resolveStageCred(tts, credentials);
-	if (sttCred && brainCred && ttsCred && sttCred.id === brainCred.id && brainCred.id === ttsCred.id) return `全能 · ${sttCred.label}`;
-	if (stt.provider === "native" && tts.provider === "native" && brainCred) return `免费听说 + ${brainCred.label}`;
-	if (brainCred) {
-		const voiceLabel = ttsCred?.label || sttCred?.label || "";
-		return voiceLabel ? `${voiceLabel} + ${brainCred.label}` : brainCred.label;
-	}
-	const parts = [];
-	if (stt.provider !== "native") parts.push(shortStageLabel(stt, credentials));
-	if (tts.provider !== "native" && ttsCred?.id !== sttCred?.id) parts.push(shortStageLabel(tts, credentials));
-	return parts.join(" + ") || "自定义语音路由";
-}
-/**
-* Builds the exact payload to persist a routing change across stt / brain / tts.
-* Returns { isNativeOnly: true } if all 3 stages are native, or { isNativeOnly: false, profilePayload }.
-*/
-function buildRoutingProfilePayload({ sttVal, brainVal, ttsVal, credentials = [], existingProfiles = [], activeProfile = null }) {
-	const stt = buildStageConfigFromSelectValue(sttVal, "stt", credentials, activeProfile?.stt);
-	const brain = buildStageConfigFromSelectValue(brainVal, "brain", credentials, activeProfile?.brain);
-	const tts = buildStageConfigFromSelectValue(ttsVal, "tts", credentials, activeProfile?.tts);
-	if (stt.provider === "native" && brain.provider === "native" && tts.provider === "native") return {
-		isNativeOnly: true,
-		stt,
-		brain,
-		tts
-	};
-	const name = buildAutoProfileName(stt, brain, tts, credentials);
-	return {
-		isNativeOnly: false,
-		profilePayload: {
-			id: (activeProfile && !activeProfile.builtin ? activeProfile : (existingProfiles || []).find((p) => !p.builtin) || null)?.id || "",
-			name,
-			stt,
-			brain,
-			tts,
-			activate: true
-		}
-	};
-}
-/**
-* Computes smart default stage assignment when clicking "设为默认" on a single Provider card
-* or checking "保存后立即设为默认" when adding a new Provider.
-*/
-function computeSmartDefaultSelection(cred, currentSelection, extraPairedTtsCred = null) {
-	const next = {
-		sttVal: currentSelection.sttVal || "native",
-		brainVal: currentSelection.brainVal || "native",
-		ttsVal: currentSelection.ttsVal || "native"
-	};
-	if (!cred) return next;
-	const val = `cred:${cred.id}`;
-	if (cred.provider === "volcengine_voice") {
-		const caps = getCredentialCapabilities(cred);
-		if (caps.includes("stt")) next.sttVal = val;
-		if (caps.includes("tts")) next.ttsVal = val;
-		return next;
-	}
-	if (cred.provider === "gemini") {
-		next.sttVal = val;
-		next.brainVal = val;
-		next.ttsVal = val;
-		return next;
-	}
-	if (cred.provider === "volcengine_asr" || cred.provider === "deepgram") {
-		next.sttVal = val;
-		if (cred.provider === "volcengine_asr" && extraPairedTtsCred?.id) next.ttsVal = `cred:${extraPairedTtsCred.id}`;
-		return next;
-	}
-	if (cred.provider === "dashscope") {
-		next.sttVal = val;
-		if (next.brainVal === "native") next.brainVal = val;
-		return next;
-	}
-	if (cred.provider === "volcengine_tts") {
-		next.ttsVal = val;
-		return next;
-	}
-	next.brainVal = val;
-	if (extractHostFromUrl(cred.baseUrl).toLowerCase() === "api.openai.com") {
-		next.sttVal = val;
-		next.ttsVal = val;
-	}
-	return next;
-}
-/**
-* Computes fallback routing selection when a credential is deleted so activeProfile never breaks.
-*/
-function computeSelectionAfterDelete(deletedCredId, activeProfile, remainingCredentials = []) {
-	const cur = {
-		sttVal: getStageSelectValue(activeProfile?.stt, remainingCredentials),
-		brainVal: getStageSelectValue(activeProfile?.brain, remainingCredentials),
-		ttsVal: getStageSelectValue(activeProfile?.tts, remainingCredentials)
-	};
-	let affected = false;
-	for (const [stage, key] of [
-		["stt", "sttVal"],
-		["brain", "brainVal"],
-		["tts", "ttsVal"]
-	]) {
-		const st = activeProfile?.[stage];
-		if (st && st.provider !== "native") {
-			const wasDirectMatch = st.credId === deletedCredId;
-			const isNowMissing = cur[key].startsWith("missing:");
-			if (wasDirectMatch || isNowMissing) {
-				affected = true;
-				const fallbackCred = (remainingCredentials || []).find((c) => c.provider === st.provider && c.enabled !== false);
-				cur[key] = fallbackCred ? `cred:${fallbackCred.id}` : "native";
-			}
-		}
-	}
-	return {
-		affected,
-		nextSelection: cur
-	};
-}
-/**
-* Ultra-concise right-side value for Apple-native single-line Settings row ("边走边听").
-*/
-function formatVoiceCompactValue(voiceCfg, opts = {}) {
-	if (opts?.walkActive) return "已开启";
-	if (!voiceCfg || !voiceCfg.activeProfile) return "默认";
-	const prof = voiceCfg.activeProfile;
-	const creds = Array.isArray(voiceCfg.credentials) ? voiceCfg.credentials : [];
-	if (prof.id === "native" || prof.stt?.provider === "native" && prof.brain?.provider === "native" && prof.tts?.provider === "native") return "默认";
-	const sttCred = resolveStageCred(prof.stt, creds);
-	const brainCred = resolveStageCred(prof.brain, creds);
-	const ttsCred = resolveStageCred(prof.tts, creds);
-	return sttCred || brainCred || ttsCred ? "已配置" : "默认";
-}
-/**
-* Ultra-concise right-side value for global "AI 模型与供应商" row on Settings Home.
-*/
-function formatModelsCompactValue(voiceCfg) {
-	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
-	if (creds.length === 0) return "去添加";
-	return `${creds.length} 个供应商`;
-}
-/**
-* Ultra-concise right-side value for independent "聊天语音" row on Settings Home.
-*/
-function formatChatVoiceCompactValue(voiceCfg) {
-	const prefs = voiceCfg?.prefs || {};
-	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
-	const activeProf = voiceCfg?.activeProfile || null;
-	const resolveLegacyTarget = (raw, stage) => {
-		const s = String(raw || "native").trim();
-		if (s === "follow_walk") {
-			const st = activeProf?.[stage];
-			if (!st || !st.provider || st.provider === "native") return "native";
-			const cid = String(st.credId || "").trim();
-			const matched = cid && creds.find((c) => c.id === cid) || creds.find((c) => c.provider === st.provider && c.active) || creds.find((c) => c.provider === st.provider);
-			return matched ? `cred:${matched.id}` : "native";
-		}
-		return s || "native";
-	};
-	const sttTarget = resolveLegacyTarget(prefs.chatSttTarget || (prefs.useByokForChatStt ? "follow_walk" : "native"), "stt");
-	const ttsTarget = resolveLegacyTarget(prefs.chatTtsTarget || (prefs.useByokForChatTts ? "follow_walk" : "native"), "tts");
-	const hasValidCloudCred = (target) => {
-		if (!target || target === "native" || !target.startsWith("cred:")) return false;
-		const raw = target.slice(5);
-		const id = raw.includes("::") ? raw.slice(0, raw.indexOf("::")) : raw;
-		return creds.some((c) => c.id === id);
-	};
-	return hasValidCloudCred(sttTarget) || hasValidCloudCred(ttsTarget) ? "已配置" : "默认";
-}
-/**
-* Resolve a concrete stageOverride config for an independent feature route (`'native' | 'follow_walk' | 'cred:<id>' | 'cred:<id>::<model>'`).
-* Returns `null` when the feature should fall back to free device-native speech.
-*/
-function resolveFeatureStageConfig(target, stage, activeProfile, credentials = []) {
-	const clean = String(target || "native").trim();
-	if (!clean || clean === "native") return null;
-	if (clean === "follow_walk") {
-		const st = activeProfile?.[stage];
-		if (!st || !st.provider || st.provider === "native") return null;
-		return { ...st };
-	}
-	if (clean.startsWith("cred:")) {
-		const rawRest = clean.slice(5);
-		const sepIdx = rawRest.indexOf("::");
-		const cid = sepIdx >= 0 ? rawRest.slice(0, sepIdx) : rawRest;
-		const explicitModel = sepIdx >= 0 ? rawRest.slice(sepIdx + 2).trim() : "";
-		const cred = (credentials || []).find((c) => c.id === cid);
-		if (!cred || !providerSupportsStage(cred.provider, stage)) return null;
-		const matchedEntry = explicitModel ? getCredentialModels(cred).find((m) => m.kind === stage && m.model === explicitModel) || null : null;
-		if (stage === "stt") return {
-			provider: cred.provider,
-			credId: cred.id,
-			model: explicitModel || inferStageModelForCred(cred, "stt"),
-			language: "zh-CN",
-			thinkingLevel: "low",
-			fallbackChain: []
-		};
-		if (stage === "tts") {
-			const model = explicitModel || inferStageModelForCred(cred, "tts");
-			return {
-				provider: cred.provider,
-				credId: cred.id,
-				model,
-				voice: matchedEntry?.voice || inferStageVoiceForCred(cred, "", model),
-				format: "mp3",
-				speed: 1
-			};
-		}
-		return {
-			provider: cred.provider,
-			credId: cred.id,
-			model: explicitModel || inferDefaultBrainModel(cred),
-			thinkingLevel: "off",
-			maxTokens: 320
-		};
-	}
-	return null;
-}
-function isCredentialRealtimeCapable(cred) {
-	if (!cred) return false;
-	if (cred.provider === "dashscope") return true;
-	if (cred.provider === "openai_compat") {
-		if (extractHostFromUrl(cred.baseUrl).toLowerCase() === "api.openai.com") return true;
-		return Array.isArray(cred.models) && cred.models.some((m) => m && m.kind === "realtime");
-	}
-	return false;
-}
-function isCredentialStreamingStt(cred, stageCfg = null) {
-	if (!cred) return false;
-	if (cred.provider === "dashscope" || cred.provider === "deepgram") return true;
-	if (cred.provider === "volcengine_asr" || cred.provider === "volcengine_voice") {
-		const catalogStt = Array.isArray(cred.models) ? cred.models.find((m) => m && m.kind === "stt")?.model || "" : "";
-		const resId = String(stageCfg?.model || catalogStt || cred.resourceId || "").toLowerCase();
-		const url = String(cred.baseUrl || "").toLowerCase();
-		return resId.includes(".sauc") || url.includes("/sauc/");
-	}
-	if (cred.provider === "openai_compat") return extractHostFromUrl(cred.baseUrl).toLowerCase() === "api.openai.com";
-	return false;
-}
-function resolveClientStreamCapability(voiceCfg) {
-	const prefs = voiceCfg?.prefs || {};
-	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
-	const prof = voiceCfg?.activeProfile || null;
-	if (String(prefs.voiceMode || "pipeline").toLowerCase() === "realtime") {
-		const cred = prefs.realtimeCredId && creds.find((c) => c.id === prefs.realtimeCredId) || creds.find((c) => isCredentialRealtimeCapable(c)) || null;
-		if (!cred) return {
-			supported: false,
-			mode: "realtime",
-			label: "",
-			reason: "请先添加阿里云百炼或 OpenAI 官方 Key"
-		};
-		return {
-			supported: true,
-			mode: "realtime",
-			label: cred.provider === "dashscope" ? `一键全包 · ${prefs.realtimeModel || "Qwen Omni"}` : `一键全包 · ${prefs.realtimeModel || "OpenAI Realtime"}`,
-			credId: cred.id,
-			reason: ""
-		};
-	}
-	if (prefs.streamingSttEnabled === false) return {
-		supported: false,
-		mode: "pipeline",
-		label: "",
-		reason: "已关闭实时流式听写"
-	};
-	const sttCred = resolveStageCred(prof?.stt, creds);
-	if (!sttCred || !isCredentialStreamingStt(sttCred, prof?.stt)) return {
-		supported: false,
-		mode: "pipeline",
-		label: "",
-		reason: sttCred?.provider === "volcengine_asr" || sttCred?.provider === "volcengine_voice" ? "当前为火山录音版（auc），把模型 ID 切为 volc.seedasr.sauc.duration 即可开启实时流式免提" : "配置豆包流式 2.0 / 阿里云百炼 / Deepgram / OpenAI 即可开启实时流式免提"
-	};
-	return {
-		supported: true,
-		mode: "pipeline",
-		label: `实时流式 · ${sttCred.provider === "volcengine_asr" || sttCred.provider === "volcengine_voice" ? "豆包流式 2.0" : sttCred.provider === "dashscope" ? "千问实时听写" : sttCred.provider === "deepgram" ? "Deepgram 流式" : "OpenAI 实时听写"}`,
-		credId: sttCred.id,
-		reason: ""
-	};
-}
-/**
-* Full human-readable combination diagnostic used by BOTH AI Hub main screen and Settings.
-* Explicitly tells the user which slots are compatible, which slot blocks live streaming,
-* whether a slow reasoning brain model is selected, and gives a 1-click fix target.
-*/
-function diagnoseVoiceCombination(voiceCfg) {
-	const prefs = voiceCfg?.prefs || {};
-	const creds = Array.isArray(voiceCfg?.credentials) ? voiceCfg.credentials : [];
-	const prof = voiceCfg?.activeProfile || null;
-	if ((String(prefs.voiceMode || "pipeline").toLowerCase() === "realtime" ? "realtime" : "pipeline") === "realtime") {
-		const rtCred = prefs.realtimeCredId && creds.find((c) => c.id === prefs.realtimeCredId) || creds.find((c) => isCredentialRealtimeCapable(c)) || null;
-		if (!rtCred) return {
-			mode: "realtime",
-			streamReady: false,
-			level: "error",
-			headline: "当前密钥池没有支持「一键全包」的模型",
-			detail: "现有的豆包 / DeepSeek / 方舟密钥不支持一键全包通话；请添加「阿里云百炼」或「OpenAI 官方」Key，或切回「自由混搭」复用现有大脑与播报。",
-			shortBanner: "⚠️ 尚未配置支持「一键全包」的百炼或 OpenAI Key",
-			actionLabel: "去添加百炼 / OpenAI Key ›",
-			actionTarget: "add_realtime",
-			editCredId: "",
-			slots: null
-		};
-		const modelName = prefs.realtimeModel || (rtCred.provider === "dashscope" ? "qwen3.8-omni-flash-realtime" : "gpt-realtime-mini");
-		return {
-			mode: "realtime",
-			streamReady: true,
-			level: "ok",
-			headline: `一键全包实时通话已就绪（${rtCred.label} · ${modelName}）`,
-			detail: "1 把 Key 全包听+想+说，边说边出字幕、随时插嘴打断；写代码依然用你电脑上的 Agent。",
-			shortBanner: "",
-			actionLabel: "",
-			actionTarget: "",
-			editCredId: "",
-			slots: null
-		};
-	}
-	const sttCred = resolveStageCred(prof?.stt, creds);
-	const brainCred = resolveStageCred(prof?.brain, creds);
-	const ttsCred = resolveStageCred(prof?.tts, creds);
-	const brainModel = String(prof?.brain?.model || brainCred?.defaultModel || "").trim();
-	const isSlowBrain = Boolean(brainCred && /(?:reasoner|-r1\b|\bo1\b|\bo3\b|thinking)/i.test(brainModel));
-	const brainSlot = !brainCred ? {
-		ok: true,
-		slowWarning: false,
-		badge: "本机基础口令",
-		note: "仅支持基础口令；选任意大模型即可自然对话"
-	} : isSlowBrain ? {
-		ok: true,
-		slowWarning: true,
-		badge: "⚠️ 思考模型较慢",
-		note: `${brainCred.label} (${brainModel}) 可混搭，但语音回复会慢几秒，建议换 Flash / Chat`
-	} : {
-		ok: true,
-		slowWarning: false,
-		badge: "✅ 可混搭",
-		note: `${brainCred.label}${brainModel ? ` (${brainModel})` : ""} 已就绪`
-	};
-	const ttsSlot = !ttsCred ? {
-		ok: true,
-		badge: "手机自带播报",
-		note: "可正常搭配，选豆包/OpenAI 配音更自然"
-	} : {
-		ok: true,
-		badge: "✅ 可混搭",
-		note: `${ttsCred.label} 已就绪`
-	};
-	if (!sttCred) return {
-		mode: "pipeline",
-		streamReady: false,
-		level: "warn",
-		headline: "当前听写为「手机自带」，未开启云端实时流式",
-		detail: `大脑（${brainCred ? brainCred.label : "本地口令"}）和播报（${ttsCred ? ttsCred.label : "手机自带"}）都可以正常组合；把「听写」换成豆包流式 2.0、阿里云百炼或 Deepgram 即可边说边出字幕。`,
-		shortBanner: "未开启云端实时流式：听写目前是手机自带",
-		actionLabel: "去配置实时听写 ›",
-		actionTarget: "open_walk",
-		editCredId: "",
-		slots: {
-			stt: {
-				ok: false,
-				streaming: false,
-				badge: "手机自带",
-				note: "不支持云端流式连续对话"
-			},
-			brain: brainSlot,
-			tts: ttsSlot
-		}
-	};
-	if (isCredentialStreamingStt(sttCred, prof?.stt)) {
-		const earLabel = sttCred.provider === "volcengine_asr" || sttCred.provider === "volcengine_voice" ? "豆包流式 2.0" : sttCred.provider === "dashscope" ? "千问实时听写" : sttCred.provider === "deepgram" ? "Deepgram 流式" : "OpenAI 实时听写";
-		return {
-			mode: "pipeline",
-			streamReady: true,
-			level: isSlowBrain ? "warn" : "ok",
-			headline: `实时流式免提已就绪（${earLabel}）`,
-			detail: isSlowBrain ? `听写（${sttCred.label}）✅ 和播报 ✅ 已就绪，但大脑（${brainModel}）是深度思考模型，回复可能偏慢，建议换 Flash/Chat。` : `听写（${sttCred.label}）+ 大脑（${brainCred ? brainCred.label : "本地口令"}）+ 播报（${ttsCred ? ttsCred.label : "手机自带"}）组合兼容，边说边出字幕、随时插嘴打断。`,
-			shortBanner: isSlowBrain ? `大脑（${brainModel}）是思考模型，回复会偏慢` : "",
-			actionLabel: isSlowBrain ? "去换快模型 ›" : "",
-			actionTarget: isSlowBrain ? "open_walk" : "",
-			editCredId: "",
-			slots: {
-				stt: {
-					ok: true,
-					streaming: true,
-					badge: "⚡ 流式实时",
-					note: `${earLabel} 已就绪`
-				},
-				brain: brainSlot,
-				tts: ttsSlot
-			}
-		};
-	}
-	if (sttCred.provider === "volcengine_asr" || sttCred.provider === "volcengine_voice") {
-		const curRes = String(prof?.stt?.model || sttCred.resourceId || "volc.seedasr.auc");
-		return {
-			mode: "pipeline",
-			streamReady: false,
-			level: "warn",
-			headline: "当前还是旧录音模式（未开启实时流式）",
-			detail: `你的大脑（${brainCred ? brainCred.label : "本地"}）✅ 和播报（${ttsCred ? ttsCred.label : "手机"}）✅ 都可以直接组合不用换！唯独听写「${sttCred.label}」还是旧录音版（${curRes}），把它改成流式 2.0（volc.seedasr.sauc.duration）就能实时通话。`,
-			shortBanner: `听写「${sttCred.label}」仍是旧录音版（${curRes}），暂未开启实时流式`,
-			actionLabel: `把「${sttCred.label}」改流式 2.0 ›`,
-			actionTarget: "edit_stt",
-			editCredId: sttCred.id,
-			slots: {
-				stt: {
-					ok: false,
-					streaming: false,
-					badge: "⚠️ 旧录音版",
-					note: `当前为 ${curRes}，需切到 volc.seedasr.sauc.duration`
-				},
-				brain: brainSlot,
-				tts: ttsSlot
-			}
-		};
-	}
-	return {
-		mode: "pipeline",
-		streamReady: false,
-		level: "warn",
-		headline: `听写「${sttCred.label}」仅支持录音上传，不支持实时流式`,
-		detail: `大脑（${brainCred ? brainCred.label : "本地"}）✅ 和播报（${ttsCred ? ttsCred.label : "手机"}）✅ 都能继续复用；如需边说边出字幕的免提通话，请把「听写」换成豆包流式 2.0、阿里云百炼、Deepgram 或 OpenAI 官方。`,
-		shortBanner: `听写「${sttCred.label}」仅支持旧录音模式，未开启实时流式`,
-		actionLabel: "去更换流式听写 ›",
-		actionTarget: "open_walk",
-		editCredId: "",
-		slots: {
-			stt: {
-				ok: false,
-				streaming: false,
-				badge: "⚠️ 仅录音版",
-				note: "不支持实时流式协议"
-			},
-			brain: brainSlot,
-			tts: ttsSlot
-		}
-	};
-}
 // hub/web/src/components/VoiceProviderSheet.tsx
 var BackChevronSvg = () => /* @__PURE__ */ k$1("svg", {
 	width: "18",
@@ -10527,7 +8100,7 @@ function VoiceProviderSheet(props) {
 		onClick: () => setGuideOpen(false)
 	}, "明白了，去配置")))));
 }
-// hub/web/src/components/VoiceCopilotSheets.tsx
+// hub/web/src/voice/walkHelpers.ts
 var DEFAULT_CONFIG = {
 	storageMode: "memory",
 	catalog: [],
@@ -10669,7 +8242,7 @@ function summarizeHubState(state) {
 	let runningCount = 0;
 	const completedKeys = [];
 	try {
-		const rawSeen = localStorage.getItem("dsh_seen_v4");
+		const rawSeen = typeof localStorage !== "undefined" ? localStorage.getItem("dsh_seen_v4") : null;
 		if (rawSeen) {
 			const parsed = JSON.parse(rawSeen);
 			if (parsed && typeof parsed === "object") for (const [sid, ts] of Object.entries(parsed)) {
@@ -10720,9 +8293,10 @@ function summarizeHubState(state) {
 			}
 		}
 	}
+	const activeSessionId = typeof window !== "undefined" ? String(window.__dshActiveSessionId || "") : "";
 	return {
 		activeHostId: String(state?.activeHostId || hosts[0]?.hostId || ""),
-		activeSessionId: String(window.__dshActiveSessionId || ""),
+		activeSessionId,
 		approvals,
 		activeApprovalKeys,
 		runningSessionKeys,
@@ -10731,7 +8305,2465 @@ function summarizeHubState(state) {
 		completedKeys
 	};
 }
-function VoiceCopilotSheets() {
+function computeWalkStatusPresentation({ config, walkPhase, micLevel, nativeShell, wakeLocked, lastUserText, lastReplyText }) {
+	const orbScale = walkPhase === "listening" ? 1 + Math.min(.16, micLevel * .22) : 1;
+	const briefingLabel = config.prefs.proactiveBriefing === "approvals" ? "仅审批播报" : config.prefs.proactiveBriefing === "all" ? "审批与完成播报" : "手动播报";
+	const detailMode = config.prefs.briefingDetail || "detailed";
+	const prefsSummaryParts = [briefingLabel, detailMode === "verbatim" ? "原文精读" : detailMode === "concise" ? "极简一句" : "详细要点"];
+	if (config.prefs.autoListenAfterBriefing) prefsSummaryParts.push("自动开麦");
+	if (config.prefs.duckMusicMode) prefsSummaryParts.push("听歌混音");
+	const prefsSummaryText = prefsSummaryParts.slice(0, 3).join(" · ");
+	const miniBarTitle = walkPhase === "speaking" ? "边走边听 · 正在播报" : walkPhase === "listening" ? "边走边听 · 正在聆听…" : walkPhase === "thinking" || walkPhase === "transcribing" ? "边走边听 · 处理中…" : "边走边听 · 待命";
+	const miniBarPreview = walkPhase === "listening" ? lastUserText || "说完自动发送 · 点右侧方块停止" : lastReplyText || "轻点展开语音台";
+	const statusMetaParts = [];
+	if (walkPhase === "idle") {
+		statusMetaParts.push("就绪");
+		if (nativeShell) statusMetaParts.push("后台常驻");
+		if (wakeLocked) statusMetaParts.push("常亮");
+	} else if (walkPhase === "listening") statusMetaParts.push("正在聆听…");
+	else if (walkPhase === "transcribing") statusMetaParts.push("正在转写…");
+	else if (walkPhase === "thinking") statusMetaParts.push("思考中…");
+	else if (walkPhase === "speaking") statusMetaParts.push("正在播报 · 点字幕静音");
+	return {
+		orbScale,
+		detailMode,
+		prefsSummaryText,
+		miniBarTitle,
+		miniBarPreview,
+		statusSubline: statusMetaParts.join(" · "),
+		isLongReply: (lastReplyText || "").length > 96,
+		currentSpeed: Math.round((Number(config.prefs.speechRate) || 1) * 100) / 100
+	};
+}
+// hub/voice-briefing-coordinator.js
+function normalizeVoiceLang(langHint = "", sampleText = "") {
+	const text = String(sampleText || "").trim();
+	if (text) {
+		if (/[\u3400-\u9fff\uf900-\ufaff]/.test(text)) return "zh";
+		if ((text.match(/[A-Za-z]/g) || []).length >= 4 && !/^(?:ok|okay|air|mini|codex|claude|dsh)$/i.test(text)) return "en";
+	}
+	const hint = String(langHint || "").trim().toLowerCase();
+	if (hint === "en" || hint.startsWith("en-") || hint.startsWith("en_")) return "en";
+	if (hint === "zh" || hint.startsWith("zh-") || hint.startsWith("zh_")) return "zh";
+	return "zh";
+}
+var EN_ORDINAL_MAP = {
+	first: 1,
+	one: 1,
+	second: 2,
+	two: 2,
+	third: 3,
+	three: 3,
+	fourth: 4,
+	four: 4,
+	fifth: 5,
+	five: 5
+};
+var ZH_ORDINAL_MAP = {
+	一: 1,
+	二: 2,
+	两: 2,
+	三: 3,
+	四: 4,
+	五: 5
+};
+/**
+* Deterministic 0ms bilingual parser for post-busy / multi-item briefing triage replies.
+* Returns `{ kind: 'approvals_first' | 'completed_first' | 'continue_all' | 'defer' | 'pick_index', index?: number }`
+* or `null` if the user spoke an unrelated command (e.g. creating a task or checking another host).
+*/
+function parseTriageDecision(utter = "", langHint = "") {
+	const raw = String(utter || "").trim();
+	if (!raw || raw.length > 60) return null;
+	const lower = raw.toLowerCase();
+	const compactZh = raw.replace(/[，,。！!？?~～\s]+/g, "");
+	if (/(?:新建|创建|发给|告诉它|帮我查|查看|修改|删除|重命名|切换模型|放行|批准|同意|允许|拒绝|驳回|确认码)/i.test(compactZh) || /\b(?:create\s+(?:a\s+)?(?:new\s+)?task|new\s+task|start\s+(?:a\s+)?task|tell\s+it|approve|reject|deny|delete|rename|switch\s+model|what(?:'s| is)\s+running)\b/i.test(lower)) return null;
+	if (/^(?:稍后|稍后再说|稍后再播|等会|等会儿|等一下|一会再说|一会儿再说|待会|待会儿|先别|先别播|先别念|先不用|不用了|先不听|不听|不听了|先放着|先收着|我还在忙|还在忙|忙着呢|现在不方便|不方便|先暂停|暂停|算了|不要)[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:later|maybe later|not now|hold on|wait|wait a bit|i(?:'m| am)?\s*(?:still\s+)?busy|busy|pause|skip for now|defer|no|nope|not yet|remind me later)[.!?\s]*$/i.test(lower)) return { kind: "defer" };
+	if (/^(?:先听|先说|先播|先看|先处理|先念|听|说|播)?(?:待)?审批(?:优先|吧|好了|先)?[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:approvals?\s*first|start\s+with\s+approvals?|hear\s+approvals?|do\s+approvals?|pending\s+approvals?|approvals?\s*please|approvals?)[.!?\s]*$/i.test(lower)) return { kind: "approvals_first" };
+	if (/^(?:先听|先说|先播|先看|先念|听|说|播)?(?:任务)?(?:结论|结果|完成|已完成|总结|摘要)(?:优先|吧|好了|先)?[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:(?:results?|conclusions?|completed|summaries?)\s*first|start\s+with\s+(?:results?|conclusions?|completed)|hear\s+(?:results?|conclusions?)|(?:results?|conclusions?|completed)\s*please|results?|conclusions?)[.!?\s]*$/i.test(lower)) return { kind: "completed_first" };
+	const zhPick = /^(?:先听|听|播|说|看)?(?:第)?([1-5一二两三四五])(?:条|个|号|项)[吧啊呀啦呢哦]*$/.exec(compactZh);
+	if (zhPick) {
+		const idx = /^\d$/.test(zhPick[1]) ? Number(zhPick[1]) : ZH_ORDINAL_MAP[zhPick[1]] || 0;
+		if (idx >= 1 && idx <= 5) return {
+			kind: "pick_index",
+			index: idx
+		};
+	}
+	const enPick = /^(?:play\s+|hear\s+|read\s+|start\s+with\s+)?(?:number\s+|item\s+|#)?([1-5]|first|second|third|fourth|fifth)(?:\s+one)?[.!?\s]*$/i.exec(lower);
+	if (enPick) {
+		const token = enPick[1].toLowerCase();
+		const idx = /^\d$/.test(token) ? Number(token) : EN_ORDINAL_MAP[token] || 0;
+		if (idx >= 1 && idx <= 5) return {
+			kind: "pick_index",
+			index: idx
+		};
+	}
+	if (/^(?:嗯|哦)?(?:继续|继续吧|继续播|继续播报|继续念|接着播|接着念|开始|开始吧|开始播|可以|可以继续|可以听|方便|方便了|有空了|不忙了|我不忙了|忙完了|没事了|行|好的|好|说吧|念吧|播吧|全部|全部继续|全部播报|都听|都播|一起听|按顺序|按顺序播)[吧啊呀啦呢哦]*$/.test(compactZh) || /^(?:yes|yeah|yep|sure|ok|okay|continue|go\s+ahead|go\s+on|resume|play\s+all|read\s+all|all\s+of\s+them|all|start|ready|i(?:'m| am)\s+(?:free|ready|done)|free\s+now)[.!?\s]*$/i.test(lower)) return { kind: "continue_all" };
+	return null;
+}
+/**
+* Format a crisp, natural 1-2 sentence secretary check-in prompt in Chinese or English.
+*/
+function formatTriagePrompt({ approvalCount = 0, completedCount = 0, hasInterrupted = false, afterCategoryDone = "", lang = "zh" } = {}) {
+	const isEn = normalizeVoiceLang(lang) === "en";
+	const a = Math.max(0, Number(approvalCount) || 0);
+	const c = Math.max(0, Number(completedCount) || 0);
+	if (a + c === 0) return "";
+	if (afterCategoryDone === "approval" && c > 0) {
+		if (isEn) return `Approvals are all done. You still have ${c} completed result${c > 1 ? "s" : ""} — want to hear ${c > 1 ? "them" : "it"} now, or later?`;
+		return `待审批都处理完了，还有 ${c} 条任务新结论，现在听还是稍后？`;
+	}
+	if (afterCategoryDone === "completed" && a > 0) {
+		if (isEn) return `Results are all done. You still have ${a} pending approval${a > 1 ? "s" : ""} — ready to review ${a > 1 ? "them" : "it"} now, or later?`;
+		return `新结论都播完了，还有 ${a} 条待审批，现在处理还是稍后？`;
+	}
+	if (a > 0 && c > 0) {
+		if (isEn) return `Are you free now? ${hasInterrupted ? "The interrupted item is still waiting. " : ""}You have ${a} pending approval${a > 1 ? "s" : ""} and ${c} completed result${c > 1 ? "s" : ""}. Want approvals first, results first, or later?`;
+		return `现在方便听播报吗？${hasInterrupted ? "刚才没说完那条还在，目前共攒了" : "刚攒了"} ${a} 条待审批、${c} 条新结论。先听审批、先听结论，还是稍后再说？`;
+	}
+	if (a > 0) {
+		if (isEn) {
+			if (a === 1 && hasInterrupted) return "Are you free now? Your interrupted approval is still pending. Continue now, or later?";
+			return `Are you free now? You have ${a} pending approval${a > 1 ? "s" : ""}. Should I continue now or wait until later?`;
+		}
+		if (a === 1 && hasInterrupted) return "现在有空了吗？刚才那条待审批还没决定，现在继续听还是稍后？";
+		return `现在方便听吗？目前有 ${a} 条待审批，现在继续播报还是稍后？`;
+	}
+	if (isEn) {
+		if (c === 1 && hasInterrupted) return "Are you free now? Your interrupted task summary is still waiting. Continue now, or later?";
+		return `Are you free now? You have ${c} completed task result${c > 1 ? "s" : ""}. Should I read ${c > 1 ? "them" : "it"} now or later?`;
+	}
+	if (c === 1 && hasInterrupted) return "现在有空了吗？刚才那条任务结论还没说完，现在继续听还是稍后？";
+	return `现在方便听吗？有 ${c} 条任务出了新结论，现在播报还是稍后？`;
+}
+function approvalIdentityKey(item) {
+	if (!item || item.kind !== "approval") return "";
+	const host = String(item.hostId || "").trim();
+	const code = String(item.code || "").trim().toUpperCase();
+	return host && code ? `${host}:${code}` : String(item.key || "");
+}
+function completedAgentKey(item) {
+	if (!item || item.kind !== "completed") return "";
+	const host = String(item.hostId || "").trim();
+	const agent = String(item.agentId || "").trim();
+	return host && agent ? `${host}:${agent}` : "";
+}
+var VoiceBriefingCoordinator = class {
+	constructor({ maxInbox = 20, now = () => Date.now() } = {}) {
+		this.maxInbox = Math.max(4, Number(maxInbox) || 20);
+		this.now = now;
+		this.mode = "idle";
+		this.inbox = [];
+		this.activeItem = null;
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.hadBusyInterruption = false;
+		this.triageSignature = "";
+		this.lastTriagePrompt = "";
+		this.lastTriageAskedAt = 0;
+	}
+	clear() {
+		this.mode = "idle";
+		this.inbox = [];
+		this.activeItem = null;
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.hadBusyInterruption = false;
+		this.triageSignature = "";
+		this.lastTriagePrompt = "";
+		this.lastTriageAskedAt = 0;
+	}
+	_normalizeItem(raw = {}) {
+		const kind = raw.kind === "completed" ? "completed" : "approval";
+		const hostId = String(raw.hostId || "").trim();
+		const code = String(raw.code || "").trim().toUpperCase();
+		const agentId = String(raw.agentId || "").trim();
+		const key = String(raw.key || (kind === "approval" ? `${hostId}:${code}` : `${hostId}:${agentId}:${raw.conclusionAt || this.now()}`)).trim();
+		return {
+			id: String(raw.id || `qi_${this.now()}_${Math.random().toString(36).slice(2, 6)}`),
+			kind,
+			key,
+			hostId,
+			hostName: String(raw.hostName || hostId || "").trim(),
+			code,
+			agentId,
+			title: String(raw.title || code || "").trim(),
+			conclusionAt: Number(raw.conclusionAt) || 0,
+			interrupted: Boolean(raw.interrupted),
+			createdAt: Number(raw.createdAt) || this.now(),
+			...raw.spokenText ? { spokenText: String(raw.spokenText) } : {},
+			...Array.isArray(raw.spokenChunks) ? { spokenChunks: raw.spokenChunks } : {}
+		};
+	}
+	_trimInbox() {
+		while (this.inbox.length > this.maxInbox) {
+			const dropIdx = this.inbox.findIndex((it) => it.kind === "completed" && !it.interrupted);
+			if (dropIdx >= 0) this.inbox.splice(dropIdx, 1);
+			else this.inbox.shift();
+		}
+	}
+	enqueue(rawItem, { isUserBusy = false } = {}) {
+		const item = this._normalizeItem(rawItem);
+		if (!item.key) return {
+			added: false,
+			item: null
+		};
+		if (this.activeItem) {
+			if (this.activeItem.key === item.key) return {
+				added: false,
+				item: this.activeItem
+			};
+			if (item.kind === "approval" && approvalIdentityKey(this.activeItem) === approvalIdentityKey(item)) return {
+				added: false,
+				item: this.activeItem
+			};
+		}
+		const existingIdx = this.inbox.findIndex((it) => {
+			if (it.key === item.key) return true;
+			if (item.kind === "approval" && it.kind === "approval") return approvalIdentityKey(it) === approvalIdentityKey(item);
+			if (item.kind === "completed" && it.kind === "completed") {
+				const ak = completedAgentKey(item);
+				return Boolean(ak && completedAgentKey(it) === ak);
+			}
+			return false;
+		});
+		if (existingIdx >= 0) {
+			const prev = this.inbox[existingIdx];
+			if (item.kind === "completed" && item.key !== prev.key) {
+				this.inbox[existingIdx] = {
+					...prev,
+					key: item.key,
+					title: item.title || prev.title,
+					conclusionAt: item.conclusionAt || prev.conclusionAt,
+					createdAt: item.createdAt,
+					spokenText: void 0,
+					spokenChunks: void 0
+				};
+				return {
+					added: true,
+					updated: true,
+					item: this.inbox[existingIdx]
+				};
+			}
+			return {
+				added: false,
+				item: prev
+			};
+		}
+		if (item.kind === "approval") {
+			const firstCompleted = this.inbox.findIndex((it) => it.kind !== "approval");
+			if (firstCompleted >= 0) this.inbox.splice(firstCompleted, 0, item);
+			else this.inbox.push(item);
+		} else this.inbox.push(item);
+		this._trimInbox();
+		if (isUserBusy) {
+			this.hadBusyInterruption = true;
+			if (this.mode === "idle" || this.mode === "awaiting_triage") {
+				this.mode = "busy_deferred";
+				this.triageSignature = "";
+			}
+		}
+		return {
+			added: true,
+			item
+		};
+	}
+	markUserBusy() {
+		this.hadBusyInterruption = true;
+		this.drainApproved = false;
+		if (this.mode === "awaiting_triage") {
+			this.mode = "busy_deferred";
+			this.triageSignature = "";
+		}
+	}
+	markSpeaking(item) {
+		this.activeItem = item || null;
+		this.mode = "speaking";
+	}
+	finishSpeaking(itemId = "") {
+		if (!itemId || !this.activeItem || this.activeItem.id === itemId) this.activeItem = null;
+		if (this.mode === "speaking") this.mode = "idle";
+	}
+	/**
+	* Called when a briefing is interrupted mid-playback without the user resolving it
+	* (e.g. user barges in to create a task, ask a question, or tap Stop).
+	* Preserves the interrupted item at the front of the inbox so nothing is ever lost.
+	*/
+	markInterruptedUnresolved(rawItem = null, { byStopOnly = false } = {}) {
+		const item = rawItem || this.activeItem;
+		this.activeItem = null;
+		if (item) {
+			const normalized = this._normalizeItem({
+				...item,
+				interrupted: true
+			});
+			const dupIdx = this.inbox.findIndex((it) => it.key === normalized.key || normalized.kind === "approval" && approvalIdentityKey(it) === approvalIdentityKey(normalized) || normalized.kind === "completed" && completedAgentKey(normalized) && completedAgentKey(it) === completedAgentKey(normalized));
+			if (dupIdx >= 0) this.inbox.splice(dupIdx, 1);
+			this.inbox.unshift(normalized);
+			this._trimInbox();
+		}
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.triageSignature = "";
+		if (byStopOnly) this.mode = "paused";
+		else {
+			this.hadBusyInterruption = true;
+			this.mode = "busy_deferred";
+		}
+	}
+	/**
+	* Real-time self-cleaning: purges approvals that were manually resolved on phone/PC
+	* and completed conclusions that were manually opened/read or resumed running.
+	*/
+	reconcile({ activeApprovalKeys = null, handledApprovalKeys = null, readSessionIds = null, readSessionTimestamps = null, runningSessionKeys = null } = {}) {
+		const isStale = (it) => {
+			if (!it) return true;
+			if (it.kind === "approval") {
+				const ak = approvalIdentityKey(it);
+				if (handledApprovalKeys && ak && handledApprovalKeys.has(ak)) return true;
+				if (activeApprovalKeys && ak && !activeApprovalKeys.has(ak)) return true;
+				return false;
+			}
+			if (it.kind === "completed") {
+				const agentKey = completedAgentKey(it);
+				if (runningSessionKeys && agentKey && runningSessionKeys.has(agentKey)) return true;
+				if (readSessionIds) {
+					if (it.agentId && readSessionIds.has(it.agentId)) return true;
+					if (agentKey && readSessionIds.has(agentKey)) return true;
+				}
+				if (readSessionTimestamps && it.agentId) {
+					const readTs = readSessionTimestamps instanceof Map ? Number(readSessionTimestamps.get(it.agentId) || 0) : Number(readSessionTimestamps[it.agentId] || 0);
+					const itemTs = Number(it.conclusionAt) > 0 ? Number(it.conclusionAt) : Number(it.createdAt || 0);
+					if (readTs > 0 && itemTs > 0 && readTs >= itemTs) return true;
+				}
+			}
+			return false;
+		};
+		const removed = [];
+		const kept = [];
+		for (const it of this.inbox) if (isStale(it)) removed.push(it);
+		else kept.push(it);
+		this.inbox = kept;
+		const activeItemStale = Boolean(this.activeItem && isStale(this.activeItem));
+		if (this.inbox.length === 0) {
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (this.mode === "awaiting_triage" || this.mode === "busy_deferred") this.mode = "idle";
+		} else if (removed.length > 0 && this.mode === "awaiting_triage") this.triageSignature = "";
+		return {
+			removed,
+			remainingCount: this.inbox.length,
+			activeItemStale
+		};
+	}
+	_getCounts() {
+		let approvals = 0;
+		let completed = 0;
+		let hasInterrupted = false;
+		for (const it of this.inbox) {
+			if (it.kind === "approval") approvals += 1;
+			else completed += 1;
+			if (it.interrupted) hasInterrupted = true;
+		}
+		return {
+			approvals,
+			completed,
+			total: this.inbox.length,
+			hasInterrupted
+		};
+	}
+	/**
+	* Decide the next safe action right now:
+	* - `{ action: 'wait', reason }` if busy, speaking, paused, or already awaiting triage
+	* - `{ action: 'idle' }` if inbox is empty
+	* - `{ action: 'speak_item', item }` if smooth single idle arrival OR draining user-approved queue
+	* - `{ action: 'ask_triage', spokenReply, counts, afterCategoryDone }` if user just returned from
+	*   busy/interruption, OR >= 2 items accumulated, OR chosen category finished with other items left.
+	*/
+	decideNextAction({ isUserBusy = false, lang = "zh" } = {}) {
+		if (isUserBusy) {
+			if (this.inbox.length > 0) this.hadBusyInterruption = true;
+			return {
+				action: "wait",
+				reason: "user_busy"
+			};
+		}
+		if (this.mode === "speaking") return {
+			action: "wait",
+			reason: "speaking"
+		};
+		if (this.mode === "paused") return {
+			action: "wait",
+			reason: "paused"
+		};
+		if (this.inbox.length === 0) {
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (this.mode !== "idle") this.mode = "idle";
+			return { action: "idle" };
+		}
+		if (this.mode === "awaiting_triage") return {
+			action: "wait",
+			reason: "awaiting_triage"
+		};
+		const counts = this._getCounts();
+		if (this.drainCategoryOnly) {
+			const nextIdx = this.inbox.findIndex((it) => it.kind === this.drainCategoryOnly);
+			if (nextIdx >= 0) {
+				const [item] = this.inbox.splice(nextIdx, 1);
+				this.markSpeaking(item);
+				return {
+					action: "speak_item",
+					item
+				};
+			}
+			const finishedCategory = this.drainCategoryOnly;
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.mode = "awaiting_triage";
+			const spokenReply = formatTriagePrompt({
+				approvalCount: counts.approvals,
+				completedCount: counts.completed,
+				hasInterrupted: counts.hasInterrupted,
+				afterCategoryDone: finishedCategory,
+				lang
+			});
+			this.lastTriagePrompt = spokenReply;
+			this.lastTriageAskedAt = this.now();
+			this.triageSignature = `${finishedCategory}:${counts.approvals}:${counts.completed}`;
+			return {
+				action: "ask_triage",
+				spokenReply,
+				counts,
+				afterCategoryDone: finishedCategory
+			};
+		}
+		if (this.drainApproved && !this.hadBusyInterruption && this.mode === "idle") {
+			const item = this.inbox.shift();
+			this.markSpeaking(item);
+			return {
+				action: "speak_item",
+				item
+			};
+		}
+		if (this.inbox.length === 1 && !this.hadBusyInterruption && !counts.hasInterrupted && this.mode === "idle") {
+			const item = this.inbox.shift();
+			this.markSpeaking(item);
+			return {
+				action: "speak_item",
+				item
+			};
+		}
+		this.mode = "awaiting_triage";
+		const spokenReply = formatTriagePrompt({
+			approvalCount: counts.approvals,
+			completedCount: counts.completed,
+			hasInterrupted: counts.hasInterrupted,
+			afterCategoryDone: "",
+			lang
+		});
+		this.lastTriagePrompt = spokenReply;
+		this.lastTriageAskedAt = this.now();
+		this.triageSignature = `main:${counts.approvals}:${counts.completed}:${counts.hasInterrupted ? 1 : 0}`;
+		return {
+			action: "ask_triage",
+			spokenReply,
+			counts,
+			afterCategoryDone: ""
+		};
+	}
+	/**
+	* Apply a user triage choice (either parsed object or raw spoken text).
+	* Returns `{ handled: false }` if the text is NOT a triage reply (so caller runs normal Brain turn).
+	*/
+	applyTriageDecision(decisionOrText, { lang = "zh" } = {}) {
+		const decision = typeof decisionOrText === "string" ? parseTriageDecision(decisionOrText, lang) : decisionOrText;
+		if (!decision || !decision.kind) return { handled: false };
+		const isEn = normalizeVoiceLang(lang, typeof decisionOrText === "string" ? decisionOrText : "") === "en";
+		const counts = this._getCounts();
+		if (decision.kind === "defer") {
+			this.mode = "paused";
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			return {
+				handled: true,
+				decisionKind: "defer",
+				spokenReply: isEn ? counts.total > 0 ? `Got it. I'll hold ${counts.total === 1 ? "this update" : `these ${counts.total} updates`} until you're ready.` : "Got it. Briefings are paused." : counts.total > 0 ? `好的，这 ${counts.total} 条先替你收着，有空时叫我继续播报就行。` : "好的，已暂停播报。",
+				nextItem: null
+			};
+		}
+		if (this.inbox.length === 0) {
+			this.mode = "idle";
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.hadBusyInterruption = false;
+			return {
+				handled: true,
+				decisionKind: decision.kind,
+				spokenReply: isEn ? "Everything in the queue has already been handled." : "队列里的条目已经都处理完了。",
+				nextItem: null
+			};
+		}
+		if (decision.kind === "pick_index") {
+			const idx = Math.max(0, Math.min(this.inbox.length - 1, (Number(decision.index) || 1) - 1));
+			const [picked] = this.inbox.splice(idx, 1);
+			this.hadBusyInterruption = false;
+			this.drainApproved = false;
+			this.drainCategoryOnly = "";
+			this.triageSignature = "";
+			this.markSpeaking(picked);
+			return {
+				handled: true,
+				decisionKind: "pick_index",
+				nextItem: picked
+			};
+		}
+		if (decision.kind === "approvals_first") {
+			const approvals = this.inbox.filter((it) => it.kind === "approval");
+			const completed = this.inbox.filter((it) => it.kind !== "approval");
+			this.inbox = [...approvals, ...completed];
+			this.drainApproved = true;
+			this.drainCategoryOnly = approvals.length > 0 && completed.length > 0 ? "approval" : "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (approvals.length === 0) {
+				const nextItem = this.inbox.shift();
+				this.markSpeaking(nextItem);
+				return {
+					handled: true,
+					decisionKind: "approvals_first",
+					spokenPrefix: isEn ? "There are no pending approvals left. Reading results next." : "现在没有待审批了，我先播新结论。",
+					nextItem
+				};
+			}
+			const nextItem = this.inbox.shift();
+			this.markSpeaking(nextItem);
+			return {
+				handled: true,
+				decisionKind: "approvals_first",
+				nextItem
+			};
+		}
+		if (decision.kind === "completed_first") {
+			const completed = this.inbox.filter((it) => it.kind === "completed");
+			const approvals = this.inbox.filter((it) => it.kind !== "completed");
+			this.inbox = [...completed, ...approvals];
+			this.drainApproved = true;
+			this.drainCategoryOnly = completed.length > 0 && approvals.length > 0 ? "completed" : "";
+			this.hadBusyInterruption = false;
+			this.triageSignature = "";
+			if (completed.length === 0) {
+				const nextItem = this.inbox.shift();
+				this.markSpeaking(nextItem);
+				return {
+					handled: true,
+					decisionKind: "completed_first",
+					spokenPrefix: isEn ? "There are no completed results waiting. Starting approvals." : "现在没有待播的新结论了，我先播待审批。",
+					nextItem
+				};
+			}
+			const nextItem = this.inbox.shift();
+			this.markSpeaking(nextItem);
+			return {
+				handled: true,
+				decisionKind: "completed_first",
+				nextItem
+			};
+		}
+		const approvals = this.inbox.filter((it) => it.kind === "approval");
+		const completed = this.inbox.filter((it) => it.kind !== "approval");
+		this.inbox = [...approvals, ...completed];
+		this.drainApproved = true;
+		this.drainCategoryOnly = "";
+		this.hadBusyInterruption = false;
+		this.triageSignature = "";
+		const nextItem = this.inbox.shift();
+		this.markSpeaking(nextItem);
+		return {
+			handled: true,
+			decisionKind: "continue_all",
+			nextItem
+		};
+	}
+	pause() {
+		this.mode = "paused";
+		this.drainApproved = false;
+		this.drainCategoryOnly = "";
+		this.triageSignature = "";
+	}
+	resume({ lang = "zh" } = {}) {
+		if (this.mode === "paused") this.mode = "idle";
+		this.hadBusyInterruption = false;
+		if (this.inbox.length === 0) {
+			this.drainApproved = false;
+			return { action: "idle" };
+		}
+		const counts = this._getCounts();
+		if (counts.approvals > 0 && counts.completed > 0) {
+			this.drainApproved = false;
+			this.mode = "awaiting_triage";
+			const spokenReply = formatTriagePrompt({
+				approvalCount: counts.approvals,
+				completedCount: counts.completed,
+				hasInterrupted: counts.hasInterrupted,
+				lang
+			});
+			this.lastTriagePrompt = spokenReply;
+			this.lastTriageAskedAt = this.now();
+			return {
+				action: "ask_triage",
+				spokenReply,
+				counts
+			};
+		}
+		this.drainApproved = true;
+		const item = this.inbox.shift();
+		this.markSpeaking(item);
+		return {
+			action: "speak_item",
+			item
+		};
+	}
+	getSnapshot() {
+		const counts = this._getCounts();
+		return {
+			mode: this.mode,
+			activeItem: this.activeItem ? { ...this.activeItem } : null,
+			inbox: this.inbox.map((it) => ({ ...it })),
+			approvalCount: counts.approvals,
+			completedCount: counts.completed,
+			totalCount: counts.total,
+			hasInterrupted: counts.hasInterrupted,
+			awaitingTriage: this.mode === "awaiting_triage",
+			paused: this.mode === "paused",
+			lastTriagePrompt: this.lastTriagePrompt
+		};
+	}
+};
+// hub/voice-bargein-gate.js
+var PURE_VOCAL_FILLER_RE = /^(?:嗯+|啊+|哦+|喔+|噢+|呃+|额+|唉+|哎+|诶+|欸+|哈+|呵+|嘿+|喂+|唔+|啧+|咳+|呀+|嘛+|吧+|嗯哼|嗯嗯|啊啊|哦哦|哈哈|呵呵|那个|就是|什么|对对|是吗|uh+|um+|ah+|oh+|hmm+|huh+|mhm+)$/i;
+var CASUAL_NON_APPROVAL_FILLER_RE = /^(?:好吧|行吧|yeah|ok|okay)$/i;
+var SEMANTIC_APPROVAL_DECISION_RE = /^(?:嗯)?(?:可以[呀啊吧的啦]?|行[呀啊吧啦]?|好的|好吧|好[呀啊啦]|没问题|没啥问题|执行吧|跑吧|让它跑吧?|过吧?|准了?|ok|okay|yes|yep|yeah|sure|goahead|soundsgood|doit|allowit|不行|不要|算了|先别|别跑|别执行|不让|不准|no|nope|dont|nevermind)$/i;
+var EXPLICIT_COMMAND_RE = /(放行|批准|同意|允许|通过|拒绝|驳回|不同意|别执行|不要执行|取消|跳过|停止|停一下|停下来|别说了|闭嘴|暂停|先不聊了|不聊了|挂断|结束对话|停止监听|暂停监听|退下|待命|下一条|下一个|上一条|上一个|重说|再说一遍|重播|重听|加速|快一点|快点|提速|减速|慢一点|慢点|放慢|倍速|原速|继续|新建|确认码|选第|第[一二三四1234]|一号|二号|三号|四号|帮我|查看|汇报|进度|待审批|修改|改成|不要|先听审批|审批优先|先听结论|结论优先|稍后|\b(?:approve|allow|deny|reject|confirm|stop|skip|cancel|next|prev|previous|pause|resume|continue|repeat|replay|faster|slower|speed\s*up|slow\s*down|normal\s*speed|later|not\s+now|approvals?\s*first|results?\s*first|conclusions?\s*first|new\s+task|create\s+(?:a\s+)?(?:new\s+)?task|status|option\s*\d|number\s*\d|hang\s*up)\b|\d{3})/i;
+var STOP_ONLY_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|知道了|stop|skip|pause|shutup|bequiet|holdon|wait)$/i;
+var STREAM_INTERRUPT_CUE_RE = /^(?:停|停下|停止|停一下|停下来|等等|等一下|等会|等会儿|打断|打断一下|别说了|闭嘴|先停|暂停|跳过|下一条|不用说了|好了|够了|行了|换一个|不对|不是|取消|不用了|稍后|stop|wait|holdon|cancel|skip|pause|shutup|bequiet|notnow|later|nevermind|excuseme)/i;
+var STREAM_PURE_STOP_RE = /^(?:停|停下|停止|停一下|停下来|别说了|闭嘴|先停|暂停|跳过|不用说了|好了|够了|行了|不用了|打断|打断一下|stop|skip|pause|shutup|bequiet)$/i;
+var SHORT_COMMAND_ECHO_EXEMPT_RE = /^(?:(?:[一二三四1234]号)?(?:放行|批准|同意|允许|通过|拒绝|驳回|不同意|取消|继续|稍后)|(?:放行|批准|拒绝|驳回)[一二三四1234]号|先听审批|审批优先|先听结论|结论优先|先听结果|结果优先|继续播报|(?:approve|allow|deny|reject|cancel|confirm|continue|resume|later|notnow|repeat|replay|faster|slower|approvals?first|results?first|conclusions?first|approvals?|results?|conclusions?)(?:number)?[1-4]?)$/i;
+var STREAM_ECHO_EXEMPT_CMD_RE = SHORT_COMMAND_ECHO_EXEMPT_RE;
+function normalizeForEchoCompare(raw = "") {
+	return String(raw || "").toLowerCase().replace(/[\s`*_#>\-—~·.,，。！？!?：:;；、"'“”‘’()（）[\]【】]/g, "");
+}
+function computeBigramOverlap(candidateNorm, spokenNorm) {
+	if (!candidateNorm || !spokenNorm) return 0;
+	if (candidateNorm.length < 2) return spokenNorm.includes(candidateNorm) ? 1 : 0;
+	const spokenBigrams = /* @__PURE__ */ new Set();
+	for (let i = 0; i < spokenNorm.length - 1; i += 1) spokenBigrams.add(spokenNorm.slice(i, i + 2));
+	let hits = 0;
+	const total = candidateNorm.length - 1;
+	for (let i = 0; i < total; i += 1) if (spokenBigrams.has(candidateNorm.slice(i, i + 2))) hits += 1;
+	return total > 0 ? hits / total : 0;
+}
+/**
+* Evaluate whether an STT transcript captured DURING Walk Mode TTS playback
+* represents a genuine, intentional user interruption rather than noise, backchannel, or TTS echo.
+*
+* Returns `{ accept: boolean, reason: string, stopOnly?: boolean, cleaned: string }`.
+*/
+function evaluateBargeInUtterance(transcript = "", currentlySpokenText = "", opts = {}) {
+	const cleaned = String(transcript || "").trim();
+	const norm = normalizeForEchoCompare(cleaned);
+	const hasPendingApproval = Boolean(opts?.hasPendingApproval);
+	if (!norm) return {
+		accept: false,
+		reason: "empty",
+		cleaned: ""
+	};
+	if (PURE_VOCAL_FILLER_RE.test(norm)) return {
+		accept: false,
+		reason: "filler",
+		cleaned
+	};
+	if (hasPendingApproval && !/[吗呢？?]$/.test(cleaned) && SEMANTIC_APPROVAL_DECISION_RE.test(norm)) return {
+		accept: true,
+		reason: "semantic_approval_decision",
+		stopOnly: false,
+		cleaned
+	};
+	if (CASUAL_NON_APPROVAL_FILLER_RE.test(norm)) return {
+		accept: false,
+		reason: "filler",
+		cleaned
+	};
+	if (STOP_ONLY_RE.test(norm)) return {
+		accept: true,
+		reason: "stop_command",
+		stopOnly: true,
+		cleaned
+	};
+	const isExplicitCommand = EXPLICIT_COMMAND_RE.test(cleaned);
+	const spokenNorm = normalizeForEchoCompare(currentlySpokenText);
+	const isEchoExemptCmd = SHORT_COMMAND_ECHO_EXEMPT_RE.test(norm) || isExplicitCommand && norm.length <= 5;
+	if (spokenNorm && norm.length >= 4 && !isEchoExemptCmd) {
+		if (spokenNorm.includes(norm)) return {
+			accept: false,
+			reason: "tts_echo_substring",
+			cleaned
+		};
+		if (computeBigramOverlap(norm, spokenNorm) >= .62) return {
+			accept: false,
+			reason: "tts_echo_overlap",
+			cleaned
+		};
+	}
+	if (isExplicitCommand) return {
+		accept: true,
+		reason: "explicit_command",
+		stopOnly: false,
+		cleaned
+	};
+	if (norm.length >= 4) return {
+		accept: true,
+		reason: "substantive_speech",
+		stopOnly: false,
+		cleaned
+	};
+	return {
+		accept: false,
+		reason: "too_short_non_command",
+		cleaned
+	};
+}
+/**
+* Low-latency streaming barge-in evaluator shared by client (`streamAudio.ts`) and server
+* (`voice-stream-gateway.js`) during full-duplex live streaming (Route B / Route A).
+*
+* Balances two goals:
+* 1. Instant cut-off (<300ms) when user genuinely speaks or says an interrupt cue ("停", "等一下", "不对", "帮我...")
+* 2. Echo-bleed immunity when using phone speaker (rejects partials/finals that match the AI's currently spoken reply).
+*
+* Returns `{ interrupt: boolean, isEcho: boolean, stopOnly: boolean, reason: string, cleaned: string }`.
+*/
+function evaluateStreamingBargeIn(transcript = "", currentlySpokenText = "", opts = {}) {
+	const cleaned = String(transcript || "").trim();
+	const norm = normalizeForEchoCompare(cleaned);
+	const isFinal = Boolean(opts?.isFinal);
+	const hasPendingApproval = Boolean(opts?.hasPendingApproval);
+	if (!norm) return {
+		interrupt: false,
+		isEcho: false,
+		stopOnly: false,
+		reason: "empty",
+		cleaned: ""
+	};
+	if (PURE_VOCAL_FILLER_RE.test(norm)) return {
+		interrupt: false,
+		isEcho: false,
+		stopOnly: false,
+		reason: "filler",
+		cleaned
+	};
+	if (STREAM_PURE_STOP_RE.test(norm)) return {
+		interrupt: true,
+		isEcho: false,
+		stopOnly: true,
+		reason: "stream_stop_cue",
+		cleaned
+	};
+	if (STREAM_INTERRUPT_CUE_RE.test(norm)) return {
+		interrupt: true,
+		isEcho: false,
+		stopOnly: false,
+		reason: "stream_interrupt_cue",
+		cleaned
+	};
+	if (hasPendingApproval && !/[吗呢？?]$/.test(cleaned) && SEMANTIC_APPROVAL_DECISION_RE.test(norm)) return {
+		interrupt: true,
+		isEcho: false,
+		stopOnly: false,
+		reason: "semantic_approval_decision",
+		cleaned
+	};
+	const isExplicitCommand = EXPLICIT_COMMAND_RE.test(cleaned);
+	const spokenNorm = normalizeForEchoCompare(currentlySpokenText);
+	if (spokenNorm && !STREAM_ECHO_EXEMPT_CMD_RE.test(norm)) {
+		if (norm.length >= 2 && spokenNorm.includes(norm)) return {
+			interrupt: false,
+			isEcho: true,
+			stopOnly: false,
+			reason: "tts_echo_substring",
+			cleaned
+		};
+		if (norm.length >= 4 && computeBigramOverlap(norm, spokenNorm) >= .6) return {
+			interrupt: false,
+			isEcho: true,
+			stopOnly: false,
+			reason: "tts_echo_overlap",
+			cleaned
+		};
+	}
+	if (isExplicitCommand) return {
+		interrupt: true,
+		isEcho: false,
+		stopOnly: false,
+		reason: "explicit_command",
+		cleaned
+	};
+	if (!isFinal && CASUAL_NON_APPROVAL_FILLER_RE.test(norm)) return {
+		interrupt: false,
+		isEcho: false,
+		stopOnly: false,
+		reason: "filler",
+		cleaned
+	};
+	if (/[\u3400-\u9fff\uf900-\ufaff]/.test(norm) && norm.length >= 2 || norm.length >= 4) return {
+		interrupt: true,
+		isEcho: false,
+		stopOnly: false,
+		reason: "stream_user_speech",
+		cleaned
+	};
+	return {
+		interrupt: false,
+		isEcho: false,
+		stopOnly: false,
+		reason: "too_short",
+		cleaned
+	};
+}
+// hub/web/src/voice/streamAudio.ts
+var PCM16_WORKLET_CODE = `
+class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.pending = [];
+    this.cursor = 0;
+    this.output = [];
+    this.ratio = sampleRate / 16000;
+    this.notifiedReady = false;
+  }
+
+  process(inputs) {
+    const channel = inputs[0]?.[0];
+    if (!channel || channel.length === 0) return true;
+    if (!this.notifiedReady) {
+      this.notifiedReady = true;
+      this.port.postMessage({ micReady: true });
+    }
+    for (let i = 0; i < channel.length; i += 1) {
+      this.pending.push(channel[i]);
+    }
+    while (this.cursor + this.ratio <= this.pending.length) {
+      let value;
+      if (this.ratio >= 1) {
+        const start = Math.floor(this.cursor);
+        const end = Math.max(start + 1, Math.floor(this.cursor + this.ratio));
+        let sum = 0;
+        for (let i = start; i < end; i += 1) sum += this.pending[i];
+        value = sum / (end - start);
+      } else {
+        const start = Math.floor(this.cursor);
+        const frac = this.cursor - start;
+        const next = Math.min(start + 1, this.pending.length - 1);
+        value = this.pending[start] * (1 - frac) + this.pending[next] * frac;
+      }
+      this.output.push(Math.max(-1, Math.min(1, value)));
+      this.cursor += this.ratio;
+
+      // 1600 samples = 100ms @ 16kHz = 3200 bytes PCM16
+      if (this.output.length >= 1600) {
+        const pcm = new Int16Array(1600);
+        let peak = 0;
+        for (let i = 0; i < 1600; i += 1) {
+          const s = this.output[i];
+          const a = Math.abs(s);
+          if (a > peak) peak = a;
+          pcm[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+        }
+        this.output.splice(0, 1600);
+        this.port.postMessage({ level: peak, pcm16: pcm.buffer }, [pcm.buffer]);
+      }
+    }
+    const consumed = Math.floor(this.cursor);
+    if (consumed > 0) {
+      this.pending.splice(0, consumed);
+      this.cursor -= consumed;
+    }
+    return true;
+  }
+}
+registerProcessor('pocketagents-pcm16-input', PocketAgentsPcm16Processor);
+`;
+var cachedWorkletBlobUrl = "";
+function getWorkletBlobUrl() {
+	if (!cachedWorkletBlobUrl && typeof Blob !== "undefined" && typeof URL !== "undefined") {
+		const blob = new Blob([PCM16_WORKLET_CODE], { type: "application/javascript" });
+		cachedWorkletBlobUrl = URL.createObjectURL(blob);
+	}
+	return cachedWorkletBlobUrl;
+}
+var MAX_PRE_READY_PCM_FRAMES = 80;
+var MAX_DICTATION_PRE_READY_FRAMES = 80;
+var PREWARM_WS_IDLE_TTL_MS = 45e3;
+var PREWARM_WS_PING_INTERVAL_MS = 2e4;
+var WARM_DICTATION_MIC_TTL_MS = 15e3;
+var sharedDictationCtx = null;
+var sharedDictationWorkletMap = /* @__PURE__ */ new WeakMap();
+var prewarmedWs = null;
+var prewarmedWsUrl = "";
+var prewarmedWsIdleTimer = null;
+var prewarmedWsPingTimer = null;
+var warmDictationStream = null;
+var warmDictationReleaseTimer = null;
+var warmDictationReleaseHook = null;
+var streamLifecycleBound = false;
+function buildVoiceStreamWsUrl(authToken) {
+	const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+	const tok = encodeURIComponent(String(authToken || "").trim());
+	return `${proto}//${window.location.host}/api/voice/stream${tok ? `?token=${tok}` : ""}`;
+}
+function clearPrewarmWsTimers() {
+	if (prewarmedWsIdleTimer) {
+		clearTimeout(prewarmedWsIdleTimer);
+		prewarmedWsIdleTimer = null;
+	}
+	if (prewarmedWsPingTimer) {
+		clearInterval(prewarmedWsPingTimer);
+		prewarmedWsPingTimer = null;
+	}
+}
+function closePrewarmedVoiceStreamSocket() {
+	clearPrewarmWsTimers();
+	const ws = prewarmedWs;
+	prewarmedWs = null;
+	prewarmedWsUrl = "";
+	if (ws) try {
+		ws.onopen = null;
+		ws.onmessage = null;
+		ws.onerror = null;
+		ws.onclose = null;
+		if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(1e3, "prewarm_close");
+	} catch {}
+}
+function releaseWarmDictationMic() {
+	if (warmDictationReleaseTimer) {
+		clearTimeout(warmDictationReleaseTimer);
+		warmDictationReleaseTimer = null;
+	}
+	const stream = warmDictationStream;
+	warmDictationStream = null;
+	const hook = warmDictationReleaseHook;
+	warmDictationReleaseHook = null;
+	if (stream) for (const t of stream.getTracks()) try {
+		t.onended = null;
+		t.stop();
+	} catch {}
+	if (hook) try {
+		hook();
+	} catch {}
+}
+function ensureStreamLifecycleListeners() {
+	if (streamLifecycleBound || typeof document === "undefined" || typeof window === "undefined") return;
+	streamLifecycleBound = true;
+	document.addEventListener("visibilitychange", () => {
+		if (document.visibilityState === "hidden") {
+			releaseWarmDictationMic();
+			closePrewarmedVoiceStreamSocket();
+		}
+	});
+	window.addEventListener("pagehide", () => {
+		releaseWarmDictationMic();
+		closePrewarmedVoiceStreamSocket();
+	});
+}
+function prewarmVoiceStreamSocket(authToken) {
+	if (typeof window === "undefined" || typeof WebSocket === "undefined") return;
+	if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+	ensureStreamLifecycleListeners();
+	const wsUrl = buildVoiceStreamWsUrl(authToken);
+	if (prewarmedWs && prewarmedWsUrl === wsUrl && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)) {
+		if (prewarmedWsIdleTimer) clearTimeout(prewarmedWsIdleTimer);
+		prewarmedWsIdleTimer = setTimeout(() => closePrewarmedVoiceStreamSocket(), PREWARM_WS_IDLE_TTL_MS);
+		return;
+	}
+	closePrewarmedVoiceStreamSocket();
+	let ws;
+	try {
+		ws = new WebSocket(wsUrl);
+	} catch {
+		return;
+	}
+	ws.binaryType = "arraybuffer";
+	prewarmedWs = ws;
+	prewarmedWsUrl = wsUrl;
+	ws.onopen = () => {
+		if (prewarmedWs !== ws) return;
+		if (prewarmedWsPingTimer) clearInterval(prewarmedWsPingTimer);
+		prewarmedWsPingTimer = setInterval(() => {
+			if (prewarmedWs !== ws || ws.readyState !== WebSocket.OPEN) {
+				clearPrewarmWsTimers();
+				return;
+			}
+			try {
+				ws.send(JSON.stringify({ type: "ping" }));
+			} catch {}
+		}, PREWARM_WS_PING_INTERVAL_MS);
+	};
+	ws.onerror = () => {
+		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
+	};
+	ws.onclose = () => {
+		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
+	};
+	prewarmedWsIdleTimer = setTimeout(() => {
+		if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
+	}, PREWARM_WS_IDLE_TTL_MS);
+}
+function takePrewarmedVoiceStreamSocket(wsUrl) {
+	ensureStreamLifecycleListeners();
+	if (prewarmedWs && prewarmedWsUrl === wsUrl && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)) {
+		const ws = prewarmedWs;
+		prewarmedWs = null;
+		prewarmedWsUrl = "";
+		clearPrewarmWsTimers();
+		ws.onopen = null;
+		ws.onmessage = null;
+		ws.onerror = null;
+		ws.onclose = null;
+		ws.binaryType = "arraybuffer";
+		return {
+			ws,
+			reused: true
+		};
+	}
+	closePrewarmedVoiceStreamSocket();
+	const ws = new WebSocket(wsUrl);
+	ws.binaryType = "arraybuffer";
+	return {
+		ws,
+		reused: false
+	};
+}
+function takeWarmDictationMic() {
+	if (warmDictationReleaseTimer) {
+		clearTimeout(warmDictationReleaseTimer);
+		warmDictationReleaseTimer = null;
+	}
+	const stream = warmDictationStream;
+	warmDictationStream = null;
+	warmDictationReleaseHook = null;
+	if (!stream) return null;
+	const tracks = stream.getAudioTracks();
+	if (tracks.length === 0 || tracks.every((t) => t.readyState !== "live")) {
+		for (const t of stream.getTracks()) try {
+			t.onended = null;
+			t.stop();
+		} catch {}
+		return null;
+	}
+	for (const t of tracks) try {
+		t.onended = null;
+		t.enabled = true;
+	} catch {}
+	return stream;
+}
+function stashWarmDictationMic(stream, onRelease) {
+	if (!stream) return;
+	const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+	const liveTracks = stream.getAudioTracks().filter((t) => t.readyState === "live");
+	if (isHidden || liveTracks.length === 0) {
+		for (const t of stream.getTracks()) try {
+			t.onended = null;
+			t.stop();
+		} catch {}
+		if (onRelease) try {
+			onRelease();
+		} catch {}
+		return;
+	}
+	if (warmDictationStream && warmDictationStream !== stream) releaseWarmDictationMic();
+	ensureStreamLifecycleListeners();
+	for (const t of liveTracks) try {
+		t.enabled = false;
+		t.onended = () => {
+			if (warmDictationStream === stream) releaseWarmDictationMic();
+		};
+	} catch {}
+	warmDictationStream = stream;
+	warmDictationReleaseHook = onRelease || null;
+	if (warmDictationReleaseTimer) clearTimeout(warmDictationReleaseTimer);
+	warmDictationReleaseTimer = setTimeout(() => {
+		if (warmDictationStream === stream) releaseWarmDictationMic();
+	}, WARM_DICTATION_MIC_TTL_MS);
+}
+function acquireWarmDictationContext() {
+	const Ctor = window.AudioContext || window.webkitAudioContext;
+	if (!Ctor) return null;
+	const st = sharedDictationCtx ? String(sharedDictationCtx.state || "") : "";
+	if (!sharedDictationCtx || st === "closed" || st === "interrupted") {
+		if (sharedDictationCtx && st !== "closed") try {
+			sharedDictationCtx.close();
+		} catch {}
+		sharedDictationCtx = new Ctor();
+	}
+	return sharedDictationCtx;
+}
+function ensureDictationWorkletLoaded(ctx) {
+	if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") return Promise.resolve(false);
+	const existing = sharedDictationWorkletMap.get(ctx);
+	if (existing) return existing;
+	const p = ctx.audioWorklet.addModule(getWorkletBlobUrl()).then(() => true).catch(() => {
+		sharedDictationWorkletMap.delete(ctx);
+		return false;
+	});
+	sharedDictationWorkletMap.set(ctx, p);
+	return p;
+}
+function decodeBase64ToBytes(b64) {
+	const clean = String(b64 || "").replace(/^data:[^;]+;base64,/i, "").trim();
+	const bin = atob(clean);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+	return out;
+}
+function downsampleFloat32ToPcm16(input, inRate, outRate = 16e3) {
+	if (input.length === 0) return {
+		pcm: /* @__PURE__ */ new Int16Array(0),
+		level: 0
+	};
+	const ratio = Math.max(.25, inRate / outRate);
+	const outLen = Math.max(1, Math.floor(input.length / ratio));
+	const pcm = new Int16Array(outLen);
+	let peak = 0;
+	for (let i = 0; i < outLen; i += 1) {
+		const start = Math.floor(i * ratio);
+		const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+		let sum = 0;
+		for (let j = start; j < end; j += 1) sum += input[j];
+		const sample = Math.max(-1, Math.min(1, sum / (end - start)));
+		const a = Math.abs(sample);
+		if (a > peak) peak = a;
+		pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
+	}
+	return {
+		pcm,
+		level: peak
+	};
+}
+/**
+* Unified full-duplex Web Audio output queue for BOTH:
+* - Route A: raw 24kHz PCM16 frames (Qwen Omni / OpenAI Realtime)
+* - Route B: encoded MP3/WAV TTS chunks decoded via `AudioContext.decodeAudioData`
+*
+* Playing exclusively inside WebKit's Web Audio `AudioContext` avoids calling Swift's
+* `nativeBridge.playBase64Audio` (which switches `AVAudioSession` to `.playback` and kills
+* WKWebView's live `getUserMedia` mic stream), preserving hardware AEC and <1ms synchronous barge-in!
+*/
+var StreamAudioOutputPlayer = class {
+	ctx = null;
+	nextTime = 0;
+	activeNodes = /* @__PURE__ */ new Set();
+	encodedQueue = [];
+	drainingEncoded = false;
+	fallbackAudio = null;
+	fallbackUrl = "";
+	playGen = 0;
+	playbackRate = 1;
+	speaking = false;
+	onSpeakingChange;
+	constructor(onSpeakingChange) {
+		this.onSpeakingChange = onSpeakingChange;
+	}
+	emitSpeaking(next) {
+		if (this.speaking === next) return;
+		this.speaking = next;
+		this.onSpeakingChange?.(next);
+	}
+	isSpeaking() {
+		return this.speaking || this.activeNodes.size > 0 || this.drainingEncoded || this.encodedQueue.length > 0 || Boolean(this.fallbackAudio);
+	}
+	ensureContext() {
+		if (typeof window === "undefined") return null;
+		const Ctor = window.AudioContext || window.webkitAudioContext;
+		if (!Ctor) return null;
+		if (!this.ctx || this.ctx.state === "closed") {
+			const ctx = new Ctor();
+			ctx.onstatechange = () => {
+				if (this.ctx === ctx && ctx.state === "suspended" && this.activeNodes.size > 0) ctx.resume().catch(() => {});
+			};
+			this.ctx = ctx;
+		}
+		if (this.ctx && this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+		return this.ctx;
+	}
+	/**
+	* Call synchronously inside user tap handler so iOS Safari / WKWebView unlocks audio output.
+	*/
+	unlock() {
+		try {
+			const ctx = this.ensureContext();
+			if (!ctx) return;
+			const buf = ctx.createBuffer(1, 1, 22050);
+			const src = ctx.createBufferSource();
+			src.buffer = buf;
+			src.connect(ctx.destination);
+			src.start(0);
+		} catch {}
+	}
+	setPlaybackRate(rate) {
+		this.playbackRate = Math.max(.75, Math.min(2, Number(rate) || 1));
+		for (const node of this.activeNodes) try {
+			node.playbackRate.value = this.playbackRate;
+		} catch {}
+		if (this.fallbackAudio) try {
+			this.fallbackAudio.playbackRate = this.playbackRate;
+		} catch {}
+	}
+	scheduleAudioBuffer(ctx, audioBuf, gen) {
+		if (gen !== this.playGen) return;
+		const src = ctx.createBufferSource();
+		src.buffer = audioBuf;
+		try {
+			src.playbackRate.value = this.playbackRate;
+		} catch {}
+		src.connect(ctx.destination);
+		const now = ctx.currentTime;
+		const startAt = Math.max(now + .015, this.nextTime);
+		const dur = audioBuf.duration / this.playbackRate;
+		this.nextTime = startAt + dur;
+		this.activeNodes.add(src);
+		this.emitSpeaking(true);
+		src.onended = () => {
+			this.activeNodes.delete(src);
+			if (this.activeNodes.size === 0 && !this.drainingEncoded && this.encodedQueue.length === 0 && !this.fallbackAudio) this.emitSpeaking(false);
+		};
+		try {
+			src.start(startAt);
+		} catch {
+			this.activeNodes.delete(src);
+			if (this.activeNodes.size === 0 && !this.drainingEncoded && this.encodedQueue.length === 0 && !this.fallbackAudio) this.emitSpeaking(false);
+		}
+	}
+	enqueuePcm16Base64(b64, sampleRate = 24e3) {
+		const ctx = this.ensureContext();
+		if (!ctx || !b64) return;
+		const bytes = decodeBase64ToBytes(b64);
+		const sampleCount = Math.floor(bytes.byteLength / 2);
+		if (sampleCount <= 0) return;
+		const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+		const floats = new Float32Array(sampleCount);
+		for (let i = 0; i < sampleCount; i += 1) floats[i] = view.getInt16(i * 2, true) / 32768;
+		const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
+		audioBuf.copyToChannel(floats, 0);
+		this.scheduleAudioBuffer(ctx, audioBuf, this.playGen);
+	}
+	enqueueEncodedBase64(b64, mimeType = "audio/mpeg") {
+		if (!b64) return;
+		this.encodedQueue.push({
+			audioBase64: b64,
+			mimeType,
+			gen: this.playGen
+		});
+		this.emitSpeaking(true);
+		this._drainEncodedQueue();
+	}
+	async _playHtmlAudioFallback(bytes, mimeType, gen) {
+		if (gen !== this.playGen) return;
+		const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)], { type: mimeType || "audio/mpeg" });
+		const url = URL.createObjectURL(blob);
+		if (gen !== this.playGen) {
+			URL.revokeObjectURL(url);
+			return;
+		}
+		this.fallbackUrl = url;
+		const audio = new Audio(url);
+		audio.playsInline = true;
+		try {
+			audio.playbackRate = this.playbackRate;
+		} catch {}
+		this.fallbackAudio = audio;
+		await new Promise((resolve) => {
+			const done = () => {
+				if (this.fallbackAudio === audio) this.fallbackAudio = null;
+				if (this.fallbackUrl === url) {
+					URL.revokeObjectURL(url);
+					this.fallbackUrl = "";
+				}
+				resolve();
+			};
+			audio.onended = done;
+			audio.onerror = done;
+			const p = audio.play();
+			if (p && typeof p.catch === "function") p.catch(done);
+		});
+	}
+	async _drainEncodedQueue() {
+		if (this.drainingEncoded) return;
+		this.drainingEncoded = true;
+		try {
+			while (this.encodedQueue.length > 0) {
+				const item = this.encodedQueue.shift();
+				if (item.gen !== this.playGen) continue;
+				const bytes = decodeBase64ToBytes(item.audioBase64);
+				if (!bytes.byteLength) continue;
+				const ctx = this.ensureContext();
+				let scheduled = false;
+				if (ctx && ctx.state !== "closed") try {
+					if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+					const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+					const decoded = await new Promise((resolve, reject) => {
+						const maybePromise = ctx.decodeAudioData(arrayBuf, (b) => resolve(b), (err) => reject(err || /* @__PURE__ */ new Error("decode failed")));
+						if (maybePromise && typeof maybePromise.then === "function") maybePromise.then(resolve, reject);
+					});
+					if (item.gen !== this.playGen) continue;
+					this.scheduleAudioBuffer(ctx, decoded, item.gen);
+					scheduled = true;
+				} catch {}
+				if (!scheduled && item.gen === this.playGen) await this._playHtmlAudioFallback(bytes, item.mimeType, item.gen);
+			}
+		} finally {
+			this.drainingEncoded = false;
+			if (this.activeNodes.size === 0 && this.encodedQueue.length === 0 && !this.fallbackAudio) this.emitSpeaking(false);
+		}
+	}
+	clear() {
+		this.playGen += 1;
+		this.encodedQueue = [];
+		for (const node of this.activeNodes) try {
+			node.onended = null;
+			node.stop();
+			node.disconnect();
+		} catch {}
+		this.activeNodes.clear();
+		if (this.fallbackAudio) {
+			try {
+				this.fallbackAudio.onended = null;
+				this.fallbackAudio.onerror = null;
+				this.fallbackAudio.pause();
+				this.fallbackAudio.src = "";
+			} catch {}
+			this.fallbackAudio = null;
+		}
+		if (this.fallbackUrl) {
+			try {
+				URL.revokeObjectURL(this.fallbackUrl);
+			} catch {}
+			this.fallbackUrl = "";
+		}
+		if (this.ctx) this.nextTime = this.ctx.currentTime;
+		else this.nextTime = 0;
+		this.emitSpeaking(false);
+	}
+	dispose() {
+		this.clear();
+		if (this.ctx) {
+			try {
+				this.ctx.close();
+			} catch {}
+			this.ctx = null;
+		}
+	}
+};
+var WalkVoiceStreamClient = class {
+	ws = null;
+	micStream = null;
+	inputCtx = null;
+	usingSharedCtx = false;
+	sourceNode = null;
+	muteGain = null;
+	workletNode = null;
+	scriptNode = null;
+	outputPlayer = null;
+	speechPlayer = null;
+	cb = {};
+	active = false;
+	ready = false;
+	currentEpoch = 1;
+	mode = "pipeline";
+	speechRate = 1;
+	preReadyPcmQueue = [];
+	activeReplyText = "";
+	hasPendingApproval = false;
+	lastReportedSpeaking = false;
+	userSpeaking = false;
+	thinking = false;
+	idleStandbyMs = 0;
+	idleTimer = null;
+	isActive() {
+		return this.active;
+	}
+	isReady() {
+		return this.active && this.ready;
+	}
+	isSpeaking() {
+		return Boolean(this.outputPlayer?.isSpeaking());
+	}
+	isUserSpeaking() {
+		return this.userSpeaking;
+	}
+	getMode() {
+		return this.mode;
+	}
+	_clearIdleTimer() {
+		if (this.idleTimer) {
+			clearTimeout(this.idleTimer);
+			this.idleTimer = null;
+		}
+	}
+	_armIdleTimer() {
+		this._clearIdleTimer();
+		if (!this.active || !this.ready || this.idleStandbyMs < 3e3) return;
+		if (this.thinking || this.isSpeaking()) return;
+		const ms = this.idleStandbyMs;
+		this.idleTimer = setTimeout(() => {
+			this.idleTimer = null;
+			if (!this.active || this.thinking || this.isSpeaking()) return;
+			const onIdle = this.cb.onIdleStandby;
+			this.stop();
+			onIdle?.(ms);
+		}, ms);
+	}
+	setPlaybackRate(rate) {
+		this.speechRate = Math.max(.75, Math.min(2, Number(rate) || 1));
+		this.outputPlayer?.setPlaybackRate(this.speechRate);
+		this.speechPlayer?.setPlaybackRate(this.speechRate);
+	}
+	_syncSpeakingState(speaking) {
+		if (this.lastReportedSpeaking === speaking) return;
+		this.lastReportedSpeaking = speaking;
+		if (speaking) this._clearIdleTimer();
+		else if (this.active && this.ready && !this.thinking) this._armIdleTimer();
+		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) try {
+			this.ws.send(JSON.stringify({
+				type: "speaking_state",
+				speaking
+			}));
+		} catch {}
+		if (this.active) this.cb.onSpeakingChange?.(speaking);
+	}
+	_flushPreReadyQueue() {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyPcmQueue.length === 0) return 0;
+		const count = this.preReadyPcmQueue.length;
+		const frames = this.preReadyPcmQueue;
+		this.preReadyPcmQueue = [];
+		for (const buf of frames) if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(buf);
+		return count;
+	}
+	async start(opts) {
+		this.stop();
+		const startT0 = Date.now();
+		this.active = true;
+		this.ready = false;
+		this.preReadyPcmQueue = [];
+		this.activeReplyText = "";
+		this.hasPendingApproval = Boolean(opts.focusedApproval);
+		this.lastReportedSpeaking = false;
+		this.userSpeaking = false;
+		this.thinking = false;
+		this.idleStandbyMs = Math.max(0, Number(opts.idleStandbyMs) || 0);
+		this._clearIdleTimer();
+		this.cb = opts.callbacks || {};
+		this.speechPlayer = opts.speechPlayer || null;
+		this.speechRate = Math.max(.75, Math.min(2, Number(opts.speechRate) || 1));
+		if (!navigator?.mediaDevices?.getUserMedia) {
+			this.active = false;
+			throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
+		}
+		releaseWarmDictationMic();
+		setWalkStreamAudioActive(true);
+		this.outputPlayer = new StreamAudioOutputPlayer((speaking) => {
+			this._syncSpeakingState(speaking);
+		});
+		this.outputPlayer.setPlaybackRate(this.speechRate);
+		this.outputPlayer.unlock();
+		const warmCtx = acquireWarmDictationContext();
+		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
+		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
+		let readyInfo = null;
+		let wsMs = 0;
+		let micMs = 0;
+		let flushedEarlyFrames = 0;
+		const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
+		const wsReadyPromise = new Promise((resolve, reject) => {
+			let settled = false;
+			const startPayload = JSON.stringify({
+				type: "start",
+				voiceSessionId: opts.voiceSessionId,
+				profileId: opts.profileId || "",
+				mode: opts.mode || "auto",
+				activeHostId: opts.activeHostId || "",
+				activeSessionId: opts.activeSessionId || "",
+				focusedApproval: opts.focusedApproval || null,
+				lang: opts.lang || "zh",
+				triagePending: Boolean(opts.triagePending)
+			});
+			const timer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					reject(/* @__PURE__ */ new Error("连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理"));
+				}
+			}, 15e3);
+			const attachSocket = (ws, allowFreshRetry) => {
+				this.ws = ws;
+				ws.onmessage = (ev) => {
+					if (typeof ev.data !== "string") return;
+					let msg;
+					try {
+						msg = JSON.parse(ev.data);
+					} catch {
+						return;
+					}
+					if (!msg || typeof msg !== "object") return;
+					if (msg.type === "pong") return;
+					if (msg.type === "ready") {
+						this.ready = true;
+						wsMs = Math.max(0, Date.now() - startT0);
+						this.mode = msg.mode === "realtime" ? "realtime" : "pipeline";
+						if (typeof msg.epoch === "number") this.currentEpoch = msg.epoch;
+						flushedEarlyFrames += this._flushPreReadyQueue();
+						readyInfo = {
+							mode: this.mode,
+							adapter: String(msg.adapter || ""),
+							providerLabel: String(msg.providerLabel || ""),
+							model: String(msg.model || ""),
+							voice: String(msg.voice || ""),
+							connectMs: Number(msg.connectMs) || 0
+						};
+						if (!settled) {
+							settled = true;
+							clearTimeout(timer);
+							resolve();
+						}
+						return;
+					}
+					if (msg.type === "error") {
+						const errText = String(msg.message || "实时语音通道异常");
+						if (!settled && msg.fatal) {
+							settled = true;
+							clearTimeout(timer);
+							reject(new Error(errText));
+							return;
+						}
+						this.cb.onError?.(errText, Boolean(msg.fatal));
+						if (msg.fatal) this.stop();
+						return;
+					}
+					this._handleServerEvent(msg);
+				};
+				const retryOrFail = (errMsg) => {
+					if (settled) return;
+					if (allowFreshRetry && this.active) {
+						try {
+							ws.onopen = null;
+							ws.onmessage = null;
+							ws.onerror = null;
+							ws.onclose = null;
+							ws.close();
+						} catch {}
+						const fresh = new WebSocket(wsUrl);
+						fresh.binaryType = "arraybuffer";
+						attachSocket(fresh, false);
+						return;
+					}
+					settled = true;
+					clearTimeout(timer);
+					reject(new Error(errMsg));
+				};
+				ws.onerror = () => retryOrFail("无法建立实时语音 WebSocket 连接");
+				ws.onclose = () => {
+					if (!settled) {
+						retryOrFail("实时语音连接已断开");
+						return;
+					}
+					clearTimeout(timer);
+					const wasActive = this.active;
+					this._cleanupMediaAndSocket();
+					if (wasActive) this.cb.onClose?.();
+				};
+				const sendStart = () => {
+					try {
+						ws.send(startPayload);
+					} catch {
+						retryOrFail("实时语音连接发送初始化失败");
+					}
+				};
+				if (ws.readyState === WebSocket.OPEN) sendStart();
+				else ws.onopen = sendStart;
+			};
+			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
+			attachSocket(initialWs, reused);
+		});
+		const micReadyPromise = (async () => {
+			if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+				this.active = false;
+				return;
+			}
+			if (opts.beforeMicStart) try {
+				await opts.beforeMicStart();
+			} catch {}
+			if (!this.active || typeof document !== "undefined" && document.visibilityState === "hidden") {
+				this.active = false;
+				return;
+			}
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+				channelCount: 1,
+				echoCancellation: true,
+				noiseSuppression: true,
+				autoGainControl: true
+			} });
+			if (!this.active || typeof document !== "undefined" && document.visibilityState === "hidden") {
+				stream.getTracks().forEach((t) => {
+					try {
+						t.stop();
+					} catch {}
+				});
+				this.active = false;
+				return;
+			}
+			this.micStream = stream;
+			const audioTrack = stream.getAudioTracks()[0];
+			if (audioTrack) {
+				audioTrack.onmute = () => {
+					this.cb.onDiag?.("stream_mic_muted", `ios=${isNativeIosShell() ? 1 : 0}`);
+				};
+				audioTrack.onunmute = () => {
+					this.cb.onDiag?.("stream_mic_unmuted", `ios=${isNativeIosShell() ? 1 : 0}`);
+					if (this.inputCtx && this.inputCtx.state === "suspended") this.inputCtx.resume().catch(() => {});
+				};
+				audioTrack.onended = () => {
+					this.cb.onDiag?.("stream_mic_ended", `active=${this.active ? 1 : 0}`);
+				};
+			}
+			await this._startPcmCapture(warmCtx, resumeWarmP, workletReadyP);
+			micMs = Math.max(0, Date.now() - startT0);
+			if (this.ready) flushedEarlyFrames += this._flushPreReadyQueue();
+		})();
+		try {
+			await Promise.all([wsReadyPromise, micReadyPromise]);
+		} catch (err) {
+			this.stop();
+			throw err;
+		}
+		if (!this.active) {
+			this.stop();
+			return;
+		}
+		flushedEarlyFrames += this._flushPreReadyQueue();
+		this._armIdleTimer();
+		if (readyInfo) this.cb.onReady?.({
+			...readyInfo,
+			micMs,
+			wsMs,
+			totalMs: Math.max(0, Date.now() - startT0),
+			bufferedFrames: flushedEarlyFrames
+		});
+	}
+	async _startPcmCapture(warmCtx, resumeWarmP, workletReadyP) {
+		if (!this.micStream || !this.active) return;
+		await resumeWarmP;
+		let workletLoaded = await workletReadyP;
+		if (!this.micStream || !this.active) return;
+		let ctx = warmCtx;
+		let isShared = Boolean(ctx);
+		const st = ctx ? String(ctx.state || "") : "";
+		if (!ctx || st === "closed" || st === "interrupted") {
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (!Ctor) throw new Error("浏览器不支持 Web Audio");
+			ctx = new Ctor();
+			sharedDictationCtx = ctx;
+			isShared = true;
+			workletLoaded = await ensureDictationWorkletLoaded(ctx);
+		}
+		if (!this.micStream || !this.active) return;
+		this.inputCtx = ctx;
+		this.usingSharedCtx = isShared;
+		ctx.onstatechange = () => {
+			if (this.active && this.inputCtx === ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+		};
+		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+		if (!this.micStream || !this.active) return;
+		const source = ctx.createMediaStreamSource(this.micStream);
+		const muteGain = ctx.createGain();
+		muteGain.gain.value = 0;
+		this.sourceNode = source;
+		this.muteGain = muteGain;
+		const sendPcmBuffer = (buf, level) => {
+			if (!this.active) return;
+			this.cb.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
+			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+				if (this.preReadyPcmQueue.length > 0) this._flushPreReadyQueue();
+				this.ws.send(buf);
+			} else {
+				this.preReadyPcmQueue.push(buf);
+				if (this.preReadyPcmQueue.length > MAX_PRE_READY_PCM_FRAMES) this.preReadyPcmQueue.shift();
+			}
+		};
+		if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
+			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
+			this.workletNode = node;
+			node.port.onmessage = (ev) => {
+				const payload = ev.data;
+				if (payload?.pcm16 instanceof ArrayBuffer) sendPcmBuffer(payload.pcm16, Number(payload.level) || 0);
+			};
+			source.connect(node);
+			node.connect(muteGain);
+			muteGain.connect(ctx.destination);
+			return;
+		} catch {}
+		const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
+		this.scriptNode = scriptNode;
+		scriptNode.onaudioprocess = (ev) => {
+			if (!this.active) return;
+			const { pcm, level } = downsampleFloat32ToPcm16(ev.inputBuffer.getChannelData(0), ctx.sampleRate, 16e3);
+			if (pcm.byteLength > 0) sendPcmBuffer(pcm.buffer, level);
+		};
+		source.connect(scriptNode);
+		scriptNode.connect(muteGain);
+		muteGain.connect(ctx.destination);
+	}
+	_clearAudioOutput() {
+		this.outputPlayer?.clear();
+		this.speechPlayer?.stop();
+		this._syncSpeakingState(false);
+	}
+	_handleServerEvent(msg) {
+		const evEpoch = typeof msg.epoch === "number" ? msg.epoch : this.currentEpoch;
+		switch (msg.type) {
+			case "clear_output":
+				if (typeof msg.epoch === "number") {
+					if (msg.reason === "new_turn" || msg.epoch >= this.currentEpoch) this.currentEpoch = msg.epoch;
+				}
+				this._clearAudioOutput();
+				if (msg.reason === "speech_barge_in" || msg.reason === "vad_speech_started") this.cb.onBargeIn?.(String(msg.reason || "server_barge_in"), "");
+				break;
+			case "speech_started":
+				this.userSpeaking = true;
+				this._armIdleTimer();
+				this.cb.onSpeechStarted?.();
+				break;
+			case "speech_stopped":
+				this.userSpeaking = false;
+				this._armIdleTimer();
+				this.cb.onSpeechStopped?.();
+				break;
+			case "transcript_partial": {
+				const text = String(msg.text || "");
+				if (this.isSpeaking() && text.trim()) {
+					const verdict = evaluateStreamingBargeIn(text, this.activeReplyText, {
+						isFinal: false,
+						hasPendingApproval: this.hasPendingApproval
+					});
+					if (verdict.isEcho) return;
+					if (verdict.interrupt) this.bargeIn({
+						auto: true,
+						reason: verdict.reason,
+						text: verdict.cleaned
+					});
+				}
+				if (text.trim()) {
+					this.userSpeaking = true;
+					this._armIdleTimer();
+				}
+				this.cb.onPartial?.(text);
+				break;
+			}
+			case "transcript_final":
+				this.userSpeaking = false;
+				this._armIdleTimer();
+				this.cb.onFinal?.(String(msg.text || ""), Number(msg.sttMs) || 0);
+				break;
+			case "turn_thinking":
+				this.thinking = true;
+				this._clearIdleTimer();
+				this.cb.onThinking?.(String(msg.text || ""));
+				break;
+			case "turn_result": {
+				this.thinking = false;
+				const turn = msg.turn;
+				const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(" ") : "";
+				const spoken = String(chunks || turn?.spokenReply || "").trim();
+				if (spoken) this.activeReplyText = spoken;
+				if (turn?.nextFocusedApproval !== void 0) this.hasPendingApproval = Boolean(turn.nextFocusedApproval);
+				this.cb.onTurnResult?.(turn, Boolean(msg.fromRealtimeTool));
+				if (!this.isSpeaking()) this._armIdleTimer();
+				break;
+			}
+			case "assistant_delta": {
+				const delta = String(msg.delta || "");
+				if (delta) this.activeReplyText += delta;
+				this.cb.onAssistantDelta?.(delta);
+				break;
+			}
+			case "assistant_done": {
+				const full = String(msg.text || "");
+				if (full) this.activeReplyText = full;
+				this.cb.onAssistantDone?.(full);
+				break;
+			}
+			case "audio_chunk":
+				if (evEpoch < this.currentEpoch) return;
+				this.thinking = false;
+				this._clearIdleTimer();
+				if (msg.format === "pcm16") this.outputPlayer?.enqueuePcm16Base64(String(msg.audioBase64 || ""), Number(msg.sampleRate) || 24e3);
+				else if (msg.audioBase64) this.outputPlayer?.enqueueEncodedBase64(String(msg.audioBase64), String(msg.mimeType || "audio/mpeg"));
+				break;
+			case "audio_done":
+				this.thinking = false;
+				if (msg.useNativeTts || !this.isSpeaking()) {
+					this._syncSpeakingState(false);
+					this._armIdleTimer();
+				}
+		}
+	}
+	bargeIn(opts) {
+		const prevEpoch = this.currentEpoch;
+		this.currentEpoch += 1;
+		this.thinking = false;
+		this._clearAudioOutput();
+		this._armIdleTimer();
+		if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({
+			type: "barge_in",
+			epoch: prevEpoch,
+			auto: Boolean(opts?.auto)
+		}));
+		this.cb.onBargeIn?.(opts?.reason || "manual", opts?.text || "");
+	}
+	sendContext(ctx) {
+		if (ctx.focusedApproval !== void 0) this.hasPendingApproval = Boolean(ctx.focusedApproval);
+		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) this.ws.send(JSON.stringify({
+			type: "context",
+			...ctx
+		}));
+	}
+	speakChunks(chunks, spokenReply = "") {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
+		const list = (Array.isArray(chunks) ? chunks : []).map((c) => String(c || "").trim()).filter(Boolean);
+		const full = String(spokenReply || list.join(" ")).trim();
+		if (list.length === 0 && !full) return false;
+		this.activeReplyText = full;
+		this._clearIdleTimer();
+		this.ws.send(JSON.stringify({
+			type: "speak_chunks",
+			chunks: list.length > 0 ? list : [full],
+			spokenReply: full
+		}));
+		return true;
+	}
+	sendTextTurn(text) {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
+		this.ws.send(JSON.stringify({
+			type: "text_turn",
+			text
+		}));
+		return true;
+	}
+	_cleanupMediaAndSocket() {
+		this._clearIdleTimer();
+		this.active = false;
+		this.ready = false;
+		this.userSpeaking = false;
+		this.thinking = false;
+		this.preReadyPcmQueue = [];
+		this.activeReplyText = "";
+		this.lastReportedSpeaking = false;
+		setWalkStreamAudioActive(false);
+		this.outputPlayer?.dispose();
+		this.outputPlayer = null;
+		if (this.sourceNode) {
+			try {
+				this.sourceNode.disconnect();
+			} catch {}
+			this.sourceNode = null;
+		}
+		if (this.workletNode) {
+			try {
+				this.workletNode.port.onmessage = null;
+				this.workletNode.disconnect();
+			} catch {}
+			this.workletNode = null;
+		}
+		if (this.scriptNode) {
+			try {
+				this.scriptNode.onaudioprocess = null;
+				this.scriptNode.disconnect();
+			} catch {}
+			this.scriptNode = null;
+		}
+		if (this.muteGain) {
+			try {
+				this.muteGain.disconnect();
+			} catch {}
+			this.muteGain = null;
+		}
+		if (this.inputCtx) {
+			const ctx = this.inputCtx;
+			const isShared = this.usingSharedCtx;
+			this.inputCtx = null;
+			this.usingSharedCtx = false;
+			try {
+				ctx.onstatechange = null;
+				if (isShared && ctx.state !== "closed") ctx.suspend().catch(() => {});
+				else if (ctx.state !== "closed") ctx.close().catch(() => {});
+			} catch {}
+		}
+		if (this.micStream) {
+			for (const t of this.micStream.getTracks()) try {
+				t.onmute = null;
+				t.onunmute = null;
+				t.onended = null;
+				t.stop();
+			} catch {}
+			this.micStream = null;
+		}
+		if (this.ws) {
+			try {
+				if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "stop" }));
+				this.ws.onopen = null;
+				this.ws.onmessage = null;
+				this.ws.onerror = null;
+				this.ws.onclose = null;
+				this.ws.close();
+			} catch {}
+			this.ws = null;
+		}
+	}
+	stop() {
+		this._cleanupMediaAndSocket();
+		this.cb.onLevel?.(0);
+		this.cb.onSpeakingChange?.(false);
+	}
+};
+/**
+* Lightweight ASR-only streaming dictation session for Chat Hold-to-Talk & Triage voice input.
+* Reuses a pre-warmed standby `/api/voice/stream` WebSocket and a 15-second warm microphone
+* between consecutive turns (with zero earcon/chime), buffers early PCM frames while connecting
+* (up to 8s), streams live cumulative words into `onPartial`, and releases the mic immediately
+* on chat close, app background, Walk Mode, or 15s idle to preserve Hi-Fi music playback.
+*/
+var WalkStreamDictationSession = class {
+	opts;
+	ws = null;
+	micStream = null;
+	inputCtx = null;
+	usingSharedCtx = false;
+	sourceNode = null;
+	muteGain = null;
+	workletNode = null;
+	scriptNode = null;
+	active = false;
+	cancelled = false;
+	stopped = false;
+	ready = false;
+	cumulativeMode = false;
+	micReadyFired = false;
+	usedWarmMic = false;
+	usedWarmWs = false;
+	readyPromise = null;
+	preReadyQueue = [];
+	preBufferedPeak = 0;
+	sentAudioFrames = 0;
+	committedParts = [];
+	livePartial = "";
+	sttDoneFullText = "";
+	lastError = "";
+	finishResolver = null;
+	finishSettleTimer = null;
+	startedAt = 0;
+	micOpenedAt = 0;
+	firstFrameAt = 0;
+	wsReadyAt = 0;
+	firstPartialAt = 0;
+	constructor(opts) {
+		this.opts = opts;
+	}
+	_markMicReady() {
+		if (this.micReadyFired || this.cancelled || !this.active) return;
+		this.micReadyFired = true;
+		const now = Date.now();
+		if (!this.firstFrameAt) this.firstFrameAt = now;
+		const micMs = Math.max(0, now - this.startedAt);
+		try {
+			this.opts.onMicReady?.({ micMs });
+		} catch {}
+	}
+	_composeText() {
+		if (this.cumulativeMode) return (this.livePartial || this.committedParts.join("")).trim();
+		const joined = this.committedParts.join("").trim();
+		const tail = this.livePartial.trim();
+		if (!joined) return tail;
+		if (!tail) return joined;
+		if (joined.endsWith(tail)) return joined;
+		return `${joined}${/[a-zA-Z0-9]$/.test(joined) && /^[a-zA-Z0-9]/.test(tail) ? " " : ""}${tail}`;
+	}
+	_emitLive() {
+		if (this.cancelled) return;
+		const text = this._composeText();
+		if (text) {
+			if (!this.firstPartialAt) this.firstPartialAt = Date.now();
+			this.opts.onPartial?.(text);
+		}
+	}
+	_flushPreReady() {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready || this.preReadyQueue.length === 0) return;
+		const list = this.preReadyQueue;
+		this.preReadyQueue = [];
+		for (const buf of list) if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+			this.ws.send(buf);
+			this.sentAudioFrames += 1;
+		}
+	}
+	_stopMicOnly({ keepWarm = false } = {}) {
+		if (this.sourceNode) {
+			try {
+				this.sourceNode.disconnect();
+			} catch {}
+			this.sourceNode = null;
+		}
+		if (this.workletNode) {
+			try {
+				this.workletNode.port.onmessage = null;
+				this.workletNode.disconnect();
+			} catch {}
+			this.workletNode = null;
+		}
+		if (this.scriptNode) {
+			try {
+				this.scriptNode.onaudioprocess = null;
+				this.scriptNode.disconnect();
+			} catch {}
+			this.scriptNode = null;
+		}
+		if (this.muteGain) {
+			try {
+				this.muteGain.disconnect();
+			} catch {}
+			this.muteGain = null;
+		}
+		if (this.inputCtx) {
+			const ctx = this.inputCtx;
+			const isShared = this.usingSharedCtx;
+			this.inputCtx = null;
+			this.usingSharedCtx = false;
+			try {
+				ctx.onstatechange = null;
+				if (isShared && ctx.state !== "closed") ctx.suspend().catch(() => {});
+				else if (ctx.state !== "closed") ctx.close().catch(() => {});
+			} catch {}
+		}
+		if (this.micStream) {
+			const stream = this.micStream;
+			this.micStream = null;
+			if (keepWarm && this.opts.keepWarmMic !== false && !this.cancelled) stashWarmDictationMic(stream, this.opts.onWarmMicReleased || null);
+			else {
+				for (const t of stream.getTracks()) try {
+					t.onended = null;
+					t.stop();
+				} catch {}
+				try {
+					this.opts.onWarmMicReleased?.();
+				} catch {}
+			}
+		}
+	}
+	_teardownAll({ keepWarm = false } = {}) {
+		this.active = false;
+		this.ready = false;
+		if (this.finishSettleTimer) {
+			clearTimeout(this.finishSettleTimer);
+			this.finishSettleTimer = null;
+		}
+		this._stopMicOnly({ keepWarm });
+		this.preReadyQueue = [];
+		setWalkStreamAudioActive(false);
+		if (this.ws) {
+			try {
+				if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "stop" }));
+				this.ws.onopen = null;
+				this.ws.onmessage = null;
+				this.ws.onerror = null;
+				this.ws.onclose = null;
+				this.ws.close();
+			} catch {}
+			this.ws = null;
+		}
+	}
+	async start() {
+		if (this.cancelled || this.stopped || this.active) return;
+		if (!navigator?.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风流式采集（需要 HTTPS）");
+		this.active = true;
+		this.startedAt = Date.now();
+		this.micOpenedAt = 0;
+		this.firstFrameAt = 0;
+		this.wsReadyAt = 0;
+		this.firstPartialAt = 0;
+		this.micReadyFired = false;
+		this.usedWarmMic = false;
+		this.usedWarmWs = false;
+		this.cumulativeMode = false;
+		this.committedParts = [];
+		this.livePartial = "";
+		this.sttDoneFullText = "";
+		this.lastError = "";
+		this.preReadyQueue = [];
+		this.preBufferedPeak = 0;
+		this.sentAudioFrames = 0;
+		setWalkStreamAudioActive(true);
+		const warmCtx = acquireWarmDictationContext();
+		const resumeWarmP = warmCtx ? warmCtx.state === "suspended" ? warmCtx.resume().catch(() => {}) : Promise.resolve() : Promise.resolve();
+		const workletReadyP = warmCtx ? ensureDictationWorkletLoaded(warmCtx) : Promise.resolve(false);
+		const wsUrl = buildVoiceStreamWsUrl(this.opts.authToken);
+		const startPayload = JSON.stringify({
+			type: "start",
+			mode: "stt_only",
+			profileId: this.opts.profileId || "",
+			lang: this.opts.lang || "zh",
+			sttOverride: this.opts.sttOverride || null
+		});
+		this.readyPromise = new Promise((resolve, reject) => {
+			let settled = false;
+			const timer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					this.lastError = "连接实时语音听写超时";
+					reject(new Error(this.lastError));
+				}
+			}, 12e3);
+			const attachSocket = (ws, allowFreshRetry) => {
+				this.ws = ws;
+				ws.onmessage = (ev) => {
+					if (typeof ev.data !== "string") return;
+					let msg;
+					try {
+						msg = JSON.parse(ev.data);
+					} catch {
+						return;
+					}
+					if (!msg || typeof msg !== "object") return;
+					if (msg.type === "pong") return;
+					if (msg.type === "ready") {
+						this.ready = true;
+						this.cumulativeMode = Boolean(msg.cumulative);
+						this.wsReadyAt = Date.now();
+						this._flushPreReady();
+						if (!settled) {
+							settled = true;
+							clearTimeout(timer);
+							resolve();
+						}
+						return;
+					}
+					if (msg.type === "transcript_partial") {
+						const t = String(msg.text || "").trim();
+						if (t) {
+							this.livePartial = t;
+							this._emitLive();
+						}
+						return;
+					}
+					if (msg.type === "transcript_final") {
+						const t = String(msg.text || "").trim();
+						if (t) {
+							if (this.cumulativeMode) this.livePartial = t;
+							else {
+								if (t !== (this.committedParts[this.committedParts.length - 1] || "")) this.committedParts.push(t);
+								this.livePartial = "";
+							}
+							this._emitLive();
+						}
+						if (this.stopped && this.finishResolver) {
+							if (this.finishSettleTimer) clearTimeout(this.finishSettleTimer);
+							this.finishSettleTimer = setTimeout(() => {
+								this.finishSettleTimer = null;
+								const r = this.finishResolver;
+								this.finishResolver = null;
+								r?.();
+							}, 160);
+						}
+						return;
+					}
+					if (msg.type === "stt_done") {
+						const full = String(msg.text || "").trim();
+						if (full) this.sttDoneFullText = full;
+						if (this.finishResolver) {
+							if (this.finishSettleTimer) {
+								clearTimeout(this.finishSettleTimer);
+								this.finishSettleTimer = null;
+							}
+							const r = this.finishResolver;
+							this.finishResolver = null;
+							r();
+						}
+						return;
+					}
+					if (msg.type === "error") {
+						const errText = String(msg.message || "实时听写连接异常");
+						this.lastError = errText;
+						this.opts.onError?.(errText);
+						if (!settled && msg.fatal) {
+							settled = true;
+							clearTimeout(timer);
+							reject(new Error(errText));
+						} else if (msg.fatal && this.finishResolver) {
+							const r = this.finishResolver;
+							this.finishResolver = null;
+							r();
+						}
+					}
+				};
+				const retryOrFail = (errMsg) => {
+					if (settled) return;
+					if (allowFreshRetry && this.active && !this.cancelled) {
+						this.usedWarmWs = false;
+						try {
+							ws.onopen = null;
+							ws.onmessage = null;
+							ws.onerror = null;
+							ws.onclose = null;
+							ws.close();
+						} catch {}
+						const fresh = new WebSocket(wsUrl);
+						fresh.binaryType = "arraybuffer";
+						attachSocket(fresh, false);
+						return;
+					}
+					settled = true;
+					clearTimeout(timer);
+					this.lastError = this.lastError || errMsg;
+					reject(new Error(this.lastError));
+				};
+				ws.onerror = () => retryOrFail("无法建立实时语音听写连接");
+				ws.onclose = () => {
+					if (!settled) {
+						retryOrFail("实时听写连接已断开");
+						return;
+					}
+					clearTimeout(timer);
+					if (this.finishResolver) {
+						const r = this.finishResolver;
+						this.finishResolver = null;
+						r();
+					}
+				};
+				const sendStart = () => {
+					try {
+						ws.send(startPayload);
+					} catch {
+						retryOrFail("实时听写连接发送初始化失败");
+					}
+				};
+				if (ws.readyState === WebSocket.OPEN) sendStart();
+				else ws.onopen = sendStart;
+			};
+			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
+			this.usedWarmWs = reused;
+			attachSocket(initialWs, reused);
+		});
+		this.readyPromise.catch(() => {});
+		let stream = null;
+		if (this.opts.beforeMicStart) {
+			releaseWarmDictationMic();
+			try {
+				await this.opts.beforeMicStart();
+			} catch {}
+		} else {
+			stream = takeWarmDictationMic();
+			if (stream) {
+				this.usedWarmMic = true;
+				this.micOpenedAt = Date.now();
+			}
+		}
+		if (this.cancelled || this.stopped) {
+			if (stream) stream.getTracks().forEach((t) => {
+				try {
+					t.stop();
+				} catch {}
+			});
+			this._teardownAll({ keepWarm: false });
+			return;
+		}
+		if (!stream) {
+			stream = await navigator.mediaDevices.getUserMedia({ audio: {
+				channelCount: 1,
+				echoCancellation: false,
+				noiseSuppression: true,
+				autoGainControl: true
+			} });
+			this.micOpenedAt = Date.now();
+		}
+		if (this.cancelled || this.stopped) {
+			stream.getTracks().forEach((t) => {
+				try {
+					t.stop();
+				} catch {}
+			});
+			this._teardownAll({ keepWarm: false });
+			return;
+		}
+		this.micStream = stream;
+		await resumeWarmP;
+		let workletLoaded = await workletReadyP;
+		if (this.cancelled || this.stopped) {
+			this._teardownAll({ keepWarm: false });
+			return;
+		}
+		let ctx = warmCtx;
+		let isShared = Boolean(ctx);
+		const ctxState = ctx ? String(ctx.state || "") : "";
+		if (!ctx || ctxState === "closed" || ctxState === "interrupted") {
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (!Ctor) {
+				this._teardownAll({ keepWarm: false });
+				throw new Error("浏览器不支持 Web Audio");
+			}
+			ctx = new Ctor();
+			sharedDictationCtx = ctx;
+			isShared = true;
+			workletLoaded = await ensureDictationWorkletLoaded(ctx);
+		}
+		if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+		if (this.cancelled || this.stopped) {
+			this._teardownAll({ keepWarm: false });
+			return;
+		}
+		this.inputCtx = ctx;
+		this.usingSharedCtx = isShared;
+		const source = ctx.createMediaStreamSource(stream);
+		const muteGain = ctx.createGain();
+		muteGain.gain.value = 0;
+		this.sourceNode = source;
+		this.muteGain = muteGain;
+		const pushFrame = (buf, level) => {
+			if (!this.active || this.cancelled) return;
+			if (!this.firstFrameAt) this.firstFrameAt = Date.now();
+			this._markMicReady();
+			this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
+			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+				if (this.preReadyQueue.length > 0) this._flushPreReady();
+				this.ws.send(buf);
+				this.sentAudioFrames += 1;
+			} else {
+				this.preReadyQueue.push(buf);
+				if (this.preReadyQueue.length > this.preBufferedPeak) this.preBufferedPeak = this.preReadyQueue.length;
+				if (this.preReadyQueue.length > MAX_DICTATION_PRE_READY_FRAMES) this.preReadyQueue.shift();
+			}
+		};
+		if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") try {
+			const node = new AudioWorkletNode(ctx, "pocketagents-pcm16-input");
+			this.workletNode = node;
+			node.port.onmessage = (ev) => {
+				const payload = ev.data;
+				if (payload?.micReady) this._markMicReady();
+				if (payload?.pcm16 instanceof ArrayBuffer) pushFrame(payload.pcm16, Number(payload.level) || 0);
+			};
+			source.connect(node);
+			node.connect(muteGain);
+			muteGain.connect(ctx.destination);
+			return;
+		} catch {}
+		const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
+		this.scriptNode = scriptNode;
+		scriptNode.onaudioprocess = (ev) => {
+			if (!this.active || this.cancelled) return;
+			const { pcm, level } = downsampleFloat32ToPcm16(ev.inputBuffer.getChannelData(0), ctx.sampleRate, 16e3);
+			if (pcm.byteLength > 0) pushFrame(pcm.buffer, level);
+		};
+		source.connect(scriptNode);
+		scriptNode.connect(muteGain);
+		muteGain.connect(ctx.destination);
+	}
+	cancel() {
+		this.cancelled = true;
+		this.stopped = true;
+		if (this.finishResolver) {
+			const r = this.finishResolver;
+			this.finishResolver = null;
+			r();
+		}
+		this._teardownAll({ keepWarm: false });
+	}
+	async stopAndTranscribe({ tailGraceMs = 180 } = {}) {
+		if (this.cancelled) {
+			this._teardownAll({ keepWarm: false });
+			return {
+				ok: true,
+				text: "",
+				silence: true,
+				cancelled: true,
+				streaming: true
+			};
+		}
+		if (this.stopped) return {
+			ok: true,
+			text: this._composeText(),
+			silence: !this._composeText(),
+			streaming: true
+		};
+		this.stopped = true;
+		const stopT0 = Date.now();
+		if (tailGraceMs > 0) await new Promise((resolve) => setTimeout(resolve, tailGraceMs));
+		if (this.cancelled) {
+			this._teardownAll({ keepWarm: false });
+			return {
+				ok: true,
+				text: "",
+				silence: true,
+				cancelled: true,
+				streaming: true
+			};
+		}
+		this._stopMicOnly({ keepWarm: true });
+		if (!this.ready && this.readyPromise) await Promise.race([this.readyPromise.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2500))]);
+		this._flushPreReady();
+		if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready && this.sentAudioFrames > 0) await new Promise((resolve) => {
+			const hardTimer = setTimeout(() => {
+				this.finishResolver = null;
+				resolve();
+			}, 2400);
+			this.finishResolver = () => {
+				clearTimeout(hardTimer);
+				resolve();
+			};
+			try {
+				this.ws.send(JSON.stringify({ type: "finish" }));
+			} catch {
+				clearTimeout(hardTimer);
+				this.finishResolver = null;
+				resolve();
+			}
+		});
+		const composed = this._composeText();
+		const finalText = (this.cumulativeMode ? this.sttDoneFullText || composed : this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed).trim();
+		const err = this.lastError;
+		const micMs = this.micOpenedAt > 0 ? Math.max(0, this.micOpenedAt - this.startedAt) : -1;
+		const firstFrameMs = this.firstFrameAt > 0 ? Math.max(0, this.firstFrameAt - this.startedAt) : -1;
+		const wsMs = this.wsReadyAt > 0 ? Math.max(0, this.wsReadyAt - this.startedAt) : -1;
+		const firstPartialMs = this.firstPartialAt > 0 ? Math.max(0, this.firstPartialAt - this.startedAt) : -1;
+		try {
+			this.opts.onDiag?.("dictation_metrics", `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} warmMic=${this.usedWarmMic ? 1 : 0} warmWs=${this.usedWarmWs ? 1 : 0} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`);
+		} catch {}
+		this._teardownAll({ keepWarm: true });
+		if (!this.cancelled && (typeof document === "undefined" || document.visibilityState !== "hidden")) prewarmVoiceStreamSocket(this.opts.authToken);
+		if (!finalText && err) return {
+			ok: false,
+			error: err,
+			streaming: true
+		};
+		return {
+			ok: true,
+			text: finalText,
+			silence: !finalText,
+			latencyMs: Math.max(0, Date.now() - stopT0),
+			streaming: true
+		};
+	}
+};
+// hub/web/src/voice/useWalkSessionContext.ts
+function useWalkSessionState() {
 	const [walkOpen, setWalkOpenState] = d(false);
 	const [walkExpanded, setWalkExpanded] = d(false);
 	const [aiTabActive, setAiTabActive] = d(false);
@@ -10773,6 +10805,1992 @@ function VoiceCopilotSheets() {
 	const [benchRecording, setBenchRecording] = d(false);
 	const [benchReport, setBenchReport] = d(null);
 	const [, setLangTick] = d(() => getLangPref());
+	const recorderRef = T(null);
+	const streamClientRef = T(null);
+	const assistantStreamBufRef = T("");
+	const bargeInMonitorRef = T(null);
+	const playerRef = T(null);
+	const wakeRef = T(null);
+	const nativeRecRef = T(null);
+	const activeSpeakingTextRef = T("");
+	const bargeInTriggeredRef = T(false);
+	const bargeInVerifyingRef = T(false);
+	const voiceSessionIdRef = T(`walk_${Math.random().toString(36).slice(2, 10)}`);
+	const seenApprovalsRef = T(/* @__PURE__ */ new Set());
+	const seenCompletedRef = T(/* @__PURE__ */ new Set());
+	const recentPushAgentsRef = T(/* @__PURE__ */ new Map());
+	const focusedApprovalRef = T(null);
+	const focusedSessionRef = T(null);
+	const coordinatorRef = T(null);
+	if (!coordinatorRef.current) coordinatorRef.current = new VoiceBriefingCoordinator();
+	const coordinatorTickTimerRef = T(null);
+	const activeBriefingItemRef = T(null);
+	const queueItemsRef = T([]);
+	const queueCursorRef = T(-1);
+	const queuePausedRef = T(false);
+	const activeQueueItemIdRef = T("");
+	const drainingBriefingRef = T(false);
+	const activeDraftRef = T(null);
+	const activePinRef = T(null);
+	const walkOpenRef = T(false);
+	const walkPhaseRef = T(walkPhase);
+	const aiTabActiveRef = T(false);
+	const walkTextInputOpenRef = T(false);
+	const userPausedHandsFreeRef = T(false);
+	const lastKeepAliveSigRef = T("");
+	const keepAliveEpochRef = T(0);
+	const keepAlivePromiseRef = T(null);
+	const configRef = T(config);
+	const configLoadedRef = T(false);
+	const actionsRef = T({});
+	const setWalkOpen = (next) => {
+		walkOpenRef.current = next;
+		setWalkOpenState(next);
+	};
+	const setWalkPhase = (next) => {
+		walkPhaseRef.current = next;
+		setWalkPhaseState(next);
+	};
+	const setActiveDraft = (next) => {
+		activeDraftRef.current = next;
+		setActiveDraftState(next);
+	};
+	const setActivePin = (next) => {
+		activePinRef.current = next;
+		setActivePinState(next);
+	};
+	A(() => {
+		walkOpenRef.current = walkOpen;
+	}, [walkOpen]);
+	A(() => {
+		walkPhaseRef.current = walkPhase;
+	}, [walkPhase]);
+	A(() => {
+		aiTabActiveRef.current = aiTabActive;
+	}, [aiTabActive]);
+	A(() => {
+		walkTextInputOpenRef.current = walkTextInputOpen;
+	}, [walkTextInputOpen]);
+	A(() => {
+		configRef.current = config;
+	}, [config]);
+	if (!recorderRef.current) recorderRef.current = new WalkWavRecorder();
+	if (!streamClientRef.current) streamClientRef.current = new WalkVoiceStreamClient();
+	if (!bargeInMonitorRef.current) bargeInMonitorRef.current = new WalkBargeInMonitor();
+	if (!playerRef.current) playerRef.current = new WalkSpeechPlayer();
+	if (!wakeRef.current) wakeRef.current = new WalkWakeLockManager();
+	return {
+		state: {
+			walkOpen,
+			walkExpanded,
+			aiTabActive,
+			chatScreenOpen,
+			labOpen,
+			labInitialView,
+			labEditCredId,
+			config,
+			loadingCfg,
+			soundChecking,
+			soundCheckMsg,
+			walkPhase,
+			micLevel,
+			wakeLocked,
+			lastUserText,
+			livePartialText,
+			streamActiveLabel,
+			streamConnecting,
+			lastReplyText,
+			lastActionBadge,
+			lastLatencyBadge,
+			walkReceipts,
+			activeDraft,
+			draftSubmitting,
+			queueItems,
+			queueCursor,
+			queuePaused,
+			queueExpanded,
+			triageState,
+			activePin,
+			pinSecLeft,
+			walkTextInputOpen,
+			walkTextDraft,
+			walkPrefsOpen,
+			hubSummary,
+			benchDryRun,
+			benchText,
+			benchRunning,
+			benchRecording,
+			benchReport
+		},
+		setters: {
+			setWalkOpen,
+			setWalkOpenState,
+			setWalkExpanded,
+			setAiTabActive,
+			setChatScreenOpen,
+			setLabOpen,
+			setLabInitialView,
+			setLabEditCredId,
+			setConfig,
+			setLoadingCfg,
+			setSoundChecking,
+			setSoundCheckMsg,
+			setWalkPhase,
+			setWalkPhaseState,
+			setMicLevel,
+			setWakeLocked,
+			setLastUserText,
+			setLivePartialText,
+			setStreamActiveLabel,
+			setStreamConnecting,
+			setLastReplyText,
+			setLastActionBadge,
+			setLastLatencyBadge,
+			setWalkReceipts,
+			setActiveDraft,
+			setActiveDraftState,
+			setDraftSubmitting,
+			setQueueItems,
+			setQueueCursor,
+			setQueuePaused,
+			setQueueExpanded,
+			setTriageState,
+			setActivePin,
+			setActivePinState,
+			setPinSecLeft,
+			setWalkTextInputOpen,
+			setWalkTextDraft,
+			setWalkPrefsOpen,
+			setHubSummary,
+			setBenchDryRun,
+			setBenchText,
+			setBenchRunning,
+			setBenchRecording,
+			setBenchReport,
+			setLangTick
+		},
+		refs: {
+			recorderRef,
+			streamClientRef,
+			assistantStreamBufRef,
+			bargeInMonitorRef,
+			playerRef,
+			wakeRef,
+			nativeRecRef,
+			activeSpeakingTextRef,
+			bargeInTriggeredRef,
+			bargeInVerifyingRef,
+			voiceSessionIdRef,
+			seenApprovalsRef,
+			seenCompletedRef,
+			recentPushAgentsRef,
+			focusedApprovalRef,
+			focusedSessionRef,
+			coordinatorRef,
+			coordinatorTickTimerRef,
+			activeBriefingItemRef,
+			queueItemsRef,
+			queueCursorRef,
+			queuePausedRef,
+			activeQueueItemIdRef,
+			drainingBriefingRef,
+			activeDraftRef,
+			activePinRef,
+			walkOpenRef,
+			walkPhaseRef,
+			aiTabActiveRef,
+			walkTextInputOpenRef,
+			userPausedHandsFreeRef,
+			lastKeepAliveSigRef,
+			keepAliveEpochRef,
+			keepAlivePromiseRef,
+			configRef,
+			configLoadedRef
+		},
+		actions: actionsRef.current
+	};
+}
+// hub/web/src/voice/useWalkBriefingAndQueue.ts
+function useWalkBriefingAndQueue(bag) {
+	const { lastReplyText, draftSubmitting } = bag.state;
+	const { setConfig, setWalkPhase, setLastReplyText, setLastActionBadge, setWalkReceipts, setActiveDraft, setDraftSubmitting, setQueueItems, setQueueCursor, setQueuePaused, setTriageState, setHubSummary } = bag.setters;
+	const { streamClientRef, playerRef, bargeInTriggeredRef, voiceSessionIdRef, seenApprovalsRef, seenCompletedRef, recentPushAgentsRef, focusedApprovalRef, focusedSessionRef, coordinatorRef, coordinatorTickTimerRef, activeBriefingItemRef, queueItemsRef, queueCursorRef, queuePausedRef, activeQueueItemIdRef, drainingBriefingRef, activeDraftRef, activePinRef, walkOpenRef, walkPhaseRef, configRef, configLoadedRef } = bag.refs;
+	const syncQueueState = (nextList, nextCursor = queueCursorRef.current) => {
+		const trimmed = nextList.slice(-20);
+		queueItemsRef.current = trimmed;
+		const clampedCursor = trimmed.length === 0 ? -1 : Math.max(0, Math.min(trimmed.length - 1, nextCursor));
+		queueCursorRef.current = clampedCursor;
+		setQueueItems(trimmed);
+		setQueueCursor(clampedCursor);
+	};
+	const updateQueueItemStatus = (itemId, patch) => {
+		if (!itemId) return;
+		const next = queueItemsRef.current.map((it) => it.id === itemId ? {
+			...it,
+			...patch
+		} : it);
+		syncQueueState(next);
+	};
+	const replayQueueItemAt = async (idx, { prefixResume = false } = {}) => {
+		const list = queueItemsRef.current;
+		if (idx < 0 || idx >= list.length) {
+			toast("📋 队列里没有更多条目了");
+			return;
+		}
+		const item = list[idx];
+		syncQueueState(list.map((it, i) => i === idx ? {
+			...it,
+			status: "playing"
+		} : it), idx);
+		activeQueueItemIdRef.current = item.id;
+		let text = String(item.spokenText || "").trim();
+		let chunks = Array.isArray(item.spokenChunks) && item.spokenChunks.length > 0 ? item.spokenChunks : [];
+		if (!text) {
+			try {
+				const res = await apiCall("/api/voice/briefing", {
+					method: "POST",
+					body: JSON.stringify({
+						kind: item.kind,
+						hostId: item.hostId,
+						code: item.code || "",
+						agentId: item.agentId || "",
+						profileId: configRef.current.activeProfile.id,
+						voiceSessionId: voiceSessionIdRef.current,
+						detailLevel: configRef.current.prefs.briefingDetail || "detailed",
+						lang: getActiveVoiceLang()
+					})
+				});
+				const data = await res.json().catch(() => null);
+				if (!res.ok || !data?.ok || data?.stale) {
+					updateQueueItemStatus(item.id, { status: "skipped" });
+					toast(getActiveVoiceLang() === "en" ? "📋 This item was already handled" : "📋 该条目已处理完毕");
+					return;
+				}
+				text = String(data?.spokenReply || `${item.hostName}：${item.title}`).trim();
+				chunks = Array.isArray(data?.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [text];
+				if (data?.focusedApproval) focusedApprovalRef.current = data.focusedApproval;
+			} catch {
+				text = `${item.hostName}：${item.title}`;
+				chunks = [text];
+			}
+			updateQueueItemStatus(item.id, {
+				spokenText: text,
+				spokenChunks: chunks
+			});
+		}
+		const spoken = prefixResume && item.status === "partial" ? getActiveVoiceLang() === "en" ? `Picking up where we left off: ${text}` : `刚才没说完，补充一下：${text}` : text;
+		const playChunks = prefixResume && item.status === "partial" ? [spoken] : chunks;
+		setLastReplyText(spoken);
+		setLastActionBadge(item.kind === "approval" ? `🔔 第 ${idx + 1}/${list.length} 条 · 待审批 ${item.code || ""}` : `✅ 第 ${idx + 1}/${list.length} 条 · 任务完成`);
+		await bag.actions.speakWalkReply(playChunks, void 0, { allowNativeFallback: item.kind === "approval" });
+		if (bargeInTriggeredRef.current) updateQueueItemStatus(item.id, { status: "partial" });
+		else updateQueueItemStatus(item.id, { status: "done" });
+	};
+	const applyPlaybackControl = async (ctrl) => {
+		if (!ctrl || !ctrl.kind) return;
+		if (ctrl.kind === "set_speed" && typeof ctrl.speechRate === "number") {
+			const rate = playerRef.current?.setPlaybackRate(ctrl.speechRate) ?? ctrl.speechRate;
+			streamClientRef.current?.setPlaybackRate(rate);
+			setConfig((prev) => {
+				const next = {
+					...prev,
+					prefs: {
+						...prev.prefs,
+						speechRate: rate
+					}
+				};
+				configRef.current = next;
+				return next;
+			});
+			toast(`⏩ 播报语速已调至 ${rate}x`);
+			return;
+		}
+		if (ctrl.kind === "handsfree_pause") {
+			playerRef.current?.stop();
+			bag.actions.stopAllListening("handsfree_pause");
+			setWalkPhase("idle");
+			toast("⏸️ 已静音待命，轻点圆麦可继续对话");
+			return;
+		}
+		if (ctrl.kind === "queue_pause") {
+			coordinatorRef.current?.pause();
+			queuePausedRef.current = true;
+			setQueuePaused(true);
+			playerRef.current?.stop();
+			if (activeQueueItemIdRef.current) updateQueueItemStatus(activeQueueItemIdRef.current, { status: "partial" });
+			syncCoordinatorUi();
+			setWalkPhase("idle");
+			toast("⏸️ 已暂停播报队列");
+			return;
+		}
+		if (ctrl.kind === "queue_resume") {
+			queuePausedRef.current = false;
+			setQueuePaused(false);
+			reconcileBriefingInbox();
+			const coord = coordinatorRef.current;
+			const resumed = coord ? coord.resume({ lang: getActiveVoiceLang() }) : { action: "idle" };
+			syncCoordinatorUi();
+			if (resumed.action === "ask_triage" && resumed.spokenReply) {
+				speakTriagePrompt(resumed.spokenReply, resumed.counts || {
+					approvals: 0,
+					completed: 0,
+					total: 0,
+					hasInterrupted: false
+				});
+				return;
+			}
+			if (resumed.action === "speak_item" && resumed.item) {
+				speakBriefingItem(resumed.item);
+				return;
+			}
+			const nextIdx = queueItemsRef.current.findIndex((it) => it.status === "partial" || it.status === "pending");
+			if (nextIdx >= 0) replayQueueItemAt(nextIdx, { prefixResume: true });
+			else toast("📋 当前没有待播报条目");
+			return;
+		}
+		if (ctrl.kind === "queue_next") {
+			playerRef.current?.stop();
+			if (activeQueueItemIdRef.current) updateQueueItemStatus(activeQueueItemIdRef.current, { status: "skipped" });
+			queuePausedRef.current = false;
+			setQueuePaused(false);
+			const coordSnap = coordinatorRef.current?.getSnapshot();
+			if (coordSnap && coordSnap.totalCount > 0) {
+				coordinatorRef.current?.finishSpeaking();
+				const resumed = coordinatorRef.current.resume({ lang: getActiveVoiceLang() });
+				syncCoordinatorUi();
+				if (resumed.action === "speak_item" && resumed.item) {
+					speakBriefingItem(resumed.item);
+					return;
+				}
+				if (resumed.action === "ask_triage" && resumed.spokenReply) {
+					speakTriagePrompt(resumed.spokenReply, resumed.counts || {
+						approvals: 0,
+						completed: 0,
+						total: 0,
+						hasInterrupted: false
+					});
+					return;
+				}
+			}
+			const list = queueItemsRef.current;
+			const cur = queueCursorRef.current;
+			const nextIdx = list.findIndex((it, i) => i > cur && it.status !== "done" && it.status !== "skipped");
+			if (nextIdx >= 0) replayQueueItemAt(nextIdx);
+			else if (cur + 1 < list.length) replayQueueItemAt(cur + 1);
+			else {
+				setWalkPhase("idle");
+				toast("📋 已经是最后一条了");
+			}
+			return;
+		}
+		if (ctrl.kind === "queue_prev") {
+			playerRef.current?.stop();
+			queuePausedRef.current = false;
+			setQueuePaused(false);
+			const prevIdx = Math.max(0, queueCursorRef.current - 1);
+			if (queueItemsRef.current.length > 0) replayQueueItemAt(prevIdx);
+			else toast("📋 暂无上一条记录");
+			return;
+		}
+		if (ctrl.kind === "queue_repeat") {
+			playerRef.current?.stop();
+			queuePausedRef.current = false;
+			setQueuePaused(false);
+			const cur = queueCursorRef.current >= 0 ? queueCursorRef.current : queueItemsRef.current.length - 1;
+			if (cur >= 0 && queueItemsRef.current[cur]) replayQueueItemAt(cur);
+			else if (lastReplyText) bag.actions.speakWalkReply([lastReplyText]);
+		}
+	};
+	const handleDraftCardAction = async (action) => {
+		if (draftSubmitting) return;
+		if (walkPhaseRef.current === "listening") bag.actions.stopAllListening();
+		setDraftSubmitting(true);
+		try {
+			const res = await apiCall("/api/voice/draft/action", {
+				method: "POST",
+				body: JSON.stringify({
+					voiceSessionId: voiceSessionIdRef.current,
+					action,
+					dryRun: false,
+					lang: getActiveVoiceLang()
+				})
+			});
+			const data = await res.json().catch(() => ({
+				ok: false,
+				error: `HTTP ${res.status}`
+			}));
+			if (!res.ok || !data?.ok) {
+				toast(`⚠️ ${data?.error || "操作失败"}`);
+				return;
+			}
+			setActiveDraft(data.draftCard || null);
+			const reply = String(data.spokenReply || (getActiveVoiceLang() === "en" ? action === "confirm" ? "Task created." : "Cancelled new task draft." : action === "confirm" ? "已创建任务。" : "已取消新建任务。"));
+			setLastReplyText(reply);
+			const badge = action === "confirm" ? "✨ 已确认创建任务" : "🚫 已取消新建草稿";
+			setLastActionBadge(badge);
+			playEarcon(action === "confirm" ? "pin_ok" : "done");
+			const d = /* @__PURE__ */ new Date();
+			const timeStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+			setWalkReceipts((prev) => [{
+				id: `${Date.now()}_card`,
+				time: timeStr,
+				heard: action === "confirm" ? "点击确认创建" : "点击取消草稿",
+				badge,
+				ok: action === "confirm"
+			}, ...prev].slice(0, 3));
+			const chunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [reply];
+			await bag.actions.speakWalkReply(chunks);
+			if (!data.draftCard) scheduleCoordinatorTick(450);
+		} finally {
+			setDraftSubmitting(false);
+		}
+	};
+	const syncCoordinatorUi = () => {
+		const coord = coordinatorRef.current;
+		if (!coord) return;
+		const snap = coord.getSnapshot();
+		queuePausedRef.current = snap.paused;
+		setQueuePaused(snap.paused);
+		if (snap.awaitingTriage || snap.paused && snap.totalCount > 0) setTriageState({
+			approvals: snap.approvalCount,
+			completed: snap.completedCount,
+			total: snap.totalCount,
+			hasInterrupted: snap.hasInterrupted,
+			prompt: snap.lastTriagePrompt || "",
+			paused: snap.paused
+		});
+		else setTriageState(null);
+		if (streamClientRef.current?.isReady()) streamClientRef.current.sendContext({
+			triagePending: snap.awaitingTriage,
+			lang: getActiveVoiceLang()
+		});
+	};
+	const isUserBusyForBriefing = () => {
+		if (drainingBriefingRef.current) return true;
+		if (activeDraftRef.current || activePinRef.current) return true;
+		const phase = walkPhaseRef.current;
+		if (phase === "thinking" || phase === "transcribing" || phase === "speaking") return true;
+		if (phase === "listening") return !Boolean(streamClientRef.current?.isReady() && !streamClientRef.current?.isSpeaking() && !streamClientRef.current?.isUserSpeaking());
+		return false;
+	};
+	const reconcileBriefingInbox = (extra = {}) => {
+		const coord = coordinatorRef.current;
+		if (!coord) return {
+			removed: [],
+			remainingCount: 0,
+			activeItemStale: false
+		};
+		const hubSnap = extra.stateSnapshot || summarizeHubState(window.__dshLastHubState);
+		const mergedReadTs = {
+			...hubSnap.readSessionTimestamps,
+			...extra.readSessionTimestamps || {}
+		};
+		const res = coord.reconcile({
+			activeApprovalKeys: hubSnap.activeApprovalKeys,
+			handledApprovalKeys: extra.handledApprovalKeys || null,
+			readSessionIds: extra.readSessionIds || null,
+			readSessionTimestamps: mergedReadTs,
+			runningSessionKeys: hubSnap.runningSessionKeys
+		});
+		if (res.removed.length > 0) {
+			const removedKeys = new Set(res.removed.map((it) => it.key));
+			const removedIds = new Set(res.removed.map((it) => it.id));
+			const filtered = queueItemsRef.current.filter((qi) => !((qi.status === "pending" || qi.status === "partial") && (removedIds.has(qi.id) || removedKeys.has(qi.key))));
+			if (filtered.length !== queueItemsRef.current.length) syncQueueState(filtered);
+		}
+		syncCoordinatorUi();
+		return res;
+	};
+	const scheduleCoordinatorTick = (delayMs = 180) => {
+		if (coordinatorTickTimerRef.current) clearTimeout(coordinatorTickTimerRef.current);
+		coordinatorTickTimerRef.current = setTimeout(() => {
+			coordinatorTickTimerRef.current = null;
+			runBriefingCoordinatorTick();
+		}, Math.max(20, delayMs));
+	};
+	const speakTriagePrompt = async (spokenText, counts) => {
+		if (!walkOpenRef.current || !spokenText) return;
+		drainingBriefingRef.current = true;
+		let startedAutoListen = false;
+		try {
+			const cfg = configRef.current;
+			const duckMusic = cfg.prefs.duckMusicMode !== false;
+			const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+			const badge = getActiveVoiceLang() === "en" ? `📋 Waiting · ${counts.approvals} approval · ${counts.completed} result` : `📋 待播报请示 · ${counts.approvals} 审批 · ${counts.completed} 结论`;
+			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
+			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
+				streamClientRef.current.sendContext({
+					triagePending: true,
+					lang: getActiveVoiceLang()
+				});
+				playEarcon("listen");
+				setLastReplyText(spokenText);
+				setLastActionBadge(badge);
+				streamClientRef.current.speakChunks([spokenText], spokenText);
+				startedAutoListen = true;
+				return;
+			}
+			if (duckMusic) setWalkAudioSessionMode("transient");
+			playEarcon("listen");
+			setLastReplyText(spokenText);
+			setLastActionBadge(badge);
+			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current);
+			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			await bag.actions.speakWalkReply([spokenText], void 0, {
+				keepAudioSessionAfter: micReadyForAutoListen,
+				allowNativeFallback: true
+			});
+			if (bargeInTriggeredRef.current) {
+				startedAutoListen = true;
+				return;
+			}
+			if ((wantsAutoListen ? micReadyForAutoListen || await canNativeAutoListenNow() : false) && walkOpenRef.current && walkPhaseRef.current === "idle") {
+				startedAutoListen = true;
+				bag.actions.startWalkListening({
+					isAutoFollowUp: true,
+					preferNativeFastReply: true
+				});
+			}
+		} catch {
+			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
+		} finally {
+			drainingBriefingRef.current = false;
+			syncCoordinatorUi();
+			if (!startedAutoListen && coordinatorRef.current?.getSnapshot().totalCount === 0) notifyNativeBackgroundWakeDone();
+		}
+	};
+	const speakBriefingItem = async (nextItem, { spokenPrefix = "" } = {}) => {
+		if (!nextItem || !walkOpenRef.current) return;
+		drainingBriefingRef.current = true;
+		activeBriefingItemRef.current = nextItem;
+		let startedAutoListen = false;
+		let handedToLiveStream = false;
+		let wasStaleSkip = false;
+		const qId = nextItem.id || "";
+		if (qId) {
+			activeQueueItemIdRef.current = qId;
+			const idx = queueItemsRef.current.findIndex((it) => it.id === qId);
+			if (idx >= 0) syncQueueState(queueItemsRef.current.map((it) => it.id === qId ? {
+				...it,
+				status: "playing"
+			} : it), idx);
+		}
+		try {
+			const cfg = configRef.current;
+			const duckMusic = cfg.prefs.duckMusicMode !== false;
+			const dedupeKey = nextItem.kind === "approval" && nextItem.code ? `approval:${nextItem.hostId}:${String(nextItem.code).toUpperCase()}` : `completed:${nextItem.hostId}:${nextItem.agentId || ""}`;
+			const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+			if (isHidden && hasNativeZeroWebViewBackgroundBriefing()) {
+				if (await delegateNativeBackgroundBriefing({
+					kind: nextItem.kind,
+					hostId: nextItem.hostId,
+					hostName: nextItem.hostName,
+					code: nextItem.code || "",
+					agentId: nextItem.agentId || "",
+					title: nextItem.title || "",
+					dedupeKey
+				})) {
+					coordinatorRef.current?.finishSpeaking(qId);
+					if (qId) updateQueueItemStatus(qId, { status: "done" });
+					return;
+				}
+			}
+			if (!await claimNativeBriefingKey(dedupeKey)) {
+				wasStaleSkip = true;
+				coordinatorRef.current?.finishSpeaking(qId);
+				if (qId) updateQueueItemStatus(qId, { status: "done" });
+				return;
+			}
+			const activeLang = getActiveVoiceLang();
+			const res = await apiCall("/api/voice/briefing", {
+				method: "POST",
+				body: JSON.stringify({
+					kind: nextItem.kind,
+					hostId: nextItem.hostId,
+					code: nextItem.code || "",
+					agentId: nextItem.agentId || "",
+					profileId: cfg.activeProfile.id,
+					voiceSessionId: voiceSessionIdRef.current,
+					detailLevel: cfg.prefs.briefingDetail || "detailed",
+					lang: activeLang
+				})
+			});
+			const data = await res.json().catch(() => null);
+			if (!walkOpenRef.current) return;
+			if (!res.ok || !data?.ok || data?.stale) {
+				wasStaleSkip = true;
+				coordinatorRef.current?.finishSpeaking(qId);
+				if (qId) syncQueueState(queueItemsRef.current.filter((it) => it.id !== qId));
+				return;
+			}
+			const rawReply = String(data.spokenReply || "").trim();
+			if (!rawReply) {
+				wasStaleSkip = true;
+				coordinatorRef.current?.finishSpeaking(qId);
+				return;
+			}
+			const spokenText = spokenPrefix ? `${spokenPrefix} ${rawReply}` : rawReply;
+			const baseChunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [rawReply];
+			const chunks = spokenPrefix ? [spokenPrefix, ...baseChunks] : baseChunks;
+			if (qId) updateQueueItemStatus(qId, {
+				spokenText,
+				spokenChunks: chunks
+			});
+			if (data?.focusedApproval) focusedApprovalRef.current = data.focusedApproval;
+			if (data?.focusedSession?.hostId && data?.focusedSession?.agentId) focusedSessionRef.current = {
+				hostId: String(data.focusedSession.hostId),
+				agentId: String(data.focusedSession.agentId),
+				title: String(data.focusedSession.title || nextItem.title || ""),
+				announcedAt: Date.now()
+			};
+			else if (nextItem.kind === "completed" && nextItem.hostId && nextItem.agentId) focusedSessionRef.current = {
+				hostId: nextItem.hostId,
+				agentId: nextItem.agentId,
+				title: nextItem.title || "",
+				announcedAt: Date.now()
+			};
+			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
+			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
+				streamClientRef.current.sendContext({
+					activeHostId: focusedSessionRef.current?.hostId || nextItem.hostId,
+					activeSessionId: focusedSessionRef.current?.agentId || nextItem.agentId || "",
+					focusedApproval: focusedApprovalRef.current,
+					lang: activeLang,
+					triagePending: false
+				});
+				playEarcon(nextItem.kind === "approval" ? "approval" : "done");
+				setLastReplyText(spokenText);
+				setLastActionBadge(nextItem.kind === "approval" ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : "新"}待审批 ${nextItem.code || ""}` : `✅ 任务完成${data?.summarizedByBrain ? " · AI 摘要" : ""}`);
+				streamClientRef.current.speakChunks(chunks, spokenText);
+				handedToLiveStream = true;
+				startedAutoListen = true;
+				return;
+			}
+			if (duckMusic) setWalkAudioSessionMode("transient");
+			playEarcon(nextItem.kind === "approval" ? "approval" : "done");
+			setLastReplyText(spokenText);
+			setLastActionBadge(nextItem.kind === "approval" ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : "新"}待审批 ${nextItem.code || ""}` : `✅ 任务完成${data?.summarizedByBrain ? " · AI 摘要" : ""}`);
+			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current && (nextItem.kind === "approval" || nextItem.kind === "completed" || Boolean(data?.expectReply)));
+			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			await bag.actions.speakWalkReply(chunks, void 0, {
+				keepAudioSessionAfter: micReadyForAutoListen,
+				allowNativeFallback: nextItem.kind === "approval"
+			});
+			if (bargeInTriggeredRef.current) {
+				if (qId) updateQueueItemStatus(qId, { status: "partial" });
+				startedAutoListen = true;
+				return;
+			}
+			coordinatorRef.current?.finishSpeaking(qId);
+			activeBriefingItemRef.current = null;
+			if (qId) updateQueueItemStatus(qId, { status: "done" });
+			const canListenAfterSpeak = wantsAutoListen ? micReadyForAutoListen || await canNativeAutoListenNow() : false;
+			if (canListenAfterSpeak && walkOpenRef.current && walkPhaseRef.current === "idle") {
+				startedAutoListen = true;
+				postNativeVoiceDiag("auto_listen_after_briefing", `kind=${nextItem.kind} phase=${walkPhaseRef.current}`);
+				bag.actions.startWalkListening({
+					isAutoFollowUp: true,
+					preferNativeFastReply: true
+				});
+			} else if (wantsAutoListen) postNativeVoiceDiag("auto_listen_skipped", `kind=${nextItem.kind} can=${canListenAfterSpeak ? 1 : 0} open=${walkOpenRef.current ? 1 : 0} phase=${walkPhaseRef.current}`);
+		} catch {
+			coordinatorRef.current?.finishSpeaking(qId);
+			activeBriefingItemRef.current = null;
+			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
+		} finally {
+			drainingBriefingRef.current = false;
+			if (!handedToLiveStream && !bargeInTriggeredRef.current) activeBriefingItemRef.current = null;
+			syncCoordinatorUi();
+			const remaining = coordinatorRef.current?.getSnapshot().totalCount || 0;
+			if (wasStaleSkip && walkOpenRef.current && remaining > 0) scheduleCoordinatorTick(80);
+			else if (!handedToLiveStream && !startedAutoListen && walkOpenRef.current && walkPhaseRef.current === "idle" && remaining > 0) scheduleCoordinatorTick(280);
+			else if (!startedAutoListen && remaining === 0) notifyNativeBackgroundWakeDone();
+		}
+	};
+	const runBriefingCoordinatorTick = async () => {
+		if (!walkOpenRef.current || drainingBriefingRef.current) return;
+		reconcileBriefingInbox();
+		const coord = coordinatorRef.current;
+		if (!coord) return;
+		const next = coord.decideNextAction({
+			isUserBusy: isUserBusyForBriefing(),
+			lang: getActiveVoiceLang()
+		});
+		syncCoordinatorUi();
+		if (next.action === "ask_triage" && next.spokenReply) {
+			await speakTriagePrompt(next.spokenReply, next.counts || {
+				approvals: 0,
+				completed: 0,
+				total: 0,
+				hasInterrupted: false
+			});
+			return;
+		}
+		if (next.action === "speak_item" && next.item) await speakBriefingItem(next.item);
+	};
+	const handleTriageDecision = async (decisionOrText, { fromButton = false, heardLabel = "" } = {}) => {
+		const coord = coordinatorRef.current;
+		if (!coord) return false;
+		reconcileBriefingInbox();
+		const lang = getActiveVoiceLang();
+		const res = coord.applyTriageDecision(decisionOrText, { lang });
+		if (!res.handled) return false;
+		syncCoordinatorUi();
+		const badge = (lang === "en" ? {
+			approvals_first: "🔔 Approvals First",
+			completed_first: "✅ Results First",
+			continue_all: "▶️ Continuing All",
+			defer: "⏸️ Deferred for Later",
+			pick_index: "▶️ Playing Picked Item"
+		} : {
+			approvals_first: "🔔 先听待审批",
+			completed_first: "✅ 先听任务结论",
+			continue_all: "▶️ 顺序继续播报",
+			defer: "⏸️ 已暂存稍后再播",
+			pick_index: "▶️ 播报指定条目"
+		})[res.decisionKind || "continue_all"] || "▶️ 播报调度";
+		setLastActionBadge(badge);
+		if (heardLabel || typeof decisionOrText === "string") {
+			const d = /* @__PURE__ */ new Date();
+			const tStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+			setWalkReceipts((prev) => [{
+				id: `${Date.now()}_tr`,
+				time: tStr,
+				heard: (heardLabel || String(decisionOrText)).slice(0, 28),
+				badge,
+				ok: true
+			}, ...prev].slice(0, 3));
+		}
+		playEarcon("done");
+		if (res.decisionKind === "defer" || !res.nextItem) {
+			const reply = String(res.spokenReply || "").trim();
+			if (reply) {
+				setLastReplyText(reply);
+				if (streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline") streamClientRef.current.speakChunks([reply], reply);
+				else if (!fromButton || configRef.current?.prefs?.autoPlayWalkReplies !== false) bag.actions.speakWalkReply([reply]);
+			}
+			return true;
+		}
+		if (walkPhaseRef.current === "listening" && !streamClientRef.current?.isActive()) bag.actions.stopAllListening("triage_choice");
+		speakBriefingItem(res.nextItem, { spokenPrefix: res.spokenPrefix || "" });
+		return true;
+	};
+	A(() => {
+		const onSessionRead = (ev) => {
+			const sid = String(ev?.detail?.sessionId || "").trim();
+			const readTs = Number(ev?.detail?.readTs) || Date.now();
+			if (!sid) return;
+			reconcileBriefingInbox({
+				readSessionIds: /* @__PURE__ */ new Set([sid]),
+				readSessionTimestamps: { [sid]: readTs }
+			});
+		};
+		const onHubState = (ev) => {
+			if (!configLoadedRef.current) bag.actions.refreshConfig(true);
+			const snap = summarizeHubState(ev?.detail || window.__dshLastHubState);
+			setHubSummary(snap);
+			if (!walkOpenRef.current) return;
+			reconcileBriefingInbox({ stateSnapshot: snap });
+			const mode = configRef.current?.prefs?.proactiveBriefing || "approvals";
+			if (mode === "manual") return;
+			const busyNow = isUserBusyForBriefing();
+			let enqueued = false;
+			const addedQueueItems = [];
+			for (const a of snap.approvals) {
+				const k = `${a.hostId}:${a.code}`;
+				if (seenApprovalsRef.current.has(k)) continue;
+				seenApprovalsRef.current.add(k);
+				const qItemId = `qi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+				const enqRes = coordinatorRef.current?.enqueue({
+					id: qItemId,
+					kind: "approval",
+					key: k,
+					hostId: a.hostId,
+					hostName: a.hostName,
+					code: a.code,
+					agentId: a.agentId,
+					title: a.title || a.code
+				}, { isUserBusy: busyNow });
+				if (enqRes?.added) {
+					addedQueueItems.push({
+						id: enqRes.item.id,
+						kind: "approval",
+						priority: 0,
+						key: k,
+						hostId: a.hostId,
+						hostName: a.hostName,
+						code: a.code,
+						agentId: a.agentId,
+						title: a.title || a.code,
+						status: "pending",
+						createdAt: Date.now()
+					});
+					enqueued = true;
+				}
+			}
+			if (mode === "all") {
+				const nowTs = Date.now();
+				for (const c of snap.completedKeys) {
+					if (seenCompletedRef.current.has(c.key)) continue;
+					seenCompletedRef.current.add(c.key);
+					const alreadyReadAt = Number(snap.readSessionTimestamps[c.agentId] || 0);
+					if (alreadyReadAt > 0 && c.conclusionAt > 0 && alreadyReadAt >= c.conclusionAt) continue;
+					if (nowTs - (recentPushAgentsRef.current.get(`${c.hostId}:${c.agentId}`) || 0) < 18e3) continue;
+					const qItemId = `qi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+					const enqRes = coordinatorRef.current?.enqueue({
+						id: qItemId,
+						kind: "completed",
+						key: c.key,
+						hostId: c.hostId,
+						hostName: c.hostName,
+						agentId: c.agentId,
+						title: c.title || "任务完成",
+						conclusionAt: c.conclusionAt
+					}, { isUserBusy: busyNow });
+					if (enqRes?.added) {
+						addedQueueItems.push({
+							id: enqRes.item.id,
+							kind: "completed",
+							priority: 1,
+							key: c.key,
+							hostId: c.hostId,
+							hostName: c.hostName,
+							agentId: c.agentId,
+							title: c.title || "任务完成",
+							status: "pending",
+							createdAt: Date.now()
+						});
+						enqueued = true;
+					}
+				}
+			}
+			if (addedQueueItems.length > 0) syncQueueState([...queueItemsRef.current, ...addedQueueItems]);
+			syncCoordinatorUi();
+			if (enqueued && !isUserBusyForBriefing()) scheduleCoordinatorTick(160);
+		};
+		window.addEventListener("dsh:hub-state", onHubState);
+		window.addEventListener("dsh:session-read", onSessionRead);
+		return () => {
+			window.removeEventListener("dsh:hub-state", onHubState);
+			window.removeEventListener("dsh:session-read", onSessionRead);
+		};
+	}, []);
+	Object.assign(bag.actions, {
+		syncQueueState,
+		updateQueueItemStatus,
+		replayQueueItemAt,
+		applyPlaybackControl,
+		handleDraftCardAction,
+		syncCoordinatorUi,
+		isUserBusyForBriefing,
+		reconcileBriefingInbox,
+		scheduleCoordinatorTick,
+		speakTriagePrompt,
+		speakBriefingItem,
+		runBriefingCoordinatorTick,
+		handleTriageDecision
+	});
+}
+// hub/web/src/voice/useWalkAudioPipeline.ts
+function useWalkAudioPipeline(bag) {
+	const { setWalkPhase, setMicLevel, setLastUserText, setLivePartialText, setStreamActiveLabel, setStreamConnecting, setLastReplyText, setLastActionBadge, setLastLatencyBadge, setWalkReceipts, setActiveDraft, setActivePin, setWalkTextInputOpen } = bag.setters;
+	const { recorderRef, streamClientRef, bargeInMonitorRef, playerRef, nativeRecRef, activeSpeakingTextRef, bargeInTriggeredRef, bargeInVerifyingRef, voiceSessionIdRef, focusedApprovalRef, focusedSessionRef, coordinatorRef, activeBriefingItemRef, activeDraftRef, activePinRef, walkOpenRef, walkPhaseRef, aiTabActiveRef, walkTextInputOpenRef, userPausedHandsFreeRef, lastKeepAliveSigRef, configRef } = bag.refs;
+	const stopAllListening = (reason = "abort", { skipRearmKeepAlive = false } = {}) => {
+		bargeInMonitorRef.current?.stop();
+		let stoppedStream = false;
+		if (streamClientRef.current?.isActive()) {
+			stoppedStream = true;
+			postNativeVoiceDiag("stream_stopped", `reason=${reason}`);
+			streamClientRef.current.stop();
+			setStreamConnecting(false);
+			setStreamActiveLabel("");
+			setLivePartialText("");
+			lastKeepAliveSigRef.current = "";
+		} else setStreamConnecting(false);
+		if (recorderRef.current?.isRecording()) {
+			const st = recorderRef.current.getLastStats();
+			postNativeVoiceDiag("listen_aborted", `reason=${reason} dur=${st.durMs} frames=${st.frames} min=${st.minLvl} max=${st.maxLvl} floor=${st.noiseFloor} jsSpeech=${st.jsHadSpeech ? 1 : 0}`);
+			recorderRef.current.stop();
+		}
+		if (nativeRecRef.current) {
+			try {
+				nativeRecRef.current.stop();
+			} catch {}
+			nativeRecRef.current = null;
+		}
+		setMicLevel(0);
+		if (walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") setWalkPhase("idle");
+		if (stoppedStream && !skipRearmKeepAlive && walkOpenRef.current) bag.actions.syncNativeWalkKeepAlive(true, `stop_${reason}`, { force: true });
+	};
+	const handleVerifiedBargeInCandidate = async (rec) => {
+		if (!walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current || bargeInVerifyingRef.current) return;
+		if (!rec?.wavBase64 || rec.byteLength < 2e3) return;
+		bargeInVerifyingRef.current = true;
+		playerRef.current?.setVolume(.25);
+		try {
+			const cfg = configRef.current;
+			const res = await apiCall("/api/voice/stt", {
+				method: "POST",
+				body: JSON.stringify({
+					audioBase64: rec.wavBase64,
+					mimeType: "audio/wav",
+					profileId: cfg.activeProfile.id,
+					lang: getActiveVoiceLang()
+				})
+			});
+			const data = await res.json().catch(() => null);
+			if (!walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current) return;
+			const rawText = res.ok && data?.ok && !data?.silence ? String(data.text || "").trim() : "";
+			const hasPendingApproval = Boolean(focusedApprovalRef.current || summarizeHubState(window.__dshLastHubState).approvals.length > 0);
+			const verdict = evaluateBargeInUtterance(rawText, activeSpeakingTextRef.current, { hasPendingApproval });
+			if (!verdict.accept) {
+				postNativeVoiceDiag("barge_in_rejected", `reason=${verdict.reason} app=${hasPendingApproval ? 1 : 0} txt=${rawText.slice(0, 32)}`);
+				playerRef.current?.setVolume(1);
+				return;
+			}
+			bargeInTriggeredRef.current = true;
+			bargeInMonitorRef.current?.stop();
+			playerRef.current?.stop();
+			playerRef.current?.setVolume(1);
+			postNativeVoiceDiag("barge_in_accepted", `reason=${verdict.reason} stopOnly=${verdict.stopOnly ? 1 : 0} len=${verdict.cleaned.length}`);
+			if (verdict.stopOnly) {
+				if (activeBriefingItemRef.current) {
+					coordinatorRef.current?.markInterruptedUnresolved(activeBriefingItemRef.current, { byStopOnly: true });
+					activeBriefingItemRef.current = null;
+					bag.actions.syncCoordinatorUi();
+				}
+				setLastUserText(verdict.cleaned);
+				setLastActionBadge("🔇 已语音打断播报");
+				setWalkPhase("idle");
+				playEarcon("done");
+				if (cfg.prefs.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+				return;
+			}
+			playEarcon("pin_ok");
+			const wavKb = Math.max(1, Math.round(rec.byteLength / 1024));
+			handleWalkUserText(verdict.cleaned, data?.latencyMs ?? 0, wavKb);
+		} catch {
+			if (walkPhaseRef.current === "speaking" && !bargeInTriggeredRef.current) playerRef.current?.setVolume(1);
+		} finally {
+			bargeInVerifyingRef.current = false;
+		}
+	};
+	const speakWalkReply = async (chunks, onFirstTtsMs, opts = {}) => {
+		const cfg = configRef.current;
+		const duckMusic = cfg.prefs.duckMusicMode !== false;
+		if (!cfg.prefs.autoPlayWalkReplies) {
+			setWalkPhase("idle");
+			if (duckMusic && !opts.keepAudioSessionAfter) setWalkAudioSessionMode("ambient");
+			return;
+		}
+		const useCloud = cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native";
+		const hasCloudStt = Boolean(cfg.activeProfile?.stt?.provider && cfg.activeProfile.stt.provider !== "native");
+		activeSpeakingTextRef.current = (chunks || []).join(" ");
+		bargeInTriggeredRef.current = false;
+		bargeInVerifyingRef.current = false;
+		playerRef.current?.setVolume(1);
+		setWalkPhase("speaking");
+		if (Boolean(opts.enableBargeIn !== false && walkOpenRef.current && cfg.prefs.autoListenAfterBriefing && hasCloudStt)) canNativeAutoListenNow().then((canNow) => {
+			if (!canNow || !walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current) return;
+			bargeInMonitorRef.current?.start({
+				minSpeechMs: 420,
+				vadSilenceMs: 700,
+				maxDurationMs: 1e4,
+				rmsThreshold: .028,
+				onCandidate: (rec) => {
+					handleVerifiedBargeInCandidate(rec);
+				}
+			});
+		});
+		try {
+			await playerRef.current.speakChunksProgressive(chunks, {
+				useCloudTts: Boolean(useCloud),
+				allowNativeFallback: Boolean(opts.allowNativeFallback),
+				speechRate: cfg.prefs.speechRate || 1,
+				duckMusicMode: duckMusic,
+				keepAudioSessionAfter: Boolean(opts.keepAudioSessionAfter),
+				fetchTts: async (text, signal) => {
+					return (await apiCall("/api/voice/tts", {
+						method: "POST",
+						signal,
+						body: JSON.stringify({
+							text,
+							profileId: cfg.activeProfile.id
+						})
+					})).json().catch(() => ({ ok: false }));
+				},
+				onFirstLatency: onFirstTtsMs,
+				onCloudTtsError: () => {
+					toast("⚠️ 豆包语音偶发波动，已跳过该段（未混入机器音）");
+				},
+				onStateChange: (playing) => {
+					if (!playing && walkPhaseRef.current === "speaking") setWalkPhase("idle");
+				}
+			});
+		} finally {
+			bargeInMonitorRef.current?.stop();
+			playerRef.current?.setVolume(1);
+			if (walkPhaseRef.current === "speaking") setWalkPhase("idle");
+		}
+	};
+	const handleWalkUserText = async (spokenText, sttMs = null, wavKb = null, fromTextInput = false) => {
+		const clean = String(spokenText || "").trim();
+		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
+		const activeLang = getActiveVoiceLang();
+		if (!clean) {
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+			setLastReplyText(activeLang === "en" ? "I did not hear clear speech. Tap the mic orb and try again." : "刚才没有听到清晰人声，轻点圆球再说一次。");
+			return;
+		}
+		setLastUserText(clean);
+		const coord = coordinatorRef.current;
+		const coordSnap = coord?.getSnapshot();
+		if (coord && coordSnap && (coordSnap.awaitingTriage || coordSnap.paused && coordSnap.totalCount > 0)) {
+			const decision = parseTriageDecision(clean, activeLang);
+			if (decision) {
+				setWalkPhase("idle");
+				await bag.actions.handleTriageDecision(decision, { heardLabel: clean });
+				return;
+			}
+		}
+		const interruptedItem = activeBriefingItemRef.current;
+		activeBriefingItemRef.current = null;
+		if (coord && !activeDraftRef.current && !activePinRef.current) {
+			coord.markUserBusy();
+			bag.actions.syncCoordinatorUi();
+		}
+		setWalkPhase("thinking");
+		setLastActionBadge("");
+		try {
+			const snap = summarizeHubState(window.__dshLastHubState);
+			const recentFocused = focusedSessionRef.current && Date.now() - focusedSessionRef.current.announcedAt < 18e4 ? focusedSessionRef.current : null;
+			const res = await apiCall("/api/voice/turn", {
+				method: "POST",
+				body: JSON.stringify({
+					text: clean,
+					voiceSessionId: voiceSessionIdRef.current,
+					activeHostId: recentFocused?.hostId || snap.activeHostId,
+					activeSessionId: recentFocused?.agentId || snap.activeSessionId,
+					focusedApproval: focusedApprovalRef.current,
+					profileId: configRef.current.activeProfile.id,
+					lang: activeLang,
+					dryRun: false
+				})
+			});
+			const data = await res.json().catch(() => ({
+				ok: false,
+				error: `HTTP ${res.status}`
+			}));
+			if (!res.ok || !data?.ok) {
+				if (interruptedItem && coord) {
+					coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
+					bag.actions.syncCoordinatorUi();
+				}
+				playEarcon("alert");
+				setWalkPhase("idle");
+				if (duckMusic) setWalkAudioSessionMode("ambient");
+				const errMsg = data?.error || (activeLang === "en" ? "Voice brain request failed. Check API key and network." : "语音大脑调用失败，请检查密钥与网络");
+				setLastReplyText(errMsg);
+				setLastActionBadge("❌ 调用失败");
+				return;
+			}
+			if (data.execution?.executed && [
+				"approve",
+				"reject",
+				"answer_question"
+			].includes(String(data.execution.type || ""))) {
+				const handledHost = String(data.execution?.approval?.hostId || data.execution?.hostId || data.action?.hostId || "");
+				const handledCode = String(data.execution?.approval?.code || data.action?.code || "").toUpperCase();
+				if (handledHost && handledCode) bag.actions.reconcileBriefingInbox({ handledApprovalKeys: /* @__PURE__ */ new Set([`${handledHost}:${handledCode}`]) });
+				const resolvedInterrupted = Boolean(interruptedItem && interruptedItem.kind === "approval" && (!handledCode || String(interruptedItem.code || "").toUpperCase() === handledCode));
+				if (interruptedItem && !resolvedInterrupted && coord) {
+					coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
+					bag.actions.syncCoordinatorUi();
+				}
+			} else if (interruptedItem && coord) {
+				coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
+				bag.actions.syncCoordinatorUi();
+			}
+			const reply = String(data.spokenReply || (activeLang === "en" ? "Done." : "已处理。"));
+			const chunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length ? data.spokenChunks : [reply];
+			setLastReplyText(reply);
+			setActivePin(data.pinChallenge || null);
+			if (data.draftCard !== void 0) setActiveDraft(data.draftCard || null);
+			if (data.focusedSession?.hostId && data.focusedSession?.agentId) focusedSessionRef.current = {
+				hostId: String(data.focusedSession.hostId),
+				agentId: String(data.focusedSession.agentId),
+				title: String(data.focusedSession.title || ""),
+				announcedAt: Date.now()
+			};
+			if (data.nextFocusedApproval !== void 0) focusedApprovalRef.current = data.nextFocusedApproval || null;
+			else if (data.execution?.executed) focusedApprovalRef.current = null;
+			const pushReceipt = (heard, badge, ok) => {
+				const d = /* @__PURE__ */ new Date();
+				const hh = String(d.getHours()).padStart(2, "0");
+				const mm = String(d.getMinutes()).padStart(2, "0");
+				const ss = String(d.getSeconds()).padStart(2, "0");
+				setWalkReceipts((prev) => [{
+					id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+					time: `${hh}:${mm}:${ss}`,
+					heard: heard.slice(0, 28),
+					badge,
+					ok
+				}, ...prev].slice(0, 3));
+			};
+			if (data.playbackControl && data.playbackControl.kind) {
+				const pc = data.playbackControl;
+				const pcBadge = pc.kind === "set_speed" ? `⏩ 语速 ${pc.speechRate}x` : pc.kind === "queue_next" ? "⏭️ 下一条" : pc.kind === "queue_prev" ? "⏮️ 上一条" : pc.kind === "queue_repeat" ? "🔁 重播" : pc.kind === "handsfree_pause" ? "⏸️ 已静音待命" : pc.kind === "queue_pause" ? "⏸️ 已暂停播报" : "▶️ 继续播报";
+				setLastActionBadge(pcBadge);
+				pushReceipt(clean, pcBadge, true);
+				playEarcon("done");
+				if (pc.kind === "handsfree_pause" || pc.kind === "queue_pause") {
+					userPausedHandsFreeRef.current = true;
+					await bag.actions.applyPlaybackControl(pc);
+					await speakWalkReply(chunks);
+					return;
+				}
+				await bag.actions.applyPlaybackControl(pc);
+				if (pc.kind === "set_speed") {
+					const keepLoop = Boolean(!fromTextInput && aiTabActiveRef.current && walkOpenRef.current && configRef.current.prefs.autoVad && configRef.current.prefs.autoListenAfterBriefing && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current);
+					const keepAudio = keepLoop ? await canNativeAutoListenNow() : false;
+					await speakWalkReply(chunks, void 0, { keepAudioSessionAfter: keepAudio });
+					if (keepLoop && !bargeInTriggeredRef.current && walkOpenRef.current && walkPhaseRef.current === "idle") bag.actions.startWalkListening({
+						isAutoFollowUp: true,
+						noSpeechTimeoutMs: 14e3,
+						silentOnNoMic: true
+					});
+				}
+				return;
+			}
+			if (data.fastPath === "l2_pin_matched") {
+				playEarcon("pin_ok");
+				const b = `🔓 确认码通过 · 已放行 ${data.action?.code || ""}`.trim();
+				setLastActionBadge(b);
+				pushReceipt(clean, b, true);
+			} else if (data.action?.type === "stage_new_task" || data.draftCard) {
+				playEarcon("listen");
+				const b = data.draftCard?.status === "awaiting_confirm" ? "📝 等待确认新建任务" : "📝 核对新建任务信息";
+				setLastActionBadge(b);
+				pushReceipt(clean, b, true);
+			} else if (data.execution?.requiresPin) {
+				playEarcon("alert");
+				const b = `⚠️ 高危需念确认码 ${data.pinChallenge?.pin || ""}`.trim();
+				setLastActionBadge(b);
+				pushReceipt(clean, b, false);
+			} else if (data.execution?.ambiguousApprovals || data.action?.ambiguousApprovals) {
+				playEarcon("alert");
+				const b = "🔢 多条待审批 · 请说编号";
+				setLastActionBadge(b);
+				pushReceipt(clean, b, false);
+			} else if (data.execution?.executed) {
+				playEarcon("pin_ok");
+				const slotStr = data.execution?.approval?.slot ? ` ${data.execution.approval.slot}号` : "";
+				const b = {
+					approve: `✅ 已放行${slotStr}`,
+					reject: `🚫 已拒绝${slotStr}`,
+					answer_question: `✅ 已提交选择${slotStr}`,
+					send_prompt: "📤 已发送追问",
+					create_task: "✨ 已新建任务",
+					stop_session: "⏹ 已发送停止指令",
+					focus_session: "🎯 已切换锁定会话",
+					pin_session: "📌 已更新置顶",
+					rename_session: "✏️ 已重命名会话",
+					switch_model: "🧠 已切换模型",
+					delete_session: "🗑️ 已删除会话"
+				}[data.execution.type] || `✅ ${data.execution.type}`;
+				setLastActionBadge(b);
+				pushReceipt(clean, b, true);
+			} else if (data.action?.type === "query_status" || data.action?.type === "inspect_session") {
+				const b = "📊 状态播报（未改状态）";
+				setLastActionBadge(b);
+				pushReceipt(clean, b, true);
+			} else {
+				const b = "⏸️ 未执行操作";
+				setLastActionBadge(b);
+				pushReceipt(clean, b, false);
+			}
+			const baseMetrics = [];
+			if (wavKb !== null) baseMetrics.push(`WAV ${wavKb}KB`);
+			if (sttMs !== null) baseMetrics.push(`STT ${sttMs}ms`);
+			baseMetrics.push(`大脑 ${data.latencyMs ?? 0}ms${data.fastPath ? " ⚡" : ""}`);
+			setLastLatencyBadge(baseMetrics.join(" · "));
+			const stayHandsFreeLoop = Boolean(!fromTextInput && aiTabActiveRef.current && walkOpenRef.current && configRef.current.prefs.autoVad && configRef.current.prefs.autoListenAfterBriefing && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current);
+			const wantsAutoListen = Boolean(!fromTextInput && !walkTextInputOpenRef.current && (data.expectReply || stayHandsFreeLoop) && configRef.current.prefs.autoListenAfterBriefing && walkOpenRef.current);
+			const shouldAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			await speakWalkReply(chunks, (ttsMs) => {
+				setLastLatencyBadge([...baseMetrics, `TTS ${ttsMs}ms`].join(" · "));
+			}, { keepAudioSessionAfter: shouldAutoListen });
+			if (bargeInTriggeredRef.current) return;
+			if ((wantsAutoListen ? shouldAutoListen || await canNativeAutoListenNow() : false) && walkOpenRef.current && walkPhaseRef.current === "idle") {
+				postNativeVoiceDiag("auto_listen_after_turn", `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0}`);
+				bag.actions.startWalkListening({
+					isAutoFollowUp: true,
+					preferNativeFastReply: true,
+					noSpeechTimeoutMs: aiTabActiveRef.current ? 14e3 : 7e3,
+					silentOnNoMic: true
+				});
+			} else if (walkOpenRef.current && walkPhaseRef.current === "idle" && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) bag.actions.scheduleCoordinatorTick(400);
+		} catch (err) {
+			playEarcon("alert");
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+			setLastReplyText(err?.message || "网络异常，请稍后再试");
+			setLastActionBadge("❌ 网络异常");
+		}
+	};
+	const handleWalkWavReady = async (rec, isAutoFollowUp = false) => {
+		setMicLevel(0);
+		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
+		const st = recorderRef.current?.getLastStats();
+		postNativeVoiceDiag("wav_ready", `auto=${isAutoFollowUp ? 1 : 0} reason=${rec.stopReason || "-"} timeout=${rec.silentTimeout ? 1 : 0} speech=${rec.hadSpeech ? 1 : 0} bytes=${rec.byteLength} frames=${st?.frames ?? 0} floor=${st?.noiseFloor ?? 0} max=${st?.maxLvl ?? 0}`);
+		if (rec.silentTimeout || isAutoFollowUp && !rec.hadSpeech) {
+			postNativeVoiceDiag("auto_listen_silent_exit", `timeout=${rec.silentTimeout ? 1 : 0} hadSpeech=${rec.hadSpeech ? 1 : 0} bytes=${rec.byteLength}`);
+			setWalkPhase("idle");
+			if (aiTabActiveRef.current) setLastActionBadge("⏸️ 暂未听到说话 · 已待命");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+			if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) bag.actions.scheduleCoordinatorTick(350);
+			else notifyNativeBackgroundWakeDone();
+			return;
+		}
+		const wavKb = Math.max(1, Math.round(rec.byteLength / 1024));
+		if (rec.byteLength < 1600) {
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+			return;
+		}
+		setWalkPhase("transcribing");
+		try {
+			const res = await apiCall("/api/voice/stt", {
+				method: "POST",
+				body: JSON.stringify({
+					audioBase64: rec.wavBase64,
+					mimeType: "audio/wav",
+					profileId: configRef.current.activeProfile.id,
+					lang: getActiveVoiceLang()
+				})
+			});
+			const data = await res.json().catch(() => ({
+				ok: false,
+				error: `HTTP ${res.status}`
+			}));
+			postNativeVoiceDiag("stt_done", `ok=${res.ok && data?.ok ? 1 : 0} silence=${data?.silence ? 1 : 0} len=${String(data?.text || "").length} ms=${data?.latencyMs ?? 0}`);
+			if (!res.ok || !data?.ok) {
+				playEarcon("alert");
+				setWalkPhase("idle");
+				if (duckMusic) setWalkAudioSessionMode("ambient");
+				setLastReplyText(data?.error || "云端语音识别失败，请在语音配置检查密钥");
+				setLastActionBadge("❌ STT 失败");
+				return;
+			}
+			if (data.silence || !String(data.text || "").trim()) {
+				setWalkPhase("idle");
+				if (duckMusic) setWalkAudioSessionMode("ambient");
+				if (!isAutoFollowUp) {
+					playEarcon("alert");
+					setLastReplyText("没有检测到清晰人声（静音），轻点圆球重新说。");
+					setLastActionBadge("❓ 未听清 · 未执行");
+					setLastLatencyBadge(`WAV ${wavKb}KB · STT ${data.latencyMs ?? 0}ms · 静音`);
+				} else if (rec.hadSpeech) {
+					playEarcon("alert");
+					setLastActionBadge("❓ 刚没听清 · 未执行");
+					setLastLatencyBadge(`WAV ${wavKb}KB · STT 静音`);
+				}
+				return;
+			}
+			await handleWalkUserText(data.text, data.latencyMs ?? 0, wavKb);
+		} catch (err) {
+			playEarcon("alert");
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+			setLastReplyText(err?.message || "语音上传失败");
+			setLastActionBadge("❌ 网络失败");
+		}
+	};
+	const startNativeWalkSpeech = (isAutoFollowUp = false) => {
+		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
+		const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+		if (!SR) {
+			if (!isAutoFollowUp) {
+				toast("当前浏览器不支持原生语音识别，可在「配置」添加云端 STT 密钥或使用下方文字输入");
+				setWalkTextInputOpen(true);
+			}
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+			return;
+		}
+		setWalkAudioSessionMode("play-and-record");
+		const rec = new SR();
+		rec.lang = getActiveVoiceLang() === "en" ? "en-US" : "zh-CN";
+		rec.interimResults = true;
+		rec.continuous = false;
+		let finalText = "";
+		let gotAnyResult = false;
+		const t0 = Date.now();
+		const silenceGuard = isAutoFollowUp ? setTimeout(() => {
+			if (!gotAnyResult && nativeRecRef.current === rec) try {
+				rec.stop();
+			} catch {}
+		}, 5500) : null;
+		rec.onresult = (ev) => {
+			gotAnyResult = true;
+			let txt = "";
+			for (let i = 0; i < ev.results.length; i += 1) txt += ev.results[i][0]?.transcript || "";
+			finalText = txt.trim();
+			if (finalText) setLastUserText(finalText);
+		};
+		rec.onerror = () => {
+			if (silenceGuard) clearTimeout(silenceGuard);
+			nativeRecRef.current = null;
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+		};
+		rec.onend = () => {
+			if (silenceGuard) clearTimeout(silenceGuard);
+			nativeRecRef.current = null;
+			const elapsed = Date.now() - t0;
+			if (finalText) handleWalkUserText(finalText, elapsed, null);
+			else {
+				setWalkPhase("idle");
+				if (duckMusic) setWalkAudioSessionMode("ambient");
+				if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) bag.actions.scheduleCoordinatorTick(350);
+			}
+		};
+		nativeRecRef.current = rec;
+		setWalkPhase("listening");
+		playEarcon("listen");
+		try {
+			rec.start();
+		} catch {
+			if (silenceGuard) clearTimeout(silenceGuard);
+			nativeRecRef.current = null;
+			setWalkPhase("idle");
+			if (duckMusic) setWalkAudioSessionMode("ambient");
+		}
+	};
+	Object.assign(bag.actions, {
+		stopAllListening,
+		handleVerifiedBargeInCandidate,
+		speakWalkReply,
+		handleWalkUserText,
+		handleWalkWavReady,
+		startNativeWalkSpeech
+	});
+}
+// hub/web/src/voice/useWalkStreamAndBench.ts
+function useWalkStreamAndBench(bag) {
+	const { config, activePin, benchDryRun, benchText, benchRecording } = bag.state;
+	const { setLabOpen, setLabInitialView, setLabEditCredId, setConfig, setSoundChecking, setSoundCheckMsg, setWalkPhase, setMicLevel, setLastUserText, setLivePartialText, setStreamActiveLabel, setStreamConnecting, setLastReplyText, setLastActionBadge, setLastLatencyBadge, setWalkReceipts, setActiveDraft, setActivePin, setBenchText, setBenchRunning, setBenchRecording, setBenchReport } = bag.setters;
+	const { recorderRef, streamClientRef, assistantStreamBufRef, playerRef, nativeRecRef, voiceSessionIdRef, focusedApprovalRef, focusedSessionRef, coordinatorRef, activeBriefingItemRef, walkOpenRef, walkPhaseRef, aiTabActiveRef, userPausedHandsFreeRef, lastKeepAliveSigRef, configRef } = bag.refs;
+	const applyStreamTurnResult = (data, heardText = "", fromRealtimeTool = false) => {
+		if (!data || !data.ok) return;
+		const clean = String(heardText || data.userText || "").trim();
+		if (data.fastPath === "triage_decision" && data.triageDecision) {
+			bag.actions.handleTriageDecision(data.triageDecision, { heardLabel: clean });
+			return;
+		}
+		const reply = String(data.spokenReply || "").trim();
+		if (reply && !fromRealtimeTool) setLastReplyText(reply);
+		setActivePin(data.pinChallenge || null);
+		if (data.draftCard !== void 0) setActiveDraft(data.draftCard || null);
+		if (data.focusedSession?.hostId && data.focusedSession?.agentId) {
+			focusedSessionRef.current = {
+				hostId: String(data.focusedSession.hostId),
+				agentId: String(data.focusedSession.agentId),
+				title: String(data.focusedSession.title || ""),
+				announcedAt: Date.now()
+			};
+			streamClientRef.current?.sendContext({
+				activeHostId: String(data.focusedSession.hostId),
+				activeSessionId: String(data.focusedSession.agentId),
+				focusedApproval: focusedApprovalRef.current,
+				lang: getActiveVoiceLang()
+			});
+		}
+		if (data.nextFocusedApproval !== void 0) focusedApprovalRef.current = data.nextFocusedApproval || null;
+		else if (data.execution?.executed) focusedApprovalRef.current = null;
+		if (data.execution?.executed && [
+			"approve",
+			"reject",
+			"answer_question"
+		].includes(String(data.execution.type || ""))) {
+			const handledHost = String(data.execution?.approval?.hostId || data.execution?.hostId || data.action?.hostId || "");
+			const handledCode = String(data.execution?.approval?.code || data.action?.code || "").toUpperCase();
+			if (handledHost && handledCode) bag.actions.reconcileBriefingInbox({ handledApprovalKeys: /* @__PURE__ */ new Set([`${handledHost}:${handledCode}`]) });
+			if (activeBriefingItemRef.current?.kind === "approval" && (!handledCode || String(activeBriefingItemRef.current.code || "").toUpperCase() === handledCode)) {
+				coordinatorRef.current?.finishSpeaking(activeBriefingItemRef.current.id);
+				activeBriefingItemRef.current = null;
+				bag.actions.syncCoordinatorUi();
+			}
+		} else if (data.playbackControl?.kind !== "barge_in_stop") {
+			coordinatorRef.current?.markUserBusy();
+			bag.actions.syncCoordinatorUi();
+		}
+		const pushReceipt = (heard, badge, ok) => {
+			const d = /* @__PURE__ */ new Date();
+			const hh = String(d.getHours()).padStart(2, "0");
+			const mm = String(d.getMinutes()).padStart(2, "0");
+			const ss = String(d.getSeconds()).padStart(2, "0");
+			setWalkReceipts((prev) => [{
+				id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+				time: `${hh}:${mm}:${ss}`,
+				heard: (heard || "语音指令").slice(0, 28),
+				badge,
+				ok
+			}, ...prev].slice(0, 3));
+		};
+		if (data.playbackControl && data.playbackControl.kind) {
+			const pc = data.playbackControl;
+			if (pc.kind === "barge_in_stop") {
+				if (activeBriefingItemRef.current) {
+					coordinatorRef.current?.markInterruptedUnresolved(activeBriefingItemRef.current, { byStopOnly: true });
+					activeBriefingItemRef.current = null;
+					bag.actions.syncCoordinatorUi();
+				}
+				const b = "🔇 已语音打断播报";
+				setLastActionBadge(b);
+				pushReceipt(clean, b, true);
+				playEarcon("done");
+				if (streamClientRef.current?.isActive()) setWalkPhase("listening");
+				return;
+			}
+			const pcBadge = pc.kind === "set_speed" ? `⏩ 语速 ${pc.speechRate}x` : pc.kind === "handsfree_pause" ? "⏸️ 已静音待命" : pc.kind === "queue_pause" ? "⏸️ 已暂停播报" : "▶️ 播报控制";
+			setLastActionBadge(pcBadge);
+			pushReceipt(clean, pcBadge, true);
+			playEarcon("done");
+			if (pc.kind === "handsfree_pause" || pc.kind === "queue_pause") userPausedHandsFreeRef.current = true;
+			bag.actions.applyPlaybackControl(pc);
+			return;
+		}
+		if (data.fastPath === "l2_pin_matched") {
+			playEarcon("pin_ok");
+			const b = `🔓 确认码通过 · 已放行 ${data.action?.code || ""}`.trim();
+			setLastActionBadge(b);
+			pushReceipt(clean, b, true);
+		} else if (data.action?.type === "stage_new_task" || data.draftCard) {
+			playEarcon("listen");
+			const b = data.draftCard?.status === "awaiting_confirm" ? "📝 等待确认新建任务" : "📝 核对新建任务信息";
+			setLastActionBadge(b);
+			pushReceipt(clean, b, true);
+		} else if (data.execution?.requiresPin) {
+			playEarcon("alert");
+			const b = `⚠️ 高危需念确认码 ${data.pinChallenge?.pin || ""}`.trim();
+			setLastActionBadge(b);
+			pushReceipt(clean, b, false);
+		} else if (data.execution?.executed) {
+			playEarcon("pin_ok");
+			const b = data.execution.type === "create_task" ? "✨ 已新建任务" : `✅ ${data.execution.type}`;
+			setLastActionBadge(b);
+			pushReceipt(clean, b, true);
+		} else if (data.action?.type === "query_status" || data.action?.type === "inspect_session") {
+			const b = "📊 状态播报（未改状态）";
+			setLastActionBadge(b);
+			pushReceipt(clean, b, true);
+		}
+		if (typeof data.latencyMs === "number") setLastLatencyBadge(`⚡ 流式 · 大脑 ${data.latencyMs}ms${data.fastPath ? " ⚡" : ""}`);
+	};
+	const startWalkVoiceStream = async ({ silentOnError = false, idleStandbyMs = 2e4 } = {}) => {
+		if (!walkOpenRef.current || streamClientRef.current?.isActive()) return;
+		const cfg = configRef.current;
+		const snap = summarizeHubState(window.__dshLastHubState);
+		const recentFocused = focusedSessionRef.current && Date.now() - focusedSessionRef.current.announcedAt < 18e4 ? focusedSessionRef.current : null;
+		try {
+			setWalkAudioSessionMode("play-and-record");
+			setStreamConnecting(true);
+			setLastActionBadge("⏳ 正在连接实时通道…");
+			assistantStreamBufRef.current = "";
+			setLivePartialText("");
+			await streamClientRef.current.start({
+				authToken: getVoiceAuthToken(),
+				voiceSessionId: voiceSessionIdRef.current,
+				profileId: cfg.activeProfile.id,
+				mode: cfg.prefs.voiceMode || "auto",
+				activeHostId: recentFocused?.hostId || snap.activeHostId,
+				activeSessionId: recentFocused?.agentId || snap.activeSessionId,
+				focusedApproval: focusedApprovalRef.current,
+				lang: getActiveVoiceLang(),
+				triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage),
+				speechRate: cfg.prefs.speechRate || 1,
+				idleStandbyMs,
+				speechPlayer: playerRef.current,
+				beforeMicStart: isNativeIosShell() ? async () => {
+					await bag.actions.syncNativeWalkKeepAlive(false, "stream_start");
+				} : void 0,
+				callbacks: {
+					onReady: (info) => {
+						const label = info.providerLabel || (info.mode === "realtime" ? "一键实时通话" : "实时流式听写");
+						setStreamConnecting(false);
+						setStreamActiveLabel(label);
+						setWalkPhase("listening");
+						setLastActionBadge(`⚡ ${label} 已连通`);
+						playEarcon("listen");
+						postNativeVoiceDiag("stream_ready", `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0} idleMs=${idleStandbyMs}`, info.totalMs ?? 0);
+					},
+					onLevel: (lvl) => setMicLevel(lvl),
+					onSpeechStarted: () => {
+						setLivePartialText("");
+						if (walkPhaseRef.current !== "speaking") setWalkPhase("listening");
+					},
+					onPartial: (txt) => {
+						setLivePartialText(txt);
+					},
+					onFinal: (txt, sttMs) => {
+						setLivePartialText("");
+						setLastUserText(txt);
+						if (sttMs > 0) setLastLatencyBadge(`⚡ 实时听写 ${sttMs}ms`);
+					},
+					onThinking: () => {
+						setWalkPhase("thinking");
+					},
+					onTurnResult: (turn, fromRealtimeTool) => {
+						applyStreamTurnResult(turn, turn?.userText || "", fromRealtimeTool);
+					},
+					onAssistantDelta: (delta) => {
+						assistantStreamBufRef.current += delta;
+						setLastReplyText(assistantStreamBufRef.current);
+					},
+					onAssistantDone: (text) => {
+						assistantStreamBufRef.current = "";
+						if (text) setLastReplyText(text);
+					},
+					onSpeakingChange: (speaking) => {
+						if (speaking) setWalkPhase("speaking");
+						else {
+							if (activeBriefingItemRef.current) {
+								const doneItem = activeBriefingItemRef.current;
+								activeBriefingItemRef.current = null;
+								coordinatorRef.current?.finishSpeaking(doneItem.id);
+								if (doneItem.id) bag.actions.updateQueueItemStatus(doneItem.id, { status: "done" });
+								bag.actions.syncCoordinatorUi();
+							}
+							if (streamClientRef.current?.isActive()) {
+								setWalkPhase("listening");
+								if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) bag.actions.scheduleCoordinatorTick(400);
+							} else setWalkPhase("idle");
+						}
+					},
+					onBargeIn: (reason, txt) => {
+						if (activeBriefingItemRef.current) {
+							const interrupted = activeBriefingItemRef.current;
+							activeBriefingItemRef.current = null;
+							if (interrupted.id) bag.actions.updateQueueItemStatus(interrupted.id, { status: "partial" });
+							coordinatorRef.current?.markInterruptedUnresolved(interrupted, { byStopOnly: false });
+							bag.actions.syncCoordinatorUi();
+						}
+						if (streamClientRef.current?.isActive()) setWalkPhase("listening");
+						setLastActionBadge("🎙️ 已打断 · 正在听你说");
+						postNativeVoiceDiag("stream_barge_in", `reason=${reason} txt=${String(txt || "").slice(0, 24)}`);
+					},
+					onIdleStandby: (idleMs) => {
+						postNativeVoiceDiag("stream_idle_standby", `idleMs=${idleMs}`);
+						setStreamConnecting(false);
+						setStreamActiveLabel("");
+						setLivePartialText("");
+						setMicLevel(0);
+						lastKeepAliveSigRef.current = "";
+						setWalkPhase("idle");
+						setLastActionBadge("⏸️ 暂未说话 · 已自动静音待命");
+						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+						if (walkOpenRef.current) bag.actions.syncNativeWalkKeepAlive(true, "stream_idle_standby", { force: true });
+						if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) bag.actions.scheduleCoordinatorTick(350);
+						else notifyNativeBackgroundWakeDone();
+					},
+					onDiag: (ev, detail) => {
+						postNativeVoiceDiag(ev, detail);
+					},
+					onError: (msg, fatal) => {
+						postNativeVoiceDiag("stream_error", `fatal=${fatal ? 1 : 0} msg=${msg.slice(0, 120)}`);
+						setLastActionBadge(`⚠️ ${msg.slice(0, 32)}`);
+						if (fatal) {
+							setStreamConnecting(false);
+							setStreamActiveLabel("");
+							setLivePartialText("");
+							lastKeepAliveSigRef.current = "";
+							setWalkPhase("idle");
+							if (walkOpenRef.current) bag.actions.syncNativeWalkKeepAlive(true, "stream_fatal_error", { force: true });
+							if (!silentOnError) toast(`⚠️ ${msg}`);
+						}
+					},
+					onClose: () => {
+						setStreamConnecting(false);
+						setStreamActiveLabel("");
+						setLivePartialText("");
+						setMicLevel(0);
+						lastKeepAliveSigRef.current = "";
+						if (walkPhaseRef.current !== "idle") setWalkPhase("idle");
+						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+						if (walkOpenRef.current) bag.actions.syncNativeWalkKeepAlive(true, "stream_close", { force: true });
+					}
+				}
+			});
+		} catch (err) {
+			setStreamConnecting(false);
+			setStreamActiveLabel("");
+			setLivePartialText("");
+			lastKeepAliveSigRef.current = "";
+			setWalkPhase("idle");
+			postNativeVoiceDiag("stream_start_error", `err=${String(err?.message || "unknown").slice(0, 120)}`);
+			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+			if (walkOpenRef.current) bag.actions.syncNativeWalkKeepAlive(true, "stream_start_error", { force: true });
+			if (!silentOnError) toast(err?.message || "无法开启实时流式通话");
+		}
+	};
+	const startWalkListening = async ({ isAutoFollowUp = false, preferNativeFastReply = false, noSpeechTimeoutMs, silentOnNoMic = false } = {}) => {
+		if (!walkOpenRef.current) return;
+		if (walkPhaseRef.current === "transcribing" || walkPhaseRef.current === "thinking" || walkPhaseRef.current === "listening") return;
+		const streamCap = resolveClientStreamCapability(configRef.current);
+		const isHiddenBg = typeof document !== "undefined" && document.visibilityState === "hidden";
+		const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell());
+		if (streamCap.supported && !isHiddenBg && !useFastNativeReply) {
+			await startWalkVoiceStream({
+				silentOnError: Boolean(isAutoFollowUp || silentOnNoMic),
+				idleStandbyMs: typeof noSpeechTimeoutMs === "number" && noSpeechTimeoutMs >= 3e3 ? noSpeechTimeoutMs : isAutoFollowUp ? 12e3 : 2e4
+			});
+			return;
+		}
+		if (isAutoFollowUp) {
+			if (!await canNativeAutoListenNow()) {
+				if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+				return;
+			}
+		}
+		if ((configRef.current.activeProfile?.stt?.provider || "native") === "native") {
+			bag.actions.startNativeWalkSpeech(isAutoFollowUp);
+			return;
+		}
+		const effectiveAutoVad = isAutoFollowUp ? true : Boolean(configRef.current.prefs.autoVad);
+		const effectiveNoSpeechMs = typeof noSpeechTimeoutMs === "number" ? noSpeechTimeoutMs : isAutoFollowUp ? aiTabActiveRef.current ? 14e3 : 7e3 : effectiveAutoVad ? 14e3 : 0;
+		try {
+			setWalkAudioSessionMode("play-and-record");
+			setWalkPhase("listening");
+			playEarcon("listen");
+			await new Promise((resolve) => setTimeout(resolve, 210));
+			if (!walkOpenRef.current || walkPhaseRef.current !== "listening") return;
+			await recorderRef.current.start({
+				autoVad: effectiveAutoVad,
+				vadSilenceMs: configRef.current.prefs.vadSilenceMs || 900,
+				noSpeechTimeoutMs: effectiveNoSpeechMs,
+				onLevel: (lvl) => setMicLevel(lvl),
+				onMicProbe: (st) => {
+					postNativeVoiceDiag("mic_probe", `frames=${st.frames} min=${st.minLvl} max=${st.maxLvl} floor=${st.noiseFloor} jsSpeech=${st.jsHadSpeech ? 1 : 0} dead=${st.deadTap ? 1 : 0}`);
+					if (st.deadTap && walkPhaseRef.current === "listening") setLastActionBadge("⚠️ 未收到麦克风音频流，请轻点圆球重试");
+				},
+				onAutoStop: (res) => {
+					bag.actions.handleWalkWavReady(res, isAutoFollowUp);
+				}
+			});
+			postNativeVoiceDiag("listen_started", `auto=${isAutoFollowUp ? 1 : 0} vad=${effectiveAutoVad ? 1 : 0} noSpeech=${effectiveNoSpeechMs}`);
+		} catch (err) {
+			setWalkPhase("idle");
+			postNativeVoiceDiag("listen_start_error", `auto=${isAutoFollowUp ? 1 : 0} err=${String(err?.message || "unknown").slice(0, 120)}`);
+			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+			if (!isAutoFollowUp && !silentOnNoMic) toast(err?.message || "无法打开麦克风，请检查浏览器权限");
+			else notifyNativeBackgroundWakeDone();
+		}
+	};
+	const toggleWalkMic = async () => {
+		playerRef.current?.unlockAudio();
+		if (streamClientRef.current?.isActive()) {
+			if (walkPhaseRef.current === "speaking" || walkPhaseRef.current === "thinking" || streamClientRef.current.isSpeaking()) {
+				streamClientRef.current.bargeIn({ reason: "manual_orb" });
+				setWalkPhase("listening");
+				toast("🎙️ 已打断，请直接说话");
+				return;
+			}
+			userPausedHandsFreeRef.current = true;
+			bag.actions.stopAllListening("manual_stream_pause");
+			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+			toast("⏸️ 已暂停实时通话，轻点圆麦随时重连");
+			return;
+		}
+		if (walkPhaseRef.current === "speaking") playerRef.current?.stop();
+		if (walkPhaseRef.current === "listening") {
+			if (recorderRef.current?.isRecording()) {
+				const st = recorderRef.current.getLastStats();
+				const res = await recorderRef.current.stopAsync();
+				postNativeVoiceDiag("manual_stop", `dur=${res?.durationMs ?? st.durMs} bytes=${res?.byteLength ?? 0} hadSpeech=${res?.hadSpeech ? 1 : 0} frames=${st.frames} max=${st.maxLvl} floor=${st.noiseFloor}`);
+				if (res && res.byteLength >= 1600 && (res.hadSpeech || st.jsHadSpeech || (res.durationMs || st.durMs) >= 900)) bag.actions.handleWalkWavReady({
+					...res,
+					hadSpeech: true,
+					stopReason: "manual_tap"
+				}, false);
+				else {
+					userPausedHandsFreeRef.current = true;
+					setMicLevel(0);
+					setWalkPhase("idle");
+					if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
+					toast("⏸️ 已暂停聆听，轻点圆麦随时继续");
+				}
+			} else if (nativeRecRef.current) try {
+				nativeRecRef.current.stop();
+			} catch {}
+			return;
+		}
+		if (walkPhaseRef.current === "transcribing" || walkPhaseRef.current === "thinking") return;
+		userPausedHandsFreeRef.current = false;
+		await startWalkListening({ isAutoFollowUp: false });
+	};
+	const runBriefingTurn = async () => {
+		playerRef.current?.stop();
+		bag.actions.stopAllListening();
+		await bag.actions.handleWalkUserText(getActiveVoiceLang() === "en" ? "Give me a status update on all pending approvals and running tasks" : "汇报一下当前所有电脑的待审批和任务进度");
+	};
+	const handleClearPin = async (rejectAlso = false) => {
+		if (rejectAlso && activePin) {
+			await bag.actions.handleWalkUserText(getActiveVoiceLang() === "en" ? "reject" : "拒绝");
+			return;
+		}
+		await apiCall("/api/voice/pin/clear", {
+			method: "POST",
+			body: JSON.stringify({ sessionId: voiceSessionIdRef.current })
+		}).catch(() => {});
+		setActivePin(null);
+		bag.actions.scheduleCoordinatorTick(400);
+	};
+	const updatePrefPatch = async (patch) => {
+		const res = await apiCall("/api/voice/prefs", {
+			method: "POST",
+			body: JSON.stringify(patch)
+		});
+		const data = await res.json().catch(() => null);
+		if (res.ok && data?.ok && data.config) {
+			setConfig((prev) => ({
+				...prev,
+				...data.config
+			}));
+			window.__dshVoiceConfig = data.config;
+			window.dispatchEvent(new CustomEvent("dsh:voice-config", { detail: data.config }));
+			toast("✅ 语音偏好已保存");
+		} else toast(`❌ ${data?.error || "保存失败"}`);
+	};
+	const handleQuickSoundCheck = async () => {
+		playerRef.current?.unlockAudio();
+		const prof = configRef.current.activeProfile || DEFAULT_CONFIG.activeProfile;
+		const sampleLine = getActiveVoiceLang() === "en" ? "Hello, PocketAgents Walk Mode is ready. Put on your headphones and speak anytime." : "你好，随行语音已就绪，戴上耳机随时说话。";
+		setSoundChecking(true);
+		setSoundCheckMsg(null);
+		try {
+			if (Boolean(prof.tts?.provider && prof.tts.provider !== "native")) {
+				const res = await apiCall("/api/voice/tts", {
+					method: "POST",
+					body: JSON.stringify({
+						text: sampleLine,
+						profileId: prof.id
+					})
+				});
+				const data = await res.json().catch(() => ({
+					ok: false,
+					error: `HTTP ${res.status}`
+				}));
+				if (!res.ok || !data?.ok) {
+					const extraHint = prof.tts?.provider === "volcengine_tts" ? "（若该火山密钥仅开了听写未开播报，可先把上方「播报」切为「手机自带免费」）" : "";
+					const msg = `播报失败：${data?.error || "请检查密钥与权限"}${extraHint}`;
+					setSoundCheckMsg({
+						ok: false,
+						text: msg
+					});
+					toast(`❌ 播报失败：${data?.error || "请检查配置"}`);
+					return;
+				}
+				if (data.useBrowserSpeech || !data.audioBase64) {
+					playerRef.current?.speakChunksProgressive([sampleLine], {
+						useCloudTts: false,
+						speechRate: configRef.current.prefs.speechRate || 1
+					});
+					setSoundCheckMsg({
+						ok: true,
+						text: "免费本机播报已开始（请确保手机未静音）"
+					});
+					return;
+				}
+				if (!await playerRef.current?.playAudioBase64(data.audioBase64, data.mimeType)) {
+					setSoundCheckMsg({
+						ok: false,
+						text: `云端音频已返回 (${data.latencyMs ?? 0}ms)，但手机拦截了播放，请检查静音键或再点一次试听`
+					});
+					return;
+				}
+				setSoundCheckMsg({
+					ok: true,
+					text: `云端人声正常 (${data.latencyMs ?? 0}ms)`
+				});
+				return;
+			}
+			playerRef.current?.speakChunksProgressive([sampleLine], {
+				useCloudTts: false,
+				speechRate: configRef.current.prefs.speechRate || 1
+			});
+			if (prof.brain?.provider && prof.brain.provider !== "native") {
+				const brainCred = configRef.current.credentials.find((c) => c.id === prof.brain?.credId) || configRef.current.credentials.find((c) => c.provider === prof.brain?.provider && c.active) || configRef.current.credentials.find((c) => c.provider === prof.brain?.provider);
+				if (brainCred) {
+					const testRes = await apiCall("/api/voice/test", {
+						method: "POST",
+						body: JSON.stringify({ credId: brainCred.id })
+					});
+					const testData = await testRes.json().catch(() => ({
+						ok: false,
+						error: `HTTP ${testRes.status}`
+					}));
+					if (testRes.ok && testData?.ok) setSoundCheckMsg({
+						ok: true,
+						text: `手机播报正常 · 大脑已连通 (${testData.latencyMs ?? 0}ms)`
+					});
+					else {
+						const msg = `手机已播报，但大脑测试失败：${testData?.error || "请检查密钥或模型名"}`;
+						setSoundCheckMsg({
+							ok: false,
+							text: msg
+						});
+						toast(`⚠️ 大脑异常：${testData?.error || "请检查配置"}`);
+					}
+					return;
+				}
+			}
+			setSoundCheckMsg({
+				ok: true,
+				text: "免费本机播报已开始（请确保手机未静音）"
+			});
+		} catch (err) {
+			const msg = `试听异常：${err?.message || "网络失败"}`;
+			setSoundCheckMsg({
+				ok: false,
+				text: msg
+			});
+			toast(`❌ ${msg}`);
+		} finally {
+			setSoundChecking(false);
+		}
+	};
+	const handleConfigChange = (next) => {
+		setConfig(next);
+		window.__dshVoiceConfig = next;
+		window.dispatchEvent(new CustomEvent("dsh:voice-config", { detail: next }));
+	};
+	const runBenchTurn = async (textOverride, sttMeta) => {
+		const input = String(textOverride ?? benchText).trim();
+		if (!input) return;
+		setBenchRunning(true);
+		try {
+			const snap = summarizeHubState(window.__dshLastHubState);
+			const turnRes = await apiCall("/api/voice/turn", {
+				method: "POST",
+				body: JSON.stringify({
+					text: input,
+					voiceSessionId: `bench_${voiceSessionIdRef.current}`,
+					activeHostId: snap.activeHostId,
+					activeSessionId: snap.activeSessionId,
+					profileId: config.activeProfile.id,
+					lang: getActiveVoiceLang(),
+					dryRun: benchDryRun
+				})
+			});
+			const turnData = await turnRes.json().catch(() => ({
+				ok: false,
+				error: `HTTP ${turnRes.status}`
+			}));
+			let ttsData = null;
+			if (turnData?.ok && turnData.spokenReply) ttsData = await (await apiCall("/api/voice/tts", {
+				method: "POST",
+				body: JSON.stringify({
+					text: turnData.spokenChunks?.[0] || turnData.spokenReply,
+					profileId: config.activeProfile.id
+				})
+			})).json().catch(() => ({ ok: false }));
+			setBenchReport({
+				stt: sttMeta || null,
+				turn: turnData,
+				tts: ttsData
+			});
+		} finally {
+			setBenchRunning(false);
+		}
+	};
+	const toggleBenchVoiceCapture = async () => {
+		if (benchRecording) {
+			const rec = await recorderRef.current?.stopAsync();
+			setBenchRecording(false);
+			if (!rec) return;
+			const wavKb = Math.max(1, Math.round(rec.byteLength / 1024));
+			setBenchRunning(true);
+			try {
+				const sttRes = await apiCall("/api/voice/stt", {
+					method: "POST",
+					body: JSON.stringify({
+						audioBase64: rec.wavBase64,
+						mimeType: "audio/wav",
+						profileId: config.activeProfile.id,
+						lang: getActiveVoiceLang()
+					})
+				});
+				const sttData = await sttRes.json().catch(() => ({
+					ok: false,
+					error: `HTTP ${sttRes.status}`
+				}));
+				if (!sttData?.ok) {
+					setBenchReport({ stt: {
+						ok: false,
+						error: sttData?.error || "STT 失败",
+						wavKb,
+						latencyMs: sttData?.latencyMs || 0
+					} });
+					setBenchRunning(false);
+					return;
+				}
+				setBenchText(sttData.text || "");
+				await runBenchTurn(sttData.text || "", {
+					latencyMs: sttData.latencyMs || 0,
+					wavKb,
+					provider: `${sttData.provider}/${sttData.model || ""}`
+				});
+			} catch (err) {
+				setBenchReport({ stt: {
+					ok: false,
+					error: err?.message || "录音失败",
+					wavKb
+				} });
+				setBenchRunning(false);
+			}
+			return;
+		}
+		if (config.activeProfile.stt?.provider === "native") {
+			toast("当前方案耳朵为手机自带免费；切换到云端听写即可测试 WAV 延迟");
+			return;
+		}
+		try {
+			setBenchRecording(true);
+			await recorderRef.current.start({ autoVad: false });
+		} catch (err) {
+			setBenchRecording(false);
+			toast(err?.message || "无法打开麦克风");
+		}
+	};
+	const openLabFromWalk = (opts) => {
+		setSoundCheckMsg(null);
+		setLabEditCredId(opts?.editCredId || "");
+		setLabInitialView(opts?.view || "walk");
+		setLabOpen(true);
+		bag.actions.refreshConfig(false);
+	};
+	Object.assign(bag.actions, {
+		applyStreamTurnResult,
+		startWalkVoiceStream,
+		startWalkListening,
+		toggleWalkMic,
+		runBriefingTurn,
+		handleClearPin,
+		updatePrefPatch,
+		handleQuickSoundCheck,
+		handleConfigChange,
+		runBenchTurn,
+		toggleBenchVoiceCapture,
+		openLabFromWalk
+	});
+}
+// hub/web/src/voice/useWalkWindowBridge.ts
+function useWalkWindowBridge(bag) {
+	const { walkOpen, walkExpanded, aiTabActive, config, walkPhase, activePin } = bag.state;
+	const { setWalkOpen, setWalkExpanded, setAiTabActive, setChatScreenOpen, setLabOpen, setLabInitialView, setLabEditCredId, setConfig, setLoadingCfg, setSoundCheckMsg, setWalkPhase, setWakeLocked, setLastReplyText, setLastActionBadge, setActiveDraft, setTriageState, setActivePin, setPinSecLeft, setWalkPrefsOpen, setHubSummary, setBenchText, setLangTick } = bag.setters;
+	const { recorderRef, streamClientRef, bargeInMonitorRef, playerRef, wakeRef, voiceSessionIdRef, seenApprovalsRef, seenCompletedRef, recentPushAgentsRef, focusedApprovalRef, focusedSessionRef, coordinatorRef, coordinatorTickTimerRef, activeBriefingItemRef, drainingBriefingRef, walkOpenRef, walkPhaseRef, aiTabActiveRef, walkTextInputOpenRef, userPausedHandsFreeRef, lastKeepAliveSigRef, keepAliveEpochRef, keepAlivePromiseRef, configRef, configLoadedRef } = bag.refs;
 	A(() => {
 		const onLang = (ev) => {
 			const next = String(ev?.detail || getLangPref());
@@ -10829,79 +12847,6 @@ function VoiceCopilotSheets() {
 		walkExpanded,
 		walkPhase
 	]);
-	const recorderRef = T(null);
-	const streamClientRef = T(null);
-	const assistantStreamBufRef = T("");
-	const bargeInMonitorRef = T(null);
-	const playerRef = T(null);
-	const wakeRef = T(null);
-	const nativeRecRef = T(null);
-	const activeSpeakingTextRef = T("");
-	const bargeInTriggeredRef = T(false);
-	const bargeInVerifyingRef = T(false);
-	const voiceSessionIdRef = T(`walk_${Math.random().toString(36).slice(2, 10)}`);
-	const seenApprovalsRef = T(/* @__PURE__ */ new Set());
-	const seenCompletedRef = T(/* @__PURE__ */ new Set());
-	const recentPushAgentsRef = T(/* @__PURE__ */ new Map());
-	const focusedApprovalRef = T(null);
-	const focusedSessionRef = T(null);
-	const coordinatorRef = T(null);
-	if (!coordinatorRef.current) coordinatorRef.current = new VoiceBriefingCoordinator();
-	const coordinatorTickTimerRef = T(null);
-	const activeBriefingItemRef = T(null);
-	const queueItemsRef = T([]);
-	const queueCursorRef = T(-1);
-	const queuePausedRef = T(false);
-	const activeQueueItemIdRef = T("");
-	const drainingBriefingRef = T(false);
-	const activeDraftRef = T(null);
-	const activePinRef = T(null);
-	const walkOpenRef = T(false);
-	const walkPhaseRef = T(walkPhase);
-	const aiTabActiveRef = T(false);
-	const walkTextInputOpenRef = T(false);
-	const userPausedHandsFreeRef = T(false);
-	const lastKeepAliveSigRef = T("");
-	const keepAliveEpochRef = T(0);
-	const keepAlivePromiseRef = T(null);
-	const configRef = T(config);
-	const configLoadedRef = T(false);
-	const setWalkOpen = (next) => {
-		walkOpenRef.current = next;
-		setWalkOpenState(next);
-	};
-	const setWalkPhase = (next) => {
-		walkPhaseRef.current = next;
-		setWalkPhaseState(next);
-	};
-	const setActiveDraft = (next) => {
-		activeDraftRef.current = next;
-		setActiveDraftState(next);
-	};
-	const setActivePin = (next) => {
-		activePinRef.current = next;
-		setActivePinState(next);
-	};
-	A(() => {
-		walkOpenRef.current = walkOpen;
-	}, [walkOpen]);
-	A(() => {
-		walkPhaseRef.current = walkPhase;
-	}, [walkPhase]);
-	A(() => {
-		aiTabActiveRef.current = aiTabActive;
-	}, [aiTabActive]);
-	A(() => {
-		walkTextInputOpenRef.current = walkTextInputOpen;
-	}, [walkTextInputOpen]);
-	A(() => {
-		configRef.current = config;
-	}, [config]);
-	if (!recorderRef.current) recorderRef.current = new WalkWavRecorder();
-	if (!streamClientRef.current) streamClientRef.current = new WalkVoiceStreamClient();
-	if (!bargeInMonitorRef.current) bargeInMonitorRef.current = new WalkBargeInMonitor();
-	if (!playerRef.current) playerRef.current = new WalkSpeechPlayer();
-	if (!wakeRef.current) wakeRef.current = new WalkWakeLockManager();
 	const refreshConfig = async (silent = false) => {
 		if (!silent) setLoadingCfg(true);
 		try {
@@ -10988,7 +12933,7 @@ function VoiceCopilotSheets() {
 				(async () => {
 					if ((Boolean(configRef.current?.credentials?.length) ? resolveClientStreamCapability(configRef.current) : { supported: false }).supported && configRef.current?.prefs?.autoVad) {
 						refreshConfig(true);
-						if (aiTabActiveRef.current && walkOpenRef.current && walkPhaseRef.current === "idle" && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current) startWalkListening({
+						if (aiTabActiveRef.current && walkOpenRef.current && walkPhaseRef.current === "idle" && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current) bag.actions.startWalkListening({
 							isAutoFollowUp: true,
 							noSpeechTimeoutMs: 14e3,
 							silentOnNoMic: true
@@ -11001,7 +12946,7 @@ function VoiceCopilotSheets() {
 						if (keepAlivePromiseRef.current) await keepAlivePromiseRef.current.catch(() => {});
 						await new Promise((resolve) => setTimeout(resolve, 60));
 					}
-					if (aiTabActiveRef.current && walkOpenRef.current && walkPhaseRef.current === "idle" && configRef.current?.prefs?.autoVad && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current) startWalkListening({
+					if (aiTabActiveRef.current && walkOpenRef.current && walkPhaseRef.current === "idle" && configRef.current?.prefs?.autoVad && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current) bag.actions.startWalkListening({
 						isAutoFollowUp: true,
 						noSpeechTimeoutMs: 14e3,
 						silentOnNoMic: true
@@ -11011,7 +12956,7 @@ function VoiceCopilotSheets() {
 				aiTabActiveRef.current = false;
 				setAiTabActive(false);
 				setWalkExpanded(false);
-				if (walkPhaseRef.current === "listening" || streamClientRef.current?.isActive()) stopAllListening("tab_leave");
+				if (walkPhaseRef.current === "listening" || streamClientRef.current?.isActive()) bag.actions.stopAllListening("tab_leave");
 			}
 		};
 		window.addEventListener("dsh:tab-change", onTabChange);
@@ -11088,7 +13033,7 @@ function VoiceCopilotSheets() {
 				}
 			}
 			const isFresh = latestFreshSpokenAt > 0 && Math.abs(Date.now() - latestFreshSpokenAt) < 4500;
-			if (triggerAutoListen && isFresh && latestFreshSpokenKind && walkOpenRef.current && walkPhaseRef.current === "idle" && configRef.current?.prefs?.autoListenAfterBriefing) startWalkListening({
+			if (triggerAutoListen && isFresh && latestFreshSpokenKind && walkOpenRef.current && walkPhaseRef.current === "idle" && configRef.current?.prefs?.autoListenAfterBriefing) bag.actions.startWalkListening({
 				isAutoFollowUp: true,
 				preferNativeFastReply: true
 			});
@@ -11101,7 +13046,7 @@ function VoiceCopilotSheets() {
 				if (walkOpenRef.current) {
 					if (streamClientRef.current?.isActive()) {
 						postNativeVoiceDiag("stream_bg_auto_standby", `phase=${walkPhaseRef.current}`);
-						stopAllListening("app_background", { skipRearmKeepAlive: true });
+						bag.actions.stopAllListening("app_background", { skipRearmKeepAlive: true });
 						setLastActionBadge("⏸️ 切后台已自动静音待命");
 					}
 					if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
@@ -11143,7 +13088,7 @@ function VoiceCopilotSheets() {
 							code,
 							agentId,
 							title: code
-						}, { isUserBusy: isUserBusyForBriefing() });
+						}, { isUserBusy: bag.actions.isUserBusyForBriefing() });
 						directEnqueued = true;
 					}
 				} else if ((evType === "completed" || evType === "failed") && mode === "all" && agentId) {
@@ -11160,14 +13105,14 @@ function VoiceCopilotSheets() {
 							agentId,
 							title: matchedTask?.title || "",
 							conclusionAt: matchedTask?.conclusionAt || Date.now()
-						}, { isUserBusy: isUserBusyForBriefing() });
+						}, { isUserBusy: bag.actions.isUserBusyForBriefing() });
 						directEnqueued = true;
 					}
 				}
 			}
 			if (directEnqueued) {
-				syncCoordinatorUi();
-				scheduleCoordinatorTick(60);
+				bag.actions.syncCoordinatorUi();
+				bag.actions.scheduleCoordinatorTick(60);
 			}
 			const fetchFn = window.fetchState;
 			if (typeof fetchFn === "function") {
@@ -11205,7 +13150,7 @@ function VoiceCopilotSheets() {
 				setWalkPhase("idle");
 			}
 			setTimeout(() => {
-				if (walkOpenRef.current && walkPhaseRef.current === "idle") startWalkListening({ isAutoFollowUp: false });
+				if (walkOpenRef.current && walkPhaseRef.current === "idle") bag.actions.startWalkListening({ isAutoFollowUp: false });
 			}, 260);
 			return true;
 		};
@@ -11561,7 +13506,7 @@ function VoiceCopilotSheets() {
 		window.__dshWalkModeOpen = walkOpen;
 		if (!walkOpen) {
 			playerRef.current?.stop();
-			stopAllListening("walk_close", { skipRearmKeepAlive: true });
+			bag.actions.stopAllListening("walk_close", { skipRearmKeepAlive: true });
 			if (coordinatorTickTimerRef.current) {
 				clearTimeout(coordinatorTickTimerRef.current);
 				coordinatorTickTimerRef.current = null;
@@ -11591,10 +13536,10 @@ function VoiceCopilotSheets() {
 		wakeRef.current?.enable().then((ok) => setWakeLocked(ok));
 		const unbindMedia = bindWalkMediaSession({
 			onToggleListen: () => {
-				toggleWalkMic();
+				bag.actions.toggleWalkMic();
 			},
 			onNextBriefing: () => {
-				runBriefingTurn();
+				bag.actions.runBriefingTurn();
 			},
 			onStopSpeaking: () => {
 				playerRef.current?.stop();
@@ -11622,1778 +13567,255 @@ function VoiceCopilotSheets() {
 		config.activeProfile?.id,
 		config.activeProfile?.tts?.provider
 	]);
-	const syncQueueState = (nextList, nextCursor = queueCursorRef.current) => {
-		const trimmed = nextList.slice(-20);
-		queueItemsRef.current = trimmed;
-		const clampedCursor = trimmed.length === 0 ? -1 : Math.max(0, Math.min(trimmed.length - 1, nextCursor));
-		queueCursorRef.current = clampedCursor;
-		setQueueItems(trimmed);
-		setQueueCursor(clampedCursor);
-	};
-	const updateQueueItemStatus = (itemId, patch) => {
-		if (!itemId) return;
-		const next = queueItemsRef.current.map((it) => it.id === itemId ? {
-			...it,
-			...patch
-		} : it);
-		syncQueueState(next);
-	};
-	const replayQueueItemAt = async (idx, { prefixResume = false } = {}) => {
-		const list = queueItemsRef.current;
-		if (idx < 0 || idx >= list.length) {
-			toast("📋 队列里没有更多条目了");
-			return;
+	Object.assign(bag.actions, {
+		refreshConfig,
+		syncNativeWalkKeepAlive
+	});
+}
+// hub/web/src/components/walk/WalkQueueAndTriageCard.tsx
+function WalkQueueBar({ queueItems, queueCursor, queuePaused, queueExpanded, onToggleExpanded, onCloseExpanded, onPlaybackControl, onReplayItem }) {
+	if (queueItems.length === 0) return null;
+	return /* @__PURE__ */ k$1("div", {
+		class: "walk-queue-wrap",
+		onClick: (e) => e.stopPropagation()
+	}, /* @__PURE__ */ k$1("div", { class: "walk-queue-bar" }, /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-queue-summary",
+		onClick: onToggleExpanded
+	}, /* @__PURE__ */ k$1("span", null, `📋 队列 ${Math.max(1, queueCursor + 1)} / ${queueItems.length}`), queuePaused && /* @__PURE__ */ k$1("span", { class: "walk-queue-paused-tag" }, "已暂停")), /* @__PURE__ */ k$1("div", { class: "walk-queue-btns" }, /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-queue-btn",
+		title: "上一条",
+		onClick: () => onPlaybackControl({ kind: "queue_prev" })
+	}, "◀"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-queue-btn",
+		title: queuePaused ? "继续播报" : "暂停播报",
+		onClick: () => onPlaybackControl({ kind: queuePaused ? "queue_resume" : "queue_pause" })
+	}, queuePaused ? "▶" : "⏸"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-queue-btn",
+		title: "下一条",
+		onClick: () => onPlaybackControl({ kind: "queue_next" })
+	}, "⏭"))), queueExpanded && /* @__PURE__ */ k$1("div", { class: "walk-queue-list" }, queueItems.map((it, idx) => /* @__PURE__ */ k$1("button", {
+		type: "button",
+		key: it.id,
+		class: `walk-queue-item ${idx === queueCursor ? "is-current" : ""} status-${it.status}`,
+		onClick: () => {
+			onCloseExpanded();
+			onReplayItem(idx, it.status === "partial");
 		}
-		const item = list[idx];
-		syncQueueState(list.map((it, i) => i === idx ? {
-			...it,
-			status: "playing"
-		} : it), idx);
-		activeQueueItemIdRef.current = item.id;
-		let text = String(item.spokenText || "").trim();
-		let chunks = Array.isArray(item.spokenChunks) && item.spokenChunks.length > 0 ? item.spokenChunks : [];
-		if (!text) {
-			try {
-				const res = await apiCall("/api/voice/briefing", {
-					method: "POST",
-					body: JSON.stringify({
-						kind: item.kind,
-						hostId: item.hostId,
-						code: item.code || "",
-						agentId: item.agentId || "",
-						profileId: configRef.current.activeProfile.id,
-						voiceSessionId: voiceSessionIdRef.current,
-						detailLevel: configRef.current.prefs.briefingDetail || "detailed",
-						lang: getActiveVoiceLang()
-					})
-				});
-				const data = await res.json().catch(() => null);
-				if (!res.ok || !data?.ok || data?.stale) {
-					updateQueueItemStatus(item.id, { status: "skipped" });
-					toast(getActiveVoiceLang() === "en" ? "📋 This item was already handled" : "📋 该条目已处理完毕");
-					return;
-				}
-				text = String(data?.spokenReply || `${item.hostName}：${item.title}`).trim();
-				chunks = Array.isArray(data?.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [text];
-				if (data?.focusedApproval) focusedApprovalRef.current = data.focusedApproval;
-			} catch {
-				text = `${item.hostName}：${item.title}`;
-				chunks = [text];
-			}
-			updateQueueItemStatus(item.id, {
-				spokenText: text,
-				spokenChunks: chunks
-			});
+	}, /* @__PURE__ */ k$1("span", { class: "walk-queue-idx" }, `${idx + 1}.`), /* @__PURE__ */ k$1("span", { class: "walk-queue-kind" }, it.kind === "approval" ? "🔔" : "✅"), /* @__PURE__ */ k$1("span", { class: "walk-queue-title" }, `${it.hostName} · ${it.title}`), /* @__PURE__ */ k$1("span", { class: "walk-queue-st" }, it.status === "playing" ? "播报中" : it.status === "partial" ? "待补播" : it.status === "done" ? "已播" : it.status === "skipped" ? "已跳过" : "排队中")))));
+}
+function WalkTriageCard({ triageState, onDecision }) {
+	if (!triageState || triageState.total <= 0) return null;
+	const isEn = getActiveVoiceLang() === "en";
+	return /* @__PURE__ */ k$1("div", {
+		class: "walk-triage-card",
+		id: "walkTriageCard",
+		onClick: (e) => e.stopPropagation()
+	}, /* @__PURE__ */ k$1("div", { class: "walk-triage-head" }, /* @__PURE__ */ k$1("span", { class: "walk-triage-title" }, triageState.paused ? isEn ? "📋 Briefings Held for Later" : "📋 待播报已暂存" : isEn ? "📋 Ready to Continue Briefings?" : "📋 有新播报待听，先听哪类？"), /* @__PURE__ */ k$1("span", { class: "walk-triage-counts" }, isEn ? `${triageState.approvals} approval${triageState.approvals === 1 ? "" : "s"} · ${triageState.completed} result${triageState.completed === 1 ? "" : "s"}` : `${triageState.approvals} 审批 · ${triageState.completed} 结论`)), /* @__PURE__ */ k$1("div", { class: "walk-triage-actions" }, triageState.approvals > 0 && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn primary",
+		onClick: () => onDecision({ kind: "approvals_first" })
+	}, isEn ? "🔔 Approvals First" : "🔔 先听审批"), triageState.completed > 0 && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn",
+		onClick: () => onDecision({ kind: "completed_first" })
+	}, isEn ? "✅ Results First" : "✅ 先听结论"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn",
+		onClick: () => onDecision({ kind: "continue_all" })
+	}, isEn ? "▶️ Continue All" : "▶️ 全部继续"), !triageState.paused && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-triage-btn ghost",
+		onClick: () => onDecision({ kind: "defer" })
+	}, isEn ? "⏸ Later" : "⏸ 稍后")));
+}
+// hub/web/src/components/walk/WalkDraftAndPinCard.tsx
+function WalkDraftCard({ activeDraft, draftSubmitting, onAction }) {
+	if (!activeDraft) return null;
+	return /* @__PURE__ */ k$1("div", {
+		class: `walk-draft-card ${activeDraft.status === "awaiting_confirm" ? "is-ready" : ""}`,
+		id: "walkDraftCard",
+		onClick: (e) => e.stopPropagation()
+	}, /* @__PURE__ */ k$1("div", { class: "walk-draft-head" }, /* @__PURE__ */ k$1("span", null, activeDraft.status === "awaiting_confirm" ? "📝 新建任务核对单 · 等待确认" : "📝 正在核对新建任务信息"), /* @__PURE__ */ k$1("span", { class: "walk-draft-badge" }, activeDraft.createDir ? "✨ 新建工作区" : activeDraft.workspaceMode === "existing" ? "📂 已有项目" : "待选目录")), /* @__PURE__ */ k$1("div", { class: "walk-draft-rows" }, /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "电脑"), /* @__PURE__ */ k$1("span", { class: `walk-draft-v ${activeDraft.hostId ? "ok" : "pending"}` }, activeDraft.hostName || "🟡 待你指定（如 Air / mini）")), /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "工作区"), /* @__PURE__ */ k$1("span", { class: `walk-draft-v ${activeDraft.cwd ? "ok" : "pending"}` }, activeDraft.workspaceLabel || "🟡 已有项目 或 说「新建工作区叫…」")), /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "工具"), /* @__PURE__ */ k$1("span", { class: "walk-draft-v ok" }, activeDraft.harnessLabel || "Antigravity")), /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "任务"), /* @__PURE__ */ k$1("span", { class: `walk-draft-v ${activeDraft.prompt ? "ok" : "pending"}` }, activeDraft.prompt || "🟡 待你说明要做什么"))), /* @__PURE__ */ k$1("div", { class: "walk-draft-actions" }, activeDraft.status === "awaiting_confirm" && /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-draft-btn-ok",
+		disabled: draftSubmitting,
+		onClick: () => onAction("confirm")
+	}, draftSubmitting ? "创建中…" : "✅ 确认创建"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-draft-btn-cancel",
+		disabled: draftSubmitting,
+		onClick: () => onAction("cancel")
+	}, "取消")));
+}
+function WalkPinCard({ activePin, pinSecLeft, onClearPin }) {
+	if (!activePin) return null;
+	return /* @__PURE__ */ k$1("div", {
+		class: "walk-pin-card",
+		onClick: (e) => e.stopPropagation()
+	}, /* @__PURE__ */ k$1("div", { class: "walk-pin-head" }, /* @__PURE__ */ k$1("span", null, "高危操作语音确认码"), /* @__PURE__ */ k$1("span", { class: "walk-pin-timer" }, `${pinSecLeft}s 后过期`)), /* @__PURE__ */ k$1("div", { class: "walk-pin-digits" }, activePin.pin.split("").join(" ")), /* @__PURE__ */ k$1("div", { class: "walk-pin-desc" }, `${activePin.summary || activePin.code} · 请念出上方 3 位数字放行，或说「拒绝」`), /* @__PURE__ */ k$1("div", { class: "walk-pin-actions" }, /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-pin-btn-deny",
+		onClick: () => onClearPin(true)
+	}, "立即拒绝"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "walk-pin-btn-cancel",
+		onClick: () => onClearPin(false)
+	}, "取消弹窗")));
+}
+// hub/web/src/components/walk/WalkPrefsSheet.tsx
+function WalkPrefsDrawer({ config, detailMode, prefsSummaryText, walkPrefsOpen, onToggleOpen, onUpdatePrefs }) {
+	return /* @__PURE__ */ k$1("div", { class: "walk-prefs-wrap" }, walkPrefsOpen && /* @__PURE__ */ k$1("div", {
+		class: "walk-prefs-drawer",
+		role: "region",
+		"aria-label": "随行偏好设置"
+	}, /* @__PURE__ */ k$1("button", {
+		type: "button",
+		id: "walkBriefingDetailTile",
+		class: `walk-pref-tile full-span ${detailMode !== "concise" ? "on" : ""}`,
+		onClick: () => {
+			const order = [
+				"detailed",
+				"verbatim",
+				"concise"
+			];
+			const cur = config.prefs.briefingDetail || "detailed";
+			const next = order[(order.indexOf(cur) + 1) % order.length];
+			onUpdatePrefs({ briefingDetail: next });
 		}
-		const spoken = prefixResume && item.status === "partial" ? getActiveVoiceLang() === "en" ? `Picking up where we left off: ${text}` : `刚才没说完，补充一下：${text}` : text;
-		const playChunks = prefixResume && item.status === "partial" ? [spoken] : chunks;
-		setLastReplyText(spoken);
-		setLastActionBadge(item.kind === "approval" ? `🔔 第 ${idx + 1}/${list.length} 条 · 待审批 ${item.code || ""}` : `✅ 第 ${idx + 1}/${list.length} 条 · 任务完成`);
-		await speakWalkReply(playChunks, void 0, { allowNativeFallback: item.kind === "approval" });
-		if (bargeInTriggeredRef.current) updateQueueItemStatus(item.id, { status: "partial" });
-		else updateQueueItemStatus(item.id, { status: "done" });
-	};
-	const applyPlaybackControl = async (ctrl) => {
-		if (!ctrl || !ctrl.kind) return;
-		if (ctrl.kind === "set_speed" && typeof ctrl.speechRate === "number") {
-			const rate = playerRef.current?.setPlaybackRate(ctrl.speechRate) ?? ctrl.speechRate;
-			streamClientRef.current?.setPlaybackRate(rate);
-			setConfig((prev) => {
-				const next = {
-					...prev,
-					prefs: {
-						...prev.prefs,
-						speechRate: rate
-					}
-				};
-				configRef.current = next;
-				return next;
-			});
-			toast(`⏩ 播报语速已调至 ${rate}x`);
-			return;
+	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
+		width: "16",
+		height: "16",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2.1",
+		"stroke-linecap": "round",
+		"stroke-linejoin": "round"
+	}, /* @__PURE__ */ k$1("line", {
+		x1: "4",
+		y1: "6",
+		x2: "20",
+		y2: "6"
+	}), /* @__PURE__ */ k$1("line", {
+		x1: "4",
+		y1: "12",
+		x2: "18",
+		y2: "12"
+	}), /* @__PURE__ */ k$1("line", {
+		x1: "4",
+		y1: "18",
+		x2: "14",
+		y2: "18"
+	}))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "播报详略（点击切换）"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, detailMode === "verbatim" ? "原文精读 · 几乎不压缩，保留原话直读（最快）" : detailMode === "concise" ? "极简一句 · 约 60–80 字快速摘要" : "详细要点 · 约 140–280 字讲清结论与选项"))), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: `walk-pref-tile ${config.prefs.proactiveBriefing !== "manual" ? "on" : ""}`,
+		onClick: () => {
+			const order = [
+				"approvals",
+				"all",
+				"manual"
+			];
+			const next = order[(order.indexOf(config.prefs.proactiveBriefing) + 1) % order.length];
+			onUpdatePrefs({ proactiveBriefing: next });
 		}
-		if (ctrl.kind === "handsfree_pause") {
-			playerRef.current?.stop();
-			stopAllListening("handsfree_pause");
-			setWalkPhase("idle");
-			toast("⏸️ 已静音待命，轻点圆麦可继续对话");
-			return;
+	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
+		width: "16",
+		height: "16",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2.1",
+		"stroke-linecap": "round"
+	}, /* @__PURE__ */ k$1("path", { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }), /* @__PURE__ */ k$1("path", { d: "M13.73 21a2 2 0 0 1-3.46 0" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "主动播报"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.proactiveBriefing === "approvals" ? "仅审批提醒" : config.prefs.proactiveBriefing === "all" ? "审批与完成" : "仅手动播报"))), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: `walk-pref-tile ${config.prefs.autoListenAfterBriefing ? "on" : ""}`,
+		onClick: () => onUpdatePrefs({ autoListenAfterBriefing: !config.prefs.autoListenAfterBriefing })
+	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
+		width: "16",
+		height: "16",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2.1",
+		"stroke-linecap": "round"
+	}, /* @__PURE__ */ k$1("rect", {
+		x: "9",
+		y: "2",
+		width: "6",
+		height: "12",
+		rx: "3"
+	}), /* @__PURE__ */ k$1("path", { d: "M5 10a7 7 0 0 0 14 0" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "连续对话"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.autoListenAfterBriefing ? "播完自动开麦" : "手动点开麦"))), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: `walk-pref-tile ${config.prefs.duckMusicMode ? "on" : ""}`,
+		onClick: () => {
+			const nextDuck = !config.prefs.duckMusicMode;
+			setWalkAudioSessionMode(nextDuck ? "ambient" : "auto");
+			onUpdatePrefs({ duckMusicMode: nextDuck });
 		}
-		if (ctrl.kind === "queue_pause") {
-			coordinatorRef.current?.pause();
-			queuePausedRef.current = true;
-			setQueuePaused(true);
-			playerRef.current?.stop();
-			if (activeQueueItemIdRef.current) updateQueueItemStatus(activeQueueItemIdRef.current, { status: "partial" });
-			syncCoordinatorUi();
-			setWalkPhase("idle");
-			toast("⏸️ 已暂停播报队列");
-			return;
-		}
-		if (ctrl.kind === "queue_resume") {
-			queuePausedRef.current = false;
-			setQueuePaused(false);
-			reconcileBriefingInbox();
-			const coord = coordinatorRef.current;
-			const resumed = coord ? coord.resume({ lang: getActiveVoiceLang() }) : { action: "idle" };
-			syncCoordinatorUi();
-			if (resumed.action === "ask_triage" && resumed.spokenReply) {
-				speakTriagePrompt(resumed.spokenReply, resumed.counts || {
-					approvals: 0,
-					completed: 0,
-					total: 0,
-					hasInterrupted: false
-				});
-				return;
-			}
-			if (resumed.action === "speak_item" && resumed.item) {
-				speakBriefingItem(resumed.item);
-				return;
-			}
-			const nextIdx = queueItemsRef.current.findIndex((it) => it.status === "partial" || it.status === "pending");
-			if (nextIdx >= 0) replayQueueItemAt(nextIdx, { prefixResume: true });
-			else toast("📋 当前没有待播报条目");
-			return;
-		}
-		if (ctrl.kind === "queue_next") {
-			playerRef.current?.stop();
-			if (activeQueueItemIdRef.current) updateQueueItemStatus(activeQueueItemIdRef.current, { status: "skipped" });
-			queuePausedRef.current = false;
-			setQueuePaused(false);
-			const coordSnap = coordinatorRef.current?.getSnapshot();
-			if (coordSnap && coordSnap.totalCount > 0) {
-				coordinatorRef.current?.finishSpeaking();
-				const resumed = coordinatorRef.current.resume({ lang: getActiveVoiceLang() });
-				syncCoordinatorUi();
-				if (resumed.action === "speak_item" && resumed.item) {
-					speakBriefingItem(resumed.item);
-					return;
-				}
-				if (resumed.action === "ask_triage" && resumed.spokenReply) {
-					speakTriagePrompt(resumed.spokenReply, resumed.counts || {
-						approvals: 0,
-						completed: 0,
-						total: 0,
-						hasInterrupted: false
-					});
-					return;
-				}
-			}
-			const list = queueItemsRef.current;
-			const cur = queueCursorRef.current;
-			const nextIdx = list.findIndex((it, i) => i > cur && it.status !== "done" && it.status !== "skipped");
-			if (nextIdx >= 0) replayQueueItemAt(nextIdx);
-			else if (cur + 1 < list.length) replayQueueItemAt(cur + 1);
-			else {
-				setWalkPhase("idle");
-				toast("📋 已经是最后一条了");
-			}
-			return;
-		}
-		if (ctrl.kind === "queue_prev") {
-			playerRef.current?.stop();
-			queuePausedRef.current = false;
-			setQueuePaused(false);
-			const prevIdx = Math.max(0, queueCursorRef.current - 1);
-			if (queueItemsRef.current.length > 0) replayQueueItemAt(prevIdx);
-			else toast("📋 暂无上一条记录");
-			return;
-		}
-		if (ctrl.kind === "queue_repeat") {
-			playerRef.current?.stop();
-			queuePausedRef.current = false;
-			setQueuePaused(false);
-			const cur = queueCursorRef.current >= 0 ? queueCursorRef.current : queueItemsRef.current.length - 1;
-			if (cur >= 0 && queueItemsRef.current[cur]) replayQueueItemAt(cur);
-			else if (lastReplyText) speakWalkReply([lastReplyText]);
-		}
-	};
-	const handleDraftCardAction = async (action) => {
-		if (draftSubmitting) return;
-		if (walkPhaseRef.current === "listening") stopAllListening();
-		setDraftSubmitting(true);
-		try {
-			const res = await apiCall("/api/voice/draft/action", {
-				method: "POST",
-				body: JSON.stringify({
-					voiceSessionId: voiceSessionIdRef.current,
-					action,
-					dryRun: false,
-					lang: getActiveVoiceLang()
-				})
-			});
-			const data = await res.json().catch(() => ({
-				ok: false,
-				error: `HTTP ${res.status}`
-			}));
-			if (!res.ok || !data?.ok) {
-				toast(`⚠️ ${data?.error || "操作失败"}`);
-				return;
-			}
-			setActiveDraft(data.draftCard || null);
-			const reply = String(data.spokenReply || (getActiveVoiceLang() === "en" ? action === "confirm" ? "Task created." : "Cancelled new task draft." : action === "confirm" ? "已创建任务。" : "已取消新建任务。"));
-			setLastReplyText(reply);
-			const badge = action === "confirm" ? "✨ 已确认创建任务" : "🚫 已取消新建草稿";
-			setLastActionBadge(badge);
-			playEarcon(action === "confirm" ? "pin_ok" : "done");
-			const d = /* @__PURE__ */ new Date();
-			const timeStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
-			setWalkReceipts((prev) => [{
-				id: `${Date.now()}_card`,
-				time: timeStr,
-				heard: action === "confirm" ? "点击确认创建" : "点击取消草稿",
-				badge,
-				ok: action === "confirm"
-			}, ...prev].slice(0, 3));
-			const chunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [reply];
-			await speakWalkReply(chunks);
-			if (!data.draftCard) scheduleCoordinatorTick(450);
-		} finally {
-			setDraftSubmitting(false);
-		}
-	};
-	const syncCoordinatorUi = () => {
-		const coord = coordinatorRef.current;
-		if (!coord) return;
-		const snap = coord.getSnapshot();
-		queuePausedRef.current = snap.paused;
-		setQueuePaused(snap.paused);
-		if (snap.awaitingTriage || snap.paused && snap.totalCount > 0) setTriageState({
-			approvals: snap.approvalCount,
-			completed: snap.completedCount,
-			total: snap.totalCount,
-			hasInterrupted: snap.hasInterrupted,
-			prompt: snap.lastTriagePrompt || "",
-			paused: snap.paused
-		});
-		else setTriageState(null);
-		if (streamClientRef.current?.isReady()) streamClientRef.current.sendContext({
-			triagePending: snap.awaitingTriage,
-			lang: getActiveVoiceLang()
-		});
-	};
-	const isUserBusyForBriefing = () => {
-		if (drainingBriefingRef.current) return true;
-		if (activeDraftRef.current || activePinRef.current) return true;
-		const phase = walkPhaseRef.current;
-		if (phase === "thinking" || phase === "transcribing" || phase === "speaking") return true;
-		if (phase === "listening") return !Boolean(streamClientRef.current?.isReady() && !streamClientRef.current?.isSpeaking() && !streamClientRef.current?.isUserSpeaking());
-		return false;
-	};
-	const reconcileBriefingInbox = (extra = {}) => {
-		const coord = coordinatorRef.current;
-		if (!coord) return {
-			removed: [],
-			remainingCount: 0,
-			activeItemStale: false
-		};
-		const hubSnap = extra.stateSnapshot || summarizeHubState(window.__dshLastHubState);
-		const mergedReadTs = {
-			...hubSnap.readSessionTimestamps,
-			...extra.readSessionTimestamps || {}
-		};
-		const res = coord.reconcile({
-			activeApprovalKeys: hubSnap.activeApprovalKeys,
-			handledApprovalKeys: extra.handledApprovalKeys || null,
-			readSessionIds: extra.readSessionIds || null,
-			readSessionTimestamps: mergedReadTs,
-			runningSessionKeys: hubSnap.runningSessionKeys
-		});
-		if (res.removed.length > 0) {
-			const removedKeys = new Set(res.removed.map((it) => it.key));
-			const removedIds = new Set(res.removed.map((it) => it.id));
-			const filtered = queueItemsRef.current.filter((qi) => !((qi.status === "pending" || qi.status === "partial") && (removedIds.has(qi.id) || removedKeys.has(qi.key))));
-			if (filtered.length !== queueItemsRef.current.length) syncQueueState(filtered);
-		}
-		syncCoordinatorUi();
-		return res;
-	};
-	const scheduleCoordinatorTick = (delayMs = 180) => {
-		if (coordinatorTickTimerRef.current) clearTimeout(coordinatorTickTimerRef.current);
-		coordinatorTickTimerRef.current = setTimeout(() => {
-			coordinatorTickTimerRef.current = null;
-			runBriefingCoordinatorTick();
-		}, Math.max(20, delayMs));
-	};
-	const speakTriagePrompt = async (spokenText, counts) => {
-		if (!walkOpenRef.current || !spokenText) return;
-		drainingBriefingRef.current = true;
-		let startedAutoListen = false;
-		try {
-			const cfg = configRef.current;
-			const duckMusic = cfg.prefs.duckMusicMode !== false;
-			const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-			const badge = getActiveVoiceLang() === "en" ? `📋 Waiting · ${counts.approvals} approval · ${counts.completed} result` : `📋 待播报请示 · ${counts.approvals} 审批 · ${counts.completed} 结论`;
-			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
-			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
-				streamClientRef.current.sendContext({
-					triagePending: true,
-					lang: getActiveVoiceLang()
-				});
-				playEarcon("listen");
-				setLastReplyText(spokenText);
-				setLastActionBadge(badge);
-				streamClientRef.current.speakChunks([spokenText], spokenText);
-				startedAutoListen = true;
-				return;
-			}
-			if (duckMusic) setWalkAudioSessionMode("transient");
-			playEarcon("listen");
-			setLastReplyText(spokenText);
-			setLastActionBadge(badge);
-			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current);
-			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
-			await speakWalkReply([spokenText], void 0, {
-				keepAudioSessionAfter: micReadyForAutoListen,
-				allowNativeFallback: true
-			});
-			if (bargeInTriggeredRef.current) {
-				startedAutoListen = true;
-				return;
-			}
-			if ((wantsAutoListen ? micReadyForAutoListen || await canNativeAutoListenNow() : false) && walkOpenRef.current && walkPhaseRef.current === "idle") {
-				startedAutoListen = true;
-				startWalkListening({
-					isAutoFollowUp: true,
-					preferNativeFastReply: true
-				});
-			}
-		} catch {
-			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
-		} finally {
-			drainingBriefingRef.current = false;
-			syncCoordinatorUi();
-			if (!startedAutoListen && coordinatorRef.current?.getSnapshot().totalCount === 0) notifyNativeBackgroundWakeDone();
-		}
-	};
-	const speakBriefingItem = async (nextItem, { spokenPrefix = "" } = {}) => {
-		if (!nextItem || !walkOpenRef.current) return;
-		drainingBriefingRef.current = true;
-		activeBriefingItemRef.current = nextItem;
-		let startedAutoListen = false;
-		let handedToLiveStream = false;
-		let wasStaleSkip = false;
-		const qId = nextItem.id || "";
-		if (qId) {
-			activeQueueItemIdRef.current = qId;
-			const idx = queueItemsRef.current.findIndex((it) => it.id === qId);
-			if (idx >= 0) syncQueueState(queueItemsRef.current.map((it) => it.id === qId ? {
-				...it,
-				status: "playing"
-			} : it), idx);
-		}
-		try {
-			const cfg = configRef.current;
-			const duckMusic = cfg.prefs.duckMusicMode !== false;
-			const dedupeKey = nextItem.kind === "approval" && nextItem.code ? `approval:${nextItem.hostId}:${String(nextItem.code).toUpperCase()}` : `completed:${nextItem.hostId}:${nextItem.agentId || ""}`;
-			const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-			if (isHidden && hasNativeZeroWebViewBackgroundBriefing()) {
-				if (await delegateNativeBackgroundBriefing({
-					kind: nextItem.kind,
-					hostId: nextItem.hostId,
-					hostName: nextItem.hostName,
-					code: nextItem.code || "",
-					agentId: nextItem.agentId || "",
-					title: nextItem.title || "",
-					dedupeKey
-				})) {
-					coordinatorRef.current?.finishSpeaking(qId);
-					if (qId) updateQueueItemStatus(qId, { status: "done" });
-					return;
-				}
-			}
-			if (!await claimNativeBriefingKey(dedupeKey)) {
-				wasStaleSkip = true;
-				coordinatorRef.current?.finishSpeaking(qId);
-				if (qId) updateQueueItemStatus(qId, { status: "done" });
-				return;
-			}
-			const activeLang = getActiveVoiceLang();
-			const res = await apiCall("/api/voice/briefing", {
-				method: "POST",
-				body: JSON.stringify({
-					kind: nextItem.kind,
-					hostId: nextItem.hostId,
-					code: nextItem.code || "",
-					agentId: nextItem.agentId || "",
-					profileId: cfg.activeProfile.id,
-					voiceSessionId: voiceSessionIdRef.current,
-					detailLevel: cfg.prefs.briefingDetail || "detailed",
-					lang: activeLang
-				})
-			});
-			const data = await res.json().catch(() => null);
-			if (!walkOpenRef.current) return;
-			if (!res.ok || !data?.ok || data?.stale) {
-				wasStaleSkip = true;
-				coordinatorRef.current?.finishSpeaking(qId);
-				if (qId) syncQueueState(queueItemsRef.current.filter((it) => it.id !== qId));
-				return;
-			}
-			const rawReply = String(data.spokenReply || "").trim();
-			if (!rawReply) {
-				wasStaleSkip = true;
-				coordinatorRef.current?.finishSpeaking(qId);
-				return;
-			}
-			const spokenText = spokenPrefix ? `${spokenPrefix} ${rawReply}` : rawReply;
-			const baseChunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length > 0 ? data.spokenChunks : [rawReply];
-			const chunks = spokenPrefix ? [spokenPrefix, ...baseChunks] : baseChunks;
-			if (qId) updateQueueItemStatus(qId, {
-				spokenText,
-				spokenChunks: chunks
-			});
-			if (data?.focusedApproval) focusedApprovalRef.current = data.focusedApproval;
-			if (data?.focusedSession?.hostId && data?.focusedSession?.agentId) focusedSessionRef.current = {
-				hostId: String(data.focusedSession.hostId),
-				agentId: String(data.focusedSession.agentId),
-				title: String(data.focusedSession.title || nextItem.title || ""),
-				announcedAt: Date.now()
-			};
-			else if (nextItem.kind === "completed" && nextItem.hostId && nextItem.agentId) focusedSessionRef.current = {
-				hostId: nextItem.hostId,
-				agentId: nextItem.agentId,
-				title: nextItem.title || "",
-				announcedAt: Date.now()
-			};
-			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
-			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
-				streamClientRef.current.sendContext({
-					activeHostId: focusedSessionRef.current?.hostId || nextItem.hostId,
-					activeSessionId: focusedSessionRef.current?.agentId || nextItem.agentId || "",
-					focusedApproval: focusedApprovalRef.current,
-					lang: activeLang,
-					triagePending: false
-				});
-				playEarcon(nextItem.kind === "approval" ? "approval" : "done");
-				setLastReplyText(spokenText);
-				setLastActionBadge(nextItem.kind === "approval" ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : "新"}待审批 ${nextItem.code || ""}` : `✅ 任务完成${data?.summarizedByBrain ? " · AI 摘要" : ""}`);
-				streamClientRef.current.speakChunks(chunks, spokenText);
-				handedToLiveStream = true;
-				startedAutoListen = true;
-				return;
-			}
-			if (duckMusic) setWalkAudioSessionMode("transient");
-			playEarcon(nextItem.kind === "approval" ? "approval" : "done");
-			setLastReplyText(spokenText);
-			setLastActionBadge(nextItem.kind === "approval" ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : "新"}待审批 ${nextItem.code || ""}` : `✅ 任务完成${data?.summarizedByBrain ? " · AI 摘要" : ""}`);
-			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current && (nextItem.kind === "approval" || nextItem.kind === "completed" || Boolean(data?.expectReply)));
-			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
-			await speakWalkReply(chunks, void 0, {
-				keepAudioSessionAfter: micReadyForAutoListen,
-				allowNativeFallback: nextItem.kind === "approval"
-			});
-			if (bargeInTriggeredRef.current) {
-				if (qId) updateQueueItemStatus(qId, { status: "partial" });
-				startedAutoListen = true;
-				return;
-			}
-			coordinatorRef.current?.finishSpeaking(qId);
-			activeBriefingItemRef.current = null;
-			if (qId) updateQueueItemStatus(qId, { status: "done" });
-			const canListenAfterSpeak = wantsAutoListen ? micReadyForAutoListen || await canNativeAutoListenNow() : false;
-			if (canListenAfterSpeak && walkOpenRef.current && walkPhaseRef.current === "idle") {
-				startedAutoListen = true;
-				postNativeVoiceDiag("auto_listen_after_briefing", `kind=${nextItem.kind} phase=${walkPhaseRef.current}`);
-				startWalkListening({
-					isAutoFollowUp: true,
-					preferNativeFastReply: true
-				});
-			} else if (wantsAutoListen) postNativeVoiceDiag("auto_listen_skipped", `kind=${nextItem.kind} can=${canListenAfterSpeak ? 1 : 0} open=${walkOpenRef.current ? 1 : 0} phase=${walkPhaseRef.current}`);
-		} catch {
-			coordinatorRef.current?.finishSpeaking(qId);
-			activeBriefingItemRef.current = null;
-			if (configRef.current?.prefs?.duckMusicMode !== false && walkOpenRef.current) setWalkAudioSessionMode("ambient");
-		} finally {
-			drainingBriefingRef.current = false;
-			if (!handedToLiveStream && !bargeInTriggeredRef.current) activeBriefingItemRef.current = null;
-			syncCoordinatorUi();
-			const remaining = coordinatorRef.current?.getSnapshot().totalCount || 0;
-			if (wasStaleSkip && walkOpenRef.current && remaining > 0) scheduleCoordinatorTick(80);
-			else if (!handedToLiveStream && !startedAutoListen && walkOpenRef.current && walkPhaseRef.current === "idle" && remaining > 0) scheduleCoordinatorTick(280);
-			else if (!startedAutoListen && remaining === 0) notifyNativeBackgroundWakeDone();
-		}
-	};
-	const runBriefingCoordinatorTick = async () => {
-		if (!walkOpenRef.current || drainingBriefingRef.current) return;
-		reconcileBriefingInbox();
-		const coord = coordinatorRef.current;
-		if (!coord) return;
-		const next = coord.decideNextAction({
-			isUserBusy: isUserBusyForBriefing(),
-			lang: getActiveVoiceLang()
-		});
-		syncCoordinatorUi();
-		if (next.action === "ask_triage" && next.spokenReply) {
-			await speakTriagePrompt(next.spokenReply, next.counts || {
-				approvals: 0,
-				completed: 0,
-				total: 0,
-				hasInterrupted: false
-			});
-			return;
-		}
-		if (next.action === "speak_item" && next.item) await speakBriefingItem(next.item);
-	};
-	const handleTriageDecision = async (decisionOrText, { fromButton = false, heardLabel = "" } = {}) => {
-		const coord = coordinatorRef.current;
-		if (!coord) return false;
-		reconcileBriefingInbox();
-		const lang = getActiveVoiceLang();
-		const res = coord.applyTriageDecision(decisionOrText, { lang });
-		if (!res.handled) return false;
-		syncCoordinatorUi();
-		const badge = (lang === "en" ? {
-			approvals_first: "🔔 Approvals First",
-			completed_first: "✅ Results First",
-			continue_all: "▶️ Continuing All",
-			defer: "⏸️ Deferred for Later",
-			pick_index: "▶️ Playing Picked Item"
-		} : {
-			approvals_first: "🔔 先听待审批",
-			completed_first: "✅ 先听任务结论",
-			continue_all: "▶️ 顺序继续播报",
-			defer: "⏸️ 已暂存稍后再播",
-			pick_index: "▶️ 播报指定条目"
-		})[res.decisionKind || "continue_all"] || "▶️ 播报调度";
-		setLastActionBadge(badge);
-		if (heardLabel || typeof decisionOrText === "string") {
-			const d = /* @__PURE__ */ new Date();
-			const tStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
-			setWalkReceipts((prev) => [{
-				id: `${Date.now()}_tr`,
-				time: tStr,
-				heard: (heardLabel || String(decisionOrText)).slice(0, 28),
-				badge,
-				ok: true
-			}, ...prev].slice(0, 3));
-		}
-		playEarcon("done");
-		if (res.decisionKind === "defer" || !res.nextItem) {
-			const reply = String(res.spokenReply || "").trim();
-			if (reply) {
-				setLastReplyText(reply);
-				if (streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline") streamClientRef.current.speakChunks([reply], reply);
-				else if (!fromButton || configRef.current?.prefs?.autoPlayWalkReplies !== false) speakWalkReply([reply]);
-			}
-			return true;
-		}
-		if (walkPhaseRef.current === "listening" && !streamClientRef.current?.isActive()) stopAllListening("triage_choice");
-		speakBriefingItem(res.nextItem, { spokenPrefix: res.spokenPrefix || "" });
-		return true;
-	};
-	A(() => {
-		const onSessionRead = (ev) => {
-			const sid = String(ev?.detail?.sessionId || "").trim();
-			const readTs = Number(ev?.detail?.readTs) || Date.now();
-			if (!sid) return;
-			reconcileBriefingInbox({
-				readSessionIds: /* @__PURE__ */ new Set([sid]),
-				readSessionTimestamps: { [sid]: readTs }
-			});
-		};
-		const onHubState = (ev) => {
-			if (!configLoadedRef.current) refreshConfig(true);
-			const snap = summarizeHubState(ev?.detail || window.__dshLastHubState);
-			setHubSummary(snap);
-			if (!walkOpenRef.current) return;
-			reconcileBriefingInbox({ stateSnapshot: snap });
-			const mode = configRef.current?.prefs?.proactiveBriefing || "approvals";
-			if (mode === "manual") return;
-			const busyNow = isUserBusyForBriefing();
-			let enqueued = false;
-			const addedQueueItems = [];
-			for (const a of snap.approvals) {
-				const k = `${a.hostId}:${a.code}`;
-				if (seenApprovalsRef.current.has(k)) continue;
-				seenApprovalsRef.current.add(k);
-				const qItemId = `qi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-				const enqRes = coordinatorRef.current?.enqueue({
-					id: qItemId,
-					kind: "approval",
-					key: k,
-					hostId: a.hostId,
-					hostName: a.hostName,
-					code: a.code,
-					agentId: a.agentId,
-					title: a.title || a.code
-				}, { isUserBusy: busyNow });
-				if (enqRes?.added) {
-					addedQueueItems.push({
-						id: enqRes.item.id,
-						kind: "approval",
-						priority: 0,
-						key: k,
-						hostId: a.hostId,
-						hostName: a.hostName,
-						code: a.code,
-						agentId: a.agentId,
-						title: a.title || a.code,
-						status: "pending",
-						createdAt: Date.now()
-					});
-					enqueued = true;
-				}
-			}
-			if (mode === "all") {
-				const nowTs = Date.now();
-				for (const c of snap.completedKeys) {
-					if (seenCompletedRef.current.has(c.key)) continue;
-					seenCompletedRef.current.add(c.key);
-					const alreadyReadAt = Number(snap.readSessionTimestamps[c.agentId] || 0);
-					if (alreadyReadAt > 0 && c.conclusionAt > 0 && alreadyReadAt >= c.conclusionAt) continue;
-					if (nowTs - (recentPushAgentsRef.current.get(`${c.hostId}:${c.agentId}`) || 0) < 18e3) continue;
-					const qItemId = `qi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-					const enqRes = coordinatorRef.current?.enqueue({
-						id: qItemId,
-						kind: "completed",
-						key: c.key,
-						hostId: c.hostId,
-						hostName: c.hostName,
-						agentId: c.agentId,
-						title: c.title || "任务完成",
-						conclusionAt: c.conclusionAt
-					}, { isUserBusy: busyNow });
-					if (enqRes?.added) {
-						addedQueueItems.push({
-							id: enqRes.item.id,
-							kind: "completed",
-							priority: 1,
-							key: c.key,
-							hostId: c.hostId,
-							hostName: c.hostName,
-							agentId: c.agentId,
-							title: c.title || "任务完成",
-							status: "pending",
-							createdAt: Date.now()
-						});
-						enqueued = true;
-					}
-				}
-			}
-			if (addedQueueItems.length > 0) syncQueueState([...queueItemsRef.current, ...addedQueueItems]);
-			syncCoordinatorUi();
-			if (enqueued && !isUserBusyForBriefing()) scheduleCoordinatorTick(160);
-		};
-		window.addEventListener("dsh:hub-state", onHubState);
-		window.addEventListener("dsh:session-read", onSessionRead);
-		return () => {
-			window.removeEventListener("dsh:hub-state", onHubState);
-			window.removeEventListener("dsh:session-read", onSessionRead);
-		};
-	}, []);
-	const stopAllListening = (reason = "abort", { skipRearmKeepAlive = false } = {}) => {
-		bargeInMonitorRef.current?.stop();
-		let stoppedStream = false;
-		if (streamClientRef.current?.isActive()) {
-			stoppedStream = true;
-			postNativeVoiceDiag("stream_stopped", `reason=${reason}`);
-			streamClientRef.current.stop();
-			setStreamConnecting(false);
-			setStreamActiveLabel("");
-			setLivePartialText("");
-			lastKeepAliveSigRef.current = "";
-		} else setStreamConnecting(false);
-		if (recorderRef.current?.isRecording()) {
-			const st = recorderRef.current.getLastStats();
-			postNativeVoiceDiag("listen_aborted", `reason=${reason} dur=${st.durMs} frames=${st.frames} min=${st.minLvl} max=${st.maxLvl} floor=${st.noiseFloor} jsSpeech=${st.jsHadSpeech ? 1 : 0}`);
-			recorderRef.current.stop();
-		}
-		if (nativeRecRef.current) {
-			try {
-				nativeRecRef.current.stop();
-			} catch {}
-			nativeRecRef.current = null;
-		}
-		setMicLevel(0);
-		if (walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") setWalkPhase("idle");
-		if (stoppedStream && !skipRearmKeepAlive && walkOpenRef.current) syncNativeWalkKeepAlive(true, `stop_${reason}`, { force: true });
-	};
-	const handleVerifiedBargeInCandidate = async (rec) => {
-		if (!walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current || bargeInVerifyingRef.current) return;
-		if (!rec?.wavBase64 || rec.byteLength < 2e3) return;
-		bargeInVerifyingRef.current = true;
-		playerRef.current?.setVolume(.25);
-		try {
-			const cfg = configRef.current;
-			const res = await apiCall("/api/voice/stt", {
-				method: "POST",
-				body: JSON.stringify({
-					audioBase64: rec.wavBase64,
-					mimeType: "audio/wav",
-					profileId: cfg.activeProfile.id,
-					lang: getActiveVoiceLang()
-				})
-			});
-			const data = await res.json().catch(() => null);
-			if (!walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current) return;
-			const rawText = res.ok && data?.ok && !data?.silence ? String(data.text || "").trim() : "";
-			const hasPendingApproval = Boolean(focusedApprovalRef.current || summarizeHubState(window.__dshLastHubState).approvals.length > 0);
-			const verdict = evaluateBargeInUtterance(rawText, activeSpeakingTextRef.current, { hasPendingApproval });
-			if (!verdict.accept) {
-				postNativeVoiceDiag("barge_in_rejected", `reason=${verdict.reason} app=${hasPendingApproval ? 1 : 0} txt=${rawText.slice(0, 32)}`);
-				playerRef.current?.setVolume(1);
-				return;
-			}
-			bargeInTriggeredRef.current = true;
-			bargeInMonitorRef.current?.stop();
-			playerRef.current?.stop();
-			playerRef.current?.setVolume(1);
-			postNativeVoiceDiag("barge_in_accepted", `reason=${verdict.reason} stopOnly=${verdict.stopOnly ? 1 : 0} len=${verdict.cleaned.length}`);
-			if (verdict.stopOnly) {
-				if (activeBriefingItemRef.current) {
-					coordinatorRef.current?.markInterruptedUnresolved(activeBriefingItemRef.current, { byStopOnly: true });
-					activeBriefingItemRef.current = null;
-					syncCoordinatorUi();
-				}
-				setLastUserText(verdict.cleaned);
-				setLastActionBadge("🔇 已语音打断播报");
-				setWalkPhase("idle");
-				playEarcon("done");
-				if (cfg.prefs.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-				return;
-			}
-			playEarcon("pin_ok");
-			const wavKb = Math.max(1, Math.round(rec.byteLength / 1024));
-			handleWalkUserText(verdict.cleaned, data?.latencyMs ?? 0, wavKb);
-		} catch {
-			if (walkPhaseRef.current === "speaking" && !bargeInTriggeredRef.current) playerRef.current?.setVolume(1);
-		} finally {
-			bargeInVerifyingRef.current = false;
-		}
-	};
-	const speakWalkReply = async (chunks, onFirstTtsMs, opts = {}) => {
-		const cfg = configRef.current;
-		const duckMusic = cfg.prefs.duckMusicMode !== false;
-		if (!cfg.prefs.autoPlayWalkReplies) {
-			setWalkPhase("idle");
-			if (duckMusic && !opts.keepAudioSessionAfter) setWalkAudioSessionMode("ambient");
-			return;
-		}
-		const useCloud = cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native";
-		const hasCloudStt = Boolean(cfg.activeProfile?.stt?.provider && cfg.activeProfile.stt.provider !== "native");
-		activeSpeakingTextRef.current = (chunks || []).join(" ");
-		bargeInTriggeredRef.current = false;
-		bargeInVerifyingRef.current = false;
-		playerRef.current?.setVolume(1);
-		setWalkPhase("speaking");
-		if (Boolean(opts.enableBargeIn !== false && walkOpenRef.current && cfg.prefs.autoListenAfterBriefing && hasCloudStt)) canNativeAutoListenNow().then((canNow) => {
-			if (!canNow || !walkOpenRef.current || walkPhaseRef.current !== "speaking" || bargeInTriggeredRef.current) return;
-			bargeInMonitorRef.current?.start({
-				minSpeechMs: 420,
-				vadSilenceMs: 700,
-				maxDurationMs: 1e4,
-				rmsThreshold: .028,
-				onCandidate: (rec) => {
-					handleVerifiedBargeInCandidate(rec);
-				}
-			});
-		});
-		try {
-			await playerRef.current.speakChunksProgressive(chunks, {
-				useCloudTts: Boolean(useCloud),
-				allowNativeFallback: Boolean(opts.allowNativeFallback),
-				speechRate: cfg.prefs.speechRate || 1,
-				duckMusicMode: duckMusic,
-				keepAudioSessionAfter: Boolean(opts.keepAudioSessionAfter),
-				fetchTts: async (text, signal) => {
-					return (await apiCall("/api/voice/tts", {
-						method: "POST",
-						signal,
-						body: JSON.stringify({
-							text,
-							profileId: cfg.activeProfile.id
-						})
-					})).json().catch(() => ({ ok: false }));
-				},
-				onFirstLatency: onFirstTtsMs,
-				onCloudTtsError: () => {
-					toast("⚠️ 豆包语音偶发波动，已跳过该段（未混入机器音）");
-				},
-				onStateChange: (playing) => {
-					if (!playing && walkPhaseRef.current === "speaking") setWalkPhase("idle");
-				}
-			});
-		} finally {
-			bargeInMonitorRef.current?.stop();
-			playerRef.current?.setVolume(1);
-			if (walkPhaseRef.current === "speaking") setWalkPhase("idle");
-		}
-	};
-	const handleWalkUserText = async (spokenText, sttMs = null, wavKb = null, fromTextInput = false) => {
-		const clean = String(spokenText || "").trim();
-		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
-		const activeLang = getActiveVoiceLang();
-		if (!clean) {
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-			setLastReplyText(activeLang === "en" ? "I did not hear clear speech. Tap the mic orb and try again." : "刚才没有听到清晰人声，轻点圆球再说一次。");
-			return;
-		}
-		setLastUserText(clean);
-		const coord = coordinatorRef.current;
-		const coordSnap = coord?.getSnapshot();
-		if (coord && coordSnap && (coordSnap.awaitingTriage || coordSnap.paused && coordSnap.totalCount > 0)) {
-			const decision = parseTriageDecision(clean, activeLang);
-			if (decision) {
-				setWalkPhase("idle");
-				await handleTriageDecision(decision, { heardLabel: clean });
-				return;
-			}
-		}
-		const interruptedItem = activeBriefingItemRef.current;
-		activeBriefingItemRef.current = null;
-		if (coord && !activeDraftRef.current && !activePinRef.current) {
-			coord.markUserBusy();
-			syncCoordinatorUi();
-		}
-		setWalkPhase("thinking");
-		setLastActionBadge("");
-		try {
-			const snap = summarizeHubState(window.__dshLastHubState);
-			const recentFocused = focusedSessionRef.current && Date.now() - focusedSessionRef.current.announcedAt < 18e4 ? focusedSessionRef.current : null;
-			const res = await apiCall("/api/voice/turn", {
-				method: "POST",
-				body: JSON.stringify({
-					text: clean,
-					voiceSessionId: voiceSessionIdRef.current,
-					activeHostId: recentFocused?.hostId || snap.activeHostId,
-					activeSessionId: recentFocused?.agentId || snap.activeSessionId,
-					focusedApproval: focusedApprovalRef.current,
-					profileId: configRef.current.activeProfile.id,
-					lang: activeLang,
-					dryRun: false
-				})
-			});
-			const data = await res.json().catch(() => ({
-				ok: false,
-				error: `HTTP ${res.status}`
-			}));
-			if (!res.ok || !data?.ok) {
-				if (interruptedItem && coord) {
-					coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
-					syncCoordinatorUi();
-				}
-				playEarcon("alert");
-				setWalkPhase("idle");
-				if (duckMusic) setWalkAudioSessionMode("ambient");
-				const errMsg = data?.error || (activeLang === "en" ? "Voice brain request failed. Check API key and network." : "语音大脑调用失败，请检查密钥与网络");
-				setLastReplyText(errMsg);
-				setLastActionBadge("❌ 调用失败");
-				return;
-			}
-			if (data.execution?.executed && [
-				"approve",
-				"reject",
-				"answer_question"
-			].includes(String(data.execution.type || ""))) {
-				const handledHost = String(data.execution?.approval?.hostId || data.execution?.hostId || data.action?.hostId || "");
-				const handledCode = String(data.execution?.approval?.code || data.action?.code || "").toUpperCase();
-				if (handledHost && handledCode) reconcileBriefingInbox({ handledApprovalKeys: /* @__PURE__ */ new Set([`${handledHost}:${handledCode}`]) });
-				const resolvedInterrupted = Boolean(interruptedItem && interruptedItem.kind === "approval" && (!handledCode || String(interruptedItem.code || "").toUpperCase() === handledCode));
-				if (interruptedItem && !resolvedInterrupted && coord) {
-					coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
-					syncCoordinatorUi();
-				}
-			} else if (interruptedItem && coord) {
-				coord.markInterruptedUnresolved(interruptedItem, { byStopOnly: false });
-				syncCoordinatorUi();
-			}
-			const reply = String(data.spokenReply || (activeLang === "en" ? "Done." : "已处理。"));
-			const chunks = Array.isArray(data.spokenChunks) && data.spokenChunks.length ? data.spokenChunks : [reply];
-			setLastReplyText(reply);
-			setActivePin(data.pinChallenge || null);
-			if (data.draftCard !== void 0) setActiveDraft(data.draftCard || null);
-			if (data.focusedSession?.hostId && data.focusedSession?.agentId) focusedSessionRef.current = {
-				hostId: String(data.focusedSession.hostId),
-				agentId: String(data.focusedSession.agentId),
-				title: String(data.focusedSession.title || ""),
-				announcedAt: Date.now()
-			};
-			if (data.nextFocusedApproval !== void 0) focusedApprovalRef.current = data.nextFocusedApproval || null;
-			else if (data.execution?.executed) focusedApprovalRef.current = null;
-			const pushReceipt = (heard, badge, ok) => {
-				const d = /* @__PURE__ */ new Date();
-				const hh = String(d.getHours()).padStart(2, "0");
-				const mm = String(d.getMinutes()).padStart(2, "0");
-				const ss = String(d.getSeconds()).padStart(2, "0");
-				setWalkReceipts((prev) => [{
-					id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-					time: `${hh}:${mm}:${ss}`,
-					heard: heard.slice(0, 28),
-					badge,
-					ok
-				}, ...prev].slice(0, 3));
-			};
-			if (data.playbackControl && data.playbackControl.kind) {
-				const pc = data.playbackControl;
-				const pcBadge = pc.kind === "set_speed" ? `⏩ 语速 ${pc.speechRate}x` : pc.kind === "queue_next" ? "⏭️ 下一条" : pc.kind === "queue_prev" ? "⏮️ 上一条" : pc.kind === "queue_repeat" ? "🔁 重播" : pc.kind === "handsfree_pause" ? "⏸️ 已静音待命" : pc.kind === "queue_pause" ? "⏸️ 已暂停播报" : "▶️ 继续播报";
-				setLastActionBadge(pcBadge);
-				pushReceipt(clean, pcBadge, true);
-				playEarcon("done");
-				if (pc.kind === "handsfree_pause" || pc.kind === "queue_pause") {
-					userPausedHandsFreeRef.current = true;
-					await applyPlaybackControl(pc);
-					await speakWalkReply(chunks);
-					return;
-				}
-				await applyPlaybackControl(pc);
-				if (pc.kind === "set_speed") {
-					const keepLoop = Boolean(!fromTextInput && aiTabActiveRef.current && walkOpenRef.current && configRef.current.prefs.autoVad && configRef.current.prefs.autoListenAfterBriefing && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current);
-					const keepAudio = keepLoop ? await canNativeAutoListenNow() : false;
-					await speakWalkReply(chunks, void 0, { keepAudioSessionAfter: keepAudio });
-					if (keepLoop && !bargeInTriggeredRef.current && walkOpenRef.current && walkPhaseRef.current === "idle") startWalkListening({
-						isAutoFollowUp: true,
-						noSpeechTimeoutMs: 14e3,
-						silentOnNoMic: true
-					});
-				}
-				return;
-			}
-			if (data.fastPath === "l2_pin_matched") {
-				playEarcon("pin_ok");
-				const b = `🔓 确认码通过 · 已放行 ${data.action?.code || ""}`.trim();
-				setLastActionBadge(b);
-				pushReceipt(clean, b, true);
-			} else if (data.action?.type === "stage_new_task" || data.draftCard) {
-				playEarcon("listen");
-				const b = data.draftCard?.status === "awaiting_confirm" ? "📝 等待确认新建任务" : "📝 核对新建任务信息";
-				setLastActionBadge(b);
-				pushReceipt(clean, b, true);
-			} else if (data.execution?.requiresPin) {
-				playEarcon("alert");
-				const b = `⚠️ 高危需念确认码 ${data.pinChallenge?.pin || ""}`.trim();
-				setLastActionBadge(b);
-				pushReceipt(clean, b, false);
-			} else if (data.execution?.ambiguousApprovals || data.action?.ambiguousApprovals) {
-				playEarcon("alert");
-				const b = "🔢 多条待审批 · 请说编号";
-				setLastActionBadge(b);
-				pushReceipt(clean, b, false);
-			} else if (data.execution?.executed) {
-				playEarcon("pin_ok");
-				const slotStr = data.execution?.approval?.slot ? ` ${data.execution.approval.slot}号` : "";
-				const b = {
-					approve: `✅ 已放行${slotStr}`,
-					reject: `🚫 已拒绝${slotStr}`,
-					answer_question: `✅ 已提交选择${slotStr}`,
-					send_prompt: "📤 已发送追问",
-					create_task: "✨ 已新建任务",
-					stop_session: "⏹ 已发送停止指令",
-					focus_session: "🎯 已切换锁定会话",
-					pin_session: "📌 已更新置顶",
-					rename_session: "✏️ 已重命名会话",
-					switch_model: "🧠 已切换模型",
-					delete_session: "🗑️ 已删除会话"
-				}[data.execution.type] || `✅ ${data.execution.type}`;
-				setLastActionBadge(b);
-				pushReceipt(clean, b, true);
-			} else if (data.action?.type === "query_status" || data.action?.type === "inspect_session") {
-				const b = "📊 状态播报（未改状态）";
-				setLastActionBadge(b);
-				pushReceipt(clean, b, true);
-			} else {
-				const b = "⏸️ 未执行操作";
-				setLastActionBadge(b);
-				pushReceipt(clean, b, false);
-			}
-			const baseMetrics = [];
-			if (wavKb !== null) baseMetrics.push(`WAV ${wavKb}KB`);
-			if (sttMs !== null) baseMetrics.push(`STT ${sttMs}ms`);
-			baseMetrics.push(`大脑 ${data.latencyMs ?? 0}ms${data.fastPath ? " ⚡" : ""}`);
-			setLastLatencyBadge(baseMetrics.join(" · "));
-			const stayHandsFreeLoop = Boolean(!fromTextInput && aiTabActiveRef.current && walkOpenRef.current && configRef.current.prefs.autoVad && configRef.current.prefs.autoListenAfterBriefing && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current);
-			const wantsAutoListen = Boolean(!fromTextInput && !walkTextInputOpenRef.current && (data.expectReply || stayHandsFreeLoop) && configRef.current.prefs.autoListenAfterBriefing && walkOpenRef.current);
-			const shouldAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
-			await speakWalkReply(chunks, (ttsMs) => {
-				setLastLatencyBadge([...baseMetrics, `TTS ${ttsMs}ms`].join(" · "));
-			}, { keepAudioSessionAfter: shouldAutoListen });
-			if (bargeInTriggeredRef.current) return;
-			if ((wantsAutoListen ? shouldAutoListen || await canNativeAutoListenNow() : false) && walkOpenRef.current && walkPhaseRef.current === "idle") {
-				postNativeVoiceDiag("auto_listen_after_turn", `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0}`);
-				startWalkListening({
-					isAutoFollowUp: true,
-					preferNativeFastReply: true,
-					noSpeechTimeoutMs: aiTabActiveRef.current ? 14e3 : 7e3,
-					silentOnNoMic: true
-				});
-			} else if (walkOpenRef.current && walkPhaseRef.current === "idle" && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(400);
-		} catch (err) {
-			playEarcon("alert");
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-			setLastReplyText(err?.message || "网络异常，请稍后再试");
-			setLastActionBadge("❌ 网络异常");
-		}
-	};
-	const handleWalkWavReady = async (rec, isAutoFollowUp = false) => {
-		setMicLevel(0);
-		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
-		const st = recorderRef.current?.getLastStats();
-		postNativeVoiceDiag("wav_ready", `auto=${isAutoFollowUp ? 1 : 0} reason=${rec.stopReason || "-"} timeout=${rec.silentTimeout ? 1 : 0} speech=${rec.hadSpeech ? 1 : 0} bytes=${rec.byteLength} frames=${st?.frames ?? 0} floor=${st?.noiseFloor ?? 0} max=${st?.maxLvl ?? 0}`);
-		if (rec.silentTimeout || isAutoFollowUp && !rec.hadSpeech) {
-			postNativeVoiceDiag("auto_listen_silent_exit", `timeout=${rec.silentTimeout ? 1 : 0} hadSpeech=${rec.hadSpeech ? 1 : 0} bytes=${rec.byteLength}`);
-			setWalkPhase("idle");
-			if (aiTabActiveRef.current) setLastActionBadge("⏸️ 暂未听到说话 · 已待命");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-			if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(350);
-			else notifyNativeBackgroundWakeDone();
-			return;
-		}
-		const wavKb = Math.max(1, Math.round(rec.byteLength / 1024));
-		if (rec.byteLength < 1600) {
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-			return;
-		}
-		setWalkPhase("transcribing");
-		try {
-			const res = await apiCall("/api/voice/stt", {
-				method: "POST",
-				body: JSON.stringify({
-					audioBase64: rec.wavBase64,
-					mimeType: "audio/wav",
-					profileId: configRef.current.activeProfile.id,
-					lang: getActiveVoiceLang()
-				})
-			});
-			const data = await res.json().catch(() => ({
-				ok: false,
-				error: `HTTP ${res.status}`
-			}));
-			postNativeVoiceDiag("stt_done", `ok=${res.ok && data?.ok ? 1 : 0} silence=${data?.silence ? 1 : 0} len=${String(data?.text || "").length} ms=${data?.latencyMs ?? 0}`);
-			if (!res.ok || !data?.ok) {
-				playEarcon("alert");
-				setWalkPhase("idle");
-				if (duckMusic) setWalkAudioSessionMode("ambient");
-				setLastReplyText(data?.error || "云端语音识别失败，请在语音配置检查密钥");
-				setLastActionBadge("❌ STT 失败");
-				return;
-			}
-			if (data.silence || !String(data.text || "").trim()) {
-				setWalkPhase("idle");
-				if (duckMusic) setWalkAudioSessionMode("ambient");
-				if (!isAutoFollowUp) {
-					playEarcon("alert");
-					setLastReplyText("没有检测到清晰人声（静音），轻点圆球重新说。");
-					setLastActionBadge("❓ 未听清 · 未执行");
-					setLastLatencyBadge(`WAV ${wavKb}KB · STT ${data.latencyMs ?? 0}ms · 静音`);
-				} else if (rec.hadSpeech) {
-					playEarcon("alert");
-					setLastActionBadge("❓ 刚没听清 · 未执行");
-					setLastLatencyBadge(`WAV ${wavKb}KB · STT 静音`);
-				}
-				return;
-			}
-			await handleWalkUserText(data.text, data.latencyMs ?? 0, wavKb);
-		} catch (err) {
-			playEarcon("alert");
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-			setLastReplyText(err?.message || "语音上传失败");
-			setLastActionBadge("❌ 网络失败");
-		}
-	};
-	const startNativeWalkSpeech = (isAutoFollowUp = false) => {
-		const duckMusic = configRef.current?.prefs?.duckMusicMode !== false;
-		const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-		if (!SR) {
-			if (!isAutoFollowUp) {
-				toast("当前浏览器不支持原生语音识别，可在「配置」添加云端 STT 密钥或使用下方文字输入");
-				setWalkTextInputOpen(true);
-			}
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-			return;
-		}
-		setWalkAudioSessionMode("play-and-record");
-		const rec = new SR();
-		rec.lang = getActiveVoiceLang() === "en" ? "en-US" : "zh-CN";
-		rec.interimResults = true;
-		rec.continuous = false;
-		let finalText = "";
-		let gotAnyResult = false;
-		const t0 = Date.now();
-		const silenceGuard = isAutoFollowUp ? setTimeout(() => {
-			if (!gotAnyResult && nativeRecRef.current === rec) try {
-				rec.stop();
-			} catch {}
-		}, 5500) : null;
-		rec.onresult = (ev) => {
-			gotAnyResult = true;
-			let txt = "";
-			for (let i = 0; i < ev.results.length; i += 1) txt += ev.results[i][0]?.transcript || "";
-			finalText = txt.trim();
-			if (finalText) setLastUserText(finalText);
-		};
-		rec.onerror = () => {
-			if (silenceGuard) clearTimeout(silenceGuard);
-			nativeRecRef.current = null;
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-		};
-		rec.onend = () => {
-			if (silenceGuard) clearTimeout(silenceGuard);
-			nativeRecRef.current = null;
-			const elapsed = Date.now() - t0;
-			if (finalText) handleWalkUserText(finalText, elapsed, null);
-			else {
-				setWalkPhase("idle");
-				if (duckMusic) setWalkAudioSessionMode("ambient");
-				if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(350);
-			}
-		};
-		nativeRecRef.current = rec;
-		setWalkPhase("listening");
-		playEarcon("listen");
-		try {
-			rec.start();
-		} catch {
-			if (silenceGuard) clearTimeout(silenceGuard);
-			nativeRecRef.current = null;
-			setWalkPhase("idle");
-			if (duckMusic) setWalkAudioSessionMode("ambient");
-		}
-	};
-	const applyStreamTurnResult = (data, heardText = "", fromRealtimeTool = false) => {
-		if (!data || !data.ok) return;
-		const clean = String(heardText || data.userText || "").trim();
-		if (data.fastPath === "triage_decision" && data.triageDecision) {
-			handleTriageDecision(data.triageDecision, { heardLabel: clean });
-			return;
-		}
-		const reply = String(data.spokenReply || "").trim();
-		if (reply && !fromRealtimeTool) setLastReplyText(reply);
-		setActivePin(data.pinChallenge || null);
-		if (data.draftCard !== void 0) setActiveDraft(data.draftCard || null);
-		if (data.focusedSession?.hostId && data.focusedSession?.agentId) {
-			focusedSessionRef.current = {
-				hostId: String(data.focusedSession.hostId),
-				agentId: String(data.focusedSession.agentId),
-				title: String(data.focusedSession.title || ""),
-				announcedAt: Date.now()
-			};
-			streamClientRef.current?.sendContext({
-				activeHostId: String(data.focusedSession.hostId),
-				activeSessionId: String(data.focusedSession.agentId),
-				focusedApproval: focusedApprovalRef.current,
-				lang: getActiveVoiceLang()
-			});
-		}
-		if (data.nextFocusedApproval !== void 0) focusedApprovalRef.current = data.nextFocusedApproval || null;
-		else if (data.execution?.executed) focusedApprovalRef.current = null;
-		if (data.execution?.executed && [
-			"approve",
-			"reject",
-			"answer_question"
-		].includes(String(data.execution.type || ""))) {
-			const handledHost = String(data.execution?.approval?.hostId || data.execution?.hostId || data.action?.hostId || "");
-			const handledCode = String(data.execution?.approval?.code || data.action?.code || "").toUpperCase();
-			if (handledHost && handledCode) reconcileBriefingInbox({ handledApprovalKeys: /* @__PURE__ */ new Set([`${handledHost}:${handledCode}`]) });
-			if (activeBriefingItemRef.current?.kind === "approval" && (!handledCode || String(activeBriefingItemRef.current.code || "").toUpperCase() === handledCode)) {
-				coordinatorRef.current?.finishSpeaking(activeBriefingItemRef.current.id);
-				activeBriefingItemRef.current = null;
-				syncCoordinatorUi();
-			}
-		} else if (data.playbackControl?.kind !== "barge_in_stop") {
-			coordinatorRef.current?.markUserBusy();
-			syncCoordinatorUi();
-		}
-		const pushReceipt = (heard, badge, ok) => {
-			const d = /* @__PURE__ */ new Date();
-			const hh = String(d.getHours()).padStart(2, "0");
-			const mm = String(d.getMinutes()).padStart(2, "0");
-			const ss = String(d.getSeconds()).padStart(2, "0");
-			setWalkReceipts((prev) => [{
-				id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-				time: `${hh}:${mm}:${ss}`,
-				heard: (heard || "语音指令").slice(0, 28),
-				badge,
-				ok
-			}, ...prev].slice(0, 3));
-		};
-		if (data.playbackControl && data.playbackControl.kind) {
-			const pc = data.playbackControl;
-			if (pc.kind === "barge_in_stop") {
-				if (activeBriefingItemRef.current) {
-					coordinatorRef.current?.markInterruptedUnresolved(activeBriefingItemRef.current, { byStopOnly: true });
-					activeBriefingItemRef.current = null;
-					syncCoordinatorUi();
-				}
-				const b = "🔇 已语音打断播报";
-				setLastActionBadge(b);
-				pushReceipt(clean, b, true);
-				playEarcon("done");
-				if (streamClientRef.current?.isActive()) setWalkPhase("listening");
-				return;
-			}
-			const pcBadge = pc.kind === "set_speed" ? `⏩ 语速 ${pc.speechRate}x` : pc.kind === "handsfree_pause" ? "⏸️ 已静音待命" : pc.kind === "queue_pause" ? "⏸️ 已暂停播报" : "▶️ 播报控制";
-			setLastActionBadge(pcBadge);
-			pushReceipt(clean, pcBadge, true);
-			playEarcon("done");
-			if (pc.kind === "handsfree_pause" || pc.kind === "queue_pause") userPausedHandsFreeRef.current = true;
-			applyPlaybackControl(pc);
-			return;
-		}
-		if (data.fastPath === "l2_pin_matched") {
-			playEarcon("pin_ok");
-			const b = `🔓 确认码通过 · 已放行 ${data.action?.code || ""}`.trim();
-			setLastActionBadge(b);
-			pushReceipt(clean, b, true);
-		} else if (data.action?.type === "stage_new_task" || data.draftCard) {
-			playEarcon("listen");
-			const b = data.draftCard?.status === "awaiting_confirm" ? "📝 等待确认新建任务" : "📝 核对新建任务信息";
-			setLastActionBadge(b);
-			pushReceipt(clean, b, true);
-		} else if (data.execution?.requiresPin) {
-			playEarcon("alert");
-			const b = `⚠️ 高危需念确认码 ${data.pinChallenge?.pin || ""}`.trim();
-			setLastActionBadge(b);
-			pushReceipt(clean, b, false);
-		} else if (data.execution?.executed) {
-			playEarcon("pin_ok");
-			const b = data.execution.type === "create_task" ? "✨ 已新建任务" : `✅ ${data.execution.type}`;
-			setLastActionBadge(b);
-			pushReceipt(clean, b, true);
-		} else if (data.action?.type === "query_status" || data.action?.type === "inspect_session") {
-			const b = "📊 状态播报（未改状态）";
-			setLastActionBadge(b);
-			pushReceipt(clean, b, true);
-		}
-		if (typeof data.latencyMs === "number") setLastLatencyBadge(`⚡ 流式 · 大脑 ${data.latencyMs}ms${data.fastPath ? " ⚡" : ""}`);
-	};
-	const startWalkVoiceStream = async ({ silentOnError = false, idleStandbyMs = 2e4 } = {}) => {
-		if (!walkOpenRef.current || streamClientRef.current?.isActive()) return;
-		const cfg = configRef.current;
-		const snap = summarizeHubState(window.__dshLastHubState);
-		const recentFocused = focusedSessionRef.current && Date.now() - focusedSessionRef.current.announcedAt < 18e4 ? focusedSessionRef.current : null;
-		try {
-			setWalkAudioSessionMode("play-and-record");
-			setStreamConnecting(true);
-			setLastActionBadge("⏳ 正在连接实时通道…");
-			assistantStreamBufRef.current = "";
-			setLivePartialText("");
-			await streamClientRef.current.start({
-				authToken: getVoiceAuthToken(),
-				voiceSessionId: voiceSessionIdRef.current,
-				profileId: cfg.activeProfile.id,
-				mode: cfg.prefs.voiceMode || "auto",
-				activeHostId: recentFocused?.hostId || snap.activeHostId,
-				activeSessionId: recentFocused?.agentId || snap.activeSessionId,
-				focusedApproval: focusedApprovalRef.current,
-				lang: getActiveVoiceLang(),
-				triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage),
-				speechRate: cfg.prefs.speechRate || 1,
-				idleStandbyMs,
-				speechPlayer: playerRef.current,
-				beforeMicStart: isNativeIosShell() ? async () => {
-					await syncNativeWalkKeepAlive(false, "stream_start");
-				} : void 0,
-				callbacks: {
-					onReady: (info) => {
-						const label = info.providerLabel || (info.mode === "realtime" ? "一键实时通话" : "实时流式听写");
-						setStreamConnecting(false);
-						setStreamActiveLabel(label);
-						setWalkPhase("listening");
-						setLastActionBadge(`⚡ ${label} 已连通`);
-						playEarcon("listen");
-						postNativeVoiceDiag("stream_ready", `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0} idleMs=${idleStandbyMs}`, info.totalMs ?? 0);
-					},
-					onLevel: (lvl) => setMicLevel(lvl),
-					onSpeechStarted: () => {
-						setLivePartialText("");
-						if (walkPhaseRef.current !== "speaking") setWalkPhase("listening");
-					},
-					onPartial: (txt) => {
-						setLivePartialText(txt);
-					},
-					onFinal: (txt, sttMs) => {
-						setLivePartialText("");
-						setLastUserText(txt);
-						if (sttMs > 0) setLastLatencyBadge(`⚡ 实时听写 ${sttMs}ms`);
-					},
-					onThinking: () => {
-						setWalkPhase("thinking");
-					},
-					onTurnResult: (turn, fromRealtimeTool) => {
-						applyStreamTurnResult(turn, turn?.userText || "", fromRealtimeTool);
-					},
-					onAssistantDelta: (delta) => {
-						assistantStreamBufRef.current += delta;
-						setLastReplyText(assistantStreamBufRef.current);
-					},
-					onAssistantDone: (text) => {
-						assistantStreamBufRef.current = "";
-						if (text) setLastReplyText(text);
-					},
-					onSpeakingChange: (speaking) => {
-						if (speaking) setWalkPhase("speaking");
-						else {
-							if (activeBriefingItemRef.current) {
-								const doneItem = activeBriefingItemRef.current;
-								activeBriefingItemRef.current = null;
-								coordinatorRef.current?.finishSpeaking(doneItem.id);
-								if (doneItem.id) updateQueueItemStatus(doneItem.id, { status: "done" });
-								syncCoordinatorUi();
-							}
-							if (streamClientRef.current?.isActive()) {
-								setWalkPhase("listening");
-								if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(400);
-							} else setWalkPhase("idle");
-						}
-					},
-					onBargeIn: (reason, txt) => {
-						if (activeBriefingItemRef.current) {
-							const interrupted = activeBriefingItemRef.current;
-							activeBriefingItemRef.current = null;
-							if (interrupted.id) updateQueueItemStatus(interrupted.id, { status: "partial" });
-							coordinatorRef.current?.markInterruptedUnresolved(interrupted, { byStopOnly: false });
-							syncCoordinatorUi();
-						}
-						if (streamClientRef.current?.isActive()) setWalkPhase("listening");
-						setLastActionBadge("🎙️ 已打断 · 正在听你说");
-						postNativeVoiceDiag("stream_barge_in", `reason=${reason} txt=${String(txt || "").slice(0, 24)}`);
-					},
-					onIdleStandby: (idleMs) => {
-						postNativeVoiceDiag("stream_idle_standby", `idleMs=${idleMs}`);
-						setStreamConnecting(false);
-						setStreamActiveLabel("");
-						setLivePartialText("");
-						setMicLevel(0);
-						lastKeepAliveSigRef.current = "";
-						setWalkPhase("idle");
-						setLastActionBadge("⏸️ 暂未说话 · 已自动静音待命");
-						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-						if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_idle_standby", { force: true });
-						if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) scheduleCoordinatorTick(350);
-						else notifyNativeBackgroundWakeDone();
-					},
-					onDiag: (ev, detail) => {
-						postNativeVoiceDiag(ev, detail);
-					},
-					onError: (msg, fatal) => {
-						postNativeVoiceDiag("stream_error", `fatal=${fatal ? 1 : 0} msg=${msg.slice(0, 120)}`);
-						setLastActionBadge(`⚠️ ${msg.slice(0, 32)}`);
-						if (fatal) {
-							setStreamConnecting(false);
-							setStreamActiveLabel("");
-							setLivePartialText("");
-							lastKeepAliveSigRef.current = "";
-							setWalkPhase("idle");
-							if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_fatal_error", { force: true });
-							if (!silentOnError) toast(`⚠️ ${msg}`);
-						}
-					},
-					onClose: () => {
-						setStreamConnecting(false);
-						setStreamActiveLabel("");
-						setLivePartialText("");
-						setMicLevel(0);
-						lastKeepAliveSigRef.current = "";
-						if (walkPhaseRef.current !== "idle") setWalkPhase("idle");
-						if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-						if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_close", { force: true });
-					}
-				}
-			});
-		} catch (err) {
-			setStreamConnecting(false);
-			setStreamActiveLabel("");
-			setLivePartialText("");
-			lastKeepAliveSigRef.current = "";
-			setWalkPhase("idle");
-			postNativeVoiceDiag("stream_start_error", `err=${String(err?.message || "unknown").slice(0, 120)}`);
-			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-			if (walkOpenRef.current) syncNativeWalkKeepAlive(true, "stream_start_error", { force: true });
-			if (!silentOnError) toast(err?.message || "无法开启实时流式通话");
-		}
-	};
-	const startWalkListening = async ({ isAutoFollowUp = false, preferNativeFastReply = false, noSpeechTimeoutMs, silentOnNoMic = false } = {}) => {
-		if (!walkOpenRef.current) return;
-		if (walkPhaseRef.current === "transcribing" || walkPhaseRef.current === "thinking" || walkPhaseRef.current === "listening") return;
-		const streamCap = resolveClientStreamCapability(configRef.current);
-		const isHiddenBg = typeof document !== "undefined" && document.visibilityState === "hidden";
-		const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell());
-		if (streamCap.supported && !isHiddenBg && !useFastNativeReply) {
-			await startWalkVoiceStream({
-				silentOnError: Boolean(isAutoFollowUp || silentOnNoMic),
-				idleStandbyMs: typeof noSpeechTimeoutMs === "number" && noSpeechTimeoutMs >= 3e3 ? noSpeechTimeoutMs : isAutoFollowUp ? 12e3 : 2e4
-			});
-			return;
-		}
-		if (isAutoFollowUp) {
-			if (!await canNativeAutoListenNow()) {
-				if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-				return;
-			}
-		}
-		if ((configRef.current.activeProfile?.stt?.provider || "native") === "native") {
-			startNativeWalkSpeech(isAutoFollowUp);
-			return;
-		}
-		const effectiveAutoVad = isAutoFollowUp ? true : Boolean(configRef.current.prefs.autoVad);
-		const effectiveNoSpeechMs = typeof noSpeechTimeoutMs === "number" ? noSpeechTimeoutMs : isAutoFollowUp ? aiTabActiveRef.current ? 14e3 : 7e3 : effectiveAutoVad ? 14e3 : 0;
-		try {
-			setWalkAudioSessionMode("play-and-record");
-			setWalkPhase("listening");
-			playEarcon("listen");
-			await new Promise((resolve) => setTimeout(resolve, 210));
-			if (!walkOpenRef.current || walkPhaseRef.current !== "listening") return;
-			await recorderRef.current.start({
-				autoVad: effectiveAutoVad,
-				vadSilenceMs: configRef.current.prefs.vadSilenceMs || 900,
-				noSpeechTimeoutMs: effectiveNoSpeechMs,
-				onLevel: (lvl) => setMicLevel(lvl),
-				onMicProbe: (st) => {
-					postNativeVoiceDiag("mic_probe", `frames=${st.frames} min=${st.minLvl} max=${st.maxLvl} floor=${st.noiseFloor} jsSpeech=${st.jsHadSpeech ? 1 : 0} dead=${st.deadTap ? 1 : 0}`);
-					if (st.deadTap && walkPhaseRef.current === "listening") setLastActionBadge("⚠️ 未收到麦克风音频流，请轻点圆球重试");
-				},
-				onAutoStop: (res) => {
-					handleWalkWavReady(res, isAutoFollowUp);
-				}
-			});
-			postNativeVoiceDiag("listen_started", `auto=${isAutoFollowUp ? 1 : 0} vad=${effectiveAutoVad ? 1 : 0} noSpeech=${effectiveNoSpeechMs}`);
-		} catch (err) {
-			setWalkPhase("idle");
-			postNativeVoiceDiag("listen_start_error", `auto=${isAutoFollowUp ? 1 : 0} err=${String(err?.message || "unknown").slice(0, 120)}`);
-			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-			if (!isAutoFollowUp && !silentOnNoMic) toast(err?.message || "无法打开麦克风，请检查浏览器权限");
-			else notifyNativeBackgroundWakeDone();
-		}
-	};
-	const toggleWalkMic = async () => {
-		playerRef.current?.unlockAudio();
-		if (streamClientRef.current?.isActive()) {
-			if (walkPhaseRef.current === "speaking" || walkPhaseRef.current === "thinking" || streamClientRef.current.isSpeaking()) {
-				streamClientRef.current.bargeIn({ reason: "manual_orb" });
-				setWalkPhase("listening");
-				toast("🎙️ 已打断，请直接说话");
-				return;
-			}
-			userPausedHandsFreeRef.current = true;
-			stopAllListening("manual_stream_pause");
-			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-			toast("⏸️ 已暂停实时通话，轻点圆麦随时重连");
-			return;
-		}
-		if (walkPhaseRef.current === "speaking") playerRef.current?.stop();
-		if (walkPhaseRef.current === "listening") {
-			if (recorderRef.current?.isRecording()) {
-				const st = recorderRef.current.getLastStats();
-				const res = await recorderRef.current.stopAsync();
-				postNativeVoiceDiag("manual_stop", `dur=${res?.durationMs ?? st.durMs} bytes=${res?.byteLength ?? 0} hadSpeech=${res?.hadSpeech ? 1 : 0} frames=${st.frames} max=${st.maxLvl} floor=${st.noiseFloor}`);
-				if (res && res.byteLength >= 1600 && (res.hadSpeech || st.jsHadSpeech || (res.durationMs || st.durMs) >= 900)) handleWalkWavReady({
-					...res,
-					hadSpeech: true,
-					stopReason: "manual_tap"
-				}, false);
-				else {
-					userPausedHandsFreeRef.current = true;
-					setMicLevel(0);
-					setWalkPhase("idle");
-					if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-					toast("⏸️ 已暂停聆听，轻点圆麦随时继续");
-				}
-			} else if (nativeRecRef.current) try {
-				nativeRecRef.current.stop();
-			} catch {}
-			return;
-		}
-		if (walkPhaseRef.current === "transcribing" || walkPhaseRef.current === "thinking") return;
-		userPausedHandsFreeRef.current = false;
-		await startWalkListening({ isAutoFollowUp: false });
-	};
-	const runBriefingTurn = async () => {
-		playerRef.current?.stop();
-		stopAllListening();
-		await handleWalkUserText(getActiveVoiceLang() === "en" ? "Give me a status update on all pending approvals and running tasks" : "汇报一下当前所有电脑的待审批和任务进度");
-	};
-	const handleClearPin = async (rejectAlso = false) => {
-		if (rejectAlso && activePin) {
-			await handleWalkUserText(getActiveVoiceLang() === "en" ? "reject" : "拒绝");
-			return;
-		}
-		await apiCall("/api/voice/pin/clear", {
-			method: "POST",
-			body: JSON.stringify({ sessionId: voiceSessionIdRef.current })
-		}).catch(() => {});
-		setActivePin(null);
-		scheduleCoordinatorTick(400);
-	};
-	const updatePrefPatch = async (patch) => {
-		const res = await apiCall("/api/voice/prefs", {
-			method: "POST",
-			body: JSON.stringify(patch)
-		});
-		const data = await res.json().catch(() => null);
-		if (res.ok && data?.ok && data.config) {
-			setConfig((prev) => ({
-				...prev,
-				...data.config
-			}));
-			window.__dshVoiceConfig = data.config;
-			window.dispatchEvent(new CustomEvent("dsh:voice-config", { detail: data.config }));
-			toast("✅ 语音偏好已保存");
-		} else toast(`❌ ${data?.error || "保存失败"}`);
-	};
-	const handleQuickSoundCheck = async () => {
-		playerRef.current?.unlockAudio();
-		const prof = configRef.current.activeProfile || DEFAULT_CONFIG.activeProfile;
-		const sampleLine = getActiveVoiceLang() === "en" ? "Hello, PocketAgents Walk Mode is ready. Put on your headphones and speak anytime." : "你好，随行语音已就绪，戴上耳机随时说话。";
-		setSoundChecking(true);
-		setSoundCheckMsg(null);
-		try {
-			if (Boolean(prof.tts?.provider && prof.tts.provider !== "native")) {
-				const res = await apiCall("/api/voice/tts", {
-					method: "POST",
-					body: JSON.stringify({
-						text: sampleLine,
-						profileId: prof.id
-					})
-				});
-				const data = await res.json().catch(() => ({
-					ok: false,
-					error: `HTTP ${res.status}`
-				}));
-				if (!res.ok || !data?.ok) {
-					const extraHint = prof.tts?.provider === "volcengine_tts" ? "（若该火山密钥仅开了听写未开播报，可先把上方「播报」切为「手机自带免费」）" : "";
-					const msg = `播报失败：${data?.error || "请检查密钥与权限"}${extraHint}`;
-					setSoundCheckMsg({
-						ok: false,
-						text: msg
-					});
-					toast(`❌ 播报失败：${data?.error || "请检查配置"}`);
-					return;
-				}
-				if (data.useBrowserSpeech || !data.audioBase64) {
-					playerRef.current?.speakChunksProgressive([sampleLine], {
-						useCloudTts: false,
-						speechRate: configRef.current.prefs.speechRate || 1
-					});
-					setSoundCheckMsg({
-						ok: true,
-						text: "免费本机播报已开始（请确保手机未静音）"
-					});
-					return;
-				}
-				if (!await playerRef.current?.playAudioBase64(data.audioBase64, data.mimeType)) {
-					setSoundCheckMsg({
-						ok: false,
-						text: `云端音频已返回 (${data.latencyMs ?? 0}ms)，但手机拦截了播放，请检查静音键或再点一次试听`
-					});
-					return;
-				}
-				setSoundCheckMsg({
-					ok: true,
-					text: `云端人声正常 (${data.latencyMs ?? 0}ms)`
-				});
-				return;
-			}
-			playerRef.current?.speakChunksProgressive([sampleLine], {
-				useCloudTts: false,
-				speechRate: configRef.current.prefs.speechRate || 1
-			});
-			if (prof.brain?.provider && prof.brain.provider !== "native") {
-				const brainCred = configRef.current.credentials.find((c) => c.id === prof.brain?.credId) || configRef.current.credentials.find((c) => c.provider === prof.brain?.provider && c.active) || configRef.current.credentials.find((c) => c.provider === prof.brain?.provider);
-				if (brainCred) {
-					const testRes = await apiCall("/api/voice/test", {
-						method: "POST",
-						body: JSON.stringify({ credId: brainCred.id })
-					});
-					const testData = await testRes.json().catch(() => ({
-						ok: false,
-						error: `HTTP ${testRes.status}`
-					}));
-					if (testRes.ok && testData?.ok) setSoundCheckMsg({
-						ok: true,
-						text: `手机播报正常 · 大脑已连通 (${testData.latencyMs ?? 0}ms)`
-					});
-					else {
-						const msg = `手机已播报，但大脑测试失败：${testData?.error || "请检查密钥或模型名"}`;
-						setSoundCheckMsg({
-							ok: false,
-							text: msg
-						});
-						toast(`⚠️ 大脑异常：${testData?.error || "请检查配置"}`);
-					}
-					return;
-				}
-			}
-			setSoundCheckMsg({
-				ok: true,
-				text: "免费本机播报已开始（请确保手机未静音）"
-			});
-		} catch (err) {
-			const msg = `试听异常：${err?.message || "网络失败"}`;
-			setSoundCheckMsg({
-				ok: false,
-				text: msg
-			});
-			toast(`❌ ${msg}`);
-		} finally {
-			setSoundChecking(false);
-		}
-	};
-	const handleConfigChange = (next) => {
-		setConfig(next);
-		window.__dshVoiceConfig = next;
-		window.dispatchEvent(new CustomEvent("dsh:voice-config", { detail: next }));
-	};
-	const runBenchTurn = async (textOverride, sttMeta) => {
-		const input = String(textOverride ?? benchText).trim();
-		if (!input) return;
-		setBenchRunning(true);
-		try {
-			const snap = summarizeHubState(window.__dshLastHubState);
-			const turnRes = await apiCall("/api/voice/turn", {
-				method: "POST",
-				body: JSON.stringify({
-					text: input,
-					voiceSessionId: `bench_${voiceSessionIdRef.current}`,
-					activeHostId: snap.activeHostId,
-					activeSessionId: snap.activeSessionId,
-					profileId: config.activeProfile.id,
-					lang: getActiveVoiceLang(),
-					dryRun: benchDryRun
-				})
-			});
-			const turnData = await turnRes.json().catch(() => ({
-				ok: false,
-				error: `HTTP ${turnRes.status}`
-			}));
-			let ttsData = null;
-			if (turnData?.ok && turnData.spokenReply) ttsData = await (await apiCall("/api/voice/tts", {
-				method: "POST",
-				body: JSON.stringify({
-					text: turnData.spokenChunks?.[0] || turnData.spokenReply,
-					profileId: config.activeProfile.id
-				})
-			})).json().catch(() => ({ ok: false }));
-			setBenchReport({
-				stt: sttMeta || null,
-				turn: turnData,
-				tts: ttsData
-			});
-		} finally {
-			setBenchRunning(false);
-		}
-	};
-	const toggleBenchVoiceCapture = async () => {
-		if (benchRecording) {
-			const rec = await recorderRef.current?.stopAsync();
-			setBenchRecording(false);
-			if (!rec) return;
-			const wavKb = Math.max(1, Math.round(rec.byteLength / 1024));
-			setBenchRunning(true);
-			try {
-				const sttRes = await apiCall("/api/voice/stt", {
-					method: "POST",
-					body: JSON.stringify({
-						audioBase64: rec.wavBase64,
-						mimeType: "audio/wav",
-						profileId: config.activeProfile.id,
-						lang: getActiveVoiceLang()
-					})
-				});
-				const sttData = await sttRes.json().catch(() => ({
-					ok: false,
-					error: `HTTP ${sttRes.status}`
-				}));
-				if (!sttData?.ok) {
-					setBenchReport({ stt: {
-						ok: false,
-						error: sttData?.error || "STT 失败",
-						wavKb,
-						latencyMs: sttData?.latencyMs || 0
-					} });
-					setBenchRunning(false);
-					return;
-				}
-				setBenchText(sttData.text || "");
-				await runBenchTurn(sttData.text || "", {
-					latencyMs: sttData.latencyMs || 0,
-					wavKb,
-					provider: `${sttData.provider}/${sttData.model || ""}`
-				});
-			} catch (err) {
-				setBenchReport({ stt: {
-					ok: false,
-					error: err?.message || "录音失败",
-					wavKb
-				} });
-				setBenchRunning(false);
-			}
-			return;
-		}
-		if (config.activeProfile.stt?.provider === "native") {
-			toast("当前方案耳朵为手机自带免费；切换到云端听写即可测试 WAV 延迟");
-			return;
-		}
-		try {
-			setBenchRecording(true);
-			await recorderRef.current.start({ autoVad: false });
-		} catch (err) {
-			setBenchRecording(false);
-			toast(err?.message || "无法打开麦克风");
-		}
-	};
-	const activeProf = config.activeProfile || DEFAULT_CONFIG.activeProfile;
-	const comboDiag = diagnoseVoiceCombination(config);
-	const nativeShell = isNativeIosShell();
-	const openLabFromWalk = (opts) => {
-		setSoundCheckMsg(null);
-		setLabEditCredId(opts?.editCredId || "");
-		setLabInitialView(opts?.view || "walk");
-		setLabOpen(true);
-		refreshConfig(false);
-	};
-	const orbScale = walkPhase === "listening" ? 1 + Math.min(.16, micLevel * .22) : 1;
-	const briefingLabel = config.prefs.proactiveBriefing === "approvals" ? "仅审批播报" : config.prefs.proactiveBriefing === "all" ? "审批与完成播报" : "手动播报";
-	const detailMode = config.prefs.briefingDetail || "detailed";
-	const prefsSummaryParts = [briefingLabel, detailMode === "verbatim" ? "原文精读" : detailMode === "concise" ? "极简一句" : "详细要点"];
-	if (config.prefs.autoListenAfterBriefing) prefsSummaryParts.push("自动开麦");
-	if (config.prefs.duckMusicMode) prefsSummaryParts.push("听歌混音");
-	const prefsSummaryText = prefsSummaryParts.slice(0, 3).join(" · ");
-	const miniBarTitle = walkPhase === "speaking" ? "边走边听 · 正在播报" : walkPhase === "listening" ? "边走边听 · 正在聆听…" : walkPhase === "thinking" || walkPhase === "transcribing" ? "边走边听 · 处理中…" : "边走边听 · 待命";
-	const miniBarPreview = walkPhase === "listening" ? lastUserText || "说完自动发送 · 点右侧方块停止" : lastReplyText || "轻点展开语音台";
-	const statusMetaParts = [];
-	if (walkPhase === "idle") {
-		statusMetaParts.push("就绪");
-		if (nativeShell) statusMetaParts.push("后台常驻");
-		if (wakeLocked) statusMetaParts.push("常亮");
-	} else if (walkPhase === "listening") statusMetaParts.push("正在聆听…");
-	else if (walkPhase === "transcribing") statusMetaParts.push("正在转写…");
-	else if (walkPhase === "thinking") statusMetaParts.push("思考中…");
-	else if (walkPhase === "speaking") statusMetaParts.push("正在播报 · 点字幕静音");
-	const statusSubline = statusMetaParts.join(" · ");
-	const isLongReply = (lastReplyText || "").length > 96;
-	const currentSpeed = Math.round((Number(config.prefs.speechRate) || 1) * 100) / 100;
-	const cyclePlaybackSpeed = () => {
-		const steps = [
-			1,
-			1.25,
-			1.5,
-			1.75,
-			2,
-			.75
-		];
-		const nextRate = steps[(steps.findIndex((s) => Math.abs(s - currentSpeed) < .06) + 1) % steps.length];
-		applyPlaybackControl({
-			kind: "set_speed",
-			speechRate: nextRate
-		});
-		updatePrefPatch({ speechRate: nextRate });
-	};
-	const aiMountNode = aiTabActive && typeof document !== "undefined" ? document.getElementById("aiTabMount") : null;
-	const walkCanvasEl = walkOpen && walkExpanded ? /* @__PURE__ */ k$1("div", {
+	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
+		width: "16",
+		height: "16",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2.1",
+		"stroke-linecap": "round"
+	}, /* @__PURE__ */ k$1("path", { d: "M9 18V5l12-2v13" }), /* @__PURE__ */ k$1("circle", {
+		cx: "6",
+		cy: "18",
+		r: "3"
+	}), /* @__PURE__ */ k$1("circle", {
+		cx: "18",
+		cy: "16",
+		r: "3"
+	}))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "听歌混音"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.duckMusicMode ? "压低背景音乐" : "独占音频"))), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: `walk-pref-tile ${config.prefs.autoVad ? "on" : ""}`,
+		onClick: () => onUpdatePrefs({ autoVad: !config.prefs.autoVad })
+	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
+		width: "16",
+		height: "16",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2.1",
+		"stroke-linecap": "round"
+	}, /* @__PURE__ */ k$1("circle", {
+		cx: "12",
+		cy: "12",
+		r: "9"
+	}), /* @__PURE__ */ k$1("path", { d: "M9 10v4M15 10v4" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "免提连续对话"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.autoVad ? "说完自动发 · 播完继续听" : "手动点开始/结束")))), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		id: "walkPrefsToggleBtn",
+		class: `walk-prefs-capsule ${walkPrefsOpen ? "open" : ""}`,
+		"aria-expanded": walkPrefsOpen,
+		onClick: onToggleOpen
+	}, /* @__PURE__ */ k$1("span", { class: "walk-prefs-left" }, /* @__PURE__ */ k$1("span", {
+		class: "walk-prefs-dots",
+		"aria-hidden": "true"
+	}, /* @__PURE__ */ k$1("i", { class: config.prefs.proactiveBriefing !== "manual" ? "" : "off" }), /* @__PURE__ */ k$1("i", { class: config.prefs.autoListenAfterBriefing ? "" : "off" }), /* @__PURE__ */ k$1("i", { class: config.prefs.duckMusicMode ? "" : "off" }), /* @__PURE__ */ k$1("i", { class: config.prefs.autoVad ? "" : "off" })), /* @__PURE__ */ k$1("span", { class: "walk-prefs-summary" }, prefsSummaryText)), /* @__PURE__ */ k$1("svg", {
+		class: "walk-prefs-chevron",
+		width: "15",
+		height: "15",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2.2",
+		"stroke-linecap": "round"
+	}, /* @__PURE__ */ k$1("path", { d: "M18 15l-6-6-6 6" }))));
+}
+// hub/web/src/components/walk/WalkCanvas.tsx
+function WalkCanvas({ aiTabActive, walkPhase, currentSpeed, activeProfName, statusSubline, config, detailMode, prefsSummaryText, orbScale, micLevel, streamConnecting, streamActiveLabel, hubSummary, comboDiag, queueItems, queueCursor, queuePaused, queueExpanded, triageState, activeDraft, draftSubmitting, activePin, pinSecLeft, livePartialText, lastUserText, lastReplyText, isLongReply, lastActionBadge, lastLatencyBadge, walkReceipts, walkTextInputOpen, walkTextDraft, walkPrefsOpen, onCycleSpeed, onMinimize, onOpenLab, onExitWalk, onClosePopovers, onToggleQueueExpanded, onCloseQueueExpanded, onPlaybackControl, onReplayQueueItem, onStageClick, onRunBriefingTurn, onTriageDecision, onDraftAction, onClearPin, onSetWalkTextDraft, onSendWalkText, onToggleTextInput, onToggleMic, onTogglePrefs, onUpdatePrefs }) {
+	return /* @__PURE__ */ k$1("div", {
 		id: "walkModeOverlay",
 		class: `walk-mode-overlay ${aiTabActive ? "is-tab-docked" : ""} walk-phase-${walkPhase}`,
 		role: aiTabActive ? "region" : "dialog",
 		"aria-label": "AI 语音中枢",
-		onClick: () => {
-			if (walkPrefsOpen) setWalkPrefsOpen(false);
-			if (queueExpanded) setQueueExpanded(false);
-		}
+		onClick: onClosePopovers
 	}, /* @__PURE__ */ k$1("div", {
 		class: "walk-top-bar",
 		onClick: (e) => e.stopPropagation()
@@ -13402,7 +13824,7 @@ function VoiceCopilotSheets() {
 		class: "walk-speed-pill",
 		id: "walkSpeedPillBtn",
 		title: "点击切换播报语速（也可直接说「加速/慢一点」）",
-		onClick: cyclePlaybackSpeed
+		onClick: onCycleSpeed
 	}, `${currentSpeed}x`) : /* @__PURE__ */ k$1("button", {
 		type: "button",
 		class: "walk-circle-nav-btn",
@@ -13410,8 +13832,7 @@ function VoiceCopilotSheets() {
 		"aria-label": "收起",
 		title: "收起至悬浮条（后台继续播报）",
 		onClick: () => {
-			setWalkPrefsOpen(false);
-			setWalkExpanded(false);
+			onMinimize();
 			toast("🎧 已收起至悬浮条，后台播报继续运行");
 		}
 	}, /* @__PURE__ */ k$1("svg", {
@@ -13426,9 +13847,9 @@ function VoiceCopilotSheets() {
 	}, /* @__PURE__ */ k$1("path", { d: "M6 9l6 6 6-6" }))), /* @__PURE__ */ k$1("button", {
 		type: "button",
 		class: "walk-profile-trigger",
-		onClick: () => openLabFromWalk(),
+		onClick: () => onOpenLab(),
 		title: "点击切换语音配置"
-	}, /* @__PURE__ */ k$1("span", { class: "walk-profile-title-row" }, /* @__PURE__ */ k$1("span", { class: "walk-profile-name" }, activeProf.name), /* @__PURE__ */ k$1("svg", {
+	}, /* @__PURE__ */ k$1("span", { class: "walk-profile-title-row" }, /* @__PURE__ */ k$1("span", { class: "walk-profile-name" }, activeProfName), /* @__PURE__ */ k$1("svg", {
 		width: "13",
 		height: "13",
 		viewBox: "0 0 24 24",
@@ -13442,7 +13863,7 @@ function VoiceCopilotSheets() {
 		id: "walkOpenLabBtn",
 		"aria-label": "语音配置",
 		title: "语音配置",
-		onClick: () => openLabFromWalk()
+		onClick: () => onOpenLab()
 	}, /* @__PURE__ */ k$1("svg", {
 		width: "17",
 		height: "17",
@@ -13457,12 +13878,7 @@ function VoiceCopilotSheets() {
 		id: "walkExitBtn",
 		"aria-label": "暂停并结束后台监听",
 		title: "结束后台监听",
-		onClick: () => {
-			setWalkPrefsOpen(false);
-			setWalkExpanded(false);
-			setWalkOpen(false);
-			if (aiTabActive && typeof window.switchTab === "function") window.switchTab("chats");
-		}
+		onClick: onExitWalk
 	}, /* @__PURE__ */ k$1("svg", {
 		width: "16",
 		height: "16",
@@ -13477,122 +13893,50 @@ function VoiceCopilotSheets() {
 		y1: "2",
 		x2: "12",
 		y2: "12"
-	}))))), queueItems.length > 0 && /* @__PURE__ */ k$1("div", {
-		class: "walk-queue-wrap",
-		onClick: (e) => e.stopPropagation()
-	}, /* @__PURE__ */ k$1("div", { class: "walk-queue-bar" }, /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-queue-summary",
-		onClick: () => setQueueExpanded((v) => !v)
-	}, /* @__PURE__ */ k$1("span", null, `📋 队列 ${Math.max(1, queueCursor + 1)} / ${queueItems.length}`), queuePaused && /* @__PURE__ */ k$1("span", { class: "walk-queue-paused-tag" }, "已暂停")), /* @__PURE__ */ k$1("div", { class: "walk-queue-btns" }, /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-queue-btn",
-		title: "上一条",
-		onClick: () => void applyPlaybackControl({ kind: "queue_prev" })
-	}, "◀"), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-queue-btn",
-		title: queuePaused ? "继续播报" : "暂停播报",
-		onClick: () => void applyPlaybackControl({ kind: queuePaused ? "queue_resume" : "queue_pause" })
-	}, queuePaused ? "▶" : "⏸"), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-queue-btn",
-		title: "下一条",
-		onClick: () => void applyPlaybackControl({ kind: "queue_next" })
-	}, "⏭"))), queueExpanded && /* @__PURE__ */ k$1("div", { class: "walk-queue-list" }, queueItems.map((it, idx) => /* @__PURE__ */ k$1("button", {
-		type: "button",
-		key: it.id,
-		class: `walk-queue-item ${idx === queueCursor ? "is-current" : ""} status-${it.status}`,
-		onClick: () => {
-			setQueueExpanded(false);
-			replayQueueItemAt(idx, { prefixResume: it.status === "partial" });
-		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-queue-idx" }, `${idx + 1}.`), /* @__PURE__ */ k$1("span", { class: "walk-queue-kind" }, it.kind === "approval" ? "🔔" : "✅"), /* @__PURE__ */ k$1("span", { class: "walk-queue-title" }, `${it.hostName} · ${it.title}`), /* @__PURE__ */ k$1("span", { class: "walk-queue-st" }, it.status === "playing" ? "播报中" : it.status === "partial" ? "待补播" : it.status === "done" ? "已播" : it.status === "skipped" ? "已跳过" : "排队中"))))), /* @__PURE__ */ k$1("div", {
+	}))))), /* @__PURE__ */ k$1(WalkQueueBar, {
+		queueItems,
+		queueCursor,
+		queuePaused,
+		queueExpanded,
+		onToggleExpanded: onToggleQueueExpanded,
+		onCloseExpanded: onCloseQueueExpanded,
+		onPlaybackControl,
+		onReplayItem: onReplayQueueItem
+	}), /* @__PURE__ */ k$1("div", {
 		class: `walk-stage ${activeDraft || activePin || triageState ? "has-active-card" : ""}`,
-		onClick: () => {
-			if (walkPrefsOpen) {
-				setWalkPrefsOpen(false);
-				return;
-			}
-			if (walkPhase === "speaking") {
-				if (streamClientRef.current?.isActive()) {
-					streamClientRef.current.bargeIn();
-					setWalkPhase("listening");
-				} else {
-					playerRef.current?.stop();
-					setWalkPhase("idle");
-				}
-				toast("🔇 已跳过当前播报");
-			}
-		}
+		onClick: onStageClick
 	}, !activeDraft && /* @__PURE__ */ k$1("button", {
 		type: "button",
 		class: `walk-status-strip ${hubSummary.approvals.length > 0 ? "has-approvals" : ""}`,
 		onClick: (e) => {
 			e.stopPropagation();
-			setWalkPrefsOpen(false);
-			runBriefingTurn();
+			onRunBriefingTurn();
 		}
-	}, /* @__PURE__ */ k$1("span", { class: hubSummary.approvals.length > 0 ? "walk-strip-amber" : "" }, `${hubSummary.approvals.length} 项待审批`), /* @__PURE__ */ k$1("span", { class: "walk-strip-sep" }, "·"), /* @__PURE__ */ k$1("span", null, `${hubSummary.runningCount} 个任务运行中`)), !activeDraft && !activePin && comboDiag.shortBanner && /* @__PURE__ */ k$1("button", {
+	}, /* @__PURE__ */ k$1("span", { class: hubSummary.approvals.length > 0 ? "walk-strip-amber" : "" }, `${hubSummary.approvals.length} 项待审批`), /* @__PURE__ */ k$1("span", { class: "walk-strip-sep" }, "·"), /* @__PURE__ */ k$1("span", null, `${hubSummary.runningCount} 个任务运行中`)), !activeDraft && !activePin && comboDiag?.shortBanner && /* @__PURE__ */ k$1("button", {
 		type: "button",
 		id: "walkCompatBanner",
 		class: `walk-compat-banner level-${comboDiag.level}`,
 		onClick: (e) => {
 			e.stopPropagation();
-			setWalkPrefsOpen(false);
-			if (comboDiag.actionTarget === "edit_stt" && comboDiag.editCredId) openLabFromWalk({
+			if (comboDiag.actionTarget === "edit_stt" && comboDiag.editCredId) onOpenLab({
 				view: "walk",
 				editCredId: comboDiag.editCredId
 			});
-			else if (comboDiag.actionTarget === "add_realtime") openLabFromWalk({ view: "add" });
-			else openLabFromWalk({ view: "walk" });
+			else if (comboDiag.actionTarget === "add_realtime") onOpenLab({ view: "add" });
+			else onOpenLab({ view: "walk" });
 		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-compat-text" }, `⚠️ ${comboDiag.shortBanner}`), comboDiag.actionLabel && /* @__PURE__ */ k$1("span", { class: "walk-compat-cta" }, comboDiag.actionLabel)), !activeDraft && !activePin && triageState && triageState.total > 0 && /* @__PURE__ */ k$1("div", {
-		class: "walk-triage-card",
-		id: "walkTriageCard",
-		onClick: (e) => e.stopPropagation()
-	}, /* @__PURE__ */ k$1("div", { class: "walk-triage-head" }, /* @__PURE__ */ k$1("span", { class: "walk-triage-title" }, triageState.paused ? getActiveVoiceLang() === "en" ? "📋 Briefings Held for Later" : "📋 待播报已暂存" : getActiveVoiceLang() === "en" ? "📋 Ready to Continue Briefings?" : "📋 有新播报待听，先听哪类？"), /* @__PURE__ */ k$1("span", { class: "walk-triage-counts" }, getActiveVoiceLang() === "en" ? `${triageState.approvals} approval${triageState.approvals === 1 ? "" : "s"} · ${triageState.completed} result${triageState.completed === 1 ? "" : "s"}` : `${triageState.approvals} 审批 · ${triageState.completed} 结论`)), /* @__PURE__ */ k$1("div", { class: "walk-triage-actions" }, triageState.approvals > 0 && /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-triage-btn primary",
-		onClick: () => void handleTriageDecision({ kind: "approvals_first" }, { fromButton: true })
-	}, getActiveVoiceLang() === "en" ? "🔔 Approvals First" : "🔔 先听审批"), triageState.completed > 0 && /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-triage-btn",
-		onClick: () => void handleTriageDecision({ kind: "completed_first" }, { fromButton: true })
-	}, getActiveVoiceLang() === "en" ? "✅ Results First" : "✅ 先听结论"), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-triage-btn",
-		onClick: () => void handleTriageDecision({ kind: "continue_all" }, { fromButton: true })
-	}, getActiveVoiceLang() === "en" ? "▶️ Continue All" : "▶️ 全部继续"), !triageState.paused && /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-triage-btn ghost",
-		onClick: () => void handleTriageDecision({ kind: "defer" }, { fromButton: true })
-	}, getActiveVoiceLang() === "en" ? "⏸ Later" : "⏸ 稍后"))), activeDraft && /* @__PURE__ */ k$1("div", {
-		class: `walk-draft-card ${activeDraft.status === "awaiting_confirm" ? "is-ready" : ""}`,
-		id: "walkDraftCard",
-		onClick: (e) => e.stopPropagation()
-	}, /* @__PURE__ */ k$1("div", { class: "walk-draft-head" }, /* @__PURE__ */ k$1("span", null, activeDraft.status === "awaiting_confirm" ? "📝 新建任务核对单 · 等待确认" : "📝 正在核对新建任务信息"), /* @__PURE__ */ k$1("span", { class: "walk-draft-badge" }, activeDraft.createDir ? "✨ 新建工作区" : activeDraft.workspaceMode === "existing" ? "📂 已有项目" : "待选目录")), /* @__PURE__ */ k$1("div", { class: "walk-draft-rows" }, /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "电脑"), /* @__PURE__ */ k$1("span", { class: `walk-draft-v ${activeDraft.hostId ? "ok" : "pending"}` }, activeDraft.hostName || "🟡 待你指定（如 Air / mini）")), /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "工作区"), /* @__PURE__ */ k$1("span", { class: `walk-draft-v ${activeDraft.cwd ? "ok" : "pending"}` }, activeDraft.workspaceLabel || "🟡 已有项目 或 说「新建工作区叫…」")), /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "工具"), /* @__PURE__ */ k$1("span", { class: "walk-draft-v ok" }, activeDraft.harnessLabel || "Antigravity")), /* @__PURE__ */ k$1("div", { class: "walk-draft-row" }, /* @__PURE__ */ k$1("span", { class: "walk-draft-k" }, "任务"), /* @__PURE__ */ k$1("span", { class: `walk-draft-v ${activeDraft.prompt ? "ok" : "pending"}` }, activeDraft.prompt || "🟡 待你说明要做什么"))), /* @__PURE__ */ k$1("div", { class: "walk-draft-actions" }, activeDraft.status === "awaiting_confirm" && /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-draft-btn-ok",
-		disabled: draftSubmitting,
-		onClick: () => void handleDraftCardAction("confirm")
-	}, draftSubmitting ? "创建中…" : "✅ 确认创建"), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-draft-btn-cancel",
-		disabled: draftSubmitting,
-		onClick: () => void handleDraftCardAction("cancel")
-	}, "取消"))), activePin && /* @__PURE__ */ k$1("div", {
-		class: "walk-pin-card",
-		onClick: (e) => e.stopPropagation()
-	}, /* @__PURE__ */ k$1("div", { class: "walk-pin-head" }, /* @__PURE__ */ k$1("span", null, "高危操作语音确认码"), /* @__PURE__ */ k$1("span", { class: "walk-pin-timer" }, `${pinSecLeft}s 后过期`)), /* @__PURE__ */ k$1("div", { class: "walk-pin-digits" }, activePin.pin.split("").join(" ")), /* @__PURE__ */ k$1("div", { class: "walk-pin-desc" }, `${activePin.summary || activePin.code} · 请念出上方 3 位数字放行，或说「拒绝」`), /* @__PURE__ */ k$1("div", { class: "walk-pin-actions" }, /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-pin-btn-deny",
-		onClick: () => void handleClearPin(true)
-	}, "立即拒绝"), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: "walk-pin-btn-cancel",
-		onClick: () => void handleClearPin(false)
-	}, "取消弹窗"))), /* @__PURE__ */ k$1("div", { class: "walk-subtitle-box" }, (livePartialText || lastUserText) && /* @__PURE__ */ k$1("div", { class: `walk-user-line ${livePartialText ? "is-live" : ""}` }, livePartialText ? `你（实时）：${livePartialText}` : `你：${lastUserText}`), /* @__PURE__ */ k$1("div", { class: `walk-reply-line ${isLongReply || activeDraft ? "compact" : ""}` }, lastReplyText), (lastActionBadge || lastLatencyBadge) && /* @__PURE__ */ k$1("div", { class: "walk-meta-row" }, lastActionBadge && /* @__PURE__ */ k$1("span", { class: "walk-action-tag" }, lastActionBadge), lastLatencyBadge && /* @__PURE__ */ k$1("span", { class: "walk-latency-tag" }, lastLatencyBadge)), walkReceipts.length > 0 && !activeDraft && /* @__PURE__ */ k$1("div", {
+	}, /* @__PURE__ */ k$1("span", { class: "walk-compat-text" }, `⚠️ ${comboDiag.shortBanner}`), comboDiag.actionLabel && /* @__PURE__ */ k$1("span", { class: "walk-compat-cta" }, comboDiag.actionLabel)), !activeDraft && !activePin && /* @__PURE__ */ k$1(WalkTriageCard, {
+		triageState,
+		onDecision: onTriageDecision
+	}), /* @__PURE__ */ k$1(WalkDraftCard, {
+		activeDraft,
+		draftSubmitting,
+		onAction: onDraftAction
+	}), /* @__PURE__ */ k$1(WalkPinCard, {
+		activePin,
+		pinSecLeft,
+		onClearPin
+	}), /* @__PURE__ */ k$1("div", { class: "walk-subtitle-box" }, (livePartialText || lastUserText) && /* @__PURE__ */ k$1("div", { class: `walk-user-line ${livePartialText ? "is-live" : ""}` }, livePartialText ? `你（实时）：${livePartialText}` : `你：${lastUserText}`), /* @__PURE__ */ k$1("div", { class: `walk-reply-line ${isLongReply || activeDraft ? "compact" : ""}` }, lastReplyText), (lastActionBadge || lastLatencyBadge) && /* @__PURE__ */ k$1("div", { class: "walk-meta-row" }, lastActionBadge && /* @__PURE__ */ k$1("span", { class: "walk-action-tag" }, lastActionBadge), lastLatencyBadge && /* @__PURE__ */ k$1("span", { class: "walk-latency-tag" }, lastLatencyBadge)), walkReceipts.length > 0 && !activeDraft && /* @__PURE__ */ k$1("div", {
 		class: "walk-receipt-log",
 		"aria-label": "近期语音执行记录"
 	}, walkReceipts.map((rc) => /* @__PURE__ */ k$1("div", {
@@ -13609,12 +13953,12 @@ function VoiceCopilotSheets() {
 		class: "walk-text-input",
 		placeholder: "地铁/会议中不便说话时可直接发口令...",
 		value: walkTextDraft,
-		onInput: (e) => setWalkTextDraft(e.target.value),
+		onInput: (e) => onSetWalkTextDraft(e.target.value),
 		onKeyDown: (e) => {
 			if (e.key === "Enter" && walkTextDraft.trim()) {
 				const t = walkTextDraft.trim();
-				setWalkTextDraft("");
-				handleWalkUserText(t, null, null, true);
+				onSetWalkTextDraft("");
+				onSendWalkText(t);
 			}
 		}
 	}), /* @__PURE__ */ k$1("button", {
@@ -13623,26 +13967,15 @@ function VoiceCopilotSheets() {
 		onClick: () => {
 			if (!walkTextDraft.trim()) return;
 			const t = walkTextDraft.trim();
-			setWalkTextDraft("");
-			handleWalkUserText(t, null, null, true);
+			onSetWalkTextDraft("");
+			onSendWalkText(t);
 		}
 	}, "发送")), /* @__PURE__ */ k$1("div", { class: "walk-controls-row" }, /* @__PURE__ */ k$1("div", { class: "walk-side-btn-wrap" }, /* @__PURE__ */ k$1("button", {
 		type: "button",
 		id: "walkKeyboardBtn",
 		class: `walk-side-btn ${walkTextInputOpen ? "active" : ""}`,
 		"aria-label": "静音打字",
-		onClick: () => {
-			setWalkPrefsOpen(false);
-			setWalkTextInputOpen((v) => {
-				const next = !v;
-				walkTextInputOpenRef.current = next;
-				if (next) {
-					userPausedHandsFreeRef.current = true;
-					if (walkPhaseRef.current === "listening") stopAllListening();
-				}
-				return next;
-			});
-		}
+		onClick: onToggleTextInput
 	}, /* @__PURE__ */ k$1("svg", {
 		width: "22",
 		height: "22",
@@ -13664,10 +13997,7 @@ function VoiceCopilotSheets() {
 		class: `walk-mic-orb phase-${walkPhase}`,
 		style: `transform: scale(${orbScale.toFixed(3)});`,
 		"aria-label": walkPhase === "listening" ? "停止说话并发送" : "开始说话",
-		onClick: () => {
-			if (walkPrefsOpen) setWalkPrefsOpen(false);
-			toggleWalkMic();
-		}
+		onClick: onToggleMic
 	}, streamConnecting ? /* @__PURE__ */ k$1("svg", {
 		class: "walk-orb-spinner",
 		width: "28",
@@ -13717,10 +14047,7 @@ function VoiceCopilotSheets() {
 		id: "walkBriefingBtn",
 		class: "walk-side-btn",
 		"aria-label": "汇报进度",
-		onClick: () => {
-			setWalkPrefsOpen(false);
-			runBriefingTurn();
-		}
+		onClick: onRunBriefingTurn
 	}, hubSummary.approvals.length > 0 && /* @__PURE__ */ k$1("span", { class: "walk-side-badge" }, hubSummary.approvals.length > 9 ? "9+" : hubSummary.approvals.length), /* @__PURE__ */ k$1("svg", {
 		width: "21",
 		height: "21",
@@ -13735,149 +14062,18 @@ function VoiceCopilotSheets() {
 		y1: "5",
 		x2: "19",
 		y2: "19"
-	}))), /* @__PURE__ */ k$1("span", { class: "walk-side-lbl" }, "汇报进度"))), /* @__PURE__ */ k$1("div", { class: `walk-mic-caption phase-${walkPhase}` }, streamConnecting ? "⏳ 正在并行连接实时语音通道与麦克风…" : streamActiveLabel ? walkPhase === "speaking" ? `⚡ ${streamActiveLabel} · 开口即可随时插嘴打断` : `⚡ ${streamActiveLabel} · 直接说话，边说边出字幕` : walkPhase === "listening" ? config.prefs.autoVad ? `正在听你说…（音量 ${Math.round(micLevel * 100)}%）说完停顿自动发` : `正在录音…（音量 ${Math.round(micLevel * 100)}%）轻点红色方块发送` : walkPhase === "speaking" ? "轻点圆麦随时插话 · 点字幕静音" : walkPhase === "transcribing" || walkPhase === "thinking" ? "正在处理你的语音指令…" : config.prefs.autoVad ? "待命中 · 轻点圆麦开启免提连续对话" : "轻点开始说话 · 戴耳机随时插话"), /* @__PURE__ */ k$1("div", { class: "walk-prefs-wrap" }, walkPrefsOpen && /* @__PURE__ */ k$1("div", {
-		class: "walk-prefs-drawer",
-		role: "region",
-		"aria-label": "随行偏好设置"
-	}, /* @__PURE__ */ k$1("button", {
-		type: "button",
-		id: "walkBriefingDetailTile",
-		class: `walk-pref-tile full-span ${detailMode !== "concise" ? "on" : ""}`,
-		onClick: () => {
-			const order = [
-				"detailed",
-				"verbatim",
-				"concise"
-			];
-			const cur = config.prefs.briefingDetail || "detailed";
-			const next = order[(order.indexOf(cur) + 1) % order.length];
-			updatePrefPatch({ briefingDetail: next });
-		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
-		width: "16",
-		height: "16",
-		viewBox: "0 0 24 24",
-		fill: "none",
-		stroke: "currentColor",
-		"stroke-width": "2.1",
-		"stroke-linecap": "round",
-		"stroke-linejoin": "round"
-	}, /* @__PURE__ */ k$1("line", {
-		x1: "4",
-		y1: "6",
-		x2: "20",
-		y2: "6"
-	}), /* @__PURE__ */ k$1("line", {
-		x1: "4",
-		y1: "12",
-		x2: "18",
-		y2: "12"
-	}), /* @__PURE__ */ k$1("line", {
-		x1: "4",
-		y1: "18",
-		x2: "14",
-		y2: "18"
-	}))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "播报详略（点击切换）"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, detailMode === "verbatim" ? "原文精读 · 几乎不压缩，保留原话直读（最快）" : detailMode === "concise" ? "极简一句 · 约 60–80 字快速摘要" : "详细要点 · 约 140–280 字讲清结论与选项"))), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: `walk-pref-tile ${config.prefs.proactiveBriefing !== "manual" ? "on" : ""}`,
-		onClick: () => {
-			const order = [
-				"approvals",
-				"all",
-				"manual"
-			];
-			const next = order[(order.indexOf(config.prefs.proactiveBriefing) + 1) % order.length];
-			updatePrefPatch({ proactiveBriefing: next });
-		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
-		width: "16",
-		height: "16",
-		viewBox: "0 0 24 24",
-		fill: "none",
-		stroke: "currentColor",
-		"stroke-width": "2.1",
-		"stroke-linecap": "round"
-	}, /* @__PURE__ */ k$1("path", { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }), /* @__PURE__ */ k$1("path", { d: "M13.73 21a2 2 0 0 1-3.46 0" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "主动播报"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.proactiveBriefing === "approvals" ? "仅审批提醒" : config.prefs.proactiveBriefing === "all" ? "审批与完成" : "仅手动播报"))), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: `walk-pref-tile ${config.prefs.autoListenAfterBriefing ? "on" : ""}`,
-		onClick: () => void updatePrefPatch({ autoListenAfterBriefing: !config.prefs.autoListenAfterBriefing })
-	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
-		width: "16",
-		height: "16",
-		viewBox: "0 0 24 24",
-		fill: "none",
-		stroke: "currentColor",
-		"stroke-width": "2.1",
-		"stroke-linecap": "round"
-	}, /* @__PURE__ */ k$1("rect", {
-		x: "9",
-		y: "2",
-		width: "6",
-		height: "12",
-		rx: "3"
-	}), /* @__PURE__ */ k$1("path", { d: "M5 10a7 7 0 0 0 14 0" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "连续对话"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.autoListenAfterBriefing ? "播完自动开麦" : "手动点开麦"))), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: `walk-pref-tile ${config.prefs.duckMusicMode ? "on" : ""}`,
-		onClick: () => {
-			const nextDuck = !config.prefs.duckMusicMode;
-			setWalkAudioSessionMode(nextDuck ? "ambient" : "auto");
-			updatePrefPatch({ duckMusicMode: nextDuck });
-		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
-		width: "16",
-		height: "16",
-		viewBox: "0 0 24 24",
-		fill: "none",
-		stroke: "currentColor",
-		"stroke-width": "2.1",
-		"stroke-linecap": "round"
-	}, /* @__PURE__ */ k$1("path", { d: "M9 18V5l12-2v13" }), /* @__PURE__ */ k$1("circle", {
-		cx: "6",
-		cy: "18",
-		r: "3"
-	}), /* @__PURE__ */ k$1("circle", {
-		cx: "18",
-		cy: "16",
-		r: "3"
-	}))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "听歌混音"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.duckMusicMode ? "压低背景音乐" : "独占音频"))), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		class: `walk-pref-tile ${config.prefs.autoVad ? "on" : ""}`,
-		onClick: () => void updatePrefPatch({ autoVad: !config.prefs.autoVad })
-	}, /* @__PURE__ */ k$1("span", { class: "walk-pref-ico" }, /* @__PURE__ */ k$1("svg", {
-		width: "16",
-		height: "16",
-		viewBox: "0 0 24 24",
-		fill: "none",
-		stroke: "currentColor",
-		"stroke-width": "2.1",
-		"stroke-linecap": "round"
-	}, /* @__PURE__ */ k$1("circle", {
-		cx: "12",
-		cy: "12",
-		r: "9"
-	}), /* @__PURE__ */ k$1("path", { d: "M9 10v4M15 10v4" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "免提连续对话"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.autoVad ? "说完自动发 · 播完继续听" : "手动点开始/结束")))), /* @__PURE__ */ k$1("button", {
-		type: "button",
-		id: "walkPrefsToggleBtn",
-		class: `walk-prefs-capsule ${walkPrefsOpen ? "open" : ""}`,
-		"aria-expanded": walkPrefsOpen,
-		onClick: () => {
-			setWalkTextInputOpen(false);
-			setWalkPrefsOpen((v) => !v);
-		}
-	}, /* @__PURE__ */ k$1("span", { class: "walk-prefs-left" }, /* @__PURE__ */ k$1("span", {
-		class: "walk-prefs-dots",
-		"aria-hidden": "true"
-	}, /* @__PURE__ */ k$1("i", { class: config.prefs.proactiveBriefing !== "manual" ? "" : "off" }), /* @__PURE__ */ k$1("i", { class: config.prefs.autoListenAfterBriefing ? "" : "off" }), /* @__PURE__ */ k$1("i", { class: config.prefs.duckMusicMode ? "" : "off" }), /* @__PURE__ */ k$1("i", { class: config.prefs.autoVad ? "" : "off" })), /* @__PURE__ */ k$1("span", { class: "walk-prefs-summary" }, prefsSummaryText)), /* @__PURE__ */ k$1("svg", {
-		class: "walk-prefs-chevron",
-		width: "15",
-		height: "15",
-		viewBox: "0 0 24 24",
-		fill: "none",
-		stroke: "currentColor",
-		"stroke-width": "2.2",
-		"stroke-linecap": "round"
-	}, /* @__PURE__ */ k$1("path", { d: "M18 15l-6-6-6 6" })))))) : null;
-	return /* @__PURE__ */ k$1(M, null, walkCanvasEl && (aiMountNode ? U(walkCanvasEl, aiMountNode) : walkCanvasEl), walkOpen && !walkExpanded && !aiTabActive && /* @__PURE__ */ k$1("div", {
+	}))), /* @__PURE__ */ k$1("span", { class: "walk-side-lbl" }, "汇报进度"))), /* @__PURE__ */ k$1("div", { class: `walk-mic-caption phase-${walkPhase}` }, streamConnecting ? "⏳ 正在并行连接实时语音通道与麦克风…" : streamActiveLabel ? walkPhase === "speaking" ? `⚡ ${streamActiveLabel} · 开口即可随时插嘴打断` : `⚡ ${streamActiveLabel} · 直接说话，边说边出字幕` : walkPhase === "listening" ? config.prefs.autoVad ? `正在听你说…（音量 ${Math.round(micLevel * 100)}%）说完停顿自动发` : `正在录音…（音量 ${Math.round(micLevel * 100)}%）轻点红色方块发送` : walkPhase === "speaking" ? "轻点圆麦随时插话 · 点字幕静音" : walkPhase === "transcribing" || walkPhase === "thinking" ? "正在处理你的语音指令…" : config.prefs.autoVad ? "待命中 · 轻点圆麦开启免提连续对话" : "轻点开始说话 · 戴耳机随时插话"), /* @__PURE__ */ k$1(WalkPrefsDrawer, {
+		config,
+		detailMode,
+		prefsSummaryText,
+		walkPrefsOpen,
+		onToggleOpen: onTogglePrefs,
+		onUpdatePrefs
+	})));
+}
+// hub/web/src/components/walk/WalkMiniBar.tsx
+function WalkMiniBar({ walkPhase, chatScreenOpen, miniBarTitle, miniBarPreview, approvalsCount, onExpand, onMicOrSkip, onEnd }) {
+	return /* @__PURE__ */ k$1("div", {
 		id: "walkMiniBar",
 		class: `walk-mini-bar phase-${walkPhase} ${chatScreenOpen ? "in-chat" : ""}`,
 		role: "region",
@@ -13886,10 +14082,7 @@ function VoiceCopilotSheets() {
 		type: "button",
 		class: "walk-mini-main",
 		id: "walkMiniExpandBtn",
-		onClick: () => {
-			if (typeof window.switchTab === "function") window.switchTab("ai");
-			else setWalkExpanded(true);
-		},
+		onClick: onExpand,
 		title: "点击切回 AI 语音中枢"
 	}, /* @__PURE__ */ k$1("span", {
 		class: `walk-mini-orb phase-${walkPhase}`,
@@ -13903,7 +14096,7 @@ function VoiceCopilotSheets() {
 		"stroke-width": "2.2",
 		"stroke-linecap": "round",
 		"stroke-linejoin": "round"
-	}, /* @__PURE__ */ k$1("path", { d: "M3 18v-6a9 9 0 0 1 18 0v6" }), /* @__PURE__ */ k$1("path", { d: "M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" }))), /* @__PURE__ */ k$1("span", { class: "walk-mini-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-mini-title-row" }, /* @__PURE__ */ k$1("span", { class: "walk-mini-title" }, miniBarTitle), hubSummary.approvals.length > 0 && /* @__PURE__ */ k$1("span", { class: "walk-mini-badge" }, `${hubSummary.approvals.length} 待审批`)), /* @__PURE__ */ k$1("span", { class: "walk-mini-sub" }, miniBarPreview))), /* @__PURE__ */ k$1("div", { class: "walk-mini-actions" }, /* @__PURE__ */ k$1("button", {
+	}, /* @__PURE__ */ k$1("path", { d: "M3 18v-6a9 9 0 0 1 18 0v6" }), /* @__PURE__ */ k$1("path", { d: "M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" }))), /* @__PURE__ */ k$1("span", { class: "walk-mini-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-mini-title-row" }, /* @__PURE__ */ k$1("span", { class: "walk-mini-title" }, miniBarTitle), approvalsCount > 0 && /* @__PURE__ */ k$1("span", { class: "walk-mini-badge" }, `${approvalsCount} 待审批`)), /* @__PURE__ */ k$1("span", { class: "walk-mini-sub" }, miniBarPreview))), /* @__PURE__ */ k$1("div", { class: "walk-mini-actions" }, /* @__PURE__ */ k$1("button", {
 		type: "button",
 		id: "walkMiniMicBtn",
 		class: `walk-mini-btn primary phase-${walkPhase}`,
@@ -13911,11 +14104,7 @@ function VoiceCopilotSheets() {
 		title: walkPhase === "speaking" ? "跳过当前播报" : walkPhase === "listening" ? "停止并发送" : "直接说话",
 		onClick: (e) => {
 			e.stopPropagation();
-			if (walkPhase === "speaking") {
-				playerRef.current?.stop();
-				setWalkPhase("idle");
-				toast("🔇 已跳过当前播报");
-			} else toggleWalkMic();
+			onMicOrSkip();
 		}
 	}, walkPhase === "listening" ? /* @__PURE__ */ k$1("svg", {
 		width: "13",
@@ -13970,9 +14159,7 @@ function VoiceCopilotSheets() {
 		title: "结束边走边听",
 		onClick: (e) => {
 			e.stopPropagation();
-			setWalkPrefsOpen(false);
-			setWalkExpanded(false);
-			setWalkOpen(false);
+			onEnd();
 		}
 	}, /* @__PURE__ */ k$1("svg", {
 		width: "14",
@@ -13982,7 +14169,188 @@ function VoiceCopilotSheets() {
 		stroke: "currentColor",
 		"stroke-width": "2.3",
 		"stroke-linecap": "round"
-	}, /* @__PURE__ */ k$1("path", { d: "M18 6L6 18M6 6l12 12" }))))), /* @__PURE__ */ k$1(VoiceProviderSheet, {
+	}, /* @__PURE__ */ k$1("path", { d: "M18 6L6 18M6 6l12 12" })))));
+}
+// hub/web/src/components/VoiceCopilotSheets.tsx
+function VoiceCopilotSheets() {
+	const bag = useWalkSessionState();
+	useWalkBriefingAndQueue(bag);
+	useWalkAudioPipeline(bag);
+	useWalkStreamAndBench(bag);
+	useWalkWindowBridge(bag);
+	const { walkOpen, walkExpanded, aiTabActive, chatScreenOpen, labOpen, labInitialView, labEditCredId, config, loadingCfg, soundChecking, soundCheckMsg, walkPhase, micLevel, wakeLocked, lastUserText, livePartialText, streamActiveLabel, streamConnecting, lastReplyText, lastActionBadge, lastLatencyBadge, walkReceipts, activeDraft, draftSubmitting, queueItems, queueCursor, queuePaused, queueExpanded, triageState, activePin, pinSecLeft, walkTextInputOpen, walkTextDraft, walkPrefsOpen, hubSummary, benchDryRun, benchText, benchRunning, benchRecording, benchReport } = bag.state;
+	const { setWalkOpen, setWalkExpanded, setLabOpen, setLabEditCredId, setSoundCheckMsg, setWalkPhase, setQueueExpanded, setWalkTextInputOpen, setWalkTextDraft, setWalkPrefsOpen, setBenchDryRun, setBenchText } = bag.setters;
+	const { playerRef, streamClientRef, walkPhaseRef, walkTextInputOpenRef, userPausedHandsFreeRef } = bag.refs;
+	const { applyPlaybackControl, replayQueueItemAt, handleDraftCardAction, handleTriageDecision, stopAllListening, handleWalkUserText, toggleWalkMic, runBriefingTurn, handleClearPin, updatePrefPatch, handleQuickSoundCheck, handleConfigChange, runBenchTurn, toggleBenchVoiceCapture, openLabFromWalk } = bag.actions;
+	const activeProf = config.activeProfile || DEFAULT_CONFIG.activeProfile;
+	const comboDiag = diagnoseVoiceCombination(config);
+	const { orbScale, detailMode, prefsSummaryText, miniBarTitle, miniBarPreview, statusSubline, isLongReply, currentSpeed } = computeWalkStatusPresentation({
+		config,
+		walkPhase,
+		micLevel,
+		nativeShell: isNativeIosShell(),
+		wakeLocked,
+		lastUserText,
+		lastReplyText
+	});
+	const cyclePlaybackSpeed = () => {
+		const steps = [
+			1,
+			1.25,
+			1.5,
+			1.75,
+			2,
+			.75
+		];
+		const nextRate = steps[(steps.findIndex((s) => Math.abs(s - currentSpeed) < .06) + 1) % steps.length];
+		applyPlaybackControl({
+			kind: "set_speed",
+			speechRate: nextRate
+		});
+		updatePrefPatch({ speechRate: nextRate });
+	};
+	const aiMountNode = aiTabActive && typeof document !== "undefined" ? document.getElementById("aiTabMount") : null;
+	const walkCanvasEl = walkOpen && walkExpanded ? /* @__PURE__ */ k$1(WalkCanvas, {
+		aiTabActive,
+		walkPhase,
+		currentSpeed,
+		activeProfName: activeProf.name,
+		statusSubline,
+		config,
+		detailMode,
+		prefsSummaryText,
+		orbScale,
+		micLevel,
+		streamConnecting,
+		streamActiveLabel,
+		hubSummary,
+		comboDiag,
+		queueItems,
+		queueCursor,
+		queuePaused,
+		queueExpanded,
+		triageState,
+		activeDraft,
+		draftSubmitting,
+		activePin,
+		pinSecLeft,
+		livePartialText,
+		lastUserText,
+		lastReplyText,
+		isLongReply,
+		lastActionBadge,
+		lastLatencyBadge,
+		walkReceipts,
+		walkTextInputOpen,
+		walkTextDraft,
+		walkPrefsOpen,
+		onCycleSpeed: cyclePlaybackSpeed,
+		onMinimize: () => {
+			setWalkPrefsOpen(false);
+			setWalkExpanded(false);
+		},
+		onOpenLab: (opts) => {
+			setWalkPrefsOpen(false);
+			openLabFromWalk(opts);
+		},
+		onExitWalk: () => {
+			setWalkPrefsOpen(false);
+			setWalkExpanded(false);
+			setWalkOpen(false);
+			if (aiTabActive && typeof window.switchTab === "function") window.switchTab("chats");
+		},
+		onClosePopovers: () => {
+			if (walkPrefsOpen) setWalkPrefsOpen(false);
+			if (queueExpanded) setQueueExpanded(false);
+		},
+		onToggleQueueExpanded: () => setQueueExpanded((v) => !v),
+		onCloseQueueExpanded: () => setQueueExpanded(false),
+		onPlaybackControl: (ctrl) => {
+			applyPlaybackControl(ctrl);
+		},
+		onReplayQueueItem: (idx, prefixResume) => {
+			replayQueueItemAt(idx, { prefixResume });
+		},
+		onStageClick: () => {
+			if (walkPrefsOpen) {
+				setWalkPrefsOpen(false);
+				return;
+			}
+			if (walkPhase === "speaking") {
+				if (streamClientRef.current?.isActive()) {
+					streamClientRef.current.bargeIn();
+					setWalkPhase("listening");
+				} else {
+					playerRef.current?.stop();
+					setWalkPhase("idle");
+				}
+				toast("🔇 已跳过当前播报");
+			}
+		},
+		onRunBriefingTurn: () => {
+			setWalkPrefsOpen(false);
+			runBriefingTurn();
+		},
+		onTriageDecision: (decision) => {
+			handleTriageDecision(decision, { fromButton: true });
+		},
+		onDraftAction: (action) => {
+			handleDraftCardAction(action);
+		},
+		onClearPin: (rejectAlso) => {
+			handleClearPin(rejectAlso);
+		},
+		onSetWalkTextDraft: setWalkTextDraft,
+		onSendWalkText: (t) => {
+			handleWalkUserText(t, null, null, true);
+		},
+		onToggleTextInput: () => {
+			setWalkPrefsOpen(false);
+			setWalkTextInputOpen((v) => {
+				const next = !v;
+				walkTextInputOpenRef.current = next;
+				if (next) {
+					userPausedHandsFreeRef.current = true;
+					if (walkPhaseRef.current === "listening") stopAllListening();
+				}
+				return next;
+			});
+		},
+		onToggleMic: () => {
+			if (walkPrefsOpen) setWalkPrefsOpen(false);
+			toggleWalkMic();
+		},
+		onTogglePrefs: () => {
+			setWalkTextInputOpen(false);
+			setWalkPrefsOpen((v) => !v);
+		},
+		onUpdatePrefs: (patch) => {
+			updatePrefPatch(patch);
+		}
+	}) : null;
+	return /* @__PURE__ */ k$1(M, null, walkCanvasEl && (aiMountNode ? U(walkCanvasEl, aiMountNode) : walkCanvasEl), walkOpen && !walkExpanded && !aiTabActive && /* @__PURE__ */ k$1(WalkMiniBar, {
+		walkPhase,
+		chatScreenOpen,
+		miniBarTitle,
+		miniBarPreview,
+		approvalsCount: hubSummary.approvals.length,
+		onExpand: () => {
+			if (typeof window.switchTab === "function") window.switchTab("ai");
+			else setWalkExpanded(true);
+		},
+		onMicOrSkip: () => {
+			if (walkPhase === "speaking") {
+				playerRef.current?.stop();
+				setWalkPhase("idle");
+				toast("🔇 已跳过当前播报");
+			} else toggleWalkMic();
+		},
+		onEnd: () => {
+			setWalkPrefsOpen(false);
+			setWalkExpanded(false);
+			setWalkOpen(false);
+		}
+	}), /* @__PURE__ */ k$1(VoiceProviderSheet, {
 		open: labOpen,
 		onClose: () => {
 			setLabOpen(false);
