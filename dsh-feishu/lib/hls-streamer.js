@@ -692,10 +692,11 @@ export async function prepareWorkspaceHlsPlaylist(
   })
 
   const liveListPath = join(session.dirPath, 'live.m3u8')
+  let provisional = false
   if (session.mode === 'copy') {
-    // Lossless copy mode cuts on existing GOP keyframes (often >4s apart), so predicted duration/4s playlists
-    // can declare phantom trailing segments that cause 504s. Copy mode finishes a whole MP4 in ~100-400ms,
-    // so wait briefly for ffmpeg's exact live.m3u8 with #EXT-X-ENDLIST to get true segment count & durations.
+    // Lossless copy mode cuts on existing GOP keyframes (often 4-8s apart), so predicted duration/4s playlists
+    // can declare phantom trailing segments that cause 404s. Wait up to 5.5s for ffmpeg's exact live.m3u8
+    // with #EXT-X-ENDLIST so segment count, durations, and oversized-GOP fallback are 100% accurate.
     let exactVod = session.exactPlaylistReady ? { m3u8: session.m3u8, segCount: session.segCount } : await parseLiveM3u8ToVod(liveListPath)
     if (!exactVod) {
       if (!session.proc && !session.procFinished) {
@@ -703,7 +704,7 @@ export async function prepareWorkspaceHlsPlaylist(
       } else {
         bumpSessionActivity(session)
       }
-      const copyDeadline = Date.now() + Math.max(prewarmFirstSegmentMs, 1800)
+      const copyDeadline = Date.now() + Math.max(prewarmFirstSegmentMs, 5500)
       while (Date.now() < copyDeadline) {
         exactVod = await parseLiveM3u8ToVod(liveListPath)
         if (exactVod) break
@@ -720,9 +721,8 @@ export async function prepareWorkspaceHlsPlaylist(
       session.exactPlaylistReady = true
       await writeFile(join(session.dirPath, 'vod.m3u8'), exactVod.m3u8, 'utf8').catch(() => {})
 
-      // If non-raw lossless copy produced huge GOP segments (e.g. 8.8s / 1.66 MB first chunk),
-      // slow cross-border uplinks stall 20-37s or hit 25s 504 timeouts. Automatically fall back
-      // to crisp 4s 720p segments (~350-450 KB each) for fast start & smooth playback!
+      // If non-raw lossless copy produced huge GOP segments (e.g. 8.3s / 3.7 MB first chunk),
+      // slow cross-border uplinks stall or timeout. Automatically fall back to crisp 4s 720p segments!
       if (!raw) {
         let firstSegBytes = 0
         let maxSegBytes = 0
@@ -757,6 +757,37 @@ export async function prepareWorkspaceHlsPlaylist(
           }
         }
       }
+    } else {
+      // Copy did not finish #EXT-X-ENDLIST within copyDeadline: inspect seg_00000.ts if already written;
+      // if oversized (>750 KiB) in non-raw mode, immediately switch to 4s pv720 so we never ship a 3+ MB chunk!
+      let fellBackFromProvisional = false
+      if (!raw) {
+        try {
+          const st0 = await stat(join(session.dirPath, segFileName(0)))
+          if (st0.size > HLS_COPY_MAX_FIRST_SEG_BYTES) {
+            hlsCopyBypassSet.add(fileKey)
+            stopSessionEncoder(session)
+            session = await getOrCreateHlsSession(realFile, info, {
+              videoProbe,
+              raw: false,
+              forcePv720: true,
+              dshHome,
+              execImpl,
+            })
+            if (prewarmFirstSegmentMs > 0) {
+              await ensureSegmentFileOnDisk(session, 0, {
+                timeoutMs: prewarmFirstSegmentMs,
+                spawnImpl,
+                platform,
+              }).catch(() => {})
+            }
+            fellBackFromProvisional = true
+          }
+        } catch {}
+      }
+      if (!fellBackFromProvisional) {
+        provisional = true
+      }
     }
   } else if (prewarmFirstSegmentMs > 0) {
     // Pre-warm segment 0 (~150-350ms) so the player's very first .ts fetch hits warm disk in 0ms!
@@ -776,6 +807,7 @@ export async function prepareWorkspaceHlsPlaylist(
     durationSec: session.durationSec,
     segCount: session.segCount,
     m3u8: session.m3u8,
+    ...(provisional ? { provisional: true } : {}),
   }
 }
 
@@ -811,6 +843,14 @@ export async function prepareWorkspaceHlsSegment(
     dshHome,
     execImpl,
   })
+  if (session.mode === 'copy' && !session.exactPlaylistReady) {
+    const exactVod = await parseLiveM3u8ToVod(join(session.dirPath, 'live.m3u8'))
+    if (exactVod) {
+      session.m3u8 = exactVod.m3u8
+      session.segCount = exactVod.segCount
+      session.exactPlaylistReady = true
+    }
+  }
   if (segIdx < 0 || segIdx >= session.segCount) {
     return { ok: false, status: 404, error: 'HLS segment out of range' }
   }

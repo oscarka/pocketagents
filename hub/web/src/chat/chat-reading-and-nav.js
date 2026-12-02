@@ -2,6 +2,7 @@ import { esc } from '../utils/format.ts';
 import { applyLangToDom } from '../utils/i18n.js';
 import { stripRedundantProjectPrefix } from '../utils/session-labels.js';
 import { isLikelyTruncatedReplyText } from '../state/transcript-merge.js';
+import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import {
   buildSessionReadingSig,
   loadReadingBookmarks,
@@ -426,6 +427,7 @@ export function createChatReadingAndNavController(deps = {}) {
     stopVoiceInput();
     try { windowRef?.__dshVoiceByokStt?.releaseWarmMic?.(); } catch { }
     stopAssistantSpeech();
+    teardownMediaElementsIn(documentRef?.getElementById?.('chatMessages'));
     artifactsExpandedSessionIds.clear();
     filesExpandedSessionIds.clear();
     documentRef?.getElementById('chatFullscreen')?.classList.remove('open');

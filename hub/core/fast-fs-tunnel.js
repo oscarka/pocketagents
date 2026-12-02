@@ -136,17 +136,21 @@ export const fastFsTunnelMethods = {
       }).toString()
       return `/api/hosts/${encodeURIComponent(String(hostId || ''))}/fs/hls/index.m3u8?${qp}`
     }
+    // Strictly RFC 8216 / Apple AVPlayer compliant variant declarations:
+    // - No non-standard attributes on #EXT-X-STREAM-INF (NAME is only valid on #EXT-X-MEDIA)
+    // - Include standard H.264 Main + AAC-LC CODECS; omit hardcoded landscape RESOLUTION so
+    //   vertical 9:16 and 360p/480p clips never mismatch declared dimensions on iOS AVPlayer.
     const variants = {
       '480p': {
-        inf: '#EXT-X-STREAM-INF:BANDWIDTH=480000,AVERAGE-BANDWIDTH=400000,RESOLUTION=854x480,NAME="480p"',
+        inf: '#EXT-X-STREAM-INF:BANDWIDTH=600000,AVERAGE-BANDWIDTH=450000,CODECS="avc1.4d401f,mp4a.40.2"',
         url: buildVariantUrl({ q: '480p' }),
       },
       '720p': {
-        inf: '#EXT-X-STREAM-INF:BANDWIDTH=1150000,AVERAGE-BANDWIDTH=950000,RESOLUTION=1280x720,NAME="720p"',
+        inf: '#EXT-X-STREAM-INF:BANDWIDTH=1400000,AVERAGE-BANDWIDTH=1050000,CODECS="avc1.4d401f,mp4a.40.2"',
         url: buildVariantUrl({ q: '720p' }),
       },
       raw: {
-        inf: '#EXT-X-STREAM-INF:BANDWIDTH=2600000,AVERAGE-BANDWIDTH=2200000,NAME="Original"',
+        inf: '#EXT-X-STREAM-INF:BANDWIDTH=3200000,AVERAGE-BANDWIDTH=2400000,CODECS="avc1.4d401f,mp4a.40.2"',
         url: buildVariantUrl({ raw: '1' }),
       },
     }
@@ -163,6 +167,50 @@ export const fastFsTunnelMethods = {
       lines.push(variants[key].url)
     }
     return `${lines.join('\n')}\n`
+  },
+
+  buildHlsPlaylistCacheKey(hostId, { cwd = '', path = '', raw = false, quality = '' } = {}) {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanPath = String(path ?? '').trim()
+    if (!cleanHost || !cleanPath) return ''
+    const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
+    const cleanQ = raw ? 'raw' : (String(quality || '').trim().toLowerCase() || 'std')
+    return `${cleanHost}::${cleanCwd}::${cleanPath}::${cleanQ}`
+  },
+
+  storeHlsPlaylistCache(key, entry, ttlMs = 60_000) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey || !entry || !entry.m3u8) return
+    if (!this.hlsPlaylistCache) {
+      this.hlsPlaylistCache = new Map()
+    }
+    this.hlsPlaylistCache.delete(cleanKey)
+    this.hlsPlaylistCache.set(cleanKey, {
+      m3u8: String(entry.m3u8),
+      sessionHash: String(entry.sessionHash || ''),
+      mode: String(entry.mode || ''),
+      expiresAt: this.now() + ttlMs,
+    })
+    const maxEntries = Number(this.hlsPlaylistCacheMaxEntries) || 80
+    while (this.hlsPlaylistCache.size > maxEntries) {
+      const oldestKey = this.hlsPlaylistCache.keys().next().value
+      if (!oldestKey) break
+      this.hlsPlaylistCache.delete(oldestKey)
+    }
+  },
+
+  getHlsPlaylistCache(key) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey || !this.hlsPlaylistCache) return null
+    const hit = this.hlsPlaylistCache.get(cleanKey)
+    if (!hit) return null
+    if (this.now() > hit.expiresAt) {
+      this.hlsPlaylistCache.delete(cleanKey)
+      return null
+    }
+    this.hlsPlaylistCache.delete(cleanKey)
+    this.hlsPlaylistCache.set(cleanKey, hit)
+    return hit
   },
 
   buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, quality = '', segment = '' } = {}) {
@@ -304,6 +352,7 @@ export const fastFsTunnelMethods = {
       fastPreview: Boolean(reqSpec.fastPreview),
       download: Boolean(reqSpec.download),
       raw: Boolean(reqSpec.raw),
+      ...(reqSpec.quality ? { quality: String(reqSpec.quality) } : {}),
       ...(reqSpec.segment ? { segment: String(reqSpec.segment) } : {}),
       ...(reqSpec.sdp ? { sdp: String(reqSpec.sdp) } : {}),
       createdAt: now,

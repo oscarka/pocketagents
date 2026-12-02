@@ -100,6 +100,8 @@ export class HubCore {
     this.hlsSegmentCacheBytes = 0
     this.hlsSegmentCacheMaxBytes = 32 * 1024 * 1024
     this.hlsSegmentCacheMaxEntries = 120
+    this.hlsPlaylistCache = new Map()
+    this.hlsPlaylistCacheMaxEntries = 80
     this.lastHostLivenessSig = new Map()
     this.stateSeq = 1
     this._persistInFlight = null

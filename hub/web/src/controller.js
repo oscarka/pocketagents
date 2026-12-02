@@ -436,7 +436,11 @@ export function initHubController() {
     renderFilePanes,
   });
   const {
+    prepareAudioSessionForVideoPlayback,
     mountSmartVideoElement,
+    onSmartVideoPlay,
+    onSmartVideoPauseOrEnd,
+    onVideoContainerClosed,
     maybeAccelerateVideoViaP2p,
     onSmartVideoLoadedMeta,
     onSmartVideoError,
@@ -743,6 +747,10 @@ export function initHubController() {
     getSettingsActiveSubpage: () => settingsPanel?.getActiveSubpage?.() || 'home',
     closeSettingsSubpage: () => closeSettingsSubpage(),
     clearDrawerChangedFiles: () => filePreviewCtrl.clearDrawerChangedFiles(),
+    onCloseFileDrawer: () => {
+      filePreviewCtrl.teardownDrawerMedia();
+      onVideoContainerClosed();
+    },
     stopVoiceInput,
     isDesktopSplitLayout,
     closeMobileChat,
@@ -1884,7 +1892,10 @@ export function initHubController() {
     setVideoQualityMode,
     switchVideoTranscodeMode,
     setPreviewAudioRate,
+    prepareAudioSessionForVideoPlayback,
     mountSmartVideoElement,
+    onSmartVideoPlay,
+    onSmartVideoPauseOrEnd,
     maybeAccelerateVideoViaP2p,
     onSmartVideoLoadedMeta,
     onSmartVideoError,

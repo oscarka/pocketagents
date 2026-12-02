@@ -20,6 +20,7 @@ export function createOverlayRouter(deps = {}) {
     getSettingsActiveSubpage = () => 'home',
     closeSettingsSubpage = () => {},
     clearDrawerChangedFiles = () => {},
+    onCloseFileDrawer = () => {},
     stopVoiceInput = () => {},
     isDesktopSplitLayout = () => false,
     closeMobileChat = () => {},
@@ -74,6 +75,7 @@ export function createOverlayRouter(deps = {}) {
     if (id === 'inChatFileSheet') {
       documentRef?.body?.classList?.remove('mobile-file-open');
       clearDrawerChangedFiles();
+      onCloseFileDrawer();
       setFileSheetExpanded(false);
     }
   }

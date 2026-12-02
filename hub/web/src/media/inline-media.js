@@ -125,7 +125,10 @@ export function createInlineMediaController(deps = {}) {
         vNode.removeAttribute('onclick');
         // On iOS/Safari, point `src` directly to the adaptive HLS playlist (still `preload="none"` so 0 bytes load
         // until tapped) to avoid wasting bandwidth fetching the raw uncompressed MP4 before `onplay` switches to HLS.
-        vNode.innerHTML = `<video class="md-inline-video" src="${initialSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" data-video-quality="${esc(qPref)}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc(baseName)} · ${esc(qLabel)} · 点此大屏/切画质</span>`;
+        vNode.innerHTML = `<video class="md-inline-video" src="${initialSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" data-video-quality="${esc(qPref)}" controls playsinline webkit-playsinline preload="none" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc(baseName)} · ${esc(qLabel)} · 点此大屏/切画质</span>`;
+      }
+      if (typeof windowRef?.prepareAudioSessionForVideoPlayback === 'function') {
+        void windowRef.prepareAudioSessionForVideoPlayback(null);
       }
     }
 

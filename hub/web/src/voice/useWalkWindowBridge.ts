@@ -1045,16 +1045,18 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   // CRITICAL: NEVER invoke setBackgroundKeepAlive while `listening`, `speaking`, or live streaming is active —
   // on iOS PocketAgentsShell, setBackgroundKeepAlive resets AVAudioSession and freezes active mic capture!
   useEffect(() => {
-    if (!walkOpen) return;
-    if (
+    const walkBusy = Boolean(
       streamClientRef.current?.isActive()
       || walkPhase === 'listening'
       || walkPhase === 'speaking'
       || walkPhaseRef.current === 'listening'
-      || walkPhaseRef.current === 'speaking'
-    ) {
-      return;
-    }
+      || walkPhaseRef.current === 'speaking',
+    );
+    try {
+      (window as any).__dshWalkActiveTurn = walkBusy;
+    } catch { }
+    if (!walkOpen) return;
+    if (walkBusy) return;
     void syncNativeWalkKeepAlive(true, 'pref_sync');
   }, [
     walkOpen,
@@ -1068,6 +1070,22 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
     config.activeProfile?.id,
     config.activeProfile?.tts?.provider,
   ]);
+
+  // Restore Walk Mode's native keepalive cleanly once foreground video playback finishes or closes
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onVideoEnded = () => {
+      if (!walkOpenRef.current) return;
+      if (streamClientRef.current?.isActive() || walkPhaseRef.current === 'listening' || walkPhaseRef.current === 'speaking') {
+        return;
+      }
+      void syncNativeWalkKeepAlive(true, 'video_ended', { force: true });
+    };
+    window.addEventListener('dsh-video-playback-ended', onVideoEnded);
+    return () => {
+      window.removeEventListener('dsh-video-playback-ended', onVideoEnded);
+    };
+  }, []);
 
 
   Object.assign(bag.actions, {

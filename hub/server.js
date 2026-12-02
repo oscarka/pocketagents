@@ -1463,6 +1463,44 @@ export function createHubServer({
         }
 
         if (hlsItem === 'index.m3u8') {
+          const bypassPlaylistCache = Boolean(urlObj.searchParams.get('_r') || urlObj.searchParams.get('_rt'))
+          const playlistCacheKey = hub.buildHlsPlaylistCacheKey(hostId, {
+            cwd,
+            path: reqPath,
+            raw,
+            quality,
+          })
+          const rewritePlaylistBody = (rawM3u8, sessionHash) => {
+            const segQuery = new URLSearchParams({
+              path: reqPath,
+              ...(cwd ? { cwd } : {}),
+              ...(agentId ? { agentId } : {}),
+              ...(raw ? { raw: '1' } : {}),
+              ...(quality && quality !== 'raw' ? { q: quality } : {}),
+              ...(sessionHash ? { v: String(sessionHash) } : {}),
+              ...(effectiveMt ? { mt: effectiveMt } : tokenParam ? { token: tokenParam } : {}),
+            }).toString()
+            return String(rawM3u8).replace(
+              /^(seg_\d{5}\.ts)[ \t\r]*$/gm,
+              `/api/hosts/${encodeURIComponent(hostId)}/fs/hls/$1?${segQuery}`,
+            )
+          }
+          if (playlistCacheKey && !bypassPlaylistCache) {
+            const cachedPl = hub.getHlsPlaylistCache(playlistCacheKey)
+            if (cachedPl) {
+              return {
+                status: 200,
+                headers: {
+                  'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+                  'cache-control': 'no-store',
+                  'x-accel-buffering': 'no',
+                  'x-dsh-hub-cache': '1',
+                  ...(cachedPl.mode ? { 'x-dsh-hls-mode': String(cachedPl.mode) } : {}),
+                },
+                body: rewritePlaylistBody(cachedPl.m3u8, cachedPl.sessionHash),
+              }
+            }
+          }
           const out = await hub.dispatchFastFsRequest(
             hostId,
             {
@@ -1481,19 +1519,13 @@ export function createHubServer({
               json: out.meta || { ok: false, error: 'HLS playlist unavailable' },
             }
           }
-          const segQuery = new URLSearchParams({
-            path: reqPath,
-            ...(cwd ? { cwd } : {}),
-            ...(agentId ? { agentId } : {}),
-            ...(raw ? { raw: '1' } : {}),
-            ...(quality && quality !== 'raw' ? { q: quality } : {}),
-            ...(out.meta.sessionHash ? { v: String(out.meta.sessionHash) } : {}),
-            ...(effectiveMt ? { mt: effectiveMt } : tokenParam ? { token: tokenParam } : {}),
-          }).toString()
-          const rewrittenM3u8 = String(out.meta.m3u8).replace(
-            /^(seg_\d{5}\.ts)[ \t\r]*$/gm,
-            `/api/hosts/${encodeURIComponent(hostId)}/fs/hls/$1?${segQuery}`,
-          )
+          if (playlistCacheKey && !out.meta.provisional) {
+            hub.storeHlsPlaylistCache(playlistCacheKey, {
+              m3u8: out.meta.m3u8,
+              sessionHash: out.meta.sessionHash || '',
+              mode: out.meta.mode || '',
+            })
+          }
           return {
             status: 200,
             headers: {
@@ -1502,10 +1534,80 @@ export function createHubServer({
               'x-accel-buffering': 'no',
               ...(out.meta.mode ? { 'x-dsh-hls-mode': String(out.meta.mode) } : {}),
             },
-            body: rewrittenM3u8,
+            body: rewritePlaylistBody(out.meta.m3u8, out.meta.sessionHash),
           }
         }
 
+        const buildHlsBufferResponse = (buf, baseHeaders, reqRangeHeader) => {
+          const total = buf.length
+          const cleanRange = String(reqRangeHeader || '').trim()
+          if (cleanRange.startsWith('bytes=') && !cleanRange.includes(',')) {
+            const spec = cleanRange.slice('bytes='.length).trim()
+            const dashIdx = spec.indexOf('-')
+            if (dashIdx >= 0) {
+              const startStr = spec.slice(0, dashIdx).trim()
+              const endStr = spec.slice(dashIdx + 1).trim()
+              let start = 0
+              let end = total - 1
+              let valid = total > 0
+              if (startStr === '' && endStr !== '') {
+                const suffix = Number.parseInt(endStr, 10)
+                if (Number.isFinite(suffix) && suffix > 0) {
+                  start = Math.max(0, total - suffix)
+                  end = total - 1
+                } else {
+                  valid = false
+                }
+              } else {
+                const parsedStart = Number.parseInt(startStr, 10)
+                const parsedEnd = endStr === '' ? total - 1 : Number.parseInt(endStr, 10)
+                if (
+                  Number.isFinite(parsedStart) &&
+                  Number.isFinite(parsedEnd) &&
+                  parsedStart >= 0 &&
+                  parsedStart < total &&
+                  parsedEnd >= parsedStart
+                ) {
+                  start = parsedStart
+                  end = Math.min(total - 1, parsedEnd)
+                } else {
+                  valid = false
+                }
+              }
+              if (!valid) {
+                return {
+                  status: 416,
+                  headers: {
+                    ...baseHeaders,
+                    'content-range': `bytes */${total}`,
+                    'content-length': '0',
+                  },
+                  buffer: Buffer.alloc(0),
+                }
+              }
+              const slice = buf.subarray(start, end + 1)
+              return {
+                status: 206,
+                headers: {
+                  ...baseHeaders,
+                  'content-range': `bytes ${start}-${end}/${total}`,
+                  'content-length': String(slice.length),
+                },
+                buffer: slice,
+              }
+            }
+          }
+          return {
+            status: 200,
+            headers: {
+              ...baseHeaders,
+              'content-length': String(total),
+            },
+            buffer: buf,
+          }
+        }
+
+        const segRangeHeader = String(headers.range ?? headers.Range ?? '').trim()
         const hlsSessionHash = String(urlObj.searchParams.get('v') ?? '').trim()
         const bypassHlsCache = Boolean(urlObj.searchParams.get('_r') || urlObj.searchParams.get('_rt'))
         const hlsCacheKey = hub.buildHlsSegmentCacheKey(hostId, {
@@ -1519,18 +1621,18 @@ export function createHubServer({
         if (hlsCacheKey && !bypassHlsCache) {
           const cachedSeg = hub.getHlsSegmentCache(hlsCacheKey)
           if (cachedSeg) {
-            return {
-              status: 200,
-              headers: {
+            return buildHlsBufferResponse(
+              cachedSeg.buffer,
+              {
                 'content-type': 'video/mp2t',
-                'content-length': String(cachedSeg.buffer.length),
-                'cache-control': 'private, max-age=3600',
+                'accept-ranges': 'bytes',
+                'cache-control': 'private, no-cache',
                 'x-accel-buffering': 'no',
                 'x-dsh-hub-cache': '1',
                 ...(cachedSeg.variant ? { 'x-dsh-media-variant': String(cachedSeg.variant) } : {}),
               },
-              buffer: cachedSeg.buffer,
-            }
+              segRangeHeader,
+            )
           }
         }
 
@@ -1567,7 +1669,8 @@ export function createHubServer({
           })
         const segHeaders = {
           'content-type': 'video/mp2t',
-          'cache-control': 'private, max-age=3600',
+          'accept-ranges': 'bytes',
+          'cache-control': 'private, no-cache',
           'x-accel-buffering': 'no',
           ...(out.meta?.variant ? { 'x-dsh-media-variant': String(out.meta.variant) } : {}),
         }
@@ -1609,14 +1712,7 @@ export function createHubServer({
             variant: out.meta?.variant || '',
           })
         }
-        return {
-          status: 200,
-          headers: {
-            ...segHeaders,
-            'content-length': String(buf.length),
-          },
-          buffer: buf,
-        }
+        return buildHlsBufferResponse(buf, segHeaders, segRangeHeader)
       }
 
       const hostFsMatch = /^\/api\/hosts\/([^/]+)\/fs\/(list|read|stream)$/.exec(pathname)

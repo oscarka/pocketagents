@@ -14114,8 +14114,12 @@ function useWalkWindowBridge(bag) {
 		};
 	}, [walkOpen]);
 	A(() => {
+		const walkBusy = Boolean(streamClientRef.current?.isActive() || walkPhase === "listening" || walkPhase === "speaking" || walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking");
+		try {
+			window.__dshWalkActiveTurn = walkBusy;
+		} catch {}
 		if (!walkOpen) return;
-		if (streamClientRef.current?.isActive() || walkPhase === "listening" || walkPhase === "speaking" || walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") return;
+		if (walkBusy) return;
 		syncNativeWalkKeepAlive(true, "pref_sync");
 	}, [
 		walkOpen,
@@ -14129,6 +14133,18 @@ function useWalkWindowBridge(bag) {
 		config.activeProfile?.id,
 		config.activeProfile?.tts?.provider
 	]);
+	A(() => {
+		if (typeof window === "undefined") return;
+		const onVideoEnded = () => {
+			if (!walkOpenRef.current) return;
+			if (streamClientRef.current?.isActive() || walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") return;
+			syncNativeWalkKeepAlive(true, "video_ended", { force: true });
+		};
+		window.addEventListener("dsh-video-playback-ended", onVideoEnded);
+		return () => {
+			window.removeEventListener("dsh-video-playback-ended", onVideoEnded);
+		};
+	}, []);
 	Object.assign(bag.actions, {
 		refreshConfig,
 		syncNativeWalkKeepAlive
@@ -21180,8 +21196,9 @@ function createInlineMediaController(deps = {}) {
 				if (windowRef) windowRef.__dshInlineVideoCache[vPath] = vFallbackSrc;
 				vNode.classList.remove("md-local-video-pending");
 				vNode.removeAttribute("onclick");
-				vNode.innerHTML = `<video class="md-inline-video" src="${initialSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" data-video-quality="${esc$1(qPref)}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · ${esc$1(qLabel)} · 点此大屏/切画质</span>`;
+				vNode.innerHTML = `<video class="md-inline-video" src="${initialSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" data-video-quality="${esc$1(qPref)}" controls playsinline webkit-playsinline preload="none" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · ${esc$1(qLabel)} · 点此大屏/切画质</span>`;
 			}
+			if (typeof windowRef?.prepareAudioSessionForVideoPlayback === "function") windowRef.prepareAudioSessionForVideoPlayback(null);
 		}
 		const pendingUserNodes = Array.from(containerEl.querySelectorAll(".md-user-img-pending[data-local-img-path]"));
 		for (const uNode of pendingUserNodes) {
@@ -21393,6 +21410,47 @@ function destroyHlsPlayer(videoEl) {
 			existing.destroy();
 		} catch {}
 	}
+}
+function teardownMediaElement(mediaEl) {
+	if (!mediaEl) return;
+	destroyHlsPlayer(mediaEl);
+	try {
+		mediaEl.__dshAborted = true;
+	} catch {}
+	try {
+		delete mediaEl.__dshP2pPromise;
+	} catch {}
+	if (mediaEl.dataset) try {
+		delete mediaEl.dataset.dshHlsActive;
+		delete mediaEl.dataset.dshMounted;
+		delete mediaEl.dataset.dshP2pInflight;
+	} catch {}
+	try {
+		mediaEl.pause?.();
+	} catch {}
+	try {
+		mediaEl.muted = true;
+	} catch {}
+	try {
+		mediaEl.removeAttribute?.("src");
+	} catch {}
+	try {
+		mediaEl.querySelectorAll?.("source")?.forEach?.((s) => s.remove());
+	} catch {}
+	try {
+		mediaEl.load?.();
+	} catch {}
+}
+function teardownMediaElementsIn(rootEl) {
+	if (!rootEl) return;
+	const tag = String(rootEl.tagName || "").toUpperCase();
+	if (tag === "VIDEO" || tag === "AUDIO") {
+		teardownMediaElement(rootEl);
+		return;
+	}
+	const list = rootEl.querySelectorAll?.("video, audio");
+	if (!list || !list.length) return;
+	list.forEach((el) => teardownMediaElement(el));
 }
 async function attachSmartHlsPlayer(videoEl, { hlsUrl = "", fallbackSrc = "", onFallback = null } = {}) {
 	if (!videoEl) return false;
@@ -21825,8 +21883,82 @@ function describeVideoPreviewStatus(preview) {
 	};
 }
 function createVideoPlaybackController(deps = {}) {
-	const { getHubState = () => ({}), getToken = () => "", getLangPref = () => "zh", getPinnedPreviewTarget = () => null, downloadPreviewMedia = async () => {}, showToast = () => {}, renderAll = () => {}, renderFilePanes = () => {}, documentRef = typeof document !== "undefined" ? document : null, locationRef = typeof location !== "undefined" ? location : null, now = () => Date.now() } = deps;
+	const { getHubState = () => ({}), getToken = () => "", getLangPref = () => "zh", getPinnedPreviewTarget = () => null, downloadPreviewMedia = async () => {}, showToast = () => {}, renderAll = () => {}, renderFilePanes = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, locationRef = typeof location !== "undefined" ? location : null, now = () => Date.now() } = deps;
 	const p2pVideoBlobCache = /* @__PURE__ */ new Map();
+	let yieldedWalkKeepAliveForVideo = false;
+	let lastNativeVideoSessionResetAt = 0;
+	function isNativeIosApp() {
+		return Boolean(windowRef?.__dshNativeShell?.platform === "ios-native" || windowRef?.__dshNativeAudio?.platform === "ios-native");
+	}
+	function isVideoAliveInUi(videoEl) {
+		if (!videoEl || videoEl.__dshAborted || videoEl.isConnected === false) return false;
+		const sheet = videoEl.closest?.("#inChatFileSheet");
+		if (sheet && sheet.classList && !sheet.classList.contains("open")) return false;
+		return true;
+	}
+	function hasAnyPlayingVideo(excludeEl = null) {
+		try {
+			const list = documentRef?.querySelectorAll?.("video") || [];
+			for (const v of list) {
+				if (v === excludeEl || v.__dshAborted) continue;
+				if (!v.paused && !v.ended) return true;
+			}
+		} catch {}
+		return false;
+	}
+	function restoreWalkAudioAfterVideoIfIdle(excludeEl = null) {
+		if (hasAnyPlayingVideo(excludeEl)) return;
+		if (!yieldedWalkKeepAliveForVideo) return;
+		yieldedWalkKeepAliveForVideo = false;
+		try {
+			if (windowRef && typeof windowRef.dispatchEvent === "function" && typeof Event === "function") windowRef.dispatchEvent(new Event("dsh-video-playback-ended"));
+		} catch {}
+	}
+	async function prepareAudioSessionForVideoPlayback(activeVideoEl = null) {
+		try {
+			const list = documentRef?.querySelectorAll?.("video") || [];
+			for (const v of list) if (v && v !== activeVideoEl && !v.paused) try {
+				v.pause();
+			} catch {}
+		} catch {}
+		try {
+			windowRef?.__dshVoiceByokStt?.releaseWarmMic?.();
+		} catch {}
+		try {
+			if (!isNativeIosApp() && typeof navigator !== "undefined" && navigator?.audioSession) {
+				if (navigator.audioSession.type !== "playback") navigator.audioSession.type = "playback";
+			}
+		} catch {}
+		if (isNativeIosApp()) {
+			const bridge = windowRef?.__dshNativeAudio;
+			const walkBusy = Boolean(windowRef?.__dshWalkActiveTurn);
+			const tNow = now();
+			if (bridge?.setBackgroundKeepAlive && !walkBusy && tNow - lastNativeVideoSessionResetAt > 1500) {
+				lastNativeVideoSessionResetAt = tNow;
+				const wasWalkKeepAlive = Boolean(windowRef?.__dshWalkKeepAliveActive);
+				const modeTag = wasWalkKeepAlive ? "approvals" : "manual";
+				if (wasWalkKeepAlive) yieldedWalkKeepAliveForVideo = true;
+				try {
+					await bridge.setBackgroundKeepAlive(true, true, false, modeTag, false);
+					await bridge.setBackgroundKeepAlive(false, true, false, modeTag, false);
+				} catch {}
+			}
+		}
+	}
+	function buildMasterToIndexFallbackUrl(rawUrl) {
+		try {
+			const u = new URL(rawUrl, locationRef ? locationRef.origin : "http://localhost");
+			u.pathname = u.pathname.replace("/fs/hls/master.m3u8", "/fs/hls/index.m3u8");
+			const startQ = String(u.searchParams.get("start") || "").trim().toLowerCase();
+			u.searchParams.delete("start");
+			if (startQ === "raw") u.searchParams.set("raw", "1");
+			else if (startQ === "480p" || startQ === "720p") u.searchParams.set("q", startQ);
+			else u.searchParams.set("q", "480p");
+			return `${u.pathname}?${u.searchParams.toString()}`;
+		} catch {
+			return rawUrl.replace("/fs/hls/master.m3u8", "/fs/hls/index.m3u8");
+		}
+	}
 	function buildTranscodeFallbackSrc(rawSrc) {
 		if (!rawSrc || !rawSrc.includes("/fs/stream")) return "";
 		try {
@@ -21865,7 +21997,7 @@ function createVideoPlaybackController(deps = {}) {
 		});
 	}
 	function swapVideoElementToBlobUrl(videoEl, blobUrl) {
-		if (!videoEl || !blobUrl) return;
+		if (!isVideoAliveInUi(videoEl) || !blobUrl) return;
 		const wasPaused = videoEl.paused;
 		const savedTime = Number(videoEl.currentTime) || 0;
 		const savedRate = Number(videoEl.playbackRate) || 1;
@@ -21875,6 +22007,10 @@ function createVideoPlaybackController(deps = {}) {
 		videoEl.dataset.dshP2pUpgraded = "1";
 		videoEl.src = blobUrl;
 		const restoreState = () => {
+			if (!isVideoAliveInUi(videoEl)) {
+				teardownMediaElement(videoEl);
+				return;
+			}
 			try {
 				if (savedTime > .1 && Number.isFinite(videoEl.duration) && savedTime < videoEl.duration) videoEl.currentTime = savedTime;
 				if (savedRate !== 1) videoEl.playbackRate = savedRate;
@@ -21890,7 +22026,7 @@ function createVideoPlaybackController(deps = {}) {
 		}
 	}
 	async function maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback = false } = {}) {
-		if (!videoEl) return false;
+		if (!isVideoAliveInUi(videoEl)) return false;
 		if (videoEl.dataset?.dshP2pUpgraded === "1") return true;
 		if (videoEl.__dshP2pPromise) return videoEl.__dshP2pPromise;
 		const rawSrc = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || videoEl.currentSrc || "";
@@ -21910,7 +22046,7 @@ function createVideoPlaybackController(deps = {}) {
 					maxBytes: 25165824,
 					connectTimeoutMs: fromErrorFallback ? 1800 : 1200
 				});
-				if (!p2pRes?.ok || !p2pRes.blob || !videoEl.isConnected) return false;
+				if (!p2pRes?.ok || !p2pRes.blob || !isVideoAliveInUi(videoEl)) return false;
 				const blobUrl = URL.createObjectURL(p2pRes.blob);
 				p2pVideoBlobCache.set(cacheKey, blobUrl);
 				while (p2pVideoBlobCache.size > 12) {
@@ -21933,12 +22069,14 @@ function createVideoPlaybackController(deps = {}) {
 		videoEl.__dshP2pPromise = runPromise;
 		return runPromise;
 	}
-	async function mountSmartVideoElement(videoEl) {
-		if (!videoEl || videoEl.dataset?.dshMounted === "1") return;
+	async function mountSmartVideoElement(videoEl, { initiatedByPlay = false } = {}) {
+		if (!isVideoAliveInUi(videoEl) || videoEl.dataset?.dshMounted === "1") return;
 		videoEl.dataset.dshMounted = "1";
+		if (!initiatedByPlay) prepareAudioSessionForVideoPlayback(videoEl);
 		const freshMt = getHubState()?.mediaTicket || "";
+		const existingSrc = videoEl.getAttribute("src") || "";
 		const hlsSrc = videoEl.dataset?.hlsSrc ? refreshMediaUrlAuth(videoEl.dataset.hlsSrc, freshMt) : "";
-		const rawFallback = videoEl.dataset?.fallbackSrc || videoEl.getAttribute("src") || "";
+		const rawFallback = videoEl.dataset?.fallbackSrc || existingSrc || "";
 		const fallbackSrc = rawFallback ? refreshMediaUrlAuth(rawFallback, freshMt) : "";
 		if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
 		if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
@@ -21946,14 +22084,27 @@ function createVideoPlaybackController(deps = {}) {
 		const qualityMode = String(videoEl.dataset?.videoQuality || "");
 		const resumeAtSec = Number(videoEl.dataset?.resumeAtSec || 0);
 		const resumeAutoPlay = videoEl.dataset?.resumeAutoPlay === "1";
-		await attachSmartHlsPlayer(videoEl, {
-			hlsUrl: hlsSrc,
-			fallbackSrc
-		});
+		if (initiatedByPlay && Boolean(existingSrc && existingSrc.includes("/fs/hls/")) && Boolean(hlsSrc && existingSrc.split("&mt=")[0] === hlsSrc.split("&mt=")[0])) videoEl.dataset.dshHlsActive = "native";
+		else {
+			const beforeSrc = videoEl.getAttribute("src") || "";
+			await attachSmartHlsPlayer(videoEl, {
+				hlsUrl: hlsSrc,
+				fallbackSrc
+			});
+			if (!isVideoAliveInUi(videoEl)) {
+				teardownMediaElement(videoEl);
+				return;
+			}
+			if (initiatedByPlay && videoEl.getAttribute("src") !== beforeSrc && videoEl.paused) videoEl.play()?.catch?.(() => {});
+		}
 		if (resumeAtSec > .5 || resumeAutoPlay) {
 			delete videoEl.dataset.resumeAtSec;
 			delete videoEl.dataset.resumeAutoPlay;
 			const restorePlayPos = () => {
+				if (!isVideoAliveInUi(videoEl)) {
+					teardownMediaElement(videoEl);
+					return;
+				}
 				try {
 					if (resumeAtSec > .5 && Number.isFinite(videoEl.duration) && resumeAtSec < videoEl.duration) videoEl.currentTime = resumeAtSec;
 					if (resumeAutoPlay) videoEl.play()?.catch?.(() => {});
@@ -21964,8 +22115,26 @@ function createVideoPlaybackController(deps = {}) {
 		}
 		if (qualityMode !== "480p" && videoBytes > 0 && videoBytes <= 25165824 && fallbackSrc) maybeAccelerateVideoViaP2p(videoEl);
 	}
+	function onSmartVideoPlay(videoEl) {
+		if (!isVideoAliveInUi(videoEl)) {
+			teardownMediaElement(videoEl);
+			return;
+		}
+		prepareAudioSessionForVideoPlayback(videoEl);
+		if (videoEl.dataset?.dshMounted !== "1") mountSmartVideoElement(videoEl, { initiatedByPlay: true });
+	}
+	function onSmartVideoPauseOrEnd(videoEl) {
+		restoreWalkAudioAfterVideoIfIdle(videoEl);
+	}
+	function onVideoContainerClosed(containerEl = null) {
+		if (containerEl) teardownMediaElementsIn(containerEl);
+		restoreWalkAudioAfterVideoIfIdle(null);
+	}
 	function onSmartVideoLoadedMeta(videoEl) {
-		if (!videoEl) return;
+		if (!isVideoAliveInUi(videoEl)) {
+			teardownMediaElement(videoEl);
+			return;
+		}
 		if (videoEl.videoWidth > 0) clearSmartVideoErrorBanner(videoEl);
 		if (videoEl.dataset?.dshFallbackTried === "1") return;
 		if (videoEl.videoWidth === 0 && Number(videoEl.duration) > 0) {
@@ -21980,7 +22149,10 @@ function createVideoPlaybackController(deps = {}) {
 		}
 	}
 	async function onSmartVideoError(videoEl) {
-		if (!videoEl) return;
+		if (!isVideoAliveInUi(videoEl)) {
+			teardownMediaElement(videoEl);
+			return;
+		}
 		if (videoEl.error?.code === 1) return;
 		if (videoEl.__dshHlsInstance) return;
 		const currentSrc = videoEl.getAttribute("src") || videoEl.currentSrc || "";
@@ -21988,7 +22160,7 @@ function createVideoPlaybackController(deps = {}) {
 		if (currentSrc.includes("/fs/hls/master.m3u8") && videoEl.dataset?.dshMasterFallbackTried !== "1") {
 			destroyHlsPlayer(videoEl);
 			videoEl.dataset.dshMasterFallbackTried = "1";
-			videoEl.src = currentSrc.replace("/fs/hls/master.m3u8", "/fs/hls/index.m3u8");
+			videoEl.src = buildMasterToIndexFallbackUrl(currentSrc);
 			try {
 				videoEl.load();
 			} catch {}
@@ -22006,7 +22178,12 @@ function createVideoPlaybackController(deps = {}) {
 		}
 		if (videoEl.dataset?.dshP2pFallbackTried !== "1" || videoEl.__dshP2pPromise) {
 			videoEl.dataset.dshP2pFallbackTried = "1";
-			if (await maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback: true }) || videoEl.dataset?.dshP2pUpgraded === "1") return;
+			const recoveredViaP2p = await maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback: true });
+			if (!isVideoAliveInUi(videoEl)) {
+				teardownMediaElement(videoEl);
+				return;
+			}
+			if (recoveredViaP2p || videoEl.dataset?.dshP2pUpgraded === "1") return;
 		}
 		const alreadyCompatOrDirect = videoEl.dataset?.dshUniversalDirect === "1" || currentSrc.includes("preview=1") || currentSrc.includes("transcode=1");
 		if (alreadyCompatOrDirect && videoEl.dataset?.dshNetRetryTried !== "1") {
@@ -22110,7 +22287,11 @@ function createVideoPlaybackController(deps = {}) {
 		buildTranscodeFallbackSrc,
 		buildRetryFreshVideoSrc,
 		clearSmartVideoErrorBanner,
+		prepareAudioSessionForVideoPlayback,
 		mountSmartVideoElement,
+		onSmartVideoPlay,
+		onSmartVideoPauseOrEnd,
+		onVideoContainerClosed,
 		maybeAccelerateVideoViaP2p,
 		swapVideoElementToBlobUrl,
 		onSmartVideoLoadedMeta,
@@ -23788,6 +23969,8 @@ function createFilePreviewController(deps = {}) {
 		const preview = pinnedDrawerPreviewByHost[host.hostId] || (host.lastFilePreview?._showInDrawer ? host.lastFilePreview : null);
 		const listing = host.lastFsListing;
 		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId && filePreviewLoading.drawer) {
+			teardownMediaElementsIn(body);
+			body.dataset.dshPreviewKey = "";
 			body.dataset.dshDrawerListKey = "";
 			body.innerHTML = `
           <div class="breadcrumbs-bar" style="justify-content:space-between;">
@@ -23830,7 +24013,7 @@ function createFilePreviewController(deps = {}) {
 				origin: locationRef ? locationRef.origin : ""
 			})) : "";
 			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, true) : kind === "video" ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
                  ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, true)}
@@ -23848,6 +24031,7 @@ function createFilePreviewController(deps = {}) {
                    </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
                      ${numberedHtml}
                    </div>`;
+			teardownMediaElementsIn(body);
 			body.innerHTML = `
           <div class="breadcrumbs-bar file-preview-header-bar">
             <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
@@ -23877,6 +24061,7 @@ function createFilePreviewController(deps = {}) {
 			if (body.dataset.dshDrawerListKey === changedKey && body.querySelector(".breadcrumbs-bar")) return;
 			body.dataset.dshDrawerListKey = changedKey;
 			const meta = computeChangedFilesMeta(files);
+			teardownMediaElementsIn(body);
 			body.innerHTML = `
         <div class="breadcrumbs-bar" style="justify-content:space-between;gap:8px;">
           <span style="font-weight:700;color:var(--text);">📝 本会话改动文件 (${files.length}) <span class="agy-file-diff" style="margin-left:6px;"><span class="add">+${meta.totalAdd}</span><span class="del">-${meta.totalDel}</span></span></span>
@@ -23913,6 +24098,7 @@ function createFilePreviewController(deps = {}) {
 		const crumbs = buildBreadcrumbSegments(activeSubDir);
 		const hostId = escJsStr$1(host.hostId);
 		const sessionId = escJsStr$1(found.session.id);
+		teardownMediaElementsIn(body);
 		body.innerHTML = `
         <div class="breadcrumbs-bar">
           <span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr$1(rootCwd)}', '', true)">🏠 ${esc$1(found.session.project)}</span>
@@ -23936,12 +24122,27 @@ function createFilePreviewController(deps = {}) {
 		body.scrollTop = prevScrollTop;
 	}
 	function backFromDrawerPreview() {
+		const body = documentRef?.getElementById?.("inChatFileBody");
+		teardownMediaElementsIn(body);
 		const found = findSessionGlobal(getActiveSessionId());
 		if (found?.host) {
 			delete pinnedDrawerPreviewByHost[found.host.hostId];
 			if (found.host.lastFilePreview) found.host.lastFilePreview._showInDrawer = false;
 		}
 		renderInChatFileDrawerBody();
+	}
+	function teardownDrawerMedia() {
+		filePreviewLoadSeq += 1;
+		if (filePreviewLoading?.drawer) filePreviewLoading = null;
+		const body = documentRef?.getElementById?.("inChatFileBody");
+		if (body) {
+			teardownMediaElementsIn(body);
+			body.dataset.dshPreviewKey = "";
+			body.dataset.dshDrawerListKey = "";
+			body.innerHTML = "";
+		}
+		for (const k of Object.keys(pinnedDrawerPreviewByHost)) delete pinnedDrawerPreviewByHost[k];
+		for (const h of getHubState()?.hosts || []) if (h?.lastFilePreview) h.lastFilePreview._showInDrawer = false;
 	}
 	function quoteFileIntoChat(relPath) {
 		closeMobileFile();
@@ -24236,6 +24437,8 @@ function createFilePreviewController(deps = {}) {
 		const agentId = firstSession?.id || "";
 		const preview = pinnedMainPreviewByHost[host.hostId] || (host.lastFilePreview?._showInMain ? host.lastFilePreview : null);
 		if (filePreviewLoading && filePreviewLoading.hostId === host.hostId && !filePreviewLoading.drawer) {
+			teardownMediaElementsIn(container);
+			container.dataset.dshPreviewKey = "";
 			container.innerHTML = `
           <div class="breadcrumbs-bar" style="justify-content:space-between;">
             <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;" onclick="cancelFilePreviewLoading()">‹ 返回文件列表</button>
@@ -24277,7 +24480,7 @@ function createFilePreviewController(deps = {}) {
 				origin: locationRef ? locationRef.origin : ""
 			})) : "";
 			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, false) : kind === "video" ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
                  ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, false)}
@@ -24295,6 +24498,7 @@ function createFilePreviewController(deps = {}) {
                    </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">
                      ${numberedHtml}
                    </div>`;
+			teardownMediaElementsIn(container);
 			container.innerHTML = `
           <div class="breadcrumbs-bar file-preview-header-bar">
             <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr$1(host.hostId)}')">‹ 返回文件列表</button>
@@ -24360,10 +24564,13 @@ function createFilePreviewController(deps = {}) {
           <span style="font-size:12px;color:#94a3b8;">${e.isDirectory ? "目录" : formatBytes(e.size)} ›</span>
         </div>
       `).join("") || `<div style="padding:36px;text-align:center;color:#94a3b8;">点击上方项目胶囊加载远程目录...</div>`;
+		teardownMediaElementsIn(container);
 		container.innerHTML = projectPillsHtml + breadcrumbHtml + `<div>${listHtml}</div>`;
 		container.scrollTop = prevScrollTop;
 	}
 	function closeMainFilePreview(hostId) {
+		teardownMediaElementsIn(documentRef?.getElementById?.("mainViewport"));
+		teardownMediaElementsIn(documentRef?.getElementById?.("desktopStageCodePane"));
 		delete pinnedMainPreviewByHost[hostId];
 		const host = (getHubState()?.hosts || []).find((h) => h.hostId === hostId);
 		if (host?.lastFilePreview) host.lastFilePreview._showInMain = false;
@@ -24473,6 +24680,7 @@ function createFilePreviewController(deps = {}) {
 		clearDrawerChangedFiles: () => {
 			drawerChangedFilesSessionId = null;
 		},
+		teardownDrawerMedia,
 		getPinnedPreviewTarget,
 		pinDrawerOptimisticPreview,
 		toggleSessionArtifactsCard,
@@ -28075,6 +28283,7 @@ function createChatReadingAndNavController(deps = {}) {
 			windowRef?.__dshVoiceByokStt?.releaseWarmMic?.();
 		} catch {}
 		stopAssistantSpeech();
+		teardownMediaElementsIn(documentRef?.getElementById?.("chatMessages"));
 		artifactsExpandedSessionIds.clear();
 		filesExpandedSessionIds.clear();
 		documentRef?.getElementById("chatFullscreen")?.classList.remove("open");
@@ -29108,6 +29317,7 @@ function createChatStageRenderer(deps = {}) {
 		const prevFirstMsgSig = lastFirstMsgSigBySession.get(s.id) || "";
 		lastFirstMsgSigBySession.set(s.id, nextFirstMsgSig);
 		const stalledNoticeHtml = s.isStalledMidTurn && !s.approvalObj ? `<div class="chat-stalled-notice">⚠️ 本轮执行停在工具步骤后未输出最终回复（可能是电脑端网络断流或任务中断）。可点击下方「▶ 继续执行下一步」让 AI 接着完成。</div>` : "";
+		teardownMediaElementsIn(box);
 		box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
 		hydrateInlineChatImages(s, box);
 		hydrateAntigravityPluginCards(found.host, box);
@@ -33621,7 +33831,7 @@ function createPushAndSecurityController(deps = {}) {
 }
 // hub/web/src/ui/overlay-router.js
 function createOverlayRouter(deps = {}) {
-	const { getLangPref = () => "zh", getCurrentTab = () => "chats", getActiveSessionId = () => "", getToken = () => "", getSettingsActiveSubpage = () => "home", closeSettingsSubpage = () => {}, clearDrawerChangedFiles = () => {}, stopVoiceInput = () => {}, isDesktopSplitLayout = () => false, closeMobileChat = () => {}, getChatTouchDownAt = () => 0, setChatTouchDownAt = () => {}, getPendingChatRenderAfterTouch = () => false, setPendingChatRenderAfterTouch = () => {}, renderActiveChatStage = () => {}, isSseConnected = () => false, connectSSE = () => {}, fetchState = async () => ({ ok: true }), reloadWithFreshAppShell = () => {}, showToast = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, historyRef = typeof history !== "undefined" ? history : null, navigatorRef = typeof navigator !== "undefined" ? navigator : null, localStorageRef = typeof localStorage !== "undefined" ? localStorage : null, sessionStorageRef = typeof sessionStorage !== "undefined" ? sessionStorage : null, now = () => Date.now() } = deps;
+	const { getLangPref = () => "zh", getCurrentTab = () => "chats", getActiveSessionId = () => "", getToken = () => "", getSettingsActiveSubpage = () => "home", closeSettingsSubpage = () => {}, clearDrawerChangedFiles = () => {}, onCloseFileDrawer = () => {}, stopVoiceInput = () => {}, isDesktopSplitLayout = () => false, closeMobileChat = () => {}, getChatTouchDownAt = () => 0, setChatTouchDownAt = () => {}, getPendingChatRenderAfterTouch = () => false, setPendingChatRenderAfterTouch = () => {}, renderActiveChatStage = () => {}, isSseConnected = () => false, connectSSE = () => {}, fetchState = async () => ({ ok: true }), reloadWithFreshAppShell = () => {}, showToast = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, historyRef = typeof history !== "undefined" ? history : null, navigatorRef = typeof navigator !== "undefined" ? navigator : null, localStorageRef = typeof localStorage !== "undefined" ? localStorage : null, sessionStorageRef = typeof sessionStorage !== "undefined" ? sessionStorage : null, now = () => Date.now() } = deps;
 	const overlayStack = [];
 	let suppressPopstateCount = 0;
 	let lastSheetDragEndAt = 0;
@@ -33651,6 +33861,7 @@ function createOverlayRouter(deps = {}) {
 		if (id === "inChatFileSheet") {
 			documentRef?.body?.classList?.remove("mobile-file-open");
 			clearDrawerChangedFiles();
+			onCloseFileDrawer();
 			setFileSheetExpanded(false);
 		}
 	}
@@ -35711,7 +35922,7 @@ function initHubController() {
 		renderAll: () => renderAll(),
 		renderFilePanes
 	});
-	const { mountSmartVideoElement, maybeAccelerateVideoViaP2p, onSmartVideoLoadedMeta, onSmartVideoError, setVideoQualityMode, switchVideoTranscodeMode } = videoPlaybackCtrl;
+	const { prepareAudioSessionForVideoPlayback, mountSmartVideoElement, onSmartVideoPlay, onSmartVideoPauseOrEnd, onVideoContainerClosed, maybeAccelerateVideoViaP2p, onSmartVideoLoadedMeta, onSmartVideoError, setVideoQualityMode, switchVideoTranscodeMode } = videoPlaybackCtrl;
 	inlineMediaCtrl = createInlineMediaController({
 		getHubState: () => sessionStore.getHubState(),
 		getActiveSessionId: () => activeSessionId,
@@ -35910,6 +36121,10 @@ function initHubController() {
 		getSettingsActiveSubpage: () => settingsPanel?.getActiveSubpage?.() || "home",
 		closeSettingsSubpage: () => closeSettingsSubpage(),
 		clearDrawerChangedFiles: () => filePreviewCtrl.clearDrawerChangedFiles(),
+		onCloseFileDrawer: () => {
+			filePreviewCtrl.teardownDrawerMedia();
+			onVideoContainerClosed();
+		},
 		stopVoiceInput,
 		isDesktopSplitLayout,
 		closeMobileChat,
@@ -36792,7 +37007,10 @@ function initHubController() {
 		setVideoQualityMode,
 		switchVideoTranscodeMode,
 		setPreviewAudioRate,
+		prepareAudioSessionForVideoPlayback,
 		mountSmartVideoElement,
+		onSmartVideoPlay,
+		onSmartVideoPauseOrEnd,
 		maybeAccelerateVideoViaP2p,
 		onSmartVideoLoadedMeta,
 		onSmartVideoError,

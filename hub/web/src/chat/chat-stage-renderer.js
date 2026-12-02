@@ -15,6 +15,7 @@ import {
   isLikelyTruncatedReplyText,
 } from '../state/transcript-merge.js';
 import { computeChangedFilesMeta } from '../media/file-preview-controller.js';
+import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 
 export function parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId = null) {
   let raw = String(m?.text || '').trim();
@@ -1220,6 +1221,7 @@ export function createChatStageRenderer(deps = {}) {
     const stalledNoticeHtml = s.isStalledMidTurn && !s.approvalObj
       ? `<div class="chat-stalled-notice">⚠️ 本轮执行停在工具步骤后未输出最终回复（可能是电脑端网络断流或任务中断）。可点击下方「▶ 继续执行下一步」让 AI 接着完成。</div>`
       : '';
+    teardownMediaElementsIn(box);
     box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
     void hydrateInlineChatImages(s, box);
     hydrateAntigravityPluginCards(found.host, box);

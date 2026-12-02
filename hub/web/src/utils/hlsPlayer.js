@@ -30,6 +30,52 @@ export function destroyHlsPlayer(videoEl) {
   }
 }
 
+export function teardownMediaElement(mediaEl) {
+  if (!mediaEl) return;
+  destroyHlsPlayer(mediaEl);
+  try {
+    mediaEl.__dshAborted = true;
+  } catch {}
+  try {
+    delete mediaEl.__dshP2pPromise;
+  } catch {}
+  if (mediaEl.dataset) {
+    try {
+      delete mediaEl.dataset.dshHlsActive;
+      delete mediaEl.dataset.dshMounted;
+      delete mediaEl.dataset.dshP2pInflight;
+    } catch {}
+  }
+  try {
+    mediaEl.pause?.();
+  } catch {}
+  try {
+    mediaEl.muted = true;
+  } catch {}
+  try {
+    mediaEl.removeAttribute?.('src');
+  } catch {}
+  try {
+    mediaEl.querySelectorAll?.('source')?.forEach?.(s => s.remove());
+  } catch {}
+  try {
+    // Forces iOS WebKit / AVFoundation to synchronously release native AVPlayer & cancel in-flight HLS downloads.
+    mediaEl.load?.();
+  } catch {}
+}
+
+export function teardownMediaElementsIn(rootEl) {
+  if (!rootEl) return;
+  const tag = String(rootEl.tagName || '').toUpperCase();
+  if (tag === 'VIDEO' || tag === 'AUDIO') {
+    teardownMediaElement(rootEl);
+    return;
+  }
+  const list = rootEl.querySelectorAll?.('video, audio');
+  if (!list || !list.length) return;
+  list.forEach(el => teardownMediaElement(el));
+}
+
 export async function attachSmartHlsPlayer(
   videoEl,
   { hlsUrl = '', fallbackSrc = '', onFallback = null } = {}

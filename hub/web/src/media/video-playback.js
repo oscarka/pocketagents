@@ -1,7 +1,12 @@
 // Smart HLS + WebRTC P2P + adaptive transcode fallback video playback controller.
 // Extracted from controller.js (Wave 3) with explicit dependency injection.
 
-import { attachSmartHlsPlayer, destroyHlsPlayer } from '../utils/hlsPlayer.js';
+import {
+  attachSmartHlsPlayer,
+  destroyHlsPlayer,
+  teardownMediaElement,
+  teardownMediaElementsIn,
+} from '../utils/hlsPlayer.js';
 import {
   getSavedVideoQualityPref,
   normalizeVideoQualityPref,
@@ -88,11 +93,119 @@ export function createVideoPlaybackController(deps = {}) {
     renderAll = () => {},
     renderFilePanes = () => {},
     documentRef = typeof document !== 'undefined' ? document : null,
+    windowRef = typeof window !== 'undefined' ? window : null,
     locationRef = typeof location !== 'undefined' ? location : null,
     now = () => Date.now(),
   } = deps;
 
   const p2pVideoBlobCache = new Map();
+  let yieldedWalkKeepAliveForVideo = false;
+  let lastNativeVideoSessionResetAt = 0;
+
+  function isNativeIosApp() {
+    return Boolean(
+      windowRef?.__dshNativeShell?.platform === 'ios-native' ||
+      windowRef?.__dshNativeAudio?.platform === 'ios-native'
+    );
+  }
+
+  function isVideoAliveInUi(videoEl) {
+    if (!videoEl || videoEl.__dshAborted || videoEl.isConnected === false) return false;
+    const sheet = videoEl.closest?.('#inChatFileSheet');
+    if (sheet && sheet.classList && !sheet.classList.contains('open')) return false;
+    return true;
+  }
+
+  function hasAnyPlayingVideo(excludeEl = null) {
+    try {
+      const list = documentRef?.querySelectorAll?.('video') || [];
+      for (const v of list) {
+        if (v === excludeEl || v.__dshAborted) continue;
+        if (!v.paused && !v.ended) return true;
+      }
+    } catch { }
+    return false;
+  }
+
+  function restoreWalkAudioAfterVideoIfIdle(excludeEl = null) {
+    if (hasAnyPlayingVideo(excludeEl)) return;
+    if (!yieldedWalkKeepAliveForVideo) return;
+    yieldedWalkKeepAliveForVideo = false;
+    try {
+      if (windowRef && typeof windowRef.dispatchEvent === 'function' && typeof Event === 'function') {
+        windowRef.dispatchEvent(new Event('dsh-video-playback-ended'));
+      }
+    } catch { }
+  }
+
+  async function prepareAudioSessionForVideoPlayback(activeVideoEl = null) {
+    // 1. Pause any other playing video so two media decoders never fight on iOS WKWebView
+    try {
+      const list = documentRef?.querySelectorAll?.('video') || [];
+      for (const v of list) {
+        if (v && v !== activeVideoEl && !v.paused) {
+          try { v.pause(); } catch { }
+        }
+      }
+    } catch { }
+
+    // 2. Immediately release any warm dictation microphone stream (`getUserMedia`) so iOS exits
+    //    `.playAndRecord` voice-call volume routing and hardware volume keys control video volume!
+    try {
+      windowRef?.__dshVoiceByokStt?.releaseWarmMic?.();
+    } catch { }
+
+    // 3. On non-native iOS Safari / WebKit, switch W3C AudioSession to standard media playback
+    try {
+      if (!isNativeIosApp() && typeof navigator !== 'undefined' && navigator?.audioSession) {
+        if (navigator.audioSession.type !== 'playback') {
+          navigator.audioSession.type = 'playback';
+        }
+      }
+    } catch { }
+
+    // 4. On native iOS PocketAgentsShell, reset any leftover `.playAndRecord` / `.voiceChat`
+    //    AVAudioSession category to `.playback` + inactive BEFORE/WHEN video plays so hardware
+    //    Volume Up/Down buttons directly control media volume (0%..100%) instead of voice-call floor!
+    if (isNativeIosApp()) {
+      const bridge = windowRef?.__dshNativeAudio;
+      const walkBusy = Boolean(windowRef?.__dshWalkActiveTurn);
+      const tNow = now();
+      if (bridge?.setBackgroundKeepAlive && !walkBusy && tNow - lastNativeVideoSessionResetAt > 1500) {
+        lastNativeVideoSessionResetAt = tNow;
+        const wasWalkKeepAlive = Boolean(windowRef?.__dshWalkKeepAliveActive);
+        const modeTag = wasWalkKeepAlive ? 'approvals' : 'manual';
+        if (wasWalkKeepAlive) {
+          yieldedWalkKeepAliveForVideo = true;
+        }
+        try {
+          // Step 1 switches AVAudioSession category from `.playAndRecord`/`.voiceChat` to `.playback`/`.default`
+          // Step 2 stops keepalive player and deactivates native session so WKWebView <video> takes clean ownership
+          await bridge.setBackgroundKeepAlive(true, true, false, modeTag, false);
+          await bridge.setBackgroundKeepAlive(false, true, false, modeTag, false);
+        } catch { }
+      }
+    }
+  }
+
+  function buildMasterToIndexFallbackUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl, locationRef ? locationRef.origin : 'http://localhost');
+      u.pathname = u.pathname.replace('/fs/hls/master.m3u8', '/fs/hls/index.m3u8');
+      const startQ = String(u.searchParams.get('start') || '').trim().toLowerCase();
+      u.searchParams.delete('start');
+      if (startQ === 'raw') {
+        u.searchParams.set('raw', '1');
+      } else if (startQ === '480p' || startQ === '720p') {
+        u.searchParams.set('q', startQ);
+      } else {
+        u.searchParams.set('q', '480p');
+      }
+      return `${u.pathname}?${u.searchParams.toString()}`;
+    } catch {
+      return rawUrl.replace('/fs/hls/master.m3u8', '/fs/hls/index.m3u8');
+    }
+  }
 
   function buildTranscodeFallbackSrc(rawSrc) {
     if (!rawSrc || !rawSrc.includes('/fs/stream')) return '';
@@ -139,7 +252,7 @@ export function createVideoPlaybackController(deps = {}) {
   }
 
   function swapVideoElementToBlobUrl(videoEl, blobUrl) {
-    if (!videoEl || !blobUrl) return;
+    if (!isVideoAliveInUi(videoEl) || !blobUrl) return;
     const wasPaused = videoEl.paused;
     const savedTime = Number(videoEl.currentTime) || 0;
     const savedRate = Number(videoEl.playbackRate) || 1;
@@ -149,6 +262,10 @@ export function createVideoPlaybackController(deps = {}) {
     videoEl.dataset.dshP2pUpgraded = '1';
     videoEl.src = blobUrl;
     const restoreState = () => {
+      if (!isVideoAliveInUi(videoEl)) {
+        teardownMediaElement(videoEl);
+        return;
+      }
       try {
         if (savedTime > 0.1 && Number.isFinite(videoEl.duration) && savedTime < videoEl.duration) {
           videoEl.currentTime = savedTime;
@@ -172,7 +289,7 @@ export function createVideoPlaybackController(deps = {}) {
   }
 
   async function maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback = false } = {}) {
-    if (!videoEl) return false;
+    if (!isVideoAliveInUi(videoEl)) return false;
     if (videoEl.dataset?.dshP2pUpgraded === '1') return true;
     if (videoEl.__dshP2pPromise) {
       return videoEl.__dshP2pPromise;
@@ -202,7 +319,7 @@ export function createVideoPlaybackController(deps = {}) {
           maxBytes: 24 * 1024 * 1024,
           connectTimeoutMs: fromErrorFallback ? 1800 : 1200,
         });
-        if (!p2pRes?.ok || !p2pRes.blob || !videoEl.isConnected) {
+        if (!p2pRes?.ok || !p2pRes.blob || !isVideoAliveInUi(videoEl)) {
           return false;
         }
         const blobUrl = URL.createObjectURL(p2pRes.blob);
@@ -230,12 +347,17 @@ export function createVideoPlaybackController(deps = {}) {
     return runPromise;
   }
 
-  async function mountSmartVideoElement(videoEl) {
-    if (!videoEl || videoEl.dataset?.dshMounted === '1') return;
+  async function mountSmartVideoElement(videoEl, { initiatedByPlay = false } = {}) {
+    if (!isVideoAliveInUi(videoEl) || videoEl.dataset?.dshMounted === '1') return;
     videoEl.dataset.dshMounted = '1';
+    if (!initiatedByPlay) {
+      // Prepare standard media audio session before user taps play so hardware volume keys work cleanly on iOS
+      void prepareAudioSessionForVideoPlayback(videoEl);
+    }
     const freshMt = getHubState()?.mediaTicket || '';
+    const existingSrc = videoEl.getAttribute('src') || '';
     const hlsSrc = videoEl.dataset?.hlsSrc ? refreshMediaUrlAuth(videoEl.dataset.hlsSrc, freshMt) : '';
-    const rawFallback = videoEl.dataset?.fallbackSrc || videoEl.getAttribute('src') || '';
+    const rawFallback = videoEl.dataset?.fallbackSrc || existingSrc || '';
     const fallbackSrc = rawFallback ? refreshMediaUrlAuth(rawFallback, freshMt) : '';
     if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
     if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
@@ -244,15 +366,38 @@ export function createVideoPlaybackController(deps = {}) {
     const resumeAtSec = Number(videoEl.dataset?.resumeAtSec || 0);
     const resumeAutoPlay = videoEl.dataset?.resumeAutoPlay === '1';
 
-    await attachSmartHlsPlayer(videoEl, {
-      hlsUrl: hlsSrc,
-      fallbackSrc,
-    });
+    // When an inline MD <video> already pointed natively at `/fs/hls/` and the user just tapped Play,
+    // keep its active native HLS src instead of clobbering `videoEl.src` mid-play just because `mt` refreshed!
+    const alreadyLoadingSameHls =
+      initiatedByPlay &&
+      Boolean(existingSrc && existingSrc.includes('/fs/hls/')) &&
+      Boolean(hlsSrc && existingSrc.split('&mt=')[0] === hlsSrc.split('&mt=')[0]);
+
+    if (alreadyLoadingSameHls) {
+      videoEl.dataset.dshHlsActive = 'native';
+    } else {
+      const beforeSrc = videoEl.getAttribute('src') || '';
+      await attachSmartHlsPlayer(videoEl, {
+        hlsUrl: hlsSrc,
+        fallbackSrc,
+      });
+      if (!isVideoAliveInUi(videoEl)) {
+        teardownMediaElement(videoEl);
+        return;
+      }
+      if (initiatedByPlay && videoEl.getAttribute('src') !== beforeSrc && videoEl.paused) {
+        void videoEl.play()?.catch?.(() => { });
+      }
+    }
 
     if (resumeAtSec > 0.5 || resumeAutoPlay) {
       delete videoEl.dataset.resumeAtSec;
       delete videoEl.dataset.resumeAutoPlay;
       const restorePlayPos = () => {
+        if (!isVideoAliveInUi(videoEl)) {
+          teardownMediaElement(videoEl);
+          return;
+        }
         try {
           if (resumeAtSec > 0.5 && Number.isFinite(videoEl.duration) && resumeAtSec < videoEl.duration) {
             videoEl.currentTime = resumeAtSec;
@@ -276,8 +421,33 @@ export function createVideoPlaybackController(deps = {}) {
     }
   }
 
+  function onSmartVideoPlay(videoEl) {
+    if (!isVideoAliveInUi(videoEl)) {
+      teardownMediaElement(videoEl);
+      return;
+    }
+    void prepareAudioSessionForVideoPlayback(videoEl);
+    if (videoEl.dataset?.dshMounted !== '1') {
+      void mountSmartVideoElement(videoEl, { initiatedByPlay: true });
+    }
+  }
+
+  function onSmartVideoPauseOrEnd(videoEl) {
+    restoreWalkAudioAfterVideoIfIdle(videoEl);
+  }
+
+  function onVideoContainerClosed(containerEl = null) {
+    if (containerEl) {
+      teardownMediaElementsIn(containerEl);
+    }
+    restoreWalkAudioAfterVideoIfIdle(null);
+  }
+
   function onSmartVideoLoadedMeta(videoEl) {
-    if (!videoEl) return;
+    if (!isVideoAliveInUi(videoEl)) {
+      teardownMediaElement(videoEl);
+      return;
+    }
     if (videoEl.videoWidth > 0) {
       clearSmartVideoErrorBanner(videoEl);
     }
@@ -293,7 +463,10 @@ export function createVideoPlaybackController(deps = {}) {
   }
 
   async function onSmartVideoError(videoEl) {
-    if (!videoEl) return;
+    if (!isVideoAliveInUi(videoEl)) {
+      teardownMediaElement(videoEl);
+      return;
+    }
     if (videoEl.error?.code === 1) return;
     if (videoEl.__dshHlsInstance) return;
     const currentSrc = videoEl.getAttribute('src') || videoEl.currentSrc || '';
@@ -302,7 +475,7 @@ export function createVideoPlaybackController(deps = {}) {
     if (currentSrc.includes('/fs/hls/master.m3u8') && videoEl.dataset?.dshMasterFallbackTried !== '1') {
       destroyHlsPlayer(videoEl);
       videoEl.dataset.dshMasterFallbackTried = '1';
-      const singleIdxUrl = currentSrc.replace('/fs/hls/master.m3u8', '/fs/hls/index.m3u8');
+      const singleIdxUrl = buildMasterToIndexFallbackUrl(currentSrc);
       videoEl.src = singleIdxUrl;
       try { videoEl.load(); } catch { }
       return;
@@ -320,6 +493,10 @@ export function createVideoPlaybackController(deps = {}) {
     if (videoEl.dataset?.dshP2pFallbackTried !== '1' || videoEl.__dshP2pPromise) {
       videoEl.dataset.dshP2pFallbackTried = '1';
       const recoveredViaP2p = await maybeAccelerateVideoViaP2p(videoEl, { fromErrorFallback: true });
+      if (!isVideoAliveInUi(videoEl)) {
+        teardownMediaElement(videoEl);
+        return;
+      }
       if (recoveredViaP2p || videoEl.dataset?.dshP2pUpgraded === '1') return;
     }
 
@@ -446,7 +623,11 @@ export function createVideoPlaybackController(deps = {}) {
     buildTranscodeFallbackSrc,
     buildRetryFreshVideoSrc,
     clearSmartVideoErrorBanner,
+    prepareAudioSessionForVideoPlayback,
     mountSmartVideoElement,
+    onSmartVideoPlay,
+    onSmartVideoPauseOrEnd,
+    onVideoContainerClosed,
     maybeAccelerateVideoViaP2p,
     swapVideoElementToBlobUrl,
     onSmartVideoLoadedMeta,

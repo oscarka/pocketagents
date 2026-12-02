@@ -21,6 +21,7 @@ import {
 } from '../utils/filePreview.ts';
 import { applyLangToDom } from '../utils/i18n.js';
 import { getHostProjects } from '../state/session-store.js';
+import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import { describeVideoPreviewStatus, resolveEffectiveVideoQuality } from './video-playback.js';
 
 export const FILES_CARD_STATE_KEY = 'dsh_files_card_state_v1';
@@ -626,6 +627,8 @@ export function createFilePreviewController(deps = {}) {
       && filePreviewLoading.drawer;
 
     if (previewLoading) {
+      teardownMediaElementsIn(body);
+      body.dataset.dshPreviewKey = '';
       body.dataset.dshDrawerListKey = '';
       const loadingName = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '文件';
       body.innerHTML = `
@@ -688,7 +691,7 @@ export function createFilePreviewController(deps = {}) {
         ? buildPreviewErrorBodyHtml(preview, host.hostId, true)
         : kind === 'video'
         ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ''} ${preview._resumeAutoPlay ? 'data-resume-auto-play="1"' : ''} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ''} ${preview._resumeAutoPlay ? 'data-resume-auto-play="1"' : ''} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
                  ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, true)}
@@ -717,6 +720,7 @@ export function createFilePreviewController(deps = {}) {
                 : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
                      ${numberedHtml}
                    </div>`;
+      teardownMediaElementsIn(body);
       body.innerHTML = `
           <div class="breadcrumbs-bar file-preview-header-bar">
             <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
@@ -750,6 +754,7 @@ export function createFilePreviewController(deps = {}) {
       if (body.dataset.dshDrawerListKey === changedKey && body.querySelector('.breadcrumbs-bar')) return;
       body.dataset.dshDrawerListKey = changedKey;
       const meta = computeChangedFilesMeta(files);
+      teardownMediaElementsIn(body);
       body.innerHTML = `
         <div class="breadcrumbs-bar" style="justify-content:space-between;gap:8px;">
           <span style="font-weight:700;color:var(--text);">📝 本会话改动文件 (${files.length}) <span class="agy-file-diff" style="margin-left:6px;"><span class="add">+${meta.totalAdd}</span><span class="del">-${meta.totalDel}</span></span></span>
@@ -789,6 +794,7 @@ export function createFilePreviewController(deps = {}) {
     const hostId = escJsStr(host.hostId);
     const sessionId = escJsStr(found.session.id);
 
+    teardownMediaElementsIn(body);
     body.innerHTML = `
         <div class="breadcrumbs-bar">
           <span class="crumb-link" onclick="requestDirList('${hostId}', '${sessionId}', '${escJsStr(rootCwd)}', '', true)">🏠 ${esc(found.session.project)}</span>
@@ -817,6 +823,8 @@ export function createFilePreviewController(deps = {}) {
   }
 
   function backFromDrawerPreview() {
+    const body = documentRef?.getElementById?.('inChatFileBody');
+    teardownMediaElementsIn(body);
     const found = findSessionGlobal(getActiveSessionId());
     if (found?.host) {
       delete pinnedDrawerPreviewByHost[found.host.hostId];
@@ -825,6 +833,28 @@ export function createFilePreviewController(deps = {}) {
       }
     }
     renderInChatFileDrawerBody();
+  }
+
+  function teardownDrawerMedia() {
+    filePreviewLoadSeq += 1;
+    if (filePreviewLoading?.drawer) {
+      filePreviewLoading = null;
+    }
+    const body = documentRef?.getElementById?.('inChatFileBody');
+    if (body) {
+      teardownMediaElementsIn(body);
+      body.dataset.dshPreviewKey = '';
+      body.dataset.dshDrawerListKey = '';
+      body.innerHTML = '';
+    }
+    for (const k of Object.keys(pinnedDrawerPreviewByHost)) {
+      delete pinnedDrawerPreviewByHost[k];
+    }
+    for (const h of getHubState()?.hosts || []) {
+      if (h?.lastFilePreview) {
+        h.lastFilePreview._showInDrawer = false;
+      }
+    }
   }
 
   function quoteFileIntoChat(relPath) {
@@ -1148,6 +1178,8 @@ export function createFilePreviewController(deps = {}) {
       && filePreviewLoading.hostId === host.hostId
       && !filePreviewLoading.drawer;
     if (previewLoading) {
+      teardownMediaElementsIn(container);
+      container.dataset.dshPreviewKey = '';
       const loadingName = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '文件';
       container.innerHTML = `
           <div class="breadcrumbs-bar" style="justify-content:space-between;">
@@ -1209,7 +1241,7 @@ export function createFilePreviewController(deps = {}) {
         ? buildPreviewErrorBodyHtml(preview, host.hostId, false)
         : kind === 'video'
         ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ''} ${preview._resumeAutoPlay ? 'data-resume-auto-play="1"' : ''} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ''} ${preview._resumeAutoPlay ? 'data-resume-auto-play="1"' : ''} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
                  ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, false)}
@@ -1238,6 +1270,7 @@ export function createFilePreviewController(deps = {}) {
                 : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">
                      ${numberedHtml}
                    </div>`;
+      teardownMediaElementsIn(container);
       container.innerHTML = `
           <div class="breadcrumbs-bar file-preview-header-bar">
             <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr(host.hostId)}')">‹ 返回文件列表</button>
@@ -1314,11 +1347,14 @@ export function createFilePreviewController(deps = {}) {
         </div>
       `).join('') || `<div style="padding:36px;text-align:center;color:#94a3b8;">点击上方项目胶囊加载远程目录...</div>`);
 
+    teardownMediaElementsIn(container);
     container.innerHTML = projectPillsHtml + breadcrumbHtml + `<div>${listHtml}</div>`;
     container.scrollTop = prevScrollTop;
   }
 
   function closeMainFilePreview(hostId) {
+    teardownMediaElementsIn(documentRef?.getElementById?.('mainViewport'));
+    teardownMediaElementsIn(documentRef?.getElementById?.('desktopStageCodePane'));
     delete pinnedMainPreviewByHost[hostId];
     const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
     if (host?.lastFilePreview) host.lastFilePreview._showInMain = false;
@@ -1440,6 +1476,7 @@ export function createFilePreviewController(deps = {}) {
     getFileProjectCwd: () => fileProjectCwd,
     setFileProjectCwd: cwd => { fileProjectCwd = String(cwd || ''); },
     clearDrawerChangedFiles: () => { drawerChangedFilesSessionId = null; },
+    teardownDrawerMedia,
     getPinnedPreviewTarget,
     pinDrawerOptimisticPreview,
     toggleSessionArtifactsCard,
