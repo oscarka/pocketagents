@@ -463,13 +463,18 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
         && walkOpenRef.current,
       );
       const shouldAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+      const isHiddenForFollowUp = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const streamCapForFollowUp = resolveClientStreamCapability(configRef.current);
+      const keepSessionForNativeFollowUp = Boolean(
+        shouldAutoListen && isNativeIosShell() && (isHiddenForFollowUp || !streamCapForFollowUp.supported),
+      );
 
       await speakWalkReply(
         chunks,
         ttsMs => {
           setLastLatencyBadge([...baseMetrics, `TTS ${ttsMs}ms`].join(' · '));
         },
-        { keepAudioSessionAfter: shouldAutoListen },
+        { keepAudioSessionAfter: keepSessionForNativeFollowUp },
       );
 
       if (bargeInTriggeredRef.current) {
@@ -480,10 +485,11 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
         ? (shouldAutoListen || await canNativeAutoListenNow())
         : false;
       if (shouldAutoListenAfterSpeak && walkOpenRef.current && walkPhaseRef.current === 'idle') {
-        postNativeVoiceDiag('auto_listen_after_turn', `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0}`);
+        const isStillHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        postNativeVoiceDiag('auto_listen_after_turn', `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0} hidden=${isStillHidden ? 1 : 0}`);
         void bag.actions.startWalkListening({
           isAutoFollowUp: true,
-          preferNativeFastReply: true,
+          preferNativeFastReply: isStillHidden,
           noSpeechTimeoutMs: aiTabActiveRef.current ? 14000 : 7000,
           silentOnNoMic: true,
         });

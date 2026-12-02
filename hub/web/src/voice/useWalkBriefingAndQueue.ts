@@ -12,6 +12,7 @@ import {
   postNativeVoiceDiag,
   setWalkAudioSessionMode,
 } from './walkAudio';
+import { resolveClientStreamCapability } from './provider-routing.js';
 import {
   apiCall,
   buildWalkNativeExtraOpts,
@@ -397,8 +398,10 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
 
       const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current);
       const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+      const streamCap = resolveClientStreamCapability(cfg);
+      const keepSessionForNativeReply = Boolean(micReadyForAutoListen && isNativeIosShell() && (isHidden || !streamCap.supported));
       await bag.actions.speakWalkReply([spokenText], undefined, {
-        keepAudioSessionAfter: micReadyForAutoListen,
+        keepAudioSessionAfter: keepSessionForNativeReply,
         allowNativeFallback: true,
       });
 
@@ -586,9 +589,11 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
         && (nextItem.kind === 'approval' || nextItem.kind === 'completed' || Boolean(data?.expectReply)),
       );
       const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+      const streamCap = resolveClientStreamCapability(cfg);
+      const keepSessionForNativeReply = Boolean(micReadyForAutoListen && isNativeIosShell() && (isHidden || !streamCap.supported));
 
       await bag.actions.speakWalkReply(chunks, undefined, {
-        keepAudioSessionAfter: micReadyForAutoListen,
+        keepAudioSessionAfter: keepSessionForNativeReply,
         allowNativeFallback: nextItem.kind === 'approval',
       });
 

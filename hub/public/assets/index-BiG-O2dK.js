@@ -11336,8 +11336,10 @@ function useWalkBriefingAndQueue(bag) {
 			setLastActionBadge(badge);
 			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current);
 			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			const streamCap = resolveClientStreamCapability(cfg);
+			const keepSessionForNativeReply = Boolean(micReadyForAutoListen && isNativeIosShell() && (isHidden || !streamCap.supported));
 			await bag.actions.speakWalkReply([spokenText], void 0, {
-				keepAudioSessionAfter: micReadyForAutoListen,
+				keepAudioSessionAfter: keepSessionForNativeReply,
 				allowNativeFallback: true
 			});
 			if (bargeInTriggeredRef.current) {
@@ -11472,8 +11474,10 @@ function useWalkBriefingAndQueue(bag) {
 			setLastActionBadge(nextItem.kind === "approval" ? `🔔 ${data?.approval?.slot ? `${data.approval.slot}号` : "新"}待审批 ${nextItem.code || ""}` : `✅ 任务完成${data?.summarizedByBrain ? " · AI 摘要" : ""}`);
 			const wantsAutoListen = Boolean(cfg.prefs.autoListenAfterBriefing && walkOpenRef.current && (nextItem.kind === "approval" || nextItem.kind === "completed" || Boolean(data?.expectReply)));
 			const micReadyForAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			const streamCap = resolveClientStreamCapability(cfg);
+			const keepSessionForNativeReply = Boolean(micReadyForAutoListen && isNativeIosShell() && (isHidden || !streamCap.supported));
 			await bag.actions.speakWalkReply(chunks, void 0, {
-				keepAudioSessionAfter: micReadyForAutoListen,
+				keepAudioSessionAfter: keepSessionForNativeReply,
 				allowNativeFallback: nextItem.kind === "approval"
 			});
 			if (bargeInTriggeredRef.current) {
@@ -12018,15 +12022,19 @@ function useWalkAudioPipeline(bag) {
 			const stayHandsFreeLoop = Boolean(!fromTextInput && aiTabActiveRef.current && walkOpenRef.current && configRef.current.prefs.autoVad && configRef.current.prefs.autoListenAfterBriefing && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current);
 			const wantsAutoListen = Boolean(!fromTextInput && !walkTextInputOpenRef.current && (data.expectReply || stayHandsFreeLoop) && configRef.current.prefs.autoListenAfterBriefing && walkOpenRef.current);
 			const shouldAutoListen = wantsAutoListen ? await canNativeAutoListenNow() : false;
+			const isHiddenForFollowUp = typeof document !== "undefined" && document.visibilityState === "hidden";
+			const streamCapForFollowUp = resolveClientStreamCapability(configRef.current);
+			const keepSessionForNativeFollowUp = Boolean(shouldAutoListen && isNativeIosShell() && (isHiddenForFollowUp || !streamCapForFollowUp.supported));
 			await speakWalkReply(chunks, (ttsMs) => {
 				setLastLatencyBadge([...baseMetrics, `TTS ${ttsMs}ms`].join(" · "));
-			}, { keepAudioSessionAfter: shouldAutoListen });
+			}, { keepAudioSessionAfter: keepSessionForNativeFollowUp });
 			if (bargeInTriggeredRef.current) return;
 			if ((wantsAutoListen ? shouldAutoListen || await canNativeAutoListenNow() : false) && walkOpenRef.current && walkPhaseRef.current === "idle") {
-				postNativeVoiceDiag("auto_listen_after_turn", `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0}`);
+				const isStillHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+				postNativeVoiceDiag("auto_listen_after_turn", `phase=${walkPhaseRef.current} continuous=${stayHandsFreeLoop ? 1 : 0} hidden=${isStillHidden ? 1 : 0}`);
 				bag.actions.startWalkListening({
 					isAutoFollowUp: true,
-					preferNativeFastReply: true,
+					preferNativeFastReply: isStillHidden,
 					noSpeechTimeoutMs: aiTabActiveRef.current ? 14e3 : 7e3,
 					silentOnNoMic: true
 				});
@@ -12440,7 +12448,7 @@ function useWalkStreamAndBench(bag) {
 		if (walkPhaseRef.current === "transcribing" || walkPhaseRef.current === "thinking" || walkPhaseRef.current === "listening") return;
 		const streamCap = resolveClientStreamCapability(configRef.current);
 		const isHiddenBg = typeof document !== "undefined" && document.visibilityState === "hidden";
-		const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell());
+		const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell() && (isHiddenBg || !streamCap.supported));
 		if (streamCap.supported && !isHiddenBg && !useFastNativeReply) {
 			await startWalkVoiceStream({
 				silentOnError: Boolean(isAutoFollowUp || silentOnNoMic),
@@ -12466,9 +12474,10 @@ function useWalkStreamAndBench(bag) {
 			playEarcon("listen");
 			await new Promise((resolve) => setTimeout(resolve, 210));
 			if (!walkOpenRef.current || walkPhaseRef.current !== "listening") return;
+			const nativeSafeVadSilenceMs = isNativeIosShell() ? Math.max(1250, Number(configRef.current.prefs.vadSilenceMs) || 1250) : configRef.current.prefs.vadSilenceMs || 900;
 			await recorderRef.current.start({
 				autoVad: effectiveAutoVad,
-				vadSilenceMs: configRef.current.prefs.vadSilenceMs || 900,
+				vadSilenceMs: nativeSafeVadSilenceMs,
 				noSpeechTimeoutMs: effectiveNoSpeechMs,
 				onLevel: (lvl) => setMicLevel(lvl),
 				onMicProbe: (st) => {

@@ -361,12 +361,14 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
     }
     const streamCap = resolveClientStreamCapability(configRef.current);
     const isHiddenBg = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    // On iOS native shell right after a proactive briefing (or reply spoken via Swift AVAudioPlayer with
-    // `keepAudioSessionAfter: true`), Swift's AVAudioEngine is ALREADY warm (~120ms mic open) whereas
-    // tearing down AVAudioSession to cold-boot WebKit getUserMedia takes 3.2-4.0s and misses "放行"!
-    const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell());
+    // Background / Lock Screen (or non-streaming STT): use warm native Swift AVAudioEngine (~120ms)
+    // because iOS suspends WebKit getUserMedia while hidden.
+    // Foreground with streaming STT enabled: ALWAYS prefer full-duplex live streaming (`/api/voice/stream`,
+    // which pre-buffers up to 8s of clean AudioWorklet PCM + uses server-side semantic endpointing)
+    // so unlocked foreground conversations NEVER get trapped in legacy one-shot WAV recording!
+    const useFastNativeReply = Boolean(preferNativeFastReply && isNativeIosShell() && (isHiddenBg || !streamCap.supported));
     // Foreground interactive talk: use full-duplex live streaming (instant barge-in + auto-silence standby).
-    // Background / Lock Screen / iOS post-briefing quick reply: use instant native Swift AVAudioEngine + /api/voice/stt!
+    // Background / Lock Screen / non-streaming fallback: use native Swift AVAudioEngine + /api/voice/stt!
     if (streamCap.supported && !isHiddenBg && !useFastNativeReply) {
       const idleMs = typeof noSpeechTimeoutMs === 'number' && noSpeechTimeoutMs >= 3000
         ? noSpeechTimeoutMs
@@ -409,9 +411,12 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
       if (!walkOpenRef.current || walkPhaseRef.current !== 'listening') {
         return;
       }
+      const nativeSafeVadSilenceMs = isNativeIosShell()
+        ? Math.max(1250, Number(configRef.current.prefs.vadSilenceMs) || 1250)
+        : (configRef.current.prefs.vadSilenceMs || 900);
       await recorderRef.current!.start({
         autoVad: effectiveAutoVad,
-        vadSilenceMs: configRef.current.prefs.vadSilenceMs || 900,
+        vadSilenceMs: nativeSafeVadSilenceMs,
         noSpeechTimeoutMs: effectiveNoSpeechMs,
         onLevel: lvl => setMicLevel(lvl),
         onMicProbe: st => {

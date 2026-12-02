@@ -946,6 +946,7 @@ test('Walk Mode streaming auto-standby, background yield, fast iOS post-briefing
     readFileSync(new URL('../../hub/web/src/voice/useWalkWindowBridge.ts', import.meta.url), 'utf8'),
     readFileSync(new URL('../../hub/web/src/voice/useWalkBriefingAndQueue.ts', import.meta.url), 'utf8'),
     readFileSync(new URL('../../hub/web/src/voice/useWalkStreamAndBench.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../hub/web/src/voice/useWalkAudioPipeline.ts', import.meta.url), 'utf8'),
   ].join('\n')
 
   assert.match(streamSrc, /idleStandbyMs/, 'streamAudio must support auto-silence standby timer')
@@ -959,7 +960,9 @@ test('Walk Mode streaming auto-standby, background yield, fast iOS post-briefing
   assert.match(walkSrc, /syncNativeWalkKeepAlive/, 'Walk Mode must serialize Swift keep-alive calls with monotonic epoch guard')
   assert.match(walkSrc, /keepAliveEpochRef/, 'Walk Mode must prevent stale beforeMicStart=false from clobbering newer app_background=true')
   assert.match(walkSrc, /bg_keepalive_armed/, 'Walk Mode must emit bg_keepalive_armed diagnostic when arming Swift background briefings')
-  assert.match(walkSrc, /preferNativeFastReply:\s*true/, 'Post-briefing approval follow-up on iOS must route to warm native Swift recorder (~150ms) instead of 4s WebKit teardown')
+  assert.match(walkSrc, /preferNativeFastReply:\s*true/, 'Post-briefing approval follow-up on iOS must retain native fast-reply hint for locked/background turns')
+  assert.match(walkSrc, /preferNativeFastReply\s*&&\s*isNativeIosShell\(\)\s*&&\s*\(isHiddenBg\s*\|\|\s*!streamCap\.supported\)/, 'Unlocked foreground turns with streaming STT must ALWAYS resume /api/voice/stream instead of getting trapped in legacy native one-shot WAV')
+  assert.match(walkSrc, /nativeSafeVadSilenceMs/, 'Native iOS fallback WAV recorder must relax VAD silence timeout (>=1250ms) to avoid mid-sentence truncation')
 })
 
 test('End-to-end /api/voice/stream mode=stt_only uses cumulative result_type=full so Sentence 1 + Sentence 2 are never dropped', async () => {
