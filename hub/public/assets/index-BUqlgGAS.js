@@ -20291,11 +20291,14 @@ function createSyncEngine(deps = {}) {
 	let sseErrorCount = 0;
 	let lastSseConnectAttemptAt = 0;
 	let lastSeqMismatchResyncAt = 0;
+	let lastPingSeqResyncAt = 0;
 	let seqMismatchResyncTimer = null;
 	let lastSseEventAt = 0;
 	let lastSseStateAt = 0;
 	let sseRotatingUntil = 0;
+	let wasHiddenSinceLastSync = false;
 	let watchdogTimer = null;
+	const STALE_SSE_TIMEOUT_MS = 18e3;
 	function setConnectionBanner(disconnected, message = "") {
 		const banner = documentRef?.getElementById?.("connectionStatusBanner");
 		if (!banner) return;
@@ -20653,14 +20656,17 @@ function createSyncEngine(deps = {}) {
 				consecutiveStateFetchFailures = 0;
 				setConnectionBanner(false);
 				try {
-					if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastStateFetchAt > 4e3) {
+					if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastPingSeqResyncAt > 1500) {
 						const pingData = JSON.parse(evt.data);
 						const serverSeq = Number(pingData?.stateSeq || 0);
 						const localSeq = Number(getHubState()?.stateSeq || 0);
-						if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) fetchState({
-							silent: true,
-							forceFresh: true
-						});
+						if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+							lastPingSeqResyncAt = now();
+							fetchState({
+								silent: true,
+								forceFresh: true
+							});
+						}
 					}
 				} catch {}
 			});
@@ -20747,7 +20753,7 @@ function createSyncEngine(deps = {}) {
 			connectSSE();
 		});
 	}
-	function resumeForegroundSync({ resetTransforms = false } = {}) {
+	function resumeForegroundSync({ resetTransforms = false, fromBackground = false } = {}) {
 		clearHomeScreenAppBadge();
 		if (resetTransforms && documentRef) {
 			const chatEl = documentRef.getElementById("chatFullscreen");
@@ -20756,27 +20762,31 @@ function createSyncEngine(deps = {}) {
 				chatEl.style.transform = "";
 			}
 		}
+		const resumedFromHidden = Boolean(fromBackground || wasHiddenSinceLastSync);
+		wasHiddenSinceLastSync = false;
 		if (!getToken() || isAuthLockConfirmed()) return;
 		const idleMs = now() - lastSseEventAt;
-		const needReconnect = !sseConnected || idleMs > 5e3;
-		const needFetch = needReconnect || idleMs > 1500;
-		if (needReconnect) closeSSE();
+		const shouldReconnect = !sseConnected || idleMs > 5e3 || resumedFromHidden;
+		const needFetch = shouldReconnect || idleMs > 1500;
+		if (shouldReconnect) closeSSE();
 		if (needFetch) fetchState({
 			silent: true,
 			forceFresh: true
 		}).finally(() => {
 			if (isBackgroundSyncPaused()) return;
-			if (needReconnect || !sseConnected) connectSSE();
+			if (shouldReconnect || !sseConnected) connectSSE();
 		});
-		else if (needReconnect) connectSSE();
+		else if (shouldReconnect) connectSSE();
 	}
-	function handlePushNotificationSync({ onAfterFetch = null, coalesceIfInFlight = false } = {}) {
-		const needSse = !sseConnected || now() - lastSseEventAt > 4e3;
+	function handlePushNotificationSync({ onAfterFetch = null, coalesceIfInFlight = false, forceReconnect = false } = {}) {
+		wasHiddenSinceLastSync = false;
+		const needSse = Boolean(forceReconnect) || !sseConnected || now() - lastSseEventAt > 4e3;
 		if (needSse) closeSSE();
 		if (coalesceIfInFlight && stateFetchInFlight) {
 			inFlightNeedsFollowup = true;
-			if (needSse) inFlightStatePromise?.finally(() => {
-				if (!sseConnected) connectSSE();
+			if (needSse || typeof onAfterFetch === "function") inFlightStatePromise?.finally(() => {
+				if (typeof onAfterFetch === "function") onAfterFetch();
+				if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
 			});
 			return;
 		}
@@ -20785,7 +20795,7 @@ function createSyncEngine(deps = {}) {
 			forceFresh: true
 		}).finally(() => {
 			if (typeof onAfterFetch === "function") onAfterFetch();
-			if (needSse || !sseConnected) connectSSE();
+			if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
 		});
 	}
 	function runWatchdogTick() {
@@ -20794,11 +20804,17 @@ function createSyncEngine(deps = {}) {
 		if (!getToken() && isAuthLockConfirmed()) return;
 		if (isBackgroundSyncPaused()) return;
 		if (Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15e3)) return;
-		const staleSse = !sseConnected || lastSseEventAt > 0 && now() - lastSseEventAt > 35e3;
-		if (!stateFetchInFlight && staleSse) fetchState({ silent: true }).finally(() => {
-			if (!Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15e3) && (!sseConnected || lastSseEventAt > 0 && now() - lastSseEventAt > 35e3) && !sseReconnectTimer) connectSSE();
-		});
-		else if (!stateFetchInFlight && !sseSource && !sseConnected && !sseReconnectTimer) connectSSE();
+		const staleSse = !sseConnected || lastSseEventAt > 0 && now() - lastSseEventAt > STALE_SSE_TIMEOUT_MS;
+		if (!stateFetchInFlight && staleSse) {
+			if (sseConnected && lastSseEventAt > 0 && now() - lastSseEventAt > STALE_SSE_TIMEOUT_MS) closeSSE();
+			fetchState({
+				silent: true,
+				forceFresh: true
+			}).finally(() => {
+				if (isBackgroundSyncPaused()) return;
+				if (!Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15e3) && (!sseConnected || lastSseEventAt > 0 && now() - lastSseEventAt > STALE_SSE_TIMEOUT_MS) && !sseReconnectTimer) connectSSE();
+			});
+		} else if (!stateFetchInFlight && !sseSource && !sseConnected && !sseReconnectTimer) connectSSE();
 	}
 	function attachLifecycleListeners() {
 		if (windowRef) {
@@ -20817,18 +20833,28 @@ function createSyncEngine(deps = {}) {
 				setConnectionBanner(true, "⚠️ 当前手机网络已断开，恢复网络后将自动重连");
 			});
 			windowRef.addEventListener("pagehide", () => {
+				wasHiddenSinceLastSync = true;
 				saveCachedHubStateSnapshot(getHubState(), { force: true });
 			});
 			windowRef.addEventListener("focus", () => {
 				clearHomeScreenAppBadge();
 			});
 			windowRef.addEventListener("pageshow", (evt) => {
-				resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted) });
+				const cameFromHidden = wasHiddenSinceLastSync || Boolean(evt && evt.persisted);
+				wasHiddenSinceLastSync = false;
+				resumeForegroundSync({
+					resetTransforms: Boolean(evt && evt.persisted),
+					fromBackground: cameFromHidden
+				});
 			});
 		}
 		if (documentRef) documentRef.addEventListener("visibilitychange", () => {
-			if (documentRef.visibilityState === "visible") resumeForegroundSync();
-			else {
+			if (documentRef.visibilityState === "visible") {
+				const cameFromHidden = wasHiddenSinceLastSync;
+				wasHiddenSinceLastSync = false;
+				resumeForegroundSync({ fromBackground: cameFromHidden });
+			} else {
+				wasHiddenSinceLastSync = true;
 				saveCachedHubStateSnapshot(getHubState(), { force: true });
 				if (pendingBackgroundUiReload && !hasActiveUserInputInProgress() && !(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen))) {
 					pendingBackgroundUiReload = false;
@@ -27680,7 +27706,7 @@ function createChatReadingAndNavController(deps = {}) {
 		filesExpandedSessionIds.delete(found.session.id);
 		let restoreTop = null;
 		if (typeof opts.restoreScrollTop === "number" && opts.restoreScrollTop >= 0) restoreTop = opts.restoreScrollTop;
-		else if (found.session.status !== "approval") {
+		else if (!opts.fromApprovalJump && found.session.status !== "approval") {
 			const savedBm = getReadingBookmark(readingBookmarks, found.session.id);
 			if (savedBm && savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) restoreTop = savedBm.scrollTop;
 		}
@@ -27913,7 +27939,7 @@ function parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId = null) {
 	};
 }
 function createChatStageRenderer(deps = {}) {
-	const { getHubState = () => ({ hosts: [] }), getActiveSessionId = () => "", getLangPref = () => "zh", hasLoadedFullState = () => false, getGoalCopilotUi = () => null, getTriageCtrl = () => null, getInstallingAgyCliMap = () => ({}), getUpgradingHostMap = () => ({}), getDismissedAgyCliBannerHosts = () => /* @__PURE__ */ new Set(), expandedTranscriptBySession = /* @__PURE__ */ new Map(), hydratedWireTranscriptBySession = /* @__PURE__ */ new Map(), hydratingWireSessionIds = /* @__PURE__ */ new Set(), hostHydratedSessionRevBySession = /* @__PURE__ */ new Map(), artifactsExpandedSessionIds = /* @__PURE__ */ new Set(), filesExpandedSessionIds = /* @__PURE__ */ new Set(), filesCardReviewedSigBySession = /* @__PURE__ */ new Map(), optimisticPreviewImagesByOptId = /* @__PURE__ */ new Map(), pendingRestoreScrollBySession = /* @__PURE__ */ new Map(), getChatPinnedToBottom = () => true, setChatPinnedToBottom = () => {}, setProgrammaticChatScrollUntil = () => {}, setLastChatScrollTop = () => {}, getChatTouchDownAt = () => 0, setPendingChatRenderAfterTouch = () => {}, pinChatToBottomImmediate = () => {}, restoreChatScrollImmediate = () => {}, scheduleChatPaintAndScrollSync = () => {}, setScrollBottomVisible = () => {}, renderChatReturnBanner = () => {}, reconcileDeliveredComposerDraft = () => {}, switchComposerSession = () => {}, updateChatModelPill = () => {}, renderAttachmentStrip = () => {}, isWechatVoiceMode = () => false, syncWechatHoldBtnState = () => {}, renderAssistantFooterHtml = () => "", getDshQuestionDraft = () => ({}), resetSelectedAgyOptionIndex = () => {}, hydrateInlineChatImages = async () => {}, hydrateAntigravityPluginCards = () => {}, findSessionGlobal = () => null, apiFetch = () => Promise.reject(/* @__PURE__ */ new Error("apiFetch not configured")), dispatchHostCommand = async () => ({ ok: false }), copyText = async () => false, renderAll = () => {}, showToast = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, now = () => Date.now() } = deps;
+	const { getHubState = () => ({ hosts: [] }), getActiveSessionId = () => "", getLangPref = () => "zh", hasLoadedFullState = () => false, isApprovalPushSyncingForSession = () => false, getGoalCopilotUi = () => null, getTriageCtrl = () => null, getInstallingAgyCliMap = () => ({}), getUpgradingHostMap = () => ({}), getDismissedAgyCliBannerHosts = () => /* @__PURE__ */ new Set(), expandedTranscriptBySession = /* @__PURE__ */ new Map(), hydratedWireTranscriptBySession = /* @__PURE__ */ new Map(), hydratingWireSessionIds = /* @__PURE__ */ new Set(), hostHydratedSessionRevBySession = /* @__PURE__ */ new Map(), artifactsExpandedSessionIds = /* @__PURE__ */ new Set(), filesExpandedSessionIds = /* @__PURE__ */ new Set(), filesCardReviewedSigBySession = /* @__PURE__ */ new Map(), optimisticPreviewImagesByOptId = /* @__PURE__ */ new Map(), pendingRestoreScrollBySession = /* @__PURE__ */ new Map(), getChatPinnedToBottom = () => true, setChatPinnedToBottom = () => {}, setProgrammaticChatScrollUntil = () => {}, setLastChatScrollTop = () => {}, getChatTouchDownAt = () => 0, setPendingChatRenderAfterTouch = () => {}, pinChatToBottomImmediate = () => {}, restoreChatScrollImmediate = () => {}, scheduleChatPaintAndScrollSync = () => {}, setScrollBottomVisible = () => {}, renderChatReturnBanner = () => {}, reconcileDeliveredComposerDraft = () => {}, switchComposerSession = () => {}, updateChatModelPill = () => {}, renderAttachmentStrip = () => {}, isWechatVoiceMode = () => false, syncWechatHoldBtnState = () => {}, renderAssistantFooterHtml = () => "", getDshQuestionDraft = () => ({}), resetSelectedAgyOptionIndex = () => {}, hydrateInlineChatImages = async () => {}, hydrateAntigravityPluginCards = () => {}, findSessionGlobal = () => null, apiFetch = () => Promise.reject(/* @__PURE__ */ new Error("apiFetch not configured")), dispatchHostCommand = async () => ({ ok: false }), copyText = async () => false, renderAll = () => {}, showToast = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null, now = () => Date.now() } = deps;
 	let lastRenderedChatKey = "";
 	let lastRenderedComposerKey = "";
 	let lastRenderedChatSessionId = "";
@@ -28337,7 +28363,8 @@ function createChatStageRenderer(deps = {}) {
 		const fcReviewed = Boolean(fcMeta.sig && filesCardReviewedSigBySession.get(s.id) === fcMeta.sig);
 		const fcCollapsed = !filesExpandedSessionIds.has(s.id);
 		const artCollapsed = !artifactsExpandedSessionIds.has(s.id);
-		const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ""}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ""}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ""}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+		const syncingApproval = !s.approvalObj && Boolean(isApprovalPushSyncingForSession(s.id));
+		const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ""}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ""}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ""}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
 		if (chatKey === lastRenderedChatKey) {
 			const existingBox = documentRef?.getElementById("chatMessages");
 			if (existingBox) hydrateAntigravityPluginCards(found.host, existingBox);
@@ -28717,6 +28744,10 @@ function createChatStageRenderer(deps = {}) {
             <button style="background:#10b981;color:#fff;${s.approvalObj.settling ? "opacity:0.6;cursor:not-allowed;" : ""}" ${s.approvalObj.settling ? "disabled" : `onclick="sendApprovalDecision('${escJsStr$1(s.hostId)}', '${escJsStr$1(s.approvalObj.code)}', true, 1)"`}>${s.approvalObj.settling ? "⏳ 正在同步..." : "✅ 允许执行"}</button>
             <button style="background:#fee2e2;color:#dc2626;${s.approvalObj.settling ? "opacity:0.6;cursor:not-allowed;" : ""}" ${s.approvalObj.settling ? "disabled" : `onclick="sendApprovalDecision('${escJsStr$1(s.hostId)}', '${escJsStr$1(s.approvalObj.code)}', false, 4)"`}>✕ 拒绝</button>
           </div>
+        </div>
+      ` : syncingApproval ? `
+        <div class="inline-approval-card" data-syncing-approval="1" style="text-align:center;padding:12px 14px;opacity:0.88;">
+          <div class="inline-approval-title" style="margin:0;">${langPref === "en" ? "⏳ Syncing latest approval..." : "⏳ 正在同步最新审批…"}</div>
         </div>
       ` : "";
 		const followupsHtml = `
@@ -35171,6 +35202,23 @@ function initHubController() {
 	const queryPairCode = isDemoMode ? "" : (urlParams.get("pair") || "").trim();
 	let pendingDeepLinkHostId = (urlParams.get("host") || "").trim();
 	let pendingDeepLinkTaskId = (urlParams.get("task") || urlParams.get("session") || "").trim();
+	let pendingDeepLinkFromApprovalJump = false;
+	let pendingApprovalPushSync = {
+		agentId: "",
+		at: 0
+	};
+	function isApprovalPushSyncingForSession(sessionId) {
+		if (!sessionId || !pendingApprovalPushSync.agentId) return false;
+		if (pendingApprovalPushSync.agentId !== String(sessionId)) return false;
+		if (Date.now() - pendingApprovalPushSync.at > 15e3) {
+			pendingApprovalPushSync = {
+				agentId: "",
+				at: 0
+			};
+			return false;
+		}
+		return true;
+	}
 	const hasRecoveryParam = urlParams.has("_r");
 	if (queryToken || queryPairCode || pendingDeepLinkHostId || pendingDeepLinkTaskId || hasRecoveryParam) {
 		if (queryToken) localStorage.setItem("dsh_hub_token", queryToken);
@@ -35476,6 +35524,7 @@ function initHubController() {
 		getActiveSessionId: () => activeSessionId,
 		getLangPref: () => langPref,
 		hasLoadedFullState: () => syncEngine.hasLoadedFullState(),
+		isApprovalPushSyncingForSession,
 		getGoalCopilotUi: () => goalCopilotUi,
 		getTriageCtrl: () => triageCtrl,
 		getInstallingAgyCliMap: () => hostMgmtCtrl?.installingAgyCliMap || {},
@@ -36050,7 +36099,7 @@ function initHubController() {
 		const preview = pinnedMainPreviewByHost[hostId] || host?.lastFilePreview;
 		copyText(String(preview?.content || ""), { successMessage: "📋 已复制到剪贴板" });
 	}
-	function tryOpenDeepLinkTarget({ hostId, agentId } = {}) {
+	function tryOpenDeepLinkTarget({ hostId, agentId, fromApprovalJump = false } = {}) {
 		const targetTaskId = String(agentId || "").trim();
 		const targetHostId = String(hostId || "").trim();
 		if (targetHostId && (hubState.hosts || []).some((h) => h.hostId === targetHostId)) {
@@ -36060,7 +36109,7 @@ function initHubController() {
 			const found = findSessionGlobal(targetTaskId);
 			if (found) {
 				if (currentTab !== "chats") switchTab("chats");
-				openChat(found.session.id);
+				openChat(found.session.id, { fromApprovalJump: Boolean(fromApprovalJump) });
 				return true;
 			}
 			return false;
@@ -36076,11 +36125,59 @@ function initHubController() {
 		if (!pendingDeepLinkHostId && !pendingDeepLinkTaskId) return;
 		if (tryOpenDeepLinkTarget({
 			hostId: pendingDeepLinkHostId,
-			agentId: pendingDeepLinkTaskId
+			agentId: pendingDeepLinkTaskId,
+			fromApprovalJump: pendingDeepLinkFromApprovalJump
 		})) {
 			pendingDeepLinkHostId = "";
 			pendingDeepLinkTaskId = "";
+			pendingDeepLinkFromApprovalJump = false;
 		}
+	}
+	function handlePushTargetOpenAndSync(payload = {}) {
+		const targetHostId = String(payload?.hostId || "").trim();
+		const targetAgentId = String(payload?.agentId || "").trim();
+		const isApprovalPush = payload?.type === "approval" || payload?.type === "question";
+		const syncToken = Date.now();
+		if (isApprovalPush && targetAgentId) pendingApprovalPushSync = {
+			agentId: targetAgentId,
+			at: syncToken
+		};
+		if (targetAgentId || targetHostId) {
+			if (!tryOpenDeepLinkTarget({
+				hostId: targetHostId,
+				agentId: targetAgentId,
+				fromApprovalJump: isApprovalPush
+			})) {
+				pendingDeepLinkHostId = targetHostId;
+				pendingDeepLinkTaskId = targetAgentId;
+				pendingDeepLinkFromApprovalJump = isApprovalPush;
+			}
+		}
+		syncEngine.handlePushNotificationSync({
+			forceReconnect: true,
+			onAfterFetch: () => {
+				if (pendingApprovalPushSync.at === syncToken) pendingApprovalPushSync = {
+					agentId: "",
+					at: 0
+				};
+				if (targetAgentId && activeSessionId !== targetAgentId) {
+					tryOpenDeepLinkTarget({
+						hostId: targetHostId,
+						agentId: targetAgentId,
+						fromApprovalJump: isApprovalPush
+					});
+					return;
+				}
+				if (targetAgentId && activeSessionId === targetAgentId) {
+					if (isApprovalPush) {
+						pendingRestoreScrollBySession.delete(targetAgentId);
+						chatNavCtrl.setChatPinnedToBottom(true);
+					}
+					renderActiveChatStage();
+					if (isApprovalPush) chatNavCtrl.scheduleChatPaintAndScrollSync(targetAgentId);
+				}
+			}
+		});
 	}
 	let lastHandledNotifClickId = "";
 	if (typeof navigator !== "undefined" && "serviceWorker" in navigator && navigator.serviceWorker) try {
@@ -36090,20 +36187,7 @@ function initHubController() {
 				const clickId = String(msg.clickId || "").trim();
 				if (clickId && clickId === lastHandledNotifClickId) return;
 				if (clickId) lastHandledNotifClickId = clickId;
-				const { hostId, agentId } = msg.data;
-				if (!tryOpenDeepLinkTarget({
-					hostId,
-					agentId
-				})) {
-					pendingDeepLinkHostId = String(hostId || "").trim();
-					pendingDeepLinkTaskId = String(agentId || "").trim();
-				}
-				syncEngine.handlePushNotificationSync({ onAfterFetch: () => {
-					if (agentId && activeSessionId !== agentId) tryOpenDeepLinkTarget({
-						hostId,
-						agentId
-					});
-				} });
+				handlePushTargetOpenAndSync(msg.data);
 			} else if (msg && msg.type === "PUSH_RECEIVED") syncEngine.handlePushNotificationSync({ coalesceIfInFlight: true });
 			else if (msg && msg.type === "DSH_SW_UPDATED") syncEngine.handleSwUpdated(msg.uiBuild);
 		});
@@ -36315,13 +36399,7 @@ function initHubController() {
 		sendTestPush,
 		__dshHandleNativePushTap: (payload = {}) => {
 			try {
-				const targetAgentId = String(payload?.agentId || "").trim();
-				const isApprovalPush = payload?.type === "approval" || payload?.type === "question";
-				if (targetAgentId) openChat(targetAgentId, { fromApprovalJump: isApprovalPush });
-				else fetchState({
-					silent: true,
-					forceFresh: true
-				});
+				handlePushTargetOpenAndSync(payload);
 				if (window.__dshWalkModeOpen && typeof window.__dshWalkStartReplyForPush === "function") window.__dshWalkStartReplyForPush(payload);
 			} catch {}
 		},

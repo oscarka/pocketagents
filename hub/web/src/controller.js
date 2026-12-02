@@ -164,6 +164,17 @@ export function initHubController() {
   const queryPairCode = isDemoMode ? '' : (urlParams.get('pair') || '').trim();
   let pendingDeepLinkHostId = (urlParams.get('host') || '').trim();
   let pendingDeepLinkTaskId = (urlParams.get('task') || urlParams.get('session') || '').trim();
+  let pendingDeepLinkFromApprovalJump = false;
+  let pendingApprovalPushSync = { agentId: '', at: 0 };
+  function isApprovalPushSyncingForSession(sessionId) {
+    if (!sessionId || !pendingApprovalPushSync.agentId) return false;
+    if (pendingApprovalPushSync.agentId !== String(sessionId)) return false;
+    if (Date.now() - pendingApprovalPushSync.at > 15000) {
+      pendingApprovalPushSync = { agentId: '', at: 0 };
+      return false;
+    }
+    return true;
+  }
   const hasRecoveryParam = urlParams.has('_r');
   if (queryToken || queryPairCode || pendingDeepLinkHostId || pendingDeepLinkTaskId || hasRecoveryParam) {
     if (queryToken) localStorage.setItem('dsh_hub_token', queryToken);
@@ -670,6 +681,7 @@ export function initHubController() {
     getActiveSessionId: () => activeSessionId,
     getLangPref: () => langPref,
     hasLoadedFullState: () => syncEngine.hasLoadedFullState(),
+    isApprovalPushSyncingForSession,
     getGoalCopilotUi: () => goalCopilotUi,
     getTriageCtrl: () => triageCtrl,
     getInstallingAgyCliMap: () => hostMgmtCtrl?.installingAgyCliMap || {},
@@ -1481,7 +1493,7 @@ export function initHubController() {
   // 不能再把所有异常吞掉，否则「密码错了」会被误报成「解锁成功」。
   // preservePreviewUiState 已抽离至 media/file-preview-controller.js
 
-  function tryOpenDeepLinkTarget({ hostId, agentId } = {}) {
+  function tryOpenDeepLinkTarget({ hostId, agentId, fromApprovalJump = false } = {}) {
     const targetTaskId = String(agentId || '').trim();
     const targetHostId = String(hostId || '').trim();
     if (targetHostId && (hubState.hosts || []).some(h => h.hostId === targetHostId)) {
@@ -1493,7 +1505,7 @@ export function initHubController() {
       const found = findSessionGlobal(targetTaskId);
       if (found) {
         if (currentTab !== 'chats') switchTab('chats');
-        openChat(found.session.id);
+        openChat(found.session.id, { fromApprovalJump: Boolean(fromApprovalJump) });
         return true;
       }
       return false;
@@ -1508,10 +1520,63 @@ export function initHubController() {
 
   function flushPendingDeepLink() {
     if (!pendingDeepLinkHostId && !pendingDeepLinkTaskId) return;
-    if (tryOpenDeepLinkTarget({ hostId: pendingDeepLinkHostId, agentId: pendingDeepLinkTaskId })) {
+    if (tryOpenDeepLinkTarget({
+      hostId: pendingDeepLinkHostId,
+      agentId: pendingDeepLinkTaskId,
+      fromApprovalJump: pendingDeepLinkFromApprovalJump,
+    })) {
       pendingDeepLinkHostId = '';
       pendingDeepLinkTaskId = '';
+      pendingDeepLinkFromApprovalJump = false;
     }
+  }
+
+  function handlePushTargetOpenAndSync(payload = {}) {
+    const targetHostId = String(payload?.hostId || '').trim();
+    const targetAgentId = String(payload?.agentId || '').trim();
+    const isApprovalPush = payload?.type === 'approval' || payload?.type === 'question';
+    const syncToken = Date.now();
+    if (isApprovalPush && targetAgentId) {
+      pendingApprovalPushSync = { agentId: targetAgentId, at: syncToken };
+    }
+    if (targetAgentId || targetHostId) {
+      const openedNow = tryOpenDeepLinkTarget({
+        hostId: targetHostId,
+        agentId: targetAgentId,
+        fromApprovalJump: isApprovalPush,
+      });
+      if (!openedNow) {
+        pendingDeepLinkHostId = targetHostId;
+        pendingDeepLinkTaskId = targetAgentId;
+        pendingDeepLinkFromApprovalJump = isApprovalPush;
+      }
+    }
+    syncEngine.handlePushNotificationSync({
+      forceReconnect: true,
+      onAfterFetch: () => {
+        if (pendingApprovalPushSync.at === syncToken) {
+          pendingApprovalPushSync = { agentId: '', at: 0 };
+        }
+        if (targetAgentId && activeSessionId !== targetAgentId) {
+          tryOpenDeepLinkTarget({
+            hostId: targetHostId,
+            agentId: targetAgentId,
+            fromApprovalJump: isApprovalPush,
+          });
+          return;
+        }
+        if (targetAgentId && activeSessionId === targetAgentId) {
+          if (isApprovalPush) {
+            pendingRestoreScrollBySession.delete(targetAgentId);
+            chatNavCtrl.setChatPinnedToBottom(true);
+          }
+          renderActiveChatStage();
+          if (isApprovalPush) {
+            chatNavCtrl.scheduleChatPaintAndScrollSync(targetAgentId);
+          }
+        }
+      },
+    });
   }
 
   let lastHandledNotifClickId = '';
@@ -1523,18 +1588,7 @@ export function initHubController() {
           const clickId = String(msg.clickId || '').trim();
           if (clickId && clickId === lastHandledNotifClickId) return;
           if (clickId) lastHandledNotifClickId = clickId;
-          const { hostId, agentId } = msg.data;
-          if (!tryOpenDeepLinkTarget({ hostId, agentId })) {
-            pendingDeepLinkHostId = String(hostId || '').trim();
-            pendingDeepLinkTaskId = String(agentId || '').trim();
-          }
-          syncEngine.handlePushNotificationSync({
-            onAfterFetch: () => {
-              if (agentId && activeSessionId !== agentId) {
-                tryOpenDeepLinkTarget({ hostId, agentId });
-              }
-            },
-          });
+          handlePushTargetOpenAndSync(msg.data);
         } else if (msg && msg.type === 'PUSH_RECEIVED') {
           syncEngine.handlePushNotificationSync({ coalesceIfInFlight: true });
         } else if (msg && msg.type === 'DSH_SW_UPDATED') {
@@ -1767,13 +1821,7 @@ export function initHubController() {
     sendTestPush,
     __dshHandleNativePushTap: (payload = {}) => {
       try {
-        const targetAgentId = String(payload?.agentId || '').trim();
-        const isApprovalPush = payload?.type === 'approval' || payload?.type === 'question';
-        if (targetAgentId) {
-          openChat(targetAgentId, { fromApprovalJump: isApprovalPush });
-        } else {
-          fetchState({ silent: true, forceFresh: true });
-        }
+        handlePushTargetOpenAndSync(payload);
         if (window.__dshWalkModeOpen && typeof window.__dshWalkStartReplyForPush === 'function') {
           window.__dshWalkStartReplyForPush(payload);
         }

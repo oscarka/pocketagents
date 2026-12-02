@@ -377,7 +377,7 @@ export function createChatReadingAndNavController(deps = {}) {
     let restoreTop = null;
     if (typeof opts.restoreScrollTop === 'number' && opts.restoreScrollTop >= 0) {
       restoreTop = opts.restoreScrollTop;
-    } else if (found.session.status !== 'approval') {
+    } else if (!opts.fromApprovalJump && found.session.status !== 'approval') {
       const savedBm = getReadingBookmark(readingBookmarks, found.session.id);
       if (savedBm && savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) {
         restoreTop = savedBm.scrollTop;

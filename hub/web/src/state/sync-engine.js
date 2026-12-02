@@ -72,11 +72,14 @@ export function createSyncEngine(deps = {}) {
   let sseErrorCount = 0;
   let lastSseConnectAttemptAt = 0;
   let lastSeqMismatchResyncAt = 0;
+  let lastPingSeqResyncAt = 0;
   let seqMismatchResyncTimer = null;
   let lastSseEventAt = 0;
   let lastSseStateAt = 0;
   let sseRotatingUntil = 0;
+  let wasHiddenSinceLastSync = false;
   let watchdogTimer = null;
+  const STALE_SSE_TIMEOUT_MS = 18000;
 
   function setConnectionBanner(disconnected, message = '') {
     const banner = documentRef?.getElementById?.('connectionStatusBanner');
@@ -471,11 +474,12 @@ export function createSyncEngine(deps = {}) {
         consecutiveStateFetchFailures = 0;
         setConnectionBanner(false);
         try {
-          if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastStateFetchAt > 4000) {
+          if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastPingSeqResyncAt > 1500) {
             const pingData = JSON.parse(evt.data);
             const serverSeq = Number(pingData?.stateSeq || 0);
             const localSeq = Number(getHubState()?.stateSeq || 0);
             if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+              lastPingSeqResyncAt = now();
               void fetchState({ silent: true, forceFresh: true });
             }
           }
@@ -562,7 +566,7 @@ export function createSyncEngine(deps = {}) {
     });
   }
 
-  function resumeForegroundSync({ resetTransforms = false } = {}) {
+  function resumeForegroundSync({ resetTransforms = false, fromBackground = false } = {}) {
     clearHomeScreenAppBadge();
     if (resetTransforms && documentRef) {
       const chatEl = documentRef.getElementById('chatFullscreen');
@@ -571,40 +575,49 @@ export function createSyncEngine(deps = {}) {
         chatEl.style.transform = '';
       }
     }
+    const resumedFromHidden = Boolean(fromBackground || wasHiddenSinceLastSync);
+    wasHiddenSinceLastSync = false;
     if (!getToken() || isAuthLockConfirmed()) return;
     const idleMs = now() - lastSseEventAt;
     const needReconnect = !sseConnected || idleMs > 5000;
-    const needFetch = needReconnect || idleMs > 1500;
-    if (needReconnect) {
+    const shouldReconnect = needReconnect || resumedFromHidden;
+    const needFetch = shouldReconnect || idleMs > 1500;
+    if (shouldReconnect) {
       closeSSE();
     }
     if (needFetch) {
       void fetchState({ silent: true, forceFresh: true }).finally(() => {
         if (isBackgroundSyncPaused()) return;
-        if (needReconnect || !sseConnected) {
+        if (shouldReconnect || !sseConnected) {
           connectSSE();
         }
       });
-    } else if (needReconnect) {
+    } else if (shouldReconnect) {
       connectSSE();
     }
   }
 
-  function handlePushNotificationSync({ onAfterFetch = null, coalesceIfInFlight = false } = {}) {
-    const needSse = !sseConnected || now() - lastSseEventAt > 4000;
+  function handlePushNotificationSync({
+    onAfterFetch = null,
+    coalesceIfInFlight = false,
+    forceReconnect = false,
+  } = {}) {
+    wasHiddenSinceLastSync = false;
+    const needSse = Boolean(forceReconnect) || !sseConnected || now() - lastSseEventAt > 4000;
     if (needSse) closeSSE();
     if (coalesceIfInFlight && stateFetchInFlight) {
       inFlightNeedsFollowup = true;
-      if (needSse) {
+      if (needSse || typeof onAfterFetch === 'function') {
         void inFlightStatePromise?.finally(() => {
-          if (!sseConnected) connectSSE();
+          if (typeof onAfterFetch === 'function') onAfterFetch();
+          if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
         });
       }
       return;
     }
     void fetchState({ silent: true, forceFresh: true }).finally(() => {
       if (typeof onAfterFetch === 'function') onAfterFetch();
-      if (needSse || !sseConnected) connectSSE();
+      if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
     });
   }
 
@@ -615,11 +628,15 @@ export function createSyncEngine(deps = {}) {
     if (isBackgroundSyncPaused()) return;
     const sseConnecting = Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15000);
     if (sseConnecting) return;
-    const staleSse = !sseConnected || (lastSseEventAt > 0 && now() - lastSseEventAt > 35000);
+    const staleSse = !sseConnected || (lastSseEventAt > 0 && now() - lastSseEventAt > STALE_SSE_TIMEOUT_MS);
     if (!stateFetchInFlight && staleSse) {
-      void fetchState({ silent: true }).finally(() => {
+      if (sseConnected && lastSseEventAt > 0 && now() - lastSseEventAt > STALE_SSE_TIMEOUT_MS) {
+        closeSSE();
+      }
+      void fetchState({ silent: true, forceFresh: true }).finally(() => {
+        if (isBackgroundSyncPaused()) return;
         const stillConnecting = Boolean(sseSource && sseSource.readyState === 0 && now() - lastSseConnectAttemptAt < 15000);
-        if (!stillConnecting && (!sseConnected || (lastSseEventAt > 0 && now() - lastSseEventAt > 35000)) && !sseReconnectTimer) {
+        if (!stillConnecting && (!sseConnected || (lastSseEventAt > 0 && now() - lastSseEventAt > STALE_SSE_TIMEOUT_MS)) && !sseReconnectTimer) {
           connectSSE();
         }
       });
@@ -644,20 +661,26 @@ export function createSyncEngine(deps = {}) {
         setConnectionBanner(true, '⚠️ 当前手机网络已断开，恢复网络后将自动重连');
       });
       windowRef.addEventListener('pagehide', () => {
+        wasHiddenSinceLastSync = true;
         saveCachedHubStateSnapshot(getHubState(), { force: true });
       });
       windowRef.addEventListener('focus', () => {
         clearHomeScreenAppBadge();
       });
       windowRef.addEventListener('pageshow', evt => {
-        resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted) });
+        const cameFromHidden = wasHiddenSinceLastSync || Boolean(evt && evt.persisted);
+        wasHiddenSinceLastSync = false;
+        resumeForegroundSync({ resetTransforms: Boolean(evt && evt.persisted), fromBackground: cameFromHidden });
       });
     }
     if (documentRef) {
       documentRef.addEventListener('visibilitychange', () => {
         if (documentRef.visibilityState === 'visible') {
-          resumeForegroundSync();
+          const cameFromHidden = wasHiddenSinceLastSync;
+          wasHiddenSinceLastSync = false;
+          resumeForegroundSync({ fromBackground: cameFromHidden });
         } else {
+          wasHiddenSinceLastSync = true;
           saveCachedHubStateSnapshot(getHubState(), { force: true });
           if (
             pendingBackgroundUiReload &&

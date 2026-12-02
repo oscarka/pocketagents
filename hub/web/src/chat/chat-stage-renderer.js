@@ -86,6 +86,7 @@ export function createChatStageRenderer(deps = {}) {
     getActiveSessionId = () => '',
     getLangPref = () => 'zh',
     hasLoadedFullState = () => false,
+    isApprovalPushSyncingForSession = () => false,
     getGoalCopilotUi = () => null,
     getTriageCtrl = () => null,
     getInstallingAgyCliMap = () => ({}),
@@ -700,7 +701,8 @@ export function createChatStageRenderer(deps = {}) {
     const fcReviewed = Boolean(fcMeta.sig && filesCardReviewedSigBySession.get(s.id) === fcMeta.sig);
     const fcCollapsed = !filesExpandedSessionIds.has(s.id);
     const artCollapsed = !artifactsExpandedSessionIds.has(s.id);
-    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+    const syncingApproval = !s.approvalObj && Boolean(isApprovalPushSyncingForSession(s.id));
+    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
     if (chatKey === lastRenderedChatKey) {
       const existingBox = documentRef?.getElementById('chatMessages');
       if (existingBox) hydrateAntigravityPluginCards(found.host, existingBox);
@@ -1178,7 +1180,11 @@ export function createChatStageRenderer(deps = {}) {
             <button style="background:#fee2e2;color:#dc2626;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, 4)"`}>✕ 拒绝</button>
           </div>
         </div>
-      `) : '';
+      `) : (syncingApproval ? `
+        <div class="inline-approval-card" data-syncing-approval="1" style="text-align:center;padding:12px 14px;opacity:0.88;">
+          <div class="inline-approval-title" style="margin:0;">${langPref === 'en' ? '⏳ Syncing latest approval...' : '⏳ 正在同步最新审批…'}</div>
+        </div>
+      ` : '');
 
     const hasAnyAssistantReply = Object.keys(lastRenderedAssistantTexts).length > 0;
     const followups = ['▶ 继续执行下一步', '🔍 查看 git status 与改动', '🧪 运行测试验证'];
