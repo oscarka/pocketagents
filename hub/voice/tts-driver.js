@@ -1,0 +1,538 @@
+import { randomUUID } from 'node:crypto'
+import { MAX_TTS_AUDIO_BYTES, encodePcm16ToWav, resamplePcm16Mono } from './audio-and-pin.js'
+import { buildVolcHeaders, fetchWithTimeout, formatFetchError } from './provider-helpers.js'
+
+export const ttsDriverMethods = {
+  async runTts({
+    text = '',
+    profileId = '',
+    stageOverride = null,
+    voice = '',
+    speed = null,
+    credOverride = null,
+    outputFormat = 'auto',
+    sampleRate = 24000,
+  } = {}) {
+    const t0 = this.now()
+    const cleanText = String(text || '').trim()
+    if (!cleanText) {
+      return { ok: false, error: '合成文本为空', latencyMs: 0 }
+    }
+    const wantPcm16 = String(outputFormat || 'auto').toLowerCase() === 'pcm16'
+    const targetSampleRate = wantPcm16
+      ? Math.max(8000, Math.min(24000, Math.round(Number(sampleRate) || 16000)))
+      : 24000
+    const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { tts: stageOverride } : null)
+    const stageCfg = profile.tts || {}
+    const provider = String(stageCfg.provider || 'native').toLowerCase()
+
+    // Skip pure-punctuation / symbol-only chunks cleanly so cloud TTS (e.g. Volcengine Seed-TTS 3.0)
+    // never returns 502 "no audio" mid-stream and causes awkward gaps or fallbacks.
+    if (!/[\p{L}\p{N}]/u.test(cleanText)) {
+      return {
+        ok: true,
+        skippedEmpty: true,
+        provider,
+        audioBase64: '',
+        mimeType: 'audio/mpeg',
+        byteLength: 0,
+        latencyMs: 0,
+      }
+    }
+
+    if (provider === 'native') {
+      return {
+        ok: true,
+        provider: 'native',
+        model: 'browser-speech-synthesis',
+        useBrowserSpeech: true,
+        text: cleanText,
+        latencyMs: this.now() - t0,
+      }
+    }
+
+    const cred = credOverride || this.vault.resolveCredential({ provider, credId: stageCfg.credId })
+    if (!cred) {
+      return {
+        ok: false,
+        provider,
+        error: `未找到可用的 ${provider} 语音合成密钥，请先在「密钥池 (BYOK)」中添加`,
+        latencyMs: this.now() - t0,
+      }
+    }
+
+    const effectiveSpeed = Number(speed || stageCfg.speed || this.vault.state.prefs.speechRate || 1.0)
+
+    if (provider === 'volcengine_tts' || provider === 'volcengine_voice') {
+      const catalogTtsEntry = Array.isArray(cred.models) ? cred.models.find(m => m && m.kind === 'tts' && m.model) || null : null
+      const resourceId = String(stageCfg.model || catalogTtsEntry?.model || (provider === 'volcengine_voice' ? 'doubao-seed-tts-3.0' : (cred.resourceId || cred.defaultModel || 'seed-tts-2.0'))).trim() || 'seed-tts-2.0'
+      const isSeedTts3 =
+        /3\.0/i.test(resourceId)
+        || (provider === 'volcengine_tts' && /voice\.cn-beijing\.volces\.com|\/text-to-speech/i.test(cred.baseUrl || ''))
+
+      if (isSeedTts3) {
+        if (!cred.apiKey) {
+          return {
+            ok: false,
+            provider,
+            model: resourceId,
+            credId: cred.id,
+            latencyMs: this.now() - t0,
+            error: '火山「语音合成 3.0」仅支持 API Key（X-Api-Key）鉴权，请填新版控制台的 API Key',
+          }
+        }
+        const modelId3 = /^seed-tts-3\.0$/i.test(resourceId) ? 'doubao-seed-tts-3.0' : (resourceId || 'doubao-seed-tts-3.0')
+        const speaker3 = String(voice || stageCfg.voice || catalogTtsEntry?.voice || cred.defaultVoice || 'multi_female_tuanzi_v3_uranus_bigtts').trim() || 'multi_female_tuanzi_v3_uranus_bigtts'
+        const rawBase3 = String(cred.baseUrl || '').trim().replace(/\/+$/, '')
+        let url3 = ''
+        if (rawBase3 && /\/streaming$/i.test(rawBase3)) {
+          url3 = rawBase3.replace(/\{voice_id\}/gi, encodeURIComponent(speaker3))
+        } else if (rawBase3 && /\/text-to-speech$/i.test(rawBase3)) {
+          url3 = `${rawBase3}/${encodeURIComponent(speaker3)}/streaming`
+        } else if (rawBase3 && !/openspeech\.bytedance\.com/i.test(rawBase3)) {
+          url3 = `${rawBase3}/api/v3/text-to-speech/${encodeURIComponent(speaker3)}/streaming`
+        } else {
+          url3 = `https://voice.cn-beijing.volces.com/api/v3/text-to-speech/${encodeURIComponent(speaker3)}/streaming`
+        }
+        const volc3Rate = wantPcm16
+          ? (targetSampleRate <= 8000 ? 8000 : targetSampleRate <= 16000 ? 16000 : 24000)
+          : 24000
+        const reqBody3 = {
+          text: cleanText,
+          model_id: modelId3,
+          enable_subtitle: false,
+          output_format: {
+            format: wantPcm16 ? 'pcm' : 'mp3',
+            sample_rate: volc3Rate,
+          },
+          ...(effectiveSpeed !== 1.0 ? { voice_settings: { speed: effectiveSpeed } } : {}),
+        }
+        let lastSeedTts3Err = null
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) {
+            await new Promise(resolve => setTimeout(resolve, 350))
+          }
+          let resp3
+          try {
+            resp3 = await fetchWithTimeout(this.fetch, url3, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Api-Key': cred.apiKey,
+                'X-Request-Id': randomUUID(),
+              },
+              body: JSON.stringify(reqBody3),
+            })
+          } catch (err) {
+            lastSeedTts3Err = {
+              ok: false,
+              provider,
+              model: modelId3,
+              voice: speaker3,
+              credId: cred.id,
+              latencyMs: this.now() - t0,
+              error: this._explainVoiceError(formatFetchError(err), 'volcengine_tts_v3'),
+            }
+            continue
+          }
+          const latencyMs = this.now() - t0
+          const contentType = String(resp3.headers?.get?.('content-type') || '').toLowerCase()
+          if (!resp3.ok) {
+            const errText = await resp3.text().catch(() => '')
+            let cleanErr = ''
+            try {
+              const parsed = JSON.parse(errText)
+              const pMsg = parsed?.error?.message || parsed?.header?.message || parsed?.message || ''
+              const pCode = parsed?.error?.code || parsed?.header?.code || parsed?.code || ''
+              if (pMsg) cleanErr = pCode ? `${pMsg} (${pCode})` : String(pMsg)
+            } catch {
+              // non-json error body
+            }
+            const rawErr = cleanErr || errText.slice(0, 180) || `Volcengine Seed-TTS 3.0 HTTP ${resp3.status}`
+            lastSeedTts3Err = {
+              ok: false,
+              provider,
+              model: modelId3,
+              voice: speaker3,
+              credId: cred.id,
+              latencyMs,
+              error: this._explainVoiceError(rawErr, 'volcengine_tts_v3'),
+            }
+            // Retry once on transient rate limit / upstream 5xx errors
+            if (attempt === 0 && (resp3.status === 429 || resp3.status >= 500)) {
+              continue
+            }
+            return lastSeedTts3Err
+          }
+          if (contentType.startsWith('audio/')) {
+            const rawAudioBuf = Buffer.from(await resp3.arrayBuffer())
+            if (rawAudioBuf.length > 0) {
+              const audioBuf = wantPcm16
+                ? resamplePcm16Mono(rawAudioBuf, volc3Rate, targetSampleRate)
+                : rawAudioBuf
+              return {
+                ok: true,
+                provider,
+                model: modelId3,
+                voice: speaker3,
+                credId: cred.id,
+                mimeType: wantPcm16
+                  ? `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`
+                  : (contentType.split(';')[0] || 'audio/mpeg'),
+                ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: audioBuf } : {}),
+                audioBase64: audioBuf.toString('base64'),
+                byteLength: audioBuf.length,
+                latencyMs,
+              }
+            }
+            lastSeedTts3Err = {
+              ok: false,
+              provider,
+              model: modelId3,
+              voice: speaker3,
+              credId: cred.id,
+              latencyMs,
+              error: '火山语音合成 3.0 返回空音频流',
+            }
+            continue
+          }
+          const rawBody3 = await resp3.text()
+          const audioParts3 = []
+          let apiError3 = ''
+          for (const line of rawBody3.split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed) continue
+            try {
+              const obj = JSON.parse(trimmed)
+              if (obj.event === 'error') {
+                const eMsg = obj?.error?.message || obj?.message || 'Seed-TTS 3.0 error'
+                const eCode = obj?.error?.code || obj?.code || ''
+                apiError3 = eCode ? `${eMsg} (${eCode})` : String(eMsg)
+              }
+              if (obj.event === 'audio' && typeof obj.audio === 'string' && obj.audio.length > 0) {
+                audioParts3.push(Buffer.from(obj.audio, 'base64'))
+              } else if (typeof obj.data === 'string' && obj.data.length > 0) {
+                audioParts3.push(Buffer.from(obj.data, 'base64'))
+              }
+            } catch {
+              // ignore non-json fragment
+            }
+          }
+          if (audioParts3.length === 0) {
+            const rawErr = apiError3 || '火山语音合成 3.0 未返回音频数据'
+            lastSeedTts3Err = {
+              ok: false,
+              provider,
+              model: modelId3,
+              voice: speaker3,
+              credId: cred.id,
+              latencyMs,
+              error: apiError3
+                ? this._explainVoiceError(rawErr, 'volcengine_tts_v3')
+                : '火山语音合成 3.0 未返回音频数据（请检查音色 ID 与账号开通状态）',
+            }
+            continue
+          }
+          const rawMerged3 = Buffer.concat(audioParts3)
+          const merged3 = wantPcm16
+            ? resamplePcm16Mono(rawMerged3, volc3Rate, targetSampleRate)
+            : rawMerged3
+          return {
+            ok: true,
+            provider,
+            model: modelId3,
+            voice: speaker3,
+            credId: cred.id,
+            mimeType: wantPcm16
+              ? `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`
+              : 'audio/mpeg',
+            ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: merged3 } : {}),
+            audioBase64: merged3.toString('base64'),
+            byteLength: merged3.length,
+            latencyMs,
+          }
+        }
+        return lastSeedTts3Err || {
+          ok: false,
+          provider,
+          model: modelId3,
+          voice: speaker3,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: '火山语音合成 3.0 暂时不可用',
+        }
+      }
+
+      const rawTts2Base = String(cred.baseUrl || '').trim()
+      const url = (rawTts2Base && !/\/auc\/|\/sauc\/|text-to-speech/i.test(rawTts2Base))
+        ? rawTts2Base
+        : 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'
+      const speaker = voice || stageCfg.voice || catalogTtsEntry?.voice || cred.defaultVoice || 'zh_female_vv_uranus_bigtts'
+      const headers = buildVolcHeaders(cred, resourceId, 'volcengine_tts')
+      const speechRate = Math.max(-50, Math.min(100, Math.round((effectiveSpeed - 1) * 50)))
+      const volcRate = wantPcm16 ? (targetSampleRate <= 8000 ? 8000 : targetSampleRate <= 16000 ? 16000 : 24000) : 24000
+      const reqBody = {
+        user: { uid: 'pocketagents-walk' },
+        req_params: {
+          text: cleanText,
+          speaker,
+          audio_params: {
+            format: wantPcm16 ? 'pcm' : 'mp3',
+            sample_rate: volcRate,
+            ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
+          },
+        },
+      }
+      const resp = await fetchWithTimeout(this.fetch, url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(reqBody),
+      })
+      const latencyMs = this.now() - t0
+      const contentType = String(resp.headers?.get?.('content-type') || '').toLowerCase()
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '')
+        let cleanErr = ''
+        try {
+          const parsed = JSON.parse(errText)
+          const pMsg = parsed?.header?.message || parsed?.message || parsed?.error || ''
+          const pCode = parsed?.header?.code || parsed?.code || ''
+          if (pMsg) cleanErr = pCode ? `${pMsg} (${pCode})` : String(pMsg)
+        } catch {
+          // non-json error body
+        }
+        const rawErr = cleanErr || errText.slice(0, 180) || `Volcengine TTS HTTP ${resp.status}`
+        return {
+          ok: false,
+          provider,
+          model: resourceId,
+          voice: speaker,
+          credId: cred.id,
+          latencyMs,
+          error: this._explainVoiceError(rawErr, provider),
+        }
+      }
+      if (contentType.startsWith('audio/')) {
+        const rawBuf = Buffer.from(await resp.arrayBuffer())
+        const audioBuf = wantPcm16 ? resamplePcm16Mono(rawBuf, volcRate, targetSampleRate) : rawBuf
+        return {
+          ok: true,
+          provider,
+          model: resourceId,
+          voice: speaker,
+          credId: cred.id,
+          mimeType: wantPcm16
+            ? `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`
+            : contentType.split(';')[0] || 'audio/mpeg',
+          ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: audioBuf } : {}),
+          audioBase64: audioBuf.toString('base64'),
+          byteLength: audioBuf.length,
+          latencyMs,
+        }
+      }
+      const rawBody = await resp.text()
+      const audioParts = []
+      let apiError = ''
+      for (const line of rawBody.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const obj = JSON.parse(trimmed)
+          if (obj.code && obj.code !== 0 && obj.code !== 20000000) {
+            apiError = obj.message || `Volcengine TTS code ${obj.code}`
+          }
+          if (typeof obj.data === 'string' && obj.data.length > 0) {
+            audioParts.push(Buffer.from(obj.data, 'base64'))
+          }
+        } catch {
+          // ignore non-json fragment
+        }
+      }
+      if (audioParts.length === 0) {
+        const rawErr = apiError || '火山 TTS 未返回音频数据'
+        return {
+          ok: false,
+          provider,
+          model: resourceId,
+          voice: speaker,
+          credId: cred.id,
+          latencyMs,
+          error: apiError
+            ? this._explainVoiceError(rawErr, provider)
+            : '火山 TTS 未返回音频数据（请检查该账号是否已开通 Seed-TTS 2.0 权限，或播报先改用手机自带免费）',
+        }
+      }
+      const rawMerged = Buffer.concat(audioParts)
+      const merged = wantPcm16 ? resamplePcm16Mono(rawMerged, volcRate, targetSampleRate) : rawMerged
+      return {
+        ok: true,
+        provider,
+        model: resourceId,
+        voice: speaker,
+        credId: cred.id,
+        mimeType: wantPcm16
+          ? `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`
+          : 'audio/mpeg',
+        ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: merged } : {}),
+        audioBase64: merged.toString('base64'),
+        byteLength: merged.length,
+        latencyMs,
+      }
+    }
+
+    if (provider === 'gemini') {
+      const model = stageCfg.model || cred.defaultModel || 'gemini-2.5-flash-preview-tts'
+      const voiceName = voice || stageCfg.voice || cred.defaultVoice || 'Kore'
+      const base = cred.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
+      const url = `${base}/models/${encodeURIComponent(model)}:generateContent`
+      const payload = {
+        contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+        },
+      }
+      const resp = await fetchWithTimeout(this.fetch, url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cred.apiKey,
+        },
+        body: JSON.stringify(payload),
+      })
+      const latencyMs = this.now() - t0
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: voiceName,
+          credId: cred.id,
+          latencyMs,
+          error: data?.error?.message || `Gemini TTS HTTP ${resp.status}`,
+        }
+      }
+      const parts = data?.candidates?.[0]?.content?.parts || []
+      const audioPart = parts.find(p => p?.inlineData?.data)
+      if (!audioPart) {
+        return { ok: false, provider, model, voice: voiceName, credId: cred.id, latencyMs, error: 'Gemini TTS 未返回音频数据' }
+      }
+      const rawMime = String(audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000')
+      const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64')
+      const isPcm = /pcm|l16/i.test(rawMime)
+      const rateMatch = /rate=(\d+)/i.exec(rawMime)
+      const sourceRate = rateMatch ? Number(rateMatch[1]) : 24000
+      if (wantPcm16 && isPcm) {
+        const resampled = resamplePcm16Mono(rawBuf, sourceRate, targetSampleRate)
+        return {
+          ok: true,
+          provider,
+          model,
+          voice: voiceName,
+          credId: cred.id,
+          mimeType: `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`,
+          sampleRate: targetSampleRate,
+          pcmBuffer: resampled,
+          audioBase64: resampled.toString('base64'),
+          byteLength: resampled.length,
+          latencyMs,
+        }
+      }
+      const finalBuf = isPcm ? encodePcm16ToWav(rawBuf, sourceRate, 1) : rawBuf
+      const finalMime = isPcm ? 'audio/wav' : rawMime.split(';')[0]
+      return {
+        ok: true,
+        provider,
+        model,
+        voice: voiceName,
+        credId: cred.id,
+        mimeType: finalMime,
+        audioBase64: finalBuf.toString('base64'),
+        byteLength: finalBuf.length,
+        latencyMs,
+      }
+    }
+
+    if (provider === 'openai_compat') {
+      const model = stageCfg.model || cred.defaultModel || 'gpt-4o-mini-tts'
+      const chosenVoice = voice || stageCfg.voice || cred.defaultVoice || 'alloy'
+      const base = cred.baseUrl || 'https://api.openai.com/v1'
+      const url = `${base}/audio/speech`
+      const resp = await fetchWithTimeout(this.fetch, url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cred.apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          input: cleanText,
+          voice: chosenVoice,
+          response_format: wantPcm16 ? 'pcm' : 'mp3',
+          speed: effectiveSpeed,
+        }),
+      })
+      const latencyMs = this.now() - t0
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}))
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs,
+          error: errData?.error?.message || `OpenAI-compat TTS HTTP ${resp.status}`,
+        }
+      }
+      const ct = String(resp.headers?.get?.('content-type') || '').toLowerCase()
+      if (ct && !ct.startsWith('audio/') && !ct.startsWith('application/octet-stream')) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs,
+          error: `OpenAI-compat TTS 返回非音频类型 (${ct.split(';')[0]})`,
+        }
+      }
+      const rawBuf = Buffer.from(await resp.arrayBuffer())
+      if (rawBuf.length > MAX_TTS_AUDIO_BYTES) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs,
+          error: 'TTS 音频响应体积超限',
+        }
+      }
+      const buf = wantPcm16 ? resamplePcm16Mono(rawBuf, 24000, targetSampleRate) : rawBuf
+      return {
+        ok: true,
+        provider,
+        model,
+        voice: chosenVoice,
+        credId: cred.id,
+        mimeType: wantPcm16
+          ? `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`
+          : ct.startsWith('audio/')
+            ? ct.split(';')[0]
+            : 'audio/mpeg',
+        ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: buf } : {}),
+        audioBase64: buf.toString('base64'),
+        byteLength: buf.length,
+        latencyMs,
+      }
+    }
+
+    return { ok: false, provider, error: `不支持的 TTS 服务商：${provider}`, latencyMs: this.now() - t0 }
+  },
+}
