@@ -1,0 +1,713 @@
+import { randomBytes } from 'node:crypto'
+import { isLowConfidencePinDrop } from '../shared/session-policy.js'
+import {
+  ACTIVE_HEARTBEAT_WINDOW_MS,
+  APPROVAL_SETTLED_COOL_MS,
+  INLINE_TEXT_PREVIEW_MAX_CHARS,
+  ONLINE_TTL_MS,
+} from './constants.js'
+
+export const sessionSyncMethods = {
+  isOnline(host, now = this.now()) {
+    if (!host?.lastSeen) return false
+    return now - host.lastSeen <= ONLINE_TTL_MS
+  },
+
+  getHostLivenessSig(host, now = this.now()) {
+    const online = this.isOnline(host, now)
+    const activelyConnected = Boolean(host?.lastSeen && now - host.lastSeen <= ACTIVE_HEARTBEAT_WINDOW_MS)
+    return `${online ? 1 : 0}:${activelyConnected ? 1 : 0}`
+  },
+
+  checkHostLivenessTransitions(now = this.now()) {
+    let changed = false
+    for (const host of this.hosts.values()) {
+      const nextSig = this.getHostLivenessSig(host, now)
+      const prevSig = this.lastHostLivenessSig.get(host.hostId)
+      if (prevSig !== undefined && prevSig !== nextSig) {
+        changed = true
+      }
+      this.lastHostLivenessSig.set(host.hostId, nextSig)
+    }
+    if (changed) {
+      this.emitStateChange('host_liveness')
+    }
+    return changed
+  },
+
+  getHostsSummary() {
+    const now = this.now()
+    const list = []
+    for (const host of this.hosts.values()) {
+      const online = this.isOnline(host, now)
+      const activelyConnected = Boolean(host.lastSeen && now - host.lastSeen <= ACTIVE_HEARTBEAT_WINDOW_MS)
+      const bridge = host.bridgeState ?? {}
+      const rawBridgeTasks = Array.isArray(bridge.tasks) ? bridge.tasks : []
+      const phantomWbCount = rawBridgeTasks.filter(t =>
+        /^workbuddy:\d+$/.test(String(t?.id || '').trim()) &&
+        (!Array.isArray(t?.transcript) || t.transcript.length === 0) &&
+        !(Number(t?.messageCount) > 0) &&
+        t?.status !== 'running' &&
+        t?.status !== 'approval' &&
+        !t?.pendingApproval,
+      ).length
+      const dsh = host.dshStats ?? {}
+      const trust = host.trust ?? { status: 'unpinned', pinnedPublicKey: '', pinnedFingerprint: '' }
+      list.push({
+        hostId: host.hostId,
+        hostName: host.hostName || host.hostId,
+        platform: host.platform || '',
+        arch: host.arch || '',
+        online,
+        activelyConnected,
+        lastSeen: host.lastSeen,
+        isFeishuActive: this.activeHostId === host.hostId,
+        feishuConnected: Boolean(bridge.feishuConnected),
+        feishuStandby: Boolean(bridge.feishuStandby),
+        remoteActive: Boolean(bridge.remoteActive),
+        runningCount: Number(bridge.runningCount) || 0,
+        taskCount: Math.max(0, (Number(bridge.taskCount) || rawBridgeTasks.length) - phantomWbCount),
+        sessionCount: Number(dsh.sessionCount) || 0,
+        totalBytes: Number(dsh.totalBytes) || 0,
+        fileCount: Number(dsh.fileCount) || 0,
+        trustStatus: trust.status || 'unpinned',
+        fingerprint: trust.pinnedFingerprint || host.identity?.fingerprint || '',
+        hasDedicatedToken: Boolean(host.hostToken),
+        hostTokenPreview: host.hostTokenPreview || '',
+        hostTokenCreatedAt: host.hostTokenCreatedAt || 0,
+        systemTelemetry: bridge.systemTelemetry || null,
+      })
+    }
+    return list
+  },
+
+  getUsageStats() {
+    const summaries = this.getHostsSummary()
+    return {
+      totalHosts: summaries.length,
+      onlineHosts: summaries.filter(h => h.online).length,
+      totalRunningTasks: summaries.reduce((acc, h) => acc + h.runningCount, 0),
+      totalTasks: summaries.reduce((acc, h) => acc + h.taskCount, 0),
+      totalSessionsOnDisk: summaries.reduce((acc, h) => acc + h.sessionCount, 0),
+      totalStorageBytes: summaries.reduce((acc, h) => acc + h.totalBytes, 0),
+      snapshotsCount: this.snapshots.size,
+      sharesCount: this.shares.size,
+      pushSubscriptionsCount: this.pushSubscriptions.size,
+      totalCommandsExecuted: this.totalCommandsExecuted,
+    }
+  },
+
+  reconcileBridgeStateApprovals(hostId, bridgeState, now = this.now()) {
+    if (!bridgeState || typeof bridgeState !== 'object') {
+      return { tasks: [], approvals: [], workspaces: [] }
+    }
+    const prefix = `${hostId}:`
+    for (const [k, entry] of this.approvalLedger.entries()) {
+      if (!k.startsWith(prefix)) continue
+      if (entry.status === 'settling' && now > entry.expiresAt) {
+        entry.status = 'failed'
+        entry.failedAt = now
+        entry.error = '等待电脑端执行审批超时（45s），请重试'
+        entry.expiresAt = now + 60_000
+      } else if ((entry.status === 'settled' || entry.status === 'failed') && now > entry.expiresAt) {
+        this.approvalLedger.delete(k)
+      }
+    }
+
+    const decorateApproval = app => {
+      if (!app || !app.code) return app
+      const code = String(app.code).trim().toUpperCase()
+      const entry = this.approvalLedger.get(`${hostId}:${code}`)
+      if (!entry) return app
+      if (entry.status === 'settled') return null
+      if (entry.status === 'settling') {
+        return {
+          ...app,
+          settling: true,
+          settlingDecision: entry.decision,
+          settlingOptionIndex: entry.optionIndex,
+          settlingAt: entry.requestedAt,
+          actionId: entry.actionId,
+          lastError: '',
+        }
+      }
+      if (entry.status === 'failed') {
+        return {
+          ...app,
+          settling: false,
+          lastError: entry.error || '电脑端执行审批失败',
+          failedAt: entry.failedAt,
+          actionId: entry.actionId,
+        }
+      }
+      return app
+    }
+
+    const approvals = Array.isArray(bridgeState.approvals)
+      ? bridgeState.approvals.map(decorateApproval).filter(Boolean)
+      : []
+
+    const rawTasks = Array.isArray(bridgeState.tasks)
+      ? bridgeState.tasks.filter(t => {
+        if (t?.isSubagent || t?.origin === 'subagent' || t?.parentConversationId) {
+          return false
+        }
+        if (
+          (String(t?.harness || '') === 'antigravity-ide' ||
+            String(t?.harnessId || '') === 'antigravity' ||
+            String(t?.id || '').startsWith('antigravity:')) &&
+          Array.isArray(t?.transcript) &&
+          t.transcript.length > 0 &&
+          !t.transcript.some(m => m?.role === 'user')
+        ) {
+          return false
+        }
+        if (
+          /^workbuddy:\d+$/.test(String(t?.id || '').trim()) &&
+          (!Array.isArray(t?.transcript) || t.transcript.length === 0) &&
+          !(Number(t?.messageCount) > 0) &&
+          t?.status !== 'running' &&
+          t?.status !== 'approval' &&
+          !t?.pendingApproval
+        ) {
+          return false
+        }
+        return true
+      })
+      : []
+
+    const tasks = rawTasks.map((t, taskIdx) => {
+      let nextTask = t
+      const isDshTask =
+        nextTask?.harness === 'dsh' ||
+        (!nextTask?.harness && String(nextTask?.id || '').startsWith('session-'))
+      if (isDshTask && nextTask?.controlMode === 'observe-only') {
+        nextTask = {
+          ...nextTask,
+          controlMode: 'idle-resumable',
+          capabilities: {
+            ...(nextTask.capabilities || {}),
+            canCreateSession: true,
+            canPrompt: true,
+          },
+        }
+      }
+      if (nextTask?.pendingApproval?.code) {
+        const decorated = decorateApproval(nextTask.pendingApproval)
+        if (!decorated) {
+          nextTask = {
+            ...nextTask,
+            pendingApproval: null,
+            status: nextTask.status === 'approval' ? 'running' : nextTask.status,
+            turnState: nextTask.turnState === 'approval' ? 'running' : nextTask.turnState,
+          }
+        } else if (decorated !== nextTask.pendingApproval) {
+          nextTask = { ...nextTask, pendingApproval: decorated }
+        }
+      }
+      return nextTask
+    })
+
+    return {
+      ...bridgeState,
+      ...(typeof bridgeState.taskCount === 'number' ? { taskCount: tasks.length } : {}),
+      tasks,
+      approvals,
+    }
+  },
+
+  markSessionRead({ sessionId = '', sig = '', at = 0 } = {}) {
+    const cleanId = String(sessionId ?? '').trim()
+    if (!cleanId) return { ok: false, error: 'sessionId is required' }
+    const now = this.now()
+    const prev = this.sessionReadState.get(cleanId)
+    const rawSig = String(sig || '').trim()
+    // Never let a non-conclusion read receipt (e.g. peeking at a `running:` or `approval:` session)
+    // wipe out an unread conclusion that just arrived!
+    if (prev?.unread && /^(?:running|approval):/.test(rawSig)) {
+      return { ok: true, sessionId: cleanId, readState: { ...prev }, preservedUnread: true }
+    }
+    const nextAt = Math.max(Number(at) || 0, Number(prev?.at) || 0, now)
+    const nextSig = rawSig || String(prev?.sig || '')
+    this.sessionReadState.set(cleanId, { unread: false, sig: nextSig, at: nextAt })
+    while (this.sessionReadState.size > 500) {
+      const oldestKey = this.sessionReadState.keys().next().value
+      this.sessionReadState.delete(oldestKey)
+    }
+    void this.persist()
+    return { ok: true, sessionId: cleanId, readState: { unread: false, sig: nextSig, at: nextAt } }
+  },
+
+  setSessionPinned({
+    sessionId = '',
+    hostId = '',
+    pinned = true,
+    at = 0,
+    source = 'client',
+    dispatchToHost = true,
+  } = {}) {
+    const cleanId = String(sessionId ?? '').trim()
+    if (!cleanId) return { ok: false, error: 'sessionId is required' }
+    const now = this.now()
+    const isPinned = Boolean(pinned)
+    const nextAt = Math.max(Number(at) || 0, now)
+    const pinEntry = { pinned: isPinned, at: nextAt, source: String(source || 'client') }
+    this.sessionPinState.set(cleanId, pinEntry)
+    while (this.sessionPinState.size > 600) {
+      const oldestKey = this.sessionPinState.keys().next().value
+      this.sessionPinState.delete(oldestKey)
+    }
+
+    let resolvedHostId = String(hostId ?? '').trim()
+    for (const [hid, record] of this.hosts.entries()) {
+      const tasks = record?.bridgeState?.tasks
+      if (Array.isArray(tasks)) {
+        const matched = tasks.find(t => t && t.id === cleanId)
+        if (matched) {
+          matched.pinned = isPinned
+          if (!resolvedHostId) resolvedHostId = hid
+        }
+      }
+    }
+
+    if (dispatchToHost && resolvedHostId && this.hosts.has(resolvedHostId)) {
+      this.queueCommand(resolvedHostId, {
+        type: 'pin_session',
+        agentId: cleanId,
+        pinned: isPinned,
+      })
+    } else {
+      void this.persist()
+      this.emitStateChange('session_pinned')
+    }
+    return { ok: true, sessionId: cleanId, hostId: resolvedHostId, pinState: pinEntry }
+  },
+
+  handleHeartbeat(payload = {}) {
+    const hostId = String(payload.hostId ?? '').trim()
+    if (!hostId) throw new Error('hostId is required')
+    const hostName = String(payload.hostName || hostId).trim()
+    const now = this.now()
+
+    let record = this.hosts.get(hostId)
+    if (record?.trust?.status === 'revoked') {
+      return {
+        ok: false,
+        code: 'DEVICE_REVOKED',
+        error: `设备 ${hostId} 已被吊销访问权限`,
+      }
+    }
+    if (record?.trust?.status === 'pending_approval') {
+      record.lastSeen = now
+      return {
+        ok: true,
+        pendingApproval: true,
+        hostId,
+        activeHostId: this.activeHostId,
+        isActive: false,
+        commands: [],
+        serverTime: now,
+        message: '该电脑正在等待手机管理员审批放行',
+      }
+    }
+
+    const incomingIdentity = payload.identity && typeof payload.identity === 'object' ? payload.identity : null
+    if (record?.trust?.status === 'pinned' && record.trust.pinnedPublicKey) {
+      if (incomingIdentity?.publicKey && record.trust.pinnedPublicKey !== incomingIdentity.publicKey) {
+        return {
+          ok: false,
+          code: 'PEER_IDENTITY_MISMATCH',
+          error: `设备 ${hostId} 公钥指纹异常变更，已拒绝同步（防伪造保护）`,
+        }
+      }
+      if (!incomingIdentity?.publicKey && (this.deviceApprovalEnabled || payload._strictIdentityCheck)) {
+        return {
+          ok: false,
+          code: 'PEER_IDENTITY_MISMATCH',
+          error: `设备 ${hostId} 缺少已钉扎的设备公钥身份，已拒绝同步`,
+        }
+      }
+    }
+
+    const incomingSync = payload.syncMeta && typeof payload.syncMeta === 'object' ? payload.syncMeta : null
+    let isStaleSnapshot = false
+    if (incomingSync && record?.syncMeta) {
+      const prevSync = record.syncMeta
+      if (incomingSync.bootId && prevSync.bootId && incomingSync.bootId === prevSync.bootId) {
+        if (Number(incomingSync.seq) > 0 && Number(prevSync.seq) > 0 && Number(incomingSync.seq) < Number(prevSync.seq)) {
+          isStaleSnapshot = true
+        }
+      } else if (incomingSync.bootId && prevSync.bootId && incomingSync.bootId !== prevSync.bootId) {
+        if (
+          Number(incomingSync.bootEpochMs) > 0 &&
+          Number(prevSync.bootEpochMs) > 0 &&
+          Number(incomingSync.bootEpochMs) < Number(prevSync.bootEpochMs)
+        ) {
+          isStaleSnapshot = true
+        }
+      }
+    }
+
+    if (!record) {
+      const trust = incomingIdentity?.publicKey
+        ? {
+          status: 'pinned',
+          pinnedPublicKey: incomingIdentity.publicKey,
+          pinnedFingerprint: incomingIdentity.fingerprint || '',
+          pinnedAt: now,
+        }
+        : { status: 'unpinned', pinnedPublicKey: '', pinnedFingerprint: '' }
+      record = {
+        hostId,
+        hostName,
+        platform: payload.platform || '',
+        arch: payload.arch || '',
+        identity: incomingIdentity,
+        syncMeta: incomingSync
+          ? {
+            bootId: String(incomingSync.bootId || ''),
+            bootEpochMs: Number(incomingSync.bootEpochMs) || now,
+            seq: Number(incomingSync.seq) || 0,
+            capturedAt: Number(incomingSync.capturedAt) || now,
+          }
+          : null,
+        trust,
+        lastSeen: now,
+        ...(payload.presentedHostToken && this.verifySignedHostToken(hostId, payload.presentedHostToken)
+          ? {
+            hostToken: payload.presentedHostToken,
+            hostTokenCreatedAt: now,
+            hostTokenPreview: `${payload.presentedHostToken.slice(0, 8)}...${payload.presentedHostToken.slice(-4)}`,
+          }
+          : {}),
+        dshStats: payload.dshStats ?? {},
+        bridgeState: payload.bridgeState ?? { tasks: [], approvals: [], workspaces: [] },
+        commands: [],
+        recentResults: [],
+      }
+      this.hosts.set(hostId, record)
+    } else {
+      record.hostName = hostName
+      record.platform = payload.platform || record.platform
+      record.arch = payload.arch || record.arch
+      record.lastSeen = now
+      if (incomingIdentity) {
+        record.identity = incomingIdentity
+        if (!record.trust || record.trust.status === 'unpinned') {
+          record.trust = {
+            status: 'pinned',
+            pinnedPublicKey: incomingIdentity.publicKey || '',
+            pinnedFingerprint: incomingIdentity.fingerprint || '',
+            pinnedAt: now,
+          }
+        }
+      }
+      if (!isStaleSnapshot) {
+        if (incomingSync) {
+          record.syncMeta = {
+            bootId: String(incomingSync.bootId || ''),
+            bootEpochMs: Number(incomingSync.bootEpochMs) || now,
+            seq: Number(incomingSync.seq) || 0,
+            capturedAt: Number(incomingSync.capturedAt) || now,
+          }
+        }
+        if (payload.dshStats) record.dshStats = payload.dshStats
+        if (payload.bridgeState) {
+          record.bridgeState = payload.bridgeState
+          if (payload.bridgeStateSig) {
+            record._lastBridgeStateSig = String(payload.bridgeStateSig)
+          }
+        } else if (payload.liteHeartbeat && record.bridgeState && payload.systemTelemetry) {
+          record.bridgeState.systemTelemetry = payload.systemTelemetry
+        }
+      }
+    }
+
+    const existingTasksCount = Array.isArray(record?.bridgeState?.tasks) ? record.bridgeState.tasks.length : 0
+    const expectedTasksCount = Number(payload.expectedTaskCount) || 0
+    const needFullSync = Boolean(
+      payload.liteHeartbeat
+      && (
+        !record?._lastBridgeStateSig
+        || (payload.bridgeStateSig && record._lastBridgeStateSig !== String(payload.bridgeStateSig))
+        || (expectedTasksCount > 0 && existingTasksCount === 0)
+      ),
+    )
+
+    if (!this.activeHostId) {
+      this.activeHostId = hostId
+    } else {
+      const currentActive = this.hosts.get(this.activeHostId)
+      if (!currentActive || currentActive.trust?.status === 'revoked') {
+        this.activeHostId = hostId
+      }
+    }
+
+    const ackedIdSet = new Set()
+    if (Array.isArray(payload.ackedCommandIds)) {
+      for (const aid of payload.ackedCommandIds) {
+        const cleanAck = String(aid || '').trim()
+        if (cleanAck) ackedIdSet.add(cleanAck)
+      }
+    }
+    if (Array.isArray(payload.commandResults) && payload.commandResults.length > 0) {
+      for (const res of payload.commandResults) {
+        if (res?.id) ackedIdSet.add(String(res.id).trim())
+        const alreadyRecorded = Boolean(res?.id && this.commandResultsById.has(res.id))
+        if (!alreadyRecorded) {
+          this.totalCommandsExecuted += 1
+        }
+        this.onCommandResult(hostId, res)
+        const lightResForById =
+          res && (res.dataBase64 || (typeof res.content === 'string' && res.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS))
+            ? (({ dataBase64, content, ...rest }) => ({ ...rest, hasBlob: true }))(res)
+            : res
+        const lightResForState =
+          lightResForById && Array.isArray(lightResForById.transcript)
+            ? (({ transcript, ...rest }) => ({ ...rest, transcriptCount: transcript.length }))(lightResForById)
+            : lightResForById
+        const existingIdx = res?.id
+          ? record.recentResults.findIndex(item => item && item.id === res.id)
+          : -1
+        if (existingIdx >= 0) {
+          record.recentResults[existingIdx] = lightResForState
+        } else {
+          record.recentResults.push(lightResForState)
+        }
+        if (res?.id) {
+          this.commandResultsById.set(res.id, { hostId, ...lightResForById })
+          if (this.commandResultsById.size > 300) {
+            const oldest = this.commandResultsById.keys().next().value
+            this.commandResultsById.delete(oldest)
+          }
+        }
+      }
+      if (record.recentResults.length > 25) {
+        record.recentResults.splice(0, record.recentResults.length - 25)
+      }
+    }
+    let ackedAnyCommand = false
+    if (ackedIdSet.size > 0 && Array.isArray(record.commands) && record.commands.length > 0) {
+      const beforeLen = record.commands.length
+      record.commands = record.commands.filter(c => !(c?.id && ackedIdSet.has(c.id)))
+      ackedAnyCommand = record.commands.length !== beforeLen
+    }
+
+    let urgentStateTransition = false
+    if ((payload.bridgeState || Array.isArray(payload.liveApprovalCodes)) && !isStaleSnapshot) {
+      const rawCodes = payload.bridgeState
+        ? (Array.isArray(payload.bridgeState.approvals) ? payload.bridgeState.approvals.map(a => a?.code) : [])
+        : payload.liveApprovalCodes
+      const liveCodes = new Set(
+        (rawCodes || []).map(c => String(c || '').trim().toUpperCase()).filter(Boolean),
+      )
+      const prefix = `${hostId}:`
+      for (const [k, entry] of this.approvalLedger.entries()) {
+        if (!k.startsWith(prefix)) continue
+        if (entry.status === 'settling' && entry.pulledByHost && !liveCodes.has(entry.code)) {
+          entry.status = 'settled'
+          entry.settledAt = now
+          entry.expiresAt = now + APPROVAL_SETTLED_COOL_MS
+        }
+      }
+      if (payload.bridgeState) {
+        urgentStateTransition = Boolean(this.detectAndTriggerWebPush(hostId, hostName, payload.bridgeState))
+      }
+    }
+
+    if (Array.isArray(payload.prewarmedFiles) && payload.prewarmedFiles.length > 0 && !isStaleSnapshot) {
+      for (const item of payload.prewarmedFiles) {
+        if (!item?.relPath || typeof item.content !== 'string') continue
+        if (Buffer.byteLength(item.content, 'utf8') > 256 * 1024) continue
+        this.storeFsHotCache(hostId, item.relPath, {
+          ok: true,
+          kind: item.kind || 'text',
+          mime: item.mime || 'text/markdown; charset=utf-8',
+          name: item.name || String(item.relPath).split('/').filter(Boolean).pop() || 'file.md',
+          ext: item.ext || '.md',
+          relPath: item.relPath,
+          size: Number(item.size) || Buffer.byteLength(item.content, 'utf8'),
+          mtimeMs: Number(item.mtimeMs) || now,
+          etag: item.etag || '',
+          content: item.content,
+        })
+      }
+    }
+
+    const skipCommandPull = Boolean(payload.skipCommandPull)
+    const supportsCommandAck = Boolean(payload.supportsCommandAck)
+    const afterHeartbeatError = Boolean(payload.afterHeartbeatError)
+    const hasCommandActivity = (Array.isArray(payload.commandResults) && payload.commandResults.length > 0)
+      || ackedAnyCommand
+      || (!skipCommandPull && record.commands.length > 0)
+    this.pruneExpiredCommands(record, now)
+    if (Array.isArray(payload.commandResults) && payload.commandResults.length > 0 && Array.isArray(record.inflightCommands)) {
+      const failedIds = new Set(
+        payload.commandResults.filter(r => r && r.id && r.ok === false).map(r => r.id),
+      )
+      if (failedIds.size > 0) {
+        record.inflightCommands = record.inflightCommands.filter(ic => !failedIds.has(ic.id))
+      }
+    }
+    this.pruneInflightCommands(record, now)
+    let commands = []
+    if (!isStaleSnapshot && !skipCommandPull) {
+      if (supportsCommandAck) {
+        const curBootId = String(incomingSync?.bootId || '')
+        for (const cmd of record.commands) {
+          if (!cmd) continue
+          const neverDelivered = !cmd.deliveredAt
+          const bootChanged = Boolean(curBootId && cmd.deliveredBootId && cmd.deliveredBootId !== curBootId)
+          const deliveryStale = Boolean(cmd.deliveredAt && now - cmd.deliveredAt >= 6_000)
+          if (neverDelivered || afterHeartbeatError || bootChanged || deliveryStale) {
+            cmd.deliveredAt = now
+            cmd.deliveredBootId = curBootId
+            cmd.deliveryCount = (Number(cmd.deliveryCount) || 0) + 1
+            commands.push(cmd)
+          }
+        }
+      } else {
+        commands = record.commands.splice(0)
+      }
+    }
+    const fsRequests = (isStaleSnapshot || skipCommandPull) ? [] : this.drainPendingFsRequests(hostId)
+    for (const cmd of commands) {
+      if ((cmd?.type === 'prompt' || cmd?.type === 'steer') && cmd.agentId) {
+        record.inflightCommands = record.inflightCommands ?? []
+        const existingInflight = cmd.id ? record.inflightCommands.find(ic => ic && ic.id === cmd.id) : null
+        if (existingInflight) {
+          existingInflight.pulledAt = now
+        } else {
+          const curTask = (record.bridgeState?.tasks || []).find(t => t && t.id === cmd.agentId)
+          const curTr = Array.isArray(curTask?.transcript) ? curTask.transcript : []
+          const cmdText = String(cmd.text || cmd.prompt || '').trim()
+          const baselineSameCount = curTr.filter(m => {
+            const mText = String(m?.text || '').trim()
+            return m && m.role === 'user' && cmdText && (mText === cmdText || mText.startsWith(`${cmdText}\n`))
+          }).length
+          const baselineTotalCount = Math.max(Number(curTask?.messageCount) || 0, curTr.length)
+          record.inflightCommands.push({
+            id: cmd.id,
+            type: cmd.type,
+            agentId: cmd.agentId,
+            text: cmdText,
+            createdAt: cmd.createdAt || now,
+            pulledAt: now,
+            baselineSameCount,
+            baselineTotalCount,
+          })
+          if (record.inflightCommands.length > 15) {
+            record.inflightCommands.splice(0, record.inflightCommands.length - 15)
+          }
+        }
+      }
+      if (cmd?.type === 'approve' || cmd?.type === 'deny' || cmd?.type === 'approval') {
+        const code = String(cmd.code || '').trim().toUpperCase()
+        const entry = code ? this.approvalLedger.get(`${hostId}:${code}`) : null
+        if (entry) {
+          entry.pulledByHost = true
+          entry.pulledAt = now
+        }
+      }
+    }
+    let pinStateChangedByHarness = false
+    if (Array.isArray(record.bridgeState?.tasks)) {
+      for (const t of record.bridgeState.tasks) {
+        if (!t || !t.id || typeof t.pinned !== 'boolean') continue
+        const obsKey = `${hostId}:${t.id}`
+        const prevObs = this.lastObservedHarnessPin.get(obsKey)
+        const curPin = this.sessionPinState.get(t.id)
+        const dispatchedNow = commands.some(c => c?.type === 'pin_session' && c?.agentId === t.id)
+        const stillQueued = Array.isArray(record.commands) && record.commands.some(c => c?.type === 'pin_session' && c?.agentId === t.id)
+        if (dispatchedNow && curPin) {
+          curPin.dispatchedAt = now
+          curPin.converged = false
+        }
+        if (curPin && curPin.source === 'client' && !dispatchedNow && !stillQueued && t.pinned === Boolean(curPin.pinned)) {
+          curPin.converged = true
+        }
+        const lastClientAnchor = curPin ? Math.max(Number(curPin.at) || 0, Number(curPin.dispatchedAt) || 0) : 0
+        const awaitingHostPinSync =
+          curPin &&
+          curPin.source === 'client' &&
+          !curPin.converged &&
+          (dispatchedNow || stillQueued || now - lastClientAnchor < 8_000)
+        if (awaitingHostPinSync) {
+          t.pinned = Boolean(curPin.pinned)
+          continue
+        }
+        // Guard against transient Connect-RPC timeouts on Antigravity IDE (where `hasLiveSummary === false`
+        // and the session has no local `.pbtxt` file, temporarily reporting `pinned: false`):
+        // never let a low-confidence fallback heartbeat wipe out an active pinned session.
+        const isLowConfidenceAgyPinDrop = isLowConfidencePinDrop(t, curPin)
+        if (isLowConfidenceAgyPinDrop) {
+          t.pinned = true
+          continue
+        }
+        this.lastObservedHarnessPin.set(obsKey, t.pinned)
+        if ((prevObs !== undefined && prevObs !== t.pinned) || (!curPin && t.pinned === true) || (curPin && curPin.pinned !== t.pinned && curPin.source === 'harness')) {
+          this.sessionPinState.set(t.id, {
+            pinned: t.pinned,
+            at: now,
+            source: 'harness',
+          })
+          pinStateChangedByHarness = true
+        } else if (curPin && prevObs === undefined && curPin.pinned !== t.pinned) {
+          // On initial host boot, if Hub already holds an explicit user pin decision that hasn't reached the host yet,
+          // preserve it and queue a background sync to the host!
+          t.pinned = Boolean(curPin.pinned)
+          record.commands = record.commands ?? []
+          if (!record.commands.some(c => c?.type === 'pin_session' && c?.agentId === t.id)) {
+            record.commands.push({
+              id: `cmd-pinsync-${randomBytes(3).toString('hex')}`,
+              type: 'pin_session',
+              agentId: t.id,
+              pinned: Boolean(curPin.pinned),
+              createdAt: now,
+            })
+          }
+        } else if (curPin && curPin.source === 'client' && !curPin.converged && curPin.pinned !== t.pinned) {
+          // Keep task payload aligned with authoritative client pin state even if host couldn't persist natively
+          t.pinned = Boolean(curPin.pinned)
+        }
+      }
+      while (this.lastObservedHarnessPin.size > 1200) {
+        this.lastObservedHarnessPin.delete(this.lastObservedHarnessPin.keys().next().value)
+      }
+    }
+    const prevLivenessSig = this.lastHostLivenessSig.get(hostId)
+    const nextLivenessSig = this.getHostLivenessSig(record, now)
+    const livenessChanged = prevLivenessSig !== undefined && prevLivenessSig !== nextLivenessSig
+    this.lastHostLivenessSig.set(hostId, nextLivenessSig)
+    const nextFingerprint = this.computeHostFingerprint(record)
+    const urgentPersist =
+      urgentStateTransition ||
+      hasCommandActivity ||
+      pinStateChangedByHarness ||
+      livenessChanged
+    const stateChanged = urgentPersist || nextFingerprint !== record._lastFingerprint
+    if (stateChanged || now - (record._lastBroadcastAt || 0) >= 60_000) {
+      record._lastFingerprint = nextFingerprint
+      record._lastBroadcastAt = now
+      if (urgentPersist) {
+        void this.persist()
+      } else if (stateChanged) {
+        // Routine streaming / progress heartbeat: debounce disk flush so multi-host traffic
+        // coalesces into one compact atomic write instead of thrashing e2-micro CPU.
+        this.schedulePersist()
+      }
+      this.emitStateChange(urgentStateTransition ? 'task_concluded' : 'heartbeat')
+    }
+
+    return {
+      ok: true,
+      staleSnapshotIgnored: isStaleSnapshot,
+      ...(needFullSync ? { needFullSync: true } : {}),
+      activeHostId: this.activeHostId,
+      shouldConnectFeishu: this.activeHostId === hostId,
+      commands,
+      ...(fsRequests.length > 0 ? { fsRequests } : {}),
+      hostsSummary: this.getHostsSummary(),
+    }
+  },
+}

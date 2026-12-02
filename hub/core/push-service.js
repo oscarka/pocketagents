@@ -1,0 +1,596 @@
+import { randomBytes } from 'node:crypto'
+import { sendWebPushNotification } from '../web-push.js'
+import { getApnsPublicStatus } from '../apns-push.js'
+import { formatWebPushNotification, shouldSuppressTaskPush } from '../push-formatter.js'
+
+export const pushServiceMethods = {
+  getVapidPublicKey() {
+    return this.vapidKeys.publicKey
+  },
+
+  addPushSubscription({ subscription, deviceName = 'iPhone / Web App', userAgent = '' } = {}) {
+    if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+      return { ok: false, error: '无效的 Web Push 订阅数据（缺少 endpoint 或 p256dh/auth 密钥）' }
+    }
+    const endpoint = String(subscription.endpoint).trim()
+    let parsedEp = null
+    try {
+      parsedEp = new URL(endpoint)
+    } catch {
+      return { ok: false, error: '无效的 Web Push 订阅地址' }
+    }
+    const epHost = String(parsedEp.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    const isUnsafePushHost =
+      parsedEp.protocol !== 'https:'
+      || !epHost
+      || epHost === 'localhost'
+      || epHost.endsWith('.local')
+      || epHost.endsWith('.internal')
+      || /^(?:127\.|10\.|169\.254\.|192\.168\.|0\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(epHost)
+      || /^(?:::1|::|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|::ffff:)/i.test(epHost)
+    if (isUnsafePushHost) {
+      return { ok: false, error: 'Web Push 订阅地址仅允许公网 HTTPS 推送端点' }
+    }
+    const endpointHost = parsedEp.host || 'push-service'
+    const existing = this.pushSubscriptions.get(endpoint)
+    const record = {
+      id: existing?.id || `sub-${randomBytes(4).toString('hex')}`,
+      endpoint,
+      endpointHost,
+      keys: {
+        p256dh: String(subscription.keys.p256dh),
+        auth: String(subscription.keys.auth),
+      },
+      deviceName: String(deviceName || 'iPhone / Web App').slice(0, 64),
+      userAgent: String(userAgent || '').slice(0, 160),
+      createdAt: existing?.createdAt || this.now(),
+      updatedAt: this.now(),
+      lastSentAt: existing?.lastSentAt || 0,
+    }
+    this.unsubscribedEndpoints.delete(endpoint)
+    this.pushSubscriptions.set(endpoint, record)
+    void this.persist()
+    this.emitStateChange('push_subscribed')
+    return {
+      ok: true,
+      subscription: {
+        id: record.id,
+        deviceName: record.deviceName,
+        endpointHost: record.endpointHost,
+        createdAt: record.createdAt,
+      },
+    }
+  },
+
+  removePushSubscription(idOrEndpoint) {
+    const target = String(idOrEndpoint ?? '').trim()
+    if (!target) return { ok: false }
+    if (this.pushSubscriptions.has(target)) {
+      this.unsubscribedEndpoints.add(target)
+      this.pushSubscriptions.delete(target)
+      void this.persist()
+      this.emitStateChange('push_unsubscribed')
+      return { ok: true }
+    }
+    for (const [ep, sub] of this.pushSubscriptions) {
+      if (sub.id === target) {
+        this.unsubscribedEndpoints.add(ep)
+        this.pushSubscriptions.delete(ep)
+        void this.persist()
+        this.emitStateChange('push_unsubscribed')
+        return { ok: true }
+      }
+    }
+    return { ok: false }
+  },
+
+  listPushSubscriptions() {
+    return [...this.pushSubscriptions.values()].map(sub => ({
+      id: sub.id,
+      deviceName: sub.deviceName,
+      endpointHost: sub.endpointHost,
+      createdAt: sub.createdAt,
+      lastSentAt: sub.lastSentAt || 0,
+    }))
+  },
+
+  addApnsDevice({
+    deviceToken = '',
+    deviceName = 'iPhone 原生 App',
+    apnsEnv = 'sandbox',
+    bundleId = '',
+    appVersion = '',
+    userAgent = '',
+  } = {}) {
+    const cleanToken = String(deviceToken ?? '').replace(/[^0-9a-fA-F]/g, '').toLowerCase()
+    if (cleanToken.length < 32 || cleanToken.length > 512) {
+      return { ok: false, error: '无效的 Apple APNs 设备令牌 (deviceToken)' }
+    }
+    const normEnv = String(apnsEnv || '').trim().toLowerCase() === 'production' ? 'production' : 'sandbox'
+    const existing = this.apnsDevices.get(cleanToken)
+    const now = this.now()
+    const record = {
+      id: existing?.id || `apns-${randomBytes(4).toString('hex')}`,
+      deviceToken: cleanToken,
+      tokenPreview: `${cleanToken.slice(0, 8)}…${cleanToken.slice(-6)}`,
+      deviceName: String(deviceName || 'iPhone 原生 App').slice(0, 64),
+      apnsEnv: normEnv,
+      bundleId: String(bundleId || 'vip.agentrun.pocketagents.shell').slice(0, 128),
+      appVersion: String(appVersion || '').slice(0, 32),
+      userAgent: String(userAgent || '').slice(0, 160),
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+      lastSentAt: existing?.lastSentAt || 0,
+    }
+    this.apnsDevices.set(cleanToken, record)
+    void this.persist()
+    this.emitStateChange('apns_subscribed')
+    return {
+      ok: true,
+      apnsConfig: getApnsPublicStatus(this.apnsConfig),
+      device: {
+        id: record.id,
+        deviceName: record.deviceName,
+        tokenPreview: record.tokenPreview,
+        apnsEnv: record.apnsEnv,
+        bundleId: record.bundleId,
+        createdAt: record.createdAt,
+      },
+    }
+  },
+
+  removeApnsDevice(idOrToken) {
+    const raw = String(idOrToken ?? '').trim()
+    if (!raw) return { ok: false }
+    const cleanToken = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase()
+    if (cleanToken && this.apnsDevices.has(cleanToken)) {
+      this.apnsDevices.delete(cleanToken)
+      void this.persist()
+      this.emitStateChange('apns_unsubscribed')
+      return { ok: true }
+    }
+    for (const [tok, dev] of this.apnsDevices) {
+      if (dev.id === raw) {
+        this.apnsDevices.delete(tok)
+        void this.persist()
+        this.emitStateChange('apns_unsubscribed')
+        return { ok: true }
+      }
+    }
+    return { ok: false }
+  },
+
+  listApnsDevices() {
+    return [...this.apnsDevices.values()].map(dev => ({
+      id: dev.id,
+      deviceName: dev.deviceName,
+      tokenPreview: dev.tokenPreview || `${dev.deviceToken.slice(0, 8)}…${dev.deviceToken.slice(-6)}`,
+      apnsEnv: dev.apnsEnv || 'sandbox',
+      bundleId: dev.bundleId || '',
+      appVersion: dev.appVersion || '',
+      createdAt: dev.createdAt,
+      lastSentAt: dev.lastSentAt || 0,
+    }))
+  },
+
+  async broadcastApnsPush(payloadObj = {}) {
+    const devices = [...this.apnsDevices.values()]
+    const apnsStatus = getApnsPublicStatus(this.apnsConfig)
+    if (devices.length === 0) {
+      return {
+        ok: true,
+        configured: apnsStatus.configured,
+        sentCount: 0,
+        totalDevices: 0,
+        results: [],
+      }
+    }
+    const results = []
+    let sentCount = 0
+    for (const dev of devices) {
+      try {
+        const res = await this.apnsSender(dev, payloadObj, {
+          apnsConfig: this.apnsConfig,
+        })
+        if (res?.ok) {
+          dev.lastSentAt = this.now()
+          sentCount += 1
+        } else if (res?.expired) {
+          this.apnsDevices.delete(dev.deviceToken)
+        }
+        results.push({
+          id: dev.id,
+          channel: 'apns',
+          deviceName: dev.deviceName,
+          apnsEnv: dev.apnsEnv,
+          ...res,
+        })
+      } catch (error) {
+        results.push({
+          id: dev.id,
+          channel: 'apns',
+          deviceName: dev.deviceName,
+          ok: false,
+          error: error?.message || 'apns failed',
+        })
+      }
+    }
+    void this.persist()
+    return {
+      ok: true,
+      configured: apnsStatus.configured,
+      sentCount,
+      totalDevices: devices.length,
+      results,
+    }
+  },
+
+  async broadcastWebPush(payloadObj = {}) {
+    const subs = [...this.pushSubscriptions.values()]
+    const apnsCount = this.apnsDevices.size
+    const record = {
+      id: `push-${randomBytes(4).toString('hex')}`,
+      at: this.now(),
+      title: payloadObj.title || 'DSH 通知',
+      body: payloadObj.body || '',
+      tag: payloadObj.tag || 'dsh-notify',
+      data: payloadObj.data || {},
+      sentCount: 0,
+      totalSubscriptions: subs.length + apnsCount,
+    }
+    this.pushHistory.push(record)
+    if (this.pushHistory.length > 30) this.pushHistory.shift()
+
+    if (subs.length === 0 && apnsCount === 0) {
+      return {
+        ok: true,
+        sentCount: 0,
+        totalSubscriptions: 0,
+        webPushSent: 0,
+        webPushTotal: 0,
+        apnsSent: 0,
+        apnsTotal: 0,
+        results: [],
+      }
+    }
+
+    // Channel 1: W3C Web Push (Safari PWA / Desktop Browser) — completely untouched & isolated
+    const results = []
+    let webPushSent = 0
+    for (const sub of subs) {
+      try {
+        const res = await sendWebPushNotification(sub, payloadObj, this.vapidKeys, {
+          fetchImpl: this.pushFetch,
+        })
+        if (res.ok) {
+          sub.lastSentAt = this.now()
+          webPushSent += 1
+          record.sentCount += 1
+        } else if (res.expired) {
+          this.pushSubscriptions.delete(sub.endpoint)
+        }
+        results.push({ id: sub.id, channel: 'webpush', deviceName: sub.deviceName, ...res })
+      } catch (error) {
+        results.push({ id: sub.id, channel: 'webpush', deviceName: sub.deviceName, ok: false, error: error?.message || 'push failed' })
+      }
+    }
+
+    // Channel 2: Native iOS APNs (PocketAgents iOS App) — fully isolated so any APNs error never affects Web Push
+    let apnsSent = 0
+    let apnsTotal = 0
+    if (apnsCount > 0) {
+      try {
+        const apnsOut = await this.broadcastApnsPush(payloadObj)
+        apnsSent = apnsOut.sentCount || 0
+        apnsTotal = apnsOut.totalDevices || 0
+        record.sentCount += apnsSent
+        for (const r of apnsOut.results || []) results.push(r)
+      } catch {
+        // never propagate APNs failures into Web Push flow
+      }
+    }
+
+    void this.persist()
+    return {
+      ok: true,
+      sentCount: record.sentCount,
+      totalSubscriptions: subs.length + apnsTotal,
+      webPushSent,
+      webPushTotal: subs.length,
+      apnsSent,
+      apnsTotal,
+      results,
+    }
+  },
+
+  computeActionableBadgeCount(currentApprovalsCount = 0) {
+    const now = this.now()
+    const liveTaskIds = new Set()
+    const anyKnownTaskIds = new Set()
+    for (const host of this.hosts.values()) {
+      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      const isOnline = now - Number(host?.lastSeenAt || 0) <= 60_000
+      for (const t of tasks) {
+        if (!t?.id) continue
+        anyKnownTaskIds.add(String(t.id))
+        if (isOnline && !shouldSuppressTaskPush(t)) {
+          liveTaskIds.add(String(t.id))
+        }
+      }
+    }
+    let unreadCount = 0
+    for (const [sessionId, entry] of this.sessionReadState.entries()) {
+      if (!entry?.unread) continue
+      if (liveTaskIds.has(String(sessionId))) {
+        unreadCount += 1
+      } else if (!anyKnownTaskIds.has(String(sessionId)) && now - Number(entry.at || 0) > 6 * 3600_000) {
+        // Clear stale ghost unread markers for deleted/gone sessions so badge never bloats forever
+        entry.unread = false
+      }
+    }
+    return Math.max(1, Number(currentApprovalsCount || 0) + unreadCount)
+  },
+
+  detectAndTriggerWebPush(hostId, hostName, bridgeState) {
+    if (!bridgeState || typeof bridgeState !== 'object') return false
+    let triggeredUrgentEvent = false
+    const approvals = Array.isArray(bridgeState.approvals) ? bridgeState.approvals : []
+    const tasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+    const liveApprovalCodeSet = new Set(
+      approvals.map(a => String(a?.code || '').trim()).filter(Boolean),
+    )
+
+    // Cancel any pending debounced approval push whose code already auto-settled on the computer
+    for (const [pendingKey, pendingObj] of this.pendingApprovalPushTimers.entries()) {
+      if (pendingObj.hostId === hostId && !liveApprovalCodeSet.has(pendingObj.code)) {
+        clearTimeout(pendingObj.timer)
+        this.pendingApprovalPushTimers.delete(pendingKey)
+      }
+    }
+
+    const pushApprovalNow = (app, matchedTask, activeApprovalsLen) => {
+      if (!app?.code || this.pushedApprovalCodes.has(app.code)) return
+      const ledger = this.approvalLedger.get(`${hostId}:${app.code}`)
+      if (ledger && (ledger.status === 'settling' || ledger.status === 'settled')) return
+      triggeredUrgentEvent = true
+      this.pushedApprovalCodes.add(app.code)
+      while (this.pushedApprovalCodes.size > 300) {
+        this.pushedApprovalCodes.delete(this.pushedApprovalCodes.values().next().value)
+      }
+      const formatted = formatWebPushNotification({
+        kind: 'approval',
+        hosts: [...this.hosts.values()],
+        hostId,
+        hostName,
+        task: matchedTask,
+        approval: app,
+      })
+      void this.broadcastWebPush({
+        title: formatted.title,
+        body: formatted.body,
+        tag: formatted.tag,
+        badgeCount: this.computeActionableBadgeCount(activeApprovalsLen),
+        data: {
+          type: 'approval',
+          hostId,
+          hostName,
+          agentId: app.agentId,
+          code: app.code,
+          url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(app.agentId || '')}`,
+        },
+      })
+    }
+
+    // 1. Check for new pending approvals or selection questions
+    for (const app of approvals) {
+      if (!app?.code || this.pushedApprovalCodes.has(app.code)) continue
+      const pendingKey = `${hostId}:${app.code}`
+      if (this.pendingApprovalPushTimers.has(pendingKey)) continue
+      const ledger = this.approvalLedger.get(pendingKey)
+      if (ledger && (ledger.status === 'settling' || ledger.status === 'settled')) continue
+      const matchedTask = tasks.find(t => t?.id === app.agentId) || null
+      if (matchedTask && shouldSuppressTaskPush(matchedTask)) continue
+
+      // Unconfirmed jsonl-tail approvals on Antigravity IDE may auto-settle on the desktop within ~1s;
+      // debounce 1.5s to verify it is genuinely waiting before buzzing the phone.
+      const needsConfirmDebounce =
+        app.harness === 'antigravity-ide' &&
+        matchedTask?.stateMeta &&
+        matchedTask.stateMeta.source !== 'ls-rpc'
+
+      if (needsConfirmDebounce) {
+        const timer = setTimeout(() => {
+          this.pendingApprovalPushTimers.delete(pendingKey)
+          const curHost = this.hosts.get(hostId)
+          const curApprovals = Array.isArray(curHost?.bridgeState?.approvals)
+            ? curHost.bridgeState.approvals
+            : []
+          const curApp = curApprovals.find(a => a?.code === app.code)
+          if (!curApp) return
+          const curTasks = Array.isArray(curHost?.bridgeState?.tasks)
+            ? curHost.bridgeState.tasks
+            : []
+          const curTask = curTasks.find(t => t?.id === curApp.agentId) || null
+          pushApprovalNow(curApp, curTask, curApprovals.length)
+        }, 1500)
+        timer.unref?.()
+        this.pendingApprovalPushTimers.set(pendingKey, { hostId, code: app.code, timer })
+      } else {
+        pushApprovalNow(app, matchedTask, approvals.length)
+      }
+    }
+
+    // 2. Check for task completion or failure transitions (filtering out background subagents & internal stubs)
+    const cancelPendingCompletion = key => {
+      const pending = this.pendingCompletionPushTimers.get(key)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      this.pendingCompletionPushTimers.delete(key)
+    }
+
+    const computeTaskEffectiveStatus = (t, curApprovals) => {
+      const curStatus = String(t?.status || 'unknown')
+      const hasPendingApprovalForTask = Array.isArray(curApprovals) && curApprovals.some(a => a?.agentId === t?.id)
+      const isStillMidTurn =
+        Boolean(t?.isMidTurn) ||
+        Boolean(t?.hasActiveBackgroundTask) ||
+        hasPendingApprovalForTask ||
+        t?.turnState === 'running' ||
+        t?.turnState === 'approval'
+      return {
+        curStatus,
+        isStillMidTurn,
+        effectiveStatus: curStatus === 'idle' && isStillMidTurn ? 'running' : curStatus,
+      }
+    }
+
+    const commitCompletionPush = (targetTask, targetHostName, targetApprovals, { fromTimer = false } = {}) => {
+      if (!targetTask || shouldSuppressTaskPush(targetTask)) return false
+      const key = `${hostId}:${targetTask.id}`
+      const { effectiveStatus: curEffectiveStatus } = computeTaskEffectiveStatus(targetTask, targetApprovals)
+      if (curEffectiveStatus !== 'idle' || targetTask.turnState === 'interrupted') return false
+      const completionSig = `${targetTask.lastStepIndex ?? ''}:${targetTask.lastConclusionAt || ''}:${String(targetTask.lastOutput || '').slice(0, 80)}`
+      if (completionSig && this.pushedCompletionSigs.get(key) === completionSig) return false
+      if (completionSig) {
+        this.pushedCompletionSigs.set(key, completionSig)
+        while (this.pushedCompletionSigs.size > 400) {
+          this.pushedCompletionSigs.delete(this.pushedCompletionSigs.keys().next().value)
+        }
+      }
+      const conclusionAt = Math.max(Number(targetTask.lastConclusionAt) || 0, Number(targetTask.updatedAt) || 0, this.now())
+      const existingRead = this.sessionReadState.get(targetTask.id)
+      const alreadyReadConclusion = Boolean(
+        existingRead &&
+        existingRead.unread === false &&
+        String(existingRead.sig || '').startsWith('conclusion:') &&
+        Number(existingRead.at) >= Math.max(Number(targetTask.lastConclusionAt) || 0, Number(targetTask.updatedAt) || 0),
+      )
+      if (!alreadyReadConclusion) {
+        this.sessionReadState.set(targetTask.id, {
+          unread: true,
+          sig: '',
+          at: conclusionAt,
+        })
+      }
+      const formatted = formatWebPushNotification({
+        kind: 'completed',
+        hosts: [...this.hosts.values()],
+        hostId,
+        hostName: targetHostName,
+        task: targetTask,
+      })
+      void this.broadcastWebPush({
+        title: formatted.title,
+        body: formatted.body,
+        tag: formatted.tag,
+        badgeCount: this.computeActionableBadgeCount(Array.isArray(targetApprovals) ? targetApprovals.length : 0),
+        data: {
+          type: 'completed',
+          hostId,
+          hostName: targetHostName,
+          agentId: targetTask.id,
+          url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(targetTask.id)}`,
+        },
+      })
+      try {
+        this.onTaskCompleted?.({ hostId, hostName: targetHostName, task: targetTask, approvals: targetApprovals })
+      } catch { }
+      if (fromTimer) {
+        void this.persist()
+        this.emitStateChange('task_concluded')
+      }
+      return true
+    }
+
+    for (const task of tasks) {
+      const key = `${hostId}:${task.id}`
+      if (shouldSuppressTaskPush(task)) {
+        cancelPendingCompletion(key)
+        continue
+      }
+      const prevStatus = this.hostTaskStates.get(key)
+      const prevConclusionContentSig = this.lastObservedConclusionSigs.get(key)
+      const { curStatus, effectiveStatus } = computeTaskEffectiveStatus(task, approvals)
+      this.hostTaskStates.set(key, effectiveStatus)
+
+      if (effectiveStatus !== 'idle' || task.turnState === 'interrupted') {
+        cancelPendingCompletion(key)
+      }
+
+      const isConcludedIdle = effectiveStatus === 'idle' && task.turnState === 'conclusion'
+      const conclusionContentSig = isConcludedIdle
+        ? `${task.lastStepIndex ?? ''}:${String(task.lastOutput || '').slice(0, 80)}`
+        : ''
+      if (isConcludedIdle && conclusionContentSig) {
+        this.lastObservedConclusionSigs.set(key, conclusionContentSig)
+        while (this.lastObservedConclusionSigs.size > 1200) {
+          this.lastObservedConclusionSigs.delete(this.lastObservedConclusionSigs.keys().next().value)
+        }
+      }
+
+      if (!prevStatus) continue
+
+      const wasActiveTurn = prevStatus === 'running' || prevStatus === 'approval'
+      const fastIdleToIdleConclusion = Boolean(
+        prevStatus === 'idle' &&
+        isConcludedIdle &&
+        prevConclusionContentSig &&
+        conclusionContentSig &&
+        conclusionContentSig !== prevConclusionContentSig,
+      )
+      if ((wasActiveTurn && effectiveStatus === 'idle') || fastIdleToIdleConclusion) {
+        if (task.turnState === 'interrupted') {
+          cancelPendingCompletion(key)
+          continue
+        }
+        const completionSig = `${task.lastStepIndex ?? ''}:${task.lastConclusionAt || ''}:${String(task.lastOutput || '').slice(0, 80)}`
+        if (completionSig && this.pushedCompletionSigs.get(key) === completionSig) continue
+
+        if (this.completionPushDebounceMs > 0) {
+          cancelPendingCompletion(key)
+          const timer = setTimeout(() => {
+            this.pendingCompletionPushTimers.delete(key)
+            const curHost = this.hosts.get(hostId)
+            const curTasks = Array.isArray(curHost?.bridgeState?.tasks)
+              ? curHost.bridgeState.tasks
+              : []
+            const curTask = curTasks.find(t => t?.id === task.id) || null
+            if (!curTask) return
+            const curApprovals = Array.isArray(curHost?.bridgeState?.approvals)
+              ? curHost.bridgeState.approvals
+              : []
+            commitCompletionPush(curTask, curHost?.hostName || hostName, curApprovals, { fromTimer: true })
+          }, this.completionPushDebounceMs)
+          timer.unref?.()
+          this.pendingCompletionPushTimers.set(key, { hostId, taskId: task.id, completionSig, timer })
+        } else if (commitCompletionPush(task, hostName, approvals, { fromTimer: false })) {
+          triggeredUrgentEvent = true
+        }
+      } else if ((curStatus === 'error' || curStatus === 'failed') && prevStatus !== curStatus) {
+        cancelPendingCompletion(key)
+        const formatted = formatWebPushNotification({
+          kind: 'failed',
+          hosts: [...this.hosts.values()],
+          hostId,
+          hostName,
+          task,
+        })
+        void this.broadcastWebPush({
+          title: formatted.title,
+          body: formatted.body,
+          tag: formatted.tag,
+          badgeCount: this.computeActionableBadgeCount(approvals.length),
+          data: {
+            type: 'failed',
+            hostId,
+            hostName,
+            agentId: task.id,
+            url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(task.id)}`,
+          },
+        })
+        triggeredUrgentEvent = true
+      }
+    }
+    return triggeredUrgentEvent
+  },
+}

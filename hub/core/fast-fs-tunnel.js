@@ -1,0 +1,363 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+
+export const fastFsTunnelMethods = {
+  issueMediaTicket(now = this.now()) {
+    const bucketMs = 30 * 60_000
+    const exp = Math.ceil((now + 2 * 60 * 60_000) / bucketMs) * bucketMs
+    const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(`mt1.${exp}`)
+      .digest('base64url')
+    return `mt1.${exp}.${sig}`
+  },
+
+  verifyMediaTicket(ticket, now = this.now()) {
+    const raw = String(ticket ?? '').trim()
+    if (!raw.startsWith('mt1.')) return false
+    const parts = raw.split('.')
+    if (parts.length !== 3) return false
+    const exp = Number(parts[1])
+    const sig = parts[2]
+    if (!Number.isFinite(exp) || exp <= now || exp - now > 4 * 60 * 60_000 || !sig) return false
+    const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(`mt1.${exp}`)
+      .digest('base64url')
+    const a = Buffer.from(sig, 'utf8')
+    const b = Buffer.from(expected, 'utf8')
+    return a.length === b.length && timingSafeEqual(a, b)
+  },
+
+  storeFsHotCache(hostId, relPath, value, ttlMs = 10 * 60_000) {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanPath = String(relPath ?? '').trim()
+    if (!cleanHost || !cleanPath || !value) return
+    const key = `${cleanHost}::${cleanPath}`
+    this.fsHotCache.delete(key)
+    this.fsHotCache.set(key, {
+      value,
+      expiresAt: this.now() + ttlMs,
+    })
+    while (this.fsHotCache.size > 80) {
+      const oldestKey = this.fsHotCache.keys().next().value
+      this.fsHotCache.delete(oldestKey)
+    }
+  },
+
+  getFsHotCache(hostId, relPath) {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanPath = String(relPath ?? '').trim()
+    if (!cleanHost || !cleanPath) return null
+    const key = `${cleanHost}::${cleanPath}`
+    const hit = this.fsHotCache.get(key)
+    if (!hit) return null
+    if (this.now() > hit.expiresAt) {
+      this.fsHotCache.delete(key)
+      return null
+    }
+    this.fsHotCache.delete(key)
+    this.fsHotCache.set(key, hit)
+    return hit.value
+  },
+
+  buildMediaStreamCacheKey(hostId, { cwd = '', path = '', thumb = false, raw = false } = {}) {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
+    const cleanPath = String(path ?? '').trim()
+    if (!cleanHost || !cleanPath) return ''
+    const variant = raw ? 'raw' : thumb ? 'th' : 'orig'
+    return `${cleanHost}::${cleanCwd}::${cleanPath}::${variant}`
+  },
+
+  storeMediaStreamCache(key, entry, ttlMs = 90_000) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey || !entry || !Buffer.isBuffer(entry.buffer)) return
+    const byteLen = entry.buffer.length
+    if (byteLen === 0 || byteLen > 1.5 * 1024 * 1024) return
+    const existing = this.mediaStreamCache.get(cleanKey)
+    if (existing) {
+      this.mediaStreamCacheBytes = Math.max(0, this.mediaStreamCacheBytes - existing.buffer.length)
+      this.mediaStreamCache.delete(cleanKey)
+    }
+    this.mediaStreamCache.set(cleanKey, {
+      buffer: entry.buffer,
+      mime: String(entry.mime || 'application/octet-stream'),
+      etag: String(entry.etag || ''),
+      name: String(entry.name || ''),
+      variant: String(entry.variant || ''),
+      isThumb: Boolean(entry.isThumb),
+      origSize: Number(entry.origSize) || 0,
+      expiresAt: this.now() + ttlMs,
+    })
+    this.mediaStreamCacheBytes += byteLen
+    while (
+      this.mediaStreamCache.size > this.mediaStreamCacheMaxEntries ||
+      this.mediaStreamCacheBytes > this.mediaStreamCacheMaxBytes
+    ) {
+      const oldestKey = this.mediaStreamCache.keys().next().value
+      if (!oldestKey) break
+      const oldest = this.mediaStreamCache.get(oldestKey)
+      this.mediaStreamCache.delete(oldestKey)
+      if (oldest) {
+        this.mediaStreamCacheBytes = Math.max(0, this.mediaStreamCacheBytes - oldest.buffer.length)
+      }
+    }
+  },
+
+  getMediaStreamCache(key) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey) return null
+    const hit = this.mediaStreamCache.get(cleanKey)
+    if (!hit) return null
+    if (this.now() > hit.expiresAt) {
+      this.mediaStreamCache.delete(cleanKey)
+      this.mediaStreamCacheBytes = Math.max(0, this.mediaStreamCacheBytes - hit.buffer.length)
+      return null
+    }
+    this.mediaStreamCache.delete(cleanKey)
+    this.mediaStreamCache.set(cleanKey, hit)
+    return hit
+  },
+
+  buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, segment = '' } = {}) {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanSeg = String(segment ?? '').trim()
+    const cleanHash = String(sessionHash ?? '').trim()
+    const cleanPath = String(path ?? '').trim()
+    if (!cleanHost || !cleanSeg) return ''
+    if (cleanHash) {
+      return `${cleanHost}::h:${cleanHash}::${cleanSeg}`
+    }
+    if (!cleanPath) return ''
+    const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
+    return `${cleanHost}::${cleanCwd}::${cleanPath}::${raw ? 'raw' : 'std'}::${cleanSeg}`
+  },
+
+  storeHlsSegmentCache(key, entry, ttlMs = 10 * 60_000) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey || !entry || !Buffer.isBuffer(entry.buffer)) return
+    const byteLen = entry.buffer.length
+    if (byteLen === 0 || byteLen > 3.5 * 1024 * 1024) return
+    const existing = this.hlsSegmentCache.get(cleanKey)
+    if (existing) {
+      this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - existing.buffer.length)
+      this.hlsSegmentCache.delete(cleanKey)
+    }
+    this.hlsSegmentCache.set(cleanKey, {
+      buffer: entry.buffer,
+      variant: String(entry.variant || ''),
+      expiresAt: this.now() + ttlMs,
+    })
+    this.hlsSegmentCacheBytes += byteLen
+    while (
+      this.hlsSegmentCache.size > this.hlsSegmentCacheMaxEntries ||
+      this.hlsSegmentCacheBytes > this.hlsSegmentCacheMaxBytes
+    ) {
+      const oldestKey = this.hlsSegmentCache.keys().next().value
+      if (!oldestKey) break
+      const oldest = this.hlsSegmentCache.get(oldestKey)
+      this.hlsSegmentCache.delete(oldestKey)
+      if (oldest) {
+        this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - oldest.buffer.length)
+      }
+    }
+  },
+
+  getHlsSegmentCache(key) {
+    const cleanKey = String(key ?? '').trim()
+    if (!cleanKey) return null
+    const hit = this.hlsSegmentCache.get(cleanKey)
+    if (!hit) return null
+    if (this.now() > hit.expiresAt) {
+      this.hlsSegmentCache.delete(cleanKey)
+      this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - hit.buffer.length)
+      return null
+    }
+    this.hlsSegmentCache.delete(cleanKey)
+    this.hlsSegmentCache.set(cleanKey, hit)
+    return hit
+  },
+
+  drainPendingFsRequests(hostId) {
+    const cleanHost = String(hostId ?? '').trim()
+    if (!cleanHost || this.pendingFsRequests.size === 0) return []
+    const now = this.now()
+    const out = []
+    for (const [reqId, entry] of this.pendingFsRequests.entries()) {
+      if (now > entry.expiresAt) {
+        clearTimeout(entry.timer)
+        this.pendingFsRequests.delete(reqId)
+        entry.resolve({ ok: false, status: 504, meta: { ok: false, status: 504, error: 'FS request expired' }, buffer: null })
+        continue
+      }
+      if (entry.hostId === cleanHost && !entry.dispatchedViaHb) {
+        entry.dispatchedViaHb = true
+        out.push(entry.fsReq)
+      }
+    }
+    return out
+  },
+
+  dispatchFastFsRequest(hostId, reqSpec = {}, { timeoutMs = 12_000, signal = null } = {}) {
+    const cleanHost = String(hostId ?? '').trim()
+    const host = this.hosts.get(cleanHost)
+    if (!cleanHost || !host) {
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        meta: { ok: false, status: 404, error: `Unknown host: ${cleanHost}` },
+        buffer: null,
+      })
+    }
+    if (host.trust?.status === 'revoked' || host.trust?.status === 'pending_approval') {
+      return Promise.resolve({
+        ok: false,
+        status: 403,
+        meta: { ok: false, status: 403, error: `Host access blocked: ${cleanHost}` },
+        buffer: null,
+      })
+    }
+    if (this.pendingFsRequests.size >= 32) {
+      return Promise.resolve({
+        ok: false,
+        status: 429,
+        meta: { ok: false, status: 429, error: 'Too many concurrent file tunnel requests' },
+        buffer: null,
+      })
+    }
+    if (!this.isOnline(host)) {
+      return Promise.resolve({
+        ok: false,
+        status: 503,
+        meta: { ok: false, status: 503, error: `Host offline: ${cleanHost}` },
+        buffer: null,
+      })
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        ok: false,
+        status: 499,
+        meta: { ok: false, status: 499, error: 'Client closed connection' },
+        buffer: null,
+      })
+    }
+    const now = this.now()
+    const reqId = `fsr-${randomBytes(8).toString('hex')}`
+    const fsReq = {
+      reqId,
+      hostId: cleanHost,
+      op: String(reqSpec.op || 'read'),
+      path: String(reqSpec.path || ''),
+      cwd: String(reqSpec.cwd || ''),
+      agentId: String(reqSpec.agentId || ''),
+      rangeHeader: String(reqSpec.rangeHeader || ''),
+      ifNoneMatch: String(reqSpec.ifNoneMatch || ''),
+      thumb: Boolean(reqSpec.thumb),
+      transcode: Boolean(reqSpec.transcode),
+      fastPreview: Boolean(reqSpec.fastPreview),
+      download: Boolean(reqSpec.download),
+      raw: Boolean(reqSpec.raw),
+      ...(reqSpec.segment ? { segment: String(reqSpec.segment) } : {}),
+      ...(reqSpec.sdp ? { sdp: String(reqSpec.sdp) } : {}),
+      createdAt: now,
+    }
+    return new Promise(resolve => {
+      let settled = false
+      let onAbort = null
+      const finish = (payload, { notifyHostAbort = false } = {}) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (signal && onAbort) {
+          try {
+            signal.removeEventListener('abort', onAbort)
+          } catch { }
+        }
+        const hadPending = this.pendingFsRequests.delete(reqId)
+        if (notifyHostAbort && hadPending) {
+          this.emitHostFsAbort(cleanHost, reqId)
+        }
+        resolve(payload)
+      }
+      const timer = setTimeout(() => {
+        finish(
+          {
+            ok: false,
+            status: 504,
+            meta: { ok: false, status: 504, error: `等待电脑端响应文件流超时（${Math.round(timeoutMs / 1000)}s）` },
+            buffer: null,
+          },
+          { notifyHostAbort: true },
+        )
+      }, timeoutMs)
+      timer.unref?.()
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => {
+          finish(
+            {
+              ok: false,
+              status: 499,
+              meta: { ok: false, status: 499, error: 'Client closed connection' },
+              buffer: null,
+            },
+            { notifyHostAbort: true },
+          )
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      this.pendingFsRequests.set(reqId, {
+        reqId,
+        hostId: cleanHost,
+        fsReq,
+        createdAt: now,
+        expiresAt: now + timeoutMs,
+        dispatchedViaHb: false,
+        timer,
+        resolve: finish,
+      })
+      this.emitHostFsRequest(cleanHost, fsReq)
+    })
+  },
+
+  fulfillFastFsRequest(reqId, meta = {}, buffer = null, stream = null) {
+    const cleanId = String(reqId ?? '').trim()
+    const entry = this.pendingFsRequests.get(cleanId)
+    if (!entry) {
+      return { ok: false, status: 404, error: 'Unknown or expired fs request' }
+    }
+    const claimedHostId = String(meta?.hostId ?? '').trim()
+    if (claimedHostId && entry.hostId && claimedHostId !== entry.hostId) {
+      return { ok: false, status: 403, error: 'Host mismatch for fs tunnel request' }
+    }
+    clearTimeout(entry.timer)
+    this.pendingFsRequests.delete(cleanId)
+    let onStreamDone = null
+    let streamDone = null
+    const hasStream = Boolean(stream && (typeof stream.pipe === 'function' || Symbol.asyncIterator in stream))
+    if (hasStream) {
+      // Guard against unhandled 'error' events on raw HTTP streams before/after pipeline attaches
+      if (typeof stream.on === 'function') {
+        stream.on('error', () => { })
+      }
+      streamDone = new Promise(resolveDone => {
+        let settled = false
+        onStreamDone = () => {
+          if (settled) return
+          settled = true
+          resolveDone()
+        }
+      })
+      if (typeof stream.once === 'function') {
+        stream.once('error', () => onStreamDone?.())
+        stream.once('aborted', () => onStreamDone?.())
+      }
+    }
+    entry.resolve({
+      ok: meta?.ok !== false,
+      status: Number(meta?.status) || (meta?.ok === false ? 400 : 200),
+      meta: meta || {},
+      buffer: Buffer.isBuffer(buffer) ? buffer : null,
+      stream: hasStream ? stream : null,
+      onStreamDone,
+    })
+    return { ok: true, reqId: cleanId, hostId: entry.hostId, streamDone, onStreamDone }
+  },
+}

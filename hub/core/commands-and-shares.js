@@ -1,0 +1,620 @@
+import { randomBytes } from 'node:crypto'
+import {
+  ACTIVE_HEARTBEAT_WINDOW_MS,
+  APPROVAL_SETTLED_COOL_MS,
+  APPROVAL_SETTLING_TTL_MS,
+  DEFAULT_COMMAND_TTL_MS,
+  MAX_SHARES,
+  MAX_SNAPSHOTS,
+} from './constants.js'
+
+export const commandsAndSharesMethods = {
+  createShare({
+    title = '加密会话分享',
+    hostId = '',
+    hostName = '',
+    agentId = '',
+    messageCount = 0,
+    ivBase64 = '',
+    ciphertextBase64 = '',
+  } = {}) {
+    if (!ivBase64 || !ciphertextBase64) {
+      throw new Error('ivBase64 and ciphertextBase64 are required for E2EE share')
+    }
+    const id = `shr-${this.now().toString(36)}-${randomBytes(12).toString('hex')}`
+    const sizeBytes = Buffer.from(ciphertextBase64, 'base64').length
+    const entry = {
+      id,
+      title: String(title || '加密会话分享').slice(0, 120),
+      hostId: String(hostId || ''),
+      hostName: String(hostName || hostId || ''),
+      agentId: String(agentId || ''),
+      messageCount: Number(messageCount) || 0,
+      sizeBytes,
+      ivBase64,
+      ciphertextBase64,
+      createdAt: this.now(),
+    }
+    this.shares.set(id, entry)
+    while (this.shares.size > MAX_SHARES) {
+      const oldest = this.shares.keys().next().value
+      this.shares.delete(oldest)
+    }
+    void this.persist()
+    return {
+      id: entry.id,
+      title: entry.title,
+      hostId: entry.hostId,
+      hostName: entry.hostName,
+      agentId: entry.agentId,
+      messageCount: entry.messageCount,
+      sizeBytes: entry.sizeBytes,
+      createdAt: entry.createdAt,
+    }
+  },
+
+  listShares() {
+    return [...this.shares.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map(s => ({
+        id: s.id,
+        shareId: s.id,
+        title: s.title,
+        hostId: s.hostId,
+        hostName: s.hostName,
+        agentId: s.agentId,
+        messageCount: s.messageCount,
+        sizeBytes: s.sizeBytes,
+        createdAt: s.createdAt,
+      }))
+  },
+
+  getShare(shareId) {
+    return this.shares.get(shareId) || null
+  },
+
+  deleteShare(shareId) {
+    const ok = this.shares.delete(shareId)
+    for (const host of this.hosts.values()) {
+      if (
+        host.lastShareResult &&
+        (host.lastShareResult.shareId === shareId ||
+          host.lastShareResult.id === shareId ||
+          String(host.lastShareResult.shareUrl || '').includes(shareId))
+      ) {
+        host.lastShareResult = null
+      }
+    }
+    void this.persist()
+    this.emitStateChange('share_deleted')
+    return { ok }
+  },
+
+  getMarketCatalog() {
+    return {
+      version: 1,
+      selfHosted: true,
+      plugins: [
+        {
+          name: 'dsh-feishu',
+          title: 'DeepSeek Harness 飞书 + 多机自托管总控中心',
+          version: '2.0.0',
+          description: '完全脱离第三方服务器的飞书遥控、多电脑切换、数据迁移、工作区文件浏览与端到端加密回放套件。',
+          installed: true,
+        },
+      ],
+    }
+  },
+
+  activateHost(hostId) {
+    const targetId = String(hostId ?? '').trim()
+    if (!targetId) return { ok: false, error: 'hostId is empty' }
+    let match = this.hosts.get(targetId)
+    if (!match) {
+      for (const h of this.hosts.values()) {
+        if (h.hostId.toLowerCase() === targetId.toLowerCase() || String(h.hostName).toLowerCase() === targetId.toLowerCase()) {
+          match = h
+          break
+        }
+      }
+    }
+    if (!match) return { ok: false, error: `Host not found: ${targetId}` }
+    if (match.trust?.status === 'revoked') {
+      return { ok: false, error: `Host ${match.hostId} is revoked` }
+    }
+    if (match.trust?.status === 'pending_approval') {
+      return { ok: false, error: `Host ${match.hostId} is awaiting approval` }
+    }
+    const previousHostId = this.activeHostId
+    this.activeHostId = match.hostId
+    void this.persist()
+    return {
+      ok: true,
+      previousHostId,
+      activeHostId: this.activeHostId,
+      hostName: match.hostName,
+    }
+  },
+
+  removeHost(hostId) {
+    const existing = this.hosts.get(hostId)
+    if (existing?.hostToken) {
+      this.revokedHostTokens.add(String(existing.hostToken))
+      if (this.revokedHostTokens.size > 500) {
+        const oldest = this.revokedHostTokens.values().next().value
+        this.revokedHostTokens.delete(oldest)
+      }
+    }
+    const existed = this.hosts.delete(hostId)
+    if (this.activeHostId === hostId) {
+      const next = this.hosts.keys().next().value || ''
+      this.activeHostId = next
+    }
+    void this.persist()
+    return { ok: existed }
+  },
+
+  queueCommand(hostId, commandPayload = {}) {
+    const cleanHostId = String(hostId ?? '').trim()
+    if (!cleanHostId) return { ok: false, error: 'hostId is required' }
+    const now = this.now()
+    let host = this.hosts.get(cleanHostId)
+    if (!host) {
+      host = {
+        hostId: cleanHostId,
+        hostName: cleanHostId,
+        platform: '',
+        arch: '',
+        identity: null,
+        trust: { status: 'unpinned', pinnedPublicKey: '', pinnedFingerprint: '' },
+        lastSeen: 0,
+        dshStats: {},
+        bridgeState: { tasks: [], approvals: [], workspaces: [] },
+        commands: [],
+        recentResults: [],
+      }
+      this.hosts.set(cleanHostId, host)
+    }
+    if (host.trust?.status === 'revoked') {
+      return { ok: false, error: `Host ${cleanHostId} is revoked` }
+    }
+    if (host.trust?.status === 'pending_approval') {
+      return { ok: false, statusCode: 403, error: `Host ${cleanHostId} is awaiting approval` }
+    }
+    const ageMs = host.lastSeen ? now - host.lastSeen : Infinity
+    const isActivelyOnline = Boolean(host.lastSeen && ageMs <= ACTIVE_HEARTBEAT_WINDOW_MS)
+    const cmdType = String(commandPayload.type ?? '').trim()
+    const isInteractivePrompt = cmdType === 'prompt' || cmdType === 'steer'
+    const isApprovalCmd = cmdType === 'approve' || cmdType === 'deny' || cmdType === 'approval'
+
+    let resolvedApprovalCode = ''
+    if (isApprovalCmd) {
+      const requestedDecision =
+        cmdType === 'approval' ? (commandPayload.allow !== false ? 'approve' : 'deny') : cmdType
+      const requestedOptionIndex =
+        commandPayload.optionIndex !== undefined
+          ? Number(commandPayload.optionIndex) || (requestedDecision === 'approve' ? 1 : 4)
+          : null
+      resolvedApprovalCode = String(commandPayload.code ?? '').trim().toUpperCase()
+      if (!resolvedApprovalCode && commandPayload.agentId && Array.isArray(host.bridgeState?.approvals)) {
+        const matched = host.bridgeState.approvals.find(a => a?.agentId === commandPayload.agentId)
+        if (matched?.code) resolvedApprovalCode = String(matched.code).trim().toUpperCase()
+      }
+      if (resolvedApprovalCode) {
+        const existingEntry = this.approvalLedger.get(`${cleanHostId}:${resolvedApprovalCode}`)
+        if (existingEntry && existingEntry.status === 'settling' && now <= existingEntry.expiresAt) {
+          const decisionConflict = existingEntry.decision !== requestedDecision
+          const optionConflict =
+            requestedOptionIndex !== null &&
+            existingEntry.optionIndex !== undefined &&
+            Number(existingEntry.optionIndex) !== requestedOptionIndex
+          if (decisionConflict || optionConflict) {
+            return {
+              ok: false,
+              statusCode: 409,
+              code: 'APPROVAL_CONFLICT',
+              conflict: true,
+              existingDecision: existingEntry.decision,
+              existingOptionIndex: existingEntry.optionIndex,
+              actionId: existingEntry.actionId,
+              error: `该审批正在同步「${existingEntry.decision === 'approve' ? '允许' : '拒绝'}」指令，无法同时改为相反决定`,
+            }
+          }
+          const existingCmd =
+            (host.commands ?? []).find(c => c?.id === existingEntry.actionId) || {
+              id: existingEntry.actionId,
+              type: cmdType,
+              code: resolvedApprovalCode,
+              allow: existingEntry.decision === 'approve',
+              optionIndex: existingEntry.optionIndex,
+              agentId: existingEntry.agentId,
+              createdAt: existingEntry.requestedAt,
+              expiresAt: existingEntry.expiresAt,
+            }
+          return {
+            ok: true,
+            deduplicated: true,
+            queued: !isActivelyOnline,
+            hostOnline: isActivelyOnline,
+            hostLastSeenAgeMs: Number.isFinite(ageMs) ? ageMs : null,
+            command: existingCmd,
+          }
+        }
+      }
+    }
+
+    const explicitCmdId = String(commandPayload.id ?? '').trim()
+    if (explicitCmdId) {
+      const existingQueued = (host.commands ?? []).find(c => c && c.id === explicitCmdId)
+      const existingInflight = (host.inflightCommands ?? []).find(c => c && c.id === explicitCmdId)
+      const existingResult = this.commandResultsById.get(explicitCmdId)
+      const matched =
+        existingQueued ||
+        existingInflight ||
+        (existingResult && existingResult.hostId === cleanHostId ? existingResult : null)
+      if (matched) {
+        return {
+          ok: true,
+          deduplicated: true,
+          queued: !isActivelyOnline,
+          hostOnline: isActivelyOnline,
+          hostLastSeenAgeMs: Number.isFinite(ageMs) ? ageMs : null,
+          command: matched,
+        }
+      }
+    }
+
+    if (Array.isArray(commandPayload.attachments) && commandPayload.attachments.length > 0) {
+      if (commandPayload.attachments.length > 4) {
+        return { ok: false, statusCode: 413, error: '单次最多上传 4 张图片附件' }
+      }
+      for (const att of commandPayload.attachments) {
+        const b64 = String(att?.dataBase64 || att?.base64 || '').trim()
+        if (!b64 || b64.length > 11_500_000) {
+          return { ok: false, statusCode: 413, error: '图片附件为空或单张超过 8MB 上限' }
+        }
+      }
+    }
+
+    // Approval commands ALWAYS enforce server-authoritative 45s TTL; client ttlMs/expiresAt cannot bypass it
+    const ttlMs = isApprovalCmd
+      ? APPROVAL_SETTLING_TTL_MS
+      : Number(commandPayload.ttlMs) > 0
+        ? Number(commandPayload.ttlMs)
+        : DEFAULT_COMMAND_TTL_MS
+    const expiresAt = isApprovalCmd
+      ? now + APPROVAL_SETTLING_TTL_MS
+      : commandPayload.expiresAt !== undefined
+        ? Number(commandPayload.expiresAt)
+        : isInteractivePrompt
+          ? now + ttlMs
+          : 0
+
+    const { expiresAt: _clientExpiresAt, ttlMs: _clientTtlMs, ...cleanPayload } = commandPayload
+    const cmd = {
+      id: commandPayload.id || `cmd-${randomBytes(4).toString('hex')}`,
+      createdAt: now,
+      queued: !isActivelyOnline,
+      ...cleanPayload,
+      ...(expiresAt > 0 ? { expiresAt } : {}),
+      ...(resolvedApprovalCode ? { code: resolvedApprovalCode } : {}),
+    }
+    if (isApprovalCmd && resolvedApprovalCode) {
+      const decision = cmdType === 'approval' ? (commandPayload.allow !== false ? 'approve' : 'deny') : cmdType
+      this.approvalLedger.set(`${cleanHostId}:${resolvedApprovalCode}`, {
+        actionId: cmd.id,
+        hostId: cleanHostId,
+        agentId: String(commandPayload.agentId || ''),
+        code: resolvedApprovalCode,
+        decision,
+        optionIndex: Number(commandPayload.optionIndex) || 1,
+        status: 'settling',
+        pulledByHost: false,
+        requestedAt: now,
+        expiresAt,
+        error: '',
+      })
+    }
+    host.commands.push(cmd)
+    if (cmd.silentPreview) {
+      this.silentPreviewCommandIds = this.silentPreviewCommandIds || new Set()
+      this.silentPreviewCommandIds.add(cmd.id)
+      if (this.silentPreviewCommandIds.size > 500) {
+        const oldest = this.silentPreviewCommandIds.values().next().value
+        this.silentPreviewCommandIds.delete(oldest)
+      }
+    }
+    void this.persist()
+    this.emitHostCommand(cleanHostId, host.commands.length)
+    this.emitStateChange('command_queued')
+    const { attachments: rawAttachments, ...echoCmd } = cmd
+    return {
+      ok: true,
+      queued: !isActivelyOnline,
+      hostOnline: isActivelyOnline,
+      hostLastSeenAgeMs: Number.isFinite(ageMs) ? ageMs : null,
+      command:
+        Array.isArray(rawAttachments) && rawAttachments.length > 0
+          ? { ...echoCmd, attachmentCount: rawAttachments.length }
+          : cmd,
+    }
+  },
+
+  cancelCommand(cmdId) {
+    const targetId = String(cmdId ?? '').trim()
+    if (!targetId) return { ok: false, error: 'cmdId is required' }
+    const now = this.now()
+    for (const host of this.hosts.values()) {
+      const idx = (host.commands ?? []).findIndex(c => c?.id === targetId)
+      if (idx !== -1) {
+        const [removed] = host.commands.splice(idx, 1)
+        for (const [k, entry] of this.approvalLedger.entries()) {
+          if (
+            entry?.actionId === targetId ||
+            (removed?.code && k === `${host.hostId}:${String(removed.code).trim().toUpperCase()}`)
+          ) {
+            this.approvalLedger.delete(k)
+          }
+        }
+        const cancelledRes = {
+          id: targetId,
+          type: removed?.type || '',
+          agentId: removed?.agentId || '',
+          ok: false,
+          cancelled: true,
+          error: '已取消排队中的指令',
+          at: now,
+        }
+        host.recentResults = host.recentResults ?? []
+        host.recentResults.push(cancelledRes)
+        this.commandResultsById.set(targetId, { hostId: host.hostId, ...cancelledRes })
+        void this.persist()
+        this.emitStateChange('command_cancelled')
+        return { ok: true, cancelled: true, commandId: targetId, hostId: host.hostId }
+      }
+    }
+    return { ok: false, error: '该指令已执行或不存在' }
+  },
+
+  getCommandResult(cmdId) {
+    return this.commandResultsById.get(cmdId) || null
+  },
+
+  addSnapshot({ meta = {}, dataBase64 = '', migrationId = '', authHostId = '' } = {}) {
+    if (!dataBase64) throw new Error('Snapshot dataBase64 is empty')
+    const id = `snap-${this.now().toString(36)}-${randomBytes(8).toString('hex')}`
+    const safeMeta = authHostId ? { ...meta, hostId: authHostId } : { ...meta }
+    const entry = {
+      id,
+      createdAt: this.now(),
+      meta: {
+        ...safeMeta,
+        compressedBytes: Number(safeMeta.compressedBytes) || Buffer.from(dataBase64, 'base64').length,
+      },
+      dataBase64,
+    }
+    this.snapshots.set(id, entry)
+    while (this.snapshots.size > MAX_SNAPSHOTS) {
+      const oldestKey = this.snapshots.keys().next().value
+      this.snapshots.delete(oldestKey)
+    }
+
+    if (migrationId && this.migrations.has(migrationId)) {
+      const job = this.migrations.get(migrationId)
+      // Prevent cross-host migration hijacking: if uploaded by a host token, it MUST be the migration's sourceHostId
+      if (authHostId && job.sourceHostId && job.sourceHostId !== authHostId) {
+        return {
+          id,
+          createdAt: entry.createdAt,
+          meta: entry.meta,
+          migrationIgnored: true,
+        }
+      }
+      job.snapshotId = id
+      job.status = 'importing'
+      job.updatedAt = this.now()
+      const importQueued = this.queueCommand(job.targetHostId, {
+        type: 'import_snapshot',
+        snapshotId: id,
+        migrationId,
+        skipCredentials: job.includeCredentials !== true,
+      })
+      job.importCommandId = importQueued.command?.id || ''
+
+      if (job.wipeSource) {
+        const wipeQueued = this.queueCommand(job.sourceHostId, {
+          type: 'wipe_host',
+          backupFirst: false,
+          keepCredentials: job.keepCredentials !== false,
+          migrationId,
+        })
+        job.wipeCommandId = wipeQueued.command?.id || ''
+      }
+      if (job.switchFeishu !== false) {
+        this.activateHost(job.targetHostId)
+      }
+    }
+
+    void this.persist()
+    return {
+      id,
+      createdAt: entry.createdAt,
+      meta: entry.meta,
+    }
+  },
+
+  getSnapshot(snapshotId) {
+    return this.snapshots.get(snapshotId) || null
+  },
+
+  deleteSnapshot(snapshotId) {
+    const ok = this.snapshots.delete(snapshotId)
+    void this.persist()
+    return { ok }
+  },
+
+  startMigration({
+    sourceHostId,
+    targetHostId,
+    wipeSource = false,
+    keepCredentials = true,
+    includeCredentials = false,
+    switchFeishu = true,
+  } = {}) {
+    if (!sourceHostId || !targetHostId) {
+      return { ok: false, error: '必须选择源电脑和目标电脑' }
+    }
+    if (sourceHostId === targetHostId) {
+      return { ok: false, error: '源电脑与目标电脑不能相同' }
+    }
+    const source = this.hosts.get(sourceHostId)
+    const target = this.hosts.get(targetHostId)
+    if (!source) return { ok: false, error: `找不到源电脑: ${sourceHostId}` }
+    if (!target) return { ok: false, error: `找不到目标电脑: ${targetHostId}` }
+
+    const migrationId = `mig-${this.now().toString(36)}-${randomBytes(3).toString('hex')}`
+    const job = {
+      id: migrationId,
+      sourceHostId,
+      sourceHostName: source.hostName || sourceHostId,
+      targetHostId,
+      targetHostName: target.hostName || targetHostId,
+      wipeSource: Boolean(wipeSource),
+      keepCredentials: keepCredentials !== false,
+      includeCredentials: Boolean(includeCredentials),
+      switchFeishu: switchFeishu !== false,
+      status: 'exporting',
+      snapshotId: '',
+      exportCommandId: '',
+      importCommandId: '',
+      wipeCommandId: '',
+      error: '',
+      createdAt: this.now(),
+      updatedAt: this.now(),
+    }
+    this.migrations.set(migrationId, job)
+
+    const queued = this.queueCommand(sourceHostId, {
+      type: 'export_snapshot',
+      migrationId,
+      includeCredentials: job.includeCredentials,
+      note: `迁移 ${job.sourceHostName} -> ${job.targetHostName}`,
+    })
+    job.exportCommandId = queued.command?.id || ''
+
+    void this.persist()
+    return { ok: true, migration: job }
+  },
+
+  onCommandResult(hostId, res = {}) {
+    const now = this.now()
+    const host = this.hosts.get(hostId)
+    if (res.type === 'revert_to_step' && res.ok && res.agentId) {
+      this.fullTranscriptCache.delete(`${hostId}:${res.agentId}`)
+    }
+    if (res.type === 'load_full_transcript' && res.ok && res.agentId && Array.isArray(res.transcript)) {
+      const liveTask = (host?.bridgeState?.tasks || []).find(t => t?.id === res.agentId)
+      this.fullTranscriptCache.set(`${hostId}:${res.agentId}`, {
+        at: now,
+        sessionRev: liveTask?.sessionRev || '',
+        totalCount: Number(res.totalCount) || res.transcript.length,
+        transcript: res.transcript,
+      })
+    }
+    if (res.type === 'approve' || res.type === 'deny' || res.type === 'approval' || res.code) {
+      const code = String(res.code || '').trim().toUpperCase()
+      let ledgerEntry = null
+      if (res.id) {
+        for (const entry of this.approvalLedger.values()) {
+          if (entry.hostId === hostId && entry.actionId === res.id) {
+            ledgerEntry = entry
+            break
+          }
+        }
+      }
+      if (!ledgerEntry && code) {
+        const byCode = this.approvalLedger.get(`${hostId}:${code}`)
+        // Only settle by code when res.id is absent or matches the active actionId (never let a stale result settle a newer actionId)
+        if (byCode && (!res.id || !byCode.actionId || byCode.actionId === res.id)) {
+          ledgerEntry = byCode
+        }
+      }
+      if (ledgerEntry) {
+        if (res.ok !== false) {
+          ledgerEntry.status = 'settled'
+          ledgerEntry.settledAt = now
+          ledgerEntry.expiresAt = now + APPROVAL_SETTLED_COOL_MS
+          ledgerEntry.error = ''
+        } else {
+          ledgerEntry.status = 'failed'
+          ledgerEntry.failedAt = now
+          ledgerEntry.expiresAt = now + 60_000
+          ledgerEntry.error = String(res.error || res.message || '电脑端执行审批失败')
+        }
+      }
+    }
+    if (host) {
+      if (res.type === 'list_files' && res.ok) {
+        host.lastFsListing = {
+          at: this.now(),
+          agentId: res.agentId || '',
+          rootCwd: res.rootCwd,
+          subDir: res.subDir,
+          entries: res.entries,
+        }
+      } else if (res.type === 'read_file' && res.ok) {
+        const at = this.now()
+        const isSilent = Boolean(
+          res.silentPreview || (res.id && this.silentPreviewCommandIds && this.silentPreviewCommandIds.has(res.id)),
+        )
+        if (res.id && this.silentPreviewCommandIds) {
+          this.silentPreviewCommandIds.delete(res.id)
+        }
+        const sanitized = this.sanitizeFilePreviewForState(
+          hostId,
+          {
+            at,
+            agentId: res.agentId || '',
+            relPath: res.relPath,
+            name: res.name,
+            ext: res.ext,
+            size: res.size,
+            kind: res.kind,
+            mime: res.mime || res.mimeType,
+            content: res.content,
+            dataBase64: res.dataBase64,
+          },
+          { silentPreview: isSilent },
+        )
+        if (!isSilent) {
+          host.lastFilePreview = sanitized
+        }
+      } else if (res.type === 'share_session' && res.ok) {
+        host.lastShareResult = {
+          at: this.now(),
+          shareId: res.shareId,
+          shareUrl: res.shareUrl,
+          title: res.title,
+        }
+      }
+    }
+
+    for (const job of this.migrations.values()) {
+      if (job.status === 'completed' || job.status === 'failed') continue
+      if (res.id === job.exportCommandId && (!job.sourceHostId || hostId === job.sourceHostId) && !res.ok) {
+        job.status = 'failed'
+        job.error = res.error || '源电脑导出快照失败'
+        job.updatedAt = this.now()
+      } else if (res.id === job.importCommandId && (!job.targetHostId || hostId === job.targetHostId)) {
+        if (res.ok) {
+          job.status = 'completed'
+          job.updatedAt = this.now()
+        } else {
+          job.status = 'failed'
+          job.error = res.error || '目标电脑恢复快照失败'
+          job.updatedAt = this.now()
+        }
+      }
+    }
+  },
+}
