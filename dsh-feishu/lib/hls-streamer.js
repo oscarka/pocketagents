@@ -234,6 +234,15 @@ export function buildVodM3u8Content(durationSec, segSeconds = HLS_SEG_SECONDS) {
   return { m3u8: lines.join('\n') + '\n', segCount }
 }
 
+export function normalizeHlsQuality(quality = '', raw = false) {
+  if (raw) return 'raw'
+  const q = String(quality || '').trim().toLowerCase()
+  if (q === 'raw' || q === 'orig' || q === 'original') return 'raw'
+  if (q === '480p' || q === 'compact' || q === 'low' || q === 'eco') return '480p'
+  if (q === '720p' || q === 'hd' || q === 'medium') return '720p'
+  return ''
+}
+
 function shouldUseLosslessHlsCopy(info, videoProbe, durationSec, raw = false) {
   const isAvc = videoProbe?.codec === 'avc1' || videoProbe?.codec === 'avc3'
   if (raw && isAvc && videoProbe?.universalDirectPlay) {
@@ -329,24 +338,27 @@ function buildFfmpegHlsArgs({ realFile, dirPath, mode, startSeg = 0, encoderKind
     ]
   }
 
-  const vf = "scale='min(1280,trunc(iw/2)*2)':-2,format=yuv420p"
+  const isCompact480 = mode === 'pv480'
+  const vf = isCompact480
+    ? "scale='if(gte(iw,ih),-2,min(480,iw))':'if(gte(iw,ih),min(480,ih),-2)',scale='trunc(iw/2)*2':'trunc(ih/2)*2',format=yuv420p"
+    : "scale='min(1280,trunc(iw/2)*2)':-2,format=yuv420p"
   const videoCodecArgs =
     encoderKind === 'videotoolbox'
       ? [
           '-vf',
           vf,
           '-fpsmax',
-          '30',
+          isCompact480 ? '24' : '30',
           '-c:v',
           'h264_videotoolbox',
           '-profile:v',
           'main',
           '-b:v',
-          '850k',
+          isCompact480 ? '360k' : '850k',
           '-maxrate',
-          '1150k',
+          isCompact480 ? '480k' : '1150k',
           '-bufsize',
-          '2300k',
+          isCompact480 ? '960k' : '2300k',
           '-allow_sw',
           '1',
           '-force_key_frames',
@@ -356,7 +368,7 @@ function buildFfmpegHlsArgs({ realFile, dirPath, mode, startSeg = 0, encoderKind
           '-vf',
           vf,
           '-fpsmax',
-          '30',
+          isCompact480 ? '24' : '30',
           '-c:v',
           'libx264',
           '-preset',
@@ -366,11 +378,11 @@ function buildFfmpegHlsArgs({ realFile, dirPath, mode, startSeg = 0, encoderKind
           '-pix_fmt',
           'yuv420p',
           '-crf',
-          '27',
+          isCompact480 ? '29' : '27',
           '-maxrate',
-          '1000k',
+          isCompact480 ? '460k' : '1000k',
           '-bufsize',
-          '2000k',
+          isCompact480 ? '920k' : '2000k',
           '-sc_threshold',
           '0',
           '-force_key_frames',
@@ -396,7 +408,7 @@ function buildFfmpegHlsArgs({ realFile, dirPath, mode, startSeg = 0, encoderKind
     '-c:a',
     'aac',
     '-b:a',
-    '96k',
+    isCompact480 ? '48k' : '96k',
     '-ac',
     '2',
     '-f',
@@ -589,7 +601,7 @@ async function ensureSegmentFileOnDisk(
 async function getOrCreateHlsSession(
   realFile,
   info,
-  { videoProbe = null, raw = false, forcePv720 = false, dshHome = '', execImpl = execFileAsync } = {},
+  { videoProbe = null, raw = false, quality = '', forcePv720 = false, dshHome = '', execImpl = execFileAsync } = {},
 ) {
   ensureHlsCleanupScheduler(dshHome)
   const durationSec = await probeVideoDurationSec(realFile, info, {
@@ -597,11 +609,21 @@ async function getOrCreateHlsSession(
     execImpl,
   })
   const fileKey = `${realFile}:${info.size}:${Math.round(info.mtimeMs)}`
-  const useCopy =
-    !forcePv720 &&
-    (raw || !hlsCopyBypassSet.has(fileKey)) &&
-    shouldUseLosslessHlsCopy(info, videoProbe, durationSec, raw)
-  const mode = useCopy ? 'copy' : 'pv720'
+  const normQuality = normalizeHlsQuality(quality, raw)
+  let mode = 'pv720'
+  if (normQuality === '480p') {
+    mode = 'pv480'
+  } else if (normQuality === '720p') {
+    mode = 'pv720'
+  } else if (normQuality === 'raw') {
+    mode = shouldUseLosslessHlsCopy(info, videoProbe, durationSec, true) ? 'copy' : 'pv720'
+  } else {
+    const useCopy =
+      !forcePv720 &&
+      !hlsCopyBypassSet.has(fileKey) &&
+      shouldUseLosslessHlsCopy(info, videoProbe, durationSec, false)
+    mode = useCopy ? 'copy' : 'pv720'
+  }
   const hash = createHash('sha1')
     .update(`${realFile}:${info.size}:${Math.round(info.mtimeMs)}:${mode}:hlsv2-${HLS_SEG_SECONDS}s`)
     .digest('hex')
@@ -646,6 +668,7 @@ export async function prepareWorkspaceHlsPlaylist(
   {
     videoProbe = null,
     raw = false,
+    quality = '',
     dshHome = '',
     execImpl = execFileAsync,
     spawnImpl = spawn,
@@ -659,9 +682,11 @@ export async function prepareWorkspaceHlsPlaylist(
   }
   const { realFile, info } = resolvedFile
   const fileKey = `${realFile}:${info.size}:${Math.round(info.mtimeMs)}`
+  const normQuality = normalizeHlsQuality(quality, raw)
   let session = await getOrCreateHlsSession(realFile, info, {
     videoProbe,
-    raw,
+    raw: normQuality === 'raw',
+    quality: normQuality,
     dshHome,
     execImpl,
   })
@@ -760,6 +785,7 @@ export async function prepareWorkspaceHlsSegment(
   {
     videoProbe = null,
     raw = false,
+    quality = '',
     dshHome = '',
     execImpl = execFileAsync,
     spawnImpl = spawn,
@@ -777,9 +803,11 @@ export async function prepareWorkspaceHlsSegment(
   }
 
   const { realFile, info } = resolvedFile
+  const normQuality = normalizeHlsQuality(quality, raw)
   const session = await getOrCreateHlsSession(realFile, info, {
     videoProbe,
-    raw,
+    raw: normQuality === 'raw',
+    quality: normQuality,
     dshHome,
     execImpl,
   })

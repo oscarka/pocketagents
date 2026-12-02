@@ -117,7 +117,55 @@ export const fastFsTunnelMethods = {
     return hit
   },
 
-  buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, segment = '' } = {}) {
+  buildHlsMasterPlaylist({
+    hostId,
+    path: reqPath,
+    cwd = '',
+    agentId = '',
+    mediaTicket = '',
+    token = '',
+    startQuality = '480p',
+  } = {}) {
+    const buildVariantUrl = extraParams => {
+      const qp = new URLSearchParams({
+        path: String(reqPath || ''),
+        ...(cwd ? { cwd: String(cwd) } : {}),
+        ...(agentId ? { agentId: String(agentId) } : {}),
+        ...extraParams,
+        ...(mediaTicket ? { mt: String(mediaTicket) } : token ? { token: String(token) } : {}),
+      }).toString()
+      return `/api/hosts/${encodeURIComponent(String(hostId || ''))}/fs/hls/index.m3u8?${qp}`
+    }
+    const variants = {
+      '480p': {
+        inf: '#EXT-X-STREAM-INF:BANDWIDTH=480000,AVERAGE-BANDWIDTH=400000,RESOLUTION=854x480,NAME="480p"',
+        url: buildVariantUrl({ q: '480p' }),
+      },
+      '720p': {
+        inf: '#EXT-X-STREAM-INF:BANDWIDTH=1150000,AVERAGE-BANDWIDTH=950000,RESOLUTION=1280x720,NAME="720p"',
+        url: buildVariantUrl({ q: '720p' }),
+      },
+      raw: {
+        inf: '#EXT-X-STREAM-INF:BANDWIDTH=2600000,AVERAGE-BANDWIDTH=2200000,NAME="Original"',
+        url: buildVariantUrl({ raw: '1' }),
+      },
+    }
+    const start = String(startQuality || '').trim().toLowerCase()
+    const order =
+      start === '720p'
+        ? ['720p', '480p', 'raw']
+        : start === 'raw'
+          ? ['raw', '720p', '480p']
+          : ['480p', '720p', 'raw']
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-INDEPENDENT-SEGMENTS']
+    for (const key of order) {
+      lines.push(variants[key].inf)
+      lines.push(variants[key].url)
+    }
+    return `${lines.join('\n')}\n`
+  },
+
+  buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, quality = '', segment = '' } = {}) {
     const cleanHost = String(hostId ?? '').trim()
     const cleanSeg = String(segment ?? '').trim()
     const cleanHash = String(sessionHash ?? '').trim()
@@ -128,7 +176,8 @@ export const fastFsTunnelMethods = {
     }
     if (!cleanPath) return ''
     const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
-    return `${cleanHost}::${cleanCwd}::${cleanPath}::${raw ? 'raw' : 'std'}::${cleanSeg}`
+    const cleanQ = raw ? 'raw' : (String(quality || '').trim().toLowerCase() || 'std')
+    return `${cleanHost}::${cleanCwd}::${cleanPath}::${cleanQ}::${cleanSeg}`
   },
 
   storeHlsSegmentCache(key, entry, ttlMs = 10 * 60_000) {

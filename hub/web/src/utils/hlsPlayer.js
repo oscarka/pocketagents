@@ -52,7 +52,9 @@ export async function attachSmartHlsPlayer(
   // 1. iPhone / iPad / macOS Safari: use Apple's zero-overhead native C++ HLS engine directly
   if (canNative && isAppleSafariOrIosWebKit()) {
     videoEl.dataset.dshHlsActive = 'native';
-    videoEl.src = hlsUrl;
+    if (videoEl.getAttribute('src') !== hlsUrl) {
+      videoEl.src = hlsUrl;
+    }
     return true;
   }
 

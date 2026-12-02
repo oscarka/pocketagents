@@ -2,7 +2,43 @@
 // Extracted from controller.js (Wave 3) with explicit dependency injection.
 
 import { esc } from '../utils/format.ts';
-import { buildFastStreamUrl, refreshMediaUrlAuth } from '../utils/filePreview.ts';
+import {
+  buildFastStreamUrl,
+  buildInlineVideoHlsUrl,
+  getSavedVideoQualityPref,
+  refreshMediaUrlAuth,
+} from '../utils/filePreview.ts';
+
+let cachedNativeHlsSupport = null;
+function supportsNativeHlsInline(documentRef) {
+  if (cachedNativeHlsSupport !== null) return cachedNativeHlsSupport;
+  try {
+    const nav = typeof navigator !== 'undefined' ? navigator : null;
+    const ua = String(nav?.userAgent || '');
+    const isApple =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (nav?.platform === 'MacIntel' && Number(nav?.maxTouchPoints) > 1) ||
+      (/AppleWebKit/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/i.test(ua));
+    if (!isApple || !documentRef?.createElement) {
+      cachedNativeHlsSupport = false;
+      return false;
+    }
+    const v = documentRef.createElement('video');
+    cachedNativeHlsSupport = Boolean(
+      v?.canPlayType?.('application/vnd.apple.mpegurl') || v?.canPlayType?.('application/x-mpegURL')
+    );
+  } catch {
+    cachedNativeHlsSupport = false;
+  }
+  return cachedNativeHlsSupport;
+}
+
+function inlineQualityCaptionLabel(q) {
+  if (q === '480p') return '⚡ 480p 省流';
+  if (q === '720p') return '📺 720p 高清';
+  if (q === 'raw') return '🎞️ 无损原画';
+  return '✨ 自动画质';
+}
 
 export function createInlineMediaController(deps = {}) {
   const {
@@ -68,6 +104,9 @@ export function createInlineMediaController(deps = {}) {
     const pendingVideos = Array.from(containerEl.querySelectorAll('.md-local-video-pending[data-local-video-path]'));
     if (pendingVideos.length > 0) {
       if (windowRef) windowRef.__dshInlineVideoCache = windowRef.__dshInlineVideoCache || {};
+      const qPref = getSavedVideoQualityPref();
+      const useNativeHlsSrc = supportsNativeHlsInline(documentRef);
+      const qLabel = inlineQualityCaptionLabel(qPref);
       for (const vNode of pendingVideos) {
         const vPath = vNode.getAttribute('data-local-video-path') || '';
         if (!vPath) continue;
@@ -79,12 +118,14 @@ export function createInlineMediaController(deps = {}) {
           agentId: session.id || '',
           mediaTicket: mt,
         });
-        const vHlsSrc = vFallbackSrc.replace('/fs/stream?', '/fs/hls/index.m3u8?');
+        const vHlsSrc = buildInlineVideoHlsUrl(vFallbackSrc, qPref, mt);
+        const initialSrc = useNativeHlsSrc && vHlsSrc ? vHlsSrc : vFallbackSrc;
         if (windowRef) windowRef.__dshInlineVideoCache[vPath] = vFallbackSrc;
         vNode.classList.remove('md-local-video-pending');
         vNode.removeAttribute('onclick');
-        // Set `src` directly (with preload="none") so iOS WebKit native controls stay tappable even before onplay upgrades to HLS
-        vNode.innerHTML = `<video class="md-inline-video" src="${vFallbackSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc(baseName)} · 点此打开大屏预览</span>`;
+        // On iOS/Safari, point `src` directly to the adaptive HLS playlist (still `preload="none"` so 0 bytes load
+        // until tapped) to avoid wasting bandwidth fetching the raw uncompressed MP4 before `onplay` switches to HLS.
+        vNode.innerHTML = `<video class="md-inline-video" src="${initialSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" data-video-quality="${esc(qPref)}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc(baseName)} · ${esc(qLabel)} · 点此大屏/切画质</span>`;
       }
     }
 

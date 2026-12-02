@@ -3951,6 +3951,7 @@ export async function prepareWorkspaceHlsRequest(
   {
     item = 'index.m3u8',
     raw = false,
+    quality = '',
     dshHome = '',
     extraRoots = [],
     sessionReferencedFiles = null,
@@ -3976,6 +3977,7 @@ export async function prepareWorkspaceHlsRequest(
       return prepareWorkspaceHlsPlaylist(resolved, {
         videoProbe,
         raw,
+        quality,
         dshHome,
         execImpl,
         ...(spawnImpl ? { spawnImpl } : {}),
@@ -3985,6 +3987,7 @@ export async function prepareWorkspaceHlsRequest(
     return prepareWorkspaceHlsSegment(resolved, item, {
       videoProbe,
       raw,
+      quality,
       dshHome,
       execImpl,
       ...(spawnImpl ? { spawnImpl } : {}),

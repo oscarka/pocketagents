@@ -21,9 +21,31 @@ import {
 } from '../utils/filePreview.ts';
 import { applyLangToDom } from '../utils/i18n.js';
 import { getHostProjects } from '../state/session-store.js';
-import { describeVideoPreviewStatus } from './video-playback.js';
+import { describeVideoPreviewStatus, resolveEffectiveVideoQuality } from './video-playback.js';
 
 export const FILES_CARD_STATE_KEY = 'dsh_files_card_state_v1';
+
+function buildVideoQualityControlsHtml(hostId, videoMetaUi, inDrawer) {
+  if (!videoMetaUi?.canHls) {
+    return `<button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">${esc(videoMetaUi?.toggleLabel || '🔄 播不出？转码兼容播放')}</button>`;
+  }
+  const activeQ = videoMetaUi.activeQuality || 'auto';
+  const items = [
+    { key: 'auto', label: '✨ 自动' },
+    { key: '480p', label: '⚡ 480p' },
+    { key: '720p', label: '📺 720p' },
+    { key: 'raw', label: '🎞️ 原画' },
+  ];
+  return `<div class="video-quality-group" data-video-quality-controls="1" style="display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:999px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.22);">
+    ${items.map(it => {
+      const active = activeQ === it.key;
+      const activeStyle = active
+        ? 'background:#2563eb;color:#ffffff;border-color:#3b82f6;font-weight:600;'
+        : 'background:transparent;color:#cbd5e1;border-color:transparent;';
+      return `<button type="button" class="media-toolbar-pill" data-vq-opt="${it.key}" aria-pressed="${active ? 'true' : 'false'}" style="padding:4px 9px;font-size:11.5px;${activeStyle}" onclick="setVideoQualityMode('${escJsStr(hostId)}', '${it.key}', ${inDrawer ? 'true' : 'false'})">${it.label}</button>`;
+    }).join('')}
+  </div>`;
+}
 
 export function sleepMs(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -634,7 +656,8 @@ export function createFilePreviewController(deps = {}) {
       const stableStamp = kind === 'image' && preview.streamUrl
         ? `r${preview._reloadNonce || 0}`
         : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
-      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
+      const activeVideoQ = kind === 'video' ? resolveEffectiveVideoQuality(preview) : '';
+      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
       if (body.dataset.dshPreviewKey === previewKey && body.querySelector('.file-preview-body')) return;
       body.dataset.dshPreviewKey = previewKey;
       const lines = String(preview.content || '').split('\n');
@@ -665,10 +688,10 @@ export function createFilePreviewController(deps = {}) {
         ? buildPreviewErrorBodyHtml(preview, host.hostId, true)
         : kind === 'video'
         ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ''} ${preview._resumeAutoPlay ? 'data-resume-auto-play="1"' : ''} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
-                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr(host.hostId)}', true)">${esc(videoMetaUi.toggleLabel)}</button>
+                 ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, true)}
                  ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
                </div>
              </div>`
@@ -710,6 +733,8 @@ export function createFilePreviewController(deps = {}) {
       if (isMarkdown && !rawMdMode) {
         void hydrateInlineChatImages(found.session, body);
       } else if (kind === 'video') {
+        delete preview._resumeAtSec;
+        delete preview._resumeAutoPlay;
         const vidEl = body.querySelector('video.file-preview-video');
         if (vidEl) void mountSmartVideoElement(vidEl);
       } else if (kind === 'image') {
@@ -1152,7 +1177,8 @@ export function createFilePreviewController(deps = {}) {
       const stableStamp = kind === 'image' && preview.streamUrl
         ? `r${preview._reloadNonce || 0}`
         : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
-      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
+      const activeVideoQ = kind === 'video' ? resolveEffectiveVideoQuality(preview) : '';
+      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
       if (container.dataset.dshPreviewKey === previewKey && container.querySelector('.file-preview-body')) return;
       container.dataset.dshPreviewKey = previewKey;
       const lines = String(preview.content || '').split('\n');
@@ -1183,10 +1209,10 @@ export function createFilePreviewController(deps = {}) {
         ? buildPreviewErrorBodyHtml(preview, host.hostId, false)
         : kind === 'video'
         ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc(videoHlsSrc(preview, mt))}" data-fallback-src="${esc(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ''} ${preview._resumeAutoPlay ? 'data-resume-auto-play="1"' : ''} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? '1' : '0'}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
-                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr(host.hostId)}', false)">${esc(videoMetaUi.toggleLabel)}</button>
+                 ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, false)}
                  ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
                </div>
              </div>`
@@ -1229,6 +1255,8 @@ export function createFilePreviewController(deps = {}) {
       if (isMarkdown && !rawMdMode && firstSession) {
         void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container);
       } else if (kind === 'video') {
+        delete preview._resumeAtSec;
+        delete preview._resumeAutoPlay;
         const vidEl = container.querySelector('video.file-preview-video');
         if (vidEl) void mountSmartVideoElement(vidEl);
       } else if (kind === 'image') {
@@ -1352,6 +1380,7 @@ export function createFilePreviewController(deps = {}) {
         next._origImage = Boolean(prev._origImage);
         next._transcodeVideo = Boolean(prev._transcodeVideo);
         next._rawVideo = Boolean(prev._rawVideo);
+        if (prev._videoQuality) next._videoQuality = prev._videoQuality;
         if (!next.videoProbe && prev.videoProbe) next.videoProbe = prev.videoProbe;
         if (!next.streamUrl && prev.streamUrl) next.streamUrl = prev.streamUrl;
         if ((next.content === undefined || prev._fullHtmlFetched) && prev.content !== undefined) {
@@ -1391,6 +1420,7 @@ export function createFilePreviewController(deps = {}) {
           next._origImage = Boolean(pinned._origImage);
           next._transcodeVideo = Boolean(pinned._transcodeVideo);
           next._rawVideo = Boolean(pinned._rawVideo);
+          if (pinned._videoQuality) next._videoQuality = pinned._videoQuality;
           next[flagKey] = true;
           pinnedMapObj[host.hostId] = next;
         }

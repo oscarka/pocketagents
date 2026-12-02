@@ -21,6 +21,58 @@ export interface FilePreviewRetryContext {
   backupRelPath?: string;
 }
 
+export type VideoQualityPref = 'auto' | '480p' | '720p' | 'raw';
+
+const VIDEO_QUALITY_STORAGE_KEY = 'dsh_video_quality_v1';
+
+export function normalizeVideoQualityPref(val: unknown): VideoQualityPref {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === '480p' || s === 'compact') return '480p';
+  if (s === '720p' || s === 'hd') return '720p';
+  if (s === 'raw' || s === 'orig' || s === 'original') return 'raw';
+  return 'auto';
+}
+
+export function getSavedVideoQualityPref(): VideoQualityPref {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(VIDEO_QUALITY_STORAGE_KEY);
+      if (saved) return normalizeVideoQualityPref(saved);
+    }
+  } catch { }
+  return 'auto';
+}
+
+export function saveVideoQualityPref(quality: VideoQualityPref): VideoQualityPref {
+  const clean = normalizeVideoQualityPref(quality);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(VIDEO_QUALITY_STORAGE_KEY, clean);
+    }
+  } catch { }
+  return clean;
+}
+
+export function estimateInitialAbrStartQuality(): '480p' | '720p' {
+  try {
+    const nav = typeof navigator !== 'undefined' ? (navigator as any) : null;
+    const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection || null;
+    if (conn) {
+      if (conn.saveData) return '480p';
+      const downlink = Number(conn.downlink || 0);
+      const rtt = Number(conn.rtt || 0);
+      const eff = String(conn.effectiveType || '').toLowerCase();
+      if (eff === 'slow-2g' || eff === '2g' || eff === '3g') return '480p';
+      if (downlink >= 6 && (rtt === 0 || rtt <= 80)) {
+        const ua = String(nav?.userAgent || '');
+        const isMobile = /iPhone|iPad|iPod|Android|Mobile/i.test(ua);
+        if (!isMobile || downlink >= 10) return '720p';
+      }
+    }
+  } catch { }
+  return '480p';
+}
+
 export interface FilePreviewData {
   at?: number;
   name?: string;
@@ -48,6 +100,7 @@ export interface FilePreviewData {
   _origImage?: boolean;
   _transcodeVideo?: boolean;
   _rawVideo?: boolean;
+  _videoQuality?: VideoQualityPref;
   _showInDrawer?: boolean;
   _showInMain?: boolean;
   _reloadNonce?: number;
@@ -194,14 +247,36 @@ export function videoPreviewSrc(preview: FilePreviewData, mediaTicket = ''): str
   return appendMediaAuth(withMode, mediaTicket);
 }
 
+export function buildInlineVideoHlsUrl(
+  rawStreamUrl: string,
+  qualityPref?: VideoQualityPref,
+  mediaTicket = ''
+): string {
+  if (!rawStreamUrl || !rawStreamUrl.includes('/fs/stream')) return '';
+  const q = normalizeVideoQualityPref(qualityPref || getSavedVideoQualityPref());
+  let targetUrl = '';
+  if (q === 'auto') {
+    const masterBase = rawStreamUrl.replace('/fs/stream', '/fs/hls/master.m3u8');
+    const sep = masterBase.includes('?') ? '&' : '?';
+    targetUrl = `${masterBase}${sep}start=${estimateInitialAbrStartQuality()}`;
+  } else {
+    const hlsBase = rawStreamUrl.replace('/fs/stream', '/fs/hls/index.m3u8');
+    const sep = hlsBase.includes('?') ? '&' : '?';
+    targetUrl = q === 'raw' ? `${hlsBase}${sep}raw=1` : `${hlsBase}${sep}q=${q}`;
+  }
+  return appendMediaAuth(targetUrl, mediaTicket);
+}
+
 export function videoHlsSrc(preview: FilePreviewData, mediaTicket = ''): string {
   if (!preview || preview.hlsAvailable === false || preview._transcodeVideo) return '';
   const raw = preview.streamUrl || '';
   if (!raw || !raw.includes('/fs/stream')) return '';
-  const hlsBase = raw.replace('/fs/stream', '/fs/hls/index.m3u8');
-  const sep = hlsBase.includes('?') ? '&' : '?';
-  const withMode = preview._rawVideo ? `${hlsBase}${sep}raw=1` : hlsBase;
-  return appendMediaAuth(withMode, mediaTicket);
+  const effectiveQ: VideoQualityPref = preview._rawVideo
+    ? 'raw'
+    : preview._videoQuality
+      ? normalizeVideoQualityPref(preview._videoQuality)
+      : getSavedVideoQualityPref();
+  return buildInlineVideoHlsUrl(raw, effectiveQ, mediaTicket);
 }
 
 export function audioPreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {

@@ -4998,6 +4998,14 @@ var EXACT_ZH_TO_EN = {
 	"✨ 切回智能兼容秒播": "✨ Back to Smart Stream",
 	"✨ 切回自适应秒播流": "✨ Adaptive HLS Stream",
 	"🎞️ 切换无损原画流": "🎞️ Lossless Raw Stream",
+	"✨ 自动": "✨ Auto",
+	"⚡ 480p": "⚡ 480p",
+	"📺 720p": "📺 720p",
+	"🎞️ 原画": "🎞️ Raw",
+	"✨ 已切为自动画质（弱网 480p，快网自动升 720p/原画）": "✨ Switched to Auto quality (480p on slow links, auto 720p/Original on fast links)",
+	"⚡ 已切为 480p 极速省流（体积小 3-4 倍）": "⚡ Locked 480p Compact Data-Saver (3-4x smaller)",
+	"📺 已切为 720p 高清流畅": "📺 Locked 720p Crisp HD",
+	"🎞️ 已切为无损原画 HLS 切片流": "🎞️ Locked Lossless Original HLS Stream",
 	"🎞️ 尝试原片直出": "🎞️ Raw Original Stream",
 	"🔄 强制重编码兼容流": "🔄 Force Compat Transcode",
 	"🔄 播不出？转码兼容播放": "🔄 Compat Transcode",
@@ -5573,6 +5581,13 @@ var REGEX_ZH_TO_EN = [
 	[/^⏳ 已拉取 (.+)…$/, "⏳ Downloaded $1…"],
 	[/^🎬 (.+) · ⚡ P2P 极速直连 · 零缓冲秒播$/, "🎬 $1 · ⚡ P2P Direct Zero-Buffer"],
 	[/^🎬 (.+) · ⚡ HLS 切片秒播 · 抗弱网零卡死$/, "🎬 $1 · ⚡ Adaptive HLS Instant Stream"],
+	[/^🎬 (.+) · ⚡ HLS 切片秒播 · 自动匹配网速$/, "🎬 $1 · ⚡ Adaptive HLS Auto Quality"],
+	[/^🎬 (.+) · ⚡ HLS 切片秒播 · 480p 极速省流$/, "🎬 $1 · ⚡ 480p Compact HLS Stream"],
+	[/^🎬 (.+) · ⚡ HLS 切片秒播 · 720p 高清流畅$/, "🎬 $1 · ⚡ 720p HD HLS Stream"],
+	[/^🎬 (.+) · ✨ 自动画质 · 点此大屏\/切画质$/, "🎬 $1 · ✨ Auto Quality · Tap for Fullscreen"],
+	[/^🎬 (.+) · ⚡ 480p 省流 · 点此大屏\/切画质$/, "🎬 $1 · ⚡ 480p Compact · Tap for Fullscreen"],
+	[/^🎬 (.+) · 📺 720p 高清 · 点此大屏\/切画质$/, "🎬 $1 · 📺 720p HD · Tap for Fullscreen"],
+	[/^🎬 (.+) · 🎞️ 无损原画 · 点此大屏\/切画质$/, "🎬 $1 · 🎞️ Original · Tap for Fullscreen"],
 	[/^🎬 (.+) · 无损原画 HLS 切片流$/, "🎬 $1 · Lossless HLS Original Stream"],
 	[/^📍 当前工作区：(.+)$/, "📍 Workspace: $1"],
 	[/^📍 将创建新工作区：(.+)$/, "📍 Will create workspace: $1"],
@@ -16928,6 +16943,48 @@ function isImageFileName(nameOrPath) {
 function isAudioFileName(nameOrPath) {
 	return AUDIO_FILE_EXT_RE.test(String(nameOrPath || "").trim());
 }
+var VIDEO_QUALITY_STORAGE_KEY = "dsh_video_quality_v1";
+function normalizeVideoQualityPref(val) {
+	const s = String(val || "").trim().toLowerCase();
+	if (s === "480p" || s === "compact") return "480p";
+	if (s === "720p" || s === "hd") return "720p";
+	if (s === "raw" || s === "orig" || s === "original") return "raw";
+	return "auto";
+}
+function getSavedVideoQualityPref() {
+	try {
+		if (typeof localStorage !== "undefined") {
+			const saved = localStorage.getItem(VIDEO_QUALITY_STORAGE_KEY);
+			if (saved) return normalizeVideoQualityPref(saved);
+		}
+	} catch {}
+	return "auto";
+}
+function saveVideoQualityPref(quality) {
+	const clean = normalizeVideoQualityPref(quality);
+	try {
+		if (typeof localStorage !== "undefined") localStorage.setItem(VIDEO_QUALITY_STORAGE_KEY, clean);
+	} catch {}
+	return clean;
+}
+function estimateInitialAbrStartQuality() {
+	try {
+		const nav = typeof navigator !== "undefined" ? navigator : null;
+		const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection || null;
+		if (conn) {
+			if (conn.saveData) return "480p";
+			const downlink = Number(conn.downlink || 0);
+			const rtt = Number(conn.rtt || 0);
+			const eff = String(conn.effectiveType || "").toLowerCase();
+			if (eff === "slow-2g" || eff === "2g" || eff === "3g") return "480p";
+			if (downlink >= 6 && (rtt === 0 || rtt <= 80)) {
+				const ua = String(nav?.userAgent || "");
+				if (!/iPhone|iPad|iPod|Android|Mobile/i.test(ua) || downlink >= 10) return "720p";
+			}
+		}
+	} catch {}
+	return "480p";
+}
 function refreshMediaUrlAuth(rawUrl, mediaTicket = "") {
 	if (!rawUrl) return "";
 	if (/^(?:data:|blob:)/i.test(rawUrl)) return rawUrl;
@@ -17004,13 +17061,25 @@ function videoPreviewSrc(preview, mediaTicket = "") {
 	const sep = raw.includes("?") ? "&" : "?";
 	return appendMediaAuth(preview._rawVideo ? `${raw}${sep}raw=1` : preview._transcodeVideo ? `${raw}${sep}transcode=1` : raw, mediaTicket);
 }
+function buildInlineVideoHlsUrl(rawStreamUrl, qualityPref, mediaTicket = "") {
+	if (!rawStreamUrl || !rawStreamUrl.includes("/fs/stream")) return "";
+	const q = normalizeVideoQualityPref(qualityPref || getSavedVideoQualityPref());
+	let targetUrl = "";
+	if (q === "auto") {
+		const masterBase = rawStreamUrl.replace("/fs/stream", "/fs/hls/master.m3u8");
+		targetUrl = `${masterBase}${masterBase.includes("?") ? "&" : "?"}start=${estimateInitialAbrStartQuality()}`;
+	} else {
+		const hlsBase = rawStreamUrl.replace("/fs/stream", "/fs/hls/index.m3u8");
+		const sep = hlsBase.includes("?") ? "&" : "?";
+		targetUrl = q === "raw" ? `${hlsBase}${sep}raw=1` : `${hlsBase}${sep}q=${q}`;
+	}
+	return appendMediaAuth(targetUrl, mediaTicket);
+}
 function videoHlsSrc(preview, mediaTicket = "") {
 	if (!preview || preview.hlsAvailable === false || preview._transcodeVideo) return "";
 	const raw = preview.streamUrl || "";
 	if (!raw || !raw.includes("/fs/stream")) return "";
-	const hlsBase = raw.replace("/fs/stream", "/fs/hls/index.m3u8");
-	const sep = hlsBase.includes("?") ? "&" : "?";
-	return appendMediaAuth(preview._rawVideo ? `${hlsBase}${sep}raw=1` : hlsBase, mediaTicket);
+	return buildInlineVideoHlsUrl(raw, preview._rawVideo ? "raw" : preview._videoQuality ? normalizeVideoQualityPref(preview._videoQuality) : getSavedVideoQualityPref(), mediaTicket);
 }
 function audioPreviewSrc(preview, mediaTicket = "") {
 	const raw = preview?.streamUrl || preview?.previewUrl || "";
@@ -21027,6 +21096,29 @@ function createSyncEngine(deps = {}) {
 	};
 }
 // hub/web/src/media/inline-media.js
+var cachedNativeHlsSupport = null;
+function supportsNativeHlsInline(documentRef) {
+	if (cachedNativeHlsSupport !== null) return cachedNativeHlsSupport;
+	try {
+		const nav = typeof navigator !== "undefined" ? navigator : null;
+		const ua = String(nav?.userAgent || "");
+		if (!(/iPad|iPhone|iPod/i.test(ua) || nav?.platform === "MacIntel" && Number(nav?.maxTouchPoints) > 1 || /AppleWebKit/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/i.test(ua)) || !documentRef?.createElement) {
+			cachedNativeHlsSupport = false;
+			return false;
+		}
+		const v = documentRef.createElement("video");
+		cachedNativeHlsSupport = Boolean(v?.canPlayType?.("application/vnd.apple.mpegurl") || v?.canPlayType?.("application/x-mpegURL"));
+	} catch {
+		cachedNativeHlsSupport = false;
+	}
+	return cachedNativeHlsSupport;
+}
+function inlineQualityCaptionLabel(q) {
+	if (q === "480p") return "⚡ 480p 省流";
+	if (q === "720p") return "📺 720p 高清";
+	if (q === "raw") return "🎞️ 无损原画";
+	return "✨ 自动画质";
+}
 function createInlineMediaController(deps = {}) {
 	const { getHubState = () => ({}), getActiveSessionId = () => "", findSessionGlobal = () => null, toWorkspaceRelPath = (_cwd, p) => String(p || ""), openChatFileLink = async () => {}, getOptimisticPreviewImages = () => null, pinDrawerOptimisticPreview = () => {}, openSheet = () => {}, renderInChatFileDrawerBody = () => {}, documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null } = deps;
 	function retryInlineMediaImage(imgEl, { hideOnFail = false } = {}) {
@@ -21069,6 +21161,9 @@ function createInlineMediaController(deps = {}) {
 		const pendingVideos = Array.from(containerEl.querySelectorAll(".md-local-video-pending[data-local-video-path]"));
 		if (pendingVideos.length > 0) {
 			if (windowRef) windowRef.__dshInlineVideoCache = windowRef.__dshInlineVideoCache || {};
+			const qPref = getSavedVideoQualityPref();
+			const useNativeHlsSrc = supportsNativeHlsInline(documentRef);
+			const qLabel = inlineQualityCaptionLabel(qPref);
 			for (const vNode of pendingVideos) {
 				const vPath = vNode.getAttribute("data-local-video-path") || "";
 				if (!vPath) continue;
@@ -21080,11 +21175,12 @@ function createInlineMediaController(deps = {}) {
 					agentId: session.id || "",
 					mediaTicket: mt
 				});
-				const vHlsSrc = vFallbackSrc.replace("/fs/stream?", "/fs/hls/index.m3u8?");
+				const vHlsSrc = buildInlineVideoHlsUrl(vFallbackSrc, qPref, mt);
+				const initialSrc = useNativeHlsSrc && vHlsSrc ? vHlsSrc : vFallbackSrc;
 				if (windowRef) windowRef.__dshInlineVideoCache[vPath] = vFallbackSrc;
 				vNode.classList.remove("md-local-video-pending");
 				vNode.removeAttribute("onclick");
-				vNode.innerHTML = `<video class="md-inline-video" src="${vFallbackSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · 点此打开大屏预览</span>`;
+				vNode.innerHTML = `<video class="md-inline-video" src="${initialSrc}" data-hls-src="${vHlsSrc}" data-fallback-src="${vFallbackSrc}" data-video-quality="${esc$1(qPref)}" controls playsinline webkit-playsinline preload="none" onplay="mountSmartVideoElement(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${esc$1(baseName)} · ${esc$1(qLabel)} · 点此大屏/切画质</span>`;
 			}
 		}
 		const pendingUserNodes = Array.from(containerEl.querySelectorAll(".md-user-img-pending[data-local-img-path]"));
@@ -21308,7 +21404,7 @@ async function attachSmartHlsPlayer(videoEl, { hlsUrl = "", fallbackSrc = "", on
 	const canNative = Boolean(videoEl.canPlayType?.("application/vnd.apple.mpegurl") || videoEl.canPlayType?.("application/x-mpegURL"));
 	if (canNative && isAppleSafariOrIosWebKit()) {
 		videoEl.dataset.dshHlsActive = "native";
-		videoEl.src = hlsUrl;
+		if (videoEl.getAttribute("src") !== hlsUrl) videoEl.src = hlsUrl;
 		return true;
 	}
 	const Hls = await loadHlsConstructor();
@@ -21674,28 +21770,58 @@ async function fetchMediaViaWebRtc(rawStreamUrl, { token = "", mediaTicket = "",
 	});
 }
 // hub/web/src/media/video-playback.js
+function resolveEffectiveVideoQuality(preview) {
+	if (preview?._rawVideo) return "raw";
+	if (preview?._videoQuality) return normalizeVideoQualityPref(preview._videoQuality);
+	return getSavedVideoQualityPref();
+}
 function describeVideoPreviewStatus(preview) {
 	const strategy = preview?.videoProbe?.strategy || "";
 	const canHls = preview?.hlsAvailable !== false && !preview?._transcodeVideo;
-	if (preview?._rawVideo) return {
+	const activeQuality = resolveEffectiveVideoQuality(preview);
+	if (preview?._rawVideo || canHls && activeQuality === "raw") return {
 		badge: canHls ? "无损原画 HLS 切片流" : "原始视频字节直出流",
-		toggleLabel: "✨ 切回自适应秒播流"
+		toggleLabel: "✨ 切回自适应秒播流",
+		activeQuality: "raw",
+		canHls
 	};
 	if (preview?._transcodeVideo) return {
 		badge: "智能 H.264 兼容流 · 拖动秒播",
-		toggleLabel: "🎞️ 切换无损原画流"
+		toggleLabel: "🎞️ 切换无损原画流",
+		activeQuality: "transcode",
+		canHls: false
 	};
-	if (canHls) return {
-		badge: "⚡ HLS 切片秒播 · 抗弱网零卡死",
-		toggleLabel: "🎞️ 切换无损原画流"
-	};
+	if (canHls) {
+		if (activeQuality === "480p") return {
+			badge: "⚡ HLS 切片秒播 · 480p 极速省流",
+			toggleLabel: "🎞️ 切换无损原画流",
+			activeQuality: "480p",
+			canHls: true
+		};
+		if (activeQuality === "720p") return {
+			badge: "⚡ HLS 切片秒播 · 720p 高清流畅",
+			toggleLabel: "🎞️ 切换无损原画流",
+			activeQuality: "720p",
+			canHls: true
+		};
+		return {
+			badge: "⚡ HLS 切片秒播 · 自动匹配网速",
+			toggleLabel: "🎞️ 切换无损原画流",
+			activeQuality: "auto",
+			canHls: true
+		};
+	}
 	if (strategy === "remux") return {
 		badge: "无损快启重封装 · 拖动秒播",
-		toggleLabel: "🔄 强制重编码兼容流"
+		toggleLabel: "🔄 强制重编码兼容流",
+		activeQuality: "remux",
+		canHls: false
 	};
 	return {
 		badge: "支持拖动进度条分片秒播",
-		toggleLabel: "🔄 播不出？转码兼容播放"
+		toggleLabel: "🔄 播不出？转码兼容播放",
+		activeQuality: "direct",
+		canHls: false
 	};
 }
 function createVideoPlaybackController(deps = {}) {
@@ -21817,11 +21943,26 @@ function createVideoPlaybackController(deps = {}) {
 		if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
 		if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
 		const videoBytes = Number(videoEl.dataset?.videoBytes || 0);
+		const qualityMode = String(videoEl.dataset?.videoQuality || "");
+		const resumeAtSec = Number(videoEl.dataset?.resumeAtSec || 0);
+		const resumeAutoPlay = videoEl.dataset?.resumeAutoPlay === "1";
 		await attachSmartHlsPlayer(videoEl, {
 			hlsUrl: hlsSrc,
 			fallbackSrc
 		});
-		if (videoBytes > 0 && videoBytes <= 25165824 && fallbackSrc) maybeAccelerateVideoViaP2p(videoEl);
+		if (resumeAtSec > .5 || resumeAutoPlay) {
+			delete videoEl.dataset.resumeAtSec;
+			delete videoEl.dataset.resumeAutoPlay;
+			const restorePlayPos = () => {
+				try {
+					if (resumeAtSec > .5 && Number.isFinite(videoEl.duration) && resumeAtSec < videoEl.duration) videoEl.currentTime = resumeAtSec;
+					if (resumeAutoPlay) videoEl.play()?.catch?.(() => {});
+				} catch {}
+			};
+			if (videoEl.readyState >= 1) restorePlayPos();
+			else videoEl.addEventListener("loadedmetadata", restorePlayPos, { once: true });
+		}
+		if (qualityMode !== "480p" && videoBytes > 0 && videoBytes <= 25165824 && fallbackSrc) maybeAccelerateVideoViaP2p(videoEl);
 	}
 	function onSmartVideoLoadedMeta(videoEl) {
 		if (!videoEl) return;
@@ -21844,6 +21985,15 @@ function createVideoPlaybackController(deps = {}) {
 		if (videoEl.__dshHlsInstance) return;
 		const currentSrc = videoEl.getAttribute("src") || videoEl.currentSrc || "";
 		if (!currentSrc || currentSrc.startsWith("blob:") || videoEl.dataset?.dshP2pUpgraded === "1") return;
+		if (currentSrc.includes("/fs/hls/master.m3u8") && videoEl.dataset?.dshMasterFallbackTried !== "1") {
+			destroyHlsPlayer(videoEl);
+			videoEl.dataset.dshMasterFallbackTried = "1";
+			videoEl.src = currentSrc.replace("/fs/hls/master.m3u8", "/fs/hls/index.m3u8");
+			try {
+				videoEl.load();
+			} catch {}
+			return;
+		}
 		if (currentSrc.includes("/fs/hls/") && videoEl.dataset?.fallbackSrc && videoEl.dataset?.dshHlsFailed !== "1") {
 			destroyHlsPlayer(videoEl);
 			delete videoEl.dataset.dshHlsActive;
@@ -21921,13 +22071,32 @@ function createVideoPlaybackController(deps = {}) {
 			parent.appendChild(btn);
 		}
 	}
+	function setVideoQualityMode(hostId, quality, inDrawer = false) {
+		const preview = getPinnedPreviewTarget(hostId, inDrawer);
+		const cleanQ = saveVideoQualityPref(quality);
+		if (!preview) return;
+		try {
+			const containerId = inDrawer ? "inChatFileBody" : "filePreviewBody";
+			const activeVid = documentRef?.getElementById?.(containerId)?.querySelector?.("video.file-preview-video") || documentRef?.querySelector?.("video.file-preview-video");
+			if (activeVid) {
+				const curT = Number(activeVid.currentTime) || 0;
+				preview._resumeAtSec = curT > .5 ? curT : 0;
+				preview._resumeAutoPlay = !activeVid.paused;
+			}
+		} catch {}
+		preview._videoQuality = cleanQ;
+		preview._rawVideo = cleanQ === "raw";
+		preview._transcodeVideo = false;
+		showToast(cleanQ === "480p" ? "⚡ 已切为 480p 极速省流（体积小 3-4 倍）" : cleanQ === "720p" ? "📺 已切为 720p 高清流畅" : cleanQ === "raw" ? "🎞️ 已切为无损原画 HLS 切片流" : "✨ 已切为自动画质（弱网 480p，快网自动升 720p/原画）");
+		renderAll();
+		renderFilePanes();
+	}
 	function switchVideoTranscodeMode(hostId, inDrawer = false) {
 		const preview = getPinnedPreviewTarget(hostId, inDrawer);
 		if (!preview) return;
 		if (preview?.hlsAvailable !== false) {
-			preview._rawVideo = !preview._rawVideo;
-			preview._transcodeVideo = false;
-			showToast(preview._rawVideo ? "🎞️ 已切换为无损原画 HLS 切片流" : "⚡ 已切回自适应抗弱网 HLS 秒播流");
+			setVideoQualityMode(hostId, resolveEffectiveVideoQuality(preview) === "raw" ? "auto" : "raw", inDrawer);
+			return;
 		} else {
 			preview._rawVideo = false;
 			preview._transcodeVideo = !preview._transcodeVideo;
@@ -21946,6 +22115,7 @@ function createVideoPlaybackController(deps = {}) {
 		swapVideoElementToBlobUrl,
 		onSmartVideoLoadedMeta,
 		onSmartVideoError,
+		setVideoQualityMode,
 		switchVideoTranscodeMode
 	};
 }
@@ -23153,6 +23323,34 @@ function createFileExportController(deps = {}) {
 }
 // hub/web/src/media/file-preview-controller.js
 var FILES_CARD_STATE_KEY = "dsh_files_card_state_v1";
+function buildVideoQualityControlsHtml(hostId, videoMetaUi, inDrawer) {
+	if (!videoMetaUi?.canHls) return `<button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">${esc$1(videoMetaUi?.toggleLabel || "🔄 播不出？转码兼容播放")}</button>`;
+	const activeQ = videoMetaUi.activeQuality || "auto";
+	return `<div class="video-quality-group" data-video-quality-controls="1" style="display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:999px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.22);">
+    ${[
+		{
+			key: "auto",
+			label: "✨ 自动"
+		},
+		{
+			key: "480p",
+			label: "⚡ 480p"
+		},
+		{
+			key: "720p",
+			label: "📺 720p"
+		},
+		{
+			key: "raw",
+			label: "🎞️ 原画"
+		}
+	].map((it) => {
+		const active = activeQ === it.key;
+		const activeStyle = active ? "background:#2563eb;color:#ffffff;border-color:#3b82f6;font-weight:600;" : "background:transparent;color:#cbd5e1;border-color:transparent;";
+		return `<button type="button" class="media-toolbar-pill" data-vq-opt="${it.key}" aria-pressed="${active ? "true" : "false"}" style="padding:4px 9px;font-size:11.5px;${activeStyle}" onclick="setVideoQualityMode('${escJsStr$1(hostId)}', '${it.key}', ${inDrawer ? "true" : "false"})">${it.label}</button>`;
+	}).join("")}
+  </div>`;
+}
 function sleepMs(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -23613,7 +23811,9 @@ function createFilePreviewController(deps = {}) {
 			const isHtml = kind === "text" && isHtmlFileName(preview.name || preview.relPath || "");
 			const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
 			const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
-			const previewKey = `${kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
+			const stableStamp = kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
+			const activeVideoQ = kind === "video" ? resolveEffectiveVideoQuality(preview) : "";
+			const previewKey = `${stableStamp}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
 			if (body.dataset.dshPreviewKey === previewKey && body.querySelector(".file-preview-body")) return;
 			body.dataset.dshPreviewKey = previewKey;
 			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
@@ -23630,10 +23830,10 @@ function createFilePreviewController(deps = {}) {
 				origin: locationRef ? locationRef.origin : ""
 			})) : "";
 			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, true) : kind === "video" ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
-                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', true)">${esc$1(videoMetaUi.toggleLabel)}</button>
+                 ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, true)}
                  ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
                </div>
              </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true) : kind === "binary" ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
@@ -23663,6 +23863,8 @@ function createFilePreviewController(deps = {}) {
         `;
 			if (isMarkdown && !rawMdMode) hydrateInlineChatImages(found.session, body);
 			else if (kind === "video") {
+				delete preview._resumeAtSec;
+				delete preview._resumeAutoPlay;
 				const vidEl = body.querySelector("video.file-preview-video");
 				if (vidEl) mountSmartVideoElement(vidEl);
 			} else if (kind === "image") syncMountedPreviewImage(body);
@@ -24056,7 +24258,9 @@ function createFilePreviewController(deps = {}) {
 			const isHtml = kind === "text" && isHtmlFileName(preview.name || preview.relPath || "");
 			const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
 			const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
-			const previewKey = `${kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
+			const stableStamp = kind === "image" && preview.streamUrl ? `r${preview._reloadNonce || 0}` : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
+			const activeVideoQ = kind === "video" ? resolveEffectiveVideoQuality(preview) : "";
+			const previewKey = `${stableStamp}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
 			if (container.dataset.dshPreviewKey === previewKey && container.querySelector(".file-preview-body")) return;
 			container.dataset.dshPreviewKey = previewKey;
 			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
@@ -24073,10 +24277,10 @@ function createFilePreviewController(deps = {}) {
 				origin: locationRef ? locationRef.origin : ""
 			})) : "";
 			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, false) : kind === "video" ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
+               <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc$1(formatBytes(preview.size))} · ${esc$1(videoMetaUi.badge)}</span>
-                 <button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(host.hostId)}', false)">${esc$1(videoMetaUi.toggleLabel)}</button>
+                 ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, false)}
                  ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "video.mp4")}', this)">⬇️ 保存/分享视频</button>` : ""}
                </div>
              </div>` : kind === "image" ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg) : kind === "audio" ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false) : kind === "binary" ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
@@ -24110,6 +24314,8 @@ function createFilePreviewController(deps = {}) {
 				hostId: host.hostId
 			}, container);
 			else if (kind === "video") {
+				delete preview._resumeAtSec;
+				delete preview._resumeAutoPlay;
 				const vidEl = container.querySelector("video.file-preview-video");
 				if (vidEl) mountSmartVideoElement(vidEl);
 			} else if (kind === "image") syncMountedPreviewImage(container);
@@ -24211,6 +24417,7 @@ function createFilePreviewController(deps = {}) {
 				next._origImage = Boolean(prev._origImage);
 				next._transcodeVideo = Boolean(prev._transcodeVideo);
 				next._rawVideo = Boolean(prev._rawVideo);
+				if (prev._videoQuality) next._videoQuality = prev._videoQuality;
 				if (!next.videoProbe && prev.videoProbe) next.videoProbe = prev.videoProbe;
 				if (!next.streamUrl && prev.streamUrl) next.streamUrl = prev.streamUrl;
 				if ((next.content === void 0 || prev._fullHtmlFetched) && prev.content !== void 0) {
@@ -24243,6 +24450,7 @@ function createFilePreviewController(deps = {}) {
 					next._origImage = Boolean(pinned._origImage);
 					next._transcodeVideo = Boolean(pinned._transcodeVideo);
 					next._rawVideo = Boolean(pinned._rawVideo);
+					if (pinned._videoQuality) next._videoQuality = pinned._videoQuality;
 					next[flagKey] = true;
 					pinnedMapObj[host.hostId] = next;
 				}
@@ -35503,7 +35711,7 @@ function initHubController() {
 		renderAll: () => renderAll(),
 		renderFilePanes
 	});
-	const { mountSmartVideoElement, maybeAccelerateVideoViaP2p, onSmartVideoLoadedMeta, onSmartVideoError, switchVideoTranscodeMode } = videoPlaybackCtrl;
+	const { mountSmartVideoElement, maybeAccelerateVideoViaP2p, onSmartVideoLoadedMeta, onSmartVideoError, setVideoQualityMode, switchVideoTranscodeMode } = videoPlaybackCtrl;
 	inlineMediaCtrl = createInlineMediaController({
 		getHubState: () => sessionStore.getHubState(),
 		getActiveSessionId: () => activeSessionId,
@@ -36581,6 +36789,7 @@ function initHubController() {
 		onPreviewImageError,
 		retryInlineMediaImage,
 		retryFilePreview,
+		setVideoQualityMode,
 		switchVideoTranscodeMode,
 		setPreviewAudioRate,
 		mountSmartVideoElement,

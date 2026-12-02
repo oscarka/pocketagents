@@ -1404,6 +1404,7 @@ export class HubAgent {
         const hlsPlaylist = await prepareWorkspaceHlsRequest(rootCwd, String(fsReq.path || ''), {
           item: 'index.m3u8',
           raw: Boolean(fsReq.raw),
+          quality: String(fsReq.quality || ''),
           dshHome: this.config?.dshHome || '',
           extraRoots,
           sessionReferencedFiles,
@@ -1431,6 +1432,7 @@ export class HubAgent {
           ? await prepareWorkspaceHlsRequest(rootCwd, String(fsReq.path || ''), {
             item: String(fsReq.segment || ''),
             raw: Boolean(fsReq.raw),
+            quality: String(fsReq.quality || ''),
             dshHome: this.config?.dshHome || '',
             extraRoots,
             sessionReferencedFiles,

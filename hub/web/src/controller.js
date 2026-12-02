@@ -440,6 +440,7 @@ export function initHubController() {
     maybeAccelerateVideoViaP2p,
     onSmartVideoLoadedMeta,
     onSmartVideoError,
+    setVideoQualityMode,
     switchVideoTranscodeMode,
   } = videoPlaybackCtrl;
 
@@ -1880,6 +1881,7 @@ export function initHubController() {
     onPreviewImageError,
     retryInlineMediaImage,
     retryFilePreview,
+    setVideoQualityMode,
     switchVideoTranscodeMode,
     setPreviewAudioRate,
     mountSmartVideoElement,

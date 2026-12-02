@@ -1175,7 +1175,7 @@ export function createHubServer({
         isReadMethod &&
         (/^\/api\/hosts\/([^/]+)\/file-preview$/.test(pathname) ||
           /^\/api\/hosts\/([^/]+)\/fs\/stream$/.test(pathname) ||
-          /^\/api\/hosts\/([^/]+)\/fs\/hls\/(?:index\.m3u8|seg_\d{5}\.ts)$/.test(pathname))
+          /^\/api\/hosts\/([^/]+)\/fs\/hls\/(?:master\.m3u8|index\.m3u8|seg_\d{5}\.ts)$/.test(pathname))
 
       let sharedAuth = { ok: false, isAdmin: false, authHostId: '' }
       if (isSharedHostEndpoint) {
@@ -1407,14 +1407,20 @@ export function createHubServer({
         }
       }
 
-      const hostHlsMatch = /^\/api\/hosts\/([^/]+)\/fs\/hls\/(index\.m3u8|seg_\d{5}\.ts)$/.exec(pathname)
+      const hostHlsMatch = /^\/api\/hosts\/([^/]+)\/fs\/hls\/(master\.m3u8|index\.m3u8|seg_\d{5}\.ts)$/.exec(pathname)
       if (isReadMethod && hostHlsMatch) {
         const hostId = decodeURIComponent(hostHlsMatch[1])
         const hlsItem = hostHlsMatch[2]
         const reqPath = urlObj.searchParams.get('path') || ''
         const cwd = urlObj.searchParams.get('cwd') || ''
         const agentId = urlObj.searchParams.get('agentId') || ''
-        const raw = urlObj.searchParams.get('raw') === '1'
+        const rawQueryQuality = String(urlObj.searchParams.get('q') || urlObj.searchParams.get('quality') || '').trim().toLowerCase()
+        const raw = urlObj.searchParams.get('raw') === '1' || rawQueryQuality === 'raw'
+        const quality = raw
+          ? 'raw'
+          : (rawQueryQuality === '480p' || rawQueryQuality === 'compact'
+            ? '480p'
+            : (rawQueryQuality === '720p' || rawQueryQuality === 'hd' ? '720p' : ''))
         const isAdminReq = checkAuth(headers, urlObj)
         if (isBlockedHubFsPath({ cwd, path: reqPath, op: 'stream', isAdmin: isAdminReq })) {
           noteSecurityIncident({ kind: 'sensitive_path_probe', status: 403, detail: `HLS 探测敏感路径 ${cwd}/${reqPath}` })
@@ -1427,6 +1433,35 @@ export function createHubServer({
         const tokenParam = String(urlObj.searchParams.get('token') ?? '').trim()
         const effectiveMt = (mtParam && hub.verifyMediaTicket(mtParam)) ? mtParam : hub.issueMediaTicket()
 
+        if (hlsItem === 'master.m3u8') {
+          if (!reqPath) {
+            return { status: 400, json: { ok: false, error: 'Missing video path' } }
+          }
+          if (!hub.hosts.has(hostId)) {
+            return { status: 404, json: { ok: false, error: 'Host not found' } }
+          }
+          const startQuality = String(urlObj.searchParams.get('start') || '480p').trim().toLowerCase()
+          const masterBody = hub.buildHlsMasterPlaylist({
+            hostId,
+            path: reqPath,
+            cwd,
+            agentId,
+            mediaTicket: effectiveMt,
+            token: tokenParam,
+            startQuality,
+          })
+          return {
+            status: 200,
+            headers: {
+              'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-accel-buffering': 'no',
+              'x-dsh-hls-mode': `abr-${startQuality === '720p' || startQuality === 'raw' ? startQuality : '480p'}`,
+            },
+            body: masterBody,
+          }
+        }
+
         if (hlsItem === 'index.m3u8') {
           const out = await hub.dispatchFastFsRequest(
             hostId,
@@ -1436,6 +1471,7 @@ export function createHubServer({
               cwd,
               agentId,
               raw,
+              ...(quality ? { quality } : {}),
             },
             { timeoutMs: 18_000, signal },
           )
@@ -1450,6 +1486,7 @@ export function createHubServer({
             ...(cwd ? { cwd } : {}),
             ...(agentId ? { agentId } : {}),
             ...(raw ? { raw: '1' } : {}),
+            ...(quality && quality !== 'raw' ? { q: quality } : {}),
             ...(out.meta.sessionHash ? { v: String(out.meta.sessionHash) } : {}),
             ...(effectiveMt ? { mt: effectiveMt } : tokenParam ? { token: tokenParam } : {}),
           }).toString()
@@ -1476,6 +1513,7 @@ export function createHubServer({
           cwd,
           path: reqPath,
           raw,
+          quality,
           segment: hlsItem,
         })
         if (hlsCacheKey && !bypassHlsCache) {
@@ -1505,6 +1543,7 @@ export function createHubServer({
             cwd,
             agentId,
             raw,
+            ...(quality ? { quality } : {}),
           },
           { timeoutMs: 25_000, signal },
         )
@@ -1523,6 +1562,7 @@ export function createHubServer({
             cwd,
             path: reqPath,
             raw,
+            quality,
             segment: hlsItem,
           })
         const segHeaders = {

@@ -2,40 +2,78 @@
 // Extracted from controller.js (Wave 3) with explicit dependency injection.
 
 import { attachSmartHlsPlayer, destroyHlsPlayer } from '../utils/hlsPlayer.js';
-import { refreshMediaUrlAuth } from '../utils/filePreview.ts';
+import {
+  getSavedVideoQualityPref,
+  normalizeVideoQualityPref,
+  refreshMediaUrlAuth,
+  saveVideoQualityPref,
+} from '../utils/filePreview.ts';
 import { fetchMediaViaWebRtc } from '../utils/webrtcMedia.js';
 import { applyLangToDom } from '../utils/i18n.js';
+
+export function resolveEffectiveVideoQuality(preview) {
+  if (preview?._rawVideo) return 'raw';
+  if (preview?._videoQuality) return normalizeVideoQualityPref(preview._videoQuality);
+  return getSavedVideoQualityPref();
+}
 
 export function describeVideoPreviewStatus(preview) {
   const strategy = preview?.videoProbe?.strategy || '';
   const canHls = preview?.hlsAvailable !== false && !preview?._transcodeVideo;
-  if (preview?._rawVideo) {
+  const activeQuality = resolveEffectiveVideoQuality(preview);
+  if (preview?._rawVideo || (canHls && activeQuality === 'raw')) {
     return {
       badge: canHls ? '无损原画 HLS 切片流' : '原始视频字节直出流',
       toggleLabel: '✨ 切回自适应秒播流',
+      activeQuality: 'raw',
+      canHls,
     };
   }
   if (preview?._transcodeVideo) {
     return {
       badge: '智能 H.264 兼容流 · 拖动秒播',
       toggleLabel: '🎞️ 切换无损原画流',
+      activeQuality: 'transcode',
+      canHls: false,
     };
   }
   if (canHls) {
+    if (activeQuality === '480p') {
+      return {
+        badge: '⚡ HLS 切片秒播 · 480p 极速省流',
+        toggleLabel: '🎞️ 切换无损原画流',
+        activeQuality: '480p',
+        canHls: true,
+      };
+    }
+    if (activeQuality === '720p') {
+      return {
+        badge: '⚡ HLS 切片秒播 · 720p 高清流畅',
+        toggleLabel: '🎞️ 切换无损原画流',
+        activeQuality: '720p',
+        canHls: true,
+      };
+    }
     return {
-      badge: '⚡ HLS 切片秒播 · 抗弱网零卡死',
+      badge: '⚡ HLS 切片秒播 · 自动匹配网速',
       toggleLabel: '🎞️ 切换无损原画流',
+      activeQuality: 'auto',
+      canHls: true,
     };
   }
   if (strategy === 'remux') {
     return {
       badge: '无损快启重封装 · 拖动秒播',
       toggleLabel: '🔄 强制重编码兼容流',
+      activeQuality: 'remux',
+      canHls: false,
     };
   }
   return {
     badge: '支持拖动进度条分片秒播',
     toggleLabel: '🔄 播不出？转码兼容播放',
+    activeQuality: 'direct',
+    canHls: false,
   };
 }
 
@@ -202,15 +240,38 @@ export function createVideoPlaybackController(deps = {}) {
     if (hlsSrc) videoEl.dataset.hlsSrc = hlsSrc;
     if (fallbackSrc) videoEl.dataset.fallbackSrc = fallbackSrc;
     const videoBytes = Number(videoEl.dataset?.videoBytes || 0);
+    const qualityMode = String(videoEl.dataset?.videoQuality || '');
+    const resumeAtSec = Number(videoEl.dataset?.resumeAtSec || 0);
+    const resumeAutoPlay = videoEl.dataset?.resumeAutoPlay === '1';
 
     await attachSmartHlsPlayer(videoEl, {
       hlsUrl: hlsSrc,
       fallbackSrc,
     });
 
-    // For compact clips (<= 24 MiB), optionally race same-LAN WebRTC P2P zero-buffer upgrade in background;
-    // large videos (> 24 MiB) stay 100% on 2-second HLS streaming chunks without loading giant Blobs into RAM.
-    if (videoBytes > 0 && videoBytes <= 24 * 1024 * 1024 && fallbackSrc) {
+    if (resumeAtSec > 0.5 || resumeAutoPlay) {
+      delete videoEl.dataset.resumeAtSec;
+      delete videoEl.dataset.resumeAutoPlay;
+      const restorePlayPos = () => {
+        try {
+          if (resumeAtSec > 0.5 && Number.isFinite(videoEl.duration) && resumeAtSec < videoEl.duration) {
+            videoEl.currentTime = resumeAtSec;
+          }
+          if (resumeAutoPlay) {
+            void videoEl.play()?.catch?.(() => { });
+          }
+        } catch { }
+      };
+      if (videoEl.readyState >= 1) {
+        restorePlayPos();
+      } else {
+        videoEl.addEventListener('loadedmetadata', restorePlayPos, { once: true });
+      }
+    }
+
+    // For compact clips (<= 24 MiB) when user didn't explicitly lock ultra-low 480p, optionally race
+    // same-LAN WebRTC P2P zero-buffer upgrade in background; large videos (> 24 MiB) stay 100% on HLS chunks.
+    if (qualityMode !== '480p' && videoBytes > 0 && videoBytes <= 24 * 1024 * 1024 && fallbackSrc) {
       void maybeAccelerateVideoViaP2p(videoEl);
     }
   }
@@ -237,6 +298,15 @@ export function createVideoPlaybackController(deps = {}) {
     if (videoEl.__dshHlsInstance) return;
     const currentSrc = videoEl.getAttribute('src') || videoEl.currentSrc || '';
     if (!currentSrc || currentSrc.startsWith('blob:') || videoEl.dataset?.dshP2pUpgraded === '1') return;
+
+    if (currentSrc.includes('/fs/hls/master.m3u8') && videoEl.dataset?.dshMasterFallbackTried !== '1') {
+      destroyHlsPlayer(videoEl);
+      videoEl.dataset.dshMasterFallbackTried = '1';
+      const singleIdxUrl = currentSrc.replace('/fs/hls/master.m3u8', '/fs/hls/index.m3u8');
+      videoEl.src = singleIdxUrl;
+      try { videoEl.load(); } catch { }
+      return;
+    }
 
     if (currentSrc.includes('/fs/hls/') && videoEl.dataset?.fallbackSrc && videoEl.dataset?.dshHlsFailed !== '1') {
       destroyHlsPlayer(videoEl);
@@ -320,18 +390,44 @@ export function createVideoPlaybackController(deps = {}) {
     }
   }
 
+  function setVideoQualityMode(hostId, quality, inDrawer = false) {
+    const preview = getPinnedPreviewTarget(hostId, inDrawer);
+    const cleanQ = saveVideoQualityPref(quality);
+    if (!preview) return;
+    try {
+      const containerId = inDrawer ? 'inChatFileBody' : 'filePreviewBody';
+      const activeVid = documentRef?.getElementById?.(containerId)?.querySelector?.('video.file-preview-video')
+        || documentRef?.querySelector?.('video.file-preview-video');
+      if (activeVid) {
+        const curT = Number(activeVid.currentTime) || 0;
+        preview._resumeAtSec = curT > 0.5 ? curT : 0;
+        preview._resumeAutoPlay = !activeVid.paused;
+      }
+    } catch { }
+    preview._videoQuality = cleanQ;
+    preview._rawVideo = cleanQ === 'raw';
+    preview._transcodeVideo = false;
+    const toastMsg =
+      cleanQ === '480p'
+        ? '⚡ 已切为 480p 极速省流（体积小 3-4 倍）'
+        : cleanQ === '720p'
+          ? '📺 已切为 720p 高清流畅'
+          : cleanQ === 'raw'
+            ? '🎞️ 已切为无损原画 HLS 切片流'
+            : '✨ 已切为自动画质（弱网 480p，快网自动升 720p/原画）';
+    showToast(toastMsg);
+    renderAll();
+    renderFilePanes();
+  }
+
   function switchVideoTranscodeMode(hostId, inDrawer = false) {
     const preview = getPinnedPreviewTarget(hostId, inDrawer);
     if (!preview) return;
     const canHls = preview?.hlsAvailable !== false;
     if (canHls) {
-      preview._rawVideo = !preview._rawVideo;
-      preview._transcodeVideo = false;
-      showToast(
-        preview._rawVideo
-          ? '🎞️ 已切换为无损原画 HLS 切片流'
-          : '⚡ 已切回自适应抗弱网 HLS 秒播流'
-      );
+      const nextQ = resolveEffectiveVideoQuality(preview) === 'raw' ? 'auto' : 'raw';
+      setVideoQualityMode(hostId, nextQ, inDrawer);
+      return;
     } else {
       preview._rawVideo = false;
       preview._transcodeVideo = !preview._transcodeVideo;
@@ -355,6 +451,7 @@ export function createVideoPlaybackController(deps = {}) {
     swapVideoElementToBlobUrl,
     onSmartVideoLoadedMeta,
     onSmartVideoError,
+    setVideoQualityMode,
     switchVideoTranscodeMode,
   };
 }
