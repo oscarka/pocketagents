@@ -1,0 +1,594 @@
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fastScanBrainDirs } from '../../../dsh-turbo/index.js'
+import { capSessionsPreservingImportant } from '../../../hub/shared/session-policy.js'
+import {
+  AGY_IDE_PREFIX,
+  decodePbtxtQuotedString,
+  execFileAsync,
+  extractCustomTitleValue,
+  getDefaultAntigravityBrainDirs,
+  inferWorkspaceFromPath,
+  localRevertCeilingByConvId,
+  protoMetaCacheState,
+  sessionParseCache,
+} from './shared-utils.js'
+import { buildArtifactDescriptor } from './approval-and-tools.js'
+import {
+  isSubagentActivelyRunning,
+  loadTruncatedStepContents,
+  parseAntigravityTranscript,
+} from './transcript-parser.js'
+import { applyStateHysteresis, highConfidenceSessionStates } from './state-hysteresis.js'
+import {
+  getCachedRunningCommandsSnapshot,
+  loadLiveTrajectorySummaries,
+  parseSummaryModifiedMs,
+} from './hub-rpc.js'
+
+async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
+  const now = Date.now()
+  const agyRoots = [...new Set(brainDirs.filter(Boolean).map(d => dirname(resolve(d))))]
+  const key = `${brainDirs.join('|')}:${candidates.map(c => c.convId).join(',')}`
+  let protoBaseMap = null
+  if (protoMetaCacheState.map && protoMetaCacheState.key === key && now - protoMetaCacheState.at < 3000) {
+    protoBaseMap = protoMetaCacheState.map
+  } else {
+    protoBaseMap = new Map()
+    for (const agyRoot of agyRoots) {
+      try {
+        const pbBuf = await readFile(join(agyRoot, 'agyhub_summaries_proto.pb'))
+        const pbStr = pbBuf.toString('utf8')
+        const fileUriNeedle = Buffer.from('file:///')
+        for (const item of candidates) {
+          const bufIdx = pbBuf.indexOf(item.convId)
+          if (bufIdx === -1) continue
+          const subBuf = pbBuf.subarray(bufIdx, Math.min(pbBuf.length, bufIdx + 650))
+          const slice = pbStr.slice(pbStr.indexOf(item.convId), pbStr.indexOf(item.convId) + 600)
+          const existing = protoBaseMap.get(item.convId) || { title: '', workspace: null }
+          const uriRel = subBuf.indexOf(fileUriNeedle)
+          if (uriRel > 0 && !existing.workspace) {
+            const uriLen = subBuf[uriRel - 1]
+            let extractedPath = ''
+            if (uriLen >= 9 && uriLen < 180 && uriRel + uriLen <= subBuf.length) {
+              extractedPath = subBuf.subarray(uriRel + 7, uriRel + uriLen).toString('utf8')
+            } else {
+              const wsMatch = slice.match(/file:\/\/(\/Users\/[^"\r\n\x00-\x1f]+|\/home\/[^"\r\n\x00-\x1f]+)/)
+              if (wsMatch) extractedPath = wsMatch[1].replace(/B[\x20-\x7e].*$/, '')
+            }
+            if (extractedPath) {
+              const ws = inferWorkspaceFromPath(extractedPath)
+              if (ws) existing.workspace = ws
+            }
+          }
+          const titleMatch = slice.match(/\n\$([^\x00-\x1f\r\n]{2,90})/)
+          if (titleMatch && !existing.title) {
+            const candTitle = titleMatch[1].trim()
+            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(candTitle)) {
+              existing.title = candTitle
+            }
+          }
+          protoBaseMap.set(item.convId, existing)
+        }
+      } catch {
+        // summary proto optional
+      }
+    }
+    protoMetaCacheState.map = protoBaseMap
+    protoMetaCacheState.at = now
+    protoMetaCacheState.key = key
+  }
+
+  const metaMap = new Map()
+  for (const [cid, entry] of protoBaseMap.entries()) {
+    metaMap.set(cid, { ...entry, pinned: false, hasPbtxt: false, hasPbtxtTitle: false })
+  }
+
+  for (const agyRoot of agyRoots) {
+    for (const item of candidates) {
+      try {
+        const pbtxt = await readFile(join(agyRoot, 'annotations', `${item.convId}.pbtxt`), 'utf8')
+        const existing = metaMap.get(item.convId) || { title: '', workspace: null, pinned: false, hasPbtxt: false, hasPbtxtTitle: false }
+        existing.hasPbtxt = true
+        existing.pinned = /\bpinned:\s*true\b/i.test(pbtxt)
+        const m = pbtxt.match(/\btitle:\s*"((?:[^"\\]|\\.)*)"/)
+        if (m && m[1].trim()) {
+          const decoded = decodePbtxtQuotedString(m[1])
+          if (decoded) {
+            existing.title = decoded
+            existing.hasPbtxtTitle = true
+          }
+        }
+        metaMap.set(item.convId, existing)
+      } catch {
+        // annotation file optional
+      }
+    }
+  }
+
+  return metaMap
+}
+
+let cachedPinnedAnnIds = null
+let cachedPinnedAnnAt = 0
+let cachedPinnedAnnKey = ''
+
+async function collectPinnedConvIdsFromAnnotations(brainDirs) {
+  const now = Date.now()
+  const agyRoots = [...new Set(brainDirs.filter(Boolean).map(d => dirname(resolve(d))))]
+  const key = agyRoots.join('|')
+  if (cachedPinnedAnnIds && cachedPinnedAnnKey === key && now - cachedPinnedAnnAt < 5000) {
+    return cachedPinnedAnnIds
+  }
+  const pinnedIds = new Set()
+  for (const agyRoot of agyRoots) {
+    const annDir = join(agyRoot, 'annotations')
+    let entries = []
+    try {
+      entries = await readdir(annDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith('.pbtxt')) continue
+      try {
+        const pbtxt = await readFile(join(annDir, ent.name), 'utf8')
+        if (/\bpinned:\s*true\b/i.test(pbtxt)) {
+          pinnedIds.add(ent.name.slice(0, -'.pbtxt'.length))
+        }
+      } catch {
+        // ignore unreadable annotation
+      }
+    }
+  }
+  cachedPinnedAnnIds = pinnedIds
+  cachedPinnedAnnAt = now
+  cachedPinnedAnnKey = key
+  return pinnedIds
+}
+
+/**
+ * Inspect `<brainDir>/<convId>` for top-level Markdown artifacts (`walkthrough.md`, `implementation_plan.md`, `task.md`,
+ * or any `*.md` accompanied by `*.md.metadata.json`).
+ */
+async function loadDiskArtifactsForConversation(transcriptPath) {
+  try {
+    const convDir = dirname(dirname(dirname(resolve(String(transcriptPath || '')))))
+    const entries = await readdir(convDir)
+    const entrySet = new Set(entries)
+    const mdFiles = entries.filter(name => {
+      if (!name.toLowerCase().endsWith('.md')) return false
+      const lower = name.toLowerCase()
+      return (
+        lower === 'walkthrough.md'
+        || lower === 'implementation_plan.md'
+        || lower === 'task.md'
+        || entrySet.has(`${name}.metadata.json`)
+      )
+    })
+    if (mdFiles.length === 0) return []
+    const out = []
+    for (const mdName of mdFiles) {
+      const fullPath = join(convDir, mdName)
+      let meta = null
+      if (entrySet.has(`${mdName}.metadata.json`)) {
+        try {
+          meta = JSON.parse(await readFile(join(convDir, `${mdName}.metadata.json`), 'utf8'))
+        } catch {
+          meta = null
+        }
+      }
+      const desc = buildArtifactDescriptor(fullPath, meta)
+      if (desc) {
+        if (meta?.updatedAt) {
+          const t = Date.parse(meta.updatedAt)
+          if (Number.isFinite(t)) desc.updatedAt = t
+        }
+        out.push(desc)
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Load Antigravity IDE sessions across configured brain directories.
+ */
+export async function loadAntigravityIdeSessions({
+  brainDirs = getDefaultAntigravityBrainDirs(),
+  dshHome = '',
+  maxSessions = 20,
+  maxMessages = 25,
+  settledApprovals = new Set(),
+  excludeConversationIds = new Set(),
+  now = Date.now(),
+  execImpl = execFileAsync,
+  fetchImpl = globalThis.fetch,
+  readFileImpl = readFile,
+  homeDir = homedir(),
+} = {}) {
+  let customTitles = {}
+  if (dshHome) {
+    try {
+      customTitles = JSON.parse(await readFile(join(resolve(dshHome), 'session-titles.json'), 'utf8'))
+    } catch {
+      customTitles = {}
+    }
+  }
+
+  const candidateFiles = []
+  const seenConvIds = new Set()
+
+  // Fast path: try Rust native sub-ms scanner first
+  const rustScan = await fastScanBrainDirs(brainDirs)
+  if (rustScan && Array.isArray(rustScan.items) && rustScan.items.length > 0) {
+    for (const item of rustScan.items) {
+      if (!item.convId || seenConvIds.has(item.convId) || excludeConversationIds.has(item.convId)) continue
+      seenConvIds.add(item.convId)
+      candidateFiles.push({
+        convId: item.convId,
+        path: item.path,
+        mtimeMs: Number(item.mtimeMs) || 0,
+        size: Number(item.size) || 0,
+      })
+    }
+  } else {
+    for (const brainDir of brainDirs) {
+      if (!brainDir) continue
+      let entries = []
+      try {
+        entries = await readdir(brainDir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const convId = entry.name
+        if (convId.startsWith('.') || convId === 'tempmediaStorage') continue
+        if (seenConvIds.has(convId) || excludeConversationIds.has(convId)) continue
+
+        const logsDir = join(brainDir, convId, '.system_generated', 'logs')
+        const compactPath = join(logsDir, 'transcript.jsonl')
+        const fullPath = join(logsDir, 'transcript_full.jsonl')
+
+        let chosenPath = ''
+        let fileStat = null
+        for (const candidate of [compactPath, fullPath]) {
+          try {
+            const st = await stat(candidate)
+            if (st.isFile() && st.size > 20) {
+              chosenPath = candidate
+              fileStat = st
+              break
+            }
+          } catch {
+            // try next
+          }
+        }
+        if (!chosenPath || !fileStat) continue
+
+        seenConvIds.add(convId)
+        candidateFiles.push({
+          convId,
+          path: chosenPath,
+          mtimeMs: Math.round(fileStat.mtimeMs),
+          size: fileStat.size,
+        })
+      }
+    }
+  }
+
+  // Sort by mtime descending and scan candidates while filtering out subagent conversations
+  candidateFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const topCandidates = candidateFiles.slice(0, Math.max(maxSessions * 4, 60))
+  const latestCandidateMtimeMs = topCandidates[0]?.mtimeMs || 0
+  const [liveSummariesMap, annPinnedIds] = await Promise.all([
+    loadLiveTrajectorySummaries({ minFreshAt: latestCandidateMtimeMs, execImpl, fetchImpl, readFileImpl, homeDir }),
+    collectPinnedConvIdsFromAnnotations(brainDirs),
+  ])
+  // Promote older pinned conversations (from disk `.pbtxt` or live RPC) into `topCandidates`
+  // so pinned sessions never vanish when they fall past the top-60 mtime cutoff.
+  const prePromoteIds = new Set(topCandidates.map(c => c.convId))
+  const pinnedOutsideTop = new Set(annPinnedIds)
+  if (liveSummariesMap instanceof Map) {
+    for (const [cid, sum] of liveSummariesMap.entries()) {
+      if (sum?.annotations?.pinned) pinnedOutsideTop.add(cid)
+    }
+  }
+  if (pinnedOutsideTop.size > 0) {
+    const promotedPinned = []
+    for (const cand of candidateFiles) {
+      if (pinnedOutsideTop.has(cand.convId) && !prePromoteIds.has(cand.convId)) {
+        prePromoteIds.add(cand.convId)
+        promotedPinned.push(cand)
+      }
+    }
+    if (promotedPinned.length > 0) {
+      topCandidates.unshift(...promotedPinned)
+    }
+  }
+  const nativeMetaMap = await loadAntigravityMetadataForCandidates(brainDirs, topCandidates)
+
+  const settledKey = settledApprovals ? [...settledApprovals].join(',') : ''
+  // Collect all live subagents currently blocked on a user approval popup OR actively running,
+  // indexed by parent/root conversation ID.
+  const blockedSubagentsByParent = new Map()
+  const runningSubagentsByParent = new Map()
+  if (liveSummariesMap instanceof Map) {
+    for (const [subConvId, subSum] of liveSummariesMap.entries()) {
+      if (!subSum || typeof subSum !== 'object') continue
+      const subWaitingSteps = Array.isArray(subSum.waitingSteps) ? subSum.waitingSteps : []
+      const isWaiting = subSum.status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' || subWaitingSteps.length > 0
+      const isRunning = !isWaiting && isSubagentActivelyRunning(subSum, now)
+      if (!isWaiting && !isRunning) continue
+      const subMeta = subSum.trajectoryMetadata || null
+      const parentIds = new Set()
+      const parentConvId = String(subMeta?.parentConversationId || subSum.parentConversationId || '').trim()
+      const rootConvId = String(subMeta?.rootConversationId || subSum.rootConversationId || '').trim()
+      if (parentConvId && parentConvId !== subConvId) {
+        parentIds.add(parentConvId)
+      }
+      if (rootConvId && rootConvId !== subConvId) {
+        parentIds.add(rootConvId)
+      }
+      if (parentIds.size === 0) continue
+      const role = String(subMeta?.subagentSpec?.role || subSum.summary || 'Subagent').trim()
+      const typeName = String(subMeta?.subagentSpec?.typeName || '').trim()
+      if (isWaiting) {
+        const entry = {
+          convId: subConvId,
+          role,
+          typeName,
+          summary: subSum,
+          waitingSteps: subWaitingSteps,
+        }
+        for (const pid of parentIds) {
+          const list = blockedSubagentsByParent.get(pid) || []
+          list.push(entry)
+          blockedSubagentsByParent.set(pid, list)
+        }
+      } else if (isRunning) {
+        const entry = {
+          convId: subConvId,
+          role,
+          typeName,
+          summary: subSum,
+        }
+        for (const pid of parentIds) {
+          const list = runningSubagentsByParent.get(pid) || []
+          list.push(entry)
+          runningSubagentsByParent.set(pid, list)
+        }
+      }
+    }
+  }
+
+  // Ensure any parent conversation that currently has a blocked or actively running child subagent
+  // is included in `topCandidates` even if the parent's own transcript mtime is older than the top-60 cutoff.
+  const topCandidateIds = new Set(topCandidates.map(c => c.convId))
+  const activeParentIds = new Set([...blockedSubagentsByParent.keys(), ...runningSubagentsByParent.keys()])
+  if (activeParentIds.size > 0) {
+    const promoted = []
+    for (const cand of candidateFiles) {
+      if (activeParentIds.has(cand.convId) && !topCandidateIds.has(cand.convId)) {
+        topCandidateIds.add(cand.convId)
+        promoted.push(cand)
+      }
+    }
+    if (promoted.length > 0) {
+      topCandidates.unshift(...promoted)
+    }
+  }
+
+  const sessions = []
+  for (const item of topCandidates) {
+    if (sessions.length >= maxSessions * 2) break
+    try {
+      const nativeMeta = nativeMetaMap.get(item.convId)
+      const liveSummary = liveSummariesMap.get(item.convId)
+      const liveTrajMeta = liveSummary?.trajectoryMetadata || null
+      const isLiveSubagent = Boolean(
+        (liveTrajMeta?.parentConversationId && liveTrajMeta.parentConversationId !== item.convId)
+        || (liveTrajMeta?.rootConversationId && liveTrajMeta.rootConversationId !== item.convId)
+        || (liveSummary?.parentConversationId && liveSummary.parentConversationId !== item.convId)
+        || (liveSummary?.rootConversationId && liveSummary.rootConversationId !== item.convId)
+        || liveSummary?.isSubagent
+        || liveTrajMeta?.subagentSpec
+        || Number(liveTrajMeta?.nestingDepth) > 0,
+      )
+      if (isLiveSubagent) {
+        continue
+      }
+      const hasLiveSummary = Boolean(liveSummary)
+      const liveWaitingSteps = Array.isArray(liveSummary?.waitingSteps) ? liveSummary.waitingSteps : []
+      const waitingKey = liveWaitingSteps.map(w => w?.stepIndex ?? '').join(',')
+      const liveStepCount = liveSummary?.stepCount !== undefined ? Number(liveSummary.stepCount) : null
+      const liveLastUserInputStepIndex = liveSummary?.lastUserInputStepIndex !== undefined
+        ? Number(liveSummary.lastUserInputStepIndex)
+        : null
+      const liveStatus = String(liveSummary?.status || '')
+      const liveModel = String(liveSummary?.planModel || '')
+      const liveLastModifiedMs = parseSummaryModifiedMs(liveSummary)
+      const liveAnnotationTitle = String(liveSummary?.annotations?.title || '').trim()
+      const liveTitle = String(liveSummary?.summary || '').trim()
+      const effectiveNativeTitle =
+        liveAnnotationTitle
+        || (nativeMeta?.hasPbtxtTitle ? nativeMeta.title : '')
+        || liveTitle
+        || nativeMeta?.title
+        || ''
+      const sessionId = `${AGY_IDE_PREFIX}${item.convId}`
+      const prevKnownPinned = Boolean(
+        sessionParseCache.get(item.convId)?.session?.pinned
+        ?? highConfidenceSessionStates.get(sessionId)?.pinned
+      )
+      const effectivePinned = nativeMeta?.hasPbtxt
+        ? Boolean(nativeMeta.pinned)
+        : hasLiveSummary
+          ? Boolean(liveSummary?.annotations?.pinned)
+          : prevKnownPinned
+      const blockedSubagents = blockedSubagentsByParent.get(item.convId) || []
+      const blockedSubKey = blockedSubagents
+        .map(s => `${s.convId}:${(s.waitingSteps || []).map(w => w?.stepIndex ?? '').join(',')}:${s.summary?.status || ''}`)
+        .join('|')
+      const runningSubagents = runningSubagentsByParent.get(item.convId) || []
+      const runningSubKey = runningSubagents
+        .map(s => `${s.convId}:${s.summary?.status || ''}:${s.summary?.stepCount ?? ''}:${parseSummaryModifiedMs(s.summary)}`)
+        .join('|')
+      const customTitle = extractCustomTitleValue(customTitles[sessionId]) || extractCustomTitleValue(customTitles[item.convId]) || ''
+      let localRevertStepCount = null
+      const localRevertEntry = localRevertCeilingByConvId.get(item.convId)
+      if (localRevertEntry) {
+        const transcriptAdvanced =
+          (localRevertEntry.baselineMtimeMs > 0 && item.mtimeMs > localRevertEntry.baselineMtimeMs + 100)
+          || (localRevertEntry.baselineSize > 0 && Number(item.size || 0) !== localRevertEntry.baselineSize)
+        if (transcriptAdvanced) {
+          localRevertCeilingByConvId.delete(item.convId)
+        } else if (!hasLiveSummary || (liveLastModifiedMs > 0 && liveLastModifiedMs < localRevertEntry.revertedAt)) {
+          localRevertStepCount = localRevertEntry.stepCount
+        }
+      }
+      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}`
+      const cached = sessionParseCache.get(item.convId)
+      if (cached && cached.cacheKey === cacheKey && cached.session) {
+        if (cached.session.isSubagent) continue
+        // Recompute dynamic running/idle status against current `now` while skipping disk read & JSONL parse
+        const hasFreshRunningSub = runningSubagents.some(s => isSubagentActivelyRunning(s.summary, now))
+        const hasBgTask = hasFreshRunningSub
+          || (Boolean(cached.session.hasActiveBackgroundTask) && (now - cached.session.lastActivity <= 15 * 60_000))
+        const isRecentlyActive = liveStatus === 'CASCADE_RUN_STATUS_RUNNING'
+          || hasBgTask
+          || (Boolean(cached.session.isMidTurn) && (now - cached.session.lastActivity <= 300_000) && liveStatus !== 'CASCADE_RUN_STATUS_IDLE')
+        const status = cached.session.pendingApproval
+          ? 'approval'
+          : isRecentlyActive
+            ? 'running'
+            : 'idle'
+        // If dynamic status transitioned (e.g. running -> idle after background task timeout),
+        // fall through to re-parse so turnState & lastConclusionAt are accurately recomputed.
+        if (status === cached.session.status) {
+          const turnState = cached.session.pendingApproval
+            ? 'approval'
+            : status === 'running'
+              ? 'running'
+              : (cached.session.turnState || 'idle')
+          const statusLabel = cached.session.pendingApproval
+            ? '⏳ 待审批'
+            : status === 'running'
+              ? '🟢 运行中'
+              : turnState === 'interrupted'
+                ? '⚠️ 中断待继续'
+                : turnState === 'conclusion'
+                  ? '🔵 已出结论'
+                  : '已完成'
+          sessions.push({
+            ...cached.session,
+            pinned: effectivePinned,
+            status,
+            turnState,
+            statusLabel,
+          })
+          continue
+        }
+      }
+
+      const [rawText, diskArtifacts] = await Promise.all([
+        readFile(item.path, 'utf8'),
+        loadDiskArtifactsForConversation(item.path),
+      ])
+      const fullContentByStepIndex = await loadTruncatedStepContents(item.path, rawText)
+      const parsed = parseAntigravityTranscript(rawText, {
+        conversationId: item.convId,
+        mtimeMs: item.mtimeMs,
+        customTitles,
+        nativeTitle: effectiveNativeTitle,
+        nativeWorkspace: nativeMeta?.workspace || null,
+        settledApprovals,
+        maxMessages,
+        now,
+        liveStepCount,
+        liveLastUserInputStepIndex,
+        liveStatus,
+        liveModel,
+        liveLastModifiedMs,
+        hasLiveSummary,
+        liveWaitingSteps,
+        liveTrajectoryMeta: liveTrajMeta,
+        liveSummariesMap,
+        blockedSubagents,
+        runningSubagents,
+        fullContentByStepIndex,
+        diskArtifacts,
+        localRevertStepCount,
+      })
+      if (parsed) {
+        parsed.pinned = effectivePinned
+        sessionParseCache.set(item.convId, { cacheKey, session: parsed })
+        while (sessionParseCache.size > 45) {
+          const oldestKey = sessionParseCache.keys().next().value
+          if (!oldestKey) break
+          sessionParseCache.delete(oldestKey)
+        }
+        if (!parsed.isSubagent) {
+          sessions.push(parsed)
+        }
+      }
+    } catch {
+      // ignore unreadable transcript
+    }
+  }
+
+  // If any session has a pendingApproval without live LanguageServer summary, check if the command is ALREADY approved and running on the computer
+  const pendingSessions = sessions.filter(s => s.pendingApproval?.commandLine && !s.hasLiveSummary)
+  if (pendingSessions.length > 0) {
+    const psNorm = await getCachedRunningCommandsSnapshot()
+
+    if (psNorm) {
+      for (const s of pendingSessions) {
+        const cmdNorm = String(s.pendingApproval.commandLine || '').replace(/\s+/g, ' ').trim()
+        const subNorm = String(s.pendingApproval.firstSubcommand || '').replace(/\s+/g, ' ').trim()
+        const needle = cmdNorm.slice(0, 42)
+        const subNeedle = subNorm.slice(0, 42)
+        const alreadyRunning = (needle.length >= 6 && psNorm.includes(needle))
+          || (subNeedle.length >= 10 && psNorm.includes(subNeedle))
+
+        if (alreadyRunning) {
+          const prevHigh = highConfidenceSessionStates.get(s.id)
+          if (prevHigh && now - prevHigh.recordedAt <= 5000 && prevHigh.pendingApproval) {
+            // Protected by 5s high-confidence hysteresis window: do not let ps substring override recent ls-rpc waiting state
+            continue
+          }
+          if (settledApprovals && typeof settledApprovals.add === 'function') {
+            settledApprovals.add(s.pendingApproval.code)
+          }
+          s.pendingApproval = null
+          s.status = 'running'
+          s.turnState = 'running'
+          s.statusLabel = '🟢 运行中'
+          s.stateMeta = {
+            source: 'ps-heuristic',
+            observedAt: now,
+            confidence: 'low',
+          }
+          s.sessionRev = `${s.transcript?.length || 0}:${s.lastStepIndex ?? -1}:${s.status}:${s.turnState}:`
+          if (Array.isArray(s.transcript) && s.transcript.length > 0) {
+            s.transcript[s.transcript.length - 1] = {
+              ...s.transcript[s.transcript.length - 1],
+              waitingForInput: false,
+            }
+          }
+          sessionParseCache.delete(s.rawId)
+        }
+      }
+    }
+  }
+
+  const stabilized = sessions.map(s => applyStateHysteresis(s, highConfidenceSessionStates, now, 12_000))
+  return capSessionsPreservingImportant(stabilized, maxSessions, {
+    getSortKey: s => Number(s?.lastActivity || 0),
+  })
+}
