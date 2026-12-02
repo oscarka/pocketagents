@@ -971,6 +971,13 @@ test('Walk Mode streaming auto-standby, background yield, fast iOS post-briefing
   assert.match(walkSrc, /onLocalStandby:/, 'Walk Mode must transition UI to calm standby phase on zero-traffic idle')
   assert.match(walkSrc, /onLocalWake:/, 'Walk Mode must surface instant wake feedback when local VAD detects speech')
   assert.match(walkSrc, /wakeFromLocalStandby\('proactive_briefing'\)/, 'Proactive briefings must wake local standby before full-duplex playback')
+  assert.match(streamSrc, /isNativeIosShell\(\)\s*\?\s*null\s*:\s*acquireWarmDictationContext\(\)/, 'WalkVoiceStreamClient must allocate a fresh AudioContext on iOS shell instead of reusing zombie sharedDictationCtx')
+  assert.match(streamSrc, /stream_mic_stalled/, 'WalkVoiceStreamClient must detect 0-frame stalled iOS AudioWorklet capture within 1.6s')
+  assert.match(streamSrc, /_recoverStalledMicCapture\(/, 'WalkVoiceStreamClient must auto-recover stalled iOS mic capture with fresh AudioContext + ScriptProcessorNode')
+  assert.match(walkSrc, /startWalkVoiceStream\(\{\s*silentOnError:\s*true,\s*idleStandbyMs:\s*20_000\s*\}\)/, 'Foreground briefings must upgrade into full-duplex live stream so short mid-briefing commands like "允许" interrupt cleanly')
+  assert.match(walkSrc, /minSpeechMs:\s*240/, 'Fallback non-stream barge-in monitor must accept short 2-syllable commands like "允许" / "放行"')
+  const gwSrc = readFileSync(new URL('../../hub/voice-stream-gateway.js', import.meta.url), 'utf8')
+  assert.match(gwSrc, /session has ended\|timed out waiting for the next audio/, 'VoiceStreamGateway must mark dead upstream Volcengine audio-timeout sessions fatal so red orb never lies')
 })
 
 test('End-to-end /api/voice/stream mode=stt_only uses cumulative result_type=full so Sentence 1 + Sentence 2 are never dropped', async () => {

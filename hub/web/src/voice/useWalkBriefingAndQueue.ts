@@ -375,13 +375,21 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
       const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== 'native');
       if (
         !isHidden
-        && streamClientRef.current?.isLocalStandby()
         && useCloudTts
         && cfg.prefs.autoPlayWalkReplies !== false
       ) {
-        const woke = await streamClientRef.current.wakeFromLocalStandby('proactive_briefing');
-        if (!woke && streamClientRef.current?.isLocalStandby()) {
-          bag.actions.stopAllListening('briefing_fallback');
+        if (streamClientRef.current?.isLocalStandby()) {
+          const woke = await streamClientRef.current.wakeFromLocalStandby('proactive_briefing');
+          if (!woke && streamClientRef.current?.isLocalStandby()) {
+            bag.actions.stopAllListening('briefing_fallback');
+          }
+        } else if (
+          !streamClientRef.current?.isActive()
+          && !bag.refs.userPausedHandsFreeRef.current
+          && walkOpenRef.current
+          && resolveClientStreamCapability(cfg).supported
+        ) {
+          await bag.actions.startWalkVoiceStream({ silentOnError: true, idleStandbyMs: 20_000 }).catch(() => false);
         }
       }
       if (
@@ -559,13 +567,21 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
       const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== 'native');
       if (
         !isHidden
-        && streamClientRef.current?.isLocalStandby()
         && useCloudTts
         && cfg.prefs.autoPlayWalkReplies !== false
       ) {
-        const woke = await streamClientRef.current.wakeFromLocalStandby('proactive_briefing');
-        if (!woke && streamClientRef.current?.isLocalStandby()) {
-          bag.actions.stopAllListening('briefing_fallback');
+        if (streamClientRef.current?.isLocalStandby()) {
+          const woke = await streamClientRef.current.wakeFromLocalStandby('proactive_briefing');
+          if (!woke && streamClientRef.current?.isLocalStandby()) {
+            bag.actions.stopAllListening('briefing_fallback');
+          }
+        } else if (
+          !streamClientRef.current?.isActive()
+          && !bag.refs.userPausedHandsFreeRef.current
+          && walkOpenRef.current
+          && resolveClientStreamCapability(cfg).supported
+        ) {
+          await bag.actions.startWalkVoiceStream({ silentOnError: true, idleStandbyMs: 20_000 }).catch(() => false);
         }
       }
       if (

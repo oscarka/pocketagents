@@ -169,10 +169,10 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
           return;
         }
         void bargeInMonitorRef.current?.start({
-          minSpeechMs: 420,
-          vadSilenceMs: 700,
+          minSpeechMs: 240,
+          vadSilenceMs: 650,
           maxDurationMs: 10000,
-          rmsThreshold: 0.028,
+          rmsThreshold: 0.02,
           onCandidate: rec => {
             void handleVerifiedBargeInCandidate(rec);
           },

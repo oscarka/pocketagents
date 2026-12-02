@@ -727,6 +727,9 @@ export class WalkVoiceStreamClient {
   private lastStartOpts: WalkStreamStartOptions | null = null;
   private wsConnectSeq = 0;
   private standbyWakePromise: Promise<boolean> | null = null;
+  private capturedPcmFrames = 0;
+  private deadMicWatchdogTimer: any = null;
+  private deadMicRecovered = false;
 
   isActive(): boolean {
     return this.active;
@@ -760,6 +763,13 @@ export class WalkVoiceStreamClient {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
+    }
+  }
+
+  private _clearDeadMicWatchdog(): void {
+    if (this.deadMicWatchdogTimer) {
+      clearTimeout(this.deadMicWatchdogTimer);
+      this.deadMicWatchdogTimer = null;
     }
   }
 
@@ -1079,6 +1089,9 @@ export class WalkVoiceStreamClient {
     this.postWakeFirstFinalPending = false;
     this.localVoiceWake = Boolean(opts.localVoiceWake);
     this.lastStartOpts = opts;
+    this.capturedPcmFrames = 0;
+    this.deadMicRecovered = false;
+    this._clearDeadMicWatchdog();
     this.preReadyPcmQueue = [];
     this.standbyPreRollQueue = [];
     this.wakeDetector.reset(0);
@@ -1111,7 +1124,10 @@ export class WalkVoiceStreamClient {
     this.outputPlayer.setPlaybackRate(this.speechRate);
     this.outputPlayer.unlock();
 
-    const warmCtx = acquireWarmDictationContext();
+    // On iOS WKWebView (`isNativeIosShell()`), ALWAYS allocate a dedicated AudioContext per Walk session
+    // instead of reusing `sharedDictationCtx`, because Swift AVAudioPlayer / AVAudioSession category switches
+    // can silently stall a reused AudioContext render graph (`buf=0` frames -> Volcengine packet timeout!).
+    const warmCtx = isNativeIosShell() ? null : acquireWarmDictationContext();
     const resumeWarmP = warmCtx
       ? (warmCtx.state === 'suspended' ? warmCtx.resume().catch(() => {}) : Promise.resolve())
       : Promise.resolve();
@@ -1210,26 +1226,104 @@ export class WalkVoiceStreamClient {
     }
   }
 
+  private _teardownCaptureNodesOnly(): void {
+    this._clearDeadMicWatchdog();
+    if (this.sourceNode) {
+      try { this.sourceNode.disconnect(); } catch {}
+      this.sourceNode = null;
+    }
+    if (this.workletNode) {
+      try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch {}
+      this.workletNode = null;
+    }
+    if (this.scriptNode) {
+      try { this.scriptNode.onaudioprocess = null; this.scriptNode.disconnect(); } catch {}
+      this.scriptNode = null;
+    }
+    if (this.muteGain) {
+      try { this.muteGain.disconnect(); } catch {}
+      this.muteGain = null;
+    }
+    if (this.inputCtx) {
+      const ctx = this.inputCtx;
+      const isShared = this.usingSharedCtx;
+      this.inputCtx = null;
+      this.usingSharedCtx = false;
+      try {
+        ctx.onstatechange = null;
+        if (isShared && ctx.state !== 'closed') {
+          void ctx.suspend().catch(() => {});
+        } else if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => {});
+        }
+      } catch {}
+    }
+  }
+
+  private async _recoverStalledMicCapture(): Promise<void> {
+    if (!this.active || this.capturedPcmFrames > 0) return;
+    this._teardownCaptureNodesOnly();
+    const track = this.micStream?.getAudioTracks?.()[0];
+    if (!track || track.readyState !== 'live' || track.muted) {
+      if (this.micStream) {
+        for (const t of this.micStream.getTracks()) {
+          try { t.onmute = null; t.onunmute = null; t.onended = null; t.stop(); } catch {}
+        }
+        this.micStream = null;
+      }
+      try {
+        const freshStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        if (!this.active) {
+          freshStream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+          return;
+        }
+        this.micStream = freshStream;
+      } catch (err: any) {
+        this.cb.onDiag?.('stream_mic_recover_failed', `err=${String(err?.message || 'unknown').slice(0, 100)}`);
+        return;
+      }
+    }
+    try {
+      await this._startPcmCapture(null, Promise.resolve(), Promise.resolve(false), true);
+      this.cb.onDiag?.('stream_mic_recovered', `ctxState=${this.inputCtx?.state || 'none'}`);
+    } catch (err: any) {
+      this.cb.onDiag?.('stream_mic_recover_failed', `err=${String(err?.message || 'unknown').slice(0, 100)}`);
+    }
+  }
+
   private async _startPcmCapture(
     warmCtx: AudioContext | null,
     resumeWarmP: Promise<void>,
     workletReadyP: Promise<boolean>,
+    preferScriptProcessor = false,
   ): Promise<void> {
     if (!this.micStream || !this.active) return;
     await resumeWarmP;
-    let workletLoaded = await workletReadyP;
+    let workletLoaded = preferScriptProcessor ? false : await workletReadyP;
     if (!this.micStream || !this.active) return;
 
-    let ctx = warmCtx;
+    const dedicatedOnIos = isNativeIosShell() || preferScriptProcessor;
+    let ctx = dedicatedOnIos ? null : warmCtx;
     let isShared = Boolean(ctx);
     const st = ctx ? String(ctx.state || '') : '';
     if (!ctx || st === 'closed' || st === 'interrupted') {
       const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
       if (!Ctor) throw new Error('浏览器不支持 Web Audio');
       ctx = new Ctor();
-      sharedDictationCtx = ctx;
-      isShared = true;
-      workletLoaded = await ensureDictationWorkletLoaded(ctx);
+      if (!dedicatedOnIos) {
+        sharedDictationCtx = ctx;
+        isShared = true;
+      } else {
+        isShared = false;
+      }
+      workletLoaded = preferScriptProcessor ? false : await ensureDictationWorkletLoaded(ctx);
     }
     if (!this.micStream || !this.active) return;
     this.inputCtx = ctx;
@@ -1252,6 +1346,10 @@ export class WalkVoiceStreamClient {
 
     const sendPcmBuffer = (buf: ArrayBuffer, level: number) => {
       if (!this.active) return;
+      this.capturedPcmFrames += 1;
+      if (this.deadMicWatchdogTimer) {
+        this._clearDeadMicWatchdog();
+      }
       if (this.localStandby && !this.reconnectingFromStandby) {
         // Zero-traffic on-device voice-wake standby: 0 bytes sent to cloud, retain 1.6s pre-roll ring!
         this.cb.onLevel?.(Math.min(0.45, Math.max(0, level * 1.1)));
@@ -1280,7 +1378,23 @@ export class WalkVoiceStreamClient {
       }
     };
 
-    if (workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    const armDeadMicWatchdog = () => {
+      this._clearDeadMicWatchdog();
+      if (preferScriptProcessor || this.deadMicRecovered) return;
+      this.deadMicWatchdogTimer = setTimeout(() => {
+        this.deadMicWatchdogTimer = null;
+        if (!this.active || this.capturedPcmFrames > 0 || this.deadMicRecovered) return;
+        this.deadMicRecovered = true;
+        const tr = this.micStream?.getAudioTracks?.()[0];
+        this.cb.onDiag?.(
+          'stream_mic_stalled',
+          `ctxState=${this.inputCtx?.state || 'none'} worklet=${this.workletNode ? 1 : 0} track=${tr?.readyState || 'none'} muted=${tr?.muted ? 1 : 0}`,
+        );
+        void this._recoverStalledMicCapture();
+      }, 1600);
+    };
+
+    if (!preferScriptProcessor && workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         const node = new AudioWorkletNode(ctx, 'pocketagents-pcm16-input');
         this.workletNode = node;
@@ -1293,6 +1407,7 @@ export class WalkVoiceStreamClient {
         source.connect(node);
         node.connect(muteGain);
         muteGain.connect(ctx.destination);
+        armDeadMicWatchdog();
         return;
       } catch {
         // Fall through cleanly to ScriptProcessorNode on restricted WebViews
@@ -1312,6 +1427,7 @@ export class WalkVoiceStreamClient {
     source.connect(scriptNode);
     scriptNode.connect(muteGain);
     muteGain.connect(ctx.destination);
+    armDeadMicWatchdog();
   }
 
   private _clearAudioOutput(): void {
@@ -1478,6 +1594,7 @@ export class WalkVoiceStreamClient {
 
   private _cleanupMediaAndSocket(): void {
     this._clearIdleTimer();
+    this._clearDeadMicWatchdog();
     this.wsConnectSeq += 1;
     this.active = false;
     this.ready = false;
@@ -1486,6 +1603,8 @@ export class WalkVoiceStreamClient {
     this.postWakeFirstFinalPending = false;
     this.standbyWakePromise = null;
     this.lastStartOpts = null;
+    this.capturedPcmFrames = 0;
+    this.deadMicRecovered = false;
     this.userSpeaking = false;
     this.thinking = false;
     this.preReadyPcmQueue = [];
@@ -1496,36 +1615,7 @@ export class WalkVoiceStreamClient {
     setWalkStreamAudioActive(false);
     this.outputPlayer?.dispose();
     this.outputPlayer = null;
-    if (this.sourceNode) {
-      try { this.sourceNode.disconnect(); } catch {}
-      this.sourceNode = null;
-    }
-    if (this.workletNode) {
-      try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch {}
-      this.workletNode = null;
-    }
-    if (this.scriptNode) {
-      try { this.scriptNode.onaudioprocess = null; this.scriptNode.disconnect(); } catch {}
-      this.scriptNode = null;
-    }
-    if (this.muteGain) {
-      try { this.muteGain.disconnect(); } catch {}
-      this.muteGain = null;
-    }
-    if (this.inputCtx) {
-      const ctx = this.inputCtx;
-      const isShared = this.usingSharedCtx;
-      this.inputCtx = null;
-      this.usingSharedCtx = false;
-      try {
-        ctx.onstatechange = null;
-        if (isShared && ctx.state !== 'closed') {
-          void ctx.suspend().catch(() => {});
-        } else if (ctx.state !== 'closed') {
-          void ctx.close().catch(() => {});
-        }
-      } catch {}
-    }
+    this._teardownCaptureNodesOnly();
     if (this.micStream) {
       for (const t of this.micStream.getTracks()) {
         try {

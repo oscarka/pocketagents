@@ -165,7 +165,10 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
           return false;
         }
         lastKeepAliveSigRef.current = '';
-        await setWalkBackgroundKeepAlive(false, false, false, 'manual').catch(() => {});
+        const keepModeHint = reason === 'stream_start' && walkOpenRef.current
+          ? (configRef.current?.prefs?.proactiveBriefing || 'approvals')
+          : 'manual';
+        await setWalkBackgroundKeepAlive(false, false, false, keepModeHint).catch(() => {});
         return true;
       })();
       keepAlivePromiseRef.current = p;
@@ -186,7 +189,10 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
 
     const cfg = configRef.current;
     const duckMusic = cfg?.prefs?.duckMusicMode !== false;
-    const keepMicWarm = Boolean(cfg?.prefs?.autoListenAfterBriefing);
+    const isHiddenBg = reason === 'app_background' || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
+    // When already entering background (`app_background`), keep `.playback` lightweight keepalive
+    // instead of attempting forbidden background `.playAndRecord` cold-activation on iOS!
+    const keepMicWarm = Boolean(cfg?.prefs?.autoListenAfterBriefing) && !isHiddenBg;
     const proactiveBriefing = cfg?.prefs?.proactiveBriefing || 'approvals';
     const walkUsesCloudTts = (cfg?.activeProfile?.tts?.provider || 'native') !== 'native';
     const extraOpts = buildWalkNativeExtraOpts(cfg);

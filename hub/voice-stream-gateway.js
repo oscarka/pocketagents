@@ -2126,7 +2126,12 @@ export class VoiceStreamGateway {
             }
           },
           onError: err => {
-            sendClient({ type: 'error', code: 'upstream_asr_error', message: err?.message || '流式听写异常', fatal: false })
+            const errMsg = String(err?.message || '流式听写异常')
+            const isSessionDead = /session has ended|timed out waiting for the next audio|connection closed/i.test(errMsg)
+            sendClient({ type: 'error', code: 'upstream_asr_error', message: errMsg, fatal: isSessionDead })
+            if (isSessionDead) {
+              try { session.adapter?.close?.() } catch { }
+            }
           },
           onClose: () => {
             if (!session.closed) {
