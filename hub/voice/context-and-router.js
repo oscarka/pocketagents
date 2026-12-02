@@ -55,6 +55,7 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
   for (const h of hosts) {
     const hostId = String(h?.hostId || '')
     const hostName = String(h?.hostName || hostId)
+    const hostOffline = h?.online === false
     if (hostName) hotwords.add(hostName)
     const bridge = h?.bridgeState || {}
     const hostApprovals = Array.isArray(bridge.approvals) ? bridge.approvals : []
@@ -80,18 +81,25 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
       tasks.push({
         hostId,
         hostName,
+        online: !hostOffline,
         agentId: String(t.id),
         title,
         projectName,
         cwd,
         harness: String(t.harness || t.source || 'dsh'),
         status: String(t.status || 'idle'),
+        pinned: Boolean(t.pinned),
+        lastUserInputAt: Number(t.lastUserInputAt || 0),
+        lastConclusionAt: Number(t.lastConclusionAt || 0),
         updatedAt: Number(t.updatedAt || t.lastActivity || 0),
         lastOutput: fullConclusionText.replace(/\s+/g, ' ').slice(0, 420),
         fullOutput: fullConclusionText.slice(0, 3200),
-        hasPendingApproval: Boolean(t.pendingApproval),
+        hasPendingApproval: !hostOffline && Boolean(t.pendingApproval),
       })
     }
+
+    // Never surface stale approvals from explicitly offline hosts (>60s without heartbeat)
+    if (hostOffline) continue
 
     for (const a of hostApprovals) {
       if (!a) continue
@@ -135,8 +143,17 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
   })
 
   tasks.sort((a, b) => {
-    const score = s => (s.hasPendingApproval ? 3 : s.status === 'running' ? 2 : 1)
-    return score(b) - score(a) || b.updatedAt - a.updatedAt
+    const onlineDiff = (b.online ? 1 : 0) - (a.online ? 1 : 0)
+    if (onlineDiff !== 0) return onlineDiff
+    const score = s => (s.hasPendingApproval ? 4 : s.status === 'running' ? 3 : s.pinned ? 2 : 1)
+    const scoreDiff = score(b) - score(a)
+    if (scoreDiff !== 0) return scoreDiff
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+    if (pinDiff !== 0) return pinDiff
+    // Anti-jitter: concurrent running sessions anchor by lastUserInputAt so updatedAt ticks don't shuffle order
+    const tsA = a.status === 'running' && a.lastUserInputAt > 0 ? a.lastUserInputAt : a.updatedAt
+    const tsB = b.status === 'running' && b.lastUserInputAt > 0 ? b.lastUserInputAt : b.updatedAt
+    return tsB - tsA
   })
 
   return {
@@ -479,11 +496,11 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
     return {
       spokenReply: target.riskLevel === 'L2'
         ? (isEn
-            ? `High-risk action #${target.slot} (${sanitizeTextForVoiceBriefing(target.title, 32)}) detected — triggering confirmation PIN.`
-            : `检测到高危操作 ${target.slot} 号 ${sanitizeTextForVoiceBriefing(target.title, 30)}，正在启动语音确认码校验。`)
+          ? `High-risk action #${target.slot} (${sanitizeTextForVoiceBriefing(target.title, 32)}) detected — triggering confirmation PIN.`
+          : `检测到高危操作 ${target.slot} 号 ${sanitizeTextForVoiceBriefing(target.title, 30)}，正在启动语音确认码校验。`)
         : (isEn
-            ? `Submitted option ${chosenOptionIdx} for #${target.slot}.`
-            : `好的，已为 ${target.slot} 号选择第 ${chosenOptionIdx} 项并提交。`),
+          ? `Submitted option ${chosenOptionIdx} for #${target.slot}.`
+          : `好的，已为 ${target.slot} 号选择第 ${chosenOptionIdx} 项并提交。`),
       action: {
         type: 'approve',
         hostId: target.hostId,
@@ -550,11 +567,11 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
     return {
       spokenReply: target.riskLevel === 'L2'
         ? (isEn
-            ? `High-risk action #${target.slot} (${sanitizeTextForVoiceBriefing(target.title, 36)}) — triggering confirmation PIN.`
-            : `检测到高危操作 ${target.slot} 号 ${sanitizeTextForVoiceBriefing(target.title, 32)}，正在启动语音确认码校验。`)
+          ? `High-risk action #${target.slot} (${sanitizeTextForVoiceBriefing(target.title, 36)}) — triggering confirmation PIN.`
+          : `检测到高危操作 ${target.slot} 号 ${sanitizeTextForVoiceBriefing(target.title, 32)}，正在启动语音确认码校验。`)
         : (isEn
-            ? `Approved #${target.slot}: ${sanitizeTextForVoiceBriefing(target.title, 36)}.`
-            : `好的，已放行 ${target.slot} 号：${sanitizeTextForVoiceBriefing(target.title, 32)}。`),
+          ? `Approved #${target.slot}: ${sanitizeTextForVoiceBriefing(target.title, 36)}.`
+          : `好的，已放行 ${target.slot} 号：${sanitizeTextForVoiceBriefing(target.title, 32)}。`),
       action: {
         type: 'approve',
         hostId: target.hostId,

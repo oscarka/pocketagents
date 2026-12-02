@@ -7,6 +7,8 @@ import {
   formatApprovalBriefingSpeech,
   formatPinForSpeech,
   sanitizeTextForVoiceBriefing,
+  translateApprovalDeterministic,
+  validateHumanApprovalExplanation,
 } from './voice-copilot.js'
 
 const DEFAULT_MAX_APPROVALS = 5
@@ -209,10 +211,19 @@ function localizeApprovalForDevice(approval, { lang = 'zh', voiceCopilot = null,
     }
   }
 
-  // Tier 2: Deterministic local rules (0ms, $0)
-  const ruleTitle = titleAlreadyZh
+  // Tier 2: Deterministic local rules (0ms, $0) + unified Layer 1 safe approval translator
+  let ruleTitle = titleAlreadyZh
     ? rawTitle
     : inferDeterministicCommandTitleZh({ cmd: rawCmd, title: rawTitle, tool: rawTool, risk })
+  if (!ruleTitle && kind !== 'question') {
+    const det = translateApprovalDeterministic(
+      { ...approval, commandLine: rawCmd, fullCommand: rawCmd, toolName: rawTool, riskLevel: risk },
+      'zh',
+    )
+    if (det?.confident && det?.summary) {
+      ruleTitle = compactLine(String(det.summary).replace(/^想/, '').trim(), 28)
+    }
+  }
   const ruleOptions = rawOptions.map(o => localizeOptionRuleZh(o) || o)
   const allOptionsLocalized = rawOptions.length === 0 || ruleOptions.every(o => hasChinese(o))
 
@@ -239,8 +250,20 @@ function localizeApprovalForDevice(approval, { lang = 'zh', voiceCopilot = null,
   pruneSummaryCache(nowMs)
   const cached = summaryCache.get(cacheKey)
   if (cached && cached.ok) {
-    // Safety invariant: L2 commands MUST retain explicit high-risk marker and verbatim cmd
+    // Safety invariant: L2 / command approvals MUST pass anti-downplay validation & keep verbatim cmd
     let finalTitle = cached.title || ruleTitle || rawTitle
+    if (kind !== 'question' || risk === 'L2') {
+      const safeCheck = validateHumanApprovalExplanation(finalTitle, {
+        ...approval,
+        commandLine: rawCmd,
+        fullCommand: rawCmd,
+        toolName: rawTool,
+        riskLevel: risk,
+      })
+      if (!safeCheck.ok) {
+        finalTitle = ruleTitle || (risk === 'L2' ? '高危操作，请核对原文' : rawTitle)
+      }
+    }
     if (risk === 'L2' && !/高危|危险|强推|删|清空/.test(finalTitle)) {
       finalTitle = `高危：${finalTitle}`
     }
@@ -375,6 +398,7 @@ export function buildDeviceDigest(
     title: compactLine(t.title || t.projectName || t.agentId, 28),
     status: compactLine(t.status || 'idle', 12),
     pending: Boolean(t.hasPendingApproval),
+    ...(t.pinned ? { pinned: true } : {}),
   }))
 
   const corePayload = {
@@ -575,15 +599,15 @@ export function executeDeviceAction(
         optionIndex: clampedIdx,
         ...(q0
           ? {
-              answers: [
-                {
-                  questionId: q0.id || 'q0',
-                  question: q0.question || approval.title,
-                  selected: [chosenLabel],
-                  selectedIndices: [clampedIdx - 1],
-                },
-              ],
-            }
+            answers: [
+              {
+                questionId: q0.id || 'q0',
+                question: q0.question || approval.title,
+                selected: [chosenLabel],
+                selectedIndices: [clampedIdx - 1],
+              },
+            ],
+          }
           : {}),
       }
     } else {
@@ -697,6 +721,7 @@ export async function handleDeviceVoiceTurn(
   const profileId = String(body?.profileId || query?.get?.('profileId') || '').trim()
   const activeHostId = String(body?.activeHostId || query?.get?.('hostId') || '').trim()
   const activeSessionId = String(body?.activeSessionId || query?.get?.('agentId') || '').trim()
+  const reqLang = String(body?.lang || query?.get?.('lang') || '').trim()
 
   let transcript = String(body?.text || '').trim()
   let sttMeta = null
@@ -710,7 +735,8 @@ export async function handleDeviceVoiceTurn(
       audioBase64: wavBuf.toString('base64'),
       mimeType: 'audio/wav',
       profileId,
-      language: String(query?.get?.('lang') || 'zh-CN'),
+      language: reqLang && reqLang.toLowerCase().startsWith('en') ? 'en-US' : (reqLang || 'zh-CN'),
+      lang: reqLang,
     })
     sttMeta = { provider: stt.provider, latencyMs: stt.latencyMs }
     if (!stt.ok || !String(stt.text || '').trim()) {
@@ -744,6 +770,7 @@ export async function handleDeviceVoiceTurn(
     activeHostId,
     activeSessionId,
     profileId,
+    lang: reqLang,
   })
 
   if (!turn.ok) {
@@ -772,6 +799,7 @@ export async function handleDeviceVoiceTurn(
       pin: turn.pinChallenge?.pin || '',
       pending: Number(turn.contextSummary?.pendingApprovals || 0),
       ttsText: compactLine(cleanReply || turn.spokenReply || '', 96),
+      ...(turn.draftCard ? { hasDraft: true, draftStatus: String(turn.draftCard.status || '') } : {}),
       ...(sttMeta ? { stt: sttMeta } : {}),
     },
   }
@@ -789,6 +817,7 @@ export async function handleDeviceTtsPcm(
     briefingSlot = 0,
     sampleRate = 16000,
     profileId = '',
+    lang = 'zh',
   } = {},
 ) {
   let cleanText = String(text || '').trim()
@@ -796,7 +825,24 @@ export async function handleDeviceTtsPcm(
     const ctx = buildDynamicVoiceContext(hub)
     const app = ctx.pendingApprovals.find(a => a.slot === Number(briefingSlot))
     if (app) {
-      cleanText = formatApprovalBriefingSpeech(app, { totalCount: ctx.pendingApprovals.length })
+      let humanSummary = ''
+      if (typeof voiceCopilot?.explainApprovalForVoice === 'function') {
+        try {
+          const exp = await voiceCopilot.explainApprovalForVoice(app, {
+            profileId,
+            timeoutMs: 1800,
+            lang,
+          })
+          if (exp?.summary) humanSummary = exp.summary
+        } catch {
+          // fall back to deterministic speech
+        }
+      }
+      cleanText = formatApprovalBriefingSpeech(app, {
+        totalCount: ctx.pendingApprovals.length,
+        humanSummary,
+        lang,
+      })
     }
   }
   cleanText = sanitizeTextForVoiceBriefing(cleanText, 110)

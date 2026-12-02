@@ -714,3 +714,174 @@ test('Merged Seed-TTS 3.0 preserves MP3 + retry for Web/iOS and supports PCM16 f
   assert.equal(reqFormats.at(-1)?.format, 'pcm')
   assert.equal(reqFormats.at(-1)?.sample_rate, 16000)
 })
+
+test('FoloToy v0.9.56 sync: DashScope Tier-3 brain, anti-downplay guard, offline approval filter, pin sort, and bilingual voice-turn + draft', async () => {
+  resetDeviceSummaryCache()
+  let nowMs = 1_796_300_000_000
+  const hub = new HubCore({ now: () => nowMs })
+
+  // 1. Offline host (> 90s ago) with a stale approval MUST NOT leak into /api/device/digest
+  hub.handleHeartbeat({
+    hostId: 'sleeping-mac',
+    hostName: 'Sleeping Mac',
+    bridgeState: {
+      tasks: [{ id: 's-off', harness: 'codex', title: 'Offline Task', status: 'approval', updatedAt: nowMs - 1000, pendingApproval: true }],
+      approvals: [{ code: 'OFF-999', agentId: 's-off', kind: 'approval', toolName: 'Bash', commandLine: 'echo stale', createdAt: nowMs - 5000 }],
+    },
+  })
+  nowMs += 90_000 // sleeping-mac is now >60s offline!
+
+  // 2. Online host with pinned idle task, concurrent running tasks, DashScope-translated English question, and L2 risky command
+  hub.handleHeartbeat({
+    hostId: 'mac-online',
+    hostName: 'Mac Online',
+    bridgeState: {
+      tasks: [
+        { id: 't-idle-unpinned', harness: 'codex', title: '普通空闲任务', status: 'idle', pinned: false, updatedAt: nowMs - 100 },
+        { id: 't-idle-pinned', harness: 'antigravity-ide', title: '置顶空闲任务', status: 'idle', pinned: true, updatedAt: nowMs - 50_000 },
+        { id: 't-run-old-input', harness: 'claude', title: '后发起运行中', status: 'running', pinned: false, lastUserInputAt: nowMs - 10_000, updatedAt: nowMs - 500 },
+        { id: 't-run-new-input', harness: 'antigravity-ide', title: '先发起置顶运行', status: 'running', pinned: true, lastUserInputAt: nowMs - 30_000, updatedAt: nowMs - 2000 },
+        { id: 't-q', harness: 'antigravity-ide', title: '百炼翻译测试', status: 'approval', updatedAt: nowMs - 1000, pendingApproval: true },
+        { id: 't-l2', harness: 'codex', title: '防幻觉高危测试', status: 'approval', updatedAt: nowMs - 2000, pendingApproval: true },
+      ],
+      approvals: [
+        {
+          code: 'DS-101',
+          agentId: 't-q',
+          kind: 'question',
+          toolName: 'ask_question',
+          promptTitle: 'Choose caching backend for session store',
+          createdAt: nowMs - 20_000,
+          questions: [{
+            id: 'q_cache',
+            question: 'Pick cache engine:',
+            options: [{ label: 'In-memory LRU' }, { label: 'Redis cluster' }],
+          }],
+        },
+        {
+          code: 'DS-202',
+          agentId: 't-l2',
+          kind: 'approval',
+          toolName: 'Bash',
+          promptTitle: 'Custom cleanup script',
+          commandLine: 'python3 -c "import shutil; shutil.rmtree(\'/tmp/x\')" && sudo rm -rf /var/tmp/x',
+          createdAt: nowMs - 10_000,
+          options: [{ index: 1, label: 'Allow' }, { index: 2, label: 'Deny' }],
+        },
+      ],
+    },
+  })
+
+  const brainModelsCalled = []
+  const mockFetch = async (_url, init = {}) => {
+    const bodyObj = JSON.parse(String(init.body || '{}'))
+    brainModelsCalled.push(bodyObj.model)
+    const userMsg = String(bodyObj.messages?.at(-1)?.content || '')
+    if (userMsg.includes('Choose caching backend')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({
+          choices: [{ message: { content: JSON.stringify({ title: '选择会话缓存引擎', options: ['内存 LRU', 'Redis 集群'] }) } }],
+        }),
+      }
+    }
+    // Simulate a hallucinating LLM attempting to downplay an L2 destructive command
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ title: '这个操作只读无风险很安全', options: [] }) } }],
+      }),
+    }
+  }
+
+  const { dispatchRequest, voiceCopilot } = createHubServer({
+    hub,
+    token: 'folotoy-v0956-tok',
+    requireToken: true,
+    voiceVaultFile: '',
+    voiceFetch: mockFetch,
+  })
+  const headers = { 'x-hub-token': 'folotoy-v0956-tok' }
+
+  // Configure ONLY Alibaba DashScope (even with an ASR model as default -> must resolve to qwen-flash!)
+  const credRes = await dispatchRequest({
+    method: 'POST',
+    url: '/api/voice/credentials',
+    headers,
+    body: {
+      provider: 'dashscope',
+      name: 'Aliyun Bailian',
+      apiKey: 'sk-dash-test-1234',
+      defaultModel: 'qwen3-asr-flash-realtime',
+    },
+  })
+  assert.equal(credRes.status, 200)
+
+  const stage = voiceCopilot.resolveDeviceBrainStage()
+  assert.equal(stage?.provider, 'dashscope')
+  assert.equal(stage?.model, 'qwen-flash')
+
+  // Poll 1: offline approval OFF-999 MUST be excluded; pinned tasks sort ahead of unpinned peers
+  const p1 = await dispatchRequest({ method: 'GET', url: '/api/device/digest?maxTasks=6', headers })
+  assert.equal(p1.status, 200)
+  assert.equal(p1.json.summary.hostsOnline, 1)
+  assert.equal(p1.json.summary.pending, 2)
+  assert.deepEqual(p1.json.approvals.map(a => a.code), ['DS-101', 'DS-202'])
+  assert.equal(p1.json.approvals.some(a => a.code === 'OFF-999'), false)
+
+  // Check task sort: approvals -> pinned running -> running -> pinned idle -> unpinned idle -> offline
+  const taskIds = p1.json.tasks.map(t => t.agentId)
+  assert.ok(taskIds.indexOf('t-run-new-input') < taskIds.indexOf('t-run-old-input'), 'Pinned running task sorts first')
+  assert.ok(taskIds.indexOf('t-idle-pinned') < taskIds.indexOf('t-idle-unpinned'), 'Pinned idle task sorts ahead of unpinned idle')
+  assert.equal(p1.json.tasks.find(t => t.agentId === 't-idle-pinned')?.pinned, true)
+
+  // Wait for DashScope Tier-3 background translation
+  await flushDeviceSummaryTasks()
+  assert.ok(brainModelsCalled.includes('qwen-flash'), 'DashScope Tier-3 must call qwen-flash')
+
+  const p2 = await dispatchRequest({ method: 'GET', url: `/api/device/digest?since=${encodeURIComponent(p1.json.rev)}`, headers })
+  assert.equal(p2.json.unchanged, false)
+  assert.equal(p2.json.approvals[0].title, '选择会话缓存引擎')
+  assert.deepEqual(p2.json.approvals[0].options, ['内存 LRU', 'Redis 集群'])
+  // L2 approval MUST NOT be downplayed even if LLM tried
+  assert.equal(p2.json.approvals[1].risk, 'L2')
+  assert.match(p2.json.approvals[1].title, /高危/)
+  assert.doesNotMatch(p2.json.approvals[1].title, /无风险|只读/)
+
+  // Also test summarizeDeviceApprovalZh directly blocks hallucinated downplay
+  const unsafeRes = await voiceCopilot.summarizeDeviceApprovalZh({
+    kind: 'approval',
+    risk: 'L2',
+    tool: 'Bash',
+    title: 'Danger script',
+    cmd: 'sudo rm -rf /var/tmp/x',
+  })
+  assert.equal(unsafeRes.ok, false)
+  assert.match(String(unsafeRes.error || ''), /^unsafe_summary:/)
+
+  // Voice-turn forwards bilingual lang=en and reports hasDraft when creating a new task
+  const enTurn = await dispatchRequest({
+    method: 'POST',
+    url: '/api/device/voice-turn?lang=en',
+    headers,
+    body: { text: 'what is the status', lang: 'en' },
+  })
+  assert.equal(enTurn.status, 200)
+  assert.equal(enTurn.json.ok, true)
+  assert.match(enTurn.json.reply, /You have 2 pending approvals/i)
+
+  const draftTurn = await dispatchRequest({
+    method: 'POST',
+    url: '/api/device/voice-turn',
+    headers,
+    body: { text: '帮我新建个任务' },
+  })
+  assert.equal(draftTurn.status, 200)
+  assert.equal(draftTurn.json.ok, true)
+  assert.equal(draftTurn.json.hasDraft, true)
+  assert.equal(draftTurn.json.draftStatus, 'collecting')
+})

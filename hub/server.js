@@ -2298,11 +2298,13 @@ export function createHubServer({
           const briefingSlot = method === 'POST' ? body?.briefingSlot : urlObj.searchParams.get('slot')
           const sampleRate = method === 'POST' ? body?.sampleRate : urlObj.searchParams.get('rate')
           const profileId = method === 'POST' ? body?.profileId : urlObj.searchParams.get('profileId')
+          const lang = method === 'POST' ? body?.lang : urlObj.searchParams.get('lang')
           return await handleDeviceTtsPcm(hub, voiceCopilot, {
             text: text || '',
             briefingSlot: Number(briefingSlot) || 0,
             sampleRate: Number(sampleRate) || 16000,
             profileId: profileId || '',
+            lang: lang || 'zh',
           })
         }
       }

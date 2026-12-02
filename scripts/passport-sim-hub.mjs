@@ -34,6 +34,7 @@ const initialBridgeState = {
       title: '修复支付单测',
       cwd: '/Users/dev/pocketagents',
       status: 'approval',
+      pinned: true,
       updatedAt: nowMs - 1000,
       lastOutput: '补完重试退避逻辑，准备跑单测。',
       pendingApproval: true,
@@ -142,6 +143,38 @@ const initialBridgeState = {
   ],
 }
 
+// Also seed an explicitly offline sleeping Mac (>90s ago) with a stale approval
+// to prove /api/device/digest filters offline ghost approvals cleanly.
+hub.handleHeartbeat({
+  hostId: 'sleeping-mac',
+  hostName: 'Sleeping Mac',
+  bridgeState: {
+    tasks: [
+      {
+        id: 'codex:offline-ghost',
+        harness: 'codex',
+        title: '离线休眠会话',
+        status: 'approval',
+        updatedAt: nowMs - 95_000,
+        pendingApproval: true,
+      },
+    ],
+    approvals: [
+      {
+        code: 'OFF-999',
+        agentId: 'codex:offline-ghost',
+        kind: 'approval',
+        toolName: 'Bash',
+        promptTitle: 'Stale offline approval must be hidden',
+        commandLine: 'echo should-not-show',
+        createdAt: nowMs - 95_000,
+      },
+    ],
+  },
+})
+const sleepingRec = hub.hosts.get('sleeping-mac')
+if (sleepingRec) sleepingRec.lastSeen = nowMs - 95_000
+
 hub.handleHeartbeat({
   hostId: 'macbook-pro',
   hostName: 'MacBook Pro',
@@ -161,7 +194,12 @@ const simVoiceFetch = async (url, init = {}) => {
       title: '选择 v0.9.21 发布策略',
       options: ['灰度发布 10%', '全量正式上线', '暂缓并查日志'],
     })
-    if (!rawBody.includes('v0.9.21') && !rawBody.includes('rollout')) {
+    if (rawBody.includes('spokenReply')) {
+      content = JSON.stringify({
+        spokenReply: '当前 MacBook Pro 在线，3 个任务运行中，暂无待审批。',
+        action: { type: 'none' },
+      })
+    } else if (!rawBody.includes('v0.9.21') && !rawBody.includes('rollout')) {
       content = JSON.stringify({
         title: '需要你确认下一步操作',
         options: ['继续执行', '暂缓处理'],
@@ -245,21 +283,28 @@ const { server, voiceVault } = createHubServer({
 })
 
 // Seed an in-memory mock BYOK credential so Tier 3 small-model localization activates automatically
+// (using Alibaba DashScope for Brain to verify v0.9.56 DashScope device-brain support + OpenAI-compat for STT/TTS)
 await voiceVault.init()
-const credOut = await voiceVault.upsertCredential({
+const sttTtsCred = await voiceVault.upsertCredential({
   provider: 'openai_compat',
-  name: 'Sim Fast Brain',
+  name: 'Sim Voice STT/TTS',
   apiKey: 'sk-sim-demo-only',
   baseUrl: 'https://sim.local/v1',
-  defaultModel: 'qwen-turbo-sim',
+  defaultModel: 'gpt-4o-mini',
+})
+const dashBrainCred = await voiceVault.upsertCredential({
+  provider: 'dashscope',
+  name: 'Sim DashScope Brain',
+  apiKey: 'sk-dash-sim-only',
+  defaultModel: 'qwen-flash',
 })
 await voiceVault.upsertProfile({
   id: 'sim-zh-profile',
   name: 'Sim ZH',
   activate: true,
-  stt: { provider: 'openai_compat', credId: credOut.credential.id, model: 'whisper-1' },
-  brain: { provider: 'openai_compat', credId: credOut.credential.id, model: 'qwen-turbo-sim' },
-  tts: { provider: 'openai_compat', credId: credOut.credential.id, model: 'tts-1', voice: 'alloy' },
+  stt: { provider: 'openai_compat', credId: sttTtsCred.credential.id, model: 'whisper-1' },
+  brain: { provider: 'dashscope', credId: dashBrainCred.credential.id, model: 'qwen-flash' },
+  tts: { provider: 'openai_compat', credId: sttTtsCred.credential.id, model: 'tts-1', voice: 'alloy' },
 })
 
 // Expose tiny read-only test inspection hook for automated E2E verification
