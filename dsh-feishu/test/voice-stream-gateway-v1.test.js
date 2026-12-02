@@ -963,6 +963,14 @@ test('Walk Mode streaming auto-standby, background yield, fast iOS post-briefing
   assert.match(walkSrc, /preferNativeFastReply:\s*true/, 'Post-briefing approval follow-up on iOS must retain native fast-reply hint for locked/background turns')
   assert.match(walkSrc, /preferNativeFastReply\s*&&\s*isNativeIosShell\(\)\s*&&\s*\(isHiddenBg\s*\|\|\s*!streamCap\.supported\)/, 'Unlocked foreground turns with streaming STT must ALWAYS resume /api/voice/stream instead of getting trapped in legacy native one-shot WAV')
   assert.match(walkSrc, /nativeSafeVadSilenceMs/, 'Native iOS fallback WAV recorder must relax VAD silence timeout (>=1250ms) to avoid mid-sentence truncation')
+  assert.match(streamSrc, /LOCAL_STANDBY_PREROLL_FRAMES/, 'WalkVoiceStreamClient must retain circular pre-roll ring buffer during zero-traffic local standby')
+  assert.match(streamSrc, /_enterLocalStandby\(/, 'WalkVoiceStreamClient must close cloud WS on idle timeout while keeping on-device VAD warm')
+  assert.match(streamSrc, /_reconnectFromLocalStandby\(/, 'WalkVoiceStreamClient must auto-wake & flush pre-roll when user speaks in local standby')
+  assert.match(streamSrc, /wakeFromLocalStandby\(/, 'WalkVoiceStreamClient must allow proactive briefings to wake local standby cleanly')
+  assert.match(walkSrc, /localVoiceWake:\s*Boolean\(cfg\.prefs\.autoVad\)/, 'Walk Mode must enable zero-traffic local voice-wake whenever hands-free autoVad is on')
+  assert.match(walkSrc, /onLocalStandby:/, 'Walk Mode must transition UI to calm standby phase on zero-traffic idle')
+  assert.match(walkSrc, /onLocalWake:/, 'Walk Mode must surface instant wake feedback when local VAD detects speech')
+  assert.match(walkSrc, /wakeFromLocalStandby\('proactive_briefing'\)/, 'Proactive briefings must wake local standby before full-duplex playback')
 })
 
 test('End-to-end /api/voice/stream mode=stt_only uses cumulative result_type=full so Sentence 1 + Sentence 2 are never dropped', async () => {

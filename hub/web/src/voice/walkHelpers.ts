@@ -1,7 +1,7 @@
 import { getLangPref } from '../utils/i18n.js';
 import type { VoiceConfigState } from '../components/VoiceProviderSheet.tsx';
 
-export type WalkPhase = 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
+export type WalkPhase = 'idle' | 'standby' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
 
 export interface PinChallenge {
   id: string;
@@ -265,7 +265,11 @@ export function computeWalkStatusPresentation({
   lastUserText: string;
   lastReplyText: string;
 }) {
-  const orbScale = walkPhase === 'listening' ? 1 + Math.min(0.16, micLevel * 0.22) : 1;
+  const orbScale = walkPhase === 'listening'
+    ? 1 + Math.min(0.16, micLevel * 0.22)
+    : walkPhase === 'standby'
+      ? 1 + Math.min(0.08, micLevel * 0.14)
+      : 1;
   const briefingLabel =
     config.prefs.proactiveBriefing === 'approvals'
       ? '仅审批播报'
@@ -289,19 +293,25 @@ export function computeWalkStatusPresentation({
       ? '边走边听 · 正在播报'
       : walkPhase === 'listening'
         ? '边走边听 · 正在聆听…'
-        : walkPhase === 'thinking' || walkPhase === 'transcribing'
-          ? '边走边听 · 处理中…'
-          : '边走边听 · 待命';
+        : walkPhase === 'standby'
+          ? '边走边听 · 零流量值守'
+          : walkPhase === 'thinking' || walkPhase === 'transcribing'
+            ? '边走边听 · 处理中…'
+            : '边走边听 · 待命';
   const miniBarPreview =
     walkPhase === 'listening'
       ? (lastUserText || '说完自动发送 · 点右侧方块停止')
-      : (lastReplyText || '轻点展开语音台');
+      : walkPhase === 'standby'
+        ? '开口自动唤醒 · 说「退下」关闭麦克风'
+        : (lastReplyText || '轻点展开语音台');
 
   const statusMetaParts: string[] = [];
   if (walkPhase === 'idle') {
     statusMetaParts.push('就绪');
     if (nativeShell) statusMetaParts.push('后台常驻');
     if (wakeLocked) statusMetaParts.push('常亮');
+  } else if (walkPhase === 'standby') {
+    statusMetaParts.push('零流量值守 · 开口自动唤醒');
   } else if (walkPhase === 'listening') {
     statusMetaParts.push('正在聆听…');
   } else if (walkPhase === 'transcribing') {

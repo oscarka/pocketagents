@@ -415,6 +415,36 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         void drainNativeSpokenBriefings().then(items => {
           if (items.length > 0) applyNativeSpokenBriefings(items, { triggerAutoListen: false });
         });
+        // Returning to foreground on the AI Walk tab: if user never said "退下" / paused manually,
+        // automatically resume hands-free streaming (which drops to zero-traffic local VAD standby if silent)
+        // so the user never has to tap the mic orb just because the phone locked briefly!
+        if (
+          aiTabActiveRef.current
+          && walkOpenRef.current
+          && !userPausedHandsFreeRef.current
+          && !walkTextInputOpenRef.current
+          && configRef.current?.prefs?.autoVad
+          && walkPhaseRef.current === 'idle'
+          && !streamClientRef.current?.isActive()
+        ) {
+          const cap = resolveClientStreamCapability(configRef.current);
+          if (cap.supported) {
+            setTimeout(() => {
+              if (
+                typeof document !== 'undefined'
+                && document.visibilityState === 'visible'
+                && aiTabActiveRef.current
+                && walkOpenRef.current
+                && !userPausedHandsFreeRef.current
+                && !walkTextInputOpenRef.current
+                && walkPhaseRef.current === 'idle'
+                && !streamClientRef.current?.isActive()
+              ) {
+                void bag.actions.startWalkListening({ isAutoFollowUp: true, noSpeechTimeoutMs: 14000, silentOnNoMic: true });
+              }
+            }, 260);
+          }
+        }
       }
     };
     if (typeof document !== 'undefined') {

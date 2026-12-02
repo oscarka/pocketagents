@@ -173,7 +173,7 @@ export function VoiceCopilotSheets() {
           walkTextInputOpenRef.current = next;
           if (next) {
             userPausedHandsFreeRef.current = true;
-            if (walkPhaseRef.current === 'listening') stopAllListening();
+            if (walkPhaseRef.current === 'listening' || walkPhaseRef.current === 'standby') stopAllListening();
           }
           return next;
         });

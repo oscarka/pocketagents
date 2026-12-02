@@ -6,7 +6,10 @@
 // inside Web Audio API so iOS WKWebView stays 100% full-duplex with hardware AEC & <1ms barge-in.
 
 import { evaluateStreamingBargeIn } from './bargeInGate.js';
+import { LOCAL_STANDBY_PREROLL_FRAMES, LocalVoiceWakeDetector } from './localVoiceWake.js';
 import { isNativeIosShell, setWalkStreamAudioActive, type WalkSpeechPlayer } from './walkAudio';
+
+export { LOCAL_STANDBY_PREROLL_FRAMES, LocalVoiceWakeDetector };
 
 const PCM16_WORKLET_CODE = `
 class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
@@ -657,6 +660,8 @@ export interface WalkStreamCallbacks {
   onSpeakingChange?: (speaking: boolean) => void;
   onBargeIn?: (reason: string, text: string) => void;
   onIdleStandby?: (idleMs: number) => void;
+  onLocalStandby?: (info: { idleMs: number; reason: string }) => void;
+  onLocalWake?: (info: { reason: string; preRollFrames: number }) => void;
   onLevel?: (level: number) => void;
   onDiag?: (event: string, detail: string) => void;
   onError?: (msg: string, fatal: boolean) => void;
@@ -675,6 +680,14 @@ export interface WalkStreamStartOptions {
   triagePending?: boolean;
   speechRate?: number;
   idleStandbyMs?: number;
+  localVoiceWake?: boolean;
+  wakeContextProvider?: () => {
+    activeHostId?: string;
+    activeSessionId?: string;
+    focusedApproval?: any;
+    lang?: 'zh' | 'en';
+    triagePending?: boolean;
+  };
   speechPlayer?: WalkSpeechPlayer | null;
   beforeMicStart?: () => Promise<void>;
   callbacks?: WalkStreamCallbacks;
@@ -705,13 +718,30 @@ export class WalkVoiceStreamClient {
   private thinking = false;
   private idleStandbyMs = 0;
   private idleTimer: any = null;
+  private localVoiceWake = false;
+  private localStandby = false;
+  private reconnectingFromStandby = false;
+  private postWakeFirstFinalPending = false;
+  private wakeDetector = new LocalVoiceWakeDetector();
+  private standbyPreRollQueue: ArrayBuffer[] = [];
+  private lastStartOpts: WalkStreamStartOptions | null = null;
+  private wsConnectSeq = 0;
+  private standbyWakePromise: Promise<boolean> | null = null;
 
   isActive(): boolean {
     return this.active;
   }
 
   isReady(): boolean {
-    return this.active && this.ready;
+    return this.active && this.ready && !this.localStandby;
+  }
+
+  isLocalStandby(): boolean {
+    return this.active && this.localStandby;
+  }
+
+  isReconnectingFromStandby(): boolean {
+    return this.active && this.reconnectingFromStandby;
   }
 
   isSpeaking(): boolean {
@@ -733,14 +763,54 @@ export class WalkVoiceStreamClient {
     }
   }
 
+  private _closeSocketOnly(): void {
+    this.wsConnectSeq += 1;
+    this.ready = false;
+    if (this.ws) {
+      try {
+        if (this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'stop' }));
+        }
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
+  }
+
+  private _enterLocalStandby(idleMs: number, reason = 'idle_timeout'): void {
+    if (!this.active) return;
+    this._clearIdleTimer();
+    this._closeSocketOnly();
+    this.localStandby = true;
+    this.reconnectingFromStandby = false;
+    this.postWakeFirstFinalPending = false;
+    this.userSpeaking = false;
+    this.thinking = false;
+    this.preReadyPcmQueue = [];
+    this.standbyPreRollQueue = [];
+    this.wakeDetector.reset(350);
+    this.cb.onLevel?.(0);
+    this.cb.onLocalStandby?.({ idleMs, reason });
+  }
+
   private _armIdleTimer(): void {
     this._clearIdleTimer();
-    if (!this.active || !this.ready || this.idleStandbyMs < 3000) return;
+    if (!this.active || !this.ready || this.localStandby || this.idleStandbyMs < 3000) return;
     if (this.thinking || this.isSpeaking()) return;
-    const ms = this.idleStandbyMs;
+    const ms = this.postWakeFirstFinalPending
+      ? Math.min(this.idleStandbyMs, 12_000)
+      : this.idleStandbyMs;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (!this.active || this.thinking || this.isSpeaking()) return;
+      if (!this.active || this.localStandby || this.thinking || this.isSpeaking()) return;
+      if (this.localVoiceWake && this.micStream) {
+        this._enterLocalStandby(ms, 'idle_timeout');
+        return;
+      }
       const onIdle = this.cb.onIdleStandby;
       this.stop();
       onIdle?.(ms);
@@ -786,12 +856,232 @@ export class WalkVoiceStreamClient {
     return count;
   }
 
+  private _buildStartPayload(opts: WalkStreamStartOptions): string {
+    const freshCtx = opts.wakeContextProvider ? opts.wakeContextProvider() : null;
+    const activeHostId = freshCtx?.activeHostId !== undefined ? freshCtx.activeHostId : (opts.activeHostId || '');
+    const activeSessionId = freshCtx?.activeSessionId !== undefined ? freshCtx.activeSessionId : (opts.activeSessionId || '');
+    const focusedApproval = freshCtx?.focusedApproval !== undefined ? freshCtx.focusedApproval : (opts.focusedApproval || null);
+    const lang = freshCtx?.lang || opts.lang || 'zh';
+    const triagePending = freshCtx?.triagePending !== undefined ? Boolean(freshCtx.triagePending) : Boolean(opts.triagePending);
+    this.hasPendingApproval = Boolean(focusedApproval);
+    return JSON.stringify({
+      type: 'start',
+      voiceSessionId: opts.voiceSessionId,
+      profileId: opts.profileId || '',
+      mode: opts.mode || 'auto',
+      activeHostId,
+      activeSessionId,
+      focusedApproval,
+      lang,
+      triagePending,
+    });
+  }
+
+  private _connectStreamSocket(
+    wsUrl: string,
+    startPayload: string,
+    startT0: number,
+  ): Promise<{ readyInfo: WalkStreamReadyInfo; wsMs: number; flushedEarlyFrames: number }> {
+    const seq = ++this.wsConnectSeq;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let flushedEarlyFrames = 0;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error('连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理'));
+        }
+      }, 15_000);
+
+      const attachSocket = (ws: WebSocket, allowFreshRetry: boolean) => {
+        if (seq !== this.wsConnectSeq || !this.active) {
+          try { ws.onopen = null; ws.onmessage = null; ws.onerror = null; ws.onclose = null; ws.close(); } catch {}
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error('语音会话已取消'));
+          }
+          return;
+        }
+        this.ws = ws;
+        ws.onmessage = ev => {
+          if (seq !== this.wsConnectSeq) return;
+          if (typeof ev.data !== 'string') return;
+          let msg: any;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'pong') return;
+
+          if (msg.type === 'ready') {
+            this.ready = true;
+            this.localStandby = false;
+            this.reconnectingFromStandby = false;
+            const wsMs = Math.max(0, Date.now() - startT0);
+            this.mode = msg.mode === 'realtime' ? 'realtime' : 'pipeline';
+            if (typeof msg.epoch === 'number') this.currentEpoch = msg.epoch;
+            flushedEarlyFrames += this._flushPreReadyQueue();
+            const readyInfo: WalkStreamReadyInfo = {
+              mode: this.mode,
+              adapter: String(msg.adapter || ''),
+              providerLabel: String(msg.providerLabel || ''),
+              model: String(msg.model || ''),
+              voice: String(msg.voice || ''),
+              connectMs: Number(msg.connectMs) || 0,
+            };
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({ readyInfo, wsMs, flushedEarlyFrames });
+            }
+            return;
+          }
+
+          if (msg.type === 'error') {
+            const errText = String(msg.message || '实时语音通道异常');
+            if (!settled && msg.fatal) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(errText));
+              return;
+            }
+            this.cb.onError?.(errText, Boolean(msg.fatal));
+            if (msg.fatal) this.stop();
+            return;
+          }
+
+          this._handleServerEvent(msg);
+        };
+
+        const retryOrFail = (errMsg: string) => {
+          if (settled || seq !== this.wsConnectSeq) return;
+          if (allowFreshRetry && this.active) {
+            try { ws.onopen = null; ws.onmessage = null; ws.onerror = null; ws.onclose = null; ws.close(); } catch {}
+            const fresh = new WebSocket(wsUrl);
+            fresh.binaryType = 'arraybuffer';
+            attachSocket(fresh, false);
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(errMsg));
+        };
+
+        ws.onerror = () => retryOrFail('无法建立实时语音 WebSocket 连接');
+        ws.onclose = () => {
+          if (seq !== this.wsConnectSeq) return;
+          if (!settled) {
+            retryOrFail('实时语音连接已断开');
+            return;
+          }
+          clearTimeout(timer);
+          if (this.active && this.localVoiceWake && this.micStream && !this.localStandby) {
+            // Upstream/proxy closed idle WS (e.g. Nginx timeout) — stay warmly ready in zero-traffic local standby!
+            this._enterLocalStandby(0, 'ws_closed');
+            return;
+          }
+          const wasActive = this.active;
+          this._cleanupMediaAndSocket();
+          if (wasActive) this.cb.onClose?.();
+        };
+
+        const sendStart = () => {
+          if (seq !== this.wsConnectSeq) return;
+          try {
+            ws.send(startPayload);
+          } catch {
+            retryOrFail('实时语音连接发送初始化失败');
+          }
+        };
+        if (ws.readyState === WebSocket.OPEN) {
+          sendStart();
+        } else {
+          ws.onopen = sendStart;
+        }
+      };
+
+      const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
+      attachSocket(initialWs, reused);
+    });
+  }
+
+  private _reconnectFromLocalStandby(reason = 'local_vad_speech'): Promise<boolean> {
+    if (!this.active || !this.localStandby) return Promise.resolve(this.isReady());
+    if (this.standbyWakePromise) return this.standbyWakePromise;
+    const opts = this.lastStartOpts;
+    if (!opts) return Promise.resolve(false);
+
+    const startT0 = Date.now();
+    this.reconnectingFromStandby = true;
+    const preRoll = this.standbyPreRollQueue;
+    this.standbyPreRollQueue = [];
+    this.preReadyPcmQueue = preRoll.slice(-MAX_PRE_READY_PCM_FRAMES);
+    const preRollFrames = this.preReadyPcmQueue.length;
+    this.cb.onLocalWake?.({ reason, preRollFrames });
+
+    const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
+    const startPayload = this._buildStartPayload(opts);
+
+    const p = (async () => {
+      try {
+        const { readyInfo, wsMs, flushedEarlyFrames } = await this._connectStreamSocket(wsUrl, startPayload, startT0);
+        if (!this.active) {
+          this.stop();
+          return false;
+        }
+        const extraFlushed = this._flushPreReadyQueue();
+        this.postWakeFirstFinalPending = reason === 'local_vad_speech';
+        this._armIdleTimer();
+        this.cb.onReady?.({
+          ...readyInfo,
+          micMs: 0,
+          wsMs,
+          totalMs: Math.max(0, Date.now() - startT0),
+          bufferedFrames: flushedEarlyFrames + extraFlushed,
+        });
+        return true;
+      } catch (err: any) {
+        if (!this.active) return false;
+        this.cb.onDiag?.('stream_wake_reconnect_failed', `reason=${reason} err=${String(err?.message || 'unknown').slice(0, 120)}`);
+        this._closeSocketOnly();
+        this.localStandby = true;
+        this.reconnectingFromStandby = false;
+        this.postWakeFirstFinalPending = false;
+        this.preReadyPcmQueue = [];
+        this.standbyPreRollQueue = [];
+        this.wakeDetector.reset(2500);
+        this.cb.onLocalStandby?.({ idleMs: 0, reason: 'reconnect_failed' });
+        return false;
+      } finally {
+        this.standbyWakePromise = null;
+      }
+    })();
+    this.standbyWakePromise = p;
+    return p;
+  }
+
+  async wakeFromLocalStandby(reason = 'manual_or_briefing'): Promise<boolean> {
+    if (!this.active) return false;
+    if (this.isReady()) return true;
+    if (this.localStandby) {
+      return this._reconnectFromLocalStandby(reason);
+    }
+    return false;
+  }
+
   async start(opts: WalkStreamStartOptions): Promise<void> {
     this.stop();
     const startT0 = Date.now();
     this.active = true;
     this.ready = false;
+    this.localStandby = false;
+    this.reconnectingFromStandby = false;
+    this.postWakeFirstFinalPending = false;
+    this.localVoiceWake = Boolean(opts.localVoiceWake);
+    this.lastStartOpts = opts;
     this.preReadyPcmQueue = [];
+    this.standbyPreRollQueue = [];
+    this.wakeDetector.reset(0);
     this.activeReplyText = '';
     this.hasPendingApproval = Boolean(opts.focusedApproval);
     this.lastReportedSpeaking = false;
@@ -834,117 +1124,11 @@ export class WalkVoiceStreamClient {
 
     // Branch A: Open (or reuse pre-warmed) `/api/voice/stream` WebSocket & upstream handshake in parallel with mic!
     const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
-
-    const wsReadyPromise = new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const startPayload = JSON.stringify({
-        type: 'start',
-        voiceSessionId: opts.voiceSessionId,
-        profileId: opts.profileId || '',
-        mode: opts.mode || 'auto',
-        activeHostId: opts.activeHostId || '',
-        activeSessionId: opts.activeSessionId || '',
-        focusedApproval: opts.focusedApproval || null,
-        lang: opts.lang || 'zh',
-        triagePending: Boolean(opts.triagePending),
-      });
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理'));
-        }
-      }, 15_000);
-
-      const attachSocket = (ws: WebSocket, allowFreshRetry: boolean) => {
-        this.ws = ws;
-        ws.onmessage = ev => {
-          if (typeof ev.data !== 'string') return;
-          let msg: any;
-          try { msg = JSON.parse(ev.data); } catch { return; }
-          if (!msg || typeof msg !== 'object') return;
-          if (msg.type === 'pong') return;
-
-          if (msg.type === 'ready') {
-            this.ready = true;
-            wsMs = Math.max(0, Date.now() - startT0);
-            this.mode = msg.mode === 'realtime' ? 'realtime' : 'pipeline';
-            if (typeof msg.epoch === 'number') this.currentEpoch = msg.epoch;
-            flushedEarlyFrames += this._flushPreReadyQueue();
-            readyInfo = {
-              mode: this.mode,
-              adapter: String(msg.adapter || ''),
-              providerLabel: String(msg.providerLabel || ''),
-              model: String(msg.model || ''),
-              voice: String(msg.voice || ''),
-              connectMs: Number(msg.connectMs) || 0,
-            };
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve();
-            }
-            return;
-          }
-
-          if (msg.type === 'error') {
-            const errText = String(msg.message || '实时语音通道异常');
-            if (!settled && msg.fatal) {
-              settled = true;
-              clearTimeout(timer);
-              reject(new Error(errText));
-              return;
-            }
-            this.cb.onError?.(errText, Boolean(msg.fatal));
-            if (msg.fatal) this.stop();
-            return;
-          }
-
-          this._handleServerEvent(msg);
-        };
-
-        const retryOrFail = (errMsg: string) => {
-          if (settled) return;
-          if (allowFreshRetry && this.active) {
-            try { ws.onopen = null; ws.onmessage = null; ws.onerror = null; ws.onclose = null; ws.close(); } catch {}
-            const fresh = new WebSocket(wsUrl);
-            fresh.binaryType = 'arraybuffer';
-            attachSocket(fresh, false);
-            return;
-          }
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(errMsg));
-        };
-
-        ws.onerror = () => retryOrFail('无法建立实时语音 WebSocket 连接');
-        ws.onclose = () => {
-          if (!settled) {
-            retryOrFail('实时语音连接已断开');
-            return;
-          }
-          clearTimeout(timer);
-          const wasActive = this.active;
-          this._cleanupMediaAndSocket();
-          if (wasActive) this.cb.onClose?.();
-        };
-
-        const sendStart = () => {
-          try {
-            ws.send(startPayload);
-          } catch {
-            retryOrFail('实时语音连接发送初始化失败');
-          }
-        };
-        if (ws.readyState === WebSocket.OPEN) {
-          sendStart();
-        } else {
-          ws.onopen = sendStart;
-        }
-      };
-
-      const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
-      attachSocket(initialWs, reused);
+    const startPayload = this._buildStartPayload(opts);
+    const wsReadyPromise = this._connectStreamSocket(wsUrl, startPayload, startT0).then(res => {
+      readyInfo = res.readyInfo;
+      wsMs = res.wsMs;
+      flushedEarlyFrames += res.flushedEarlyFrames;
     });
 
     // Branch B: Release competing native iOS AVAudioEngine -> open mic -> start AudioWorklet capture in parallel!
@@ -1068,6 +1252,19 @@ export class WalkVoiceStreamClient {
 
     const sendPcmBuffer = (buf: ArrayBuffer, level: number) => {
       if (!this.active) return;
+      if (this.localStandby && !this.reconnectingFromStandby) {
+        // Zero-traffic on-device voice-wake standby: 0 bytes sent to cloud, retain 1.6s pre-roll ring!
+        this.cb.onLevel?.(Math.min(0.45, Math.max(0, level * 1.1)));
+        this.standbyPreRollQueue.push(buf);
+        if (this.standbyPreRollQueue.length > LOCAL_STANDBY_PREROLL_FRAMES) {
+          this.standbyPreRollQueue.shift();
+        }
+        const evalRes = this.wakeDetector.pushPcm16(buf);
+        if (evalRes.shouldWake) {
+          void this._reconnectFromLocalStandby('local_vad_speech');
+        }
+        return;
+      }
       this.cb.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
         if (this.preReadyPcmQueue.length > 0) {
@@ -1171,16 +1368,19 @@ export class WalkVoiceStreamClient {
       }
       case 'transcript_final':
         this.userSpeaking = false;
+        this.postWakeFirstFinalPending = false;
         this._armIdleTimer();
         this.cb.onFinal?.(String(msg.text || ''), Number(msg.sttMs) || 0);
         break;
       case 'turn_thinking':
         this.thinking = true;
+        this.postWakeFirstFinalPending = false;
         this._clearIdleTimer();
         this.cb.onThinking?.(String(msg.text || ''));
         break;
       case 'turn_result': {
         this.thinking = false;
+        this.postWakeFirstFinalPending = false;
         const turn = msg.turn;
         const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(' ') : '';
         const spoken = String(chunks || turn?.spokenReply || '').trim();
@@ -1278,11 +1478,19 @@ export class WalkVoiceStreamClient {
 
   private _cleanupMediaAndSocket(): void {
     this._clearIdleTimer();
+    this.wsConnectSeq += 1;
     this.active = false;
     this.ready = false;
+    this.localStandby = false;
+    this.reconnectingFromStandby = false;
+    this.postWakeFirstFinalPending = false;
+    this.standbyWakePromise = null;
+    this.lastStartOpts = null;
     this.userSpeaking = false;
     this.thinking = false;
     this.preReadyPcmQueue = [];
+    this.standbyPreRollQueue = [];
+    this.wakeDetector.reset(0);
     this.activeReplyText = '';
     this.lastReportedSpeaking = false;
     setWalkStreamAudioActive(false);

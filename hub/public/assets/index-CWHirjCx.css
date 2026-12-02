@@ -5950,6 +5950,10 @@
       color: var(--red);
     }
 
+    .walk-profile-subline.phase-standby {
+      color: #0d9488;
+    }
+
     .walk-profile-subline.phase-speaking {
       color: var(--green);
     }
@@ -5965,6 +5969,11 @@
       border-radius: 50%;
       background: var(--green);
       flex-shrink: 0;
+    }
+
+    .walk-status-dot.phase-standby {
+      background: #14b8a6;
+      box-shadow: 0 0 0 4px rgba(20, 184, 166, 0.2);
     }
 
     .walk-status-dot.phase-listening {
@@ -6765,6 +6774,21 @@
       box-shadow: 0 0 0 12px rgba(239, 68, 68, 0.06);
     }
 
+    .walk-mic-ring.phase-standby {
+      background: rgba(20, 184, 166, 0.14);
+      box-shadow: 0 0 0 10px rgba(20, 184, 166, 0.06);
+      animation: walkStandbyBreath 2.8s ease-in-out infinite;
+    }
+
+    @keyframes walkStandbyBreath {
+      0%, 100% {
+        box-shadow: 0 0 0 8px rgba(20, 184, 166, 0.05);
+      }
+      50% {
+        box-shadow: 0 0 0 15px rgba(20, 184, 166, 0.11);
+      }
+    }
+
     .walk-mic-ring.phase-speaking {
       background: rgba(16, 185, 129, 0.14);
       box-shadow: 0 0 0 10px rgba(16, 185, 129, 0.05);
@@ -6798,6 +6822,11 @@
     .walk-mic-orb.phase-listening {
       background: #ef4444;
       box-shadow: 0 12px 30px rgba(239, 68, 68, 0.36);
+    }
+
+    .walk-mic-orb.phase-standby {
+      background: #0d9488;
+      box-shadow: 0 10px 26px rgba(13, 148, 136, 0.3);
     }
 
     .walk-mic-orb.phase-speaking {
@@ -6835,6 +6864,10 @@
 
     .walk-mic-caption.phase-listening {
       color: var(--red);
+    }
+
+    .walk-mic-caption.phase-standby {
+      color: #0d9488;
     }
 
     .walk-mic-caption.phase-speaking {

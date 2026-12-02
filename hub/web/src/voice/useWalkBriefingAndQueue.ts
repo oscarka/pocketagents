@@ -300,6 +300,7 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
     if (activeDraftRef.current || activePinRef.current) return true;
     const phase = walkPhaseRef.current;
     if (phase === 'thinking' || phase === 'transcribing' || phase === 'speaking') return true;
+    if (phase === 'standby') return false;
     if (phase === 'listening') {
       const streamReadyQuiet = Boolean(
         streamClientRef.current?.isReady()
@@ -372,6 +373,17 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
         : `📋 待播报请示 · ${counts.approvals} 审批 · ${counts.completed} 结论`;
 
       const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== 'native');
+      if (
+        !isHidden
+        && streamClientRef.current?.isLocalStandby()
+        && useCloudTts
+        && cfg.prefs.autoPlayWalkReplies !== false
+      ) {
+        const woke = await streamClientRef.current.wakeFromLocalStandby('proactive_briefing');
+        if (!woke && streamClientRef.current?.isLocalStandby()) {
+          bag.actions.stopAllListening('briefing_fallback');
+        }
+      }
       if (
         !isHidden
         && streamClientRef.current?.isReady()
@@ -545,6 +557,17 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
       }
 
       const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== 'native');
+      if (
+        !isHidden
+        && streamClientRef.current?.isLocalStandby()
+        && useCloudTts
+        && cfg.prefs.autoPlayWalkReplies !== false
+      ) {
+        const woke = await streamClientRef.current.wakeFromLocalStandby('proactive_briefing');
+        if (!woke && streamClientRef.current?.isLocalStandby()) {
+          bag.actions.stopAllListening('briefing_fallback');
+        }
+      }
       if (
         !isHidden
         && streamClientRef.current?.isReady()

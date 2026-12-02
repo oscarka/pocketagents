@@ -363,7 +363,7 @@ export function WalkCanvas({
               id="walkMicOrbBtn"
               class={`walk-mic-orb phase-${walkPhase}`}
               style={`transform: scale(${orbScale.toFixed(3)});`}
-              aria-label={walkPhase === 'listening' ? '停止说话并发送' : '开始说话'}
+              aria-label={walkPhase === 'listening' ? '停止说话并发送' : walkPhase === 'standby' ? '彻底关闭麦克风' : '开始说话'}
               onClick={onToggleMic}
             >
               {streamConnecting ? (
@@ -373,6 +373,13 @@ export function WalkCanvas({
               ) : walkPhase === 'listening' ? (
                 <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
                   <rect x="6" y="6" width="12" height="12" rx="3" />
+                </svg>
+              ) : walkPhase === 'standby' ? (
+                <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="2" width="6" height="12" rx="3" />
+                  <path d="M5 10a7 7 0 0 0 14 0" />
+                  <path d="M12 17v5" />
+                  <path d="M9 22h6" />
                 </svg>
               ) : walkPhase === 'thinking' || walkPhase === 'transcribing' ? (
                 <svg class="walk-orb-spinner" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
@@ -411,22 +418,24 @@ export function WalkCanvas({
 
         <div class={`walk-mic-caption phase-${walkPhase}`}>
           {streamConnecting
-            ? '⏳ 正在并行连接实时语音通道与麦克风…'
+            ? '⏳ 正在连接实时语音通道…'
             : streamActiveLabel
               ? (walkPhase === 'speaking'
                   ? `⚡ ${streamActiveLabel} · 开口即可随时插嘴打断`
                   : `⚡ ${streamActiveLabel} · 直接说话，边说边出字幕`)
-              : walkPhase === 'listening'
-                ? (config.prefs.autoVad
-                    ? `正在听你说…（音量 ${Math.round(micLevel * 100)}%）说完停顿自动发`
-                    : `正在录音…（音量 ${Math.round(micLevel * 100)}%）轻点红色方块发送`)
-                : walkPhase === 'speaking'
-                  ? '轻点圆麦随时插话 · 点字幕静音'
-                  : walkPhase === 'transcribing' || walkPhase === 'thinking'
-                    ? '正在处理你的语音指令…'
-                    : (config.prefs.autoVad
-                        ? '待命中 · 轻点圆麦开启免提连续对话'
-                        : '轻点开始说话 · 戴耳机随时插话')}
+              : walkPhase === 'standby'
+                ? '👂 零流量值守中 · 直接开口自动唤醒（说「退下」或点圆球关闭）'
+                : walkPhase === 'listening'
+                  ? (config.prefs.autoVad
+                      ? `正在听你说…（音量 ${Math.round(micLevel * 100)}%）说完停顿自动发`
+                      : `正在录音…（音量 ${Math.round(micLevel * 100)}%）轻点红色方块发送`)
+                  : walkPhase === 'speaking'
+                    ? '轻点圆麦随时插话 · 点字幕静音'
+                    : walkPhase === 'transcribing' || walkPhase === 'thinking'
+                      ? '正在处理你的语音指令…'
+                      : (config.prefs.autoVad
+                          ? '已暂停 · 轻点圆麦开启免提连续对话'
+                          : '轻点开始说话 · 戴耳机随时插话')}
         </div>
 
         <WalkPrefsDrawer

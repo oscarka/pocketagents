@@ -9,6 +9,10 @@ import {
   computeWalkStatusPresentation,
   summarizeHubState,
 } from '../../hub/web/src/voice/walkHelpers.ts'
+import {
+  LOCAL_STANDBY_PREROLL_FRAMES,
+  LocalVoiceWakeDetector,
+} from '../../hub/web/src/voice/localVoiceWake.js'
 
 test('Wave 9 walkHelpers: summarizeHubState collects approvals, running counts, completed conclusions & read timestamps', () => {
   const prevWin = globalThis.window
@@ -101,6 +105,20 @@ test('Wave 9 walkHelpers: buildWalkNativeExtraOpts & computeWalkStatusPresentati
     })
     assert.ok(listenPres.orbScale > 1 && listenPres.orbScale <= 1.16)
     assert.equal(listenPres.miniBarPreview, '放行 1 号')
+
+    const standbyPres = computeWalkStatusPresentation({
+      config: DEFAULT_CONFIG,
+      walkPhase: 'standby',
+      micLevel: 0.4,
+      nativeShell: true,
+      wakeLocked: true,
+      lastUserText: '',
+      lastReplyText: '',
+    })
+    assert.ok(standbyPres.orbScale > 1 && standbyPres.orbScale <= 1.08)
+    assert.match(standbyPres.statusSubline, /零流量值守/)
+    assert.match(standbyPres.miniBarTitle, /零流量值守/)
+    assert.match(standbyPres.miniBarPreview, /退下/)
   } finally {
     if (prevWin === undefined) delete globalThis.window
     else globalThis.window = prevWin
@@ -122,4 +140,53 @@ test('Wave 9 modular architecture: VoiceCopilotSheets slimmed under 300 lines an
   assert.match(sheetsSrc, /<WalkCanvas/)
   assert.match(sheetsSrc, /<WalkMiniBar/)
   assert.match(sheetsSrc, /<VoiceProviderSheet/)
+})
+
+test('LocalVoiceWakeDetector: rejects steady room noise & brief knocks, wakes reliably on sustained speech & respects cooldown', () => {
+  const makeToneFrame = amp => {
+    const samples = new Int16Array(1600)
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / 16000) * amp * 32767)
+    }
+    return samples
+  }
+
+  assert.ok(LOCAL_STANDBY_PREROLL_FRAMES >= 12 && LOCAL_STANDBY_PREROLL_FRAMES <= 24)
+  const det = new LocalVoiceWakeDetector()
+  let t = 10_000
+
+  // Warmup (3 frames) + 40 frames of steady quiet AC hum (amp 0.01 -> rms ~0.007) must NEVER wake
+  for (let i = 0; i < 43; i += 1) {
+    const r = det.pushPcm16(makeToneFrame(0.01), (t += 100))
+    assert.equal(r.shouldWake, false)
+  }
+
+  // Brief 2-frame desk knock / cough (200ms) must NOT wake
+  assert.equal(det.pushPcm16(makeToneFrame(0.12), (t += 100)).shouldWake, false)
+  assert.equal(det.pushPcm16(makeToneFrame(0.12), (t += 100)).shouldWake, false)
+  assert.equal(det.pushPcm16(makeToneFrame(0.01), (t += 100)).shouldWake, false)
+  assert.equal(det.pushPcm16(makeToneFrame(0.01), (t += 100)).shouldWake, false)
+
+  // Sustained direct human voice (amp 0.14 -> rms ~0.10, >= 3 frames) MUST wake cleanly
+  assert.equal(det.pushPcm16(makeToneFrame(0.14), (t += 100)).shouldWake, false)
+  assert.equal(det.pushPcm16(makeToneFrame(0.14), (t += 100)).shouldWake, false)
+  const woke = det.pushPcm16(makeToneFrame(0.14), (t += 100))
+  assert.equal(woke.shouldWake, true)
+
+  // Cooldown after reconnect failure suppresses re-triggering until expired
+  det.reset(2000, t)
+  for (let i = 0; i < 6; i += 1) {
+    const r = det.pushPcm16(makeToneFrame(0.25), (t += 100))
+    assert.equal(r.shouldWake, false)
+  }
+  t += 2000
+  // Re-warmup 3 frames then sustained softer voice (4 frames @ amp 0.06 -> rms ~0.042) wakes!
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(det.pushPcm16(makeToneFrame(0.01), (t += 100)).shouldWake, false)
+  }
+  let softWoke = false
+  for (let i = 0; i < 4; i += 1) {
+    if (det.pushPcm16(makeToneFrame(0.06), (t += 100)).shouldWake) softWoke = true
+  }
+  assert.equal(softWoke, true)
 })

@@ -132,7 +132,7 @@ export function WalkPrefsDrawer({
             </span>
             <span class="walk-pref-copy">
               <span class="walk-pref-t1">免提连续对话</span>
-              <span class="walk-pref-t2">{config.prefs.autoVad ? '说完自动发 · 播完继续听' : '手动点开始/结束'}</span>
+              <span class="walk-pref-t2">{config.prefs.autoVad ? '停顿零流量值守 · 开口自动唤醒' : '手动点开始/结束'}</span>
             </span>
           </button>
         </div>

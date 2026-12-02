@@ -5489,12 +5489,24 @@ var EXACT_ZH_TO_EN = {
 	"✅ 确认创建": "✅ Confirm & Create",
 	"近期语音执行记录": "Recent Voice Actions",
 	"停止说话并发送": "Stop & send",
+	"彻底关闭麦克风": "Shut off microphone",
 	"开始说话": "Start speaking",
 	"⏳ 正在并行连接实时语音通道与麦克风…": "⏳ Connecting live voice channel & microphone…",
+	"⏳ 正在连接实时语音通道…": "⏳ Connecting live voice channel…",
 	"待命中 · 轻点圆麦开启免提连续对话": "Standby · Tap mic for hands-free voice chat",
+	"已暂停 · 轻点圆麦开启免提连续对话": "Paused · Tap mic for hands-free voice chat",
+	"👂 零流量值守中 · 直接开口自动唤醒（说「退下」或点圆球关闭）": "👂 Zero-traffic standby · Just speak to wake (say \"stand by\" or tap orb to mute)",
+	"👂 零流量值守 · 开口自动唤醒": "👂 Zero-traffic standby · Speak to wake",
+	"零流量值守 · 开口自动唤醒": "Zero-traffic standby · Speak to wake",
+	"边走边听 · 零流量值守": "Walk Mode · Zero-Traffic Standby",
+	"开口自动唤醒 · 说「退下」关闭麦克风": "Speak to wake · Say \"stand by\" to close mic",
+	"⚡ 听到人声 · 正在秒速唤醒…": "⚡ Voice detected · Waking up…",
+	"🔔 正在唤醒播报通道…": "🔔 Waking briefing channel…",
+	"⏸️ 已退下并关闭麦克风，轻点圆麦重开": "⏸️ Standing by (mic off) — tap mic to resume",
 	"随行偏好设置": "Walk Mode Preferences",
 	"免提连续对话": "Hands-Free Continuous Chat",
 	"说完自动发 · 播完继续听": "Auto-send on pause · Auto-listen after reply",
+	"停顿零流量值守 · 开口自动唤醒": "Zero-traffic standby on pause · Speak to wake",
 	"手动点开始/结束": "Manual tap to start/stop",
 	"边走边听悬浮条": "Walk Mode Mini Bar",
 	"点击切回 AI 语音中枢": "Tap to reopen AI Voice Hub",
@@ -8306,21 +8318,22 @@ function summarizeHubState(state) {
 	};
 }
 function computeWalkStatusPresentation({ config, walkPhase, micLevel, nativeShell, wakeLocked, lastUserText, lastReplyText }) {
-	const orbScale = walkPhase === "listening" ? 1 + Math.min(.16, micLevel * .22) : 1;
+	const orbScale = walkPhase === "listening" ? 1 + Math.min(.16, micLevel * .22) : walkPhase === "standby" ? 1 + Math.min(.08, micLevel * .14) : 1;
 	const briefingLabel = config.prefs.proactiveBriefing === "approvals" ? "仅审批播报" : config.prefs.proactiveBriefing === "all" ? "审批与完成播报" : "手动播报";
 	const detailMode = config.prefs.briefingDetail || "detailed";
 	const prefsSummaryParts = [briefingLabel, detailMode === "verbatim" ? "原文精读" : detailMode === "concise" ? "极简一句" : "详细要点"];
 	if (config.prefs.autoListenAfterBriefing) prefsSummaryParts.push("自动开麦");
 	if (config.prefs.duckMusicMode) prefsSummaryParts.push("听歌混音");
 	const prefsSummaryText = prefsSummaryParts.slice(0, 3).join(" · ");
-	const miniBarTitle = walkPhase === "speaking" ? "边走边听 · 正在播报" : walkPhase === "listening" ? "边走边听 · 正在聆听…" : walkPhase === "thinking" || walkPhase === "transcribing" ? "边走边听 · 处理中…" : "边走边听 · 待命";
-	const miniBarPreview = walkPhase === "listening" ? lastUserText || "说完自动发送 · 点右侧方块停止" : lastReplyText || "轻点展开语音台";
+	const miniBarTitle = walkPhase === "speaking" ? "边走边听 · 正在播报" : walkPhase === "listening" ? "边走边听 · 正在聆听…" : walkPhase === "standby" ? "边走边听 · 零流量值守" : walkPhase === "thinking" || walkPhase === "transcribing" ? "边走边听 · 处理中…" : "边走边听 · 待命";
+	const miniBarPreview = walkPhase === "listening" ? lastUserText || "说完自动发送 · 点右侧方块停止" : walkPhase === "standby" ? "开口自动唤醒 · 说「退下」关闭麦克风" : lastReplyText || "轻点展开语音台";
 	const statusMetaParts = [];
 	if (walkPhase === "idle") {
 		statusMetaParts.push("就绪");
 		if (nativeShell) statusMetaParts.push("后台常驻");
 		if (wakeLocked) statusMetaParts.push("常亮");
-	} else if (walkPhase === "listening") statusMetaParts.push("正在聆听…");
+	} else if (walkPhase === "standby") statusMetaParts.push("零流量值守 · 开口自动唤醒");
+	else if (walkPhase === "listening") statusMetaParts.push("正在聆听…");
 	else if (walkPhase === "transcribing") statusMetaParts.push("正在转写…");
 	else if (walkPhase === "thinking") statusMetaParts.push("思考中…");
 	else if (walkPhase === "speaking") statusMetaParts.push("正在播报 · 点字幕静音");
@@ -9136,6 +9149,81 @@ function evaluateStreamingBargeIn(transcript = "", currentlySpokenText = "", opt
 		cleaned
 	};
 }
+// hub/web/src/voice/localVoiceWake.js
+var LocalVoiceWakeDetector = class {
+	constructor() {
+		this.noiseFloor = .01;
+		this.warmupFrames = 0;
+		this.speechStreak = 0;
+		this.peakStreakRms = 0;
+		this.cooldownUntil = 0;
+	}
+	reset(cooldownMs = 0, now = Date.now()) {
+		this.noiseFloor = .01;
+		this.warmupFrames = 0;
+		this.speechStreak = 0;
+		this.peakStreakRms = 0;
+		this.cooldownUntil = cooldownMs > 0 ? now + cooldownMs : 0;
+	}
+	pushPcm16(pcmBuf, now = Date.now()) {
+		const samples = pcmBuf instanceof Int16Array ? pcmBuf : new Int16Array(pcmBuf || /* @__PURE__ */ new ArrayBuffer(0));
+		let sumSq = 0;
+		for (let i = 0; i < samples.length; i += 1) {
+			const s = samples[i] / 32768;
+			sumSq += s * s;
+		}
+		const rms = samples.length > 0 ? Math.sqrt(sumSq / samples.length) : 0;
+		if (this.cooldownUntil > 0 && now < this.cooldownUntil) {
+			const thr = Math.min(.18, Math.max(.018, this.noiseFloor * 2.6 + .012));
+			return {
+				rms,
+				noiseFloor: this.noiseFloor,
+				threshold: thr,
+				speechStreak: 0,
+				shouldWake: false
+			};
+		}
+		if (this.warmupFrames < 3) {
+			this.warmupFrames += 1;
+			const clamped = Math.min(.08, Math.max(.003, rms));
+			this.noiseFloor = this.warmupFrames === 1 ? clamped : this.noiseFloor * .6 + clamped * .4;
+			const thr = Math.min(.18, Math.max(.018, this.noiseFloor * 2.6 + .012));
+			return {
+				rms,
+				noiseFloor: this.noiseFloor,
+				threshold: thr,
+				speechStreak: 0,
+				shouldWake: false
+			};
+		}
+		const threshold = Math.min(.18, Math.max(.018, this.noiseFloor * 2.6 + .012));
+		if (rms >= threshold) {
+			this.speechStreak += 1;
+			if (rms > this.peakStreakRms) this.peakStreakRms = rms;
+		} else {
+			this.noiseFloor = rms < this.noiseFloor ? this.noiseFloor * .78 + rms * .22 : Math.min(.1, this.noiseFloor * .96 + rms * .04);
+			if (this.speechStreak > 0) {
+				this.speechStreak = Math.max(0, this.speechStreak - .6);
+				if (this.speechStreak < .5) {
+					this.speechStreak = 0;
+					this.peakStreakRms = 0;
+				}
+			}
+		}
+		const shouldWake = this.speechStreak >= 4 || this.speechStreak >= 3 && this.peakStreakRms >= threshold * 1.8;
+		if (shouldWake) {
+			this.speechStreak = 0;
+			this.peakStreakRms = 0;
+		}
+		return {
+			rms,
+			noiseFloor: this.noiseFloor,
+			threshold,
+			speechStreak: this.speechStreak,
+			shouldWake
+		};
+	}
+};
 // hub/web/src/voice/streamAudio.ts
 var PCM16_WORKLET_CODE = `
 class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
@@ -9694,11 +9782,26 @@ var WalkVoiceStreamClient = class {
 	thinking = false;
 	idleStandbyMs = 0;
 	idleTimer = null;
+	localVoiceWake = false;
+	localStandby = false;
+	reconnectingFromStandby = false;
+	postWakeFirstFinalPending = false;
+	wakeDetector = new LocalVoiceWakeDetector();
+	standbyPreRollQueue = [];
+	lastStartOpts = null;
+	wsConnectSeq = 0;
+	standbyWakePromise = null;
 	isActive() {
 		return this.active;
 	}
 	isReady() {
-		return this.active && this.ready;
+		return this.active && this.ready && !this.localStandby;
+	}
+	isLocalStandby() {
+		return this.active && this.localStandby;
+	}
+	isReconnectingFromStandby() {
+		return this.active && this.reconnectingFromStandby;
 	}
 	isSpeaking() {
 		return Boolean(this.outputPlayer?.isSpeaking());
@@ -9715,14 +9818,51 @@ var WalkVoiceStreamClient = class {
 			this.idleTimer = null;
 		}
 	}
+	_closeSocketOnly() {
+		this.wsConnectSeq += 1;
+		this.ready = false;
+		if (this.ws) {
+			try {
+				if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "stop" }));
+				this.ws.onopen = null;
+				this.ws.onmessage = null;
+				this.ws.onerror = null;
+				this.ws.onclose = null;
+				this.ws.close();
+			} catch {}
+			this.ws = null;
+		}
+	}
+	_enterLocalStandby(idleMs, reason = "idle_timeout") {
+		if (!this.active) return;
+		this._clearIdleTimer();
+		this._closeSocketOnly();
+		this.localStandby = true;
+		this.reconnectingFromStandby = false;
+		this.postWakeFirstFinalPending = false;
+		this.userSpeaking = false;
+		this.thinking = false;
+		this.preReadyPcmQueue = [];
+		this.standbyPreRollQueue = [];
+		this.wakeDetector.reset(350);
+		this.cb.onLevel?.(0);
+		this.cb.onLocalStandby?.({
+			idleMs,
+			reason
+		});
+	}
 	_armIdleTimer() {
 		this._clearIdleTimer();
-		if (!this.active || !this.ready || this.idleStandbyMs < 3e3) return;
+		if (!this.active || !this.ready || this.localStandby || this.idleStandbyMs < 3e3) return;
 		if (this.thinking || this.isSpeaking()) return;
-		const ms = this.idleStandbyMs;
+		const ms = this.postWakeFirstFinalPending ? Math.min(this.idleStandbyMs, 12e3) : this.idleStandbyMs;
 		this.idleTimer = setTimeout(() => {
 			this.idleTimer = null;
-			if (!this.active || this.thinking || this.isSpeaking()) return;
+			if (!this.active || this.localStandby || this.thinking || this.isSpeaking()) return;
+			if (this.localVoiceWake && this.micStream) {
+				this._enterLocalStandby(ms, "idle_timeout");
+				return;
+			}
 			const onIdle = this.cb.onIdleStandby;
 			this.stop();
 			onIdle?.(ms);
@@ -9754,12 +9894,232 @@ var WalkVoiceStreamClient = class {
 		for (const buf of frames) if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(buf);
 		return count;
 	}
+	_buildStartPayload(opts) {
+		const freshCtx = opts.wakeContextProvider ? opts.wakeContextProvider() : null;
+		const activeHostId = freshCtx?.activeHostId !== void 0 ? freshCtx.activeHostId : opts.activeHostId || "";
+		const activeSessionId = freshCtx?.activeSessionId !== void 0 ? freshCtx.activeSessionId : opts.activeSessionId || "";
+		const focusedApproval = freshCtx?.focusedApproval !== void 0 ? freshCtx.focusedApproval : opts.focusedApproval || null;
+		const lang = freshCtx?.lang || opts.lang || "zh";
+		const triagePending = freshCtx?.triagePending !== void 0 ? Boolean(freshCtx.triagePending) : Boolean(opts.triagePending);
+		this.hasPendingApproval = Boolean(focusedApproval);
+		return JSON.stringify({
+			type: "start",
+			voiceSessionId: opts.voiceSessionId,
+			profileId: opts.profileId || "",
+			mode: opts.mode || "auto",
+			activeHostId,
+			activeSessionId,
+			focusedApproval,
+			lang,
+			triagePending
+		});
+	}
+	_connectStreamSocket(wsUrl, startPayload, startT0) {
+		const seq = ++this.wsConnectSeq;
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			let flushedEarlyFrames = 0;
+			const timer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					reject(/* @__PURE__ */ new Error("连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理"));
+				}
+			}, 15e3);
+			const attachSocket = (ws, allowFreshRetry) => {
+				if (seq !== this.wsConnectSeq || !this.active) {
+					try {
+						ws.onopen = null;
+						ws.onmessage = null;
+						ws.onerror = null;
+						ws.onclose = null;
+						ws.close();
+					} catch {}
+					if (!settled) {
+						settled = true;
+						clearTimeout(timer);
+						reject(/* @__PURE__ */ new Error("语音会话已取消"));
+					}
+					return;
+				}
+				this.ws = ws;
+				ws.onmessage = (ev) => {
+					if (seq !== this.wsConnectSeq) return;
+					if (typeof ev.data !== "string") return;
+					let msg;
+					try {
+						msg = JSON.parse(ev.data);
+					} catch {
+						return;
+					}
+					if (!msg || typeof msg !== "object") return;
+					if (msg.type === "pong") return;
+					if (msg.type === "ready") {
+						this.ready = true;
+						this.localStandby = false;
+						this.reconnectingFromStandby = false;
+						const wsMs = Math.max(0, Date.now() - startT0);
+						this.mode = msg.mode === "realtime" ? "realtime" : "pipeline";
+						if (typeof msg.epoch === "number") this.currentEpoch = msg.epoch;
+						flushedEarlyFrames += this._flushPreReadyQueue();
+						const readyInfo = {
+							mode: this.mode,
+							adapter: String(msg.adapter || ""),
+							providerLabel: String(msg.providerLabel || ""),
+							model: String(msg.model || ""),
+							voice: String(msg.voice || ""),
+							connectMs: Number(msg.connectMs) || 0
+						};
+						if (!settled) {
+							settled = true;
+							clearTimeout(timer);
+							resolve({
+								readyInfo,
+								wsMs,
+								flushedEarlyFrames
+							});
+						}
+						return;
+					}
+					if (msg.type === "error") {
+						const errText = String(msg.message || "实时语音通道异常");
+						if (!settled && msg.fatal) {
+							settled = true;
+							clearTimeout(timer);
+							reject(new Error(errText));
+							return;
+						}
+						this.cb.onError?.(errText, Boolean(msg.fatal));
+						if (msg.fatal) this.stop();
+						return;
+					}
+					this._handleServerEvent(msg);
+				};
+				const retryOrFail = (errMsg) => {
+					if (settled || seq !== this.wsConnectSeq) return;
+					if (allowFreshRetry && this.active) {
+						try {
+							ws.onopen = null;
+							ws.onmessage = null;
+							ws.onerror = null;
+							ws.onclose = null;
+							ws.close();
+						} catch {}
+						const fresh = new WebSocket(wsUrl);
+						fresh.binaryType = "arraybuffer";
+						attachSocket(fresh, false);
+						return;
+					}
+					settled = true;
+					clearTimeout(timer);
+					reject(new Error(errMsg));
+				};
+				ws.onerror = () => retryOrFail("无法建立实时语音 WebSocket 连接");
+				ws.onclose = () => {
+					if (seq !== this.wsConnectSeq) return;
+					if (!settled) {
+						retryOrFail("实时语音连接已断开");
+						return;
+					}
+					clearTimeout(timer);
+					if (this.active && this.localVoiceWake && this.micStream && !this.localStandby) {
+						this._enterLocalStandby(0, "ws_closed");
+						return;
+					}
+					const wasActive = this.active;
+					this._cleanupMediaAndSocket();
+					if (wasActive) this.cb.onClose?.();
+				};
+				const sendStart = () => {
+					if (seq !== this.wsConnectSeq) return;
+					try {
+						ws.send(startPayload);
+					} catch {
+						retryOrFail("实时语音连接发送初始化失败");
+					}
+				};
+				if (ws.readyState === WebSocket.OPEN) sendStart();
+				else ws.onopen = sendStart;
+			};
+			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
+			attachSocket(initialWs, reused);
+		});
+	}
+	_reconnectFromLocalStandby(reason = "local_vad_speech") {
+		if (!this.active || !this.localStandby) return Promise.resolve(this.isReady());
+		if (this.standbyWakePromise) return this.standbyWakePromise;
+		const opts = this.lastStartOpts;
+		if (!opts) return Promise.resolve(false);
+		const startT0 = Date.now();
+		this.reconnectingFromStandby = true;
+		const preRoll = this.standbyPreRollQueue;
+		this.standbyPreRollQueue = [];
+		this.preReadyPcmQueue = preRoll.slice(-80);
+		const preRollFrames = this.preReadyPcmQueue.length;
+		this.cb.onLocalWake?.({
+			reason,
+			preRollFrames
+		});
+		const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
+		const startPayload = this._buildStartPayload(opts);
+		const p = (async () => {
+			try {
+				const { readyInfo, wsMs, flushedEarlyFrames } = await this._connectStreamSocket(wsUrl, startPayload, startT0);
+				if (!this.active) {
+					this.stop();
+					return false;
+				}
+				const extraFlushed = this._flushPreReadyQueue();
+				this.postWakeFirstFinalPending = reason === "local_vad_speech";
+				this._armIdleTimer();
+				this.cb.onReady?.({
+					...readyInfo,
+					micMs: 0,
+					wsMs,
+					totalMs: Math.max(0, Date.now() - startT0),
+					bufferedFrames: flushedEarlyFrames + extraFlushed
+				});
+				return true;
+			} catch (err) {
+				if (!this.active) return false;
+				this.cb.onDiag?.("stream_wake_reconnect_failed", `reason=${reason} err=${String(err?.message || "unknown").slice(0, 120)}`);
+				this._closeSocketOnly();
+				this.localStandby = true;
+				this.reconnectingFromStandby = false;
+				this.postWakeFirstFinalPending = false;
+				this.preReadyPcmQueue = [];
+				this.standbyPreRollQueue = [];
+				this.wakeDetector.reset(2500);
+				this.cb.onLocalStandby?.({
+					idleMs: 0,
+					reason: "reconnect_failed"
+				});
+				return false;
+			} finally {
+				this.standbyWakePromise = null;
+			}
+		})();
+		this.standbyWakePromise = p;
+		return p;
+	}
+	async wakeFromLocalStandby(reason = "manual_or_briefing") {
+		if (!this.active) return false;
+		if (this.isReady()) return true;
+		if (this.localStandby) return this._reconnectFromLocalStandby(reason);
+		return false;
+	}
 	async start(opts) {
 		this.stop();
 		const startT0 = Date.now();
 		this.active = true;
 		this.ready = false;
+		this.localStandby = false;
+		this.reconnectingFromStandby = false;
+		this.postWakeFirstFinalPending = false;
+		this.localVoiceWake = Boolean(opts.localVoiceWake);
+		this.lastStartOpts = opts;
 		this.preReadyPcmQueue = [];
+		this.standbyPreRollQueue = [];
+		this.wakeDetector.reset(0);
 		this.activeReplyText = "";
 		this.hasPendingApproval = Boolean(opts.focusedApproval);
 		this.lastReportedSpeaking = false;
@@ -9789,114 +10149,11 @@ var WalkVoiceStreamClient = class {
 		let micMs = 0;
 		let flushedEarlyFrames = 0;
 		const wsUrl = buildVoiceStreamWsUrl(opts.authToken);
-		const wsReadyPromise = new Promise((resolve, reject) => {
-			let settled = false;
-			const startPayload = JSON.stringify({
-				type: "start",
-				voiceSessionId: opts.voiceSessionId,
-				profileId: opts.profileId || "",
-				mode: opts.mode || "auto",
-				activeHostId: opts.activeHostId || "",
-				activeSessionId: opts.activeSessionId || "",
-				focusedApproval: opts.focusedApproval || null,
-				lang: opts.lang || "zh",
-				triagePending: Boolean(opts.triagePending)
-			});
-			const timer = setTimeout(() => {
-				if (!settled) {
-					settled = true;
-					reject(/* @__PURE__ */ new Error("连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理"));
-				}
-			}, 15e3);
-			const attachSocket = (ws, allowFreshRetry) => {
-				this.ws = ws;
-				ws.onmessage = (ev) => {
-					if (typeof ev.data !== "string") return;
-					let msg;
-					try {
-						msg = JSON.parse(ev.data);
-					} catch {
-						return;
-					}
-					if (!msg || typeof msg !== "object") return;
-					if (msg.type === "pong") return;
-					if (msg.type === "ready") {
-						this.ready = true;
-						wsMs = Math.max(0, Date.now() - startT0);
-						this.mode = msg.mode === "realtime" ? "realtime" : "pipeline";
-						if (typeof msg.epoch === "number") this.currentEpoch = msg.epoch;
-						flushedEarlyFrames += this._flushPreReadyQueue();
-						readyInfo = {
-							mode: this.mode,
-							adapter: String(msg.adapter || ""),
-							providerLabel: String(msg.providerLabel || ""),
-							model: String(msg.model || ""),
-							voice: String(msg.voice || ""),
-							connectMs: Number(msg.connectMs) || 0
-						};
-						if (!settled) {
-							settled = true;
-							clearTimeout(timer);
-							resolve();
-						}
-						return;
-					}
-					if (msg.type === "error") {
-						const errText = String(msg.message || "实时语音通道异常");
-						if (!settled && msg.fatal) {
-							settled = true;
-							clearTimeout(timer);
-							reject(new Error(errText));
-							return;
-						}
-						this.cb.onError?.(errText, Boolean(msg.fatal));
-						if (msg.fatal) this.stop();
-						return;
-					}
-					this._handleServerEvent(msg);
-				};
-				const retryOrFail = (errMsg) => {
-					if (settled) return;
-					if (allowFreshRetry && this.active) {
-						try {
-							ws.onopen = null;
-							ws.onmessage = null;
-							ws.onerror = null;
-							ws.onclose = null;
-							ws.close();
-						} catch {}
-						const fresh = new WebSocket(wsUrl);
-						fresh.binaryType = "arraybuffer";
-						attachSocket(fresh, false);
-						return;
-					}
-					settled = true;
-					clearTimeout(timer);
-					reject(new Error(errMsg));
-				};
-				ws.onerror = () => retryOrFail("无法建立实时语音 WebSocket 连接");
-				ws.onclose = () => {
-					if (!settled) {
-						retryOrFail("实时语音连接已断开");
-						return;
-					}
-					clearTimeout(timer);
-					const wasActive = this.active;
-					this._cleanupMediaAndSocket();
-					if (wasActive) this.cb.onClose?.();
-				};
-				const sendStart = () => {
-					try {
-						ws.send(startPayload);
-					} catch {
-						retryOrFail("实时语音连接发送初始化失败");
-					}
-				};
-				if (ws.readyState === WebSocket.OPEN) sendStart();
-				else ws.onopen = sendStart;
-			};
-			const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
-			attachSocket(initialWs, reused);
+		const startPayload = this._buildStartPayload(opts);
+		const wsReadyPromise = this._connectStreamSocket(wsUrl, startPayload, startT0).then((res) => {
+			readyInfo = res.readyInfo;
+			wsMs = res.wsMs;
+			flushedEarlyFrames += res.flushedEarlyFrames;
 		});
 		const micReadyPromise = (async () => {
 			if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -9994,6 +10251,13 @@ var WalkVoiceStreamClient = class {
 		this.muteGain = muteGain;
 		const sendPcmBuffer = (buf, level) => {
 			if (!this.active) return;
+			if (this.localStandby && !this.reconnectingFromStandby) {
+				this.cb.onLevel?.(Math.min(.45, Math.max(0, level * 1.1)));
+				this.standbyPreRollQueue.push(buf);
+				if (this.standbyPreRollQueue.length > 16) this.standbyPreRollQueue.shift();
+				if (this.wakeDetector.pushPcm16(buf).shouldWake) this._reconnectFromLocalStandby("local_vad_speech");
+				return;
+			}
 			this.cb.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
 			if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
 				if (this.preReadyPcmQueue.length > 0) this._flushPreReadyQueue();
@@ -10074,16 +10338,19 @@ var WalkVoiceStreamClient = class {
 			}
 			case "transcript_final":
 				this.userSpeaking = false;
+				this.postWakeFirstFinalPending = false;
 				this._armIdleTimer();
 				this.cb.onFinal?.(String(msg.text || ""), Number(msg.sttMs) || 0);
 				break;
 			case "turn_thinking":
 				this.thinking = true;
+				this.postWakeFirstFinalPending = false;
 				this._clearIdleTimer();
 				this.cb.onThinking?.(String(msg.text || ""));
 				break;
 			case "turn_result": {
 				this.thinking = false;
+				this.postWakeFirstFinalPending = false;
 				const turn = msg.turn;
 				const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(" ") : "";
 				const spoken = String(chunks || turn?.spokenReply || "").trim();
@@ -10164,11 +10431,19 @@ var WalkVoiceStreamClient = class {
 	}
 	_cleanupMediaAndSocket() {
 		this._clearIdleTimer();
+		this.wsConnectSeq += 1;
 		this.active = false;
 		this.ready = false;
+		this.localStandby = false;
+		this.reconnectingFromStandby = false;
+		this.postWakeFirstFinalPending = false;
+		this.standbyWakePromise = null;
+		this.lastStartOpts = null;
 		this.userSpeaking = false;
 		this.thinking = false;
 		this.preReadyPcmQueue = [];
+		this.standbyPreRollQueue = [];
+		this.wakeDetector.reset(0);
 		this.activeReplyText = "";
 		this.lastReportedSpeaking = false;
 		setWalkStreamAudioActive(false);
@@ -11270,6 +11545,7 @@ function useWalkBriefingAndQueue(bag) {
 		if (activeDraftRef.current || activePinRef.current) return true;
 		const phase = walkPhaseRef.current;
 		if (phase === "thinking" || phase === "transcribing" || phase === "speaking") return true;
+		if (phase === "standby") return false;
 		if (phase === "listening") return !Boolean(streamClientRef.current?.isReady() && !streamClientRef.current?.isSpeaking() && !streamClientRef.current?.isUserSpeaking());
 		return false;
 	};
@@ -11318,6 +11594,9 @@ function useWalkBriefingAndQueue(bag) {
 			const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
 			const badge = getActiveVoiceLang() === "en" ? `📋 Waiting · ${counts.approvals} approval · ${counts.completed} result` : `📋 待播报请示 · ${counts.approvals} 审批 · ${counts.completed} 结论`;
 			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
+			if (!isHidden && streamClientRef.current?.isLocalStandby() && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
+				if (!await streamClientRef.current.wakeFromLocalStandby("proactive_briefing") && streamClientRef.current?.isLocalStandby()) bag.actions.stopAllListening("briefing_fallback");
+			}
 			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
 				streamClientRef.current.sendContext({
 					triagePending: true,
@@ -11452,6 +11731,9 @@ function useWalkBriefingAndQueue(bag) {
 				announcedAt: Date.now()
 			};
 			const useCloudTts = Boolean(cfg.activeProfile?.tts?.provider && cfg.activeProfile.tts.provider !== "native");
+			if (!isHidden && streamClientRef.current?.isLocalStandby() && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
+				if (!await streamClientRef.current.wakeFromLocalStandby("proactive_briefing") && streamClientRef.current?.isLocalStandby()) bag.actions.stopAllListening("briefing_fallback");
+			}
 			if (!isHidden && streamClientRef.current?.isReady() && streamClientRef.current.getMode() === "pipeline" && useCloudTts && cfg.prefs.autoPlayWalkReplies !== false) {
 				streamClientRef.current.sendContext({
 					activeHostId: focusedSessionRef.current?.hostId || nextItem.hostId,
@@ -11723,7 +12005,7 @@ function useWalkAudioPipeline(bag) {
 			nativeRecRef.current = null;
 		}
 		setMicLevel(0);
-		if (walkPhaseRef.current === "listening" || walkPhaseRef.current === "speaking") setWalkPhase("idle");
+		if (walkPhaseRef.current === "listening" || walkPhaseRef.current === "standby" || walkPhaseRef.current === "speaking") setWalkPhase("idle");
 		if (stoppedStream && !skipRearmKeepAlive && walkOpenRef.current) bag.actions.syncNativeWalkKeepAlive(true, `stop_${reason}`, { force: true });
 	};
 	const handleVerifiedBargeInCandidate = async (rec) => {
@@ -12320,6 +12602,18 @@ function useWalkStreamAndBench(bag) {
 				triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage),
 				speechRate: cfg.prefs.speechRate || 1,
 				idleStandbyMs,
+				localVoiceWake: Boolean(cfg.prefs.autoVad),
+				wakeContextProvider: () => {
+					const freshSnap = summarizeHubState(window.__dshLastHubState);
+					const freshFocused = focusedSessionRef.current && Date.now() - focusedSessionRef.current.announcedAt < 18e4 ? focusedSessionRef.current : null;
+					return {
+						activeHostId: freshFocused?.hostId || freshSnap.activeHostId,
+						activeSessionId: freshFocused?.agentId || freshSnap.activeSessionId,
+						focusedApproval: focusedApprovalRef.current,
+						lang: getActiveVoiceLang(),
+						triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage)
+					};
+				},
 				speechPlayer: playerRef.current,
 				beforeMicStart: isNativeIosShell() ? async () => {
 					await bag.actions.syncNativeWalkKeepAlive(false, "stream_start");
@@ -12330,8 +12624,8 @@ function useWalkStreamAndBench(bag) {
 						setStreamConnecting(false);
 						setStreamActiveLabel(label);
 						setWalkPhase("listening");
-						setLastActionBadge(`⚡ ${label} 已连通`);
-						playEarcon("listen");
+						setLastActionBadge(info.micMs === 0 ? `⚡ 已开口唤醒 · ${label}` : `⚡ ${label} 已连通`);
+						if ((info.micMs ?? 1) > 0) playEarcon("listen");
 						postNativeVoiceDiag("stream_ready", `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0} idleMs=${idleStandbyMs}`, info.totalMs ?? 0);
 					},
 					onLevel: (lvl) => setMicLevel(lvl),
@@ -12389,8 +12683,24 @@ function useWalkStreamAndBench(bag) {
 						setLastActionBadge("🎙️ 已打断 · 正在听你说");
 						postNativeVoiceDiag("stream_barge_in", `reason=${reason} txt=${String(txt || "").slice(0, 24)}`);
 					},
+					onLocalStandby: (info) => {
+						postNativeVoiceDiag("stream_idle_standby", `idleMs=${info.idleMs} mode=local_vad reason=${info.reason}`);
+						setStreamConnecting(false);
+						setStreamActiveLabel("");
+						setLivePartialText("");
+						setMicLevel(0);
+						setWalkPhase("standby");
+						setLastActionBadge("👂 零流量值守 · 开口自动唤醒");
+						if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) bag.actions.scheduleCoordinatorTick(350);
+					},
+					onLocalWake: (info) => {
+						postNativeVoiceDiag("stream_local_wake", `reason=${info.reason} preRoll=${info.preRollFrames}`);
+						setStreamConnecting(true);
+						setWalkPhase("listening");
+						setLastActionBadge(info.reason === "proactive_briefing" ? "🔔 正在唤醒播报通道…" : "⚡ 听到人声 · 正在秒速唤醒…");
+					},
 					onIdleStandby: (idleMs) => {
-						postNativeVoiceDiag("stream_idle_standby", `idleMs=${idleMs}`);
+						postNativeVoiceDiag("stream_idle_standby", `idleMs=${idleMs} mode=full_stop`);
 						setStreamConnecting(false);
 						setStreamActiveLabel("");
 						setLivePartialText("");
@@ -12506,10 +12816,11 @@ function useWalkStreamAndBench(bag) {
 				toast("🎙️ 已打断，请直接说话");
 				return;
 			}
+			const wasLocalStandby = Boolean(streamClientRef.current.isLocalStandby());
 			userPausedHandsFreeRef.current = true;
 			bag.actions.stopAllListening("manual_stream_pause");
 			if (configRef.current?.prefs?.duckMusicMode !== false) setWalkAudioSessionMode("ambient");
-			toast("⏸️ 已暂停实时通话，轻点圆麦随时重连");
+			toast(wasLocalStandby ? "⏸️ 已退下并关闭麦克风，轻点圆麦重开" : "⏸️ 已暂停实时通话，轻点圆麦随时重连");
 			return;
 		}
 		if (walkPhaseRef.current === "speaking") playerRef.current?.stop();
@@ -13063,9 +13374,20 @@ function useWalkWindowBridge(bag) {
 				}
 				return;
 			}
-			if (document.visibilityState === "visible") drainNativeSpokenBriefings().then((items) => {
-				if (items.length > 0) applyNativeSpokenBriefings(items, { triggerAutoListen: false });
-			});
+			if (document.visibilityState === "visible") {
+				drainNativeSpokenBriefings().then((items) => {
+					if (items.length > 0) applyNativeSpokenBriefings(items, { triggerAutoListen: false });
+				});
+				if (aiTabActiveRef.current && walkOpenRef.current && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current && configRef.current?.prefs?.autoVad && walkPhaseRef.current === "idle" && !streamClientRef.current?.isActive()) {
+					if (resolveClientStreamCapability(configRef.current).supported) setTimeout(() => {
+						if (typeof document !== "undefined" && document.visibilityState === "visible" && aiTabActiveRef.current && walkOpenRef.current && !userPausedHandsFreeRef.current && !walkTextInputOpenRef.current && walkPhaseRef.current === "idle" && !streamClientRef.current?.isActive()) bag.actions.startWalkListening({
+							isAutoFollowUp: true,
+							noSpeechTimeoutMs: 14e3,
+							silentOnNoMic: true
+						});
+					}, 260);
+				}
+			}
 		};
 		if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisSyncNative);
 		window.__dshOnBackgroundPushWake = (payload) => {
@@ -13797,7 +14119,7 @@ function WalkPrefsDrawer({ config, detailMode, prefsSummaryText, walkPrefsOpen, 
 		cx: "12",
 		cy: "12",
 		r: "9"
-	}), /* @__PURE__ */ k$1("path", { d: "M9 10v4M15 10v4" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "免提连续对话"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.autoVad ? "说完自动发 · 播完继续听" : "手动点开始/结束")))), /* @__PURE__ */ k$1("button", {
+	}), /* @__PURE__ */ k$1("path", { d: "M9 10v4M15 10v4" }))), /* @__PURE__ */ k$1("span", { class: "walk-pref-copy" }, /* @__PURE__ */ k$1("span", { class: "walk-pref-t1" }, "免提连续对话"), /* @__PURE__ */ k$1("span", { class: "walk-pref-t2" }, config.prefs.autoVad ? "停顿零流量值守 · 开口自动唤醒" : "手动点开始/结束")))), /* @__PURE__ */ k$1("button", {
 		type: "button",
 		id: "walkPrefsToggleBtn",
 		class: `walk-prefs-capsule ${walkPrefsOpen ? "open" : ""}`,
@@ -14005,7 +14327,7 @@ function WalkCanvas({ aiTabActive, walkPhase, currentSpeed, activeProfName, stat
 		id: "walkMicOrbBtn",
 		class: `walk-mic-orb phase-${walkPhase}`,
 		style: `transform: scale(${orbScale.toFixed(3)});`,
-		"aria-label": walkPhase === "listening" ? "停止说话并发送" : "开始说话",
+		"aria-label": walkPhase === "listening" ? "停止说话并发送" : walkPhase === "standby" ? "彻底关闭麦克风" : "开始说话",
 		onClick: onToggleMic
 	}, streamConnecting ? /* @__PURE__ */ k$1("svg", {
 		class: "walk-orb-spinner",
@@ -14027,7 +14349,22 @@ function WalkCanvas({ aiTabActive, walkPhase, currentSpeed, activeProfName, stat
 		width: "12",
 		height: "12",
 		rx: "3"
-	})) : walkPhase === "thinking" || walkPhase === "transcribing" ? /* @__PURE__ */ k$1("svg", {
+	})) : walkPhase === "standby" ? /* @__PURE__ */ k$1("svg", {
+		width: "30",
+		height: "30",
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		"stroke-width": "2",
+		"stroke-linecap": "round",
+		"stroke-linejoin": "round"
+	}, /* @__PURE__ */ k$1("rect", {
+		x: "9",
+		y: "2",
+		width: "6",
+		height: "12",
+		rx: "3"
+	}), /* @__PURE__ */ k$1("path", { d: "M5 10a7 7 0 0 0 14 0" }), /* @__PURE__ */ k$1("path", { d: "M12 17v5" }), /* @__PURE__ */ k$1("path", { d: "M9 22h6" })) : walkPhase === "thinking" || walkPhase === "transcribing" ? /* @__PURE__ */ k$1("svg", {
 		class: "walk-orb-spinner",
 		width: "28",
 		height: "28",
@@ -14071,7 +14408,7 @@ function WalkCanvas({ aiTabActive, walkPhase, currentSpeed, activeProfName, stat
 		y1: "5",
 		x2: "19",
 		y2: "19"
-	}))), /* @__PURE__ */ k$1("span", { class: "walk-side-lbl" }, "汇报进度"))), /* @__PURE__ */ k$1("div", { class: `walk-mic-caption phase-${walkPhase}` }, streamConnecting ? "⏳ 正在并行连接实时语音通道与麦克风…" : streamActiveLabel ? walkPhase === "speaking" ? `⚡ ${streamActiveLabel} · 开口即可随时插嘴打断` : `⚡ ${streamActiveLabel} · 直接说话，边说边出字幕` : walkPhase === "listening" ? config.prefs.autoVad ? `正在听你说…（音量 ${Math.round(micLevel * 100)}%）说完停顿自动发` : `正在录音…（音量 ${Math.round(micLevel * 100)}%）轻点红色方块发送` : walkPhase === "speaking" ? "轻点圆麦随时插话 · 点字幕静音" : walkPhase === "transcribing" || walkPhase === "thinking" ? "正在处理你的语音指令…" : config.prefs.autoVad ? "待命中 · 轻点圆麦开启免提连续对话" : "轻点开始说话 · 戴耳机随时插话"), /* @__PURE__ */ k$1(WalkPrefsDrawer, {
+	}))), /* @__PURE__ */ k$1("span", { class: "walk-side-lbl" }, "汇报进度"))), /* @__PURE__ */ k$1("div", { class: `walk-mic-caption phase-${walkPhase}` }, streamConnecting ? "⏳ 正在连接实时语音通道…" : streamActiveLabel ? walkPhase === "speaking" ? `⚡ ${streamActiveLabel} · 开口即可随时插嘴打断` : `⚡ ${streamActiveLabel} · 直接说话，边说边出字幕` : walkPhase === "standby" ? "👂 零流量值守中 · 直接开口自动唤醒（说「退下」或点圆球关闭）" : walkPhase === "listening" ? config.prefs.autoVad ? `正在听你说…（音量 ${Math.round(micLevel * 100)}%）说完停顿自动发` : `正在录音…（音量 ${Math.round(micLevel * 100)}%）轻点红色方块发送` : walkPhase === "speaking" ? "轻点圆麦随时插话 · 点字幕静音" : walkPhase === "transcribing" || walkPhase === "thinking" ? "正在处理你的语音指令…" : config.prefs.autoVad ? "已暂停 · 轻点圆麦开启免提连续对话" : "轻点开始说话 · 戴耳机随时插话"), /* @__PURE__ */ k$1(WalkPrefsDrawer, {
 		config,
 		detailMode,
 		prefsSummaryText,
@@ -14320,7 +14657,7 @@ function VoiceCopilotSheets() {
 				walkTextInputOpenRef.current = next;
 				if (next) {
 					userPausedHandsFreeRef.current = true;
-					if (walkPhaseRef.current === "listening") stopAllListening();
+					if (walkPhaseRef.current === "listening" || walkPhaseRef.current === "standby") stopAllListening();
 				}
 				return next;
 			});

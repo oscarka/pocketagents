@@ -48,7 +48,9 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
       nativeRecRef.current = null;
     }
     setMicLevel(0);
-    if (walkPhaseRef.current === 'listening' || walkPhaseRef.current === 'speaking') setWalkPhase('idle');
+    if (walkPhaseRef.current === 'listening' || walkPhaseRef.current === 'standby' || walkPhaseRef.current === 'speaking') {
+      setWalkPhase('idle');
+    }
     // Immediately re-arm Swift background keep-alive when a live stream ends (even if walkPhase was
     // already 'idle' during connect/tab_leave, where React's `[walkPhase]` effect would NOT re-run!).
     if (stoppedStream && !skipRearmKeepAlive && walkOpenRef.current) {

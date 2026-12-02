@@ -188,6 +188,21 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
         triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage),
         speechRate: cfg.prefs.speechRate || 1.0,
         idleStandbyMs,
+        localVoiceWake: Boolean(cfg.prefs.autoVad),
+        wakeContextProvider: () => {
+          const freshSnap = summarizeHubState((window as any).__dshLastHubState);
+          const freshFocused =
+            focusedSessionRef.current && Date.now() - focusedSessionRef.current.announcedAt < 180_000
+              ? focusedSessionRef.current
+              : null;
+          return {
+            activeHostId: freshFocused?.hostId || freshSnap.activeHostId,
+            activeSessionId: freshFocused?.agentId || freshSnap.activeSessionId,
+            focusedApproval: focusedApprovalRef.current,
+            lang: getActiveVoiceLang(),
+            triagePending: Boolean(coordinatorRef.current?.getSnapshot().awaitingTriage),
+          };
+        },
         speechPlayer: playerRef.current,
         beforeMicStart: isNativeIosShell()
           ? async () => {
@@ -203,8 +218,11 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
             setStreamConnecting(false);
             setStreamActiveLabel(label);
             setWalkPhase('listening');
-            setLastActionBadge(`⚡ ${label} 已连通`);
-            playEarcon('listen');
+            setLastActionBadge(info.micMs === 0 ? `⚡ 已开口唤醒 · ${label}` : `⚡ ${label} 已连通`);
+            // Only play listen chime on initial mic open, never over the user's voice on auto-wake!
+            if ((info.micMs ?? 1) > 0) {
+              playEarcon('listen');
+            }
             postNativeVoiceDiag(
               'stream_ready',
               `mode=${info.mode} adapter=${info.adapter} model=${info.model} micMs=${info.micMs ?? 0} wsMs=${info.wsMs ?? 0} srvMs=${info.connectMs ?? 0} totalMs=${info.totalMs ?? 0} buf=${info.bufferedFrames ?? 0} idleMs=${idleStandbyMs}`,
@@ -273,10 +291,31 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
             setLastActionBadge('🎙️ 已打断 · 正在听你说');
             postNativeVoiceDiag('stream_barge_in', `reason=${reason} txt=${String(txt || '').slice(0, 24)}`);
           },
+          onLocalStandby: info => {
+            // Zero-traffic local voice-wake standby: cloud WebSocket is closed (0 bytes/sec, 0 ASR billing),
+            // while on-device AudioWorklet keeps listening with a 1.6s pre-roll ring until user speaks
+            // or explicitly dismisses ("退下" / manual tap / tab leave / app background).
+            postNativeVoiceDiag('stream_idle_standby', `idleMs=${info.idleMs} mode=local_vad reason=${info.reason}`);
+            setStreamConnecting(false);
+            setStreamActiveLabel('');
+            setLivePartialText('');
+            setMicLevel(0);
+            setWalkPhase('standby');
+            setLastActionBadge('👂 零流量值守 · 开口自动唤醒');
+            if (walkOpenRef.current && (coordinatorRef.current?.getSnapshot().totalCount || 0) > 0) {
+              bag.actions.scheduleCoordinatorTick(350);
+            }
+          },
+          onLocalWake: info => {
+            postNativeVoiceDiag('stream_local_wake', `reason=${info.reason} preRoll=${info.preRollFrames}`);
+            setStreamConnecting(true);
+            setWalkPhase('listening');
+            setLastActionBadge(info.reason === 'proactive_briefing' ? '🔔 正在唤醒播报通道…' : '⚡ 听到人声 · 正在秒速唤醒…');
+          },
           onIdleStandby: idleMs => {
-            // Auto-silence standby after inactivity: release mic so AirPods return to Hi-Fi A2DP
-            // music/video and immediately re-arm native Swift background proactive briefings!
-            postNativeVoiceDiag('stream_idle_standby', `idleMs=${idleMs}`);
+            // Auto-silence standby after inactivity (when local voice wake is off): release mic so AirPods
+            // return to Hi-Fi A2DP music/video and immediately re-arm native Swift background briefings!
+            postNativeVoiceDiag('stream_idle_standby', `idleMs=${idleMs} mode=full_stop`);
             setStreamConnecting(false);
             setStreamActiveLabel('');
             setLivePartialText('');
@@ -460,12 +499,13 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
         toast('🎙️ 已打断，请直接说话');
         return;
       }
+      const wasLocalStandby = Boolean(streamClientRef.current.isLocalStandby());
       userPausedHandsFreeRef.current = true;
       bag.actions.stopAllListening('manual_stream_pause');
       if (configRef.current?.prefs?.duckMusicMode !== false) {
         setWalkAudioSessionMode('ambient');
       }
-      toast('⏸️ 已暂停实时通话，轻点圆麦随时重连');
+      toast(wasLocalStandby ? '⏸️ 已退下并关闭麦克风，轻点圆麦重开' : '⏸️ 已暂停实时通话，轻点圆麦随时重连');
       return;
     }
     // Instant Barge-in: tapping orb while speaking cuts off TTS immediately and starts listening!
