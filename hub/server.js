@@ -425,6 +425,7 @@ export function createHubServer({
     configFile: resolvedCopilotConfigFile,
     fetchImpl: voiceFetch,
     logger,
+    now: hub.now,
   })
   const prevOnTaskCompleted = hub.onTaskCompleted
   hub.onTaskCompleted = payload => {
@@ -1202,6 +1203,35 @@ export function createHubServer({
           await outcome.streamDone
         }
         return { status: 200, json: { ok: true, reqId: outcome.reqId, hostId: outcome.hostId } }
+      }
+
+      // External Plugin Protocol v1.1: strictly isolated plugin-inbound endpoints authenticated ONLY
+      // via each plugin's dedicated `inboundToken` (never requires or exposes Admin HUB_TOKEN, and
+      // never falls through to any other Hub endpoint).
+      const pluginDispatchMatch =
+        method === 'POST' ? /^\/api\/copilot\/plugins\/([^/]+)\/dispatch$/.exec(pathname) : null
+      const pluginTargetsMatch =
+        method === 'GET' ? /^\/api\/copilot\/plugins\/([^/]+)\/targets$/.exec(pathname) : null
+      if (pluginDispatchMatch || pluginTargetsMatch) {
+        const rawPluginId = decodeURIComponent((pluginDispatchMatch || pluginTargetsMatch)[1])
+        const authHeader = String(headers.authorization ?? headers.Authorization ?? '').trim()
+        const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : ''
+        const authRes = goalCopilot.verifyPluginInboundToken(rawPluginId, bearerToken)
+        if (!authRes.ok) {
+          recordApiAuthFailure(reqClientIp)
+          noteSecurityIncident({ status: 401 })
+          return {
+            status: 401,
+            json: {
+              ok: false,
+              error: 'Unauthorized: valid plugin inbound Bearer token required',
+            },
+          }
+        }
+        if (pluginDispatchMatch) {
+          return goalCopilot.dispatchFromPlugin(rawPluginId, body || {})
+        }
+        return goalCopilot.listTargetsForPlugin(rawPluginId)
       }
 
       const isSharedHostEndpoint =
@@ -2362,21 +2392,49 @@ export function createHubServer({
       // Optional plug-and-play External Reply-Slot Plugin APIs (strictly behind admin HUB_TOKEN; zero impact when off)
       if (pathname.startsWith('/api/copilot/')) {
         if (method === 'GET' && pathname === '/api/copilot/config') {
-          return { status: 200, json: { ok: true, config: goalCopilot.getConfig() } }
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              config: goalCopilot.getConfig(),
+              plugins: goalCopilot.listPlugins(),
+            },
+          }
         }
         if (method === 'POST' && pathname === '/api/copilot/config') {
           const outcome = goalCopilot.updateConfig(body || {})
           return { status: outcome.ok ? 200 : 400, json: outcome }
         }
+        if (method === 'GET' && pathname === '/api/copilot/plugins') {
+          return { status: 200, json: { ok: true, plugins: goalCopilot.listPlugins() } }
+        }
+        if (method === 'POST' && pathname === '/api/copilot/plugins') {
+          const outcome = goalCopilot.upsertPlugin(body || {})
+          return { status: outcome.ok ? 200 : 400, json: outcome }
+        }
+        const pluginRotateMatch =
+          method === 'POST' ? /^\/api\/copilot\/plugins\/([^/]+)\/rotate-token$/.exec(pathname) : null
+        if (pluginRotateMatch) {
+          const outcome = goalCopilot.rotateInboundToken(decodeURIComponent(pluginRotateMatch[1]))
+          return { status: outcome.ok ? 200 : 404, json: outcome }
+        }
+        const pluginDeleteMatch =
+          method === 'DELETE' ? /^\/api\/copilot\/plugins\/([^/]+)$/.exec(pathname) : null
+        if (pluginDeleteMatch) {
+          const outcome = goalCopilot.deletePlugin(decodeURIComponent(pluginDeleteMatch[1]))
+          return { status: outcome.ok ? 200 : 404, json: outcome }
+        }
         if (method === 'GET' && pathname === '/api/copilot/health') {
           const overrideUrl = urlObj.searchParams.get('url') || ''
-          const outcome = await goalCopilot.checkHealth(overrideUrl)
+          const pluginId = urlObj.searchParams.get('pluginId') || ''
+          const outcome = await goalCopilot.checkHealth(overrideUrl, { pluginId })
           return { status: 200, json: outcome }
         }
         if (method === 'GET' && pathname === '/api/copilot/panel') {
           const outcome = goalCopilot.getCachedPanel({
             hostId: urlObj.searchParams.get('hostId') || 'local',
             agentId: urlObj.searchParams.get('agentId') || '',
+            pluginId: urlObj.searchParams.get('pluginId') || '',
           })
           return { status: 200, json: outcome }
         }

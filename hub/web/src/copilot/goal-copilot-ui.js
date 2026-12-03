@@ -1,15 +1,40 @@
 /**
- * 独立可插拔的通用「对话下方插件展示栏」前端控制器（与 controller.js 主逻辑完全隔离）
+ * 独立可插拔的通用「对话下方多插件展示栏」前端控制器（协议 v1.1，与 controller.js 主逻辑完全隔离）
  *
  * 设计原则：
- * 1. 关闭时：对话界面 0 额外元素、0 网络请求、0 视觉打扰。
- * 2. 开启后：仅在 AI 回复正下方提供一个通用展示栏，内容与快捷选项按钮（填入输入框 / 复制 / 发送 / 回调）
- *    100% 由外部插件服务返回的数据驱动，主项目不耦合任何具体业务策略。
+ * 1. 关闭或无匹配工作区插件时：对话界面 0 额外元素、0 网络请求、0 视觉打扰。
+ * 2. 支持同时挂载多个外部插件，按工作区白名单自动路由、各自独立展示卡片与回调。
+ * 3. 完全向后兼容 v1 单插件接口；所有展示内容与按钮 100% 由外部插件服务数据驱动。
  */
+
+function matchesWorkspaceRuleClient(rule = '', { cwd = '', project = '' } = {}) {
+  const cleanRule = String(rule || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  if (!cleanRule) return true
+  const cleanProject = String(project || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const cleanCwd = String(cwd || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  if (cleanProject && (cleanProject === cleanRule || cleanProject.endsWith(`/${cleanRule}`))) {
+    return true
+  }
+  if (cleanCwd) {
+    if (cleanCwd === cleanRule) return true
+    if (cleanCwd.endsWith(`/${cleanRule}`)) return true
+    if (cleanCwd.includes(`/${cleanRule}/`)) return true
+  }
+  return false
+}
+
+function matchesPluginWorkspaceClient(plugin, session) {
+  const allowed = Array.isArray(plugin?.scope?.allowedWorkspaces) ? plugin.scope.allowedWorkspaces : []
+  if (allowed.length === 0) return true
+  return allowed.some(rule =>
+    matchesWorkspaceRuleClient(rule, { cwd: session?.cwd || '', project: session?.project || '' }),
+  )
+}
 
 export function createGoalCopilotUi(deps) {
   let pluginConfig = {
     enabled: false,
+    anyEnabled: false,
     pluginUrl: '',
     hasAuthToken: false,
     authTokenPreview: '',
@@ -18,18 +43,29 @@ export function createGoalCopilotUi(deps) {
     detail: null,
     error: '',
     loaded: false,
+    plugins: [],
   }
+  let healthByPluginId = {}
   let panelByKey = {}
   let streamingByKey = {}
   let thinkingCollapsedByKey = {}
-  let inlineInputByKey = {} // { [key]: { optIndex, placeholder, label } }
+  let inlineInputByKey = {} // { [pluginKey]: { optIndex, placeholder, label } }
   let activeAbortByKey = {}
   let lastSessionStatusByKey = {}
   let pendingSyncTimers = {}
   let inFlightRefreshPromise = null
 
-  function makeKey(hostId, agentId) {
+  // Settings subpage UI state
+  let editingPluginId = ''
+  let isAddingNewPlugin = false
+  let justGeneratedToken = null // { pluginId, token }
+
+  function makeSessionKey(hostId, agentId) {
     return `${String(hostId || 'local')}::${String(agentId || '')}`
+  }
+
+  function makePluginKey(pluginId, hostId, agentId) {
+    return `${String(pluginId || 'default')}::${String(hostId || 'local')}::${String(agentId || '')}`
   }
 
   function getAuthHeaders(extra = {}) {
@@ -42,6 +78,25 @@ export function createGoalCopilotUi(deps) {
 
   function esc(s) {
     return typeof deps.esc === 'function' ? deps.esc(s) : String(s ?? '')
+  }
+
+  function escJsArg(s) {
+    return String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  }
+
+  function getEnabledPlugins() {
+    return (Array.isArray(pluginConfig.plugins) ? pluginConfig.plugins : []).filter(p => p && p.enabled && p.pluginUrl)
+  }
+
+  function getMatchingPluginsForSession(session) {
+    const enabled = getEnabledPlugins()
+    if (!session) return []
+    return enabled.filter(p => matchesPluginWorkspaceClient(p, session))
+  }
+
+  function getPluginLabel(plugin) {
+    const h = healthByPluginId[plugin?.id]
+    return String(plugin?.shortLabel || h?.detail?.shortLabel || plugin?.name || h?.detail?.name || '🎯 副驾')
   }
 
   async function refreshConfig({ probeHealth = true, force = false } = {}) {
@@ -58,30 +113,78 @@ export function createGoalCopilotUi(deps) {
         }
         const cfgData = await cfgRes.json().catch(() => ({}))
         const base = cfgData.config || { enabled: false, pluginUrl: '', brainTarget: 'none' }
-        let connected = false
-        let detail = null
-        let error = ''
-        if (probeHealth && base.enabled && base.pluginUrl) {
-          const hRes = await fetch('/api/copilot/health', { headers: getAuthHeaders() }).catch(() => null)
-          const hData = hRes ? await hRes.json().catch(() => ({})) : {}
-          connected = Boolean(hData.connected)
-          detail = hData.detail || null
-          error = hData.error || ''
+        const rawPlugins = Array.isArray(cfgData.plugins)
+          ? cfgData.plugins
+          : Array.isArray(base.plugins)
+            ? base.plugins
+            : base.pluginUrl
+              ? [
+                  {
+                    id: 'default',
+                    enabled: Boolean(base.enabled),
+                    name: '',
+                    shortLabel: '',
+                    pluginUrl: base.pluginUrl || '',
+                    hasAuthToken: Boolean(base.hasAuthToken),
+                    authTokenPreview: base.authTokenPreview || '',
+                    hasInboundToken: false,
+                    inboundTokenPreview: '',
+                    brainTarget: base.brainTarget || 'none',
+                    isLoopback: Boolean(base.isLoopback),
+                    scope: {
+                      allowReverseDispatch: false,
+                      allowedWorkspaces: [],
+                      defaultHostId: '',
+                      defaultAgentId: '',
+                      autoMatchWorkspace: '',
+                    },
+                  },
+                ]
+              : []
+
+        const nextHealth = { ...healthByPluginId }
+        const enabledList = rawPlugins.filter(p => p && p.enabled && p.pluginUrl)
+        const isLegacySingleDefault =
+          !Array.isArray(cfgData.plugins) && !Array.isArray(base.plugins) && enabledList.length === 1 && enabledList[0].id === 'default'
+
+        if (probeHealth && enabledList.length > 0) {
+          await Promise.allSettled(
+            enabledList.map(async p => {
+              const healthUrl = isLegacySingleDefault
+                ? '/api/copilot/health'
+                : `/api/copilot/health?pluginId=${encodeURIComponent(p.id)}`
+              const hRes = await fetch(healthUrl, { headers: getAuthHeaders() }).catch(() => null)
+              const hData = hRes ? await hRes.json().catch(() => ({})) : {}
+              nextHealth[p.id] = {
+                connected: Boolean(hData.connected),
+                detail: hData.detail || null,
+                error: hData.error || '',
+              }
+            }),
+          )
         }
+        healthByPluginId = nextHealth
+
+        const primary = rawPlugins.find(p => p.id === 'default') || rawPlugins[0] || null
+        const primaryHealth = primary ? (healthByPluginId[primary.id] || {}) : {}
+        const anyEnabled = enabledList.length > 0
+
         pluginConfig = {
-          enabled: Boolean(base.enabled),
-          pluginUrl: base.pluginUrl || '',
-          hasAuthToken: Boolean(base.hasAuthToken),
-          authTokenPreview: base.authTokenPreview || '',
-          brainTarget: base.brainTarget || 'none',
-          connected,
-          detail,
-          error,
+          enabled: Boolean(base.enabled || anyEnabled),
+          anyEnabled,
+          pluginUrl: primary?.pluginUrl || base.pluginUrl || '',
+          hasAuthToken: Boolean(primary?.hasAuthToken ?? base.hasAuthToken),
+          authTokenPreview: primary?.authTokenPreview || base.authTokenPreview || '',
+          brainTarget: primary?.brainTarget || base.brainTarget || 'none',
+          connected: Boolean(primaryHealth.connected),
+          detail: primaryHealth.detail || null,
+          error: primaryHealth.error || '',
           loaded: true,
+          plugins: rawPlugins,
         }
         renderForActiveSession()
         deps.onPluginConfigChanged?.(pluginConfig)
-        if (pluginConfig.enabled) {
+        if (anyEnabled) {
           const active = deps.getActiveSession?.()
           if (active) void syncSessionPanel(active)
         }
@@ -102,17 +205,26 @@ export function createGoalCopilotUi(deps) {
   }
 
   function getPluginSummaryText() {
-    if (!pluginConfig.enabled || !pluginConfig.pluginUrl) return '未启用'
-    if (pluginConfig.connected) {
-      return pluginConfig.detail?.name ? `已连接 · ${pluginConfig.detail.name}` : '已连接'
+    const enabled = getEnabledPlugins()
+    if (enabled.length === 0) return '未启用'
+    if (enabled.length === 1) {
+      const p = enabled[0]
+      const h = healthByPluginId[p.id]
+      if (h?.connected) {
+        const label = h.detail?.name || p.name || p.id
+        return label ? `已连接 · ${label}` : '已连接'
+      }
+      return p.name || '未连接'
     }
-    return '未连接'
+    const connectedCount = enabled.filter(p => healthByPluginId[p.id]?.connected).length
+    return `已启用 ${enabled.length} 个（${connectedCount} 已连通）`
   }
 
   function getPluginConfig() {
     return pluginConfig
   }
 
+  // Backward-compatible v1 single-plugin save helper
   async function savePluginConfig({ enabled, pluginUrl, authToken, brainTarget }) {
     const body = { enabled, pluginUrl, brainTarget }
     if (authToken !== undefined) body.authToken = authToken
@@ -137,10 +249,91 @@ export function createGoalCopilotUi(deps) {
     return { ok: true, config: pluginConfig }
   }
 
-  async function testPluginUrl(candidateUrl) {
-    const q = new URLSearchParams({ url: String(candidateUrl || '').trim() })
+  async function savePluginEntry(payload) {
+    const res = await fetch('/api/copilot/plugins', {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data.ok) {
+      deps.showToast?.(`⚠️ ${data.error || '保存插件失败'}`)
+      return { ok: false, error: data.error || '保存插件失败' }
+    }
+    if (data.generatedInboundToken) {
+      justGeneratedToken = {
+        pluginId: data.plugin?.id || payload.id,
+        token: data.generatedInboundToken,
+      }
+    }
+    editingPluginId = ''
+    isAddingNewPlugin = false
+    await refreshConfig({ probeHealth: true, force: true })
+    const savedId = data.plugin?.id || payload.id
+    const h = healthByPluginId[savedId]
+    if (!data.plugin?.enabled) {
+      deps.showToast?.(`已保存插件 ${savedId}（未启用）`)
+    } else if (h?.connected) {
+      deps.showToast?.(`✅ 插件 ${h.detail?.name || savedId} 已连接`)
+    } else {
+      deps.showToast?.(`⚠️ 插件 ${savedId} 已保存，但暂未连通`)
+    }
+    deps.rerenderSettings?.()
+    return { ok: true, data }
+  }
+
+  async function deletePluginEntry(pluginId) {
+    const cleanId = String(pluginId || '').trim()
+    if (!cleanId) return
+    const res = await fetch(`/api/copilot/plugins/${encodeURIComponent(cleanId)}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders(),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data.ok) {
+      deps.showToast?.(`⚠️ ${data.error || '删除失败'}`)
+      return
+    }
+    delete healthByPluginId[cleanId]
+    if (editingPluginId === cleanId) editingPluginId = ''
+    if (justGeneratedToken?.pluginId === cleanId) justGeneratedToken = null
+    await refreshConfig({ probeHealth: false, force: true })
+    deps.showToast?.(`🗑️ 已移除插件 ${cleanId}`)
+    deps.rerenderSettings?.()
+  }
+
+  async function rotatePluginInboundToken(pluginId) {
+    const cleanId = String(pluginId || '').trim()
+    if (!cleanId) return
+    const res = await fetch(`/api/copilot/plugins/${encodeURIComponent(cleanId)}/rotate-token`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data.ok) {
+      deps.showToast?.(`⚠️ ${data.error || '生成反向密钥失败'}`)
+      return
+    }
+    justGeneratedToken = { pluginId: cleanId, token: data.inboundToken }
+    await refreshConfig({ probeHealth: false, force: true })
+    deps.showToast?.('🔑 已生成新反向通道密钥，请立即复制保存')
+    deps.rerenderSettings?.()
+  }
+
+  async function testPluginUrl(candidateUrl, pluginId = '') {
+    const q = new URLSearchParams()
+    if (candidateUrl) q.set('url', String(candidateUrl).trim())
+    if (pluginId) q.set('pluginId', String(pluginId).trim())
     const res = await fetch(`/api/copilot/health?${q.toString()}`, { headers: getAuthHeaders() })
     const data = await res.json().catch(() => ({}))
+    if (pluginId) {
+      healthByPluginId[pluginId] = {
+        connected: Boolean(data.connected),
+        detail: data.detail || null,
+        error: data.error || '',
+      }
+      deps.rerenderSettings?.()
+    }
     if (data.connected) {
       const name = data.detail?.name || '外部插件'
       const ver = data.detail?.version ? ` v${data.detail.version}` : ''
@@ -153,56 +346,67 @@ export function createGoalCopilotUi(deps) {
   }
 
   async function syncSessionPanel(session) {
-    if (!session || !pluginConfig.enabled) return
-    const key = makeKey(session.hostId, session.id)
+    if (!session || getEnabledPlugins().length === 0) return
     try {
       const q = new URLSearchParams({ hostId: session.hostId || 'local', agentId: session.id })
       const res = await fetch(`/api/copilot/panel?${q.toString()}`, { headers: getAuthHeaders() })
       const data = await res.json().catch(() => ({}))
-      if (data.ok && data.panel && !streamingByKey[key]?.active) {
-        panelByKey[key] = data.panel
+      const panels = Array.isArray(data.panels)
+        ? data.panels
+        : data.panel
+          ? [data.panel]
+          : []
+      for (const pnl of panels) {
+        const pid = String(pnl?.pluginId || getEnabledPlugins()[0]?.id || 'default')
+        const pKey = makePluginKey(pid, session.hostId, session.id)
+        if (!streamingByKey[pKey]?.active) {
+          panelByKey[pKey] = { ...pnl, pluginId: pid }
+        }
       }
     } catch { }
     renderForActiveSession()
   }
 
   function handleSessionUpdate(session) {
-    if (!session || !pluginConfig.enabled) return
-    const key = makeKey(session.hostId, session.id)
-    const prevStatus = lastSessionStatusByKey[key] || ''
+    if (!session || getEnabledPlugins().length === 0) return
+    const sKey = makeSessionKey(session.hostId, session.id)
+    const prevStatus = lastSessionStatusByKey[sKey] || ''
     const nextStatus = String(session.status || '')
-    lastSessionStatusByKey[key] = nextStatus
-    if (
-      prevStatus === 'running' &&
-      (nextStatus === 'completed' || nextStatus === 'approval') &&
-      !streamingByKey[key]?.active
-    ) {
-      if (pendingSyncTimers[key]) clearTimeout(pendingSyncTimers[key])
-      // Give Hub background handleTaskCompleted a moment to cache the plugin panel, then pull it
-      pendingSyncTimers[key] = setTimeout(() => {
+    lastSessionStatusByKey[sKey] = nextStatus
+
+    if (prevStatus === 'running' && nextStatus !== 'running' && nextStatus !== 'approval') {
+      if (pendingSyncTimers[sKey]) clearTimeout(pendingSyncTimers[sKey])
+      pendingSyncTimers[sKey] = setTimeout(() => {
+        delete pendingSyncTimers[sKey]
         void syncSessionPanel(session)
-      }, 1500)
+        setTimeout(() => void syncSessionPanel(session), 2200)
+      }, 900)
     }
   }
 
-  async function requestPanel(session, eventName = 'manual_trigger') {
-    if (!session) return
-    const key = makeKey(session.hostId, session.id)
-    if (activeAbortByKey[key]) {
-      try { activeAbortByKey[key].abort() } catch { }
-    }
-    const ac = new AbortController()
-    activeAbortByKey[key] = ac
-    inlineInputByKey[key] = null
+  function resolvePluginIdForSession(session, requestedPluginId = '') {
+    const clean = String(requestedPluginId || '').trim()
+    if (clean) return clean
+    const matching = getMatchingPluginsForSession(session)
+    return matching[0]?.id || getEnabledPlugins()[0]?.id || 'default'
+  }
 
-    streamingByKey[key] = {
-      active: true,
-      statusText: '插件处理中…',
-      thinking: '',
-      error: '',
-      startedAt: Date.now(),
+  async function requestPanel(session, event = 'manual_trigger', requestedPluginId = '') {
+    if (!session) return
+    const enabled = getEnabledPlugins()
+    if (enabled.length === 0) {
+      deps.showToast?.('请先在「设置 → 外部辅助插件」中开启插件')
+      return
     }
-    thinkingCollapsedByKey[key] = false
+    const pluginId = resolvePluginIdForSession(session, requestedPluginId)
+    const pKey = makePluginKey(pluginId, session.hostId, session.id)
+    if (activeAbortByKey[pKey]) {
+      try { activeAbortByKey[pKey].abort() } catch { }
+    }
+    const ctrl = new AbortController()
+    activeAbortByKey[pKey] = ctrl
+    streamingByKey[pKey] = { active: true, statusText: '正在请求外部插件…', thinking: '', error: '' }
+    thinkingCollapsedByKey[pKey] = false
     renderForActiveSession()
 
     try {
@@ -210,43 +414,41 @@ export function createGoalCopilotUi(deps) {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
+          pluginId,
           hostId: session.hostId || 'local',
           agentId: session.id,
-          event: eventName,
+          event,
         }),
-        signal: ac.signal,
+        signal: ctrl.signal,
       })
 
       const ct = String(resp.headers.get('content-type') || '').toLowerCase()
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}))
-        streamingByKey[key] = {
-          ...streamingByKey[key],
-          active: false,
-          error: errData.error || `插件请求失败 (HTTP ${resp.status})`,
-        }
-        renderForActiveSession()
-        return
-      }
-
-      if (ct.includes('application/json') || !resp.body) {
+      if (!resp.ok || ct.includes('application/json')) {
         const data = await resp.json().catch(() => ({}))
-        streamingByKey[key] = { ...streamingByKey[key], active: false, error: data.ok === false ? (data.error || '插件返回异常') : '' }
-        if (data.panel) {
-          panelByKey[key] = data.panel
-          thinkingCollapsedByKey[key] = Boolean(data.panel.thinkingCollapsed)
+        if (!resp.ok || !data.ok) {
+          streamingByKey[pKey] = { active: false, statusText: '', thinking: '', error: data.error || `请求失败 (${resp.status})` }
+        } else {
+          streamingByKey[pKey] = null
+          panelByKey[pKey] = data.panel ? { ...data.panel, pluginId } : null
+          if (!data.panel) {
+            deps.showToast?.('插件本轮无需展示建议')
+          }
         }
         renderForActiveSession()
         return
       }
 
-      // SSE stream consumer: supports `status`, `thinking` (or `delta`), `result`, `error`
-      const reader = resp.body.getReader()
-      const decoder = new TextDecoder()
+      const reader = resp.body?.getReader?.()
+      if (!reader) {
+        streamingByKey[pKey] = { active: false, statusText: '', thinking: '', error: '浏览器不支持流式读取' }
+        renderForActiveSession()
+        return
+      }
+      const decoder = new TextDecoder('utf-8')
       let buf = ''
       let curEvent = ''
       while (true) {
-        const { value, done } = await reader.read()
+        const { done, value } = await reader.read()
         if (done) break
         buf += decoder.decode(value, { stream: true })
         const lines = buf.split('\n')
@@ -258,109 +460,106 @@ export function createGoalCopilotUi(deps) {
           } else if (line.startsWith('data:')) {
             const payloadStr = line.slice(5).trim()
             if (!payloadStr) continue
-            try {
-              const obj = JSON.parse(payloadStr)
-              if (curEvent === 'status' && obj.text) {
-                streamingByKey[key] = { ...streamingByKey[key], statusText: String(obj.text) }
-              } else if (curEvent === 'thinking' || curEvent === 'delta') {
-                const delta = String(obj.delta ?? obj.text ?? '')
-                streamingByKey[key] = {
-                  ...streamingByKey[key],
-                  thinking: (streamingByKey[key]?.thinking || '') + delta,
-                }
-              } else if (curEvent === 'result') {
-                const nextPanel = obj.panel || obj
-                panelByKey[key] = nextPanel
-                if (typeof nextPanel?.thinkingCollapsed === 'boolean') {
-                  thinkingCollapsedByKey[key] = nextPanel.thinkingCollapsed
-                }
-                streamingByKey[key] = { ...streamingByKey[key], active: false, error: '' }
-              } else if (curEvent === 'error') {
-                streamingByKey[key] = {
-                  ...streamingByKey[key],
-                  active: false,
-                  error: String(obj.error || '插件执行失败'),
-                }
+            let data = {}
+            try { data = JSON.parse(payloadStr) } catch { continue }
+            if (curEvent === 'status') {
+              streamingByKey[pKey] = { ...(streamingByKey[pKey] || {}), active: true, statusText: data.text || '分析中…' }
+              renderForActiveSession()
+            } else if (curEvent === 'thinking') {
+              const cur = streamingByKey[pKey] || { active: true, statusText: '思考中…', thinking: '' }
+              streamingByKey[pKey] = { ...cur, active: true, thinking: (cur.thinking || '') + (data.delta || '') }
+              renderForActiveSession()
+            } else if (curEvent === 'result') {
+              const pnl = data.panel ?? null
+              panelByKey[pKey] = pnl ? { ...pnl, pluginId } : null
+              if (pnl?.thinkingCollapsed) {
+                thinkingCollapsedByKey[pKey] = true
+              }
+              streamingByKey[pKey] = null
+              renderForActiveSession()
+            } else if (curEvent === 'error') {
+              streamingByKey[pKey] = {
+                active: false,
+                statusText: '',
+                thinking: streamingByKey[pKey]?.thinking || '',
+                error: data.error || '插件返回错误',
               }
               renderForActiveSession()
-            } catch { }
+            }
           } else if (line === '') {
             curEvent = ''
           }
         }
       }
-      if (streamingByKey[key]?.active) {
-        streamingByKey[key] = { ...streamingByKey[key], active: false }
+      if (streamingByKey[pKey]?.active) {
+        streamingByKey[pKey] = null
         renderForActiveSession()
       }
     } catch (err) {
-      if (err?.name === 'AbortError') return
-      streamingByKey[key] = {
-        ...streamingByKey[key],
-        active: false,
-        error: err?.message || '连接插件失败',
+      if (err?.name !== 'AbortError') {
+        streamingByKey[pKey] = { active: false, statusText: '', thinking: '', error: err?.message || '连接插件失败' }
+        renderForActiveSession()
       }
-      renderForActiveSession()
+    } finally {
+      if (activeAbortByKey[pKey] === ctrl) {
+        delete activeAbortByKey[pKey]
+      }
     }
   }
 
   function getComposerInputEl() {
-    return document.getElementById('globalPromptInput') || document.getElementById('chatInput')
+    return document.getElementById('globalPromptInput') || document.getElementById('chatPromptInput')
   }
 
   function fillComposerInput(text) {
-    const clean = String(text || '').trim()
-    if (!clean) return
     const input = getComposerInputEl()
     if (!input) return
-    input.value = clean
+    input.value = String(text || '')
     try { input.dispatchEvent(new Event('input', { bubbles: true })) } catch { }
     deps.autoGrowComposer?.({ target: input })
     input.focus()
-    deps.showToast?.('已填入输入框，可修改后发送')
+    deps.showToast?.('✏️ 已填入输入框，可直接修改后发送')
   }
 
-  async function executeCallbackOption(session, opt, inputText = '') {
-    const key = makeKey(session.hostId, session.id)
-    inlineInputByKey[key] = null
+  async function executeCallbackOption(session, pluginId, opt, inputText = '') {
+    const pKey = makePluginKey(pluginId, session.hostId, session.id)
+    inlineInputByKey[pKey] = null
     renderForActiveSession()
     try {
       const res = await fetch('/api/copilot/action', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
+          pluginId,
           hostId: session.hostId || 'local',
           agentId: session.id,
-          actionId: opt.actionId || opt.id,
-          payload: opt.payload,
-          inputText,
+          actionId: opt.actionId || opt.id || 'action',
+          payload: opt.payload || undefined,
+          inputText: String(inputText || '').trim(),
         }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.ok) {
-        deps.showToast?.(`⚠️ ${data.error || '插件动作执行失败'}`)
+        deps.showToast?.(`⚠️ ${data.error || '插件执行失败'}`)
         return
       }
+      if (data.toast) deps.showToast?.(data.toast)
+      if (data.fillText) fillComposerInput(data.fillText)
       if ('panel' in data) {
-        panelByKey[key] = data.panel || null
+        panelByKey[pKey] = data.panel ? { ...data.panel, pluginId } : null
+        renderForActiveSession()
       }
-      if (data.fillText) {
-        fillComposerInput(data.fillText)
-      }
-      if (data.toast) {
-        deps.showToast?.(data.toast)
-      }
-      renderForActiveSession()
     } catch (err) {
-      deps.showToast?.(`⚠️ ${err?.message || '请求插件失败'}`)
+      deps.showToast?.(`⚠️ 插件回调失败：${err?.message || '网络异常'}`)
     }
   }
 
-  async function handleOptionClick(optIndex) {
+  async function handleOptionClick(pluginId, optIndex) {
     const session = deps.getActiveSession?.()
     if (!session) return
-    const key = makeKey(session.hostId, session.id)
-    const panel = panelByKey[key]
+    const resolvedPid = resolvePluginIdForSession(session, pluginId)
+    const pKey = makePluginKey(resolvedPid, session.hostId, session.id)
+    const panel = panelByKey[pKey]
     const opt = Array.isArray(panel?.options) ? panel.options[optIndex] : null
     if (!opt) return
 
@@ -388,64 +587,39 @@ export function createGoalCopilotUi(deps) {
     }
     if (opt.kind === 'callback') {
       if (opt.inputPlaceholder) {
-        inlineInputByKey[key] = {
+        inlineInputByKey[pKey] = {
           optIndex,
           placeholder: opt.inputPlaceholder,
           label: opt.label,
         }
         renderForActiveSession()
-        setTimeout(() => document.getElementById('copilotInlineActionInput')?.focus(), 40)
+        setTimeout(() => document.getElementById(`copilotInlineActionInput_${resolvedPid}`)?.focus(), 40)
         return
       }
-      await executeCallbackOption(session, opt, '')
+      await executeCallbackOption(session, resolvedPid, opt, '')
     }
   }
 
-  function renderForActiveSession() {
-    const toggleBtn = document.getElementById('chatCopilotBtn')
-    const cardEl = document.getElementById('copilotReviewCard')
-    if (!toggleBtn && !cardEl) return
-
-    const session = deps.getActiveSession?.()
-    if (!pluginConfig.enabled || !session) {
-      if (toggleBtn) toggleBtn.style.display = 'none'
-      if (cardEl) {
-        cardEl.style.display = 'none'
-        cardEl.innerHTML = ''
-      }
-      return
-    }
-
-    const key = makeKey(session.hostId, session.id)
-    const panel = panelByKey[key] || null
-    const st = streamingByKey[key] || null
-    const inlineInput = inlineInputByKey[key] || null
-
-    if (toggleBtn) {
-      toggleBtn.style.display = 'inline-flex'
-      toggleBtn.textContent = pluginConfig.detail?.shortLabel || '🎯 副驾'
-      toggleBtn.classList.toggle('is-active', Boolean(panel || st?.active))
-    }
-
-    if (!cardEl) return
+  function renderSingleCardHtml(plugin, session) {
+    const pid = plugin.id
+    const pKey = makePluginKey(pid, session.hostId, session.id)
+    const panel = panelByKey[pKey] || null
+    const st = streamingByKey[pKey] || null
+    const inlineInput = inlineInputByKey[pKey] || null
     const shouldShow = Boolean(st?.active || st?.error || panel)
-    if (!shouldShow) {
-      cardEl.style.display = 'none'
-      cardEl.innerHTML = ''
-      return
-    }
+    if (!shouldShow) return ''
 
     const thinkingText = st?.active ? (st.thinking || '') : (panel?.thinking || st?.thinking || '')
-    const collapsed = Boolean(thinkingCollapsedByKey[key])
+    const collapsed = Boolean(thinkingCollapsedByKey[pKey])
     const toneClass = panel?.tone || (st?.error ? 'danger' : st?.active ? 'info' : 'neutral')
-    const titleText = panel?.title || pluginConfig.detail?.name || '🎯 外部插件'
+    const titleText = panel?.title || plugin.name || healthByPluginId[pid]?.detail?.name || '🎯 外部插件'
     const badgeText = st?.active ? (st.statusText || '处理中…') : (panel?.badge || '')
     const options = Array.isArray(panel?.options) ? panel.options : []
     const tags = Array.isArray(panel?.tags) ? panel.tags : []
+    const safePidArg = escJsArg(pid)
 
-    cardEl.style.display = 'block'
-    cardEl.innerHTML = `
-      <div class="copilot-card-inner tone-${esc(toneClass)}">
+    return `
+      <div class="copilot-card-inner tone-${esc(toneClass)}" data-plugin-id="${esc(pid)}" style="margin-bottom:6px;">
         <div class="copilot-card-head">
           <div class="copilot-card-head-left">
             <span class="copilot-mode-tag">${esc(titleText)}</span>
@@ -453,9 +627,9 @@ export function createGoalCopilotUi(deps) {
             ${panel?.subtitle ? `<span class="copilot-latency">${esc(panel.subtitle)}</span>` : ''}
           </div>
           <div class="copilot-card-head-right">
-            ${thinkingText ? `<button type="button" class="copilot-link-btn" onclick="copilotToggleThinking()">${collapsed ? '展开详情 ⌄' : '收起详情 ⌃'}</button>` : ''}
-            <button type="button" class="copilot-btn ghost" title="重新请求插件" onclick="copilotRefreshPanel()">↻</button>
-            <button type="button" class="copilot-btn ghost" title="收起" onclick="copilotDismissCard()">✕</button>
+            ${thinkingText ? `<button type="button" class="copilot-link-btn" onclick="copilotToggleThinking('${safePidArg}')">${collapsed ? '展开详情 ⌄' : '收起详情 ⌃'}</button>` : ''}
+            <button type="button" class="copilot-btn ghost" title="重新请求插件" onclick="copilotRefreshPanel('${safePidArg}')">↻</button>
+            <button type="button" class="copilot-btn ghost" title="收起" onclick="copilotDismissCard('${safePidArg}')">✕</button>
           </div>
         </div>
         ${st?.error ? `<div class="copilot-error-box">${esc(st.error)}</div>` : ''}
@@ -476,7 +650,7 @@ export function createGoalCopilotUi(deps) {
               <button
                 type="button"
                 class="copilot-btn ${esc(opt.style || 'default')}"
-                onclick="copilotTriggerOption(${idx})"
+                onclick="copilotTriggerOption('${safePidArg}', ${idx})"
                 title="${esc(opt.kind === 'fill' ? '一键填入输入框' : opt.kind === 'copy' ? '复制到剪贴板' : opt.label)}"
               >${esc(opt.label)}</button>
             `).join('')}
@@ -485,15 +659,15 @@ export function createGoalCopilotUi(deps) {
         ${inlineInput ? `
           <div class="copilot-feedback-box">
             <input
-              id="copilotInlineActionInput"
+              id="copilotInlineActionInput_${esc(pid)}"
               type="text"
               class="copilot-goal-input"
               placeholder="${esc(inlineInput.placeholder)}"
-              onkeydown="if(event.key==='Enter'){event.preventDefault();copilotSubmitInlineAction();}"
+              onkeydown="if(event.key==='Enter'){event.preventDefault();copilotSubmitInlineAction('${safePidArg}');}"
             />
             <div class="copilot-card-actions">
-              <button type="button" class="copilot-btn primary" onclick="copilotSubmitInlineAction()">发送给插件</button>
-              <button type="button" class="copilot-btn ghost" onclick="copilotCancelInlineAction()">取消</button>
+              <button type="button" class="copilot-btn primary" onclick="copilotSubmitInlineAction('${safePidArg}')">提交</button>
+              <button type="button" class="copilot-btn ghost" onclick="copilotCancelInlineAction('${safePidArg}')">取消</button>
             </div>
           </div>
         ` : ''}
@@ -501,112 +675,391 @@ export function createGoalCopilotUi(deps) {
     `
   }
 
-  function renderSettingsSubpageHtml() {
-    const enabled = pluginConfig.enabled
-    const url = esc(pluginConfig.pluginUrl || 'http://127.0.0.1:8789')
-    const connected = pluginConfig.connected
-    const detail = pluginConfig.detail
-    const brainCreds = (
-      typeof window !== 'undefined' && Array.isArray(window.__dshVoiceConfig?.credentials)
-        ? window.__dshVoiceConfig.credentials
-        : []
-    ).filter(c => c && (c.provider === 'gemini' || c.provider === 'openai_compat') && c.enabled !== false)
-    const curBrain = pluginConfig.brainTarget || 'none'
+  function renderForActiveSession() {
+    const toggleBtn = document.getElementById('chatCopilotBtn')
+    const extraBtnsEl = document.getElementById('chatCopilotExtraBtns')
+    const cardEl = document.getElementById('copilotReviewCard')
+    if (!toggleBtn && !cardEl) return
+
+    const session = deps.getActiveSession?.()
+    const matching = getMatchingPluginsForSession(session)
+    if (!session || matching.length === 0) {
+      if (toggleBtn) toggleBtn.style.display = 'none'
+      if (extraBtnsEl) {
+        extraBtnsEl.style.display = 'none'
+        extraBtnsEl.innerHTML = ''
+      }
+      if (cardEl) {
+        cardEl.style.display = 'none'
+        cardEl.innerHTML = ''
+      }
+      return
+    }
+
+    const first = matching[0]
+    if (toggleBtn) {
+      const firstKey = makePluginKey(first.id, session.hostId, session.id)
+      toggleBtn.style.display = 'inline-flex'
+      toggleBtn.dataset.pluginId = first.id
+      toggleBtn.textContent = getPluginLabel(first)
+      toggleBtn.classList.toggle('is-active', Boolean(panelByKey[firstKey] || streamingByKey[firstKey]?.active))
+    }
+
+    if (extraBtnsEl) {
+      const extras = matching.slice(1)
+      if (extras.length === 0) {
+        extraBtnsEl.style.display = 'none'
+        extraBtnsEl.innerHTML = ''
+      } else {
+        extraBtnsEl.style.display = 'inline-flex'
+        extraBtnsEl.innerHTML = extras
+          .map(p => {
+            const k = makePluginKey(p.id, session.hostId, session.id)
+            const active = Boolean(panelByKey[k] || streamingByKey[k]?.active)
+            return `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${active ? ' is-active' : ''}" title="${esc(p.name || p.id)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(p.id)}')">${esc(getPluginLabel(p))}</button>`
+          })
+          .join('')
+      }
+    }
+
+    if (!cardEl) return
+    const cardsHtml = matching.map(p => renderSingleCardHtml(p, session)).filter(Boolean).join('')
+    if (!cardsHtml) {
+      cardEl.style.display = 'none'
+      cardEl.innerHTML = ''
+      return
+    }
+    cardEl.style.display = 'block'
+    cardEl.innerHTML = cardsHtml
+  }
+
+  function renderPluginEditorCardHtml(plugin, brainCreds, isNew) {
+    const p = plugin || {
+      id: '',
+      enabled: true,
+      name: '',
+      shortLabel: '',
+      pluginUrl: '',
+      hasAuthToken: false,
+      authTokenPreview: '',
+      hasInboundToken: false,
+      inboundTokenPreview: '',
+      brainTarget: 'none',
+      scope: {
+        allowReverseDispatch: false,
+        allowedWorkspaces: [],
+        defaultHostId: '',
+        defaultAgentId: '',
+        autoMatchWorkspace: '',
+      },
+    }
+    const curBrain = p.brainTarget || 'none'
+    const wsText = Array.isArray(p.scope?.allowedWorkspaces) ? p.scope.allowedWorkspaces.join(', ') : ''
+    const allowReverse = Boolean(p.scope?.allowReverseDispatch)
 
     return `
-      <div class="ios-card">
+      <div class="ios-card" style="margin-top:10px;">
         <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div class="settings-item-title">${isNew ? '➕ 新增外部插件' : `✏️ 编辑插件 · ${esc(p.id)}`}</div>
+            <button type="button" class="pill-action-btn" onclick="copilotCancelEditPlugin()">取消</button>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;">
             <div>
-              <div class="settings-item-title">启用外部辅助插件</div>
-              <div class="settings-item-desc">关闭时对话界面零痕迹；开启后在 AI 回复下方显示插件返回的展示栏与快捷选项</div>
+              <div class="settings-item-title" style="font-size:13px;">启用该插件</div>
+              <div class="settings-item-desc">关闭后零请求、零界面占位</div>
             </div>
-            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap;flex-shrink:0;margin-left:10px;">
-              <input type="checkbox" id="copilotEnableCheckbox" ${enabled ? 'checked' : ''} style="width:18px;height:18px;flex-shrink:0;" />
-              <span>${enabled ? '已开启' : '已关闭'}</span>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap;">
+              <input type="checkbox" id="copilotEditEnabled" ${p.enabled ? 'checked' : ''} style="width:18px;height:18px;" />
+              <span>${p.enabled ? '已开启' : '已关闭'}</span>
             </label>
           </div>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            <label style="font-size:12px;color:var(--muted);">插件服务地址（需你的 Hub 服务端可直接访问，如本机 127.0.0.1:8789 或 HTTPS 域名）</label>
-            <input id="copilotPluginUrlInput" type="text" class="copilot-goal-input" value="${url}" placeholder="http://127.0.0.1:8789" />
-          </div>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            <label style="font-size:12px;color:var(--muted);">访问密钥（可选 · ${pluginConfig.hasAuthToken ? `已保存 ${esc(pluginConfig.authTokenPreview)}，留空保持不变` : '远程 HTTPS 服务建议填写 Bearer Token'}）</label>
-            <input id="copilotPluginTokenInput" type="password" class="copilot-goal-input" value="" placeholder="${pluginConfig.hasAuthToken ? '留空保持已保存密钥' : '可选，未设置认证可留空'}" />
-          </div>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            <label style="font-size:12px;color:var(--muted);">可选：复用全局模型池（仅 127.0.0.1 本机回环时透传，与「边走边听」互不影响）</label>
-            <select id="copilotBrainTargetSelect" class="copilot-goal-input">
-              <option value="none"${curBrain === 'none' ? ' selected' : ''}>由插件自行管理（不透传密钥）</option>
-              ${brainCreds.map(c => `<option value="cred:${esc(c.id)}"${curBrain === `cred:${c.id}` ? ' selected' : ''}>${esc(c.label)}${c.defaultModel ? ` (${esc(c.defaultModel)})` : ''}</option>`).join('')}
-            </select>
-          </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="pill-action-btn primary" onclick="copilotSaveSettingsFromSubpage()">保存并连接</button>
-            <button type="button" class="pill-action-btn" onclick="copilotTestSettingsFromSubpage()">测试连通性</button>
-          </div>
-        </div>
-        <div class="settings-item">
-          <div>
-            <div class="settings-item-title">当前插件状态</div>
-            <div class="settings-item-desc">
-              ${connected
-                ? `🟢 已连接 · ${esc(detail?.name || '外部插件')}${detail?.version ? ` v${esc(detail.version)}` : ''}${detail?.statusText ? ` · ${esc(detail.statusText)}` : ''}`
-                : `⚪ ${esc(pluginConfig.error || '未连接（按协议启动你的独立插件服务后点「保存并连接」）')}`}
+            <div style="flex:1;min-width:130px;display:flex;flex-direction:column;gap:4px;">
+              <label style="font-size:12px;color:var(--muted);">插件 ID（小写字母/数字/连字符）</label>
+              <input id="copilotEditId" type="text" class="copilot-goal-input" value="${esc(p.id)}" placeholder="例如 default 或 my-plugin" ${isNew ? '' : 'readonly style="opacity:0.7;"'} />
             </div>
+            <div style="flex:1;min-width:130px;display:flex;flex-direction:column;gap:4px;">
+              <label style="font-size:12px;color:var(--muted);">显示名称（可选）</label>
+              <input id="copilotEditName" type="text" class="copilot-goal-input" value="${esc(p.name)}" placeholder="例如 复核助手" />
+            </div>
+            <div style="flex:0 0 120px;display:flex;flex-direction:column;gap:4px;">
+              <label style="font-size:12px;color:var(--muted);">按钮短标签</label>
+              <input id="copilotEditShortLabel" type="text" class="copilot-goal-input" value="${esc(p.shortLabel)}" placeholder="🎯 副驾" />
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">插件服务地址（由 Hub 服务端访问，如 http://127.0.0.1:8789 或 https://...）</label>
+            <input id="copilotEditUrl" type="text" class="copilot-goal-input" value="${esc(p.pluginUrl)}" placeholder="http://127.0.0.1:8789" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">出向访问密钥（PocketAgents 调插件时携带 · ${p.hasAuthToken ? `已保存 ${esc(p.authTokenPreview)}，留空保持不变` : '远程 HTTPS 服务建议填写'}）</label>
+            <input id="copilotEditAuthToken" type="password" class="copilot-goal-input" value="" placeholder="${p.hasAuthToken ? '留空保持已保存密钥' : '可选 Bearer Token'}" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">工作区白名单（逗号分隔，留空表示全部项目；填项目名可将该插件隔离到指定工作区）</label>
+            <input id="copilotEditWorkspaces" type="text" class="copilot-goal-input" value="${esc(wsText)}" placeholder="留空表示全部工作区，或填项目名（逗号分隔）" />
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:rgba(99,102,241,0.06);">
+            <div style="padding-right:10px;">
+              <div class="settings-item-title" style="font-size:13px;">允许外部插件反向投递消息（v1.1）</div>
+              <div class="settings-item-desc">仅允许发普通消息（prompt / steer），严禁审批、文件读写或修改设置，且受工作区白名单限制</div>
+            </div>
+            <input type="checkbox" id="copilotEditAllowReverse" ${allowReverse ? 'checked' : ''} style="width:18px;height:18px;flex-shrink:0;" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">反向通道专属密钥（外部插件调 PocketAgents 时携带 · ${p.hasInboundToken ? `已配置 ${esc(p.inboundTokenPreview)}` : '开启反向通道保存时自动生成'}）</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <input id="copilotEditInboundToken" type="password" class="copilot-goal-input" style="flex:1;min-width:160px;" value="" placeholder="${p.hasInboundToken ? '留空保持不变，或输入 ≥12 位自定义密钥' : '留空将自动生成安全随机密钥'}" />
+              ${!isNew ? `<button type="button" class="pill-action-btn" onclick="copilotRotatePluginToken('${escJsArg(p.id)}')">🔄 重新生成密钥</button>` : ''}
+            </div>
+          </div>
+          <details style="font-size:12px;color:var(--muted);">
+            <summary style="cursor:pointer;user-select:none;">高级选项（默认绑定会话 / 复用本机模型池）</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input id="copilotEditDefaultHost" type="text" class="copilot-goal-input" style="flex:1;min-width:120px;" value="${esc(p.scope?.defaultHostId || '')}" placeholder="默认主机 ID（可选）" />
+                <input id="copilotEditDefaultAgent" type="text" class="copilot-goal-input" style="flex:1;min-width:120px;" value="${esc(p.scope?.defaultAgentId || '')}" placeholder="默认会话 ID（可选）" />
+              </div>
+              <input id="copilotEditAutoWorkspace" type="text" class="copilot-goal-input" value="${esc(p.scope?.autoMatchWorkspace || '')}" placeholder="自动兜底匹配工作区关键词（可选）" />
+              <select id="copilotEditBrainTarget" class="copilot-goal-input">
+                <option value="none"${curBrain === 'none' ? ' selected' : ''}>模型由插件自行管理（推荐 · 不透传密钥）</option>
+                ${brainCreds.map(c => `<option value="cred:${esc(c.id)}"${curBrain === `cred:${c.id}` ? ' selected' : ''}>仅本机透传：${esc(c.label)}${c.defaultModel ? ` (${esc(c.defaultModel)})` : ''}</option>`).join('')}
+              </select>
+            </div>
+          </details>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="pill-action-btn primary" onclick="copilotSubmitPluginEditor(${isNew ? 'true' : 'false'})">保存并连接</button>
+            <button type="button" class="pill-action-btn" onclick="copilotTestEditorUrl('${escJsArg(p.id)}')">测试连通性</button>
           </div>
         </div>
       </div>
     `
   }
 
+  function renderSettingsSubpageHtml() {
+    const voiceCfg = typeof window !== 'undefined' ? window.__dshVoiceConfig : null
+    const brainCreds = Array.isArray(voiceCfg?.credentials)
+      ? voiceCfg.credentials.filter(c => c && (c.provider === 'gemini' || c.provider === 'openai_compat'))
+      : []
+    const plugins = Array.isArray(pluginConfig.plugins) ? pluginConfig.plugins : []
+    const editingTarget = editingPluginId ? plugins.find(p => p.id === editingPluginId) || null : null
+    const showEditor = isAddingNewPlugin || Boolean(editingTarget)
+
+    const tokenBannerHtml = justGeneratedToken
+      ? `
+        <div class="ios-card" style="border:1px solid rgba(16,185,129,0.45);background:rgba(16,185,129,0.08);margin-bottom:10px;">
+          <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <div class="settings-item-title" style="color:#10b981;">🔑 插件「${esc(justGeneratedToken.pluginId)}」反向通道专属密钥（仅展示这一次）</div>
+              <button type="button" class="pill-action-btn" onclick="copilotDismissGeneratedToken()">知道了</button>
+            </div>
+            <div style="font-size:12px;color:var(--muted);">请复制并配置到外部插件服务端的环境变量中（请勿泄露给前端或公开仓库）：</div>
+            <code style="display:block;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,0.22);font-size:12px;word-break:break-all;user-select:all;">${esc(justGeneratedToken.token)}</code>
+            <div>
+              <button type="button" class="pill-action-btn primary" onclick="copilotCopyGeneratedToken()">📋 一键复制密钥</button>
+            </div>
+          </div>
+        </div>
+      `
+      : ''
+
+    const listCardsHtml = plugins.length === 0
+      ? `
+        <div class="ios-card">
+          <div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:8px;">
+            <div class="settings-item-title">尚未添加外部辅助插件</div>
+            <div class="settings-item-desc">支持按协议接入 1 个或多个外部辅助服务：AI 回复下方展示建议与快捷按钮，并可按需开启受限反向投递（仅允许发消息，严禁审批）。</div>
+          </div>
+        </div>
+      `
+      : plugins
+          .map(p => {
+            const h = healthByPluginId[p.id] || {}
+            const statusText = !p.enabled
+              ? '⚪ 已关闭'
+              : h.connected
+                ? `🟢 已连接 · ${esc(h.detail?.name || p.name || p.id)}${h.detail?.statusText ? ` · ${esc(h.detail.statusText)}` : ''}`
+                : `🟡 已启用 · ${esc(h.error || '未测通')}`
+            const wsSummary = Array.isArray(p.scope?.allowedWorkspaces) && p.scope.allowedWorkspaces.length > 0
+              ? `工作区：${p.scope.allowedWorkspaces.join(', ')}`
+              : '工作区：全部'
+            const dirBadge = p.scope?.allowReverseDispatch ? '双向（仅限发消息）' : '仅展示栏'
+            const safePid = escJsArg(p.id)
+            return `
+              <div class="ios-card" style="margin-bottom:8px;">
+                <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                    <div style="min-width:0;">
+                      <div class="settings-item-title">${esc(p.name || p.id)} <span style="font-size:11px;opacity:0.65;font-weight:500;">(${esc(p.id)})</span></div>
+                      <div class="settings-item-desc" style="word-break:break-all;">${esc(p.pluginUrl || '未填地址')}</div>
+                      <div class="settings-item-desc" style="margin-top:2px;">${statusText} · ${esc(wsSummary)} · ${esc(dirBadge)}</div>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="pill-action-btn primary" onclick="copilotStartEditPlugin('${safePid}')">编辑</button>
+                    <button type="button" class="pill-action-btn" onclick="copilotTestExistingPlugin('${safePid}')">测连通</button>
+                    <button type="button" class="pill-action-btn" onclick="copilotTogglePluginEnabled('${safePid}')">${p.enabled ? '停用' : '启用'}</button>
+                    <button type="button" class="pill-action-btn" style="color:#f87171;" onclick="copilotDeletePluginConfirm('${safePid}')">删除</button>
+                  </div>
+                </div>
+              </div>
+            `
+          })
+          .join('')
+
+    return `
+      ${tokenBannerHtml}
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-size:13px;color:var(--muted);">外部插件槽位（协议 v1.1 · 支持多插件隔离）</div>
+        <button type="button" class="pill-action-btn primary" onclick="copilotStartAddPlugin()">➕ 新增插件</button>
+      </div>
+      ${listCardsHtml}
+      ${showEditor ? renderPluginEditorCardHtml(editingTarget, brainCreds, isAddingNewPlugin) : ''}
+    `
+  }
+
   if (typeof window !== 'undefined') {
-    window.copilotOpenOrReview = () => {
+    window.copilotOpenOrReview = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      void requestPanel(s, 'manual_trigger')
+      void requestPanel(s, 'manual_trigger', pluginId)
     }
-    window.copilotRefreshPanel = () => {
+    window.copilotRefreshPanel = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      void requestPanel(s, 'manual_trigger')
+      void requestPanel(s, 'manual_trigger', pluginId)
     }
-    window.copilotToggleThinking = () => {
+    window.copilotToggleThinking = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      const key = makeKey(s.hostId, s.id)
-      thinkingCollapsedByKey[key] = !thinkingCollapsedByKey[key]
+      const pid = resolvePluginIdForSession(s, pluginId)
+      const pKey = makePluginKey(pid, s.hostId, s.id)
+      thinkingCollapsedByKey[pKey] = !thinkingCollapsedByKey[pKey]
       renderForActiveSession()
     }
-    window.copilotDismissCard = () => {
+    window.copilotDismissCard = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      const key = makeKey(s.hostId, s.id)
-      panelByKey[key] = null
-      streamingByKey[key] = null
-      inlineInputByKey[key] = null
+      const pid = resolvePluginIdForSession(s, pluginId)
+      const pKey = makePluginKey(pid, s.hostId, s.id)
+      panelByKey[pKey] = null
+      streamingByKey[pKey] = null
+      inlineInputByKey[pKey] = null
       renderForActiveSession()
     }
-    window.copilotTriggerOption = idx => {
-      void handleOptionClick(Number(idx))
+    window.copilotTriggerOption = (arg1, arg2) => {
+      // Supports both v1.1 `(pluginId, optIndex)` and legacy v1 `(optIndex)`
+      if (arg2 === undefined) {
+        void handleOptionClick('', Number(arg1))
+      } else {
+        void handleOptionClick(String(arg1 || ''), Number(arg2))
+      }
     }
-    window.copilotSubmitInlineAction = () => {
+    window.copilotSubmitInlineAction = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      const key = makeKey(s.hostId, s.id)
-      const pending = inlineInputByKey[key]
-      const panel = panelByKey[key]
+      const pid = resolvePluginIdForSession(s, pluginId)
+      const pKey = makePluginKey(pid, s.hostId, s.id)
+      const pending = inlineInputByKey[pKey]
+      const panel = panelByKey[pKey]
       const opt = pending && Array.isArray(panel?.options) ? panel.options[pending.optIndex] : null
       if (!opt) return
-      const inputVal = document.getElementById('copilotInlineActionInput')?.value || ''
-      void executeCallbackOption(s, opt, inputVal)
+      const inputEl =
+        document.getElementById(`copilotInlineActionInput_${pid}`) ||
+        document.getElementById('copilotInlineActionInput')
+      const inputVal = inputEl?.value || ''
+      void executeCallbackOption(s, pid, opt, inputVal)
     }
-    window.copilotCancelInlineAction = () => {
+    window.copilotCancelInlineAction = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      inlineInputByKey[makeKey(s.hostId, s.id)] = null
+      const pid = resolvePluginIdForSession(s, pluginId)
+      inlineInputByKey[makePluginKey(pid, s.hostId, s.id)] = null
       renderForActiveSession()
     }
+    window.copilotStartAddPlugin = () => {
+      editingPluginId = ''
+      isAddingNewPlugin = true
+      deps.rerenderSettings?.()
+    }
+    window.copilotStartEditPlugin = pluginId => {
+      isAddingNewPlugin = false
+      editingPluginId = String(pluginId || '').trim()
+      deps.rerenderSettings?.()
+    }
+    window.copilotCancelEditPlugin = () => {
+      isAddingNewPlugin = false
+      editingPluginId = ''
+      deps.rerenderSettings?.()
+    }
+    window.copilotSubmitPluginEditor = () => {
+      const id = String(document.getElementById('copilotEditId')?.value || '').trim().toLowerCase()
+      const enabled = Boolean(document.getElementById('copilotEditEnabled')?.checked)
+      const name = String(document.getElementById('copilotEditName')?.value || '').trim()
+      const shortLabel = String(document.getElementById('copilotEditShortLabel')?.value || '').trim()
+      const pluginUrl = String(document.getElementById('copilotEditUrl')?.value || '').trim()
+      const rawAuthToken = String(document.getElementById('copilotEditAuthToken')?.value || '').trim()
+      const rawInboundToken = String(document.getElementById('copilotEditInboundToken')?.value || '').trim()
+      const wsRaw = String(document.getElementById('copilotEditWorkspaces')?.value || '')
+      const allowedWorkspaces = wsRaw.split(/[,;\n]/).map(s => s.trim()).filter(Boolean)
+      const allowReverseDispatch = Boolean(document.getElementById('copilotEditAllowReverse')?.checked)
+      const defaultHostId = String(document.getElementById('copilotEditDefaultHost')?.value || '').trim()
+      const defaultAgentId = String(document.getElementById('copilotEditDefaultAgent')?.value || '').trim()
+      const autoMatchWorkspace = String(document.getElementById('copilotEditAutoWorkspace')?.value || '').trim()
+      const brainTarget = String(document.getElementById('copilotEditBrainTarget')?.value || 'none')
+      void savePluginEntry({
+        id,
+        enabled,
+        name,
+        shortLabel,
+        pluginUrl,
+        ...(rawAuthToken ? { authToken: rawAuthToken } : {}),
+        ...(rawInboundToken ? { inboundToken: rawInboundToken } : {}),
+        brainTarget,
+        scope: {
+          allowReverseDispatch,
+          allowedWorkspaces,
+          defaultHostId,
+          defaultAgentId,
+          autoMatchWorkspace: autoMatchWorkspace || allowedWorkspaces[0] || '',
+        },
+      })
+    }
+    window.copilotTestEditorUrl = (pluginId = '') => {
+      const url = String(document.getElementById('copilotEditUrl')?.value || '').trim()
+      void testPluginUrl(url, pluginId)
+    }
+    window.copilotTestExistingPlugin = pluginId => {
+      void testPluginUrl('', pluginId)
+    }
+    window.copilotTogglePluginEnabled = pluginId => {
+      const target = (pluginConfig.plugins || []).find(p => p.id === pluginId)
+      if (!target) return
+      void savePluginEntry({ id: target.id, enabled: !target.enabled })
+    }
+    window.copilotDeletePluginConfirm = pluginId => {
+      if (typeof confirm === 'function' && !confirm(`确定删除外部插件「${pluginId}」吗？`)) return
+      void deletePluginEntry(pluginId)
+    }
+    window.copilotRotatePluginToken = pluginId => {
+      if (typeof confirm === 'function' && !confirm(`重新生成后，插件「${pluginId}」的旧反向密钥将立即失效，确定继续？`)) return
+      void rotatePluginInboundToken(pluginId)
+    }
+    window.copilotCopyGeneratedToken = () => {
+      if (!justGeneratedToken?.token) return
+      if (typeof deps.copyText === 'function') {
+        deps.copyText(justGeneratedToken.token, null, '已复制反向通道密钥')
+      } else if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(justGeneratedToken.token).catch(() => { })
+        deps.showToast?.('已复制反向通道密钥')
+      }
+    }
+    window.copilotDismissGeneratedToken = () => {
+      justGeneratedToken = null
+      deps.rerenderSettings?.()
+    }
+    // Keep legacy v1 window hooks functional
     window.copilotSaveSettingsFromSubpage = () => {
       const enabled = Boolean(document.getElementById('copilotEnableCheckbox')?.checked)
       const pluginUrl = document.getElementById('copilotPluginUrlInput')?.value || ''
@@ -631,6 +1084,10 @@ export function createGoalCopilotUi(deps) {
     refreshConfig,
     getPluginConfig,
     getPluginSummaryText,
+    savePluginConfig,
+    savePluginEntry,
+    deletePluginEntry,
+    rotatePluginInboundToken,
     syncSessionPanel,
     syncSessionGoal: syncSessionPanel,
     handleSessionUpdate,

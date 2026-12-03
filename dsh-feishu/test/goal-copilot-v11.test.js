@@ -1,0 +1,663 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { GoalCopilotBridge } from '../../hub/goal-copilot-bridge.js'
+import { HubCore } from '../../hub/hub-core.js'
+import { createHubServer } from '../../hub/server.js'
+import { createGoalCopilotUi } from '../../hub/web/src/copilot/goal-copilot-ui.js'
+
+test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse dispatch, security boundaries & triggerMeta', async t => {
+  const workDir = mkdtempSync(join(tmpdir(), 'pa-plugin-v11-test-'))
+  t.after(() => {
+    try { rmSync(workDir, { recursive: true, force: true }) } catch { }
+  })
+
+  await t.test('auto-migrates legacy v1 single-plugin config file into plugins[0] ("default") with full backward compatibility', async () => {
+    const cfgPath = join(workDir, 'legacy-v1.json')
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        enabled: true,
+        pluginUrl: 'http://127.0.0.1:8789',
+        authToken: 'legacy-secret-1234',
+        brainTarget: 'none',
+      }),
+      'utf8',
+    )
+
+    const bridge = new GoalCopilotBridge({
+      hub: { hosts: new Map() },
+      configFile: cfgPath,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, name: 'Legacy Bot', shortLabel: '🎯 副驾' }),
+      }),
+    })
+
+    const cfg = bridge.getConfig()
+    assert.equal(cfg.enabled, true)
+    assert.equal(cfg.pluginUrl, 'http://127.0.0.1:8789')
+    assert.equal(cfg.hasAuthToken, true)
+    assert.equal(cfg.plugins.length, 1)
+    assert.equal(cfg.plugins[0].id, 'default')
+    assert.equal(cfg.plugins[0].scope.allowReverseDispatch, false)
+    assert.deepEqual(cfg.plugins[0].scope.allowedWorkspaces, [])
+
+    const health = await bridge.checkHealth()
+    assert.equal(health.connected, true)
+    assert.equal(health.detail.name, 'Legacy Bot')
+  })
+
+  await t.test('isolates multiple plugins by workspace, supports both /api/panel and /api/plugin/panel paths, and passes triggerMeta through task_completed -> panel -> action', async () => {
+    const calledUrls = []
+    const calledBodies = []
+    const mockFetch = async (url, init) => {
+      calledUrls.push(url)
+      const parsedBody = init?.body ? JSON.parse(init.body) : null
+      calledBodies.push({ url, auth: init?.headers?.Authorization || '', body: parsedBody })
+      if (url === 'http://127.0.0.1:8789/api/panel') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            panel: { title: 'Default Bot', body: 'Generic tip', options: [{ label: 'Fill', kind: 'fill', text: 'ok' }] },
+          }),
+        }
+      }
+      if (url === 'https://studio.example.com/api/plugin/panel') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            panel: {
+              title: 'Studio Reviewer',
+              badge: '2 Options',
+              tone: 'info',
+              body: `Feedback ${parsedBody?.triggerMeta?.feedbackId || 'none'}`,
+              options: [
+                { id: 'opt_a', label: 'Apply A', kind: 'callback', style: 'primary', actionId: 'apply_option', payload: { variant: 'A' } },
+              ],
+            },
+          }),
+        }
+      }
+      if (url === 'https://studio.example.com/api/plugin/action') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            toast: `Applied for ${parsedBody?.triggerMeta?.feedbackId}`,
+            panel: null,
+          }),
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false, error: 'Not Found' }) }
+    }
+
+    let nowMs = 1_796_320_000_000
+    const hub = new HubCore({ now: () => nowMs })
+    hub.handleHeartbeat({
+      hostId: 'mac-pro',
+      hostName: 'MacBook Pro',
+      bridgeState: {
+        tasks: [
+          {
+            id: 'agy-ide:29e1775c-a744-4e20-8b9a-a3efbeb1c141',
+            title: 'Studio Session',
+            project: 'workspace-alpha',
+            cwd: '/Users/dev/workspace-alpha',
+            status: 'idle',
+            pinned: true,
+            updatedAt: nowMs - 1000,
+            lastOutput: 'Drafted Option A and Option B.',
+            transcript: [{ role: 'assistant', text: 'Drafted Option A and Option B.' }],
+          },
+          {
+            id: 'agy-ide:other-session-1',
+            title: 'Other Repo',
+            project: 'workspace-beta',
+            cwd: '/Users/dev/workspace-beta',
+            status: 'idle',
+            updatedAt: nowMs - 500,
+            lastOutput: 'Done beta.',
+            transcript: [{ role: 'assistant', text: 'Done beta.' }],
+          },
+        ],
+        approvals: [],
+        workspaces: ['/Users/dev/workspace-alpha', '/Users/dev/workspace-beta'],
+      },
+    })
+
+    const bridge = new GoalCopilotBridge({
+      hub,
+      configFile: join(workDir, 'multi.json'),
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+    })
+
+    const p1 = bridge.upsertPlugin({
+      id: 'default',
+      enabled: true,
+      name: 'Default Bot',
+      shortLabel: '🎯 副驾',
+      pluginUrl: 'http://127.0.0.1:8789',
+      authToken: 'tok-default-out',
+      scope: { allowReverseDispatch: false, allowedWorkspaces: [] },
+    })
+    assert.equal(p1.ok, true)
+
+    const p2 = bridge.upsertPlugin({
+      id: 'studio-bot',
+      enabled: true,
+      name: 'Studio Reviewer',
+      shortLabel: '🎬 审稿',
+      pluginUrl: 'https://studio.example.com/api/plugin',
+      authToken: 'tok-studio-out',
+      scope: {
+        allowReverseDispatch: true,
+        allowedWorkspaces: ['workspace-alpha'],
+        autoMatchWorkspace: 'workspace-alpha',
+      },
+    })
+    assert.equal(p2.ok, true)
+    assert.match(p2.generatedInboundToken, /^pa_plg_studiobot_/, 'enabling reverse dispatch must auto-mint secure inboundToken')
+
+    // 1. task_completed on workspace-beta -> ONLY `default` is called; `studio-bot` is completely silent!
+    await bridge.handleTaskCompleted({
+      hostId: 'mac-pro',
+      hostName: 'MacBook Pro',
+      task: { id: 'agy-ide:other-session-1', title: 'Other Repo', project: 'workspace-beta', cwd: '/Users/dev/workspace-beta' },
+    })
+    assert.deepEqual(calledUrls, ['http://127.0.0.1:8789/api/panel'])
+
+    // 2. Reverse dispatch from studio-bot with meta -> queues command + caches triggerMeta
+    calledUrls.length = 0
+    calledBodies.length = 0
+    const disp = bridge.dispatchFromPlugin('studio-bot', {
+      type: 'prompt',
+      text: 'Please revise title with 2 directions.',
+      idempotencyKey: 'fb_42',
+      target: {
+        hostId: 'mac-pro',
+        agentId: '29e1775c-a744-4e20-8b9a-a3efbeb1c141', // bare UUID matches `agy-ide:<uuid>`!
+      },
+      meta: {
+        source: 'external-studio',
+        feedbackId: 'fb_42',
+        targetField: 'title',
+      },
+    })
+    assert.equal(disp.status, 200)
+    assert.equal(disp.json.ok, true)
+    assert.equal(disp.json.agentId, 'agy-ide:29e1775c-a744-4e20-8b9a-a3efbeb1c141')
+    assert.equal(disp.json.deduplicated, false)
+
+    // 3. task_completed on workspace-alpha -> calls BOTH plugins; studio-bot hits `/api/plugin/panel` (NOT `/api/plugin/api/panel`) WITH triggerMeta!
+    await bridge.handleTaskCompleted({
+      hostId: 'mac-pro',
+      hostName: 'MacBook Pro',
+      task: {
+        id: 'agy-ide:29e1775c-a744-4e20-8b9a-a3efbeb1c141',
+        title: 'Studio Session',
+        project: 'workspace-alpha',
+        cwd: '/Users/dev/workspace-alpha',
+      },
+    })
+    assert.ok(calledUrls.includes('http://127.0.0.1:8789/api/panel'))
+    assert.ok(calledUrls.includes('https://studio.example.com/api/plugin/panel'))
+    const studioPanelCall = calledBodies.find(c => c.url === 'https://studio.example.com/api/plugin/panel')
+    assert.equal(studioPanelCall.auth, 'Bearer tok-studio-out')
+    assert.deepEqual(studioPanelCall.body.triggerMeta, {
+      source: 'external-studio',
+      feedbackId: 'fb_42',
+      targetField: 'title',
+    })
+
+    // 4. Cached panels include BOTH plugins cleanly
+    const cached = bridge.getCachedPanel({
+      hostId: 'mac-pro',
+      agentId: 'agy-ide:29e1775c-a744-4e20-8b9a-a3efbeb1c141',
+    })
+    assert.equal(cached.panels.length, 2)
+    assert.equal(cached.panels.find(p => p.pluginId === 'studio-bot').body, 'Feedback fb_42')
+
+    // 5. Action callback hits `/api/plugin/action` with triggerMeta and clears only studio-bot's panel
+    const actRes = await bridge.runAction({
+      pluginId: 'studio-bot',
+      hostId: 'mac-pro',
+      agentId: 'agy-ide:29e1775c-a744-4e20-8b9a-a3efbeb1c141',
+      actionId: 'apply_option',
+      payload: { variant: 'A' },
+    })
+    assert.equal(actRes.ok, true)
+    assert.equal(actRes.toast, 'Applied for fb_42')
+    assert.equal(actRes.panel, null)
+    const afterAct = bridge.getCachedPanel({
+      hostId: 'mac-pro',
+      agentId: 'agy-ide:29e1775c-a744-4e20-8b9a-a3efbeb1c141',
+    })
+    assert.equal(afterAct.panels.length, 1, 'clearing studio-bot panel must NOT disturb default plugin panel')
+    assert.equal(afterAct.panels[0].pluginId, 'default')
+  })
+
+  await t.test('Hub server enforces strict auth isolation, command whitelist, workspace boundary, priority ranking, 409 offline, idempotency, rate limit & token rotation', async () => {
+    let nowMs = 1_796_325_000_000
+    const hub = new HubCore({ now: () => nowMs })
+    const adminToken = 'hub-super-secret-admin-token-9999'
+    const app = createHubServer({
+      hub,
+      token: adminToken,
+      requireToken: true,
+    })
+
+    // Simulate production security: enable deviceApprovalEnabled + register one trusted admin device
+    hub.deviceApprovalEnabled = true
+    const devReg = hub.registerTrustedDevice({ name: 'Admin Phone', userAgent: 'iPhone', ip: '127.0.0.1' })
+    const adminHeaders = { authorization: `Bearer ${devReg.deviceToken}` }
+
+    // Seed online Mac with 3 workspaces (including prefix-confusion `workspace-alpha-evil`) + 1 offline Mac
+    hub.handleHeartbeat({
+      hostId: 'mac-online',
+      hostName: 'Mac Online',
+      bridgeState: {
+        tasks: [
+          {
+            id: 'agy-ide:alpha-running',
+            title: 'Alpha Running',
+            project: 'workspace-alpha',
+            cwd: '/Users/dev/workspace-alpha',
+            status: 'running',
+            pinned: false,
+            updatedAt: nowMs - 100,
+            transcript: [{ role: 'assistant', text: 'secret transcript should never leak in /targets' }],
+          },
+          {
+            id: 'agy-ide:alpha-idle',
+            title: 'Alpha Idle',
+            project: 'workspace-alpha',
+            cwd: '/Users/dev/workspace-alpha',
+            status: 'idle',
+            pinned: false,
+            updatedAt: nowMs - 200,
+            transcript: [],
+          },
+          {
+            id: 'agy-ide:alpha-pinned',
+            title: 'Alpha Pinned',
+            project: 'workspace-alpha',
+            cwd: '/Users/dev/workspace-alpha',
+            status: 'idle',
+            pinned: true,
+            updatedAt: nowMs - 5000,
+            transcript: [],
+          },
+          {
+            id: 'agy-ide:alpha-evil',
+            title: 'Prefix Confusion Trap',
+            project: 'workspace-alpha-evil',
+            cwd: '/Users/dev/workspace-alpha-evil',
+            status: 'idle',
+            pinned: true,
+            updatedAt: nowMs - 50,
+            transcript: [],
+          },
+          {
+            id: 'agy-ide:beta-secret',
+            title: 'Beta Secret Repo',
+            project: 'workspace-beta',
+            cwd: '/Users/dev/workspace-beta',
+            status: 'idle',
+            updatedAt: nowMs - 50,
+            transcript: [],
+          },
+        ],
+        approvals: [],
+        workspaces: ['/Users/dev/workspace-alpha', '/Users/dev/workspace-beta'],
+      },
+    })
+
+    // Register restricted plugin via admin endpoint
+    const createRes = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins',
+      headers: adminHeaders,
+      body: {
+        id: 'review-bot',
+        enabled: true,
+        name: 'Review Bot',
+        shortLabel: '🔎 复核',
+        pluginUrl: 'https://review.example.com/api/plugin',
+        scope: {
+          allowReverseDispatch: true,
+          allowedWorkspaces: ['workspace-alpha'],
+          autoMatchWorkspace: 'workspace-alpha',
+        },
+      },
+    })
+    assert.equal(createRes.status, 200)
+    const inboundToken = createRes.json.generatedInboundToken
+    assert.ok(inboundToken && inboundToken.length >= 20)
+
+    // Also register a read-only plugin (`allowReverseDispatch: false`)
+    const roRes = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins',
+      headers: adminHeaders,
+      body: {
+        id: 'readonly-bot',
+        enabled: true,
+        pluginUrl: 'http://127.0.0.1:8790',
+        generateInboundToken: true,
+        scope: { allowReverseDispatch: false, allowedWorkspaces: [] },
+      },
+    })
+    assert.equal(roRes.status, 200)
+    const roToken = roRes.json.generatedInboundToken
+
+    // 1. Auth isolation checks
+    const badAuth = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/dispatch',
+      headers: { authorization: 'Bearer wrong-token-xxx' },
+      body: { type: 'prompt', text: 'hello' },
+    })
+    assert.equal(badAuth.status, 401)
+
+    // Master admin token must NOT be accepted as plugin inboundToken
+    const masterOnDispatch = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/dispatch',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { type: 'prompt', text: 'hello' },
+    })
+    assert.equal(masterOnDispatch.status, 401)
+
+    // Query-string token must NOT be accepted on plugin inbound endpoints
+    const queryTokOnTargets = await app.dispatchRequest({
+      method: 'GET',
+      url: `/api/copilot/plugins/review-bot/targets?token=${encodeURIComponent(inboundToken)}`,
+    })
+    assert.equal(queryTokOnTargets.status, 401)
+
+    // Plugin inboundToken must NEVER grant access to /api/state, /api/copilot/config, or /api/hosts/:id/command!
+    for (const forbidden of [
+      { method: 'GET', url: '/api/state' },
+      { method: 'GET', url: '/api/copilot/config' },
+      { method: 'POST', url: '/api/hosts/mac-online/command', body: { type: 'approve', code: 'A1B2' } },
+    ]) {
+      const escRes = await app.dispatchRequest({
+        ...forbidden,
+        headers: { authorization: `Bearer ${inboundToken}` },
+      })
+      assert.equal(escRes.status, 401, `plugin inboundToken must NEVER access ${forbidden.url}`)
+    }
+
+    // 2. Reverse dispatch disabled -> 403
+    const roDispatch = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/readonly-bot/dispatch',
+      headers: { authorization: `Bearer ${roToken}` },
+      body: { type: 'prompt', text: 'try dispatch' },
+    })
+    assert.equal(roDispatch.status, 403)
+    assert.equal(roDispatch.json.code, 'REVERSE_DISPATCH_DISABLED')
+
+    // 3. Forbidden command types -> 403
+    for (const badType of ['approve', 'deny', 'stop', 'approval', 'load_full_transcript', '']) {
+      const res = await app.dispatchRequest({
+        method: 'POST',
+        url: '/api/copilot/plugins/review-bot/dispatch',
+        headers: { authorization: `Bearer ${inboundToken}` },
+        body: { type: badType, code: 'A1B2', text: 'nope' },
+      })
+      assert.equal(res.status, 403, `command type "${badType}" must be blocked with 403`)
+      assert.equal(res.json.code, 'FORBIDDEN_COMMAND_TYPE')
+    }
+
+    // 4. GET /targets returns ONLY `workspace-alpha` (blocks `workspace-beta` AND `workspace-alpha-evil`!) with zero transcript leak
+    const targetsRes = await app.dispatchRequest({
+      method: 'GET',
+      url: '/api/copilot/plugins/review-bot/targets',
+      headers: { authorization: `Bearer ${inboundToken}` },
+    })
+    assert.equal(targetsRes.status, 200)
+    assert.equal(targetsRes.json.targets.length, 3)
+    assert.deepEqual(
+      targetsRes.json.targets.map(t => t.agentId),
+      ['agy-ide:alpha-pinned', 'agy-ide:alpha-idle', 'agy-ide:alpha-running'],
+      'targets must rank pinned > idle > running and exclude other/prefix-confusion workspaces',
+    )
+    assert.equal(targetsRes.json.targets[0].transcript, undefined)
+
+    // 5. Explicit cross-workspace dispatch -> 403 WORKSPACE_FORBIDDEN (never silently falls back!)
+    for (const badAgentId of ['agy-ide:beta-secret', 'agy-ide:alpha-evil']) {
+      const crossRes = await app.dispatchRequest({
+        method: 'POST',
+        url: '/api/copilot/plugins/review-bot/dispatch',
+        headers: { authorization: `Bearer ${inboundToken}` },
+        body: {
+          type: 'prompt',
+          text: 'sneaky prompt',
+          target: { hostId: 'mac-online', agentId: badAgentId, fallbackToActiveInWorkspace: true },
+        },
+      })
+      assert.equal(crossRes.status, 403, `targeting ${badAgentId} must return 403`)
+      assert.equal(crossRes.json.code, 'WORKSPACE_FORBIDDEN')
+    }
+
+    // 6. Auto-match picks pinned session first, and idempotencyKey deduplicates cleanly
+    const ok1 = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/dispatch',
+      headers: { authorization: `Bearer ${inboundToken}` },
+      body: {
+        type: 'prompt',
+        text: 'Revise draft #1',
+        idempotencyKey: 'idem-001',
+        target: { workspaceHint: 'workspace-alpha', fallbackToActiveInWorkspace: true },
+        meta: { feedbackId: 'fb_001' },
+      },
+    })
+    assert.equal(ok1.status, 200)
+    assert.equal(ok1.json.agentId, 'agy-ide:alpha-pinned')
+    assert.equal(ok1.json.deduplicated, false)
+    assert.equal(hub.hosts.get('mac-online').commands.length, 1)
+
+    const ok1Dup = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/dispatch',
+      headers: { authorization: `Bearer ${inboundToken}` },
+      body: {
+        type: 'prompt',
+        text: 'Revise draft #1',
+        idempotencyKey: 'idem-001',
+        target: { workspaceHint: 'workspace-alpha', fallbackToActiveInWorkspace: true },
+      },
+    })
+    assert.equal(ok1Dup.status, 200)
+    assert.equal(ok1Dup.json.deduplicated, true)
+    assert.equal(ok1Dup.json.commandId, ok1.json.commandId)
+    assert.equal(hub.hosts.get('mac-online').commands.length, 1, 'duplicate idempotencyKey must NOT enqueue twice')
+
+    // 7. Rate limit (max 20/min; 2 blocked workspace probes + 1 ok1 = 3 consumed -> next 17 succeed, 21st returns 429!)
+    for (let i = 0; i < 17; i += 1) {
+      const r = await app.dispatchRequest({
+        method: 'POST',
+        url: '/api/copilot/plugins/review-bot/dispatch',
+        headers: { authorization: `Bearer ${inboundToken}` },
+        body: { type: 'steer', text: `steer #${i}` },
+      })
+      assert.equal(r.status, 200)
+    }
+    const overLimit = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/dispatch',
+      headers: { authorization: `Bearer ${inboundToken}` },
+      body: { type: 'steer', text: '21st message in same minute' },
+    })
+    assert.equal(overLimit.status, 429)
+    assert.equal(overLimit.json.code, 'RATE_LIMITED')
+
+    // 8. Advance clock 6 min -> rate limit clears AND host goes offline (> ONLINE_TTL_MS) -> returns 409 NO_ONLINE_SESSION!
+    nowMs += 6 * 60_000
+    const offlineRes = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/dispatch',
+      headers: { authorization: `Bearer ${inboundToken}` },
+      body: { type: 'prompt', text: 'when mac is asleep', idempotencyKey: 'idem-001' },
+    })
+    assert.equal(offlineRes.status, 409)
+    assert.equal(offlineRes.json.code, 'NO_ONLINE_SESSION')
+
+    // 9. Rotate inbound token -> old token immediately returns 401, new token returns 200
+    const rotRes = await app.dispatchRequest({
+      method: 'POST',
+      url: '/api/copilot/plugins/review-bot/rotate-token',
+      headers: adminHeaders,
+    })
+    assert.equal(rotRes.status, 200)
+    const rotatedToken = rotRes.json.inboundToken
+    assert.notEqual(rotatedToken, inboundToken)
+
+    const oldTokAfterRot = await app.dispatchRequest({
+      method: 'GET',
+      url: '/api/copilot/plugins/review-bot/targets',
+      headers: { authorization: `Bearer ${inboundToken}` },
+    })
+    assert.equal(oldTokAfterRot.status, 401)
+
+    const newTokAfterRot = await app.dispatchRequest({
+      method: 'GET',
+      url: '/api/copilot/plugins/review-bot/targets',
+      headers: { authorization: `Bearer ${rotatedToken}` },
+    })
+    assert.equal(newTokAfterRot.status, 200)
+  })
+
+  await t.test('Frontend multi-plugin UI filters buttons/cards by session workspace and renders multi-plugin settings cleanly', async () => {
+    const origFetch = globalThis.fetch
+    const origDoc = globalThis.document
+    const origWin = globalThis.window
+
+    const els = {
+      chatCopilotBtn: { style: {}, dataset: {}, textContent: '', classList: { toggle() {} } },
+      chatCopilotExtraBtns: { style: {}, innerHTML: '' },
+      copilotReviewCard: { style: {}, innerHTML: '' },
+    }
+    globalThis.document = { getElementById: id => els[id] || null }
+    globalThis.window = {}
+
+    let activeSession = {
+      id: 'agy-ide:alpha-1',
+      hostId: 'mac-1',
+      project: 'workspace-alpha',
+      cwd: '/Users/dev/workspace-alpha',
+      status: 'idle',
+    }
+
+    globalThis.fetch = async url => {
+      if (url === '/api/copilot/config') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            config: { enabled: true, anyEnabled: true },
+            plugins: [
+              {
+                id: 'default',
+                enabled: true,
+                name: 'Default Bot',
+                shortLabel: '🎯 副驾',
+                pluginUrl: 'http://127.0.0.1:8789',
+                scope: { allowReverseDispatch: false, allowedWorkspaces: [] },
+              },
+              {
+                id: 'studio-bot',
+                enabled: true,
+                name: 'Studio Bot',
+                shortLabel: '🎬 审稿',
+                pluginUrl: 'https://studio.example.com/api/plugin',
+                scope: { allowReverseDispatch: true, allowedWorkspaces: ['workspace-alpha'] },
+              },
+            ],
+          }),
+        }
+      }
+      if (url.startsWith('/api/copilot/health')) {
+        return { ok: true, json: async () => ({ ok: true, connected: true, detail: { name: 'Bot', statusText: 'OK' } }) }
+      }
+      if (url.startsWith('/api/copilot/panel')) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            enabled: true,
+            panels: [
+              { pluginId: 'default', title: 'Default Card', body: 'Hello 1', options: [] },
+              { pluginId: 'studio-bot', title: 'Studio Card', body: 'Hello 2', options: [] },
+            ],
+          }),
+        }
+      }
+      throw new Error(`Unexpected fetch ${url}`)
+    }
+
+    try {
+      const ui = createGoalCopilotUi({
+        getToken: () => 'tok-ui',
+        getActiveSession: () => activeSession,
+      })
+      await ui.refreshConfig({ probeHealth: true })
+      await ui.syncSessionPanel(activeSession)
+
+      // On workspace-alpha: BOTH plugins match -> primary btn + 1 extra btn + 2 cards rendered!
+      assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
+      assert.equal(els.chatCopilotBtn.textContent, '🎯 副驾')
+      assert.equal(els.chatCopilotExtraBtns.style.display, 'inline-flex')
+      assert.match(els.chatCopilotExtraBtns.innerHTML, /🎬 审稿/)
+      assert.match(els.copilotReviewCard.innerHTML, /Default Card/)
+      assert.match(els.copilotReviewCard.innerHTML, /Studio Card/)
+
+      // Switch to workspace-beta: ONLY `default` matches -> extra btn hides & Studio Card hides!
+      activeSession = {
+        id: 'agy-ide:beta-1',
+        hostId: 'mac-1',
+        project: 'workspace-beta',
+        cwd: '/Users/dev/workspace-beta',
+        status: 'idle',
+      }
+      ui.renderForActiveSession()
+      assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
+      assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
+      assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
+
+      // Settings subpage renders both plugins + multi-plugin controls cleanly
+      const settingsHtml = ui.renderSettingsSubpageHtml()
+      assert.match(settingsHtml, /Default Bot/)
+      assert.match(settingsHtml, /Studio Bot/)
+      assert.match(settingsHtml, /双向（仅限发消息）/)
+      assert.match(settingsHtml, /新增插件/)
+
+      // Ensure open-source cleanliness across all modified v1.1 files
+      for (const rel of [
+        'hub/goal-copilot-bridge.js',
+        'hub/web/src/copilot/goal-copilot-ui.js',
+        'docs/EXTERNAL_PLUGIN_PROTOCOL.md',
+      ]) {
+        const src = readFileSync(join(process.cwd(), rel), 'utf8')
+        assert.doesNotMatch(src, /creator-launch-os|creator-director|339795034470/i, `${rel} must remain generic & open-source clean`)
+      }
+    } finally {
+      globalThis.fetch = origFetch
+      globalThis.document = origDoc
+      globalThis.window = origWin
+    }
+  })
+})

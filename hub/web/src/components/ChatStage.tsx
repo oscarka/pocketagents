@@ -205,11 +205,16 @@ export function ChatStage() {
                 onClick={e => {
                   e.preventDefault();
                   e.stopPropagation();
-                  (window as any).copilotOpenOrReview?.();
+                  const pid = (e.currentTarget as HTMLElement)?.dataset?.pluginId || '';
+                  (window as any).copilotOpenOrReview?.(pid);
                 }}
               >
                 🎯 副驾
               </button>
+              <span
+                id="chatCopilotExtraBtns"
+                style="display:none;align-items:center;gap:4px;"
+              ></span>
             </div>
             <button
               type="button"

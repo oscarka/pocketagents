@@ -305,3 +305,31 @@ createServer(async (req, res) => {
    - 把插件服务部署在**同一台云主机**上（填 `http://127.0.0.1:8789` 最快最安全，免公网暴露）；
    - 或者给插件套上 **HTTPS 公网地址**（如 Cloudflare Tunnel）并在 PocketAgents 设置页填入该地址 + **访问密钥（Bearer Token）**。
    - 出于安全原因，云元数据地址（如 `169.254.169.254`）会被 Hub SSRF 策略拦截，且非本机回环地址**永远不会透传** PocketAgents 的模型 API Key。
+
+---
+
+## v1.1 扩展：多插件槽位 + 受限双向通道（完全向后兼容 v1）
+
+PocketAgents v1.1 在保持 v1 单插件配置 100% 兼容的前提下，扩展了以下通用能力（依然零业务硬编码）：
+
+### 1. 多插件注册与工作区隔离（`plugins[]`）
+- 设置页支持同时挂载多个外部插件（最多 16 个），老版本单插件配置会自动迁移为 `id: "default"`。
+- 每个插件可配置 `scope.allowedWorkspaces`（工作区白名单数组，留空表示全部项目；非空时按完整目录段或项目名精准匹配，防止前缀混淆）。
+- `task_completed` 触发时，仅通知命中工作区的已启用插件；对话页仅展示匹配当前工作区的插件按钮与展示栏。
+- **双路径兼容**：当 `pluginUrl` 为根地址（如 `http://127.0.0.1:8789`）时优先调用 `/api/panel`、`/api/action`；当 `pluginUrl` 已包含 `/api/...` 前缀（如 `https://example.com/api/plugin`）时自动优先调用 `/panel`、`/action`，并在 `404/405` 时自动回退另一种路径。
+
+### 2. 受限反向投递：`POST /api/copilot/plugins/:pluginId/dispatch`
+允许外部插件服务端使用该插件专属的 **`inboundToken`**（绝不需要 PocketAgents 管理员密码），向白名单工作区内的在线会话投递普通消息：
+
+- **鉴权**：仅接受请求头 `Authorization: Bearer <inboundToken>`（禁止 query 传参）。
+- **硬安全边界**：
+  - 插件必须已启用且 `scope.allowReverseDispatch === true`，否则返回 `403`；
+  - 仅允许 `type: "prompt"` 或 `"steer"`；任何 `approve` / `deny` / `stop` 等指令一律返回 `403`；
+  - 目标会话必须在 `allowedWorkspaces` 白名单内，越权定向投递返回 `403`；
+  - 单插件限流 `20 次/分钟`（超限返回 `429`），支持 `idempotencyKey` 5 分钟幂等去重（返回 `deduplicated: true`）。
+- **会话解析优先级**：请求体 `target.hostId + target.agentId`（兼容带前缀完整 ID 与裸 UUID 后缀） → 插件默认绑定会话 → 在线同工作区会话（置顶 > 最近空闲 > 最近运行）；若全部离线返回 `409`（`code: "NO_ONLINE_SESSION"`）。
+- **上下文闭环（`triggerMeta`）**：请求体附带的 `meta` 对象（≤ 4 KB）会与会话关联缓存 30 分钟；当该会话完成本轮回复调用插件 `POST /panel`（或 `/api/panel`）以及后续 `POST /action` 时，会作为 `triggerMeta` 原样透传给插件。
+
+### 3. 查询可见目标会话：`GET /api/copilot/plugins/:pluginId/targets`
+- **鉴权**：`Authorization: Bearer <inboundToken>`。
+- 严格只返回命中该插件 `allowedWorkspaces` 的会话摘要（`hostId, hostName, online, agentId, title, harness, project, cwd, pinned, status`），不暴露正文、审批或跨项目会话。
