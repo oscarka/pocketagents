@@ -61,6 +61,7 @@ export function createSyncEngine(deps = {}) {
   let inFlightStatePromise = null;
   let inFlightStateToken = '';
   let inFlightNeedsFollowup = false;
+  let inFlightFollowupMinSeq = 0;
   let lastStateFetchAt = 0;
   let stateFetchSeq = 0;
   let consecutiveStateFetchFailures = 0;
@@ -225,12 +226,16 @@ export function createSyncEngine(deps = {}) {
       }
     }
     const useFullEndpoint = hasLoadedInitialState;
+    const activeSid = String(getActiveSessionId() || '').trim();
+    const stateUrl = useFullEndpoint
+      ? (activeSid ? `/api/state?activeSession=${encodeURIComponent(activeSid)}` : '/api/state')
+      : (activeSid ? `/api/state?lite=1&activeSession=${encodeURIComponent(activeSid)}` : '/api/state?lite=1');
     const canAbort = typeof AbortController === 'function';
     const ctrl = canAbort ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
     try {
       const res = await apiFetch(
-        useFullEndpoint ? '/api/state' : '/api/state?lite=1',
+        stateUrl,
         ctrl ? { signal: ctrl.signal } : {}
       );
       const json = await res.json();
@@ -333,15 +338,18 @@ export function createSyncEngine(deps = {}) {
     }
     const silent = Boolean(opts && typeof opts === 'object' && opts.silent);
     const forceFresh = Boolean(opts && typeof opts === 'object' && opts.forceFresh);
+    const minSeq = Number(opts && typeof opts === 'object' ? opts.minSeq : 0) || 0;
     const reqToken = getToken();
     if (inFlightStatePromise) {
       if (reqToken !== inFlightStateToken) {
         stateFetchSeq += 1;
         inFlightStatePromise = null;
         inFlightNeedsFollowup = false;
+        inFlightFollowupMinSeq = 0;
       } else {
         if (forceFresh) {
           inFlightNeedsFollowup = true;
+          inFlightFollowupMinSeq = minSeq > 0 ? Math.max(inFlightFollowupMinSeq, minSeq) : 0;
         }
         return inFlightStatePromise;
       }
@@ -349,11 +357,15 @@ export function createSyncEngine(deps = {}) {
     inFlightStateToken = reqToken;
     const currentPromise = (async () => {
       let res = await runSingleStateFetch({ silent });
-      if (inFlightNeedsFollowup && res?.ok && getToken() === reqToken) {
+      const latestSeq = Number(getHubState()?.stateSeq || 0);
+      const alreadyCaughtUp = inFlightFollowupMinSeq > 0 && latestSeq >= inFlightFollowupMinSeq;
+      if (inFlightNeedsFollowup && !alreadyCaughtUp && res?.ok && getToken() === reqToken) {
         inFlightNeedsFollowup = false;
+        inFlightFollowupMinSeq = 0;
         res = await runSingleStateFetch({ silent: true });
       }
       inFlightNeedsFollowup = false;
+      inFlightFollowupMinSeq = 0;
       return res;
     })();
     inFlightStatePromise = currentPromise;
@@ -380,15 +392,18 @@ export function createSyncEngine(deps = {}) {
     }, 900);
   }
 
-  function scheduleSeqMismatchResync() {
+  function scheduleSeqMismatchResync(targetSeq = 0) {
     const nowMs = now();
     if (stateFetchInFlight) {
       inFlightNeedsFollowup = true;
+      if (targetSeq > 0) {
+        inFlightFollowupMinSeq = Math.max(inFlightFollowupMinSeq, targetSeq);
+      }
       return;
     }
     if (nowMs - lastSeqMismatchResyncAt >= 1200) {
       lastSeqMismatchResyncAt = nowMs;
-      void fetchState({ silent: true, forceFresh: true });
+      void fetchState({ silent: true, forceFresh: true, minSeq: targetSeq });
       return;
     }
     if (!seqMismatchResyncTimer) {
@@ -397,9 +412,12 @@ export function createSyncEngine(deps = {}) {
         seqMismatchResyncTimer = null;
         if (!stateFetchInFlight) {
           lastSeqMismatchResyncAt = now();
-          void fetchState({ silent: true, forceFresh: true });
+          void fetchState({ silent: true, forceFresh: true, minSeq: targetSeq });
         } else {
           inFlightNeedsFollowup = true;
+          if (targetSeq > 0) {
+            inFlightFollowupMinSeq = Math.max(inFlightFollowupMinSeq, targetSeq);
+          }
         }
       }, waitMs);
     }
@@ -480,12 +498,12 @@ export function createSyncEngine(deps = {}) {
             const localSeq = Number(getHubState()?.stateSeq || 0);
             if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
               lastPingSeqResyncAt = now();
-              void fetchState({ silent: true, forceFresh: true });
+              void fetchState({ silent: true, forceFresh: true, minSeq: serverSeq });
             }
           }
         } catch { }
       });
-      thisSource.addEventListener('resync', () => {
+      thisSource.addEventListener('resync', evt => {
         if (sseSource !== thisSource) return;
         sseConnected = true;
         sseRotatingUntil = 0;
@@ -493,7 +511,12 @@ export function createSyncEngine(deps = {}) {
         lastSseEventAt = now();
         consecutiveStateFetchFailures = 0;
         setConnectionBanner(false);
-        void fetchState({ silent: true, forceFresh: true });
+        let targetSeq = 0;
+        try {
+          const parsed = evt?.data ? JSON.parse(evt.data) : null;
+          targetSeq = Number(parsed?.stateSeq || 0);
+        } catch { }
+        void fetchState({ silent: true, forceFresh: true, minSeq: targetSeq });
       });
       thisSource.addEventListener('rotate', () => {
         if (sseSource !== thisSource) return;
@@ -520,7 +543,7 @@ export function createSyncEngine(deps = {}) {
           const delta = JSON.parse(evt.data);
           const merged = applyStateDelta(getHubState(), delta);
           if (!merged.ok) {
-            scheduleSeqMismatchResync();
+            scheduleSeqMismatchResync(Number(delta?.stateSeq || 0));
             return;
           }
           lastSseStateAt = nowEvt;

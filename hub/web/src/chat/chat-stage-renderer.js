@@ -206,7 +206,7 @@ export function createChatStageRenderer(deps = {}) {
       let data = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, 12000) : null;
+        const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, 18000) : null;
         try {
           const res = await apiFetch(url, ctrl ? { signal: ctrl.signal } : {});
           data = await res.json();
@@ -260,7 +260,7 @@ export function createChatStageRenderer(deps = {}) {
           const cmdRes = await dispatchHostCommand(hostId, {
             type: 'load_full_transcript',
             agentId: sessionId,
-            maxMessages: 40,
+            maxMessages: 14,
           });
           const cmdId = cmdRes?.command?.id;
           if (cmdId) {

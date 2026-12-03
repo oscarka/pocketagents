@@ -1273,8 +1273,9 @@ export function createHubServer({
       if (method === 'GET' && pathname === '/api/state') {
         const reqPort = Number(urlObj.port || process.env.PORT || process.env.HUB_PORT || 8080)
         const lite = urlObj.searchParams.get('lite') === '1'
+        const activeSessionId = String(urlObj.searchParams.get('activeSession') || '').trim()
         const curDev = getAuthenticatedDevice(headers, urlObj)
-        const fullState = hub.getFullState({ lite })
+        const fullState = hub.getFullState({ lite, activeSessionId })
         return {
           status: 200,
           json: {

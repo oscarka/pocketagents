@@ -7,33 +7,53 @@ import {
 import { ACTIVE_HEARTBEAT_WINDOW_MS, INLINE_TEXT_PREVIEW_MAX_CHARS } from './constants.js'
 
 export const wireCompactorMethods = {
-  compactBridgeStateForWire(bridgeState, now = this.now(), { lite = false } = {}) {
+  compactBridgeStateForWire(
+    bridgeState,
+    now = this.now(),
+    { lite = false, activeSessionId = '', isPrimaryHost = true } = {},
+  ) {
     if (!bridgeState || typeof bridgeState !== 'object') {
       return { tasks: [], approvals: [], workspaces: [] }
     }
     const recentActiveCutoffMs = now - 60 * 60 * 1000
+    const recentDayCutoffMs = now - 24 * 60 * 60 * 1000
     const rawTasksArr = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
-    // Pick top 8 most recently active sessions across ALL harnesses (not raw array index < 6,
-    // which was hogged by older DSH sessions placed ahead of Antigravity IDE sessions).
-    const topRecentTaskIds = pickTopRecentTaskIds(rawTasksArr, 8)
+    // Only promote recently active sessions (within 24h) as top-recent hot sessions so ancient
+    // idle sessions on secondary Macs never bloat `/api/state` with 14-message full transcripts!
+    const recent24hTasks = rawTasksArr.filter(t => getTaskRecentTimestamp(t) >= recentDayCutoffMs)
+    const topRecentLimit = isPrimaryHost ? 6 : 2
+    const topRecentTaskIds = pickTopRecentTaskIds(recent24hTasks, topRecentLimit)
+    const cleanActiveSessionId = String(activeSessionId || '').trim()
     const tasks = rawTasksArr.map((nextTask, taskIdx) => {
         // Server-side transcript & preview budget guard:
-        // Hot sessions (pinned, top 8 most recent across all harnesses, running/approval, or active within 60 min)
-        // keep 14 messages and full 48,000-char recent reply budgets so mobile conclusions are NEVER truncated.
-        // Cold historical idle sessions (>60 min old & unpinned & outside top 8) keep 3 short preview messages
-        // and set `wireTruncated: true` for automatic on-demand full transcript hydration.
-        // In `lite` mode (initial mobile /api/state?lite=1 load), idle sessions ship minimal
-        // 2-message previews and hydrate full transcripts automatically on tap.
+        // - Active / running / approval / currently opened (`activeSessionId`) sessions get full
+        //   14-message recent transcripts + thinking + tool logs.
+        // - Hot idle sessions (pinned, recent <60m, or top-recent within 24h) ALWAYS keep their
+        //   FULL latest assistant reply (48,000 chars, zero truncation, zero "全文同步中…") while
+        //   stripping collapsed thinking/tool traces and older message bloat (~4x smaller `/api/state`!).
+        // - Cold historical idle sessions (>60m & unpinned & outside recent-24h top set) keep 3 short
+        //   preview messages and set `wireTruncated: true` for automatic on-demand hydration.
+        // - In `lite` mode (initial mobile /api/state?lite=1 load), idle sessions ship minimal
+        //   2-message previews without changedFiles/artifacts bloat.
         const isRunningOrApproval =
           nextTask?.status === 'running' || nextTask?.status === 'approval'
+        const isActiveSelected = Boolean(cleanActiveSessionId && nextTask?.id === cleanActiveSessionId)
         const isPinnedHot = Boolean(
           nextTask?.pinned || (nextTask?.id && this.sessionPinState?.get(nextTask.id)?.pinned),
         )
         const taskRecentTs = getTaskRecentTimestamp(nextTask)
+        const isRecentHour = taskRecentTs >= recentActiveCutoffMs
+        const isMinimalSingleHostFallback = rawTasksArr.length <= 2 && taskIdx === 0
         const isHotSession =
           isRunningOrApproval ||
-          (!lite && (isPinnedHot || topRecentTaskIds.has(nextTask?.id) || taskIdx < 6 || taskRecentTs >= recentActiveCutoffMs))
-        const maxMsgs = lite ? (isRunningOrApproval ? 6 : 2) : isHotSession ? 14 : 3
+          isActiveSelected ||
+          (!lite && (isPinnedHot || topRecentTaskIds.has(nextTask?.id) || isRecentHour || isMinimalSingleHostFallback))
+        const isRichLiveHot = isRunningOrApproval || isActiveSelected
+        const maxMsgs = lite
+          ? (isRichLiveHot ? 6 : 2)
+          : isHotSession
+            ? 14
+            : 3
         const rawTr = Array.isArray(nextTask?.transcript) ? nextTask.transcript : []
         const totalTranscriptCount = Math.max(Number(nextTask?.messageCount) || 0, rawTr.length)
         let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
@@ -63,14 +83,29 @@ export const wireCompactorMethods = {
             break
           }
         }
-        let wireTruncated = Boolean(nextTask?.wireTruncated || ((lite || !isHotSession) && slicedTr.length < rawTr.length))
+        // CRITICAL: For hot full sessions (`!lite && isHotSession`), NEVER blindly inherit an older
+        // un-restarted host daemon's `nextTask.wireTruncated` flag (which was stamped solely because
+        // `totalMessages > 14`, even when the latest reply text is 100% intact!). Only flag
+        // `wireTruncated` when the latest reply itself is truncated/legacy-2000/2400 or missing.
+        let wireTruncated = Boolean(
+          (lite || !isHotSession) && (nextTask?.wireTruncated || slicedTr.length < rawTr.length),
+        )
+        if (!lite && isHotSession && rawTr.length === 0 && totalTranscriptCount > 0) {
+          wireTruncated = true
+        }
         const compactedTr = slicedTr.map((m, mIdx) => {
           if (!m || typeof m !== 'object') return m
           const { toolCalls: _omitTc, ...mRest } = m
           if (m.role !== 'assistant') {
-            const maxUserText = lite ? (isRunningOrApproval ? 4000 : 280) : !isHotSession ? 2400 : Infinity
+            const maxUserText = lite
+              ? (isRichLiveHot ? 4000 : 280)
+              : isRichLiveHot
+                ? Infinity
+                : isHotSession
+                  ? 1600
+                  : 1200
             if (typeof m.text === 'string' && m.text.length > maxUserText) {
-              wireTruncated = true
+              if (lite || !isHotSession) wireTruncated = true
               return { ...mRest, text: m.text.slice(0, maxUserText) }
             }
             return mRest
@@ -78,47 +113,51 @@ export const wireCompactorMethods = {
           const isHotRecent = isHotSession && (mIdx >= recentCutoff || mIdx === lastAssistantIdx)
           const isLatestAsst = mIdx === lastAssistantIdx
           const maxText = lite
-            ? (isRunningOrApproval ? (isLatestAsst ? 12000 : 2400) : 280)
+            ? (isRichLiveHot ? (isLatestAsst ? 12000 : 2400) : 280)
             : isLatestAsst && isHotSession
               ? 48000
-              : isHotRecent
+              : isRichLiveHot && isHotRecent
                 ? 8000
-                : isHotSession
+                : isRichLiveHot
                   ? 2000
-                  : isLatestAsst
-                    ? 2400
-                    : 400
+                  : isHotSession
+                    ? 1400
+                    : isLatestAsst
+                      ? 2400
+                      : 300
           const maxThink = lite
-            ? (isRunningOrApproval ? 600 : 0)
-            : isLatestAsst && isHotSession
+            ? (isRichLiveHot ? 600 : 0)
+            : isRichLiveHot && isLatestAsst
               ? 4000
-              : isHotRecent
+              : isRichLiveHot && isHotRecent
                 ? 400
                 : 0
           const maxTools = lite
-            ? (isRunningOrApproval ? 6 : 0)
-            : isLatestAsst && isHotSession
+            ? (isRichLiveHot ? 6 : 0)
+            : isRichLiveHot && isLatestAsst
               ? 16
-              : isHotRecent
+              : isRichLiveHot && isHotRecent
                 ? 6
-                : isHotSession
+                : isRichLiveHot
                   ? 3
-                  : 0
-          const maxCmd = lite ? 140 : isLatestAsst && isHotSession ? 500 : isHotRecent ? 120 : 80
+                  : isHotSession && isLatestAsst
+                    ? 4
+                    : 0
+          const maxCmd = lite ? 140 : isRichLiveHot && isLatestAsst ? 500 : isRichLiveHot && isHotRecent ? 120 : 100
           const rawTools = Array.isArray(m.tools) ? m.tools : Array.isArray(m.toolCalls) ? m.toolCalls : []
           const textTrunc = typeof m.text === 'string' && m.text.length > maxText
           const thinkTrunc = typeof m.thinking === 'string' && m.thinking.length > maxThink
           const toolsTrunc = rawTools.length > maxTools
-          // Also detect legacy cold-heartbeat truncation (2000/2400 chars) sent by unupdated host daemons
+          // Also detect legacy cold-heartbeat truncation (280/600/2000/2400 chars) sent by unupdated host daemons
           // that didn't stamp `wireTruncated: true`, so mobile auto-hydrates the full reply on open.
-          const legacyDaemonTrunc = isLatestAsst && typeof m.text === 'string' && [2000, 2400].includes(m.text.length)
+          const legacyDaemonTrunc = isLatestAsst && typeof m.text === 'string' && [280, 600, 2000, 2400].includes(m.text.length)
           // For full hot sessions (`!lite && isHotSession`), only mark `wireTruncated` when the latest reply
           // itself exceeded the 48k budget (or looks pre-truncated by an unupdated daemon) — never for collapsed
           // older thinking/tool traces, so hot chats open immediately without flashing "全文同步中…".
           if ((isLatestAsst && (textTrunc || legacyDaemonTrunc)) || ((!isHotSession || lite) && (textTrunc || thinkTrunc || toolsTrunc))) {
             wireTruncated = true
           }
-          const compactMetaForColdOrLite = (lite || !isHotSession) && !isRunningOrApproval
+          const compactMetaForColdOrLite = (lite || !isHotSession) && !isRichLiveHot
           if (compactMetaForColdOrLite && Array.isArray(mRest.artifacts) && mRest.artifacts.length > 0) {
             wireTruncated = true
           }
@@ -126,12 +165,14 @@ export const wireCompactorMethods = {
             ...mRest,
             ...(compactMetaForColdOrLite && Array.isArray(mRest.artifacts)
               ? {
-                artifacts: mRest.artifacts.slice(0, 3).map(a => ({
-                  name: a?.name,
-                  path: a?.path,
-                  kind: a?.kind,
-                  title: a?.title,
-                })),
+                artifacts: lite
+                  ? undefined
+                  : mRest.artifacts.slice(0, 2).map(a => ({
+                    name: a?.name,
+                    path: a?.path,
+                    kind: a?.kind,
+                    title: a?.title,
+                  })),
               }
               : {}),
             text: textTrunc ? m.text.slice(0, maxText) : m.text,
@@ -155,7 +196,7 @@ export const wireCompactorMethods = {
         const walkthroughArt = Array.isArray(nextTask?.artifacts)
           ? nextTask.artifacts.find(a => a?.kind === 'walkthrough')
           : null
-        if (walkthroughArt && compactedTr.length > 0) {
+        if (walkthroughArt && compactedTr.length > 0 && !(lite && !isRichLiveHot)) {
           const alreadyInCompacted = compactedTr.some(
             m =>
               (Array.isArray(m?.artifacts) && m.artifacts.some(a => a?.path === walkthroughArt.path))
@@ -171,12 +212,12 @@ export const wireCompactorMethods = {
             }
           }
         }
-        const compactTaskMeta = (lite || !isHotSession) && !isRunningOrApproval
+        const compactTaskMeta = (lite || !isHotSession) && !isRichLiveHot
         const maxLastOutput = compactTaskMeta ? 220 : 600
         const rawChangedFiles = Array.isArray(nextTask?.changedFiles) ? nextTask.changedFiles : undefined
         const rawTaskArtifacts = Array.isArray(nextTask?.artifacts) ? nextTask.artifacts : undefined
         if (compactTaskMeta) {
-          if ((rawChangedFiles && rawChangedFiles.length > 5) || (rawTaskArtifacts && rawTaskArtifacts.length > 4)) {
+          if ((rawChangedFiles && rawChangedFiles.length > (lite ? 0 : 5)) || (rawTaskArtifacts && rawTaskArtifacts.length > (lite ? 0 : 4))) {
             wireTruncated = true
           }
         }
@@ -184,31 +225,34 @@ export const wireCompactorMethods = {
           ...(compactTaskMeta ? { recentActivity: undefined } : {}),
           ...(compactTaskMeta && rawChangedFiles
             ? {
-              changedFiles: rawChangedFiles.slice(-8).map(cf =>
-                typeof cf === 'string'
-                  ? cf
-                  : {
-                    name: cf?.name,
-                    path: cf?.path,
-                    displayPath: cf?.displayPath,
-                    status: cf?.status,
-                    added: cf?.added,
-                    removed: cf?.removed,
-                    additions: cf?.additions,
-                    deletions: cf?.deletions,
-                  },
-              ),
+              changedFiles: lite
+                ? []
+                : rawChangedFiles.slice(-6).map(cf =>
+                  typeof cf === 'string'
+                    ? cf
+                    : {
+                      name: cf?.name,
+                      path: cf?.path,
+                      displayPath: cf?.displayPath,
+                      status: cf?.status,
+                      added: cf?.added,
+                      removed: cf?.removed,
+                      additions: cf?.additions,
+                      deletions: cf?.deletions,
+                    },
+                ),
             }
             : {}),
           ...(compactTaskMeta && rawTaskArtifacts
             ? {
-              artifacts: rawTaskArtifacts.slice(0, 4).map(a => ({
-                name: a?.name,
-                path: a?.path,
-                kind: a?.kind,
-                title: a?.title,
-                ...(taskIdx < 6 && a?.summary ? { summary: String(a.summary).slice(0, 120) } : {}),
-              })),
+              artifacts: lite
+                ? []
+                : rawTaskArtifacts.slice(0, 3).map(a => ({
+                  name: a?.name,
+                  path: a?.path,
+                  kind: a?.kind,
+                  title: a?.title,
+                })),
             }
             : {}),
           lastOutput:
@@ -414,7 +458,7 @@ export const wireCompactorMethods = {
       !(cachedMatchesCurrentRev && fromCache && !staleCache) &&
       (
         [280, 600, 2000, 2400].includes(lastOutAsstLen) ||
-        (!fromCache && liveTask?.wireTruncated)
+        (!fromCache && liveTask?.wireTruncated && (lastOutAsstLen === 0 || outTranscript.length <= 3))
       ),
     )
     return {
@@ -430,10 +474,11 @@ export const wireCompactorMethods = {
     }
   },
 
-  getFullState({ lite = false } = {}) {
+  getFullState({ lite = false, activeSessionId = '' } = {}) {
     const now = this.now()
     let prunedAnyHost = false
     const summaryById = new Map(this.getHostsSummary().map(item => [item.hostId, item]))
+    const cleanActiveSessionId = String(activeSessionId || '').trim()
     const hosts = [...this.hosts.values()].map(host => {
       if (this.pruneExpiredCommands(host, now)) {
         prunedAnyHost = true
@@ -446,6 +491,11 @@ export const wireCompactorMethods = {
         host.lastFilePreview = sanitizedPreview
       }
       const activeCommands = host.commands ?? []
+      const isPrimaryHost = Boolean(
+        !this.activeHostId ||
+        host.hostId === this.activeHostId ||
+        this.hosts.size <= 1,
+      )
       const reconciledBridgeState = this.compactBridgeStateForWire(
         this.reconcileBridgeStateApprovals(
           host.hostId,
@@ -453,7 +503,7 @@ export const wireCompactorMethods = {
           now,
         ),
         now,
-        { lite },
+        { lite, activeSessionId: cleanActiveSessionId, isPrimaryHost },
       )
       return {
         ...summary,
@@ -488,7 +538,7 @@ export const wireCompactorMethods = {
           baselineTotalCount: ic.baselineTotalCount || 0,
         })),
         recentResults: (host.recentResults ?? [])
-          .slice(-10)
+          .slice(-8)
           .reverse()
           .map(r => {
             if (!r) return r
@@ -511,7 +561,14 @@ export const wireCompactorMethods = {
               (typeof r.content === 'string' && r.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS)
             ) {
               const { dataBase64, content, transcript, ...rest } = r
-              return { ...rest, hasBlob: true }
+              return {
+                ...rest,
+                ...(typeof rest.text === 'string' && rest.text.length > 400 ? { text: rest.text.slice(0, 400) } : {}),
+                hasBlob: true,
+              }
+            }
+            if (typeof r.text === 'string' && r.text.length > 400) {
+              return { ...r, text: r.text.slice(0, 400) }
             }
             return r
           }),
