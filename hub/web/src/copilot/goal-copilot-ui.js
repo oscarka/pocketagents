@@ -569,7 +569,7 @@ export function createGoalCopilotUi(deps) {
     }
     if (opt.kind === 'copy') {
       if (typeof deps.copyText === 'function') {
-        deps.copyText(opt.text, null, '已复制选项内容')
+        await deps.copyText(opt.text, { successMessage: '📋 已复制选项内容', title: '📋 复制选项内容' })
       } else if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(opt.text).catch(() => { })
         deps.showToast?.('已复制选项内容')
@@ -1049,10 +1049,13 @@ export function createGoalCopilotUi(deps) {
     window.copilotCopyGeneratedToken = () => {
       if (!justGeneratedToken?.token) return
       if (typeof deps.copyText === 'function') {
-        deps.copyText(justGeneratedToken.token, null, '已复制反向通道密钥')
+        void deps.copyText(justGeneratedToken.token, {
+          successMessage: '📋 已复制反向通道专属密钥',
+          title: '🔑 反向通道专属密钥',
+        })
       } else if (navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(justGeneratedToken.token).catch(() => { })
-        deps.showToast?.('已复制反向通道密钥')
+        deps.showToast?.('📋 已复制反向通道专属密钥')
       }
     }
     window.copilotDismissGeneratedToken = () => {

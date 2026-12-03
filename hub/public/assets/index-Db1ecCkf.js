@@ -16958,7 +16958,10 @@ function createGoalCopilotUi(deps) {
 			return;
 		}
 		if (opt.kind === "copy") {
-			if (typeof deps.copyText === "function") deps.copyText(opt.text, null, "已复制选项内容");
+			if (typeof deps.copyText === "function") await deps.copyText(opt.text, {
+				successMessage: "📋 已复制选项内容",
+				title: "📋 复制选项内容"
+			});
 			else if (navigator.clipboard?.writeText) {
 				await navigator.clipboard.writeText(opt.text).catch(() => {});
 				deps.showToast?.("已复制选项内容");
@@ -17395,10 +17398,13 @@ function createGoalCopilotUi(deps) {
 		};
 		window.copilotCopyGeneratedToken = () => {
 			if (!justGeneratedToken?.token) return;
-			if (typeof deps.copyText === "function") deps.copyText(justGeneratedToken.token, null, "已复制反向通道密钥");
+			if (typeof deps.copyText === "function") deps.copyText(justGeneratedToken.token, {
+				successMessage: "📋 已复制反向通道专属密钥",
+				title: "🔑 反向通道专属密钥"
+			});
 			else if (navigator.clipboard?.writeText) {
 				navigator.clipboard.writeText(justGeneratedToken.token).catch(() => {});
-				deps.showToast?.("已复制反向通道密钥");
+				deps.showToast?.("📋 已复制反向通道专属密钥");
 			}
 		};
 		window.copilotDismissGeneratedToken = () => {
@@ -37207,7 +37213,10 @@ function initHubController() {
 		document.getElementById("searchClearBtn").style.display = "none";
 		renderSessionList();
 	}
-	async function copyText(text, { successMessage = "📋 已复制到剪贴板", title = "📋 复制内容" } = {}) {
+	async function copyText(text, opts = {}) {
+		const safeOpts = opts && typeof opts === "object" ? opts : {};
+		const successMessage = safeOpts.successMessage || "📋 已复制到剪贴板";
+		const title = safeOpts.title || "📋 复制内容";
 		const value = String(text ?? "");
 		if (!value) return false;
 		try {

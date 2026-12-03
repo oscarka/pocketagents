@@ -606,13 +606,28 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
           }),
         }
       }
+      if (url === '/api/copilot/plugins') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            plugin: { id: 'studio-bot', enabled: true, pluginUrl: 'https://studio.example.com/api/plugin' },
+            generatedInboundToken: 'pa_plg_studiobot_abcdef123456',
+          }),
+        }
+      }
       throw new Error(`Unexpected fetch ${url}`)
     }
 
     try {
+      const copiedCalls = []
       const ui = createGoalCopilotUi({
         getToken: () => 'tok-ui',
         getActiveSession: () => activeSession,
+        copyText: async (text, { successMessage = 'ok', title = 'copy' } = {}) => {
+          copiedCalls.push({ text, successMessage, title })
+          return true
+        },
       })
       await ui.refreshConfig({ probeHealth: true })
       await ui.syncSessionPanel(activeSession)
@@ -644,6 +659,13 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       assert.match(settingsHtml, /Studio Bot/)
       assert.match(settingsHtml, /双向（仅限发消息）/)
       assert.match(settingsHtml, /新增插件/)
+
+      // One-click copy generated inboundToken passes valid options object (never null!) to copyText
+      await ui.savePluginEntry({ id: 'studio-bot', enabled: true, pluginUrl: 'https://studio.example.com/api/plugin' })
+      globalThis.window.copilotCopyGeneratedToken()
+      assert.equal(copiedCalls.length, 1)
+      assert.equal(copiedCalls[0].text, 'pa_plg_studiobot_abcdef123456')
+      assert.match(copiedCalls[0].successMessage, /已复制/)
 
       // Ensure open-source cleanliness across all modified v1.1 files
       for (const rel of [

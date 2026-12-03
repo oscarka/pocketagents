@@ -1408,7 +1408,10 @@ export function initHubController() {
     renderSessionList();
   }
 
-  async function copyText(text, { successMessage = '📋 已复制到剪贴板', title = '📋 复制内容' } = {}) {
+  async function copyText(text, opts = {}) {
+    const safeOpts = opts && typeof opts === 'object' ? opts : {};
+    const successMessage = safeOpts.successMessage || '📋 已复制到剪贴板';
+    const title = safeOpts.title || '📋 复制内容';
     const value = String(text ?? '');
     if (!value) return false;
     try {
