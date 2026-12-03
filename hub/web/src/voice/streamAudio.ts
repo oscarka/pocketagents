@@ -745,7 +745,8 @@ export class WalkVoiceStreamClient {
   private standbyWakePromise: Promise<boolean> | null = null;
   private capturedPcmFrames = 0;
   private deadMicWatchdogTimer: any = null;
-  private deadMicRecovered = false;
+  private deadMicRecoveryAttempts = 0;
+  private wsStallRetryTimer: any = null;
 
   isActive(): boolean {
     return this.active;
@@ -789,8 +790,47 @@ export class WalkVoiceStreamClient {
     }
   }
 
+  private _clearWsStallRetryTimer(): void {
+    if (this.wsStallRetryTimer) {
+      clearTimeout(this.wsStallRetryTimer);
+      this.wsStallRetryTimer = null;
+    }
+  }
+
+  private _stopMicStreamOnly(): void {
+    if (this.micStream) {
+      for (const t of this.micStream.getTracks()) {
+        try {
+          t.onmute = null;
+          t.onunmute = null;
+          t.onended = null;
+          t.stop();
+        } catch {}
+      }
+      this.micStream = null;
+    }
+  }
+
+  private _attachMicTrackListeners(stream: MediaStream): void {
+    const audioTrack = stream.getAudioTracks()[0];
+    if (!audioTrack) return;
+    audioTrack.onmute = () => {
+      this.cb.onDiag?.('stream_mic_muted', `ios=${isNativeIosShell() ? 1 : 0}`);
+    };
+    audioTrack.onunmute = () => {
+      this.cb.onDiag?.('stream_mic_unmuted', `ios=${isNativeIosShell() ? 1 : 0}`);
+      if (this.inputCtx && this.inputCtx.state === 'suspended') {
+        void this.inputCtx.resume().catch(() => {});
+      }
+    };
+    audioTrack.onended = () => {
+      this.cb.onDiag?.('stream_mic_ended', `active=${this.active ? 1 : 0}`);
+    };
+  }
+
   private _closeSocketOnly(): void {
     this.wsConnectSeq += 1;
+    this._clearWsStallRetryTimer();
     this.ready = false;
     if (this.ws) {
       try {
@@ -909,13 +949,16 @@ export class WalkVoiceStreamClient {
     startT0: number,
   ): Promise<{ readyInfo: WalkStreamReadyInfo; wsMs: number; flushedEarlyFrames: number }> {
     const seq = ++this.wsConnectSeq;
+    this._clearWsStallRetryTimer();
     return new Promise((resolve, reject) => {
       let settled = false;
       let flushedEarlyFrames = 0;
+      let retriedFresh = false;
 
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          this._clearWsStallRetryTimer();
           reject(new Error('连接实时语音通道超时，请检查网络或 Nginx WebSocket 代理'));
         }
       }, 15_000);
@@ -926,11 +969,23 @@ export class WalkVoiceStreamClient {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
+            this._clearWsStallRetryTimer();
             reject(new Error('语音会话已取消'));
           }
           return;
         }
         this.ws = ws;
+        this._clearWsStallRetryTimer();
+        if (allowFreshRetry && !retriedFresh) {
+          this.wsStallRetryTimer = setTimeout(() => {
+            this.wsStallRetryTimer = null;
+            if (!settled && seq === this.wsConnectSeq && this.ws === ws && this.active) {
+              retriedFresh = true;
+              this.cb.onDiag?.('stream_ws_stall_retry', 'retry_fresh_ws_after_6500ms');
+              retryOrFail('实时语音连接响应缓慢，自动重连');
+            }
+          }, 6500);
+        }
         ws.onmessage = ev => {
           if (seq !== this.wsConnectSeq) return;
           if (typeof ev.data !== 'string') return;
@@ -940,6 +995,7 @@ export class WalkVoiceStreamClient {
           if (msg.type === 'pong') return;
 
           if (msg.type === 'ready') {
+            this._clearWsStallRetryTimer();
             this.ready = true;
             this.localStandby = false;
             this.reconnectingFromStandby = false;
@@ -968,6 +1024,7 @@ export class WalkVoiceStreamClient {
             if (!settled && msg.fatal) {
               settled = true;
               clearTimeout(timer);
+              this._clearWsStallRetryTimer();
               reject(new Error(errText));
               return;
             }
@@ -980,8 +1037,10 @@ export class WalkVoiceStreamClient {
         };
 
         const retryOrFail = (errMsg: string) => {
+          this._clearWsStallRetryTimer();
           if (settled || seq !== this.wsConnectSeq) return;
           if (allowFreshRetry && this.active) {
+            retriedFresh = true;
             try { ws.onopen = null; ws.onmessage = null; ws.onerror = null; ws.onclose = null; ws.close(); } catch {}
             const fresh = new WebSocket(wsUrl);
             fresh.binaryType = 'arraybuffer';
@@ -1000,6 +1059,7 @@ export class WalkVoiceStreamClient {
             retryOrFail('实时语音连接已断开');
             return;
           }
+          this._clearWsStallRetryTimer();
           clearTimeout(timer);
           if (this.active && this.localVoiceWake && this.micStream && !this.localStandby) {
             // Upstream/proxy closed idle WS (e.g. Nginx timeout) — stay warmly ready in zero-traffic local standby!
@@ -1026,8 +1086,8 @@ export class WalkVoiceStreamClient {
         }
       };
 
-      const { ws: initialWs, reused } = takePrewarmedVoiceStreamSocket(wsUrl);
-      attachSocket(initialWs, reused);
+      const { ws: initialWs } = takePrewarmedVoiceStreamSocket(wsUrl);
+      attachSocket(initialWs, true);
     });
   }
 
@@ -1106,8 +1166,9 @@ export class WalkVoiceStreamClient {
     this.localVoiceWake = Boolean(opts.localVoiceWake);
     this.lastStartOpts = opts;
     this.capturedPcmFrames = 0;
-    this.deadMicRecovered = false;
+    this.deadMicRecoveryAttempts = 0;
     this._clearDeadMicWatchdog();
+    this._clearWsStallRetryTimer();
     this.preReadyPcmQueue = [];
     this.standbyPreRollQueue = [];
     this.wakeDetector.reset(0);
@@ -1132,18 +1193,23 @@ export class WalkVoiceStreamClient {
     // Protect WebKit getUserMedia from Swift AVAudioSession .playback hijacks while streaming
     setWalkStreamAudioActive(true);
 
-    // Synchronously unlock Web Audio output & pre-warm capture AudioContext + AudioWorklet inside
-    // the user tap gesture so iOS WKWebView compiles the worklet in parallel with WS + getUserMedia!
+    const nativeIos = isNativeIosShell();
+    // Synchronously unlock Web Audio output inside the user tap gesture on regular web browsers.
+    // On native iOS WKWebView (mediaTypesRequiringUserActionForPlayback = []), DEFER unlock()
+    // until AFTER `beforeMicStart()` releases Swift's AVAudioSession + `getUserMedia()` binds
+    // `.playAndRecord`, so Web Audio never collides with Swift's `setActive(false)` teardown!
     this.outputPlayer = new StreamAudioOutputPlayer(speaking => {
       this._syncSpeakingState(speaking);
     });
     this.outputPlayer.setPlaybackRate(this.speechRate);
-    this.outputPlayer.unlock();
+    if (!nativeIos) {
+      this.outputPlayer.unlock();
+    }
 
     // On iOS WKWebView (`isNativeIosShell()`), ALWAYS allocate a dedicated AudioContext per Walk session
     // instead of reusing `sharedDictationCtx`, because Swift AVAudioPlayer / AVAudioSession category switches
     // can silently stall a reused AudioContext render graph (`buf=0` frames -> Volcengine packet timeout!).
-    const warmCtx = isNativeIosShell() ? null : acquireWarmDictationContext();
+    const warmCtx = nativeIos ? null : acquireWarmDictationContext();
     const resumeWarmP = warmCtx
       ? (warmCtx.state === 'suspended' ? warmCtx.resume().catch(() => {}) : Promise.resolve())
       : Promise.resolve();
@@ -1163,7 +1229,7 @@ export class WalkVoiceStreamClient {
       flushedEarlyFrames += res.flushedEarlyFrames;
     });
 
-    // Branch B: Release competing native iOS AVAudioEngine -> open mic -> start AudioWorklet capture in parallel!
+    // Branch B: Release competing native iOS AVAudioEngine -> settle CoreAudio -> open mic -> start capture!
     const micReadyPromise = (async () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         this.active = false;
@@ -1173,6 +1239,11 @@ export class WalkVoiceStreamClient {
         try {
           await opts.beforeMicStart();
         } catch {}
+        if (nativeIos && this.active) {
+          // Give CoreAudio 140ms to finish Swift AVAudioSession deactivation before WebKit opens VPIO
+          // (runs completely in parallel with ~1-3s WebSocket handshake -> 0ms perceived startup penalty!).
+          await new Promise(resolve => setTimeout(resolve, 140));
+        }
       }
       if (!this.active || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
         this.active = false;
@@ -1193,24 +1264,12 @@ export class WalkVoiceStreamClient {
         return;
       }
       this.micStream = stream;
-
-      const audioTrack = stream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.onmute = () => {
-          this.cb.onDiag?.('stream_mic_muted', `ios=${isNativeIosShell() ? 1 : 0}`);
-        };
-        audioTrack.onunmute = () => {
-          this.cb.onDiag?.('stream_mic_unmuted', `ios=${isNativeIosShell() ? 1 : 0}`);
-          if (this.inputCtx && this.inputCtx.state === 'suspended') {
-            void this.inputCtx.resume().catch(() => {});
-          }
-        };
-        audioTrack.onended = () => {
-          this.cb.onDiag?.('stream_mic_ended', `active=${this.active ? 1 : 0}`);
-        };
-      }
+      this._attachMicTrackListeners(stream);
 
       await this._startPcmCapture(warmCtx, resumeWarmP, workletReadyP);
+      if (nativeIos && this.active) {
+        this.outputPlayer?.unlock();
+      }
       micMs = Math.max(0, Date.now() - startT0);
       if (this.ready) {
         flushedEarlyFrames += this._flushPreReadyQueue();
@@ -1276,41 +1335,64 @@ export class WalkVoiceStreamClient {
     }
   }
 
-  private async _recoverStalledMicCapture(): Promise<void> {
+  private async _recoverStalledMicCapture(attempt: number): Promise<void> {
     if (!this.active || this.capturedPcmFrames > 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const nativeIos = isNativeIosShell();
+    // On iOS WKWebView, a CoreAudio-wedged MediaStream STILL reports `track.readyState === 'live'`
+    // and `muted === false` while delivering 0 samples forever! ALWAYS stop & re-acquire a brand-new
+    // `getUserMedia` stream after ensuring Swift has released `AVAudioSession`.
     this._teardownCaptureNodesOnly();
-    const track = this.micStream?.getAudioTracks?.()[0];
-    if (!track || track.readyState !== 'live' || track.muted) {
-      if (this.micStream) {
-        for (const t of this.micStream.getTracks()) {
-          try { t.onmute = null; t.onunmute = null; t.onended = null; t.stop(); } catch {}
-        }
-        this.micStream = null;
-      }
+    this._stopMicStreamOnly();
+    if (this.lastStartOpts?.beforeMicStart) {
       try {
-        const freshStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        if (!this.active) {
-          freshStream.getTracks().forEach(t => { try { t.stop(); } catch {} });
-          return;
-        }
-        this.micStream = freshStream;
-      } catch (err: any) {
-        this.cb.onDiag?.('stream_mic_recover_failed', `err=${String(err?.message || 'unknown').slice(0, 100)}`);
+        await this.lastStartOpts.beforeMicStart();
+      } catch {}
+    }
+    const settleMs = nativeIos ? (attempt <= 1 ? 180 : 240) : 60;
+    await new Promise(resolve => setTimeout(resolve, settleMs));
+    if (!this.active || this.capturedPcmFrames > 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+    // Attempt 1 keeps full-duplex AEC (`echoCancellation: true`); if iOS VPIO is still wedged
+    // right after an APNs background briefing handoff, Attempt 2 falls back to RemoteIO (`echoCancellation: false`).
+    const useAec = attempt <= 1;
+    try {
+      const freshStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: useAec,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!this.active || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        freshStream.getTracks().forEach(t => { try { t.stop(); } catch {} });
         return;
       }
+      this.micStream = freshStream;
+      this._attachMicTrackListeners(freshStream);
+    } catch (err: any) {
+      this.cb.onDiag?.(
+        'stream_mic_recover_failed',
+        `attempt=${attempt} aec=${useAec ? 1 : 0} err=${String(err?.message || 'unknown').slice(0, 100)}`,
+      );
+      return;
     }
     try {
       await this._startPcmCapture(null, Promise.resolve(), Promise.resolve(false), true);
-      this.cb.onDiag?.('stream_mic_recovered', `ctxState=${this.inputCtx?.state || 'none'}`);
+      if (nativeIos && this.active) {
+        this.outputPlayer?.unlock();
+      }
+      this.cb.onDiag?.(
+        'stream_mic_recovered',
+        `attempt=${attempt} freshMic=1 aec=${useAec ? 1 : 0} ctxState=${this.inputCtx?.state || 'none'}`,
+      );
     } catch (err: any) {
-      this.cb.onDiag?.('stream_mic_recover_failed', `err=${String(err?.message || 'unknown').slice(0, 100)}`);
+      this.cb.onDiag?.(
+        'stream_mic_recover_failed',
+        `attempt=${attempt} aec=${useAec ? 1 : 0} err=${String(err?.message || 'unknown').slice(0, 100)}`,
+      );
     }
   }
 
@@ -1394,20 +1476,23 @@ export class WalkVoiceStreamClient {
       }
     };
 
+    const MAX_DEAD_MIC_RECOVERIES = 2;
     const armDeadMicWatchdog = () => {
       this._clearDeadMicWatchdog();
-      if (preferScriptProcessor || this.deadMicRecovered) return;
+      if (this.deadMicRecoveryAttempts >= MAX_DEAD_MIC_RECOVERIES) return;
+      const delayMs = this.deadMicRecoveryAttempts === 0 ? 1100 : 1500;
       this.deadMicWatchdogTimer = setTimeout(() => {
         this.deadMicWatchdogTimer = null;
-        if (!this.active || this.capturedPcmFrames > 0 || this.deadMicRecovered) return;
-        this.deadMicRecovered = true;
+        if (!this.active || this.capturedPcmFrames > 0 || this.deadMicRecoveryAttempts >= MAX_DEAD_MIC_RECOVERIES) return;
+        this.deadMicRecoveryAttempts += 1;
+        const attempt = this.deadMicRecoveryAttempts;
         const tr = this.micStream?.getAudioTracks?.()[0];
         this.cb.onDiag?.(
           'stream_mic_stalled',
-          `ctxState=${this.inputCtx?.state || 'none'} worklet=${this.workletNode ? 1 : 0} track=${tr?.readyState || 'none'} muted=${tr?.muted ? 1 : 0}`,
+          `attempt=${attempt} ctxState=${this.inputCtx?.state || 'none'} worklet=${this.workletNode ? 1 : 0} track=${tr?.readyState || 'none'} muted=${tr?.muted ? 1 : 0}`,
         );
-        void this._recoverStalledMicCapture();
-      }, 1600);
+        void this._recoverStalledMicCapture(attempt);
+      }, delayMs);
     };
 
     if (!preferScriptProcessor && workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
@@ -1611,6 +1696,7 @@ export class WalkVoiceStreamClient {
   private _cleanupMediaAndSocket(): void {
     this._clearIdleTimer();
     this._clearDeadMicWatchdog();
+    this._clearWsStallRetryTimer();
     this.wsConnectSeq += 1;
     this.active = false;
     this.ready = false;
@@ -1620,7 +1706,7 @@ export class WalkVoiceStreamClient {
     this.standbyWakePromise = null;
     this.lastStartOpts = null;
     this.capturedPcmFrames = 0;
-    this.deadMicRecovered = false;
+    this.deadMicRecoveryAttempts = 0;
     this.userSpeaking = false;
     this.thinking = false;
     this.preReadyPcmQueue = [];
@@ -1632,17 +1718,7 @@ export class WalkVoiceStreamClient {
     this.outputPlayer?.dispose();
     this.outputPlayer = null;
     this._teardownCaptureNodesOnly();
-    if (this.micStream) {
-      for (const t of this.micStream.getTracks()) {
-        try {
-          t.onmute = null;
-          t.onunmute = null;
-          t.onended = null;
-          t.stop();
-        } catch {}
-      }
-      this.micStream = null;
-    }
+    this._stopMicStreamOnly();
     if (this.ws) {
       try {
         if (this.ws.readyState === WebSocket.OPEN) {
@@ -1994,39 +2070,44 @@ export class WalkStreamDictationSession {
 
   private async _recoverStalledDictationCapture(): Promise<void> {
     if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0) return;
+    const nativeIos = isNativeIosShell();
     this._teardownCaptureNodesOnly({ forceCloseCtx: true });
     disposeSharedDictationContext();
-    let stream = this.micStream;
-    const track = stream?.getAudioTracks?.()[0];
-    if (!stream || !track || track.readyState !== 'live' || track.muted) {
-      if (stream) {
-        for (const t of stream.getTracks()) {
-          try { t.onended = null; t.stop(); } catch {}
-        }
-        this.micStream = null;
+    // ALWAYS stop and re-acquire `getUserMedia()` on dead-mic stall — on iOS WKWebView a wedged
+    // audio track still reports `readyState === 'live'` and `muted === false` while sending 0 frames!
+    if (this.micStream) {
+      for (const t of this.micStream.getTracks()) {
+        try { t.onended = null; t.stop(); } catch {}
       }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: false,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        if (!this.active || this.cancelled || this.stopped) {
-          stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
-          return;
-        }
-        this.micStream = stream;
-      } catch (err: any) {
-        this.opts.onDiag?.('dictation_mic_recover_fail', String(err?.message || err || 'getUserMedia_failed'));
+      this.micStream = null;
+    }
+    if (this.opts.beforeMicStart) {
+      try { await this.opts.beforeMicStart(); } catch {}
+    }
+    await new Promise(resolve => setTimeout(resolve, nativeIos ? 150 : 50));
+    if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0) return;
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!this.active || this.cancelled || this.stopped) {
+        stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
         return;
       }
+      this.micStream = stream;
+    } catch (err: any) {
+      this.opts.onDiag?.('dictation_mic_recover_fail', String(err?.message || err || 'getUserMedia_failed'));
+      return;
     }
     try {
       await this._attachCaptureGraph(stream, null, false, true);
-      this.opts.onDiag?.('dictation_mic_recovered', `ctxState=${this.inputCtx?.state || 'none'} mode=scriptProcessor`);
+      this.opts.onDiag?.('dictation_mic_recovered', `freshMic=1 ctxState=${this.inputCtx?.state || 'none'} mode=scriptProcessor`);
     } catch (err: any) {
       this.opts.onDiag?.('dictation_mic_recover_fail', String(err?.message || err || 'attach_failed'));
     }
@@ -2242,6 +2323,9 @@ export class WalkStreamDictationSession {
     if (this.opts.beforeMicStart) {
       releaseWarmDictationMic();
       try { await this.opts.beforeMicStart(); } catch {}
+      if (isNativeIosShell() && !this.cancelled && !this.stopped) {
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
     } else {
       stream = takeWarmDictationMic();
       if (stream) {

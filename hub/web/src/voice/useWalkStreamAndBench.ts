@@ -206,10 +206,9 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
         speechPlayer: playerRef.current,
         beforeMicStart: isNativeIosShell()
           ? async () => {
-              // Release Swift's competing AVAudioEngine via the monotonic serialized gate BEFORE
-              // WebKit getUserMedia acquires full-duplex .playAndRecord, while guaranteeing an in-flight
-              // release can NEVER clobber a newer `app_background` keep-alive arming!
-              await bag.actions.syncNativeWalkKeepAlive(false, 'stream_start');
+              // Force-release Swift's AVAudioEngine / keepAlive / in-flight APNs briefing via the
+              // monotonic serialized gate BEFORE WebKit getUserMedia acquires full-duplex .playAndRecord!
+              await bag.actions.syncNativeWalkKeepAlive(false, 'stream_start', { force: true });
             }
           : undefined,
         callbacks: {
@@ -340,7 +339,10 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
           },
           onError: (msg, fatal) => {
             postNativeVoiceDiag('stream_error', `fatal=${fatal ? 1 : 0} msg=${msg.slice(0, 120)}`);
-            setLastActionBadge(`⚠️ ${msg.slice(0, 32)}`);
+            const friendlyMsg = /timed out waiting for the next audio packet/i.test(msg)
+              ? '麦克风音频流未送达，请再点一次重试'
+              : msg;
+            setLastActionBadge(`⚠️ ${friendlyMsg.slice(0, 32)}`);
             if (fatal) {
               setStreamConnecting(false);
               setStreamActiveLabel('');
@@ -350,7 +352,7 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
               if (walkOpenRef.current) {
                 void bag.actions.syncNativeWalkKeepAlive(true, 'stream_fatal_error', { force: true });
               }
-              if (!silentOnError) toast(`⚠️ ${msg}`);
+              if (!silentOnError) toast(`⚠️ ${friendlyMsg}`);
             }
           },
           onClose: () => {

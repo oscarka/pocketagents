@@ -396,9 +396,17 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
     };
     (window as any).__dshOnNativeBackgroundBriefingsSynced = (items: any[]) =>
       applyNativeSpokenBriefings(items, { triggerAutoListen: true });
+    let fgResumeTimer: any = null;
+    const clearFgResumeTimer = () => {
+      if (fgResumeTimer) {
+        clearTimeout(fgResumeTimer);
+        fgResumeTimer = null;
+      }
+    };
     const onVisSyncNative = () => {
       if (typeof document === 'undefined') return;
       if (document.visibilityState === 'hidden') {
+        clearFgResumeTimer();
         // User swiped to another app / Lock Screen:
         // 1) If live streaming is open, release WebKit getUserMedia so Bluetooth stays Hi-Fi A2DP stereo.
         // 2) UNCONDITIONALLY arm native Swift background keep-alive whenever Walk Mode is open — even if
@@ -424,6 +432,8 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         // Returning to foreground on the AI Walk tab: if user never said "退下" / paused manually,
         // automatically resume hands-free streaming (which drops to zero-traffic local VAD standby if silent)
         // so the user never has to tap the mic orb just because the phone locked briefly!
+        // On iOS native shell, give UIApplication + CoreAudio 650ms to finish transitioning
+        // `background -> inactive -> active` (and abort any in-flight APNs briefing) before connecting WS + mic.
         if (
           aiTabActiveRef.current
           && walkOpenRef.current
@@ -435,7 +445,10 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         ) {
           const cap = resolveClientStreamCapability(configRef.current);
           if (cap.supported) {
-            setTimeout(() => {
+            clearFgResumeTimer();
+            const settleMs = isNativeIosShell() ? 650 : 260;
+            fgResumeTimer = setTimeout(() => {
+              fgResumeTimer = null;
               if (
                 typeof document !== 'undefined'
                 && document.visibilityState === 'visible'
@@ -448,7 +461,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
               ) {
                 void bag.actions.startWalkListening({ isAutoFollowUp: true, noSpeechTimeoutMs: 14000, silentOnNoMic: true });
               }
-            }, 260);
+            }, settleMs);
           }
         }
       }
@@ -566,11 +579,16 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         playerRef.current?.stop();
         setWalkPhase('idle');
       }
+      const settleMs = isNativeIosShell() ? 650 : 260;
       setTimeout(() => {
-        if (walkOpenRef.current && walkPhaseRef.current === 'idle') {
+        if (
+          walkOpenRef.current
+          && walkPhaseRef.current === 'idle'
+          && (typeof document === 'undefined' || document.visibilityState === 'visible')
+        ) {
           void bag.actions.startWalkListening({ isAutoFollowUp: false });
         }
-      }, 260);
+      }, settleMs);
       return true;
     };
 
@@ -945,6 +963,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
 
     return () => {
       clearTimeout(initTimer);
+      clearFgResumeTimer();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisSyncNative);
       }
