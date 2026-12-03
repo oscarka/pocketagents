@@ -239,6 +239,23 @@ export function createVideoPlaybackController(deps = {}) {
     }
   }
 
+  function buildRetryFreshHlsSrc(rawSrc) {
+    if (!rawSrc || !rawSrc.includes('/fs/hls/index.m3u8')) return '';
+    try {
+      const u = new URL(rawSrc, locationRef ? locationRef.origin : 'http://localhost');
+      const freshMt = getHubState()?.mediaTicket || '';
+      if (freshMt) {
+        u.searchParams.set('mt', freshMt);
+      }
+      // Use `_hr` (client retry cache-buster) instead of `_rt` so Safari drops any stale negative
+      // error entry while Hub still serves any warm RAM-cached playlist/segment instantaneously.
+      u.searchParams.set('_hr', String(now()));
+      return `${u.pathname}?${u.searchParams.toString()}`;
+    } catch {
+      return '';
+    }
+  }
+
   function clearSmartVideoErrorBanner(videoEl) {
     if (!videoEl) return;
     if (videoEl.dataset) {
@@ -479,6 +496,17 @@ export function createVideoPlaybackController(deps = {}) {
       videoEl.src = singleIdxUrl;
       try { videoEl.load(); } catch { }
       return;
+    }
+
+    if (currentSrc.includes('/fs/hls/index.m3u8') && videoEl.dataset?.dshHlsRetryTried !== '1') {
+      const retryHlsUrl = buildRetryFreshHlsSrc(currentSrc);
+      if (retryHlsUrl) {
+        destroyHlsPlayer(videoEl);
+        videoEl.dataset.dshHlsRetryTried = '1';
+        videoEl.src = retryHlsUrl;
+        try { videoEl.load(); } catch { }
+        return;
+      }
     }
 
     if (currentSrc.includes('/fs/hls/') && videoEl.dataset?.fallbackSrc && videoEl.dataset?.dshHlsFailed !== '1') {

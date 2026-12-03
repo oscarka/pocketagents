@@ -49,10 +49,12 @@ export const wireCompactorMethods = {
           isActiveSelected ||
           (!lite && (isPinnedHot || topRecentTaskIds.has(nextTask?.id) || isRecentHour || isMinimalSingleHostFallback))
         const isRichLiveHot = isRunningOrApproval || isActiveSelected
+        const isStaleIdlePinned =
+          !isRichLiveHot && isPinnedHot && taskRecentTs < recentDayCutoffMs && !isMinimalSingleHostFallback
         const maxMsgs = lite
           ? (isRichLiveHot ? 6 : 2)
           : isHotSession
-            ? 14
+            ? (isStaleIdlePinned ? 4 : 14)
             : 3
         const rawTr = Array.isArray(nextTask?.transcript) ? nextTask.transcript : []
         const totalTranscriptCount = Math.max(Number(nextTask?.messageCount) || 0, rawTr.length)

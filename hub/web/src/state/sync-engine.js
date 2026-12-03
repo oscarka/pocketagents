@@ -69,6 +69,8 @@ export function createSyncEngine(deps = {}) {
   let sseSource = null;
   let sseConnected = false;
   let sseUsingLite = false;
+  let sseAnchoredSeq = 0;
+  let sseDesyncPendingReanchor = false;
   let sseReconnectTimer = null;
   let sseErrorCount = 0;
   let lastSseConnectAttemptAt = 0;
@@ -128,6 +130,8 @@ export function createSyncEngine(deps = {}) {
       sseSource = null;
     }
     sseConnected = false;
+    sseAnchoredSeq = 0;
+    sseDesyncPendingReanchor = false;
   }
 
   function reloadWithFreshAppShell(targetBuild = '') {
@@ -226,10 +230,10 @@ export function createSyncEngine(deps = {}) {
       }
     }
     const useFullEndpoint = hasLoadedInitialState;
-    const activeSid = String(getActiveSessionId() || '').trim();
-    const stateUrl = useFullEndpoint
-      ? (activeSid ? `/api/state?activeSession=${encodeURIComponent(activeSid)}` : '/api/state')
-      : (activeSid ? `/api/state?lite=1&activeSession=${encodeURIComponent(activeSid)}` : '/api/state?lite=1');
+    // Always fetch canonical `/api/state` (or `/api/state?lite=1`) without `?activeSession=` so
+    // the local wire projection matches `/api/events?delta=1&tp=1` bit-for-bit; cold chats hydrate
+    // via `/transcript?compact=1` into an isolated overlay without mutating `hubState`.
+    const stateUrl = useFullEndpoint ? '/api/state' : '/api/state?lite=1';
     const canAbort = typeof AbortController === 'function';
     const ctrl = canAbort ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
@@ -292,9 +296,26 @@ export function createSyncEngine(deps = {}) {
         renderAll();
         flushPendingDeepLink();
         void ensureLocalPushSubscriptionSynced();
+        const fetchedSeq = Number(data.stateSeq || 0);
+        const willRunFollowup = Boolean(
+          inFlightNeedsFollowup &&
+          !(inFlightFollowupMinSeq > 0 && fetchedSeq >= inFlightFollowupMinSeq)
+        );
+        const needSseReanchor = Boolean(
+          !willRunFollowup &&
+          sseSource &&
+          !isBackgroundSyncPaused() &&
+          (
+            sseDesyncPendingReanchor ||
+            (fetchedSeq > 0 && sseAnchoredSeq > 0 && fetchedSeq !== sseAnchoredSeq)
+          )
+        );
         if (isFullPayload && sseSource && sseUsingLite) {
           connectSSE();
-        } else if (!hasLoadedFullState && !fullStateUpgradeQueued) {
+        } else if (needSseReanchor) {
+          connectSSE();
+        }
+        if (!hasLoadedFullState && !fullStateUpgradeQueued) {
           // 首屏用 lite=1 实现 0.2s 秒开列表后，立即在后台静默拉取一次完整热会话状态（48,000 字无截断），
           // 使得用户点开任何近期会话时第 0 秒就是 100% 完整正文，彻底消灭点进会话 1 秒后内容突变与跳动！
           fullStateUpgradeQueued = true;
@@ -393,6 +414,7 @@ export function createSyncEngine(deps = {}) {
   }
 
   function scheduleSeqMismatchResync(targetSeq = 0) {
+    sseDesyncPendingReanchor = true;
     const nowMs = now();
     if (stateFetchInFlight) {
       inFlightNeedsFollowup = true;
@@ -442,6 +464,8 @@ export function createSyncEngine(deps = {}) {
     const tk = getToken();
     const currentState = getHubState();
     const knownSeq = hasLoadedInitialState ? Number(currentState?.stateSeq || 0) : 0;
+    sseAnchoredSeq = knownSeq;
+    sseDesyncPendingReanchor = false;
     sseUsingLite = !hasLoadedFullState;
     const url =
       '/api/events?initial=0&delta=1&tp=1&resync=1' +
@@ -496,7 +520,10 @@ export function createSyncEngine(deps = {}) {
             const pingData = JSON.parse(evt.data);
             const serverSeq = Number(pingData?.stateSeq || 0);
             const localSeq = Number(getHubState()?.stateSeq || 0);
-            if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+            if (serverSeq > 0 && localSeq > 0 && serverSeq === localSeq) {
+              sseAnchoredSeq = serverSeq;
+            } else if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+              sseDesyncPendingReanchor = true;
               lastPingSeqResyncAt = now();
               void fetchState({ silent: true, forceFresh: true, minSeq: serverSeq });
             }
@@ -516,6 +543,7 @@ export function createSyncEngine(deps = {}) {
           const parsed = evt?.data ? JSON.parse(evt.data) : null;
           targetSeq = Number(parsed?.stateSeq || 0);
         } catch { }
+        sseDesyncPendingReanchor = true;
         void fetchState({ silent: true, forceFresh: true, minSeq: targetSeq });
       });
       thisSource.addEventListener('rotate', () => {
@@ -547,6 +575,10 @@ export function createSyncEngine(deps = {}) {
             return;
           }
           lastSseStateAt = nowEvt;
+          if (!merged.stale) {
+            const nextDeltaSeq = Number(delta?.stateSeq || 0);
+            if (nextDeltaSeq > 0) sseAnchoredSeq = nextDeltaSeq;
+          }
           if (!merged.noop) {
             lastStateFetchAt = nowEvt;
             applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
@@ -571,6 +603,9 @@ export function createSyncEngine(deps = {}) {
           const data = JSON.parse(evt.data);
           if (data.ok) {
             hasLoadedInitialState = true;
+            const fullEvtSeq = Number(data?.stateSeq || 0);
+            if (fullEvtSeq > 0) sseAnchoredSeq = fullEvtSeq;
+            sseDesyncPendingReanchor = false;
             lastStateFetchAt = nowEvt;
             applyHubState(data);
             renderAll();

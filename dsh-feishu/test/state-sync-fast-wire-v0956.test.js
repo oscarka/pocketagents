@@ -164,7 +164,7 @@ test('v0.9.56 multi-host /api/state stays compact by cooling ancient idle second
   assert.ok(gzBytes < 80_000, `Expected compact 3-Mac /api/state < 80KB gzip, got ${gzBytes} bytes`)
 })
 
-test('v0.9.56 sync-engine passes activeSession param when chat open and skips redundant followup when already caught up', async () => {
+test('v0.9.56 sync-engine keeps canonical /api/state wire shape (matching SSE delta) and skips redundant followup when already caught up', async () => {
   const fetchedUrls = []
   let activeId = ''
   let hubState = { hosts: [], stateSeq: 0 }
@@ -194,7 +194,8 @@ test('v0.9.56 sync-engine passes activeSession param when chat open and skips re
   await sync.fetchState()
   assert.equal(fetchedUrls[0], '/api/state?lite=1')
 
-  // 2. Open a chat -> next full fetch carries ?activeSession=<id>, and mid-flight resync for seq=14 is coalesced & skipped since response returns seq=15!
+  // 2. Even with a chat open, full fetch MUST stay canonical `/api/state` (so SSE `taskPatches` never
+  //    drift from wire-shape mismatch!), and mid-flight resync for seq=14 is skipped since seq=15 >= 14.
   activeId = 'agy-ide:54f30912-304b-42fb-ba69-d166834b5d51'
   const p2 = sync.fetchState({ silent: true, forceFresh: true })
   // While p2 is in flight, SSE reports seq mismatch at stateSeq=14
@@ -205,7 +206,7 @@ test('v0.9.56 sync-engine passes activeSession param when chat open and skips re
   assert.equal(fetchedUrls.length, 2, 'must NOT fire a redundant 3rd /api/state when in-flight response already reached seq 15 >= 14')
   assert.equal(
     fetchedUrls[1],
-    '/api/state?activeSession=agy-ide%3A54f30912-304b-42fb-ba69-d166834b5d51',
+    '/api/state',
   )
 
   // Verify cold Mac fallback in chat-stage-renderer uses slim maxMessages: 14 (not 40)

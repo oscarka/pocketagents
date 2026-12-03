@@ -13444,37 +13444,44 @@ function useWalkWindowBridge(bag) {
 		walkExpanded,
 		walkPhase
 	]);
+	const refreshConfigInFlightRef = T(null);
 	const refreshConfig = async (silent = false) => {
+		if (refreshConfigInFlightRef.current) return refreshConfigInFlightRef.current;
 		if (!silent) setLoadingCfg(true);
-		try {
-			const res = await apiCall(`/api/voice/config?sessionId=${encodeURIComponent(voiceSessionIdRef.current)}`);
-			const data = await res.json().catch(() => null);
-			if (res.ok && data?.ok) {
-				const next = {
-					storageMode: data.storageMode || "memory",
-					catalog: Array.isArray(data.catalog) ? data.catalog : [],
-					credentials: Array.isArray(data.credentials) ? data.credentials : [],
-					profiles: Array.isArray(data.profiles) && data.profiles.length ? data.profiles : DEFAULT_CONFIG.profiles,
-					prefs: {
-						...DEFAULT_CONFIG.prefs,
-						...data.prefs || {}
-					},
-					activeProfile: data.activeProfile || DEFAULT_CONFIG.activeProfile,
-					streamCapability: data.streamCapability || void 0,
-					activePin: data.activePin || null
-				};
-				configLoadedRef.current = true;
-				configRef.current = next;
-				setConfig(next);
-				if (data.activePin) setActivePin(data.activePin);
-				if (data.activeDraft !== void 0) setActiveDraft(data.activeDraft || null);
-				playerRef.current?.setPlaybackRate(next.prefs.speechRate || 1);
-				window.__dshVoiceConfig = next;
-				window.dispatchEvent(new CustomEvent("dsh:voice-config", { detail: next }));
+		const runPromise = (async () => {
+			try {
+				const res = await apiCall(`/api/voice/config?sessionId=${encodeURIComponent(voiceSessionIdRef.current)}`);
+				const data = await res.json().catch(() => null);
+				if (res.ok && data?.ok) {
+					const next = {
+						storageMode: data.storageMode || "memory",
+						catalog: Array.isArray(data.catalog) ? data.catalog : [],
+						credentials: Array.isArray(data.credentials) ? data.credentials : [],
+						profiles: Array.isArray(data.profiles) && data.profiles.length ? data.profiles : DEFAULT_CONFIG.profiles,
+						prefs: {
+							...DEFAULT_CONFIG.prefs,
+							...data.prefs || {}
+						},
+						activeProfile: data.activeProfile || DEFAULT_CONFIG.activeProfile,
+						streamCapability: data.streamCapability || void 0,
+						activePin: data.activePin || null
+					};
+					configLoadedRef.current = true;
+					configRef.current = next;
+					setConfig(next);
+					if (data.activePin) setActivePin(data.activePin);
+					if (data.activeDraft !== void 0) setActiveDraft(data.activeDraft || null);
+					playerRef.current?.setPlaybackRate(next.prefs.speechRate || 1);
+					window.__dshVoiceConfig = next;
+					window.dispatchEvent(new CustomEvent("dsh:voice-config", { detail: next }));
+				}
+			} catch {} finally {
+				if (!silent) setLoadingCfg(false);
+				if (refreshConfigInFlightRef.current === runPromise) refreshConfigInFlightRef.current = null;
 			}
-		} catch {} finally {
-			if (!silent) setLoadingCfg(false);
-		}
+		})();
+		refreshConfigInFlightRef.current = runPromise;
+		return runPromise;
 	};
 	const syncNativeWalkKeepAlive = (active, reason, { force = false } = {}) => {
 		if (!isNativeIosShell()) return Promise.resolve(false);
@@ -16403,6 +16410,7 @@ function createGoalCopilotUi(deps) {
 	let activeAbortByKey = {};
 	let lastSessionStatusByKey = {};
 	let pendingSyncTimers = {};
+	let inFlightRefreshPromise = null;
 	function makeKey(hostId, agentId) {
 		return `${String(hostId || "local")}::${String(agentId || "")}`;
 	}
@@ -16416,56 +16424,65 @@ function createGoalCopilotUi(deps) {
 	function esc(s) {
 		return typeof deps.esc === "function" ? deps.esc(s) : String(s ?? "");
 	}
-	async function refreshConfig({ probeHealth = true } = {}) {
-		try {
-			const cfgRes = await fetch("/api/copilot/config", { headers: getAuthHeaders() });
-			if (!cfgRes.ok) {
+	async function refreshConfig({ probeHealth = true, force = false } = {}) {
+		if (inFlightRefreshPromise && !force) return inFlightRefreshPromise;
+		const runPromise = (async () => {
+			try {
+				const cfgRes = await fetch("/api/copilot/config", { headers: getAuthHeaders() });
+				if (!cfgRes.ok) {
+					pluginConfig = {
+						...pluginConfig,
+						loaded: true
+					};
+					renderForActiveSession();
+					return pluginConfig;
+				}
+				const base = (await cfgRes.json().catch(() => ({}))).config || {
+					enabled: false,
+					pluginUrl: "",
+					brainTarget: "none"
+				};
+				let connected = false;
+				let detail = null;
+				let error = "";
+				if (probeHealth && base.enabled && base.pluginUrl) {
+					const hRes = await fetch("/api/copilot/health", { headers: getAuthHeaders() }).catch(() => null);
+					const hData = hRes ? await hRes.json().catch(() => ({})) : {};
+					connected = Boolean(hData.connected);
+					detail = hData.detail || null;
+					error = hData.error || "";
+				}
+				pluginConfig = {
+					enabled: Boolean(base.enabled),
+					pluginUrl: base.pluginUrl || "",
+					hasAuthToken: Boolean(base.hasAuthToken),
+					authTokenPreview: base.authTokenPreview || "",
+					brainTarget: base.brainTarget || "none",
+					connected,
+					detail,
+					error,
+					loaded: true
+				};
+				renderForActiveSession();
+				deps.onPluginConfigChanged?.(pluginConfig);
+				if (pluginConfig.enabled) {
+					const active = deps.getActiveSession?.();
+					if (active) syncSessionPanel(active);
+				}
+				return pluginConfig;
+			} catch {
 				pluginConfig = {
 					...pluginConfig,
 					loaded: true
 				};
-				renderForActiveSession();
 				return pluginConfig;
 			}
-			const base = (await cfgRes.json().catch(() => ({}))).config || {
-				enabled: false,
-				pluginUrl: "",
-				brainTarget: "none"
-			};
-			let connected = false;
-			let detail = null;
-			let error = "";
-			if (probeHealth && base.pluginUrl) {
-				const hRes = await fetch("/api/copilot/health", { headers: getAuthHeaders() }).catch(() => null);
-				const hData = hRes ? await hRes.json().catch(() => ({})) : {};
-				connected = Boolean(hData.connected);
-				detail = hData.detail || null;
-				error = hData.error || "";
-			}
-			pluginConfig = {
-				enabled: Boolean(base.enabled),
-				pluginUrl: base.pluginUrl || "",
-				hasAuthToken: Boolean(base.hasAuthToken),
-				authTokenPreview: base.authTokenPreview || "",
-				brainTarget: base.brainTarget || "none",
-				connected,
-				detail,
-				error,
-				loaded: true
-			};
-			renderForActiveSession();
-			deps.onPluginConfigChanged?.(pluginConfig);
-			if (pluginConfig.enabled) {
-				const active = deps.getActiveSession?.();
-				if (active) syncSessionPanel(active);
-			}
-			return pluginConfig;
-		} catch {
-			pluginConfig = {
-				...pluginConfig,
-				loaded: true
-			};
-			return pluginConfig;
+		})();
+		inFlightRefreshPromise = runPromise;
+		try {
+			return await runPromise;
+		} finally {
+			if (inFlightRefreshPromise === runPromise) inFlightRefreshPromise = null;
 		}
 	}
 	function getPluginSummaryText() {
@@ -16496,7 +16513,10 @@ function createGoalCopilotUi(deps) {
 				error: data.error || "保存失败"
 			};
 		}
-		await refreshConfig({ probeHealth: true });
+		await refreshConfig({
+			probeHealth: true,
+			force: true
+		});
 		deps.showToast?.(pluginConfig.enabled ? pluginConfig.connected ? `✅ 插件已连接（${pluginConfig.detail?.name || "外部服务"}）` : "⚠️ 已保存，但外部插件服务暂不可达" : "已关闭外部插件");
 		return {
 			ok: true,
@@ -20592,6 +20612,8 @@ function createSyncEngine(deps = {}) {
 	let sseSource = null;
 	let sseConnected = false;
 	let sseUsingLite = false;
+	let sseAnchoredSeq = 0;
+	let sseDesyncPendingReanchor = false;
 	let sseReconnectTimer = null;
 	let sseErrorCount = 0;
 	let lastSseConnectAttemptAt = 0;
@@ -20647,6 +20669,8 @@ function createSyncEngine(deps = {}) {
 			sseSource = null;
 		}
 		sseConnected = false;
+		sseAnchoredSeq = 0;
+		sseDesyncPendingReanchor = false;
 	}
 	function reloadWithFreshAppShell(targetBuild = "") {
 		if (!windowRef || !windowRef.location) return;
@@ -20729,8 +20753,7 @@ function createSyncEngine(deps = {}) {
 			}
 		}
 		const useFullEndpoint = hasLoadedInitialState;
-		const activeSid = String(getActiveSessionId() || "").trim();
-		const stateUrl = useFullEndpoint ? activeSid ? `/api/state?activeSession=${encodeURIComponent(activeSid)}` : "/api/state" : activeSid ? `/api/state?lite=1&activeSession=${encodeURIComponent(activeSid)}` : "/api/state?lite=1";
+		const stateUrl = useFullEndpoint ? "/api/state" : "/api/state?lite=1";
 		const ctrl = typeof AbortController === "function" ? new AbortController() : null;
 		const timer = ctrl ? setTimeout(() => {
 			try {
@@ -20783,8 +20806,11 @@ function createSyncEngine(deps = {}) {
 				renderAll();
 				flushPendingDeepLink();
 				ensureLocalPushSubscriptionSynced();
+				const fetchedSeq = Number(data.stateSeq || 0);
+				const needSseReanchor = Boolean(!Boolean(inFlightNeedsFollowup && !(inFlightFollowupMinSeq > 0 && fetchedSeq >= inFlightFollowupMinSeq)) && sseSource && !isBackgroundSyncPaused() && (sseDesyncPendingReanchor || fetchedSeq > 0 && sseAnchoredSeq > 0 && fetchedSeq !== sseAnchoredSeq));
 				if (isFullPayload && sseSource && sseUsingLite) connectSSE();
-				else if (!hasLoadedFullState && !fullStateUpgradeQueued) {
+				else if (needSseReanchor) connectSSE();
+				if (!hasLoadedFullState && !fullStateUpgradeQueued) {
 					fullStateUpgradeQueued = true;
 					setTimeout(() => {
 						fullStateUpgradeQueued = false;
@@ -20892,6 +20918,7 @@ function createSyncEngine(deps = {}) {
 		}, 900);
 	}
 	function scheduleSeqMismatchResync(targetSeq = 0) {
+		sseDesyncPendingReanchor = true;
 		const nowMs = now();
 		if (stateFetchInFlight) {
 			inFlightNeedsFollowup = true;
@@ -20939,6 +20966,8 @@ function createSyncEngine(deps = {}) {
 		const tk = getToken();
 		const currentState = getHubState();
 		const knownSeq = hasLoadedInitialState ? Number(currentState?.stateSeq || 0) : 0;
+		sseAnchoredSeq = knownSeq;
+		sseDesyncPendingReanchor = false;
 		sseUsingLite = !hasLoadedFullState;
 		const url = "/api/events?initial=0&delta=1&tp=1&resync=1" + (sseUsingLite ? "&lite=1" : "") + (knownSeq > 0 ? "&seq=" + encodeURIComponent(String(knownSeq)) : "") + (tk ? "&token=" + encodeURIComponent(tk) : "");
 		try {
@@ -20981,7 +21010,9 @@ function createSyncEngine(deps = {}) {
 						const pingData = JSON.parse(evt.data);
 						const serverSeq = Number(pingData?.stateSeq || 0);
 						const localSeq = Number(getHubState()?.stateSeq || 0);
-						if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+						if (serverSeq > 0 && localSeq > 0 && serverSeq === localSeq) sseAnchoredSeq = serverSeq;
+						else if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
+							sseDesyncPendingReanchor = true;
 							lastPingSeqResyncAt = now();
 							fetchState({
 								silent: true,
@@ -21005,6 +21036,7 @@ function createSyncEngine(deps = {}) {
 					const parsed = evt?.data ? JSON.parse(evt.data) : null;
 					targetSeq = Number(parsed?.stateSeq || 0);
 				} catch {}
+				sseDesyncPendingReanchor = true;
 				fetchState({
 					silent: true,
 					forceFresh: true,
@@ -21041,6 +21073,10 @@ function createSyncEngine(deps = {}) {
 						return;
 					}
 					lastSseStateAt = nowEvt;
+					if (!merged.stale) {
+						const nextDeltaSeq = Number(delta?.stateSeq || 0);
+						if (nextDeltaSeq > 0) sseAnchoredSeq = nextDeltaSeq;
+					}
 					if (!merged.noop) {
 						lastStateFetchAt = nowEvt;
 						applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
@@ -21065,6 +21101,9 @@ function createSyncEngine(deps = {}) {
 					const data = JSON.parse(evt.data);
 					if (data.ok) {
 						hasLoadedInitialState = true;
+						const fullEvtSeq = Number(data?.stateSeq || 0);
+						if (fullEvtSeq > 0) sseAnchoredSeq = fullEvtSeq;
+						sseDesyncPendingReanchor = false;
 						lastStateFetchAt = nowEvt;
 						applyHubState(data);
 						renderAll();
@@ -22103,6 +22142,18 @@ function createVideoPlaybackController(deps = {}) {
 			return "";
 		}
 	}
+	function buildRetryFreshHlsSrc(rawSrc) {
+		if (!rawSrc || !rawSrc.includes("/fs/hls/index.m3u8")) return "";
+		try {
+			const u = new URL(rawSrc, locationRef ? locationRef.origin : "http://localhost");
+			const freshMt = getHubState()?.mediaTicket || "";
+			if (freshMt) u.searchParams.set("mt", freshMt);
+			u.searchParams.set("_hr", String(now()));
+			return `${u.pathname}?${u.searchParams.toString()}`;
+		} catch {
+			return "";
+		}
+	}
 	function clearSmartVideoErrorBanner(videoEl) {
 		if (!videoEl) return;
 		if (videoEl.dataset) delete videoEl.dataset.dshErrorBannerShown;
@@ -22283,6 +22334,18 @@ function createVideoPlaybackController(deps = {}) {
 				videoEl.load();
 			} catch {}
 			return;
+		}
+		if (currentSrc.includes("/fs/hls/index.m3u8") && videoEl.dataset?.dshHlsRetryTried !== "1") {
+			const retryHlsUrl = buildRetryFreshHlsSrc(currentSrc);
+			if (retryHlsUrl) {
+				destroyHlsPlayer(videoEl);
+				videoEl.dataset.dshHlsRetryTried = "1";
+				videoEl.src = retryHlsUrl;
+				try {
+					videoEl.load();
+				} catch {}
+				return;
+			}
 		}
 		if (currentSrc.includes("/fs/hls/") && videoEl.dataset?.fallbackSrc && videoEl.dataset?.dshHlsFailed !== "1") {
 			destroyHlsPlayer(videoEl);

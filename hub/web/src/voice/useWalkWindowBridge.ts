@@ -1,4 +1,4 @@
-import { useEffect } from 'preact/hooks';
+import { useEffect, useRef } from 'preact/hooks';
 import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 import {
   WalkWavRecorder,
@@ -107,36 +107,48 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   }, [walkOpen, walkExpanded, walkPhase]);
 
 
+  const refreshConfigInFlightRef = useRef<Promise<void> | null>(null);
+
   const refreshConfig = async (silent = false) => {
-    if (!silent) setLoadingCfg(true);
-    try {
-      const res = await apiCall(`/api/voice/config?sessionId=${encodeURIComponent(voiceSessionIdRef.current)}`);
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.ok) {
-        const next: VoiceConfigState = {
-          storageMode: data.storageMode || 'memory',
-          catalog: Array.isArray(data.catalog) ? data.catalog : [],
-          credentials: Array.isArray(data.credentials) ? data.credentials : [],
-          profiles: Array.isArray(data.profiles) && data.profiles.length ? data.profiles : DEFAULT_CONFIG.profiles,
-          prefs: { ...DEFAULT_CONFIG.prefs, ...(data.prefs || {}) },
-          activeProfile: data.activeProfile || DEFAULT_CONFIG.activeProfile,
-          streamCapability: data.streamCapability || undefined,
-          activePin: data.activePin || null,
-        };
-        configLoadedRef.current = true;
-        configRef.current = next;
-        setConfig(next);
-        if (data.activePin) setActivePin(data.activePin);
-        if (data.activeDraft !== undefined) setActiveDraft(data.activeDraft || null);
-        playerRef.current?.setPlaybackRate(next.prefs.speechRate || 1.0);
-        (window as any).__dshVoiceConfig = next;
-        window.dispatchEvent(new CustomEvent('dsh:voice-config', { detail: next }));
-      }
-    } catch {
-      // keep fallback native config when offline / unauthenticated
-    } finally {
-      if (!silent) setLoadingCfg(false);
+    if (refreshConfigInFlightRef.current) {
+      return refreshConfigInFlightRef.current;
     }
+    if (!silent) setLoadingCfg(true);
+    const runPromise = (async () => {
+      try {
+        const res = await apiCall(`/api/voice/config?sessionId=${encodeURIComponent(voiceSessionIdRef.current)}`);
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.ok) {
+          const next: VoiceConfigState = {
+            storageMode: data.storageMode || 'memory',
+            catalog: Array.isArray(data.catalog) ? data.catalog : [],
+            credentials: Array.isArray(data.credentials) ? data.credentials : [],
+            profiles: Array.isArray(data.profiles) && data.profiles.length ? data.profiles : DEFAULT_CONFIG.profiles,
+            prefs: { ...DEFAULT_CONFIG.prefs, ...(data.prefs || {}) },
+            activeProfile: data.activeProfile || DEFAULT_CONFIG.activeProfile,
+            streamCapability: data.streamCapability || undefined,
+            activePin: data.activePin || null,
+          };
+          configLoadedRef.current = true;
+          configRef.current = next;
+          setConfig(next);
+          if (data.activePin) setActivePin(data.activePin);
+          if (data.activeDraft !== undefined) setActiveDraft(data.activeDraft || null);
+          playerRef.current?.setPlaybackRate(next.prefs.speechRate || 1.0);
+          (window as any).__dshVoiceConfig = next;
+          window.dispatchEvent(new CustomEvent('dsh:voice-config', { detail: next }));
+        }
+      } catch {
+        // keep fallback native config when offline / unauthenticated
+      } finally {
+        if (!silent) setLoadingCfg(false);
+        if (refreshConfigInFlightRef.current === runPromise) {
+          refreshConfigInFlightRef.current = null;
+        }
+      }
+    })();
+    refreshConfigInFlightRef.current = runPromise;
+    return runPromise;
   };
 
   // Single serialized monotonic gate for Swift `setWalkBackgroundKeepAlive`:

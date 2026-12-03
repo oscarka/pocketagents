@@ -375,6 +375,9 @@ export function createHubServer({
   sseMinIntervalMs = Number.isFinite(Number(process.env.HUB_SSE_MIN_INTERVAL_MS))
     ? Number(process.env.HUB_SSE_MIN_INTERVAL_MS)
     : 80,
+  ssePingIntervalMs = Number.isFinite(Number(process.env.HUB_SSE_PING_INTERVAL_MS))
+    ? Number(process.env.HUB_SSE_PING_INTERVAL_MS)
+    : 12_000,
 } = {}) {
   let expectedToken = String(token ?? '').trim()
   if (requireToken) {
@@ -439,6 +442,48 @@ export function createHubServer({
   const activeHostSseCounts = new Map()
   const voiceDiagEvents = []
   const VOICE_DIAG_MAX_EVENTS = 120
+
+  // Short-lived bounded ring of recently served canonical state digests (keyed by stateSeq).
+  // Allows mobile SSE reconnects (`?seq=N`) to catch up via a single ~2KB `state_delta` even when
+  // 5+ tasks advance `hub.stateSeq` during a 1-3s 5G `/api/state` download or 240s SSE rotate,
+  // breaking the `resync -> /api/state -> seq_gap -> resync` infinite download loop.
+  const servedFullStateDigests = new Map()
+  const servedLiteStateDigests = new Map()
+  const MAX_SERVED_FULL_DIGESTS = 8
+  const MAX_SERVED_LITE_DIGESTS = 4
+  const SERVED_DIGEST_TTL_MS = 60_000
+
+  function rememberServedStateDigest(stateOrDigest, { lite = false, isDigest = false } = {}) {
+    if (!stateOrDigest) return
+    const seq = Number(stateOrDigest.stateSeq || 0)
+    if (!seq) return
+    const store = lite ? servedLiteStateDigests : servedFullStateDigests
+    const maxEntries = lite ? MAX_SERVED_LITE_DIGESTS : MAX_SERVED_FULL_DIGESTS
+    const nowMs = Date.now()
+    for (const [k, entry] of store.entries()) {
+      if (nowMs - entry.ts > SERVED_DIGEST_TTL_MS) store.delete(k)
+    }
+    const digest = isDigest ? stateOrDigest : captureStateDigest(stateOrDigest)
+    if (store.has(seq)) store.delete(seq)
+    store.set(seq, { digest, ts: nowMs })
+    while (store.size > maxEntries) {
+      const oldestKey = store.keys().next().value
+      store.delete(oldestKey)
+    }
+  }
+
+  function lookupServedStateDigest(seq, { lite = false } = {}) {
+    const numSeq = Number(seq || 0)
+    if (!numSeq) return null
+    const store = lite ? servedLiteStateDigests : servedFullStateDigests
+    const entry = store.get(numSeq)
+    if (!entry) return null
+    if (Date.now() - entry.ts > SERVED_DIGEST_TTL_MS) {
+      store.delete(numSeq)
+      return null
+    }
+    return entry.digest
+  }
 
   function checkApiAuthRateLimited(clientIp, nowMs = hub.now ? hub.now() : Date.now()) {
     const key = String(clientIp || 'unknown')
@@ -1276,6 +1321,9 @@ export function createHubServer({
         const activeSessionId = String(urlObj.searchParams.get('activeSession') || '').trim()
         const curDev = getAuthenticatedDevice(headers, urlObj)
         const fullState = hub.getFullState({ lite, activeSessionId })
+        if (!activeSessionId) {
+          rememberServedStateDigest(fullState, { lite })
+        }
         return {
           status: 200,
           json: {
@@ -2782,6 +2830,7 @@ export function createHubServer({
           lastSsePushAt = Date.now()
           if (wantDelta) {
             prevDigest = captureStateDigest(stateData)
+            rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
           }
           safeWrite(`event: state\ndata: ${JSON.stringify({ ok: true, ...stateData })}\n\n`)
         }
@@ -2794,6 +2843,7 @@ export function createHubServer({
             granularTasks: wantGranularTasks,
           })
           prevDigest = nextDigest
+          rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
           if (!hasChanges || !delta) return
           lastSsePushAt = Date.now()
           safeWrite(`event: state_delta\ndata: ${JSON.stringify({ ok: true, ...delta })}\n\n`)
@@ -2802,18 +2852,39 @@ export function createHubServer({
           if (wantDelta) {
             const curState = getEventState()
             if (clientSeq > 0 && clientSeq !== curState.stateSeq) {
-              if (wantResyncSignal) {
-                // Re-anchor server digest at current stateSeq and send a ~90B resync signal so the
-                // mobile client fetches gzipped `/api/state` instead of choking on a 1.6MB raw SSE frame.
-                prevDigest = captureStateDigest(curState)
-                safeWrite(
-                  `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0},"ts":${Date.now()}}\n\n`,
-                )
-              } else {
-                sendEvent(curState)
+              const cachedClientDigest = lookupServedStateDigest(clientSeq, { lite: useLite })
+              let sentCatchupDelta = false
+              if (cachedClientDigest) {
+                const catchup = buildStateDelta(cachedClientDigest, curState, {
+                  granularTasks: wantGranularTasks,
+                })
+                if (catchup.hasChanges && catchup.delta) {
+                  const catchupPayload = JSON.stringify({ ok: true, ...catchup.delta })
+                  if (!wantResyncSignal || Buffer.byteLength(catchupPayload, 'utf8') <= 65_536) {
+                    prevDigest = catchup.nextDigest
+                    rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+                    lastSsePushAt = Date.now()
+                    safeWrite(`event: state_delta\ndata: ${catchupPayload}\n\n`)
+                    sentCatchupDelta = true
+                  }
+                }
+              }
+              if (!sentCatchupDelta) {
+                if (wantResyncSignal) {
+                  // Re-anchor server digest at current stateSeq and send a ~90B resync signal so the
+                  // mobile client fetches gzipped `/api/state` instead of choking on a 1.6MB raw SSE frame.
+                  prevDigest = captureStateDigest(curState)
+                  rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+                  safeWrite(
+                    `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0},"ts":${Date.now()}}\n\n`,
+                  )
+                } else {
+                  sendEvent(curState)
+                }
               }
             } else {
               prevDigest = captureStateDigest(curState)
+              rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
               safeWrite(
                 `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(curState.stateSeq) || 0}}\n\n`,
               )
@@ -2856,8 +2927,21 @@ export function createHubServer({
         })
         const keepAlive = setInterval(() => {
           hub.checkHostLivenessTransitions()
-          safeWrite(`event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(hub.stateSeq) || 0}}\n\n`)
-        }, 12_000)
+          // Flush any pending coalesced delta BEFORE emitting `ping` and always report the
+          // stream's own anchored `prevDigest.stateSeq`, so `ping` never races a pending 1KB
+          // delta and falsely triggers a 240KB `/api/state` download on mobile!
+          if (pendingSseTimer) {
+            clearTimeout(pendingSseTimer)
+            pendingSseTimer = null
+            flushLatestState()
+          } else if (wantDelta && prevDigest && Number(hub.stateSeq || 0) !== Number(prevDigest.stateSeq || 0)) {
+            flushLatestState()
+          }
+          const pingSeq = wantDelta && prevDigest
+            ? (Number(prevDigest.stateSeq) || 0)
+            : (Number(hub.stateSeq) || 0)
+          safeWrite(`event: ping\ndata: {"ts":${Date.now()},"stateSeq":${pingSeq}}\n\n`)
+        }, ssePingIntervalMs)
         keepAlive.unref?.()
         const cleanupClientSse = () => {
           if (closed) return
@@ -2879,6 +2963,9 @@ export function createHubServer({
               if (pendingSseTimer) {
                 clearTimeout(pendingSseTimer)
                 pendingSseTimer = null
+              }
+              if (wantDelta && prevDigest) {
+                rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
               }
               safeWrite(`event: rotate\ndata: {"reason":"max_lifetime","ts":${Date.now()}}\n\n`)
               clearInterval(keepAlive)

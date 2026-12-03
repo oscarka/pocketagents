@@ -26,6 +26,7 @@ export function createGoalCopilotUi(deps) {
   let activeAbortByKey = {}
   let lastSessionStatusByKey = {}
   let pendingSyncTimers = {}
+  let inFlightRefreshPromise = null
 
   function makeKey(hostId, agentId) {
     return `${String(hostId || 'local')}::${String(agentId || '')}`
@@ -43,47 +44,60 @@ export function createGoalCopilotUi(deps) {
     return typeof deps.esc === 'function' ? deps.esc(s) : String(s ?? '')
   }
 
-  async function refreshConfig({ probeHealth = true } = {}) {
-    try {
-      const cfgRes = await fetch('/api/copilot/config', { headers: getAuthHeaders() })
-      if (!cfgRes.ok) {
-        pluginConfig = { ...pluginConfig, loaded: true }
+  async function refreshConfig({ probeHealth = true, force = false } = {}) {
+    if (inFlightRefreshPromise && !force) {
+      return inFlightRefreshPromise
+    }
+    const runPromise = (async () => {
+      try {
+        const cfgRes = await fetch('/api/copilot/config', { headers: getAuthHeaders() })
+        if (!cfgRes.ok) {
+          pluginConfig = { ...pluginConfig, loaded: true }
+          renderForActiveSession()
+          return pluginConfig
+        }
+        const cfgData = await cfgRes.json().catch(() => ({}))
+        const base = cfgData.config || { enabled: false, pluginUrl: '', brainTarget: 'none' }
+        let connected = false
+        let detail = null
+        let error = ''
+        if (probeHealth && base.enabled && base.pluginUrl) {
+          const hRes = await fetch('/api/copilot/health', { headers: getAuthHeaders() }).catch(() => null)
+          const hData = hRes ? await hRes.json().catch(() => ({})) : {}
+          connected = Boolean(hData.connected)
+          detail = hData.detail || null
+          error = hData.error || ''
+        }
+        pluginConfig = {
+          enabled: Boolean(base.enabled),
+          pluginUrl: base.pluginUrl || '',
+          hasAuthToken: Boolean(base.hasAuthToken),
+          authTokenPreview: base.authTokenPreview || '',
+          brainTarget: base.brainTarget || 'none',
+          connected,
+          detail,
+          error,
+          loaded: true,
+        }
         renderForActiveSession()
+        deps.onPluginConfigChanged?.(pluginConfig)
+        if (pluginConfig.enabled) {
+          const active = deps.getActiveSession?.()
+          if (active) void syncSessionPanel(active)
+        }
+        return pluginConfig
+      } catch {
+        pluginConfig = { ...pluginConfig, loaded: true }
         return pluginConfig
       }
-      const cfgData = await cfgRes.json().catch(() => ({}))
-      const base = cfgData.config || { enabled: false, pluginUrl: '', brainTarget: 'none' }
-      let connected = false
-      let detail = null
-      let error = ''
-      if (probeHealth && base.pluginUrl) {
-        const hRes = await fetch('/api/copilot/health', { headers: getAuthHeaders() }).catch(() => null)
-        const hData = hRes ? await hRes.json().catch(() => ({})) : {}
-        connected = Boolean(hData.connected)
-        detail = hData.detail || null
-        error = hData.error || ''
+    })()
+    inFlightRefreshPromise = runPromise
+    try {
+      return await runPromise
+    } finally {
+      if (inFlightRefreshPromise === runPromise) {
+        inFlightRefreshPromise = null
       }
-      pluginConfig = {
-        enabled: Boolean(base.enabled),
-        pluginUrl: base.pluginUrl || '',
-        hasAuthToken: Boolean(base.hasAuthToken),
-        authTokenPreview: base.authTokenPreview || '',
-        brainTarget: base.brainTarget || 'none',
-        connected,
-        detail,
-        error,
-        loaded: true,
-      }
-      renderForActiveSession()
-      deps.onPluginConfigChanged?.(pluginConfig)
-      if (pluginConfig.enabled) {
-        const active = deps.getActiveSession?.()
-        if (active) void syncSessionPanel(active)
-      }
-      return pluginConfig
-    } catch {
-      pluginConfig = { ...pluginConfig, loaded: true }
-      return pluginConfig
     }
   }
 
@@ -112,7 +126,7 @@ export function createGoalCopilotUi(deps) {
       deps.showToast?.(`⚠️ ${data.error || '保存失败'}`)
       return { ok: false, error: data.error || '保存失败' }
     }
-    await refreshConfig({ probeHealth: true })
+    await refreshConfig({ probeHealth: true, force: true })
     deps.showToast?.(
       pluginConfig.enabled
         ? pluginConfig.connected
