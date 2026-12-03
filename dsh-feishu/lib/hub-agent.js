@@ -144,7 +144,9 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
     )
 
     let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
-    let outboundTruncated = slicedTr.length < rawTr.length
+    // For hot sessions (16 recent messages kept intact), omitting older history >16 is normal pagination
+    // tracked by totalTranscriptCount/hasMoreTranscript — do NOT mark wireTruncated unless actual message text is truncated.
+    let outboundTruncated = !isHotSession && slicedTr.length < rawTr.length
     if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
       const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
       if (lastUser) {

@@ -191,8 +191,10 @@ export function createChatStageRenderer(deps = {}) {
       (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) &&
       (now() - (prevHostAttempt.at || 0) < 60000)
     );
+    const revChanged = Boolean(sessionRev && existing?.sessionRev && existing.sessionRev !== sessionRev);
     if (
       existing &&
+      !revChanged &&
       (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) &&
       (!sessionRev || existing.sessionRev === sessionRev || (now() - (existing.fetchedAt || 0) < 20000))
     ) {
@@ -228,7 +230,8 @@ export function createChatStageRenderer(deps = {}) {
         const prevLen = existing?.transcript?.length || 0;
         const prevLastLen = getLastAssistantTextLen(existing?.transcript);
         const nextLastLen = getLastAssistantTextLen(cloudTr);
-        if (!existing || cloudTr.length > prevLen || (cloudTr.length === prevLen && nextLastLen >= prevLastLen)) {
+        const revAdvanced = Boolean(effectiveRev && existing?.sessionRev && effectiveRev !== existing.sessionRev);
+        if (!existing || revAdvanced || cloudTr.length > prevLen || (cloudTr.length === prevLen && nextLastLen >= prevLastLen)) {
           hydratedWireTranscriptBySession.set(sessionId, {
             transcript: cloudTr,
             sessionRev: effectiveRev,

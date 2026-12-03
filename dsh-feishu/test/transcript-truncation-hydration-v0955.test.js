@@ -303,4 +303,107 @@ test('frontend transcript-merge helpers detect truncation, preserve richer repli
   const mergedDisjoint = mergeRicherTranscript(richHistory, brandNewWire, { sameRev: false, isRunning: false })
   assert.equal(mergedDisjoint.length, 2)
   assert.equal(mergedDisjoint[0].text, '一个全新主题的问题')
+
+  // Even if a stale cache had a longer old reply (3969 > 1160) AND sameRev, disjoint tails must NEVER overwrite newer wire!
+  const staleLongOld = [
+    { role: 'user', text: '旧需求 C16/C17/C19' },
+    { role: 'assistant', text: longReply(3969, 'OLD-3969') },
+  ]
+  const newerShorterWire = [
+    { role: 'user', text: 'A，但是需要更加精巧' },
+    { role: 'assistant', text: longReply(1160, 'NEW-1160') },
+  ]
+  assert.equal(
+    shouldKeepHydratedTranscript(
+      { transcript: staleLongOld, sessionRev: 'rev-new', complete: true },
+      newerShorterWire,
+      { status: 'idle', sessionRev: 'rev-new' },
+    ),
+    false,
+    'disjoint stale hydrated cache must NEVER be kept over newer live wire even if old reply was longer',
+  )
+  const mergedGuard = mergeRicherTranscript(staleLongOld, newerShorterWire, { sameRev: true, isRunning: false })
+  assert.equal(mergedGuard.at(-1).text.startsWith('[NEW-1160]'), true)
+})
+
+test('HubCore.getSessionFullTranscript evicts stale non-overlapping fullTranscriptCache instead of rolling chat back to older messages', () => {
+  const now = 1_796_270_000_000
+  const hub = new HubCore({ now: () => now })
+  const hostId = 'ccdemacbook-air'
+  const sid = 'agy-ide:114da586-71ef-4b4a-bf66-30eb83b33ea3'
+
+  const staleOldReply3969 = longReply(3969, 'OLD-C16-C19')
+  const staleCached40 = Array.from({ length: 38 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    text: `old-turn-${i} historical content`,
+  }))
+  staleCached40.push(
+    { role: 'user', text: '检查穿模' },
+    { role: 'assistant', text: staleOldReply3969 },
+  )
+
+  // Live heartbeat has scrolled >16 messages past the stale cache (zero overlap) and ends with shorter 1160-char new reply
+  const freshReply1160 = longReply(1160, 'NEW-STORMBOT-V2')
+  const live16 = Array.from({ length: 14 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    text: `newer-turn-${i + 100} fresh stormbot lookdev content`,
+  }))
+  live16.push(
+    { role: 'user', text: 'A，但是需要更加精巧' },
+    { role: 'assistant', text: freshReply1160 },
+  )
+
+  hub.hosts.set(hostId, {
+    hostId,
+    bridgeState: {
+      tasks: [
+        {
+          id: sid,
+          title: '暴风2026',
+          status: 'idle',
+          sessionRev: '1003:3634:idle:conclusion:',
+          messageCount: 184,
+          totalTranscriptCount: 184,
+          transcript: live16,
+        },
+      ],
+    },
+  })
+  hub.fullTranscriptCache.set(`${hostId}:${sid}`, {
+    at: now - 3600_000,
+    sessionRev: '800:2500:idle:conclusion:',
+    totalCount: 140,
+    transcript: staleCached40,
+  })
+
+  const res = hub.getSessionFullTranscript(hostId, sid, { compact: true })
+  assert.equal(res.ok, true)
+  assert.equal(res.fromCache, false, 'stale disjoint cache must NOT be served as fromCache=true')
+  assert.equal(res.hasMore, true, 'older history beyond live16 remains loadable on demand')
+  assert.equal(res.transcript.at(-1).text, freshReply1160, 'must return brand-new 1160-char reply, never old 3969-char cache')
+  assert.equal(hub.fullTranscriptCache.has(`${hostId}:${sid}`), false, 'obsolete cache entry must be evicted')
+
+  // Hot session with >16 messages whose latest reply is intact must NOT stamp wireTruncated=true in outbound compaction
+  const raw25 = Array.from({ length: 24 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    text: `hot-turn-${i}`,
+  }))
+  raw25.push({ role: 'assistant', text: freshReply1160 })
+  const out = compactOutboundBridgeStateForHeartbeat({
+    tasks: [
+      {
+        id: sid,
+        title: '暴风2026',
+        status: 'idle',
+        pinned: true,
+        updatedAt: now - 60_000,
+        lastActivity: now - 60_000,
+        messageCount: 184,
+        transcript: raw25,
+      },
+    ],
+  }, now)
+  assert.equal(out.tasks[0].transcript.length, 16)
+  assert.equal(out.tasks[0].totalTranscriptCount, 184)
+  assert.equal(Boolean(out.tasks[0].wireTruncated), false, 'hot session with intact 16-msg tail must not trigger spurious wireTruncated')
 })

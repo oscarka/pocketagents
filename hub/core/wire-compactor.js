@@ -239,12 +239,43 @@ export const wireCompactorMethods = {
     const liveTr = Array.isArray(liveTask?.transcript) ? liveTask.transcript : []
     if (!liveTask && !cached) return null
 
-    const getLastAsstLen = tr => {
-      if (!Array.isArray(tr)) return 0
+    const getLastAsstMsg = tr => {
+      if (!Array.isArray(tr)) return null
       for (let i = tr.length - 1; i >= 0; i -= 1) {
-        if (tr[i]?.role === 'assistant' && typeof tr[i]?.text === 'string') return tr[i].text.length
+        if (tr[i]?.role === 'assistant' && typeof tr[i]?.text === 'string') return tr[i]
       }
-      return 0
+      return null
+    }
+    const getLastAsstLen = tr => {
+      const m = getLastAsstMsg(tr)
+      return m ? m.text.length : 0
+    }
+    const sharesTextPrefix = (longerTxt, shorterTxt) => {
+      const a = String(longerTxt || '')
+      const b = String(shorterTxt || '')
+      if (!a || !b) return false
+      if (a === b) return true
+      const probeLen = Math.min(b.length, 80)
+      return probeLen >= 20 && a.startsWith(b.slice(0, probeLen))
+    }
+    const cacheTailMatchesLive = (cachedTr, liveArr) => {
+      if (!Array.isArray(liveArr) || liveArr.length === 0) return true
+      if (!Array.isArray(cachedTr) || cachedTr.length === 0) return false
+      const cLast = cachedTr[cachedTr.length - 1]
+      const lLast = liveArr[liveArr.length - 1]
+      if (cLast && lLast && cLast.role === lLast.role) {
+        const cTxt = String(cLast.text || '')
+        const lTxt = String(lLast.text || '')
+        if (cTxt === lTxt || sharesTextPrefix(cTxt, lTxt) || sharesTextPrefix(lTxt, cTxt)) {
+          return true
+        }
+      }
+      const cAsst = getLastAsstMsg(cachedTr)
+      const lAsst = getLastAsstMsg(liveArr)
+      if (cAsst && lAsst && (cAsst.text === lAsst.text || sharesTextPrefix(cAsst.text, lAsst.text))) {
+        return cLast?.role === lLast?.role
+      }
+      return false
     }
     const preferRicherMsg = (richMsg, liveMsg) => {
       if (!richMsg || !liveMsg || richMsg.role !== liveMsg.role) return liveMsg
@@ -296,15 +327,17 @@ export const wireCompactorMethods = {
       (cachedLen > liveTr.length || (cachedLen === liveTr.length && cachedLastAsstLen > liveLastAsstLen)),
     )
     if (cachedIsRicher) {
-      fromCache = true
       const revChanged = Boolean(
         cached.sessionRev && liveTask?.sessionRev && cached.sessionRev !== liveTask.sessionRev,
       )
-      if (liveTr.length === 0 || (cachedMatchesCurrentRev && cachedLastAsstLen >= liveLastAsstLen)) {
+      const tailCompatible = cacheTailMatchesLive(cached.transcript, liveTr)
+      if (liveTr.length === 0 || (cachedMatchesCurrentRev && tailCompatible && cachedLastAsstLen >= liveLastAsstLen)) {
+        fromCache = true
         bestTr = [...cached.transcript]
       } else {
         const matchIdx = findOverlapIdx(cached.transcript, liveTr)
         if (matchIdx >= 0) {
+          fromCache = true
           const mergedTail = liveTr.map((lm, offset) => preferRicherMsg(cached.transcript[matchIdx + offset], lm))
           bestTr = [...cached.transcript.slice(0, matchIdx), ...mergedTail]
         } else {
@@ -315,11 +348,19 @@ export const wireCompactorMethods = {
             ? liveTr.findIndex(m => m && msgHeadSig(m) === lastCachedSig)
             : -1
           if (lastCachedMatchInLive >= 0 && lastCachedMatchInLive < liveTr.length - 1) {
+            fromCache = true
             const mergedAnchor = preferRicherMsg(lastCached, liveTr[lastCachedMatchInLive])
             bestTr = [...cached.transcript.slice(0, -1), mergedAnchor, ...liveTr.slice(lastCachedMatchInLive + 1)]
-          } else {
+          } else if (tailCompatible && !revChanged) {
+            fromCache = true
             bestTr = [...cached.transcript]
-            if (revChanged) staleCache = true
+          } else {
+            // CRITICAL: liveTr has scrolled completely past cached.transcript (zero overlap & different tail).
+            // NEVER throw away newer live messages to serve a stale older cache! Evict obsolete cache & serve liveTr.
+            bestTr = [...liveTr]
+            fromCache = false
+            staleCache = true
+            this.fullTranscriptCache.delete(`${cleanHostId}:${cleanAgentId}`)
           }
         }
       }
@@ -328,7 +369,7 @@ export const wireCompactorMethods = {
     const totalCount = Math.max(
       Number(liveTask?.totalTranscriptCount) || 0,
       Number(liveTask?.messageCount) || 0,
-      Number(cached?.totalCount) || 0,
+      staleCache ? 0 : (Number(cached?.totalCount) || 0),
       bestTr.length,
     )
     const outTranscript = compact
@@ -362,10 +403,15 @@ export const wireCompactorMethods = {
       : bestTr
     const hasMore = outTranscript.length < totalCount || staleCache
     const lastOutAsstLen = getLastAsstLen(outTranscript)
-    const outTailWasEnrichedByCache = fromCache && lastOutAsstLen > liveLastAsstLen
+    const outLastAsst = getLastAsstMsg(outTranscript)
+    const liveLastAsst = getLastAsstMsg(liveTr)
+    const outTailSharesLivePrefix =
+      !liveLastAsst || (outLastAsst && sharesTextPrefix(outLastAsst.text, liveLastAsst.text))
+    const outTailWasEnrichedByCache =
+      fromCache && !staleCache && lastOutAsstLen > liveLastAsstLen && outTailSharesLivePrefix
     const maybeTruncated = Boolean(
       !outTailWasEnrichedByCache &&
-      !cachedMatchesCurrentRev &&
+      !(cachedMatchesCurrentRev && fromCache && !staleCache) &&
       (
         [280, 600, 2000, 2400].includes(lastOutAsstLen) ||
         (!fromCache && liveTask?.wireTruncated)

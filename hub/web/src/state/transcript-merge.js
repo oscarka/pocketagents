@@ -21,6 +21,36 @@ function msgHeadSig(m) {
   return `${m.role || ''}:${String(m.text || '').slice(0, 80)}`;
 }
 
+function sameOrTruncatedMessage(richMsg, wireMsg) {
+  if (!richMsg || !wireMsg || richMsg.role !== wireMsg.role) return false;
+  const richTxt = String(richMsg.text || '');
+  const wireTxt = String(wireMsg.text || '');
+  if (richTxt === wireTxt) return true;
+  if (!richTxt || !wireTxt) return false;
+  const probeLen = Math.min(wireTxt.length, 80);
+  if (richTxt.length >= wireTxt.length && probeLen >= 20 && richTxt.startsWith(wireTxt.slice(0, probeLen))) {
+    return true;
+  }
+  const revProbeLen = Math.min(richTxt.length, 80);
+  if (wireTxt.length > richTxt.length && revProbeLen >= 20 && wireTxt.startsWith(richTxt.slice(0, revProbeLen))) {
+    return true;
+  }
+  return false;
+}
+
+export function areTranscriptTailsCompatible(richTr, wireTr) {
+  const safeRich = Array.isArray(richTr) ? richTr : [];
+  const safeWire = Array.isArray(wireTr) ? wireTr : [];
+  if (safeWire.length === 0) return true;
+  if (safeRich.length === 0) return false;
+  const richLast = safeRich[safeRich.length - 1];
+  const wireLast = safeWire[safeWire.length - 1];
+  if (sameOrTruncatedMessage(richLast, wireLast)) return true;
+  const wireLastSig = msgHeadSig(wireLast);
+  if (wireLastSig && safeRich.some(m => msgHeadSig(m) === wireLastSig)) return true;
+  return false;
+}
+
 export function preferRicherMessage(richMsg, wireMsg) {
   if (!richMsg || !wireMsg || richMsg.role !== wireMsg.role) return wireMsg;
   const richTxt = String(richMsg.text || '');
@@ -70,10 +100,11 @@ export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunni
 
   const richLastLen = getLastAssistantTextLen(safeRich);
   const wireLastLen = getLastAssistantTextLen(safeWire);
+  const tailsCompatible = areTranscriptTailsCompatible(safeRich, safeWire);
 
-  // When revision matches and session is settled, keep the fuller hydrated/expanded snapshot directly
-  // so synthetic 2-message lite previews cannot drop intermediate messages between user & final reply.
-  if (sameRev && !isRunning && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) {
+  // When revision matches, tails are compatible, and session is settled, keep the fuller hydrated/expanded snapshot
+  // directly so synthetic 2-message lite previews cannot drop intermediate messages between user & final reply.
+  if (sameRev && !isRunning && tailsCompatible && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) {
     return [...safeRich];
   }
 
@@ -93,7 +124,7 @@ export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunni
     return [...safeRich.slice(0, -1), mergedAnchor, ...safeWire.slice(tailIdxInWire + 1)];
   }
 
-  if (sameRev && safeRich.length > safeWire.length) {
+  if (sameRev && tailsCompatible && safeRich.length > safeWire.length) {
     const extraCount = Math.max(0, safeRich.length - safeWire.length);
     const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[extraCount + offset], wm));
     return [...safeRich.slice(0, extraCount), ...mergedTail];
@@ -111,6 +142,16 @@ export function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, ta
     return false;
   }
   const safeWire = Array.isArray(rawWireTranscript) ? rawWireTranscript : [];
+  if (safeWire.length > 0) {
+    const tailsCompatible = areTranscriptTailsCompatible(hydratedWire.transcript, safeWire);
+    const hasOverlap = tailsCompatible || findTranscriptOverlapIndex(hydratedWire.transcript, safeWire) >= 0;
+    const lastRich = hydratedWire.transcript[hydratedWire.transcript.length - 1];
+    const lastRichSig = lastRich ? msgHeadSig(lastRich) : '';
+    const hasTailAnchorInWire = Boolean(lastRichSig && safeWire.some(m => msgHeadSig(m) === lastRichSig));
+    if (!hasOverlap && !hasTailAnchorInWire) {
+      return false;
+    }
+  }
   const hydratedLen = hydratedWire.transcript.length;
   const wireLen = safeWire.length;
   const hydratedLastLen = getLastAssistantTextLen(hydratedWire.transcript);

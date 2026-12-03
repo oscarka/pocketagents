@@ -19648,6 +19648,30 @@ function msgHeadSig(m) {
 	if (!m || typeof m !== "object") return "";
 	return `${m.role || ""}:${String(m.text || "").slice(0, 80)}`;
 }
+function sameOrTruncatedMessage(richMsg, wireMsg) {
+	if (!richMsg || !wireMsg || richMsg.role !== wireMsg.role) return false;
+	const richTxt = String(richMsg.text || "");
+	const wireTxt = String(wireMsg.text || "");
+	if (richTxt === wireTxt) return true;
+	if (!richTxt || !wireTxt) return false;
+	const probeLen = Math.min(wireTxt.length, 80);
+	if (richTxt.length >= wireTxt.length && probeLen >= 20 && richTxt.startsWith(wireTxt.slice(0, probeLen))) return true;
+	const revProbeLen = Math.min(richTxt.length, 80);
+	if (wireTxt.length > richTxt.length && revProbeLen >= 20 && wireTxt.startsWith(richTxt.slice(0, revProbeLen))) return true;
+	return false;
+}
+function areTranscriptTailsCompatible(richTr, wireTr) {
+	const safeRich = Array.isArray(richTr) ? richTr : [];
+	const safeWire = Array.isArray(wireTr) ? wireTr : [];
+	if (safeWire.length === 0) return true;
+	if (safeRich.length === 0) return false;
+	const richLast = safeRich[safeRich.length - 1];
+	const wireLast = safeWire[safeWire.length - 1];
+	if (sameOrTruncatedMessage(richLast, wireLast)) return true;
+	const wireLastSig = msgHeadSig(wireLast);
+	if (wireLastSig && safeRich.some((m) => msgHeadSig(m) === wireLastSig)) return true;
+	return false;
+}
 function preferRicherMessage(richMsg, wireMsg) {
 	if (!richMsg || !wireMsg || richMsg.role !== wireMsg.role) return wireMsg;
 	const richTxt = String(richMsg.text || "");
@@ -19688,7 +19712,8 @@ function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = fa
 	if (safeWire.length === 0) return [...safeRich];
 	const richLastLen = getLastAssistantTextLen(safeRich);
 	const wireLastLen = getLastAssistantTextLen(safeWire);
-	if (sameRev && !isRunning && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) return [...safeRich];
+	const tailsCompatible = areTranscriptTailsCompatible(safeRich, safeWire);
+	if (sameRev && !isRunning && tailsCompatible && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) return [...safeRich];
 	const matchIdx = findTranscriptOverlapIndex(safeRich, safeWire);
 	if (matchIdx >= 0) {
 		const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[matchIdx + offset], wm));
@@ -19705,7 +19730,7 @@ function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = fa
 			...safeWire.slice(tailIdxInWire + 1)
 		];
 	}
-	if (sameRev && safeRich.length > safeWire.length) {
+	if (sameRev && tailsCompatible && safeRich.length > safeWire.length) {
 		const extraCount = Math.max(0, safeRich.length - safeWire.length);
 		const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[extraCount + offset], wm));
 		return [...safeRich.slice(0, extraCount), ...mergedTail];
@@ -19716,6 +19741,13 @@ function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = fa
 function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, task = {}) {
 	if (!hydratedWire || !Array.isArray(hydratedWire.transcript) || hydratedWire.transcript.length === 0) return false;
 	const safeWire = Array.isArray(rawWireTranscript) ? rawWireTranscript : [];
+	if (safeWire.length > 0) {
+		const hasOverlap = areTranscriptTailsCompatible(hydratedWire.transcript, safeWire) || findTranscriptOverlapIndex(hydratedWire.transcript, safeWire) >= 0;
+		const lastRich = hydratedWire.transcript[hydratedWire.transcript.length - 1];
+		const lastRichSig = lastRich ? msgHeadSig(lastRich) : "";
+		const hasTailAnchorInWire = Boolean(lastRichSig && safeWire.some((m) => msgHeadSig(m) === lastRichSig));
+		if (!hasOverlap && !hasTailAnchorInWire) return false;
+	}
 	const hydratedLen = hydratedWire.transcript.length;
 	const wireLen = safeWire.length;
 	const hydratedLastLen = getLastAssistantTextLen(hydratedWire.transcript);
@@ -28525,7 +28557,8 @@ function createChatStageRenderer(deps = {}) {
 		const existingStillTruncated = Boolean(existing && !existing.complete && isLikelyTruncatedReplyText(existing.transcript));
 		const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
 		const alreadyTriedHostRecently = Boolean(prevHostAttempt && (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) && now() - (prevHostAttempt.at || 0) < 6e4);
-		if (existing && (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) && (!sessionRev || existing.sessionRev === sessionRev || now() - (existing.fetchedAt || 0) < 2e4)) return;
+		const revChanged = Boolean(sessionRev && existing?.sessionRev && existing.sessionRev !== sessionRev);
+		if (existing && !revChanged && (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) && (!sessionRev || existing.sessionRev === sessionRev || now() - (existing.fetchedAt || 0) < 2e4)) return;
 		hydratingWireSessionIds.add(sessionId);
 		try {
 			const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1`;
@@ -28553,7 +28586,8 @@ function createChatStageRenderer(deps = {}) {
 				const prevLen = existing?.transcript?.length || 0;
 				const prevLastLen = getLastAssistantTextLen(existing?.transcript);
 				const nextLastLen = getLastAssistantTextLen(cloudTr);
-				if (!existing || cloudTr.length > prevLen || cloudTr.length === prevLen && nextLastLen >= prevLastLen) hydratedWireTranscriptBySession.set(sessionId, {
+				const revAdvanced = Boolean(effectiveRev && existing?.sessionRev && effectiveRev !== existing.sessionRev);
+				if (!existing || revAdvanced || cloudTr.length > prevLen || cloudTr.length === prevLen && nextLastLen >= prevLastLen) hydratedWireTranscriptBySession.set(sessionId, {
 					transcript: cloudTr,
 					sessionRev: effectiveRev,
 					fetchedAt: now(),
