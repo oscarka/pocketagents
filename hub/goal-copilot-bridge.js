@@ -843,7 +843,7 @@ export class GoalCopilotBridge {
     const ctx = this._findTaskContext(hostId, agentId)
     const plugin = this._resolvePluginForCall(pluginId, ctx)
     if (!plugin || !plugin.enabled || !plugin.pluginUrl) {
-      return { status: 400, json: { ok: false, error: '请先在「设置 → 外部辅助插件」中启用并填写插件地址' } }
+      return { status: 400, json: { ok: false, error: '请先在「设置 → 扩展插件」中启用并填写插件地址' } }
     }
     const streamCandidates = resolvePluginEndpointCandidates(plugin.pluginUrl, '/api/panel/stream')
     const primaryStreamUrl = `${plugin.pluginUrl}${streamCandidates[0]}`

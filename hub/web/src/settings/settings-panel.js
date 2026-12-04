@@ -17,7 +17,7 @@ export const SETTINGS_SUBPAGE_TITLES = {
   password: '密码与配对登录',
   shares: '加密分享记录',
   capabilities: '各 AI 工具能力说明',
-  copilot: '目标副驾插件 (Beta)',
+  copilot: '扩展插件',
 };
 
 const SVG_ICONS = {
@@ -413,7 +413,7 @@ export function createSettingsPanel(deps) {
               onclick="openSettingsSubpage('copilot')"
             >
               <span class="ios-ico blue">${SVG_ICONS.target}</span>
-              <span class="ios-row-title">目标副驾插件 (Beta)</span>
+              <span class="ios-row-title">扩展插件</span>
               <span class="ios-row-val" id="settingsCopilotSummaryText">${deps.esc(typeof deps.getCopilotSummaryText === 'function' ? deps.getCopilotSummaryText() : '未启用')}</span>
               <span class="ios-chev">${SVG_ICONS.chev}</span>
             </button>

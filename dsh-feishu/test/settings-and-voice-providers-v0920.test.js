@@ -343,7 +343,7 @@ test('v0.9.20 settings-panel: renders 4 grouped sections ("模型与偏好") and
   assert.match(mockViewport.innerHTML, /AI 模型库/);
   assert.match(mockViewport.innerHTML, /AI 语音中控台/);
   assert.match(mockViewport.innerHTML, /聊天语音/);
-  assert.match(mockViewport.innerHTML, /目标副驾插件 \(Beta\)/);
+  assert.match(mockViewport.innerHTML, /扩展插件/);
   assert.match(mockViewport.innerHTML, /通知与通用/);
   assert.match(mockViewport.innerHTML, /安全与隐私/);
   assert.match(mockViewport.innerHTML, /更多/);
@@ -1079,7 +1079,7 @@ test('v0.9.41 decouples global AI Models pool from Walk Mode & Chat Voice with i
     '通知与通用',
     'AI 模型与供应商',
     '边走边听 (Beta)',
-    '目标副驾插件 (Beta)',
+    '扩展插件',
     '聊天语音',
     '2 个供应商',
     '跟随随行',

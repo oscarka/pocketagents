@@ -395,7 +395,7 @@ export function createGoalCopilotUi(deps) {
     if (!session) return
     const enabled = getEnabledPlugins()
     if (enabled.length === 0) {
-      deps.showToast?.('请先在「设置 → 外部辅助插件」中开启插件')
+      deps.showToast?.('请先在「设置 → 扩展插件」中开启插件')
       return
     }
     const pluginId = resolvePluginIdForSession(session, requestedPluginId)
@@ -868,7 +868,7 @@ export function createGoalCopilotUi(deps) {
       ? `
         <div class="ios-card">
           <div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:8px;">
-            <div class="settings-item-title">尚未添加外部辅助插件</div>
+            <div class="settings-item-title">尚未添加扩展插件</div>
             <div class="settings-item-desc">支持按协议接入 1 个或多个外部辅助服务：AI 回复下方展示建议与快捷按钮，并可按需开启受限反向投递（仅允许发消息，严禁审批）。</div>
           </div>
         </div>
@@ -911,7 +911,7 @@ export function createGoalCopilotUi(deps) {
     return `
       ${tokenBannerHtml}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div style="font-size:13px;color:var(--muted);">外部插件槽位（协议 v1.1 · 支持多插件隔离）</div>
+        <div style="font-size:13px;color:var(--muted);">扩展插件槽位（协议 v1.1 · 支持多插件隔离）</div>
         <button type="button" class="pill-action-btn primary" onclick="copilotStartAddPlugin()">➕ 新增插件</button>
       </div>
       ${listCardsHtml}

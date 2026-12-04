@@ -4164,6 +4164,12 @@ var EXACT_ZH_TO_EN = {
 	"去模型库添加百炼 / OpenAI Key ›": "Add DashScope / OpenAI Key ›",
 	"支持 OpenAI Realtime / 豆包 Seeduplex / 千问 Omni。只管极速语音对话，写代码依然是你电脑上的 Agent，所有操控均经后端安全护栏校验。": "Supports OpenAI Realtime / Doubao Seeduplex / Qwen Omni. Handles ultra-fast voice chat while your desktop Agents write code behind backend safety guardrails.",
 	"聊天输入框「按住说话」与「消息朗读」可从同一个模型库自由选择，也可一键同步中控台配置。": "Pick models for hold-to-talk and read-aloud from the shared Model Library, or sync from Control Center.",
+	"扩展插件": "Extensions",
+	"尚未添加扩展插件": "No Extensions Yet",
+	"扩展插件槽位（协议 v1.1 · 支持多插件隔离）": "Extension Slots (Protocol v1.1 · Multi-Plugin Isolation)",
+	"➕ 新增插件": "➕ Add Plugin",
+	"双向（仅限发消息）": "Bidirectional (Messages Only)",
+	"仅展示栏": "Panel Only",
 	"目标副驾插件 (Beta)": "Goal Copilot (Beta)",
 	"目标副驾插件": "Goal Copilot",
 	"启用外部辅助插件": "Enable External Plugin",
@@ -15330,7 +15336,7 @@ var SETTINGS_SUBPAGE_TITLES = {
 	password: "密码与配对登录",
 	shares: "加密分享记录",
 	capabilities: "各 AI 工具能力说明",
-	copilot: "目标副驾插件 (Beta)"
+	copilot: "扩展插件"
 };
 var SVG_ICONS = {
 	plus: "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.1\" stroke-linecap=\"round\"><path d=\"M12 5v14M5 12h14\"/></svg>",
@@ -15707,7 +15713,7 @@ function createSettingsPanel(deps) {
               onclick="openSettingsSubpage('copilot')"
             >
               <span class="ios-ico blue">${SVG_ICONS.target}</span>
-              <span class="ios-row-title">目标副驾插件 (Beta)</span>
+              <span class="ios-row-title">扩展插件</span>
               <span class="ios-row-val" id="settingsCopilotSummaryText">${deps.esc(typeof deps.getCopilotSummaryText === "function" ? deps.getCopilotSummaryText() : "未启用")}</span>
               <span class="ios-chev">${SVG_ICONS.chev}</span>
             </button>
@@ -16756,7 +16762,7 @@ function createGoalCopilotUi(deps) {
 	async function requestPanel(session, event = "manual_trigger", requestedPluginId = "") {
 		if (!session) return;
 		if (getEnabledPlugins().length === 0) {
-			deps.showToast?.("请先在「设置 → 外部辅助插件」中开启插件");
+			deps.showToast?.("请先在「设置 → 扩展插件」中开启插件");
 			return;
 		}
 		const pluginId = resolvePluginIdForSession(session, requestedPluginId);
@@ -17239,13 +17245,13 @@ function createGoalCopilotUi(deps) {
         </div>
       ` : ""}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div style="font-size:13px;color:var(--muted);">外部插件槽位（协议 v1.1 · 支持多插件隔离）</div>
+        <div style="font-size:13px;color:var(--muted);">扩展插件槽位（协议 v1.1 · 支持多插件隔离）</div>
         <button type="button" class="pill-action-btn primary" onclick="copilotStartAddPlugin()">➕ 新增插件</button>
       </div>
       ${plugins.length === 0 ? `
         <div class="ios-card">
           <div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:8px;">
-            <div class="settings-item-title">尚未添加外部辅助插件</div>
+            <div class="settings-item-title">尚未添加扩展插件</div>
             <div class="settings-item-desc">支持按协议接入 1 个或多个外部辅助服务：AI 回复下方展示建议与快捷按钮，并可按需开启受限反向投递（仅允许发消息，严禁审批）。</div>
           </div>
         </div>
