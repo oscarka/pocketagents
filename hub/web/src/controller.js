@@ -394,6 +394,7 @@ export function initHubController() {
   const {
     toggleMdPreviewMode,
     toggleHtmlPreviewMode,
+    toggleHtmlFitMode,
     openInlineHtmlPreview,
     openFullscreenHtmlFromPreview,
     closeFullscreenHtmlPreview,
@@ -1875,6 +1876,7 @@ export function initHubController() {
     openConversationDeepLink,
     toggleMdPreviewMode,
     toggleHtmlPreviewMode,
+    toggleHtmlFitMode,
     openInlineHtmlPreview,
     openFullscreenHtmlFromPreview,
     closeFullscreenHtmlPreview,

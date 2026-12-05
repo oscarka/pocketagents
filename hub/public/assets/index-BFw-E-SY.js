@@ -1278,6 +1278,14 @@ function Sheets() {
 	}, "⤓"), /* @__PURE__ */ k$1("button", {
 		type: "button",
 		class: "icon-pill-btn",
+		id: "htmlPreviewFitBtn",
+		"data-html-fit-btn": "1",
+		title: "切换适配屏幕或 1:1 原尺寸拖动",
+		style: "background:rgba(255,255,255,0.1);color:#e2e8f0;border-color:rgba(255,255,255,0.18);",
+		onClick: () => window.toggleHtmlFitMode?.()
+	}, "🔍 1:1"), /* @__PURE__ */ k$1("button", {
+		type: "button",
+		class: "icon-pill-btn",
 		id: "htmlPreviewModeBtn",
 		style: "background:rgba(255,255,255,0.1);color:#e2e8f0;border-color:rgba(255,255,255,0.18);",
 		onClick: () => window.toggleFullscreenHtmlSource?.()
@@ -4983,7 +4991,10 @@ var EXACT_ZH_TO_EN = {
 	"源码文件": "Source Code",
 	"📥 松开手指即可保存或分享图片": "📥 Release finger to save or share image",
 	"🌐 交互预览": "🌐 Live Preview",
+	"📐 适配": "📐 Fit",
+	"🔍 1:1": "🔍 1:1",
 	"⛶ 全屏体验": "⛶ Fullscreen",
+	"⛶ 全屏": "⛶ Full",
 	"🌐 预览": "🌐 Preview",
 	"</> 源码": "</> Source",
 	"‹ 返回对话": "‹ Back to Chat",
@@ -17473,11 +17484,245 @@ function resolveRelativeAssetPath(baseFilePath, assetRef) {
 	}
 	return (isAbs ? "/" : "") + baseParts.join("/");
 }
+function buildMobileFitAndSlideAdapterScript(initialFitMode = "fit") {
+	return `<script data-dsh-mobile-adapter="1">(function(){
+var fitMode='${initialFitMode === "actual" ? "actual" : "fit"}';
+var styleEl=null;
+var navEl=null;
+var stageEl=null;
+var stageNaturalW=0;
+var stageNaturalH=0;
+var slideEls=[];
+var isPagedDeck=false;
+var touchStartX=0;
+var touchStartY=0;
+var touchTracking=false;
+
+function ensureStyle(){
+  if(!styleEl){
+    styleEl=document.createElement('style');
+    styleEl.id='__dshFitStyle';
+    (document.head||document.documentElement).appendChild(styleEl);
+  }
+  return styleEl;
+}
+
+function detectSlides(){
+  var found=Array.prototype.slice.call(document.querySelectorAll('.slide,section[data-slide],.reveal .slides>section'));
+  if(found.length<=1){
+    slideEls=[];
+    isPagedDeck=false;
+    return;
+  }
+  var paged=(typeof window.showSlide==='function')||Boolean(document.querySelector('.reveal'));
+  if(!paged){
+    for(var i=0;i<found.length;i++){
+      var cs=window.getComputedStyle(found[i]);
+      if(cs.display==='none'||found[i].classList.contains('is-active')||found[i].classList.contains('active')){
+        paged=true;
+        break;
+      }
+    }
+  }
+  slideEls=paged?found:[];
+  isPagedDeck=paged;
+}
+
+function getActiveSlideIndex(){
+  if(!slideEls.length)return 0;
+  for(var i=0;i<slideEls.length;i++){
+    if(slideEls[i].classList.contains('is-active')||slideEls[i].classList.contains('active'))return i;
+  }
+  for(var j=0;j<slideEls.length;j++){
+    if(window.getComputedStyle(slideEls[j]).display!=='none')return j;
+  }
+  return 0;
+}
+
+function updateSlideNav(){
+  if(!navEl||!isPagedDeck)return;
+  var idx=getActiveSlideIndex();
+  var total=slideEls.length;
+  var lbl=navEl.querySelector('[data-dsh-slide-pos]');
+  if(lbl)lbl.textContent=(idx+1)+' / '+total;
+  var prevBtn=navEl.querySelector('[data-dsh-slide-prev]');
+  var nextBtn=navEl.querySelector('[data-dsh-slide-next]');
+  if(prevBtn){
+    prevBtn.disabled=idx<=0;
+    prevBtn.style.opacity=idx<=0?'0.38':'1';
+  }
+  if(nextBtn){
+    nextBtn.disabled=idx>=total-1;
+    nextBtn.style.opacity=idx>=total-1?'0.38':'1';
+  }
+}
+
+function dispatchSlideKey(dir){
+  var beforeIdx=getActiveSlideIndex();
+  var key=dir>0?'ArrowRight':'ArrowLeft';
+  var keyCode=dir>0?39:37;
+  var ev=new KeyboardEvent('keydown',{key:key,code:key,keyCode:keyCode,which:keyCode,bubbles:true,cancelable:true});
+  document.dispatchEvent(ev);
+  if(getActiveSlideIndex()===beforeIdx){
+    try{
+      if(window.Reveal&&typeof window.Reveal.next==='function'){
+        if(dir>0)window.Reveal.next();else window.Reveal.prev();
+      }else if(typeof window.showSlide==='function'){
+        var nextIdx=Math.max(0,Math.min(slideEls.length-1,beforeIdx+(dir>0?1:-1)));
+        window.showSlide(nextIdx);
+      }
+    }catch(e){}
+  }
+  updateSlideNav();
+  window.setTimeout(updateSlideNav,40);
+}
+
+function ensureSlideNav(){
+  detectSlides();
+  if(!isPagedDeck){
+    if(navEl&&navEl.parentNode)navEl.parentNode.removeChild(navEl);
+    navEl=null;
+    return;
+  }
+  if(!navEl){
+    navEl=document.createElement('div');
+    navEl.id='__dshSlideNav';
+    navEl.setAttribute('style','position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:2147483647;display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,0.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.18);box-shadow:0 8px 24px rgba(0,0,0,0.42);color:#f8fafc;font:600 12.5px/1 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;user-select:none;-webkit-user-select:none;');
+    navEl.innerHTML='<button type="button" data-dsh-slide-prev="1" style="border:none;background:rgba(255,255,255,0.14);color:#fff;border-radius:999px;padding:7px 12px;font:600 12px/1 -apple-system,sans-serif;white-space:nowrap;flex-shrink:0;cursor:pointer;">‹ 上一页</button><span data-dsh-slide-pos="1" style="min-width:44px;text-align:center;font-variant-numeric:tabular-nums;color:#e2e8f0;white-space:nowrap;flex-shrink:0;">1 / '+slideEls.length+'</span><button type="button" data-dsh-slide-next="1" style="border:none;background:rgba(255,255,255,0.14);color:#fff;border-radius:999px;padding:7px 12px;font:600 12px/1 -apple-system,sans-serif;white-space:nowrap;flex-shrink:0;cursor:pointer;">下一页 ›</button>';
+    var prevBtn=navEl.querySelector('[data-dsh-slide-prev]');
+    var nextBtn=navEl.querySelector('[data-dsh-slide-next]');
+    if(prevBtn)prevBtn.addEventListener('click',function(e){e.stopPropagation();dispatchSlideKey(-1);});
+    if(nextBtn)nextBtn.addEventListener('click',function(e){e.stopPropagation();dispatchSlideKey(1);});
+    (document.body||document.documentElement).appendChild(navEl);
+    if(typeof MutationObserver==='function'&&slideEls.length){
+      var mo=new MutationObserver(updateSlideNav);
+      for(var i=0;i<slideEls.length;i++){
+        mo.observe(slideEls[i],{attributes:true,attributeFilter:['class','style']});
+      }
+    }
+    window.addEventListener('hashchange',updateSlideNav);
+  }
+  updateSlideNav();
+}
+
+function detectStage(){
+  var cand=document.querySelector('.stage,.deck-stage,.slides-stage,.reveal .slides');
+  if(!cand&&isPagedDeck&&slideEls.length&&slideEls[0].parentElement&&slideEls[0].parentElement!==document.body){
+    cand=slideEls[0].parentElement;
+  }
+  if(cand){
+    var prevT=cand.style.transform;
+    cand.style.transform='none';
+    var w=cand.offsetWidth||Math.round(cand.getBoundingClientRect().width)||0;
+    var h=cand.offsetHeight||Math.round(cand.getBoundingClientRect().height)||0;
+    cand.style.transform=prevT;
+    if(w>=540&&h>=300){
+      stageEl=cand;
+      stageNaturalW=w;
+      stageNaturalH=h;
+      return;
+    }
+  }
+  stageEl=null;
+  stageNaturalW=0;
+  stageNaturalH=0;
+}
+
+function applyLayout(){
+  ensureSlideNav();
+  detectStage();
+  var vw=Math.max(200,window.innerWidth||document.documentElement.clientWidth||390);
+  var vh=Math.max(200,window.innerHeight||document.documentElement.clientHeight||500);
+  var st=ensureStyle();
+  var navPad=isPagedDeck?54:0;
+
+  if(stageEl&&stageNaturalW>0&&stageNaturalH>0){
+    document.documentElement.style.zoom='';
+    if(fitMode==='actual'){
+      stageEl.style.transform='';
+      stageEl.style.transformOrigin='';
+      st.textContent='@media print{#__dshSlideNav{display:none!important;}}html{width:auto!important;min-width:100%!important;height:auto!important;min-height:100%!important;margin:0!important;padding:0!important;overflow:auto!important;-webkit-overflow-scrolling:touch!important;}body{width:max-content!important;min-width:100%!important;height:auto!important;min-height:100%!important;margin:0!important;display:block!important;overflow:visible!important;padding:0 0 '+navPad+'px 0!important;box-sizing:border-box!important;}';
+      return;
+    }
+    var availW=vw;
+    var availH=Math.max(160,vh-navPad);
+    var scale=Math.min(availW/stageNaturalW,availH/stageNaturalH);
+    if(scale<0.995){
+      st.textContent='@media print{#__dshSlideNav{display:none!important;}}html{width:100%!important;height:100%!important;margin:0!important;padding:0!important;overflow:hidden!important;background:#0f172a!important;}body{width:100%!important;height:100%!important;margin:0!important;padding:0 0 '+navPad+'px 0!important;box-sizing:border-box!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;background:#0f172a!important;}';
+      stageEl.style.transform='scale('+scale.toFixed(4)+')';
+      stageEl.style.transformOrigin='center center';
+      stageEl.style.flexShrink='0';
+    }else{
+      st.textContent='@media print{#__dshSlideNav{display:none!important;}}';
+      stageEl.style.transform='';
+      stageEl.style.transformOrigin='';
+    }
+    return;
+  }
+
+  document.documentElement.style.zoom='';
+  st.textContent='@media print{#__dshSlideNav{display:none!important;}}';
+  var naturalW=Math.max(
+    document.documentElement?document.documentElement.scrollWidth:0,
+    document.body?document.body.scrollWidth:0
+  );
+  if(fitMode==='fit'&&naturalW>vw+16){
+    var z=Math.max(0.25,Math.min(1,vw/naturalW));
+    document.documentElement.style.zoom=z.toFixed(4);
+    st.textContent='@media print{#__dshSlideNav{display:none!important;}}html,body{overflow-x:hidden!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch!important;}';
+  }else if(fitMode==='actual'&&naturalW>vw+16){
+    st.textContent='@media print{#__dshSlideNav{display:none!important;}}html,body{overflow:auto!important;-webkit-overflow-scrolling:touch!important;}';
+  }
+}
+
+document.addEventListener('touchstart',function(e){
+  if(!isPagedDeck||fitMode!=='fit'||!e.touches||e.touches.length!==1)return;
+  if(e.target&&e.target.closest&&e.target.closest('#__dshSlideNav,button,a,input,textarea,select'))return;
+  touchTracking=true;
+  touchStartX=e.touches[0].clientX;
+  touchStartY=e.touches[0].clientY;
+},{passive:true});
+
+document.addEventListener('touchend',function(e){
+  if(!touchTracking||!e.changedTouches||!e.changedTouches.length)return;
+  touchTracking=false;
+  var dx=e.changedTouches[0].clientX-touchStartX;
+  var dy=e.changedTouches[0].clientY-touchStartY;
+  if(Math.abs(dx)>=42&&Math.abs(dx)>Math.abs(dy)*1.3){
+    dispatchSlideKey(dx<0?1:-1);
+  }
+},{passive:true});
+
+window.addEventListener('message',function(e){
+  if(e.source!==window.parent||!e.data||e.data.type!=='dsh:html-fit-mode')return;
+  fitMode=e.data.mode==='actual'?'actual':'fit';
+  applyLayout();
+});
+
+var rafId=0;
+function scheduleLayout(){
+  if(rafId)cancelAnimationFrame(rafId);
+  rafId=requestAnimationFrame(function(){rafId=0;applyLayout();});
+}
+window.addEventListener('resize',scheduleLayout);
+window.addEventListener('orientationchange',function(){window.setTimeout(scheduleLayout,120);});
+if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',function(){scheduleLayout();window.setTimeout(scheduleLayout,120);});
+}else{
+  scheduleLayout();
+  window.setTimeout(scheduleLayout,120);
+}
+window.addEventListener('load',function(){scheduleLayout();window.setTimeout(scheduleLayout,120);});
+})();<\/script>`;
+}
 function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
 	let html = String(rawHtml || "");
 	if (!html.trim()) return "<!doctype html><html><body></body></html>";
 	const originPrefixForCsp = opts.hostId && opts.mediaTicket ? String(opts.origin || "").replace(/\/+$/, "").replace(/[^a-zA-Z0-9:/.%-]/g, "") : "";
-	const injectedHead = `${`<meta http-equiv="Content-Security-Policy" content="default-src 'self'${originPrefixForCsp ? ` ${originPrefixForCsp}` : ""} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src * data: blob:; font-src * data: blob:; connect-src 'none'; form-action 'none';">`}${/<meta[^>]+name=["']viewport["']/i.test(html) ? "" : "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"}`;
+	const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'${originPrefixForCsp ? ` ${originPrefixForCsp}` : ""} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src * data: blob:; font-src * data: blob:; connect-src 'none'; form-action 'none';">`;
+	const viewportMeta = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">";
+	const historyGuardScript = opts.disableMobileAdapter === true ? "" : "<script data-dsh-sandbox-shim=\"1\">(function(){try{var h=window.history;if(!h)return;[\"replaceState\",\"pushState\"].forEach(function(k){var fn=h[k];if(typeof fn!==\"function\")return;h[k]=function(){try{return fn.apply(h,arguments);}catch(e){return undefined;}};});}catch(e){}})();<\/script>";
+	const injectedHead = `${cspMeta}${/<meta[^>]+name=["']viewport["']/i.test(html) ? "" : viewportMeta}${historyGuardScript}`;
 	if (/<head[^>]*>/i.test(html)) html = html.replace(/<head([^>]*)>/i, `<head$1>${injectedHead}`);
 	else if (/<html[^>]*>/i.test(html)) html = html.replace(/<html([^>]*)>/i, `<html$1><head>${injectedHead}</head>`);
 	else html = `<!doctype html><html><head><meta charset="utf-8">${injectedHead}</head><body>${html}</body></html>`;
@@ -17494,6 +17739,12 @@ function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
 			qp.set("mt", opts.mediaTicket);
 			return `${attrName}=${quote}${`${originPrefix}/api/hosts/${encodeURIComponent(opts.hostId)}/fs/stream?${qp.toString()}`}${quote}`;
 		});
+	}
+	if (opts.disableMobileAdapter !== true) {
+		const adapterScript = buildMobileFitAndSlideAdapterScript(opts.fitMode || "fit");
+		if (/<\/body>/i.test(html)) html = html.replace(/<\/body>/i, `${adapterScript}</body>`);
+		else if (/<\/html>/i.test(html)) html = html.replace(/<\/html>/i, `${adapterScript}</html>`);
+		else html = `${html}${adapterScript}`;
 	}
 	return html;
 }
@@ -22960,6 +23211,28 @@ function createHtmlSandboxController(deps = {}) {
 		renderAll();
 		renderFilePanes();
 	}
+	function syncHtmlFitButtons(mode) {
+		if (!documentRef || typeof documentRef.querySelectorAll !== "function") return;
+		const isActual = mode === "actual";
+		const label = getLangPref() === "en" ? isActual ? "📐 Fit" : "🔍 1:1" : isActual ? "📐 适配" : "🔍 1:1";
+		documentRef.querySelectorAll("[data-html-fit-btn=\"1\"]").forEach((btn) => {
+			btn.textContent = label;
+		});
+	}
+	function toggleHtmlFitMode() {
+		const nextMode = windowRef && windowRef.__dshHtmlFitMode === "actual" ? "fit" : "actual";
+		if (windowRef) windowRef.__dshHtmlFitMode = nextMode;
+		syncHtmlFitButtons(nextMode);
+		if (documentRef && typeof documentRef.querySelectorAll === "function") documentRef.querySelectorAll("iframe[data-dsh-html-frame=\"1\"]").forEach((frame) => {
+			try {
+				frame.contentWindow?.postMessage({
+					type: "dsh:html-fit-mode",
+					mode: nextMode
+				}, "*");
+			} catch {}
+		});
+		showToast(nextMode === "actual" ? "🔍 已切为 1:1 原尺寸（可单指拖动细看）" : "📐 已自动适配屏幕完整显示");
+	}
 	function rawCloseFullscreenHtmlPreview() {
 		activeHtmlOverlay = null;
 		const overlay = documentRef?.getElementById?.("htmlPreviewOverlay");
@@ -22972,24 +23245,41 @@ function createHtmlSandboxController(deps = {}) {
 		const body = documentRef?.getElementById?.("htmlPreviewOverlayBody");
 		const titleEl = documentRef?.getElementById?.("htmlPreviewOverlayTitle");
 		const modeBtn = documentRef?.getElementById?.("htmlPreviewModeBtn");
+		const fitBtn = documentRef?.getElementById?.("htmlPreviewFitBtn");
 		if (!overlay || !body || !activeHtmlOverlay) return;
+		const htmlFitMode = windowRef && windowRef.__dshHtmlFitMode === "actual" ? "actual" : "fit";
 		if (titleEl) titleEl.textContent = `🌐 ${activeHtmlOverlay.title || "HTML 交互预览"}`;
 		if (modeBtn) modeBtn.textContent = activeHtmlOverlay.showSource ? "🌐 预览" : "</> 源码";
+		if (fitBtn) {
+			fitBtn.style.display = activeHtmlOverlay.showSource ? "none" : "inline-flex";
+			fitBtn.textContent = htmlFitMode === "actual" ? "📐 适配" : "🔍 1:1";
+		}
 		if (activeHtmlOverlay.showSource) {
-			const numbered = String(activeHtmlOverlay.rawHtml || "").split("\n").map((line, idx) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:32px;text-align:right;flex-shrink:0;">${idx + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
+			const numbered = String(activeHtmlOverlay.rawHtml || "").split("\n").map((line, idx) => {
+				const displayLine = line.length > 4e3 ? line.replace(/(data:(?:image|font|audio|video)\/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=]{240,}/gi, (m, prefix) => `${prefix}...[已折叠 ${Math.max(1, Math.round((m.length - prefix.length) / 1024))} KB 内嵌资源，预览/复制/下载保留完整原文件]...`) : line;
+				return `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:32px;text-align:right;flex-shrink:0;">${idx + 1}</span><span style="white-space:pre;">${esc$1(displayLine)}</span></div>`;
+			}).join("");
 			body.style.background = "#0f172a";
 			body.innerHTML = `<div style="padding:14px 12px;color:#f8fafc;min-height:100%;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">${numbered}</div>`;
 		} else {
-			const srcdocAttr = escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(activeHtmlOverlay.rawHtml || "", {
+			const builtDoc = buildSandboxedHtmlSrcdoc(activeHtmlOverlay.rawHtml || "", {
 				hostId: activeHtmlOverlay.isInlineSnippet ? "" : activeHtmlOverlay.hostId || "",
 				relPath: activeHtmlOverlay.relPath || "",
 				cwd: activeHtmlOverlay.cwd || "",
 				agentId: activeHtmlOverlay.agentId || "",
 				mediaTicket: activeHtmlOverlay.isInlineSnippet ? "" : getHubState()?.mediaTicket || "",
-				origin: locationRef ? locationRef.origin : ""
-			}));
-			body.style.background = "#ffffff";
-			body.innerHTML = `<iframe title="${esc$1(activeHtmlOverlay.title || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${srcdocAttr}" style="width:100%;height:100%;min-height:100%;border:none;background:#ffffff;display:block;"></iframe>`;
+				origin: locationRef ? locationRef.origin : "",
+				fitMode: htmlFitMode
+			});
+			body.style.background = "#0f172a";
+			if (typeof body.querySelector === "function") {
+				body.innerHTML = `<iframe data-dsh-html-frame="1" title="${esc$1(activeHtmlOverlay.title || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:100%;min-height:100%;border:none;background:#0f172a;display:block;"></iframe>`;
+				const frame = body.querySelector("iframe[data-dsh-html-frame=\"1\"]");
+				if (frame) frame.srcdoc = builtDoc;
+			} else {
+				const srcdocAttr = escapeSrcdocAttr(builtDoc);
+				body.innerHTML = `<iframe data-dsh-html-frame="1" title="${esc$1(activeHtmlOverlay.title || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${srcdocAttr}" style="width:100%;height:100%;min-height:100%;border:none;background:#0f172a;display:block;"></iframe>`;
+			}
 		}
 		overlay.style.display = "flex";
 		applyLangToDom(overlay, getLangPref());
@@ -23058,6 +23348,7 @@ function createHtmlSandboxController(deps = {}) {
 		getActiveHtmlOverlay: () => activeHtmlOverlay,
 		toggleMdPreviewMode,
 		toggleHtmlPreviewMode,
+		toggleHtmlFitMode,
 		rawCloseFullscreenHtmlPreview,
 		renderFullscreenHtmlOverlay,
 		openFullscreenHtmlOverlay,
@@ -24150,6 +24441,12 @@ function createFileExportController(deps = {}) {
 }
 // hub/web/src/media/file-preview-controller.js
 var FILES_CARD_STATE_KEY = "dsh_files_card_state_v1";
+function buildNumberedSourceHtml(content) {
+	return String(content || "").split("\n").map((line, i) => {
+		const displayLine = line.length > 4e3 ? line.replace(/(data:(?:image|font|audio|video)\/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=]{240,}/gi, (m, prefix) => `${prefix}...[已折叠 ${Math.max(1, Math.round((m.length - prefix.length) / 1024))} KB 内嵌资源，预览/复制/下载保留完整原文件]...`) : line;
+		return `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(displayLine)}</span></div>`;
+	}).join("");
+}
 function buildVideoQualityControlsHtml(hostId, videoMetaUi, inDrawer) {
 	if (!videoMetaUi?.canHls) return `<button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr$1(hostId)}', ${inDrawer ? "true" : "false"})">${esc$1(videoMetaUi?.toggleLabel || "🔄 播不出？转码兼容播放")}</button>`;
 	const activeQ = videoMetaUi.activeQuality || "auto";
@@ -24624,7 +24921,7 @@ function createFilePreviewController(deps = {}) {
             <span style="font-weight:700;color:var(--text);">${esc$1(String(filePreviewLoading.relPath || "").split("/").filter(Boolean).pop() || "文件")}</span>
             <span style="width:56px;"></span>
           </div>
-          <div style="padding:16px 12px;background:#0f172a;min-height:300px;">
+          <div style="flex:1;padding:16px 12px;background:#0f172a;min-height:320px;display:flex;align-items:center;justify-content:center;">
             ${fileLoadingSpinnerHtml("正在读取文件内容…")}
           </div>
         `;
@@ -24645,19 +24942,21 @@ function createFilePreviewController(deps = {}) {
 			const previewKey = `${stableStamp}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
 			if (body.dataset.dshPreviewKey === previewKey && body.querySelector(".file-preview-body")) return;
 			body.dataset.dshPreviewKey = previewKey;
-			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
+			const numberedHtml = kind === "text" && !(isHtml && !rawHtmlMode) && !(isMarkdown && !rawMdMode) ? buildNumberedSourceHtml(preview.content || "") : "";
 			const canToggleOrigImg = kind === "image" && Boolean(preview.streamUrl) && !/\.(svg|gif)$/i.test(preview.name || "") && (!preview.size || preview.size > 122880);
 			const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, found.session?.cwd || "", found.session?.id || "");
 			const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
 			const videoMetaUi = kind === "video" ? describeVideoPreviewStatus(preview) : null;
-			const htmlSrcdocAttr = isHtml && !rawHtmlMode ? escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(preview.content || "", {
+			const htmlFitMode = windowRef && windowRef.__dshHtmlFitMode === "actual" ? "actual" : "fit";
+			const builtHtmlDoc = isHtml && !rawHtmlMode ? buildSandboxedHtmlSrcdoc(preview.content || "", {
 				hostId: host.hostId,
 				relPath: preview.relPath || preview.name || "",
 				cwd: fileProjectCwd || found.session?.cwd || "",
 				agentId: preview.agentId || found.session?.id || "",
 				mediaTicket: mt,
-				origin: locationRef ? locationRef.origin : ""
-			})) : "";
+				origin: locationRef ? locationRef.origin : "",
+				fitMode: htmlFitMode
+			}) : "";
 			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, true) : kind === "video" ? `<div class="file-preview-body" style="padding:16px 12px;background:#0f172a;min-height:320px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
                <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
@@ -24670,8 +24969,8 @@ function createFilePreviewController(deps = {}) {
                    <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
                    <div style="font-size:12.5px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
                    ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "file")}', this)">⬇️ 保存/分享文件</button>` : ""}
-                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:420px;">
-                   <iframe class="drawer-preview-iframe" title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}"></iframe>
+                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#0f172a;">
+                   <iframe class="drawer-preview-iframe" data-dsh-html-frame="1" title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer"></iframe>
                  </div>` : isMarkdown && !rawMdMode ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
                      ${formatAssistantText(preview.content || "")}
                    </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
@@ -24683,7 +24982,8 @@ function createFilePreviewController(deps = {}) {
             <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
             <span class="file-preview-header-name" title="${esc$1(preview.name)}">${esc$1(preview.name)}</span>
             <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', true)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
+              ${isHtml && !rawHtmlMode ? `<button class="icon-pill-btn" data-html-fit-btn="1" title="切换适配屏幕或 1:1 拖动" onclick="toggleHtmlFitMode()">${htmlFitMode === "actual" ? "📐 适配" : "🔍 1:1"}</button>` : ""}
+              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', true)">⛶ 全屏</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
               ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? "📖 渲染" : "</> 源码"}</button>` : ""}
               ${headerExportBtnHtml}
               <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="quoteFileIntoChat('${escJsStr$1(preview.relPath || preview.name)}')">📎 引用</button>
@@ -24691,7 +24991,10 @@ function createFilePreviewController(deps = {}) {
           </div>
           ${previewBodyHtml}
         `;
-			if (isMarkdown && !rawMdMode) hydrateInlineChatImages(found.session, body);
+			if (isHtml && !rawHtmlMode) {
+				const htmlFrame = body.querySelector?.("iframe[data-dsh-html-frame=\"1\"]");
+				if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
+			} else if (isMarkdown && !rawMdMode) hydrateInlineChatImages(found.session, body);
 			else if (kind === "video") {
 				delete preview._resumeAtSec;
 				delete preview._resumeAutoPlay;
@@ -24979,6 +25282,50 @@ function createFilePreviewController(deps = {}) {
 			seq: loadSeq
 		};
 		renderAll();
+		if (!isDemoMode && isHtmlFileName(cleanRelPath) && (!knownSize || knownSize <= 8388608)) try {
+			const streamQuery = new URLSearchParams({
+				path: cleanRelPath,
+				...cwd ? { cwd: String(cwd) } : {},
+				...agentId ? { agentId: String(agentId) } : {}
+			}).toString();
+			const streamUrl = `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`;
+			const streamRes = await apiFetch(streamUrl);
+			if (loadSeq !== filePreviewLoadSeq) return;
+			if (streamRes.ok) {
+				const fullHtml = await streamRes.text();
+				if (loadSeq !== filePreviewLoadSeq) return;
+				const ext = baseName.includes(".") ? "." + (baseName.split(".").pop() || "").toLowerCase() : ".html";
+				const byteLen = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(fullHtml).length : fullHtml.length;
+				pinPreviewBox({
+					ok: true,
+					at: now(),
+					agentId: agentId || "",
+					relPath: cleanRelPath,
+					name: baseName,
+					ext,
+					kind: "text",
+					size: knownSize || byteLen,
+					truncated: false,
+					_fullHtmlFetched: true,
+					content: fullHtml,
+					streamUrl,
+					_retryContext: retryContext,
+					_showInDrawer: Boolean(inDrawer),
+					_showInMain: !inDrawer
+				});
+				return;
+			}
+			if (streamRes.status !== 404) {
+				const errJson = await streamRes.json().catch(() => null);
+				if (errJson?.error) {
+					showToast("❌ 读取网页失败：" + errJson.error);
+					pinErrorPreview(errJson.error);
+					return;
+				}
+			}
+		} catch {
+			if (loadSeq !== filePreviewLoadSeq) return;
+		}
 		try {
 			const qp = new URLSearchParams({
 				cwd: String(cwd || ""),
@@ -25112,19 +25459,21 @@ function createFilePreviewController(deps = {}) {
 			const previewKey = `${stableStamp}:${preview.relPath || ""}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? rawMdMode ? "raw" : "md" : ""}:${isHtml ? rawHtmlMode ? "raw-html" : "html" : ""}:${(preview.content || "").length}:${preview._loadError || ""}`;
 			if (container.dataset.dshPreviewKey === previewKey && container.querySelector(".file-preview-body")) return;
 			container.dataset.dshPreviewKey = previewKey;
-			const numberedHtml = String(preview.content || "").split("\n").map((line, i) => `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc$1(line)}</span></div>`).join("");
+			const numberedHtml = kind === "text" && !(isHtml && !rawHtmlMode) && !(isMarkdown && !rawMdMode) ? buildNumberedSourceHtml(preview.content || "") : "";
 			const canToggleOrigImg = kind === "image" && Boolean(preview.streamUrl) && !/\.(svg|gif)$/i.test(preview.name || "") && (!preview.size || preview.size > 122880);
 			const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, fileProjectCwd || firstSession?.cwd || "", agentId || "");
 			const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
 			const videoMetaUi = kind === "video" ? describeVideoPreviewStatus(preview) : null;
-			const htmlSrcdocAttr = isHtml && !rawHtmlMode ? escapeSrcdocAttr(buildSandboxedHtmlSrcdoc(preview.content || "", {
+			const htmlFitMode = windowRef && windowRef.__dshHtmlFitMode === "actual" ? "actual" : "fit";
+			const builtHtmlDoc = isHtml && !rawHtmlMode ? buildSandboxedHtmlSrcdoc(preview.content || "", {
 				hostId: host.hostId,
 				relPath: preview.relPath || preview.name || "",
 				cwd: fileProjectCwd || firstSession?.cwd || "",
 				agentId: preview.agentId || agentId || "",
 				mediaTicket: mt,
-				origin: locationRef ? locationRef.origin : ""
-			})) : "";
+				origin: locationRef ? locationRef.origin : "",
+				fitMode: htmlFitMode
+			}) : "";
 			const previewBodyHtml = kind === "error" ? buildPreviewErrorBodyHtml(preview, host.hostId, false) : kind === "video" ? `<div class="file-preview-body" style="padding:18px 14px;background:#0f172a;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
                <video class="file-preview-video" data-hls-src="${esc$1(videoHlsSrc(preview, mt))}" data-fallback-src="${esc$1(videoPreviewSrc(preview, mt))}" data-video-bytes="${Number(preview.size || 0)}" data-video-quality="${esc$1(activeVideoQ)}" ${preview._resumeAtSec ? `data-resume-at-sec="${Number(preview._resumeAtSec)}"` : ""} ${preview._resumeAutoPlay ? "data-resume-auto-play=\"1\"" : ""} data-dsh-universal-direct="${preview.videoProbe?.universalDirectPlay ? "1" : "0"}" controls playsinline webkit-playsinline preload="metadata" onplay="onSmartVideoPlay(this)" onpause="onSmartVideoPauseOrEnd(this)" onended="onSmartVideoPauseOrEnd(this)" onloadedmetadata="onSmartVideoLoadedMeta(this)" onerror="onSmartVideoError(this)"></video>
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
@@ -25137,8 +25486,8 @@ function createFilePreviewController(deps = {}) {
                    <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc$1(preview.name)}</div>
                    <div style="font-size:13px;">二进制文件（${esc$1(formatBytes(preview.size))}），不支持直接文本预览</div>
                    ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr$1(dlUrl)}', '${escJsStr$1(preview.name || "file")}', this)">⬇️ 保存/分享文件</button>` : ""}
-                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:calc(100% - 44px);">
-                   <iframe title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}" style="width:100%;height:calc(100vh - 150px);min-height:460px;border:none;background:#ffffff;display:block;"></iframe>
+                 </div>` : isHtml && !rawHtmlMode ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#0f172a;min-height:calc(100% - 44px);">
+                   <iframe data-dsh-html-frame="1" title="${esc$1(preview.name || "HTML Preview")}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:calc(100dvh - 140px);min-height:460px;border:none;background:#0f172a;display:block;"></iframe>
                  </div>` : isMarkdown && !rawMdMode ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
                      ${formatAssistantText(preview.content || "")}
                    </div>` : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">
@@ -25150,6 +25499,7 @@ function createFilePreviewController(deps = {}) {
             <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr$1(host.hostId)}')">‹ 返回文件列表</button>
             <span class="file-preview-header-name" title="${esc$1(preview.name)}">${esc$1(preview.name)}</span>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${isHtml && !rawHtmlMode ? `<button class="icon-pill-btn" data-html-fit-btn="1" title="切换适配屏幕或 1:1 拖动" onclick="toggleHtmlFitMode()">${htmlFitMode === "actual" ? "📐 适配" : "🔍 1:1"}</button>` : ""}
               ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr$1(host.hostId)}', false)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? "🌐 预览" : "</> 源码"}</button>` : ""}
               ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? "📖 渲染" : "</> 源码"}</button>` : ""}
               ${headerExportBtnHtml}
@@ -25159,7 +25509,10 @@ function createFilePreviewController(deps = {}) {
           </div>
           ${previewBodyHtml}
         `;
-			if (isMarkdown && !rawMdMode && firstSession) hydrateInlineChatImages({
+			if (isHtml && !rawHtmlMode) {
+				const htmlFrame = container.querySelector?.("iframe[data-dsh-html-frame=\"1\"]");
+				if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
+			} else if (isMarkdown && !rawMdMode && firstSession) hydrateInlineChatImages({
 				...firstSession,
 				hostId: host.hostId
 			}, container);
@@ -36544,7 +36897,7 @@ function initHubController() {
 		renderAll: () => renderAll(),
 		renderFilePanes
 	});
-	const { toggleMdPreviewMode, toggleHtmlPreviewMode, openInlineHtmlPreview, openFullscreenHtmlFromPreview, closeFullscreenHtmlPreview, toggleFullscreenHtmlSource, reloadFullscreenHtmlPreview } = htmlSandboxCtrl;
+	const { toggleMdPreviewMode, toggleHtmlPreviewMode, toggleHtmlFitMode, openInlineHtmlPreview, openFullscreenHtmlFromPreview, closeFullscreenHtmlPreview, toggleFullscreenHtmlSource, reloadFullscreenHtmlPreview } = htmlSandboxCtrl;
 	fileExportCtrl = createFileExportController({
 		isDemoMode,
 		getHubState: () => sessionStore.getHubState(),
@@ -37638,6 +37991,7 @@ function initHubController() {
 		openConversationDeepLink,
 		toggleMdPreviewMode,
 		toggleHtmlPreviewMode,
+		toggleHtmlFitMode,
 		openInlineHtmlPreview,
 		openFullscreenHtmlFromPreview,
 		closeFullscreenHtmlPreview,

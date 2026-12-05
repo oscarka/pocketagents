@@ -26,6 +26,19 @@ import { describeVideoPreviewStatus, resolveEffectiveVideoQuality } from './vide
 
 export const FILES_CARD_STATE_KEY = 'dsh_files_card_state_v1';
 
+function buildNumberedSourceHtml(content) {
+  const lines = String(content || '').split('\n');
+  return lines.map((line, i) => {
+    const displayLine = line.length > 4000
+      ? line.replace(
+        /(data:(?:image|font|audio|video)\/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=]{240,}/gi,
+        (m, prefix) => `${prefix}...[已折叠 ${Math.max(1, Math.round((m.length - prefix.length) / 1024))} KB 内嵌资源，预览/复制/下载保留完整原文件]...`
+      )
+      : line;
+    return `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc(displayLine)}</span></div>`;
+  }).join('');
+}
+
 function buildVideoQualityControlsHtml(hostId, videoMetaUi, inDrawer) {
   if (!videoMetaUi?.canHls) {
     return `<button type="button" class="media-toolbar-pill" onclick="switchVideoTranscodeMode('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">${esc(videoMetaUi?.toggleLabel || '🔄 播不出？转码兼容播放')}</button>`;
@@ -637,7 +650,7 @@ export function createFilePreviewController(deps = {}) {
             <span style="font-weight:700;color:var(--text);">${esc(loadingName)}</span>
             <span style="width:56px;"></span>
           </div>
-          <div style="padding:16px 12px;background:#0f172a;min-height:300px;">
+          <div style="flex:1;padding:16px 12px;background:#0f172a;min-height:320px;display:flex;align-items:center;justify-content:center;">
             ${fileLoadingSpinnerHtml('正在读取文件内容…')}
           </div>
         `;
@@ -663,10 +676,8 @@ export function createFilePreviewController(deps = {}) {
       const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
       if (body.dataset.dshPreviewKey === previewKey && body.querySelector('.file-preview-body')) return;
       body.dataset.dshPreviewKey = previewKey;
-      const lines = String(preview.content || '').split('\n');
-      const numberedHtml = lines.map((line, i) =>
-        `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc(line)}</span></div>`
-      ).join('');
+      const needNumberedSource = kind === 'text' && !(isHtml && !rawHtmlMode) && !(isMarkdown && !rawMdMode);
+      const numberedHtml = needNumberedSource ? buildNumberedSourceHtml(preview.content || '') : '';
       const canToggleOrigImg =
         kind === 'image' &&
         Boolean(preview.streamUrl) &&
@@ -675,17 +686,17 @@ export function createFilePreviewController(deps = {}) {
       const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, found.session?.cwd || '', found.session?.id || '');
       const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
       const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
-      const htmlSrcdocAttr = isHtml && !rawHtmlMode
-        ? escapeSrcdocAttr(
-          buildSandboxedHtmlSrcdoc(preview.content || '', {
-            hostId: host.hostId,
-            relPath: preview.relPath || preview.name || '',
-            cwd: fileProjectCwd || found.session?.cwd || '',
-            agentId: preview.agentId || found.session?.id || '',
-            mediaTicket: mt,
-            origin: locationRef ? locationRef.origin : '',
-          })
-        )
+      const htmlFitMode = (windowRef && windowRef.__dshHtmlFitMode === 'actual') ? 'actual' : 'fit';
+      const builtHtmlDoc = isHtml && !rawHtmlMode
+        ? buildSandboxedHtmlSrcdoc(preview.content || '', {
+          hostId: host.hostId,
+          relPath: preview.relPath || preview.name || '',
+          cwd: fileProjectCwd || found.session?.cwd || '',
+          agentId: preview.agentId || found.session?.id || '',
+          mediaTicket: mt,
+          origin: locationRef ? locationRef.origin : '',
+          fitMode: htmlFitMode,
+        })
         : '';
       const previewBodyHtml = kind === 'error'
         ? buildPreviewErrorBodyHtml(preview, host.hostId, true)
@@ -710,8 +721,8 @@ export function createFilePreviewController(deps = {}) {
                    ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
                  </div>`
             : (isHtml && !rawHtmlMode)
-              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:420px;">
-                   <iframe class="drawer-preview-iframe" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}"></iframe>
+              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#0f172a;">
+                   <iframe class="drawer-preview-iframe" data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer"></iframe>
                  </div>`
               : (isMarkdown && !rawMdMode)
                 ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
@@ -726,7 +737,8 @@ export function createFilePreviewController(deps = {}) {
             <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
             <span class="file-preview-header-name" title="${esc(preview.name)}">${esc(preview.name)}</span>
             <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', true)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
+              ${isHtml && !rawHtmlMode ? `<button class="icon-pill-btn" data-html-fit-btn="1" title="切换适配屏幕或 1:1 拖动" onclick="toggleHtmlFitMode()">${htmlFitMode === 'actual' ? '📐 适配' : '🔍 1:1'}</button>` : ''}
+              ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', true)">⛶ 全屏</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
               ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? '📖 渲染' : '</> 源码'}</button>` : ''}
               ${headerExportBtnHtml}
               <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="quoteFileIntoChat('${escJsStr(preview.relPath || preview.name)}')">📎 引用</button>
@@ -734,7 +746,10 @@ export function createFilePreviewController(deps = {}) {
           </div>
           ${previewBodyHtml}
         `;
-      if (isMarkdown && !rawMdMode) {
+      if (isHtml && !rawHtmlMode) {
+        const htmlFrame = body.querySelector?.('iframe[data-dsh-html-frame="1"]');
+        if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
+      } else if (isMarkdown && !rawMdMode) {
         void hydrateInlineChatImages(found.session, body);
       } else if (kind === 'video') {
         delete preview._resumeAtSec;
@@ -1063,6 +1078,57 @@ export function createFilePreviewController(deps = {}) {
     };
     renderAll();
 
+    // Fast single-trip path for HTML files (<= 8 MiB): download the complete gzipped document
+    // ONCE via `/fs/stream` (backed by Hub RAM cache), skipping the 256 KiB truncated `/fs/read`
+    // round-trip and double-render completely!
+    if (!isDemoMode && isHtmlFileName(cleanRelPath) && (!knownSize || knownSize <= 8 * 1024 * 1024)) {
+      try {
+        const streamQuery = new URLSearchParams({
+          path: cleanRelPath,
+          ...(cwd ? { cwd: String(cwd) } : {}),
+          ...(agentId ? { agentId: String(agentId) } : {}),
+        }).toString();
+        const streamUrl = `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`;
+        const streamRes = await apiFetch(streamUrl);
+        if (loadSeq !== filePreviewLoadSeq) return;
+        if (streamRes.ok) {
+          const fullHtml = await streamRes.text();
+          if (loadSeq !== filePreviewLoadSeq) return;
+          const ext = baseName.includes('.') ? '.' + (baseName.split('.').pop() || '').toLowerCase() : '.html';
+          const byteLen =
+            typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(fullHtml).length : fullHtml.length;
+          pinPreviewBox({
+            ok: true,
+            at: now(),
+            agentId: agentId || '',
+            relPath: cleanRelPath,
+            name: baseName,
+            ext,
+            kind: 'text',
+            size: knownSize || byteLen,
+            truncated: false,
+            _fullHtmlFetched: true,
+            content: fullHtml,
+            streamUrl,
+            _retryContext: retryContext,
+            _showInDrawer: Boolean(inDrawer),
+            _showInMain: !inDrawer,
+          });
+          return;
+        }
+        if (streamRes.status !== 404) {
+          const errJson = await streamRes.json().catch(() => null);
+          if (errJson?.error) {
+            showToast('❌ 读取网页失败：' + errJson.error);
+            pinErrorPreview(errJson.error);
+            return;
+          }
+        }
+      } catch {
+        if (loadSeq !== filePreviewLoadSeq) return;
+      }
+    }
+
     try {
       const qp = new URLSearchParams({
         cwd: String(cwd || ''),
@@ -1213,10 +1279,8 @@ export function createFilePreviewController(deps = {}) {
       const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
       if (container.dataset.dshPreviewKey === previewKey && container.querySelector('.file-preview-body')) return;
       container.dataset.dshPreviewKey = previewKey;
-      const lines = String(preview.content || '').split('\n');
-      const numberedHtml = lines.map((line, i) =>
-        `<div style="display:flex;gap:14px;"><span style="color:#64748b;user-select:none;width:28px;text-align:right;flex-shrink:0;">${i + 1}</span><span style="white-space:pre;">${esc(line)}</span></div>`
-      ).join('');
+      const needNumberedSource = kind === 'text' && !(isHtml && !rawHtmlMode) && !(isMarkdown && !rawMdMode);
+      const numberedHtml = needNumberedSource ? buildNumberedSourceHtml(preview.content || '') : '';
       const canToggleOrigImg =
         kind === 'image' &&
         Boolean(preview.streamUrl) &&
@@ -1225,17 +1289,17 @@ export function createFilePreviewController(deps = {}) {
       const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, fileProjectCwd || firstSession?.cwd || '', agentId || '');
       const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
       const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
-      const htmlSrcdocAttr = isHtml && !rawHtmlMode
-        ? escapeSrcdocAttr(
-          buildSandboxedHtmlSrcdoc(preview.content || '', {
-            hostId: host.hostId,
-            relPath: preview.relPath || preview.name || '',
-            cwd: fileProjectCwd || firstSession?.cwd || '',
-            agentId: preview.agentId || agentId || '',
-            mediaTicket: mt,
-            origin: locationRef ? locationRef.origin : '',
-          })
-        )
+      const htmlFitMode = (windowRef && windowRef.__dshHtmlFitMode === 'actual') ? 'actual' : 'fit';
+      const builtHtmlDoc = isHtml && !rawHtmlMode
+        ? buildSandboxedHtmlSrcdoc(preview.content || '', {
+          hostId: host.hostId,
+          relPath: preview.relPath || preview.name || '',
+          cwd: fileProjectCwd || firstSession?.cwd || '',
+          agentId: preview.agentId || agentId || '',
+          mediaTicket: mt,
+          origin: locationRef ? locationRef.origin : '',
+          fitMode: htmlFitMode,
+        })
         : '';
       const previewBodyHtml = kind === 'error'
         ? buildPreviewErrorBodyHtml(preview, host.hostId, false)
@@ -1260,8 +1324,8 @@ export function createFilePreviewController(deps = {}) {
                    ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
                  </div>`
             : (isHtml && !rawHtmlMode)
-              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#ffffff;min-height:calc(100% - 44px);">
-                   <iframe title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${htmlSrcdocAttr}" style="width:100%;height:calc(100vh - 150px);min-height:460px;border:none;background:#ffffff;display:block;"></iframe>
+              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#0f172a;min-height:calc(100% - 44px);">
+                   <iframe data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:calc(100dvh - 140px);min-height:460px;border:none;background:#0f172a;display:block;"></iframe>
                  </div>`
               : (isMarkdown && !rawMdMode)
                 ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
@@ -1276,6 +1340,7 @@ export function createFilePreviewController(deps = {}) {
             <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr(host.hostId)}')">‹ 返回文件列表</button>
             <span class="file-preview-header-name" title="${esc(preview.name)}">${esc(preview.name)}</span>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${isHtml && !rawHtmlMode ? `<button class="icon-pill-btn" data-html-fit-btn="1" title="切换适配屏幕或 1:1 拖动" onclick="toggleHtmlFitMode()">${htmlFitMode === 'actual' ? '📐 适配' : '🔍 1:1'}</button>` : ''}
               ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', false)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
               ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? '📖 渲染' : '</> 源码'}</button>` : ''}
               ${headerExportBtnHtml}
@@ -1285,7 +1350,10 @@ export function createFilePreviewController(deps = {}) {
           </div>
           ${previewBodyHtml}
         `;
-      if (isMarkdown && !rawMdMode && firstSession) {
+      if (isHtml && !rawHtmlMode) {
+        const htmlFrame = container.querySelector?.('iframe[data-dsh-html-frame="1"]');
+        if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
+      } else if (isMarkdown && !rawMdMode && firstSession) {
         void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container);
       } else if (kind === 'video') {
         delete preview._resumeAtSec;

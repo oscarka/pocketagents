@@ -71,7 +71,7 @@ export const fastFsTunnelMethods = {
     const cleanKey = String(key ?? '').trim()
     if (!cleanKey || !entry || !Buffer.isBuffer(entry.buffer)) return
     const byteLen = entry.buffer.length
-    if (byteLen === 0 || byteLen > 1.5 * 1024 * 1024) return
+    if (byteLen === 0 || byteLen > 2 * 1024 * 1024) return
     const existing = this.mediaStreamCache.get(cleanKey)
     if (existing) {
       this.mediaStreamCacheBytes = Math.max(0, this.mediaStreamCacheBytes - existing.buffer.length)

@@ -33,7 +33,7 @@ import {
 } from './device-api.js'
 
 const gzipAsync = promisify(gzip)
-const HUB_MEDIA_CACHE_MAX_ITEM_BYTES = 1.5 * 1024 * 1024
+const HUB_MEDIA_CACHE_MAX_ITEM_BYTES = 2 * 1024 * 1024
 const HUB_HLS_CACHE_MAX_ITEM_BYTES = 3.5 * 1024 * 1024
 
 function normalizeFsSecurityPath(raw = '') {
@@ -173,6 +173,9 @@ const MAX_BODY_BYTES = 50 * 1024 * 1024 // 50 MiB for snapshot uploads
 function getRouteMaxBodyBytes(pathname = '') {
   if (pathname === '/api/device/voice-turn') {
     return 4 * 1024 * 1024 // 4 MiB cap for raw 16kHz PCM / WAV push-to-talk clips
+  }
+  if (/^\/api\/fs-tunnel\/[^/]+$/.test(pathname)) {
+    return 4 * 1024 * 1024 // 4 MiB cap so 256 KiB+ JSON-escaped text/HTML/MD fast-fs responses never trip 256 KiB & 502
   }
   const isLargeBodyRoute =
     pathname === '/api/heartbeat'
@@ -1882,12 +1885,14 @@ export function createHubServer({
         const isVideoPath = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(reqPath)
         const isAudioPath = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i.test(reqPath)
         const isImagePath = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i.test(reqPath)
+        const isHtmlPath = /\.(html?|xhtml)$/i.test(reqPath)
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const hasMediaTicket = Boolean(mtParam && hub.verifyMediaTicket(mtParam))
         const allowSandboxCors = hasMediaTicket && !download
         const exposeHeaders =
           'content-range, content-length, accept-ranges, etag, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
-        const mediaCacheEligible = isImagePath && !rangeHeader && !download && !transcode && !fastPreview
+        const mediaCacheEligible = (isImagePath || isHtmlPath) && !rangeHeader && !download && !transcode && !fastPreview
+        const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
           ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw })
           : ''
@@ -1924,6 +1929,7 @@ export function createHubServer({
                 ...(cachedMedia.origSize > 0 ? { 'x-dsh-orig-size': String(cachedMedia.origSize) } : {}),
               },
               buffer: cachedMedia.buffer,
+              ...(htmlCompressible ? { compressible: true } : {}),
             }
           }
         }
@@ -2009,14 +2015,14 @@ export function createHubServer({
             ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(out.meta.name)}` }
             : {}),
         }
-        const shouldCacheImageResponse =
+        const shouldCacheStreamResponse =
           Boolean(mediaCacheKey) &&
           (out.status || 200) === 200 &&
-          String(out.meta?.mime || '').toLowerCase().startsWith('image/')
+          (String(out.meta?.mime || '').toLowerCase().startsWith('image/') || isHtmlPath)
         if (out.stream) {
           const declaredByteLen = Number(out.meta?.byteLength)
           const canTeeCache =
-            shouldCacheImageResponse &&
+            shouldCacheStreamResponse &&
             Number.isFinite(declaredByteLen) &&
             declaredByteLen > 0 &&
             declaredByteLen <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES
@@ -2030,13 +2036,14 @@ export function createHubServer({
             },
             stream: out.stream,
             onStreamDone: out.onStreamDone,
+            ...(htmlCompressible ? { compressible: true } : {}),
             ...(canTeeCache
               ? {
                 expectedBytes: declaredByteLen,
                 onCompleteBuffer: fullBuf => {
                   hub.storeMediaStreamCache(mediaCacheKey, {
                     buffer: fullBuf,
-                    mime: out.meta?.mime || 'image/jpeg',
+                    mime: safeStreamMime,
                     etag: out.meta?.etag || '',
                     name: out.meta?.name || '',
                     variant: out.meta?.variant || '',
@@ -2049,10 +2056,10 @@ export function createHubServer({
           }
         }
         const buf = out.buffer ?? Buffer.from(out.meta?.content ?? '', 'utf8')
-        if (shouldCacheImageResponse && buf.length > 0 && buf.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES) {
+        if (shouldCacheStreamResponse && buf.length > 0 && buf.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES) {
           hub.storeMediaStreamCache(mediaCacheKey, {
             buffer: buf,
-            mime: out.meta?.mime || 'image/jpeg',
+            mime: safeStreamMime,
             etag: out.meta?.etag || '',
             name: out.meta?.name || '',
             variant: out.meta?.variant || '',
@@ -2067,6 +2074,7 @@ export function createHubServer({
             'content-length': String(buf.length),
           },
           buffer: buf,
+          ...(htmlCompressible ? { compressible: true } : {}),
         }
       }
 
@@ -3173,7 +3181,15 @@ export function createHubServer({
           result.onStreamDone?.()
           return
         }
-        res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
+        const streamAcceptEnc = String(req.headers?.['accept-encoding'] ?? req.headers?.['Accept-Encoding'] ?? '')
+        const shouldGzipStream = Boolean(result.compressible && !isHeadReq && /\bgzip\b/i.test(streamAcceptEnc))
+        const streamRespHeaders = { ...baseSecHeaders, ...(result.headers || {}) }
+        if (shouldGzipStream) {
+          delete streamRespHeaders['content-length']
+          streamRespHeaders['content-encoding'] = 'gzip'
+          streamRespHeaders.vary = 'Accept-Encoding'
+        }
+        res.writeHead(result.status, streamRespHeaders)
         if (isHeadReq) {
           result.stream.destroy?.()
           result.onStreamDone?.()
@@ -3181,16 +3197,21 @@ export function createHubServer({
           return
         }
         try {
+          const stages = [result.stream]
           if (typeof result.onCompleteBuffer === 'function') {
-            const cacheTee = createImageCacheTransform(
-              Number(result.expectedBytes) || 0,
-              Number(result.cacheMaxBytes) || HUB_MEDIA_CACHE_MAX_ITEM_BYTES,
-              result.onCompleteBuffer,
+            stages.push(
+              createImageCacheTransform(
+                Number(result.expectedBytes) || 0,
+                Number(result.cacheMaxBytes) || HUB_MEDIA_CACHE_MAX_ITEM_BYTES,
+                result.onCompleteBuffer,
+              ),
             )
-            await pipeline(result.stream, cacheTee, res)
-          } else {
-            await pipeline(result.stream, res)
           }
+          if (shouldGzipStream) {
+            stages.push(createGzip({ level: 4 }))
+          }
+          stages.push(res)
+          await pipeline(...stages)
         } catch {
           result.stream.destroy?.()
           try {
@@ -3228,8 +3249,31 @@ export function createHubServer({
           res.end(isHead ? Buffer.alloc(0) : pre.rawBuf)
         }
       } else if (result.buffer !== undefined) {
-        res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
-        res.end(isHeadReq ? Buffer.alloc(0) : result.buffer)
+        const bufAcceptEnc = String(req.headers?.['accept-encoding'] ?? req.headers?.['Accept-Encoding'] ?? '')
+        if (
+          result.compressible &&
+          !isHeadReq &&
+          result.buffer.length > 1024 &&
+          /\bgzip\b/i.test(bufAcceptEnc)
+        ) {
+          try {
+            const gz = await gzipAsync(result.buffer)
+            res.writeHead(result.status, {
+              ...baseSecHeaders,
+              ...(result.headers || {}),
+              'content-encoding': 'gzip',
+              'content-length': String(gz.length),
+              vary: 'Accept-Encoding',
+            })
+            res.end(gz)
+          } catch {
+            res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
+            res.end(result.buffer)
+          }
+        } else {
+          res.writeHead(result.status, { ...baseSecHeaders, ...(result.headers || {}) })
+          res.end(isHeadReq ? Buffer.alloc(0) : result.buffer)
+        }
       } else {
         const rawBody = String(result.body ?? '')
         const acceptEncoding = String(req.headers?.['accept-encoding'] ?? req.headers?.['Accept-Encoding'] ?? '')

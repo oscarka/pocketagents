@@ -609,6 +609,17 @@ export function Sheets() {
             <button
               type="button"
               class="icon-pill-btn"
+              id="htmlPreviewFitBtn"
+              data-html-fit-btn="1"
+              title="切换适配屏幕或 1:1 原尺寸拖动"
+              style="background:rgba(255,255,255,0.1);color:#e2e8f0;border-color:rgba(255,255,255,0.18);"
+              onClick={() => (window as any).toggleHtmlFitMode?.()}
+            >
+              🔍 1:1
+            </button>
+            <button
+              type="button"
+              class="icon-pill-btn"
               id="htmlPreviewModeBtn"
               style="background:rgba(255,255,255,0.1);color:#e2e8f0;border-color:rgba(255,255,255,0.18);"
               onClick={() => (window as any).toggleFullscreenHtmlSource?.()}
