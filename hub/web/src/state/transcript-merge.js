@@ -1,4 +1,5 @@
 export const LEGACY_TRUNCATION_LENGTHS = new Set([280, 600, 2000, 2400]);
+export const EARLIER_TRUNCATION_LENGTHS = new Set([600, 1400, 2000, 2400, 8000]);
 
 export function getLastAssistantTextLen(transcript) {
   if (!Array.isArray(transcript)) return 0;
@@ -11,9 +12,41 @@ export function getLastAssistantTextLen(transcript) {
   return 0;
 }
 
+export function getTotalTranscriptTextLen(transcript) {
+  if (!Array.isArray(transcript)) return 0;
+  let sum = 0;
+  for (let i = 0; i < transcript.length; i += 1) {
+    const m = transcript[i];
+    if (m && typeof m.text === 'string') {
+      sum += m.text.length;
+    }
+  }
+  return sum;
+}
+
 export function isLikelyTruncatedReplyText(transcript) {
   const len = getLastAssistantTextLen(transcript);
   return LEGACY_TRUNCATION_LENGTHS.has(len);
+}
+
+export function hasTruncatedEarlierTurnText(transcript) {
+  if (!Array.isArray(transcript) || transcript.length < 2) return false;
+  let lastAsstIdx = -1;
+  for (let i = transcript.length - 1; i >= 0; i -= 1) {
+    const m = transcript[i];
+    if (m && m.role === 'assistant' && typeof m.text === 'string') {
+      lastAsstIdx = i;
+      break;
+    }
+  }
+  if (lastAsstIdx <= 0) return false;
+  for (let i = 0; i < lastAsstIdx; i += 1) {
+    const m = transcript[i];
+    if (m && m.role === 'assistant' && typeof m.text === 'string' && EARLIER_TRUNCATION_LENGTHS.has(m.text.length)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function msgHeadSig(m) {
@@ -100,11 +133,20 @@ export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunni
 
   const richLastLen = getLastAssistantTextLen(safeRich);
   const wireLastLen = getLastAssistantTextLen(safeWire);
+  const richTotalLen = getTotalTranscriptTextLen(safeRich);
+  const wireTotalLen = getTotalTranscriptTextLen(safeWire);
   const tailsCompatible = areTranscriptTailsCompatible(safeRich, safeWire);
 
   // When revision matches, tails are compatible, and session is settled, keep the fuller hydrated/expanded snapshot
   // directly so synthetic 2-message lite previews cannot drop intermediate messages between user & final reply.
-  if (sameRev && !isRunning && tailsCompatible && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) {
+  if (
+    sameRev &&
+    !isRunning &&
+    tailsCompatible &&
+    safeRich.length >= safeWire.length &&
+    richLastLen >= wireLastLen &&
+    richTotalLen >= wireTotalLen
+  ) {
     return [...safeRich];
   }
 
@@ -130,7 +172,7 @@ export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunni
     return [...safeRich.slice(0, extraCount), ...mergedTail];
   }
 
-  if (safeRich.length === safeWire.length && richLastLen > wireLastLen) {
+  if (safeRich.length === safeWire.length && (richLastLen > wireLastLen || richTotalLen > wireTotalLen)) {
     return safeWire.map((wm, idx) => preferRicherMessage(safeRich[idx], wm));
   }
 
@@ -156,9 +198,11 @@ export function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, ta
   const wireLen = safeWire.length;
   const hydratedLastLen = getLastAssistantTextLen(hydratedWire.transcript);
   const wireLastLen = getLastAssistantTextLen(safeWire);
+  const hydratedTotalLen = getTotalTranscriptTextLen(hydratedWire.transcript);
+  const wireTotalLen = getTotalTranscriptTextLen(safeWire);
   const hasRicherContent =
     hydratedLen > wireLen ||
-    (hydratedLen === wireLen && hydratedLastLen >= wireLastLen);
+    (hydratedLen === wireLen && (hydratedLastLen >= wireLastLen || hydratedTotalLen > wireTotalLen));
   if (!hasRicherContent) return false;
 
   const isRunning = task?.status === 'running' || task?.status === 'approval';
@@ -167,7 +211,15 @@ export function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, ta
     !hydratedWire.sessionRev ||
     hydratedWire.sessionRev === task.sessionRev;
   if (sameRev) return true;
-  if (!isRunning && (Boolean(task?.wireTruncated) || isLikelyTruncatedReplyText(safeWire))) {
+  if (
+    !isRunning &&
+    (
+      Boolean(task?.wireTruncated) ||
+      Boolean(task?.historyTextTruncated) ||
+      isLikelyTruncatedReplyText(safeWire) ||
+      hasTruncatedEarlierTurnText(safeWire)
+    )
+  ) {
     return true;
   }
   return false;

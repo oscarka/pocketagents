@@ -12,6 +12,8 @@ import {
 import { pickOtherPendingApprovals } from '../utils/readingBookmarks.js';
 import {
   getLastAssistantTextLen,
+  getTotalTranscriptTextLen,
+  hasTruncatedEarlierTurnText,
   isLikelyTruncatedReplyText,
 } from '../state/transcript-merge.js';
 import { computeChangedFilesMeta } from '../media/file-preview-controller.js';
@@ -183,7 +185,9 @@ export function createChatStageRenderer(deps = {}) {
     const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
     const existing = hydratedWireTranscriptBySession.get(sessionId);
     const existingStillTruncated = Boolean(
-      existing && !existing.complete && isLikelyTruncatedReplyText(existing.transcript)
+      existing &&
+      !existing.complete &&
+      (isLikelyTruncatedReplyText(existing.transcript) || hasTruncatedEarlierTurnText(existing.transcript))
     );
     const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
     const alreadyTriedHostRecently = Boolean(
@@ -224,14 +228,22 @@ export function createChatStageRenderer(deps = {}) {
       const cloudLooksTruncated = Boolean(
         !data?.ok ||
         data.maybeTruncated ||
-        isLikelyTruncatedReplyText(cloudTr)
+        isLikelyTruncatedReplyText(cloudTr) ||
+        hasTruncatedEarlierTurnText(cloudTr)
       );
       if (cloudTr.length > 0) {
         const prevLen = existing?.transcript?.length || 0;
         const prevLastLen = getLastAssistantTextLen(existing?.transcript);
         const nextLastLen = getLastAssistantTextLen(cloudTr);
+        const prevTotalLen = getTotalTranscriptTextLen(existing?.transcript);
+        const nextTotalLen = getTotalTranscriptTextLen(cloudTr);
         const revAdvanced = Boolean(effectiveRev && existing?.sessionRev && effectiveRev !== existing.sessionRev);
-        if (!existing || revAdvanced || cloudTr.length > prevLen || (cloudTr.length === prevLen && nextLastLen >= prevLastLen)) {
+        if (
+          !existing ||
+          revAdvanced ||
+          cloudTr.length > prevLen ||
+          (cloudTr.length === prevLen && (nextLastLen > prevLastLen || nextTotalLen >= prevTotalLen))
+        ) {
           hydratedWireTranscriptBySession.set(sessionId, {
             transcript: cloudTr,
             sessionRev: effectiveRev,
@@ -320,6 +332,7 @@ export function createChatStageRenderer(deps = {}) {
         data.hasMore !== true &&
         data.maybeTruncated !== true &&
         !isLikelyTruncatedReplyText(data.transcript) &&
+        !hasTruncatedEarlierTurnText(data.transcript) &&
         (totalExpected === 0 || data.transcript.length >= totalExpected);
 
       if (hasCompleteInCloud) {
@@ -386,7 +399,7 @@ export function createChatStageRenderer(deps = {}) {
     const hubState = getHubState();
     const langPref = getLangPref();
     if (
-      (s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) &&
+      (s._wireTruncated || s._historyTextTruncated || isLikelyTruncatedReplyText(s.transcript)) &&
       !expandedTranscriptBySession.has(s.id) &&
       !(hasLoadedFullState() && (s.status === 'running' || s.status === 'approval'))
     ) {
@@ -706,7 +719,8 @@ export function createChatStageRenderer(deps = {}) {
     const fcCollapsed = !filesExpandedSessionIds.has(s.id);
     const artCollapsed = !artifactsExpandedSessionIds.has(s.id);
     const syncingApproval = !s.approvalObj && Boolean(isApprovalPushSyncingForSession(s.id));
-    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+    const totalTrTextLen = getTotalTranscriptTextLen(s.transcript);
+    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
     if (chatKey === lastRenderedChatKey) {
       const existingBox = documentRef?.getElementById('chatMessages');
       if (existingBox) hydrateAntigravityPluginCards(found.host, existingBox);
@@ -948,11 +962,15 @@ export function createChatStageRenderer(deps = {}) {
         </div>
       ` : '';
       const hydratedEntryForTail = hydratedWireTranscriptBySession.get(s.id);
+      const latestReplyNeedsHydration = Boolean(
+        s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)
+      );
       const isColdTruncatedTail = Boolean(
         msgIdx === msgs.length - 1 &&
+        latestReplyNeedsHydration &&
         (
           hydratingWireSessionIds.has(s.id) ||
-          (s._wireTruncated && !hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id))
+          (!hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id))
         )
       );
       const rawReplyText = m.text ? String(m.text).trim() : '';

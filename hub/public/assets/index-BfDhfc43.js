@@ -20430,6 +20430,13 @@ var LEGACY_TRUNCATION_LENGTHS = /* @__PURE__ */ new Set([
 	2e3,
 	2400
 ]);
+var EARLIER_TRUNCATION_LENGTHS = /* @__PURE__ */ new Set([
+	600,
+	1400,
+	2e3,
+	2400,
+	8e3
+]);
 function getLastAssistantTextLen(transcript) {
 	if (!Array.isArray(transcript)) return 0;
 	for (let i = transcript.length - 1; i >= 0; i -= 1) {
@@ -20438,9 +20445,35 @@ function getLastAssistantTextLen(transcript) {
 	}
 	return 0;
 }
+function getTotalTranscriptTextLen(transcript) {
+	if (!Array.isArray(transcript)) return 0;
+	let sum = 0;
+	for (let i = 0; i < transcript.length; i += 1) {
+		const m = transcript[i];
+		if (m && typeof m.text === "string") sum += m.text.length;
+	}
+	return sum;
+}
 function isLikelyTruncatedReplyText(transcript) {
 	const len = getLastAssistantTextLen(transcript);
 	return LEGACY_TRUNCATION_LENGTHS.has(len);
+}
+function hasTruncatedEarlierTurnText(transcript) {
+	if (!Array.isArray(transcript) || transcript.length < 2) return false;
+	let lastAsstIdx = -1;
+	for (let i = transcript.length - 1; i >= 0; i -= 1) {
+		const m = transcript[i];
+		if (m && m.role === "assistant" && typeof m.text === "string") {
+			lastAsstIdx = i;
+			break;
+		}
+	}
+	if (lastAsstIdx <= 0) return false;
+	for (let i = 0; i < lastAsstIdx; i += 1) {
+		const m = transcript[i];
+		if (m && m.role === "assistant" && typeof m.text === "string" && EARLIER_TRUNCATION_LENGTHS.has(m.text.length)) return true;
+	}
+	return false;
 }
 function msgHeadSig(m) {
 	if (!m || typeof m !== "object") return "";
@@ -20510,8 +20543,10 @@ function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = fa
 	if (safeWire.length === 0) return [...safeRich];
 	const richLastLen = getLastAssistantTextLen(safeRich);
 	const wireLastLen = getLastAssistantTextLen(safeWire);
+	const richTotalLen = getTotalTranscriptTextLen(safeRich);
+	const wireTotalLen = getTotalTranscriptTextLen(safeWire);
 	const tailsCompatible = areTranscriptTailsCompatible(safeRich, safeWire);
-	if (sameRev && !isRunning && tailsCompatible && safeRich.length >= safeWire.length && richLastLen >= wireLastLen) return [...safeRich];
+	if (sameRev && !isRunning && tailsCompatible && safeRich.length >= safeWire.length && richLastLen >= wireLastLen && richTotalLen >= wireTotalLen) return [...safeRich];
 	const matchIdx = findTranscriptOverlapIndex(safeRich, safeWire);
 	if (matchIdx >= 0) {
 		const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[matchIdx + offset], wm));
@@ -20533,7 +20568,7 @@ function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = fa
 		const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[extraCount + offset], wm));
 		return [...safeRich.slice(0, extraCount), ...mergedTail];
 	}
-	if (safeRich.length === safeWire.length && richLastLen > wireLastLen) return safeWire.map((wm, idx) => preferRicherMessage(safeRich[idx], wm));
+	if (safeRich.length === safeWire.length && (richLastLen > wireLastLen || richTotalLen > wireTotalLen)) return safeWire.map((wm, idx) => preferRicherMessage(safeRich[idx], wm));
 	return [...safeWire];
 }
 function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, task = {}) {
@@ -20550,10 +20585,12 @@ function shouldKeepHydratedTranscript(hydratedWire, rawWireTranscript, task = {}
 	const wireLen = safeWire.length;
 	const hydratedLastLen = getLastAssistantTextLen(hydratedWire.transcript);
 	const wireLastLen = getLastAssistantTextLen(safeWire);
-	if (!(hydratedLen > wireLen || hydratedLen === wireLen && hydratedLastLen >= wireLastLen)) return false;
+	const hydratedTotalLen = getTotalTranscriptTextLen(hydratedWire.transcript);
+	const wireTotalLen = getTotalTranscriptTextLen(safeWire);
+	if (!(hydratedLen > wireLen || hydratedLen === wireLen && (hydratedLastLen >= wireLastLen || hydratedTotalLen > wireTotalLen))) return false;
 	const isRunning = task?.status === "running" || task?.status === "approval";
 	if (!task?.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === task.sessionRev) return true;
-	if (!isRunning && (Boolean(task?.wireTruncated) || isLikelyTruncatedReplyText(safeWire))) return true;
+	if (!isRunning && (Boolean(task?.wireTruncated) || Boolean(task?.historyTextTruncated) || isLikelyTruncatedReplyText(safeWire) || hasTruncatedEarlierTurnText(safeWire))) return true;
 	return false;
 }
 // hub/web/src/state/session-store.js
@@ -20822,7 +20859,7 @@ function createSessionStore(deps = {}) {
 				const serverWireTotalCount = Math.max(Number(t.totalTranscriptCount) || 0, Number(t.messageCount) || 0, wireTranscript.length);
 				const expandedEntry = expandedTranscriptBySession.get(t.id);
 				let baseTranscript = [...wireTranscript];
-				if (expandedEntry && Array.isArray(expandedEntry.transcript) && (expandedEntry.transcript.length > wireTranscript.length || expandedEntry.transcript.length === wireTranscript.length && getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript))) baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
+				if (expandedEntry && Array.isArray(expandedEntry.transcript) && (expandedEntry.transcript.length > wireTranscript.length || expandedEntry.transcript.length === wireTranscript.length && (getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript) || getTotalTranscriptTextLen(expandedEntry.transcript) > getTotalTranscriptTextLen(wireTranscript)))) baseTranscript = mergeRicherTranscript(expandedEntry.transcript, wireTranscript, {
 					sameRev: false,
 					isRunning: isTaskRunningOrApproval
 				});
@@ -20994,7 +21031,8 @@ function createSessionStore(deps = {}) {
 					transcript,
 					_wireTranscript: wireTranscript,
 					_wireTotalCount: serverWireTotalCount,
-					_wireTruncated: Boolean(!expandedEntry && !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) && (t.wireTruncated && wireTranscript === rawWireTranscript || isLikelyTruncatedReplyText(wireTranscript)))
+					_wireTruncated: Boolean(!expandedEntry && !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) && (t.wireTruncated && wireTranscript === rawWireTranscript || isLikelyTruncatedReplyText(wireTranscript))),
+					_historyTextTruncated: Boolean(!expandedEntry && !(hydratedWire && hydratedWire.complete && (!t.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === t.sessionRev)) && (t.historyTextTruncated && wireTranscript === rawWireTranscript || hasTruncatedEarlierTurnText(wireTranscript)))
 				});
 			}
 		}
@@ -29260,7 +29298,7 @@ function createChatReadingAndNavController(deps = {}) {
 		invalidateChatKey();
 		renderActiveChatStage(found);
 		scheduleChatPaintAndScrollSync(found.session.id);
-		if ((found.session._wireTruncated || isLikelyTruncatedReplyText(found.session.transcript)) && !expandedTranscriptBySession.has(found.session.id)) hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || "");
+		if ((found.session._wireTruncated || found.session._historyTextTruncated || isLikelyTruncatedReplyText(found.session.transcript)) && !expandedTranscriptBySession.has(found.session.id)) hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || "");
 		const box = documentRef?.getElementById("chatMessages");
 		if (box && box.scrollHeight - box.scrollTop - box.clientHeight >= 120) setScrollBottomVisible(true);
 		if (!isDesktopSplitLayout()) {
@@ -29521,7 +29559,7 @@ function createChatStageRenderer(deps = {}) {
 		const hostObj = (getHubState()?.hosts || []).find((h) => h && h.hostId === hostId);
 		const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
 		const existing = hydratedWireTranscriptBySession.get(sessionId);
-		const existingStillTruncated = Boolean(existing && !existing.complete && isLikelyTruncatedReplyText(existing.transcript));
+		const existingStillTruncated = Boolean(existing && !existing.complete && (isLikelyTruncatedReplyText(existing.transcript) || hasTruncatedEarlierTurnText(existing.transcript)));
 		const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
 		const alreadyTriedHostRecently = Boolean(prevHostAttempt && (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) && now() - (prevHostAttempt.at || 0) < 6e4);
 		const revChanged = Boolean(sessionRev && existing?.sessionRev && existing.sessionRev !== sessionRev);
@@ -29548,13 +29586,15 @@ function createChatStageRenderer(deps = {}) {
 			}
 			const effectiveRev = data?.sessionRev || sessionRev || "";
 			const cloudTr = data?.ok && Array.isArray(data.transcript) ? data.transcript : [];
-			const cloudLooksTruncated = Boolean(!data?.ok || data.maybeTruncated || isLikelyTruncatedReplyText(cloudTr));
+			const cloudLooksTruncated = Boolean(!data?.ok || data.maybeTruncated || isLikelyTruncatedReplyText(cloudTr) || hasTruncatedEarlierTurnText(cloudTr));
 			if (cloudTr.length > 0) {
 				const prevLen = existing?.transcript?.length || 0;
 				const prevLastLen = getLastAssistantTextLen(existing?.transcript);
 				const nextLastLen = getLastAssistantTextLen(cloudTr);
+				const prevTotalLen = getTotalTranscriptTextLen(existing?.transcript);
+				const nextTotalLen = getTotalTranscriptTextLen(cloudTr);
 				const revAdvanced = Boolean(effectiveRev && existing?.sessionRev && effectiveRev !== existing.sessionRev);
-				if (!existing || revAdvanced || cloudTr.length > prevLen || cloudTr.length === prevLen && nextLastLen >= prevLastLen) hydratedWireTranscriptBySession.set(sessionId, {
+				if (!existing || revAdvanced || cloudTr.length > prevLen || cloudTr.length === prevLen && (nextLastLen > prevLastLen || nextTotalLen >= prevTotalLen)) hydratedWireTranscriptBySession.set(sessionId, {
 					transcript: cloudTr,
 					sessionRev: effectiveRev,
 					fetchedAt: now(),
@@ -29613,7 +29653,7 @@ function createChatStageRenderer(deps = {}) {
 			const currentLen = currentSess?.transcript?.length || 0;
 			const data = await (await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript`)).json();
 			const totalExpected = Math.max(Number(data?.totalCount) || 0, Number(currentSess?.totalTranscriptCount) || 0);
-			if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > currentLen && data.hasMore !== true && data.maybeTruncated !== true && !isLikelyTruncatedReplyText(data.transcript) && (totalExpected === 0 || data.transcript.length >= totalExpected)) {
+			if (data?.ok && Array.isArray(data.transcript) && data.transcript.length > currentLen && data.hasMore !== true && data.maybeTruncated !== true && !isLikelyTruncatedReplyText(data.transcript) && !hasTruncatedEarlierTurnText(data.transcript) && (totalExpected === 0 || data.transcript.length >= totalExpected)) {
 				expandedTranscriptBySession.set(sessionId, {
 					transcript: data.transcript,
 					totalCount: totalExpected || data.transcript.length,
@@ -29669,7 +29709,7 @@ function createChatStageRenderer(deps = {}) {
 		const { session: s } = found;
 		const hubState = getHubState();
 		const langPref = getLangPref();
-		if ((s._wireTruncated || isLikelyTruncatedReplyText(s.transcript)) && !expandedTranscriptBySession.has(s.id) && !(hasLoadedFullState() && (s.status === "running" || s.status === "approval"))) hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || "");
+		if ((s._wireTruncated || s._historyTextTruncated || isLikelyTruncatedReplyText(s.transcript)) && !expandedTranscriptBySession.has(s.id) && !(hasLoadedFullState() && (s.status === "running" || s.status === "approval"))) hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || "");
 		const chatHeaderTitle = stripRedundantProjectPrefix(s.title, s.project);
 		const goalCopilotUi = getGoalCopilotUi();
 		if (goalCopilotUi) {
@@ -29907,7 +29947,8 @@ function createChatStageRenderer(deps = {}) {
 		const fcCollapsed = !filesExpandedSessionIds.has(s.id);
 		const artCollapsed = !artifactsExpandedSessionIds.has(s.id);
 		const syncingApproval = !s.approvalObj && Boolean(isApprovalPushSyncingForSession(s.id));
-		const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ""}:${s.transcript.length}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ""}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ""}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+		const totalTrTextLen = getTotalTranscriptTextLen(s.transcript);
+		const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ""}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ""}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ""}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
 		if (chatKey === lastRenderedChatKey) {
 			const existingBox = documentRef?.getElementById("chatMessages");
 			if (existingBox) hydrateAntigravityPluginCards(found.host, existingBox);
@@ -30077,7 +30118,8 @@ function createChatStageRenderer(deps = {}) {
         </div>
       ` : "";
 			const hydratedEntryForTail = hydratedWireTranscriptBySession.get(s.id);
-			const isColdTruncatedTail = Boolean(msgIdx === msgs.length - 1 && (hydratingWireSessionIds.has(s.id) || s._wireTruncated && !hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id)));
+			const latestReplyNeedsHydration = Boolean(s._wireTruncated || isLikelyTruncatedReplyText(s.transcript));
+			const isColdTruncatedTail = Boolean(msgIdx === msgs.length - 1 && latestReplyNeedsHydration && (hydratingWireSessionIds.has(s.id) || !hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id)));
 			const rawReplyText = m.text ? String(m.text).trim() : "";
 			const cleanReplyText = isColdTruncatedTail && rawReplyText.length >= 250 ? rawReplyText.replace(/\[[^\]]*\]\([^)]*$/, "").replace(/\[[^\]]*$/, "").trimEnd() + "…" : rawReplyText;
 			if (cleanReplyText) lastRenderedAssistantTexts[msgIdx] = cleanReplyText;

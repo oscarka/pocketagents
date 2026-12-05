@@ -92,6 +92,7 @@ export const wireCompactorMethods = {
         let wireTruncated = Boolean(
           (lite || !isHotSession) && (nextTask?.wireTruncated || slicedTr.length < rawTr.length),
         )
+        let historyTextTruncated = Boolean(!lite && isHotSession && nextTask?.historyTextTruncated)
         if (!lite && isHotSession && rawTr.length === 0 && totalTranscriptCount > 0) {
           wireTruncated = true
         }
@@ -108,6 +109,7 @@ export const wireCompactorMethods = {
                   : 1200
             if (typeof m.text === 'string' && m.text.length > maxUserText) {
               if (lite || !isHotSession) wireTruncated = true
+              else historyTextTruncated = true
               return { ...mRest, text: m.text.slice(0, maxUserText) }
             }
             return mRest
@@ -153,11 +155,18 @@ export const wireCompactorMethods = {
           // Also detect legacy cold-heartbeat truncation (280/600/2000/2400 chars) sent by unupdated host daemons
           // that didn't stamp `wireTruncated: true`, so mobile auto-hydrates the full reply on open.
           const legacyDaemonTrunc = isLatestAsst && typeof m.text === 'string' && [280, 600, 2000, 2400].includes(m.text.length)
-          // For full hot sessions (`!lite && isHotSession`), only mark `wireTruncated` when the latest reply
-          // itself exceeded the 48k budget (or looks pre-truncated by an unupdated daemon) — never for collapsed
-          // older thinking/tool traces, so hot chats open immediately without flashing "全文同步中…".
+          const earlierTextWasTrunc =
+            !isLatestAsst &&
+            (textTrunc || (typeof m.text === 'string' && [600, 1400, 2000, 2400, 8000].includes(m.text.length)))
+          // For full hot sessions (`!lite && isHotSession`), keep `wireTruncated` strictly for the latest
+          // reply so hot chats & Triage open immediately without flashing "全文同步中…", while separately
+          // flagging `historyTextTruncated` whenever any earlier turn's text was trimmed so opening the
+          // chat silently hydrates full earlier turns from Cloud Hub RAM (~30ms).
           if ((isLatestAsst && (textTrunc || legacyDaemonTrunc)) || ((!isHotSession || lite) && (textTrunc || thinkTrunc || toolsTrunc))) {
             wireTruncated = true
+          }
+          if (earlierTextWasTrunc) {
+            historyTextTruncated = true
           }
           const compactMetaForColdOrLite = (lite || !isHotSession) && !isRichLiveHot
           if (compactMetaForColdOrLite && Array.isArray(mRest.artifacts) && mRest.artifacts.length > 0) {
@@ -265,6 +274,7 @@ export const wireCompactorMethods = {
           omittedTranscriptCount,
           hasMoreTranscript: omittedTranscriptCount > 0,
           wireTruncated,
+          ...(historyTextTruncated ? { historyTextTruncated: true } : {}),
           transcript: compactedTr,
         }, { omitFields: compactTaskMeta ? ['recentActivity', 'toolCalls'] : ['toolCalls'] })
       })
@@ -295,6 +305,14 @@ export const wireCompactorMethods = {
     const getLastAsstLen = tr => {
       const m = getLastAsstMsg(tr)
       return m ? m.text.length : 0
+    }
+    const getTotalTextLen = tr => {
+      if (!Array.isArray(tr)) return 0
+      let sum = 0
+      for (const m of tr) {
+        if (m && typeof m.text === 'string') sum += m.text.length
+      }
+      return sum
     }
     const sharesTextPrefix = (longerTxt, shorterTxt) => {
       const a = String(longerTxt || '')
@@ -364,20 +382,28 @@ export const wireCompactorMethods = {
     const cachedLen = Array.isArray(cached?.transcript) ? cached.transcript.length : 0
     const cachedLastAsstLen = getLastAsstLen(cached?.transcript)
     const liveLastAsstLen = getLastAsstLen(liveTr)
+    const cachedTotalTextLen = getTotalTextLen(cached?.transcript)
+    const liveTotalTextLen = getTotalTextLen(liveTr)
     const cachedMatchesCurrentRev = Boolean(
       cached && cached.sessionRev && liveTask?.sessionRev && cached.sessionRev === liveTask.sessionRev,
     )
     const cachedIsRicher = Boolean(
       cached &&
       cachedLen > 0 &&
-      (cachedLen > liveTr.length || (cachedLen === liveTr.length && cachedLastAsstLen > liveLastAsstLen)),
+      (
+        cachedLen > liveTr.length ||
+        (cachedLen === liveTr.length && (cachedLastAsstLen > liveLastAsstLen || cachedTotalTextLen > liveTotalTextLen))
+      ),
     )
     if (cachedIsRicher) {
       const revChanged = Boolean(
         cached.sessionRev && liveTask?.sessionRev && cached.sessionRev !== liveTask.sessionRev,
       )
       const tailCompatible = cacheTailMatchesLive(cached.transcript, liveTr)
-      if (liveTr.length === 0 || (cachedMatchesCurrentRev && tailCompatible && cachedLastAsstLen >= liveLastAsstLen)) {
+      if (
+        liveTr.length === 0 ||
+        (cachedMatchesCurrentRev && tailCompatible && cachedLastAsstLen >= liveLastAsstLen && cachedTotalTextLen >= liveTotalTextLen)
+      ) {
         fromCache = true
         bestTr = [...cached.transcript]
       } else {
@@ -449,19 +475,35 @@ export const wireCompactorMethods = {
       : bestTr
     const hasMore = outTranscript.length < totalCount || staleCache
     const lastOutAsstLen = getLastAsstLen(outTranscript)
+    let lastOutAsstIdx = -1
+    for (let i = outTranscript.length - 1; i >= 0; i -= 1) {
+      if (outTranscript[i]?.role === 'assistant' && typeof outTranscript[i]?.text === 'string') {
+        lastOutAsstIdx = i
+        break
+      }
+    }
+    const hasTruncatedEarlierAsst = outTranscript.some(
+      (m, i) =>
+        i !== lastOutAsstIdx &&
+        m?.role === 'assistant' &&
+        typeof m.text === 'string' &&
+        [600, 1400, 2000, 2400, 8000].includes(m.text.length),
+    )
     const outLastAsst = getLastAsstMsg(outTranscript)
     const liveLastAsst = getLastAsstMsg(liveTr)
     const outTailSharesLivePrefix =
       !liveLastAsst || (outLastAsst && sharesTextPrefix(outLastAsst.text, liveLastAsst.text))
     const outTailWasEnrichedByCache =
       fromCache && !staleCache && lastOutAsstLen > liveLastAsstLen && outTailSharesLivePrefix
-    const maybeTruncated = Boolean(
+    const latestMaybeTruncated =
       !outTailWasEnrichedByCache &&
-      !(cachedMatchesCurrentRev && fromCache && !staleCache) &&
       (
         [280, 600, 2000, 2400].includes(lastOutAsstLen) ||
         (!fromCache && liveTask?.wireTruncated && (lastOutAsstLen === 0 || outTranscript.length <= 3))
-      ),
+      )
+    const maybeTruncated = Boolean(
+      !(cachedMatchesCurrentRev && fromCache && !staleCache) &&
+      (latestMaybeTruncated || hasTruncatedEarlierAsst),
     )
     return {
       ok: true,

@@ -396,7 +396,11 @@ export function createChatReadingAndNavController(deps = {}) {
     renderActiveChatStage(found);
     scheduleChatPaintAndScrollSync(found.session.id);
     if (
-      (found.session._wireTruncated || isLikelyTruncatedReplyText(found.session.transcript)) &&
+      (
+        found.session._wireTruncated ||
+        found.session._historyTextTruncated ||
+        isLikelyTruncatedReplyText(found.session.transcript)
+      ) &&
       !expandedTranscriptBySession.has(found.session.id)
     ) {
       void hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || '');

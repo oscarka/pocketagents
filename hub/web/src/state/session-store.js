@@ -8,6 +8,8 @@ import { isHostLiveOnline, sortNormalizedSessions } from '../utils/session-label
 import { reconcileLocalPinnedMapFromState } from './snapshot-cache.js';
 import {
   getLastAssistantTextLen,
+  getTotalTranscriptTextLen,
+  hasTruncatedEarlierTurnText,
   isLikelyTruncatedReplyText,
   mergeRicherTranscript,
   shouldKeepHydratedTranscript,
@@ -334,7 +336,10 @@ export function createSessionStore(deps = {}) {
             expandedEntry.transcript.length > wireTranscript.length ||
             (
               expandedEntry.transcript.length === wireTranscript.length &&
-              getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript)
+              (
+                getLastAssistantTextLen(expandedEntry.transcript) > getLastAssistantTextLen(wireTranscript) ||
+                getTotalTranscriptTextLen(expandedEntry.transcript) > getTotalTranscriptTextLen(wireTranscript)
+              )
             )
           )
         ) {
@@ -594,6 +599,18 @@ export function createSessionStore(deps = {}) {
             (
               (t.wireTruncated && wireTranscript === rawWireTranscript) ||
               isLikelyTruncatedReplyText(wireTranscript)
+            )
+          ),
+          _historyTextTruncated: Boolean(
+            !expandedEntry &&
+            !(
+              hydratedWire &&
+              hydratedWire.complete &&
+              (!t.sessionRev || !hydratedWire.sessionRev || hydratedWire.sessionRev === t.sessionRev)
+            ) &&
+            (
+              (t.historyTextTruncated && wireTranscript === rawWireTranscript) ||
+              hasTruncatedEarlierTurnText(wireTranscript)
             )
           ),
         });
