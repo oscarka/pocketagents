@@ -76,6 +76,7 @@ import { createSyncEngine } from './state/sync-engine';
 import { createInlineMediaController } from './media/inline-media';
 import { createVideoPlaybackController } from './media/video-playback';
 import { createHtmlSandboxController } from './media/html-sandbox-controller';
+import { createImageLightboxController } from './media/image-lightbox-controller';
 import { createFileExportController } from './media/file-export-controller';
 import {
   computeChangedFilesMeta,
@@ -196,6 +197,7 @@ export function initHubController() {
   let videoPlaybackCtrl = null;
   let inlineMediaCtrl = null;
   let htmlSandboxCtrl = null;
+  let imageLightboxCtrl = null;
   let chatSpeechCtrl = null;
   let antigravityToolsCtrl = null;
   let outboxCtrl = null;
@@ -330,6 +332,7 @@ export function initHubController() {
     buildHeaderExportBtnHtml: (...args) => fileExportCtrl.buildHeaderExportBtnHtml(...args),
     hydrateInlineChatImages: (...args) => inlineMediaCtrl.hydrateInlineChatImages(...args),
     mountSmartVideoElement: (...args) => videoPlaybackCtrl.mountSmartVideoElement(...args),
+    attachInlineImageZoom: (...args) => imageLightboxCtrl?.attachInlineImageZoom?.(...args),
     openSheet: id => openSheet(id),
     closeMobileFile: () => closeMobileFile(),
     switchTab: tab => switchTab(tab),
@@ -425,6 +428,24 @@ export function initHubController() {
     copyCurrentFileText,
     printCurrentMarkdownToPdf,
   } = fileExportCtrl;
+
+  imageLightboxCtrl = createImageLightboxController({
+    getLangPref: () => langPref,
+    getPinnedPreviewTarget,
+    downloadPreviewMedia: (...args) => downloadPreviewMedia(...args),
+    trackOverlay: (k, fn) => trackOverlay(k, fn),
+    dismissOverlay: (k, fn) => dismissOverlay(k, fn),
+    showToast: msg => showToast(msg),
+  });
+  const {
+    openImageLightbox,
+    openImageLightboxFromEl,
+    openImageLightboxFromPreview,
+    closeImageLightbox,
+    resetImageLightboxZoom,
+    upgradeLightboxToOriginal,
+    downloadActiveLightboxImage,
+  } = imageLightboxCtrl;
 
   videoPlaybackCtrl = createVideoPlaybackController({
     getHubState: () => sessionStore.getHubState(),
@@ -1890,6 +1911,13 @@ export function initHubController() {
     copyCurrentFileText,
     printCurrentMarkdownToPdf,
     toggleOriginalPreviewImage,
+    openImageLightbox,
+    openImageLightboxFromEl,
+    openImageLightboxFromPreview,
+    closeImageLightbox,
+    resetImageLightboxZoom,
+    upgradeLightboxToOriginal,
+    downloadActiveLightboxImage,
     onPreviewImageLoad,
     onPreviewImageError,
     retryInlineMediaImage,

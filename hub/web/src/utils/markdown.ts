@@ -105,7 +105,7 @@ export function renderInlineMarkdown(rawLine: string): string {
         );
       }
       return stash(
-        `<span class="md-inline-img-card"><img class="md-inline-img" src="${trimmedSrc}" alt="${cleanAlt}" loading="lazy" />${cleanAlt ? `<span class="md-inline-img-cap">${cleanAlt}</span>` : ''
+        `<span class="md-inline-img-card"><img class="md-inline-img" src="${trimmedSrc}" alt="${cleanAlt}" loading="lazy" onclick="event.stopPropagation(); window.openImageLightboxFromEl && window.openImageLightboxFromEl(this)" />${cleanAlt ? `<span class="md-inline-img-cap">${cleanAlt}</span>` : ''
         }</span>`
       );
     }

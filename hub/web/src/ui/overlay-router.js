@@ -797,8 +797,11 @@ export function createOverlayRouter(deps = {}) {
         clearTimeout(holdTimer);
         holdTimer = null;
       }
-      if (holdImg) {
-        holdImg.style.transform = '';
+      if (holdImg && holdImg.dataset?.holdBounce === '1') {
+        holdImg.dataset.holdBounce = '0';
+        if (holdImg.dataset?.zoomActive !== '1') {
+          holdImg.style.transform = '';
+        }
       }
       holdImg = null;
       holdReady = false;
@@ -814,6 +817,7 @@ export function createOverlayRouter(deps = {}) {
           ? target.closest('img.saveable-preview-img, img.md-inline-img')
           : null;
       if (!img) return;
+      if (img.dataset?.zoomActive === '1') return;
       cleanupHold();
       const t = event.touches[0];
       holdImg = img;
@@ -834,8 +838,9 @@ export function createOverlayRouter(deps = {}) {
 
       holdTimer = setTimeout(() => {
         holdTimer = null;
-        if (!holdImg) return;
+        if (!holdImg || holdImg.dataset?.zoomActive === '1') return;
         holdReady = true;
+        if (holdImg.dataset) holdImg.dataset.holdBounce = '1';
         holdImg.style.transition = 'transform 0.14s ease';
         holdImg.style.transform = 'scale(0.975)';
         try { navigatorRef.vibrate?.(12); } catch { }

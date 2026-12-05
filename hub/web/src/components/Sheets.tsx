@@ -639,6 +639,54 @@ export function Sheets() {
         </div>
         <div id="htmlPreviewOverlayBody" style="flex:1;position:relative;background:#ffffff;overflow:auto;"></div>
       </div>
+
+      {/* 全屏图片捏合缩放灯箱（双指缩放 1×-6× / 双击放大 / 单指拖动 / 下滑关闭 / 放大自动切无损原图） */}
+      <div id="imageLightboxOverlay" class="image-lightbox-overlay" style="display:none;">
+        <div class="image-lightbox-topbar">
+          <button
+            type="button"
+            class="image-lightbox-btn"
+            aria-label="关闭大图"
+            onClick={() => (window as any).closeImageLightbox?.()}
+          >
+            ✕ 关闭
+          </button>
+          <span id="imageLightboxTitle" class="image-lightbox-title">图片预览</span>
+          <div class="image-lightbox-actions">
+            <button
+              type="button"
+              id="imageLightboxZoomBadge"
+              class="image-lightbox-btn"
+              title="点击还原 1:1 适配"
+              onClick={() => (window as any).resetImageLightboxZoom?.()}
+            >
+              1.0×
+            </button>
+            <button
+              type="button"
+              id="imageLightboxOrigBtn"
+              class="image-lightbox-btn"
+              title="切换无损原图"
+              onClick={() => (window as any).upgradeLightboxToOriginal?.()}
+            >
+              🔍 原图
+            </button>
+            <button
+              type="button"
+              class="image-lightbox-btn"
+              title="保存或分享图片"
+              aria-label="保存或分享图片"
+              onClick={e => (window as any).downloadActiveLightboxImage?.(e.currentTarget)}
+            >
+              ⬇️
+            </button>
+          </div>
+        </div>
+        <div id="imageLightboxStage" class="image-lightbox-stage"></div>
+        <div id="imageLightboxHint" class="image-lightbox-hint">
+          双指捏合放大 · 双击 2.5× · 下滑关闭 · 长按保存
+        </div>
+      </div>
     </Fragment>
   );
 }

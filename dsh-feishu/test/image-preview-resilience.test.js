@@ -118,7 +118,7 @@ test('Hub Media Stream RAM Cache: second image stream & ETag 304 hit Hub RAM wit
   }
 })
 
-test('HubCore mediaStreamCache enforces LRU byte budget, TTL expiration, and 1.5 MiB item cap', () => {
+test('HubCore mediaStreamCache enforces LRU byte budget, TTL expiration, and 2 MiB item cap', () => {
   let nowMs = 1_780_000_000_000
   const hub = new HubCore({ now: () => nowMs })
   hub.mediaStreamCacheMaxBytes = 1024
@@ -136,8 +136,8 @@ test('HubCore mediaStreamCache enforces LRU byte budget, TTL expiration, and 1.5
   assert.ok(hub.getMediaStreamCache(k2))
   assert.equal(hub.mediaStreamCacheBytes, 600)
 
-  // Oversized > 1.5 MiB buffer must be rejected without touching existing cache
-  hub.storeMediaStreamCache(k3, { buffer: Buffer.alloc(1.6 * 1024 * 1024, 3), mime: 'image/png' }, 90_000)
+  // Oversized > 2 MiB buffer must be rejected without touching existing cache
+  hub.storeMediaStreamCache(k3, { buffer: Buffer.alloc(2.1 * 1024 * 1024, 3), mime: 'image/png' }, 90_000)
   assert.equal(hub.getMediaStreamCache(k3), null)
   assert.equal(hub.mediaStreamCacheBytes, 600)
 

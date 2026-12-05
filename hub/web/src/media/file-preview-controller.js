@@ -148,6 +148,10 @@ export function setPreviewAudioRate(btn, rate) {
 export function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, canToggleOrigImg) {
   const imgSrc = imagePreviewSrc(preview, mt);
   const backupSrc = backupImagePreviewSrc(preview, mt);
+  const origImgSrc =
+    canToggleOrigImg && !preview._origImage
+      ? imagePreviewSrc({ ...preview, _origImage: true }, mt)
+      : '';
   const initialState = preview.dataBase64
     ? 'is-loaded'
     : preview._imgStatus === 'loaded'
@@ -168,7 +172,7 @@ export function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, 
             <div class="file-loading-dot"></div>
             <div class="img-preview-loader-text">正在加载图片…</div>
           </div>
-          <img class="saveable-preview-img${inDrawer ? ' drawer-preview-img' : ''}" src="${esc(imgSrc)}" data-backup-src="${esc(backupSrc)}" data-host-id="${esc(hostId)}" data-in-drawer="${inDrawer ? '1' : '0'}" data-download-url="${esc(dlUrl || imgSrc)}" data-file-name="${esc(preview.name || 'image.png')}" alt="${esc(preview.name || 'image')}" decoding="async"${imgInlineStyle} onload="onPreviewImageLoad(this)" onerror="onPreviewImageError(this)" />
+          <img class="saveable-preview-img${inDrawer ? ' drawer-preview-img' : ''}" src="${esc(imgSrc)}" data-orig-src="${esc(origImgSrc)}" data-backup-src="${esc(backupSrc)}" data-host-id="${esc(hostId)}" data-in-drawer="${inDrawer ? '1' : '0'}" data-download-url="${esc(dlUrl || imgSrc)}" data-file-name="${esc(preview.name || 'image.png')}" alt="${esc(preview.name || 'image')}" decoding="async"${imgInlineStyle} onload="onPreviewImageLoad(this)" onerror="onPreviewImageError(this)" />
           <div class="img-preview-error-box">
             <div style="font-size:28px;">🖼️</div>
             <div class="img-preview-error-text" style="font-size:13px;line-height:1.5;">图片加载超时或连接中断</div>
@@ -179,7 +183,8 @@ export function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, 
           </div>
         </div>
         <div class="file-preview-meta-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;font-size:12px;color:#94a3b8;">
-          <span class="img-preview-size-label">${esc(sizeText)} · 长按或点按钮保存图片</span>
+          <span class="img-preview-size-label">${esc(sizeText)} · 双指缩放 / 点图全屏 / 长按保存</span>
+          <button type="button" class="media-toolbar-pill" onclick="openImageLightboxFromPreview('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">⛶ 全屏大图</button>
           <button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl || imgSrc)}', '${escJsStr(preview.name || 'image.png')}', this)">⬇️ 保存图片</button>
           ${canToggleOrigImg ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">${preview._origImage ? '⚡ 切回智能省流图' : '🔍 查看无损原图'}</button>` : ''}
         </div>
@@ -213,6 +218,7 @@ export function createFilePreviewController(deps = {}) {
     buildHeaderExportBtnHtml = () => '',
     hydrateInlineChatImages = async () => {},
     mountSmartVideoElement = async () => {},
+    attachInlineImageZoom = () => {},
     openSheet = () => {},
     closeMobileFile = () => {},
     switchTab = () => {},
@@ -486,6 +492,8 @@ export function createFilePreviewController(deps = {}) {
 
   function syncMountedPreviewImage(containerEl) {
     if (!containerEl) return;
+    const stageEl = containerEl.querySelector?.('.img-preview-stage');
+    if (stageEl) attachInlineImageZoom(stageEl);
     const imgEl = containerEl.querySelector('.img-preview-stage img.saveable-preview-img');
     if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
       onPreviewImageLoad(imgEl);
@@ -498,6 +506,7 @@ export function createFilePreviewController(deps = {}) {
     if (stage) {
       stage.classList.remove('is-loading', 'is-error');
       stage.classList.add('is-loaded');
+      attachInlineImageZoom(stage);
     }
     const hostId = imgEl.dataset?.hostId || '';
     const inDrawer = imgEl.dataset?.inDrawer === '1';
@@ -510,7 +519,7 @@ export function createFilePreviewController(deps = {}) {
       if (!preview.size && preview._imgDims) {
         const sizeLabel = imgEl.closest('.file-preview-body')?.querySelector('.img-preview-size-label');
         if (sizeLabel) {
-          sizeLabel.textContent = `${preview._imgDims} · 长按或点按钮保存图片`;
+          sizeLabel.textContent = `${preview._imgDims} · 双指缩放 / 点图全屏 / 长按保存`;
         }
       }
     }
