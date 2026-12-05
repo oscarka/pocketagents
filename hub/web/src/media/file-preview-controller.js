@@ -734,7 +734,7 @@ export function createFilePreviewController(deps = {}) {
                    <iframe class="drawer-preview-iframe" data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer"></iframe>
                  </div>`
               : (isMarkdown && !rawMdMode)
-                ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
+                ? `<div class="file-preview-body walkthrough-md-preview md-body" style="flex:1;padding:16px 14px;background:var(--surface, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
                      ${formatAssistantText(preview.content || '')}
                    </div>`
                 : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:340px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">
@@ -1337,7 +1337,7 @@ export function createFilePreviewController(deps = {}) {
                    <iframe data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:calc(100dvh - 140px);min-height:460px;border:none;background:#0f172a;display:block;"></iframe>
                  </div>`
               : (isMarkdown && !rawMdMode)
-                ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--card-bg, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
+                ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--surface, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
                      ${formatAssistantText(preview.content || '')}
                    </div>`
                 : `<div class="file-preview-body" style="padding:14px 12px;background:#0f172a;color:#f8fafc;min-height:calc(100% - 44px);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.65;">

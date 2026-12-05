@@ -2,6 +2,7 @@
       color-scheme: light dark;
       --bg: #f8fafc;
       --surface: #ffffff;
+      --card-bg: var(--surface);
       --surface-2: #f8fafc;
       --subtle: #f1f5f9;
       --subtle-hover: #e2e8f0;
@@ -53,6 +54,7 @@
     :root[data-theme="dark"] {
       --bg: #0b1120;
       --surface: #0f172a;
+      --card-bg: #0f172a;
       --surface-2: #1e293b;
       --subtle: #1e293b;
       --subtle-hover: #334155;
@@ -77,6 +79,7 @@
       :root:not([data-theme="light"]) {
         --bg: #0b1120;
         --surface: #0f172a;
+        --card-bg: #0f172a;
         --surface-2: #1e293b;
         --subtle: #1e293b;
         --subtle-hover: #334155;
@@ -5216,6 +5219,8 @@
     .walkthrough-md-preview {
       font-size: 14px;
       line-height: 1.65;
+      background: var(--surface);
+      color: var(--text);
     }
 
     .md-inline-video-card {
