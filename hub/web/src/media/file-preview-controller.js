@@ -22,6 +22,7 @@ import {
 import { applyLangToDom } from '../utils/i18n.js';
 import { getHostProjects } from '../state/session-store.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
+import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
 import { describeVideoPreviewStatus, resolveEffectiveVideoQuality } from './video-playback.js';
 
 export const FILES_CARD_STATE_KEY = 'dsh_files_card_state_v1';
@@ -760,6 +761,7 @@ export function createFilePreviewController(deps = {}) {
         if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
       } else if (isMarkdown && !rawMdMode) {
         void hydrateInlineChatImages(found.session, body);
+        void hydrateMermaidDiagramsIn(body);
       } else if (kind === 'video') {
         delete preview._resumeAtSec;
         delete preview._resumeAutoPlay;
@@ -1362,8 +1364,11 @@ export function createFilePreviewController(deps = {}) {
       if (isHtml && !rawHtmlMode) {
         const htmlFrame = container.querySelector?.('iframe[data-dsh-html-frame="1"]');
         if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
-      } else if (isMarkdown && !rawMdMode && firstSession) {
-        void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container);
+      } else if (isMarkdown && !rawMdMode) {
+        if (firstSession) {
+          void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container);
+        }
+        void hydrateMermaidDiagramsIn(container);
       } else if (kind === 'video') {
         delete preview._resumeAtSec;
         delete preview._resumeAutoPlay;

@@ -1976,6 +1976,44 @@
       margin: 10px 0;
     }
 
+    .mermaid-card {
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .mermaid-card .mermaid-diagram-stage {
+      padding: 14px 10px;
+      background: var(--surface);
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      text-align: center;
+      cursor: zoom-in;
+      min-height: 76px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .mermaid-card .mermaid-loading-hint {
+      font-size: 12.5px;
+      color: var(--muted);
+      padding: 12px 0;
+    }
+
+    .mermaid-card pre.mermaid-src {
+      display: none;
+    }
+
+    .mermaid-card.show-source .mermaid-diagram-stage,
+    .mermaid-card.is-error .mermaid-diagram-stage {
+      display: none;
+    }
+
+    .mermaid-card.show-source pre.mermaid-src,
+    .mermaid-card.is-error pre.mermaid-src {
+      display: block;
+    }
+
     .md-body .md-table-wrap {
       overflow-x: auto;
       margin: 10px 0;

@@ -100,6 +100,7 @@
   },
   "devDependencies": {
     "hls.js": "^1.5.17",
+    "mermaid": "^12.4.1",
     "preact": "^11.1.1",
     "vite": "^8.3.5"
   }

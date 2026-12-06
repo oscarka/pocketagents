@@ -1,3 +1,4 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/vendor-mermaid.esm.min-CKAmIQ_6.js","assets/vendor-rolldown-runtime-Gt63qVrq.js","assets/vendor-chunk-OI4SXON4-DXCxysWy.js","assets/vendor-chunk-NXZFCOWJ-CiwQXcem.js","assets/vendor-chunk-V3YWWTDH-DjpYRkQQ.js","assets/vendor-chunk-5LJW3EUZ-BIT5_utr.js","assets/vendor-chunk-I3TGAWCN-3rW5dVck.js","assets/vendor-chunk-PJ2FCULI-DJ0wbNrj.js","assets/vendor-chunk-CBDDXUFN-D7_4uXIX.js","assets/vendor-chunk-JENJ2NYI-DdWyz-NJ.js","assets/vendor-chunk-J3HIBH47-D2wYQeiv.js","assets/vendor-chunk-PNVTB6QF-D1PQoB50.js","assets/vendor-chunk-QMVAV2W2-DYMLYR4g.js","assets/vendor-chunk-JMS3MFCX-CUc7k2pO.js","assets/vendor-chunk-3A3SYRXV-B32Ri-Iz.js","assets/vendor-chunk-VHEAKMU3-D515Wz0b.js","assets/vendor-chunk-MTL3NAOM-DMfiGNfE.js"])))=>i.map(i=>d[i]);
 // \0vite/modulepreload-polyfill.js
 (function polyfill() {
 	const relList = document.createElement("link").relList;
@@ -5038,6 +5039,10 @@ var EXACT_ZH_TO_EN = {
 	"双指捏合放大 · 双击 2.5× · 下滑关闭 · 长按保存": "Pinch to zoom · Double-tap 2.5× · Swipe down to close · Hold to save",
 	"双指缩放 / 点图全屏 / 长按保存": "Pinch to zoom / Tap fullscreen / Hold to save",
 	"✨ 放大查看已自动切换无损原图": "✨ Auto-switched to lossless original for zoom",
+	"📊 Mermaid 图表": "📊 Mermaid Diagram",
+	"⛶ 放大看图": "⛶ Zoom",
+	"📊 看图": "📊 Diagram",
+	"正在绘制流程图…": "Rendering diagram…",
 	"🌐 预览": "🌐 Preview",
 	"</> 源码": "</> Source",
 	"‹ 返回对话": "‹ Back to Chat",
@@ -18246,6 +18251,11 @@ function renderMarkdown(rawText) {
 		const lang = match[1] || "code";
 		const code = match[2].replace(/\n$/, "");
 		const encoded = encodeURIComponent(code).replace(/'/g, "%27");
+		if (/^mermaid$/i.test(lang.trim()) && code.trim().length > 0) {
+			chunks.push(`<div class="code-card mermaid-card is-loading"><div class="code-card-header"><span>📊 Mermaid 图表</span><div style="display:inline-flex;align-items:center;gap:6px;"><button type="button" class="code-copy-btn mermaid-zoom-btn" style="display:none;color:#60a5fa;font-weight:700;" onclick="openMermaidLightbox(this)">⛶ 放大看图</button><button type="button" class="code-copy-btn" onclick="toggleMermaidSource(this)">&lt;/&gt; 源码</button><button type="button" class="code-copy-btn" onclick="copyCodeText('${encoded}')">📋 复制</button></div></div><div class="mermaid-diagram-stage" title="点击全屏双指放大查看" onclick="openMermaidLightbox(this)"><div class="mermaid-loading-hint">正在绘制流程图…</div></div><pre class="mermaid-src">${esc$1(code)}</pre></div>`);
+			cursor = match.index + match[0].length;
+			continue;
+		}
 		const headerBtnsHtml = (/^(html?|xhtml|svg)$/i.test(lang) || lang === "code" && /^\s*(?:<!doctype\s+html\b|<html\b)/i.test(code)) && /<[a-z!][\s\S]*>/i.test(code) ? `<div style="display:inline-flex;align-items:center;gap:6px;"><button type="button" class="code-copy-btn html-preview-btn" style="color:#60a5fa;font-weight:700;" onclick="openInlineHtmlPreview(this)">🌐 交互预览</button><button type="button" class="code-copy-btn" onclick="copyCodeText('${encoded}')">📋 复制</button></div>` : `<button class="code-copy-btn" onclick="copyCodeText('${encoded}')">📋 复制</button>`;
 		chunks.push(`<div class="code-card"><div class="code-card-header"><span>${esc$1(lang)}</span>${headerBtnsHtml}</div><pre>${esc$1(code)}</pre></div>`);
 		cursor = fence.lastIndex;
@@ -25258,6 +25268,264 @@ function createFileExportController(deps = {}) {
 		printCurrentMarkdownToPdf
 	};
 }
+// hub/web/src/utils/mermaidRenderer.js
+var MAX_SVG_CACHE = 60;
+var renderedSvgCache = /* @__PURE__ */ new Map();
+var mermaidModulePromise = null;
+var lastInitializedTheme = "";
+var renderSeq = 0;
+function detectEffectiveMermaidTheme(documentRef = typeof document !== "undefined" ? document : null, windowRef = typeof window !== "undefined" ? window : null) {
+	const attrTheme = documentRef?.documentElement?.getAttribute?.("data-theme") || "";
+	if (attrTheme === "dark") return "dark";
+	if (attrTheme === "light") return "light";
+	try {
+		if (windowRef?.matchMedia?.("(prefers-color-scheme: dark)")?.matches) return "dark";
+	} catch {}
+	return "light";
+}
+function normalizeMermaidSource(rawCode = "") {
+	return String(rawCode || "").replace(/\r\n?/g, "\n").trim();
+}
+function sanitizeSvgStyleForXml(svgText) {
+	return svgText.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (full, attrs, css) => {
+		if (css.includes("<![CDATA[")) return full;
+		return `<style${attrs}><![CDATA[${css.replace(/]]>/g, "]]&gt;")}]]></style>`;
+	});
+}
+function buildMermaidSvgDataUri(svgMarkup, { theme = "light" } = {}) {
+	const raw = String(svgMarkup || "").trim();
+	if (!raw || !/<svg\b/i.test(raw)) return "";
+	let svg = sanitizeSvgStyleForXml(raw);
+	const openTagMatch = /<svg\b([^>]*)>/i.exec(svg);
+	if (!openTagMatch) return "";
+	const origAttrs = openTagMatch[1] || "";
+	const vbMatch = /\bviewBox\s*=\s*["']\s*([-\d.]+)\s+([-\d.]+)\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(origAttrs);
+	let cleanAttrs = origAttrs;
+	cleanAttrs = cleanAttrs.replace(/\s+\b(?:width|height|style)\s*=\s*(?:"[^"]*"|'[^']*')/gi, "");
+	if (!/\bxmlns\s*=/i.test(cleanAttrs)) cleanAttrs = ` xmlns="http://www.w3.org/2000/svg"${cleanAttrs}`;
+	if (/\bxlink:/i.test(svg) && !/\bxmlns:xlink\s*=/i.test(cleanAttrs)) cleanAttrs = `${cleanAttrs} xmlns:xlink="http://www.w3.org/1999/xlink"`;
+	let backdropRect = "";
+	if (vbMatch) {
+		const vbX = Number(vbMatch[1]) || 0;
+		const vbY = Number(vbMatch[2]) || 0;
+		const vbW = Math.max(120, Math.ceil(Number(vbMatch[3]) || 800));
+		const vbH = Math.max(120, Math.ceil(Number(vbMatch[4]) || 600));
+		const pad = 24;
+		const fullW = vbW + 48;
+		const fullH = vbH + 48;
+		const bgFill = theme === "dark" ? "#0f172a" : "#ffffff";
+		cleanAttrs = cleanAttrs.replace(/\s+\bviewBox\s*=\s*(?:"[^"]*"|'[^']*')/gi, "");
+		cleanAttrs = `${cleanAttrs} viewBox="${vbX - pad} ${vbY - pad} ${fullW} ${fullH}" width="${fullW}" height="${fullH}"`;
+		backdropRect = `<rect x="${vbX - pad}" y="${vbY - pad}" width="${fullW}" height="${fullH}" rx="14" fill="${bgFill}" />`;
+	}
+	svg = svg.replace(/<svg\b[^>]*>/i, `<svg${cleanAttrs}>${backdropRect}`);
+	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+async function loadMermaidEngine() {
+	if (!mermaidModulePromise) mermaidModulePromise = __vitePreload(() => import("./vendor-mermaid.esm.min-CKAmIQ_6.js").then((n) => n.t).then((mod) => mod?.default || mod), __vite__mapDeps([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16])).catch(() => null);
+	return mermaidModulePromise;
+}
+function ensureMermaidInitialized(mermaid, theme) {
+	if (!mermaid || lastInitializedTheme === theme) return;
+	const isDark = theme === "dark";
+	mermaid.initialize({
+		startOnLoad: false,
+		securityLevel: "strict",
+		suppressErrorRendering: true,
+		theme: "base",
+		flowchart: {
+			htmlLabels: false,
+			useMaxWidth: true,
+			curve: "basis",
+			padding: 18,
+			wrappingWidth: 360,
+			nodeSpacing: 36,
+			rankSpacing: 46
+		},
+		sequence: {
+			useMaxWidth: true,
+			wrap: true,
+			actorMargin: 44,
+			messageMargin: 36
+		},
+		themeVariables: isDark ? {
+			darkMode: true,
+			background: "#0f172a",
+			mainBkg: "#1e293b",
+			primaryColor: "#1e293b",
+			primaryTextColor: "#f8fafc",
+			primaryBorderColor: "#60a5fa",
+			lineColor: "#94a3b8",
+			textColor: "#f1f5f9",
+			secondaryColor: "#1e293b",
+			tertiaryColor: "#162033",
+			clusterBkg: "#131c31",
+			clusterBorder: "#475569",
+			edgeLabelBackground: "#0f172a",
+			actorBkg: "#1e293b",
+			actorBorder: "#60a5fa",
+			actorTextColor: "#f8fafc",
+			signalColor: "#cbd5e1",
+			signalTextColor: "#f1f5f9",
+			noteBkgColor: "#1e3a5f",
+			noteTextColor: "#f8fafc",
+			noteBorderColor: "#60a5fa",
+			fontSize: "15px",
+			fontFamily: "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Helvetica Neue\", sans-serif"
+		} : {
+			darkMode: false,
+			background: "#ffffff",
+			mainBkg: "#eff6ff",
+			primaryColor: "#eff6ff",
+			primaryTextColor: "#0f172a",
+			primaryBorderColor: "#3b82f6",
+			lineColor: "#475569",
+			textColor: "#0f172a",
+			secondaryColor: "#f8fafc",
+			tertiaryColor: "#f1f5f9",
+			clusterBkg: "#f8fafc",
+			clusterBorder: "#94a3b8",
+			edgeLabelBackground: "#ffffff",
+			actorBkg: "#eff6ff",
+			actorBorder: "#3b82f6",
+			actorTextColor: "#0f172a",
+			signalColor: "#334155",
+			signalTextColor: "#0f172a",
+			noteBkgColor: "#fefce8",
+			noteTextColor: "#1e293b",
+			noteBorderColor: "#eab308",
+			fontSize: "15px",
+			fontFamily: "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Helvetica Neue\", sans-serif"
+		}
+	});
+	lastInitializedTheme = theme;
+}
+function getCachedSvg(cacheKey) {
+	const hit = renderedSvgCache.get(cacheKey);
+	if (!hit) return "";
+	renderedSvgCache.delete(cacheKey);
+	renderedSvgCache.set(cacheKey, hit);
+	return hit;
+}
+function setCachedSvg(cacheKey, svgHtml) {
+	if (!cacheKey || !svgHtml) return;
+	if (renderedSvgCache.has(cacheKey)) renderedSvgCache.delete(cacheKey);
+	renderedSvgCache.set(cacheKey, svgHtml);
+	while (renderedSvgCache.size > MAX_SVG_CACHE) {
+		const oldest = renderedSvgCache.keys().next().value;
+		if (!oldest) break;
+		renderedSvgCache.delete(oldest);
+	}
+}
+function applyRenderedSvgToCard(cardEl, svgHtml, theme) {
+	const stage = cardEl.querySelector(".mermaid-diagram-stage");
+	if (!stage) return;
+	stage.innerHTML = svgHtml;
+	const svgEl = stage.querySelector("svg");
+	if (svgEl) {
+		svgEl.removeAttribute("height");
+		svgEl.style.maxWidth = "100%";
+		svgEl.style.height = "auto";
+		svgEl.style.display = "block";
+		svgEl.style.margin = "0 auto";
+	}
+	cardEl.dataset.mermaidState = "rendered";
+	cardEl.dataset.mermaidTheme = theme;
+	cardEl.classList.remove("is-loading", "is-error");
+	cardEl.classList.add("is-rendered");
+	const zoomBtn = cardEl.querySelector(".mermaid-zoom-btn");
+	if (zoomBtn) zoomBtn.style.display = "inline-flex";
+}
+async function hydrateMermaidDiagramsIn(containerEl, opts = {}) {
+	if (!containerEl || typeof containerEl.querySelectorAll !== "function") return;
+	const cards = Array.from(containerEl.querySelectorAll(".mermaid-card"));
+	if (cards.length === 0) return;
+	const documentRef = opts.documentRef || (typeof document !== "undefined" ? document : null);
+	const windowRef = opts.windowRef || (typeof window !== "undefined" ? window : null);
+	const theme = opts.theme || detectEffectiveMermaidTheme(documentRef, windowRef);
+	const pendingCards = [];
+	for (const card of cards) {
+		const srcEl = card.querySelector("pre.mermaid-src");
+		const code = normalizeMermaidSource(srcEl ? srcEl.textContent : "");
+		if (!code) continue;
+		const cacheKey = `${theme}::${code}`;
+		if (card.dataset.mermaidRenderedKey === cacheKey && card.classList.contains("is-rendered")) continue;
+		const cached = getCachedSvg(cacheKey);
+		if (cached) {
+			card.dataset.mermaidRenderedKey = cacheKey;
+			applyRenderedSvgToCard(card, cached, theme);
+			continue;
+		}
+		pendingCards.push({
+			card,
+			code,
+			cacheKey
+		});
+	}
+	if (pendingCards.length === 0) return;
+	const mermaid = opts.mermaidEngine || await loadMermaidEngine();
+	if (!mermaid || typeof mermaid.render !== "function") {
+		for (const item of pendingCards) {
+			item.card.classList.remove("is-loading");
+			item.card.classList.add("is-error");
+		}
+		return;
+	}
+	ensureMermaidInitialized(mermaid, theme);
+	for (const { card, code, cacheKey } of pendingCards) {
+		if (!card.isConnected && card.isConnected !== void 0) continue;
+		const renderId = `dsh_mmd_${++renderSeq}`;
+		try {
+			const result = await mermaid.render(renderId, code);
+			const svg = typeof result === "string" ? result : String(result?.svg || "");
+			if (!svg || !/<svg\b/i.test(svg)) throw new Error("empty svg");
+			setCachedSvg(cacheKey, svg);
+			if (!card.isConnected && card.isConnected !== void 0) continue;
+			card.dataset.mermaidRenderedKey = cacheKey;
+			applyRenderedSvgToCard(card, svg, theme);
+		} catch {
+			try {
+				documentRef?.getElementById?.(`d${renderId}`)?.remove?.();
+				documentRef?.getElementById?.(renderId)?.remove?.();
+			} catch {}
+			if (card.isConnected || card.isConnected === void 0) {
+				card.dataset.mermaidState = "error";
+				card.classList.remove("is-loading", "is-rendered");
+				card.classList.add("is-error");
+				const zoomBtn = card.querySelector(".mermaid-zoom-btn");
+				if (zoomBtn) zoomBtn.style.display = "none";
+			}
+		}
+	}
+}
+function toggleMermaidSource(btnEl) {
+	const card = btnEl?.closest?.(".mermaid-card");
+	if (!card) return;
+	btnEl.textContent = card.classList.toggle("show-source") ? "📊 看图" : "</> 源码";
+}
+function openMermaidLightbox(triggerEl, openImageLightboxFn) {
+	const card = triggerEl?.closest?.(".mermaid-card");
+	if (!card) return false;
+	const svgEl = card.querySelector(".mermaid-diagram-stage svg");
+	if (!svgEl) return false;
+	const theme = card.dataset.mermaidTheme || detectEffectiveMermaidTheme();
+	let serializedSvg = "";
+	try {
+		if (typeof XMLSerializer !== "undefined" && typeof svgEl.nodeType === "number") serializedSvg = new XMLSerializer().serializeToString(svgEl);
+	} catch {}
+	if (!serializedSvg) serializedSvg = svgEl.outerHTML || "";
+	const dataUri = buildMermaidSvgDataUri(serializedSvg, { theme });
+	if (!dataUri) return false;
+	const opener = typeof openImageLightboxFn === "function" ? openImageLightboxFn : typeof window !== "undefined" ? window.openImageLightbox : null;
+	if (typeof opener !== "function") return false;
+	opener({
+		src: dataUri,
+		alreadyOriginal: true,
+		title: "Mermaid 图表.svg",
+		downloadUrl: dataUri
+	});
+	return true;
+}
 // hub/web/src/media/file-preview-controller.js
 var FILES_CARD_STATE_KEY = "dsh_files_card_state_v1";
 function buildNumberedSourceHtml(content) {
@@ -25821,8 +26089,10 @@ function createFilePreviewController(deps = {}) {
 			if (isHtml && !rawHtmlMode) {
 				const htmlFrame = body.querySelector?.("iframe[data-dsh-html-frame=\"1\"]");
 				if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
-			} else if (isMarkdown && !rawMdMode) hydrateInlineChatImages(found.session, body);
-			else if (kind === "video") {
+			} else if (isMarkdown && !rawMdMode) {
+				hydrateInlineChatImages(found.session, body);
+				hydrateMermaidDiagramsIn(body);
+			} else if (kind === "video") {
 				delete preview._resumeAtSec;
 				delete preview._resumeAutoPlay;
 				const vidEl = body.querySelector("video.file-preview-video");
@@ -26339,11 +26609,13 @@ function createFilePreviewController(deps = {}) {
 			if (isHtml && !rawHtmlMode) {
 				const htmlFrame = container.querySelector?.("iframe[data-dsh-html-frame=\"1\"]");
 				if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
-			} else if (isMarkdown && !rawMdMode && firstSession) hydrateInlineChatImages({
-				...firstSession,
-				hostId: host.hostId
-			}, container);
-			else if (kind === "video") {
+			} else if (isMarkdown && !rawMdMode) {
+				if (firstSession) hydrateInlineChatImages({
+					...firstSession,
+					hostId: host.hostId
+				}, container);
+				hydrateMermaidDiagramsIn(container);
+			} else if (kind === "video") {
 				delete preview._resumeAtSec;
 				delete preview._resumeAutoPlay;
 				const vidEl = container.querySelector("video.file-preview-video");
@@ -31152,6 +31424,7 @@ function createChatStageRenderer(deps = {}) {
 		teardownMediaElementsIn(box);
 		box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
 		hydrateInlineChatImages(s, box);
+		hydrateMermaidDiagramsIn(box);
 		hydrateAntigravityPluginCards(found.host, box);
 		if (pendingRestoreScrollBySession.has(s.id)) restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(s.id));
 		else if (sessionSwitched || getChatPinnedToBottom()) pinChatToBottomImmediate(box);
@@ -32899,6 +33172,7 @@ function createTriageDeckController(deps) {
 		scrollBody.scrollTop = 0;
 		setModalExpanded(defaultExpanded);
 		modal.classList.add("open");
+		hydrateMermaidDiagramsIn(scrollBody);
 	}
 	function closeDetailModal() {
 		activeModalKind = "";
@@ -38138,6 +38412,7 @@ function initHubController() {
 		applyTheme(nextPref);
 		lastRenderedSettingsKey = "";
 		renderAll();
+		hydrateMermaidDiagramsIn(document.body);
 	}
 	applyTheme(themePref);
 	if (typeof window !== "undefined" && typeof document !== "undefined" && window.__dshNativeShell?.platform === "ios-native" && !window.__dshNativeShell?.safeAreaManaged) {
@@ -38859,6 +39134,8 @@ function initHubController() {
 		resetImageLightboxZoom,
 		upgradeLightboxToOriginal,
 		downloadActiveLightboxImage,
+		toggleMermaidSource,
+		openMermaidLightbox: (el) => openMermaidLightbox(el, openImageLightbox),
 		onPreviewImageLoad,
 		onPreviewImageError,
 		retryInlineMediaImage,
@@ -39266,3 +39543,4 @@ if (root) {
 	K$1(/* @__PURE__ */ k$1(App, null), root);
 	initHubController();
 }
+export { __vitePreload as t };

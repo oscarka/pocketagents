@@ -18,6 +18,7 @@ import {
 } from '../state/transcript-merge.js';
 import { computeChangedFilesMeta } from '../media/file-preview-controller.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
+import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
 
 export function parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId = null) {
   let raw = String(m?.text || '').trim();
@@ -1245,6 +1246,7 @@ export function createChatStageRenderer(deps = {}) {
     teardownMediaElementsIn(box);
     box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
     void hydrateInlineChatImages(s, box);
+    void hydrateMermaidDiagramsIn(box);
     hydrateAntigravityPluginCards(found.host, box);
     if (pendingRestoreScrollBySession.has(s.id)) {
       restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(s.id));

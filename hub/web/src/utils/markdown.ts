@@ -429,6 +429,25 @@ export function renderMarkdown(rawText: string): string {
     const code = match[2].replace(/\n$/, '');
     // encodeURIComponent 不转义单引号，手动替换，避免代码里的 ' 截断 onclick
     const encoded = encodeURIComponent(code).replace(/'/g, '%27');
+    const isMermaid = /^mermaid$/i.test(lang.trim()) && code.trim().length > 0;
+    if (isMermaid) {
+      chunks.push(
+        `<div class="code-card mermaid-card is-loading">` +
+          `<div class="code-card-header">` +
+            `<span>📊 Mermaid 图表</span>` +
+            `<div style="display:inline-flex;align-items:center;gap:6px;">` +
+              `<button type="button" class="code-copy-btn mermaid-zoom-btn" style="display:none;color:#60a5fa;font-weight:700;" onclick="openMermaidLightbox(this)">⛶ 放大看图</button>` +
+              `<button type="button" class="code-copy-btn" onclick="toggleMermaidSource(this)">&lt;/&gt; 源码</button>` +
+              `<button type="button" class="code-copy-btn" onclick="copyCodeText('${encoded}')">📋 复制</button>` +
+            `</div>` +
+          `</div>` +
+          `<div class="mermaid-diagram-stage" title="点击全屏双指放大查看" onclick="openMermaidLightbox(this)"><div class="mermaid-loading-hint">正在绘制流程图…</div></div>` +
+          `<pre class="mermaid-src">${esc(code)}</pre>` +
+        `</div>`
+      );
+      cursor = match.index + match[0].length;
+      continue;
+    }
     const isPreviewableHtml =
       (/^(html?|xhtml|svg)$/i.test(lang) ||
         (lang === 'code' && /^\s*(?:<!doctype\s+html\b|<html\b)/i.test(code))) &&

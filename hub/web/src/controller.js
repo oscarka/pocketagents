@@ -78,6 +78,7 @@ import { createVideoPlaybackController } from './media/video-playback';
 import { createHtmlSandboxController } from './media/html-sandbox-controller';
 import { createImageLightboxController } from './media/image-lightbox-controller';
 import { createFileExportController } from './media/file-export-controller';
+import { hydrateMermaidDiagramsIn, openMermaidLightbox, toggleMermaidSource } from './utils/mermaidRenderer';
 import {
   computeChangedFilesMeta,
   createFilePreviewController,
@@ -1059,6 +1060,7 @@ export function initHubController() {
     applyTheme(nextPref);
     lastRenderedSettingsKey = '';
     renderAll();
+    void hydrateMermaidDiagramsIn(document.body);
   }
   applyTheme(themePref);
 
@@ -1918,6 +1920,8 @@ export function initHubController() {
     resetImageLightboxZoom,
     upgradeLightboxToOriginal,
     downloadActiveLightboxImage,
+    toggleMermaidSource,
+    openMermaidLightbox: el => openMermaidLightbox(el, openImageLightbox),
     onPreviewImageLoad,
     onPreviewImageError,
     retryInlineMediaImage,

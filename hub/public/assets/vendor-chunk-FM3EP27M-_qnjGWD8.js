@@ -1,0 +1,23 @@
+import { t as m } from "./vendor-chunk-V3YWWTDH-DjpYRkQQ.js";
+// node_modules/.pnpm/mermaid@12.4.1/node_modules/mermaid/dist/chunks/mermaid.esm.min/chunk-FM3EP27M.mjs
+function p(i) {
+	let o = /* @__PURE__ */ new WeakMap();
+	function r(n) {
+		if (n === null || typeof n != "object") return n;
+		let s = o.get(n);
+		if (s !== void 0) return s;
+		if (Array.isArray(n)) {
+			let t = new Array(n.length);
+			return o.set(n, t), n.forEach((f, k) => {
+				t[k] = r(f);
+			}), t;
+		}
+		let e = {};
+		o.set(n, e);
+		for (let t of Object.keys(n)) t === "__proto__" || t === "constructor" || t === "prototype" || (e[t] = r(n[t]));
+		return e;
+	}
+	return m(r, "sanitize"), r(i);
+}
+m(p, "stripPrototypeKeys");
+export { p as t };

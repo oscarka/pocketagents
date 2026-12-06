@@ -3,6 +3,7 @@ import {
   stripRedundantProjectPrefix,
   formatCompactProjectLabel,
 } from './utils/session-labels.js';
+import { hydrateMermaidDiagramsIn } from './utils/mermaidRenderer.js';
 
 function esc(s) {
   return String(s ?? '')
@@ -1613,6 +1614,7 @@ export function createTriageDeckController(deps) {
     scrollBody.scrollTop = 0;
     setModalExpanded(defaultExpanded);
     modal.classList.add('open');
+    void hydrateMermaidDiagramsIn(scrollBody);
   }
 
   function closeDetailModal() {
