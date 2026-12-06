@@ -28,7 +28,13 @@ export const hostEnrollmentMethods = {
     const agyStatusSig = agySt
       ? `${agySt.mode || ''}:${agySt.hasCli ? 1 : 0}:${agySt.cliAuthenticated === true ? 1 : agySt.cliAuthenticated === false ? 0 : -1}:${agySt.installing ? 1 : 0}:${agySt.installError || ''}`
       : ''
-    return `${record?.hostName || ''}:${record?.trust?.status || ''}:${b.agentVersion || ''}:${Boolean(b.remoteActive)}:${Boolean(b.feishuConnected)}:${tasksSig}#${appSig}#${fsSig}#${pluginsSig}#${agyStatusSig}`
+    // Track ONLY coarse battery percent + AC state (never jittery minute estimates or RTT)
+    // so plug/unplug and 1% drops propagate promptly without extra SSE traffic or phone battery drain.
+    const pwr = b.systemTelemetry?.power
+    const powerSig = pwr
+      ? `${pwr.hasBattery ? 1 : 0}:${pwr.acPower ? 1 : 0}:${pwr.percent ?? ''}`
+      : ''
+    return `${record?.hostName || ''}:${record?.trust?.status || ''}:${b.agentVersion || ''}:${Boolean(b.remoteActive)}:${Boolean(b.feishuConnected)}:${tasksSig}#${appSig}#${fsSig}#${pluginsSig}#${agyStatusSig}#${powerSig}`
   },
 
   manageHostTrust(hostId, { action = 'pin' } = {}) {

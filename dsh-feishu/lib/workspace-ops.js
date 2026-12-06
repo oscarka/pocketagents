@@ -1729,21 +1729,73 @@ export function invalidateDshSessionParseCache() {
 }
 
 /**
- * Parse macOS `pmset -g batt` output into structured battery & power source telemetry.
+ * Format battery remaining minutes into clear human-readable duration (never clock-like `HH:MM` such as `20:00`).
  */
-export function parsePmsetBatteryOutput(rawText = '') {
+export function formatBatteryDuration(totalMinutes) {
+  const mins = Math.round(Number(totalMinutes))
+  if (!Number.isFinite(mins) || mins <= 0 || mins >= 1200) return ''
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  if (hours > 0 && remMins > 0) return `${hours} 小时 ${remMins} 分`
+  if (hours > 0) return `${hours} 小时`
+  return `${remMins} 分钟`
+}
+
+/**
+ * Parse `H:MM` duration from `pmset -g batt`. Rejects `0:00`, `no estimate`, and macOS's
+ * notorious `20:00` (1200-minute) saturated hard-cap ceiling.
+ */
+export function parsePmsetDurationMinutes(rawStr = '') {
+  const clean = String(rawStr || '')
+    .replace(/present:\s*(true|false)/gi, '')
+    .replace(/remaining/gi, '')
+    .trim()
+  if (!clean || /^0:00$|^no estimate$|^\(no estimate\)$/i.test(clean)) return null
+  const m = /^(\d{1,2}):(\d{2})$/.exec(clean)
+  if (!m) return null
+  const mins = Number(m[1]) * 60 + Number(m[2])
+  if (!Number.isFinite(mins) || mins <= 0 || mins >= 1200) return null
+  return mins
+}
+
+/**
+ * Parse real hardware-gauge time-to-empty / time-to-full minutes from `ioreg -rw0 -f -c AppleSmartBattery`.
+ * Ignores invalid SMBus sentinel values (`0`, `>= 1200`, `65535`).
+ */
+export function parseIoregSmartBatteryMinutes(rawText = '', { acPower = false } = {}) {
+  const text = String(rawText || '')
+  if (!text) return null
+  const pickValid = key => {
+    const re = new RegExp(`"${key}"\\s*=\\s*(\\d+)`, 'i')
+    const m = re.exec(text)
+    if (!m) return null
+    const val = Number(m[1])
+    if (!Number.isFinite(val) || val <= 0 || val >= 1200) return null
+    return val
+  }
+  if (acPower) {
+    return pickValid('AvgTimeToFull') ?? pickValid('TimeRemaining')
+  }
+  return pickValid('AvgTimeToEmpty') ?? pickValid('TimeRemaining')
+}
+
+/**
+ * Parse macOS `pmset -g batt` output into structured battery & power source telemetry.
+ * Optionally prefers real `AppleSmartBattery` hardware-gauge minutes over `pmset`'s slow 20:00-capped estimate.
+ */
+export function parsePmsetBatteryOutput(rawText = '', { smartBatteryMinutes = null } = {}) {
   const text = String(rawText || '')
   const acPower = /Now drawing from\s+'AC Power'/i.test(text)
   const battMatch = /InternalBattery[^\n\t]*\t\s*(\d+)%;\s*([^;]+);\s*([^;\n]+)/i.exec(text)
   if (battMatch) {
     const percent = Math.max(0, Math.min(100, Number(battMatch[1]) || 0))
     const stateRaw = String(battMatch[2] || '').trim().toLowerCase()
-    const remRaw = String(battMatch[3] || '')
-      .replace(/present:\s*(true|false)/gi, '')
-      .replace(/remaining/gi, '')
-      .trim()
-    const timeRemaining =
-      remRaw && !/^0:00$|^no estimate$|^\(no estimate\)$/i.test(remRaw) ? remRaw : ''
+    const pmsetMins = parsePmsetDurationMinutes(battMatch[3])
+    const hwMins = Number.isFinite(Number(smartBatteryMinutes)) && Number(smartBatteryMinutes) > 0 && Number(smartBatteryMinutes) < 1200
+      ? Math.round(Number(smartBatteryMinutes))
+      : null
+    const effectiveMinutes = hwMins ?? pmsetMins
+    const timeRemaining = effectiveMinutes ? formatBatteryDuration(effectiveMinutes) : ''
     const charging =
       acPower ||
       stateRaw === 'charging' ||
@@ -1755,7 +1807,7 @@ export function parsePmsetBatteryOutput(rawText = '') {
     if (acPower && (stateRaw === 'charged' || percent >= 99)) {
       label = `${percent}% · 电源供电`
     } else if (acPower) {
-      label = `${percent}% · 充电中${timeRemaining ? ` (${timeRemaining})` : ''}`
+      label = `${percent}% · 充电中${timeRemaining ? ` (约 ${timeRemaining}充满)` : ''}`
     } else {
       label = `${percent}% · 电池放电${timeRemaining ? ` (约剩 ${timeRemaining})` : ''}`
     }
@@ -1766,6 +1818,7 @@ export function parsePmsetBatteryOutput(rawText = '') {
       charging,
       state: stateRaw || (acPower ? 'charged' : 'discharging'),
       timeRemaining,
+      timeRemainingMinutes: effectiveMinutes,
       lowBattery,
       icon,
       label,
@@ -1779,6 +1832,7 @@ export function parsePmsetBatteryOutput(rawText = '') {
     charging: true,
     state: 'ac-only',
     timeRemaining: '',
+    timeRemainingMinutes: null,
     lowBattery: false,
     icon: '🔌',
     label: '台式机电源常供',
@@ -1846,7 +1900,26 @@ export async function collectHostSystemTelemetry({
     try {
       const res = await execImpl('/usr/bin/pmset', ['-g', 'batt'], { timeout: 1500 })
       const stdout = typeof res === 'string' ? res : res?.stdout || ''
-      power = parsePmsetBatteryOutput(stdout)
+      const basePower = parsePmsetBatteryOutput(stdout)
+      let smartBatteryMinutes = null
+      const needsHwEstimate =
+        basePower.hasBattery
+        && !(basePower.acPower && (basePower.state === 'charged' || Number(basePower.percent) >= 99))
+      if (needsHwEstimate) {
+        try {
+          const ioRes = await execImpl('/usr/sbin/ioreg', ['-rw0', '-f', '-c', 'AppleSmartBattery'], {
+            timeout: 1200,
+            maxBuffer: 2 * 1024 * 1024,
+          })
+          const ioOut = typeof ioRes === 'string' ? ioRes : ioRes?.stdout || ''
+          smartBatteryMinutes = parseIoregSmartBatteryMinutes(ioOut, { acPower: basePower.acPower })
+        } catch {
+          // ignore ioreg errors and fall back to sanitized pmset estimate
+        }
+      }
+      power = smartBatteryMinutes != null
+        ? parsePmsetBatteryOutput(stdout, { smartBatteryMinutes })
+        : basePower
     } catch {
       // keep default AC power
     }

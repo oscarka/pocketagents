@@ -215,7 +215,9 @@ export function createSettingsPanel(deps) {
           return `${m.mode}:${m.needsCliInstall ? 1 : 0}:${m.needsCliLogin ? 1 : 0}:${m.installing ? 1 : 0}:${m.installError}`;
         })(),
         turbo: h.bridgeState?.turbo?.engineLabel || '',
-        power: h.bridgeState?.systemTelemetry?.power?.shortLabel || '',
+        power: activeSubpage === 'host_detail'
+          ? (h.bridgeState?.systemTelemetry?.power?.label || h.bridgeState?.systemTelemetry?.power?.shortLabel || '')
+          : (h.bridgeState?.systemTelemetry?.power?.shortLabel || ''),
         net: h.bridgeState?.systemTelemetry?.network?.kindLabel || '',
         shareUrl: h.lastShareResult?.shareUrl || '',
       })),
