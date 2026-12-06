@@ -240,8 +240,21 @@ fn main() {
         }
         "fast-scan" => {
             let start = SystemTime::now();
-            let dirs: Vec<String> = args.iter().skip(2).cloned().collect();
-            let entries = scan_brain_dirs(&dirs, 40);
+            let mut max_items: usize = 500;
+            let mut dirs: Vec<String> = Vec::new();
+            let mut iter = args.iter().skip(2);
+            while let Some(arg) = iter.next() {
+                if arg == "--max" {
+                    if let Some(val) = iter.next() {
+                        if let Ok(parsed) = val.parse::<usize>() {
+                            max_items = parsed.clamp(1, 2000);
+                        }
+                    }
+                } else {
+                    dirs.push(arg.clone());
+                }
+            }
+            let entries = scan_brain_dirs(&dirs, max_items);
             let elapsed_us = start.elapsed().map(|d| d.as_micros()).unwrap_or(0);
             let mut json_items = Vec::with_capacity(entries.len());
             for e in entries {

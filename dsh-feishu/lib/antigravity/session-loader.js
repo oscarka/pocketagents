@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fastScanBrainDirs } from '../../../dsh-turbo/index.js'
@@ -10,9 +10,11 @@ import {
   extractCustomTitleValue,
   getDefaultAntigravityBrainDirs,
   inferWorkspaceFromPath,
+  isSafeAntigravityConvId,
   localRevertCeilingByConvId,
   protoMetaCacheState,
   sessionParseCache,
+  subagentDetectCache,
 } from './shared-utils.js'
 import { buildArtifactDescriptor } from './approval-and-tools.js'
 import {
@@ -23,9 +25,102 @@ import {
 import { applyStateHysteresis, highConfidenceSessionStates } from './state-hysteresis.js'
 import {
   getCachedRunningCommandsSnapshot,
+  isSummaryActive,
   loadLiveTrajectorySummaries,
   parseSummaryModifiedMs,
 } from './hub-rpc.js'
+
+const MAX_SESSION_PARSE_CACHE = 64
+const MAX_SUBAGENT_DETECT_CACHE = 600
+
+function isLiveSummarySubagent(convId, liveSummary) {
+  if (!liveSummary || typeof liveSummary !== 'object') return false
+  const liveTrajMeta = liveSummary.trajectoryMetadata || null
+  return Boolean(
+    (liveTrajMeta?.parentConversationId && liveTrajMeta.parentConversationId !== convId)
+    || (liveTrajMeta?.rootConversationId && liveTrajMeta.rootConversationId !== convId)
+    || (liveSummary.parentConversationId && liveSummary.parentConversationId !== convId)
+    || (liveSummary.rootConversationId && liveSummary.rootConversationId !== convId)
+    || liveSummary.isSubagent
+    || liveTrajMeta?.subagentSpec
+    || Number(liveTrajMeta?.nestingDepth) > 0,
+  )
+}
+
+function isLiveSummaryArchived(liveSummary) {
+  return Boolean(liveSummary?.annotations?.archived)
+}
+
+function rememberSubagentDetection(sig, isSub) {
+  if (!sig) return
+  if (subagentDetectCache.has(sig)) subagentDetectCache.delete(sig)
+  subagentDetectCache.set(sig, Boolean(isSub))
+  while (subagentDetectCache.size > MAX_SUBAGENT_DETECT_CACHE) {
+    const oldestKey = subagentDetectCache.keys().next().value
+    if (!oldestKey) break
+    subagentDetectCache.delete(oldestKey)
+  }
+}
+
+/**
+ * Fast 4 KB header check to identify offline subagent transcripts without reading multi-MB JSONL files
+ * or polluting `sessionParseCache`. Only returns `true` on high-confidence parent-sender SYSTEM_MESSAGE headers.
+ */
+async function detectOfflineSubagentFromHeader(filePath, convId) {
+  let fh = null
+  try {
+    fh = await open(filePath, 'r')
+    const buf = Buffer.allocUnsafe(4096)
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
+    if (bytesRead <= 0) return false
+    const head = buf.subarray(0, bytesRead).toString('utf8')
+    const nlIdx = head.indexOf('\n')
+    const firstLine = (nlIdx >= 0 ? head.slice(0, nlIdx) : head).trim()
+    if (!firstLine || !firstLine.includes('"SYSTEM_MESSAGE"')) return false
+    const firstStep = JSON.parse(firstLine)
+    if (firstStep?.type === 'SYSTEM_MESSAGE' && typeof firstStep.content === 'string') {
+      const senderMatch = firstStep.content.match(/sender=([^\s\r\n>]+)/i)
+      if (
+        senderMatch
+        && senderMatch[1]
+        && senderMatch[1] !== convId
+        && !/^(?:user|system)$/i.test(senderMatch[1])
+      ) {
+        return true
+      }
+    }
+  } catch {
+    // fallback to full parser
+  } finally {
+    await fh?.close?.().catch(() => {})
+  }
+  return false
+}
+
+async function statConversationTranscriptInBrainDirs(brainDirs, convId) {
+  if (!isSafeAntigravityConvId(convId)) return null
+  for (const brainDir of brainDirs) {
+    if (!brainDir) continue
+    const logsDir = join(brainDir, convId, '.system_generated', 'logs')
+    for (const fileName of ['transcript.jsonl', 'transcript_full.jsonl']) {
+      const candidate = join(logsDir, fileName)
+      try {
+        const st = await stat(candidate)
+        if (st.isFile() && st.size > 20) {
+          return {
+            convId,
+            path: candidate,
+            mtimeMs: Math.round(st.mtimeMs),
+            size: st.size,
+          }
+        }
+      } catch {
+        // try next
+      }
+    }
+  }
+  return null
+}
 
 async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
   const now = Date.now()
@@ -110,18 +205,19 @@ async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
   return metaMap
 }
 
-let cachedPinnedAnnIds = null
-let cachedPinnedAnnAt = 0
-let cachedPinnedAnnKey = ''
+let cachedAnnFlags = null
+let cachedAnnFlagsAt = 0
+let cachedAnnFlagsKey = ''
 
-async function collectPinnedConvIdsFromAnnotations(brainDirs) {
+async function collectAnnotationFlags(brainDirs) {
   const now = Date.now()
   const agyRoots = [...new Set(brainDirs.filter(Boolean).map(d => dirname(resolve(d))))]
   const key = agyRoots.join('|')
-  if (cachedPinnedAnnIds && cachedPinnedAnnKey === key && now - cachedPinnedAnnAt < 5000) {
-    return cachedPinnedAnnIds
+  if (cachedAnnFlags && cachedAnnFlagsKey === key && now - cachedAnnFlagsAt < 5000) {
+    return cachedAnnFlags
   }
   const pinnedIds = new Set()
+  const archivedIds = new Set()
   for (const agyRoot of agyRoots) {
     const annDir = join(agyRoot, 'annotations')
     let entries = []
@@ -134,18 +230,30 @@ async function collectPinnedConvIdsFromAnnotations(brainDirs) {
       if (!ent.isFile() || !ent.name.endsWith('.pbtxt')) continue
       try {
         const pbtxt = await readFile(join(annDir, ent.name), 'utf8')
+        const convId = ent.name.slice(0, -'.pbtxt'.length)
         if (/\bpinned:\s*true\b/i.test(pbtxt)) {
-          pinnedIds.add(ent.name.slice(0, -'.pbtxt'.length))
+          pinnedIds.add(convId)
+        }
+        if (/\barchived:\s*true\b/i.test(pbtxt)) {
+          archivedIds.add(convId)
         }
       } catch {
         // ignore unreadable annotation
       }
     }
   }
-  cachedPinnedAnnIds = pinnedIds
-  cachedPinnedAnnAt = now
-  cachedPinnedAnnKey = key
-  return pinnedIds
+  const flags = { pinnedIds, archivedIds }
+  cachedAnnFlags = flags
+  cachedAnnFlagsAt = now
+  cachedAnnFlagsKey = key
+  return flags
+}
+
+function isConversationArchived(convId, liveSummary, annArchivedIds) {
+  if (typeof liveSummary?.annotations?.archived === 'boolean') {
+    return liveSummary.annotations.archived
+  }
+  return Boolean(annArchivedIds?.has(convId))
 }
 
 /**
@@ -208,6 +316,7 @@ export async function loadAntigravityIdeSessions({
   execImpl = execFileAsync,
   fetchImpl = globalThis.fetch,
   readFileImpl = readFile,
+  fastScanImpl = fastScanBrainDirs,
   homeDir = homedir(),
 } = {}) {
   let customTitles = {}
@@ -219,16 +328,14 @@ export async function loadAntigravityIdeSessions({
     }
   }
 
-  const candidateFiles = []
-  const seenConvIds = new Set()
+  const candidateById = new Map()
 
-  // Fast path: try Rust native sub-ms scanner first
-  const rustScan = await fastScanBrainDirs(brainDirs)
+  // Fast path: try Rust native sub-ms scanner first (returns up to 500 recent dirs)
+  const rustScan = typeof fastScanImpl === 'function' ? await fastScanImpl(brainDirs) : null
   if (rustScan && Array.isArray(rustScan.items) && rustScan.items.length > 0) {
     for (const item of rustScan.items) {
-      if (!item.convId || seenConvIds.has(item.convId) || excludeConversationIds.has(item.convId)) continue
-      seenConvIds.add(item.convId)
-      candidateFiles.push({
+      if (!item.convId || candidateById.has(item.convId) || excludeConversationIds.has(item.convId)) continue
+      candidateById.set(item.convId, {
         convId: item.convId,
         path: item.path,
         mtimeMs: Number(item.mtimeMs) || 0,
@@ -249,7 +356,7 @@ export async function loadAntigravityIdeSessions({
         if (!entry.isDirectory()) continue
         const convId = entry.name
         if (convId.startsWith('.') || convId === 'tempmediaStorage') continue
-        if (seenConvIds.has(convId) || excludeConversationIds.has(convId)) continue
+        if (candidateById.has(convId) || excludeConversationIds.has(convId)) continue
 
         const logsDir = join(brainDir, convId, '.system_generated', 'logs')
         const compactPath = join(logsDir, 'transcript.jsonl')
@@ -271,8 +378,7 @@ export async function loadAntigravityIdeSessions({
         }
         if (!chosenPath || !fileStat) continue
 
-        seenConvIds.add(convId)
-        candidateFiles.push({
+        candidateById.set(convId, {
           convId,
           path: chosenPath,
           mtimeMs: Math.round(fileStat.mtimeMs),
@@ -282,36 +388,17 @@ export async function loadAntigravityIdeSessions({
     }
   }
 
-  // Sort by mtime descending and scan candidates while filtering out subagent conversations
-  candidateFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  const topCandidates = candidateFiles.slice(0, Math.max(maxSessions * 4, 60))
-  const latestCandidateMtimeMs = topCandidates[0]?.mtimeMs || 0
-  const [liveSummariesMap, annPinnedIds] = await Promise.all([
+  let latestCandidateMtimeMs = 0
+  for (const cand of candidateById.values()) {
+    if (cand.mtimeMs > latestCandidateMtimeMs) latestCandidateMtimeMs = cand.mtimeMs
+  }
+
+  const [liveSummariesMap, annFlags] = await Promise.all([
     loadLiveTrajectorySummaries({ minFreshAt: latestCandidateMtimeMs, execImpl, fetchImpl, readFileImpl, homeDir }),
-    collectPinnedConvIdsFromAnnotations(brainDirs),
+    collectAnnotationFlags(brainDirs),
   ])
-  // Promote older pinned conversations (from disk `.pbtxt` or live RPC) into `topCandidates`
-  // so pinned sessions never vanish when they fall past the top-60 mtime cutoff.
-  const prePromoteIds = new Set(topCandidates.map(c => c.convId))
-  const pinnedOutsideTop = new Set(annPinnedIds)
-  if (liveSummariesMap instanceof Map) {
-    for (const [cid, sum] of liveSummariesMap.entries()) {
-      if (sum?.annotations?.pinned) pinnedOutsideTop.add(cid)
-    }
-  }
-  if (pinnedOutsideTop.size > 0) {
-    const promotedPinned = []
-    for (const cand of candidateFiles) {
-      if (pinnedOutsideTop.has(cand.convId) && !prePromoteIds.has(cand.convId)) {
-        prePromoteIds.add(cand.convId)
-        promotedPinned.push(cand)
-      }
-    }
-    if (promotedPinned.length > 0) {
-      topCandidates.unshift(...promotedPinned)
-    }
-  }
-  const nativeMetaMap = await loadAntigravityMetadataForCandidates(brainDirs, topCandidates)
+  const annPinnedIds = annFlags?.pinnedIds || new Set()
+  const annArchivedIds = annFlags?.archivedIds || new Set()
 
   const settledKey = settledApprovals ? [...settledApprovals].join(',') : ''
   // Collect all live subagents currently blocked on a user approval popup OR actively running,
@@ -367,43 +454,114 @@ export async function loadAntigravityIdeSessions({
     }
   }
 
-  // Ensure any parent conversation that currently has a blocked or actively running child subagent
-  // is included in `topCandidates` even if the parent's own transcript mtime is older than the top-60 cutoff.
-  const topCandidateIds = new Set(topCandidates.map(c => c.convId))
   const activeParentIds = new Set([...blockedSubagentsByParent.keys(), ...runningSubagentsByParent.keys()])
-  if (activeParentIds.size > 0) {
-    const promoted = []
-    for (const cand of candidateFiles) {
-      if (activeParentIds.has(cand.convId) && !topCandidateIds.has(cand.convId)) {
-        topCandidateIds.add(cand.convId)
-        promoted.push(cand)
-      }
+
+  // Directly rescue any pinned session, active subagent parent, or non-subagent live main conversation
+  // that was missed by the fast-scan window (e.g. buried under hundreds of subagent folders on disk).
+  const directRescueIds = new Set()
+  const considerRescueId = cid => {
+    if (!cid || candidateById.has(cid) || excludeConversationIds.has(cid)) return
+    const liveSum = liveSummariesMap instanceof Map ? liveSummariesMap.get(cid) : null
+    if (isLiveSummarySubagent(cid, liveSum)) return
+    if (isConversationArchived(cid, liveSum, annArchivedIds)) return
+    directRescueIds.add(cid)
+  }
+  for (const cid of annPinnedIds) considerRescueId(cid)
+  for (const cid of activeParentIds) considerRescueId(cid)
+  if (liveSummariesMap instanceof Map) {
+    for (const [cid, sum] of liveSummariesMap.entries()) {
+      if (isLiveSummarySubagent(cid, sum)) continue
+      if (isConversationArchived(cid, sum, annArchivedIds)) continue
+      considerRescueId(cid)
     }
-    if (promoted.length > 0) {
-      topCandidates.unshift(...promoted)
+  }
+  if (directRescueIds.size > 0) {
+    const statResults = await Promise.all(
+      [...directRescueIds].map(cid => statConversationTranscriptInBrainDirs(brainDirs, cid)),
+    )
+    for (const found of statResults) {
+      if (found && !candidateById.has(found.convId)) {
+        candidateById.set(found.convId, found)
+      }
     }
   }
 
+  // Filter out known live subagents, archived sessions, and cached offline subagents BEFORE
+  // reading metadata or applying any candidate budget so subagents NEVER steal main-session slots.
+  const priorityCandidates = []
+  const normalCandidates = []
+  for (const cand of candidateById.values()) {
+    if (excludeConversationIds.has(cand.convId)) continue
+    const liveSummary = liveSummariesMap instanceof Map ? liveSummariesMap.get(cand.convId) : null
+    if (isLiveSummarySubagent(cand.convId, liveSummary)) continue
+    if (isConversationArchived(cand.convId, liveSummary, annArchivedIds)) continue
+    const subSig = `${cand.convId}:${cand.mtimeMs}:${cand.size || 0}`
+    if (!liveSummary && subagentDetectCache.get(subSig) === true) continue
+
+    const isPriority = Boolean(
+      annPinnedIds.has(cand.convId)
+      || liveSummary?.annotations?.pinned
+      || activeParentIds.has(cand.convId)
+      || isSummaryActive(liveSummary),
+    )
+    const sortMs = Math.max(Number(cand.mtimeMs) || 0, parseSummaryModifiedMs(liveSummary) || 0)
+    const enriched = { ...cand, _isPriority: isPriority, _sortMs: sortMs, _subSig: subSig }
+    if (isPriority) {
+      priorityCandidates.push(enriched)
+    } else {
+      normalCandidates.push(enriched)
+    }
+  }
+
+  priorityCandidates.sort((a, b) => b._sortMs - a._sortMs)
+  normalCandidates.sort((a, b) => b._sortMs - a._sortMs)
+
+  // Pre-filter offline subagents via fast 4 KB header sniff BEFORE reading `.pbtxt`/proto metadata
+  // so `topCandidates` stays compact and subagents NEVER waste metadata I/O or steal main-session slots.
+  const remainingNormalSlots = Math.max(4, maxSessions - priorityCandidates.length)
+  const normalCandidateTarget = Math.min(Math.max(maxSessions + 6, 28), remainingNormalSlots + 8)
+  const selectedNormalCandidates = []
+  let offlineHeaderProbes = 0
+  const MAX_OFFLINE_HEADER_PROBES = 240
+  for (const cand of normalCandidates) {
+    if (selectedNormalCandidates.length >= normalCandidateTarget) break
+    const hasLive = liveSummariesMap instanceof Map && liveSummariesMap.has(cand.convId)
+    if (!hasLive) {
+      const cachedFlag = subagentDetectCache.get(cand._subSig)
+      if (cachedFlag === true) continue
+      if (cachedFlag === undefined) {
+        if (offlineHeaderProbes >= MAX_OFFLINE_HEADER_PROBES) break
+        offlineHeaderProbes += 1
+        const isHeaderSub = await detectOfflineSubagentFromHeader(cand.path, cand.convId)
+        if (isHeaderSub) {
+          rememberSubagentDetection(cand._subSig, true)
+          continue
+        }
+      }
+    }
+    selectedNormalCandidates.push(cand)
+  }
+
+  const topCandidates = [
+    ...priorityCandidates,
+    ...selectedNormalCandidates,
+  ]
+
+  const nativeMetaMap = await loadAntigravityMetadataForCandidates(brainDirs, topCandidates)
+
   const sessions = []
+  const normalSessionTarget = Math.min(Math.max(maxSessions + 4, 24), remainingNormalSlots + 4)
+  let collectedNormalSessions = 0
   for (const item of topCandidates) {
-    if (sessions.length >= maxSessions * 2) break
+    if (!item._isPriority && collectedNormalSessions >= normalSessionTarget) break
     try {
       const nativeMeta = nativeMetaMap.get(item.convId)
-      const liveSummary = liveSummariesMap.get(item.convId)
-      const liveTrajMeta = liveSummary?.trajectoryMetadata || null
-      const isLiveSubagent = Boolean(
-        (liveTrajMeta?.parentConversationId && liveTrajMeta.parentConversationId !== item.convId)
-        || (liveTrajMeta?.rootConversationId && liveTrajMeta.rootConversationId !== item.convId)
-        || (liveSummary?.parentConversationId && liveSummary.parentConversationId !== item.convId)
-        || (liveSummary?.rootConversationId && liveSummary.rootConversationId !== item.convId)
-        || liveSummary?.isSubagent
-        || liveTrajMeta?.subagentSpec
-        || Number(liveTrajMeta?.nestingDepth) > 0,
-      )
-      if (isLiveSubagent) {
+      const liveSummary = liveSummariesMap instanceof Map ? liveSummariesMap.get(item.convId) : null
+      if (isLiveSummarySubagent(item.convId, liveSummary)) {
         continue
       }
       const hasLiveSummary = Boolean(liveSummary)
+      const liveTrajMeta = liveSummary?.trajectoryMetadata || null
       const liveWaitingSteps = Array.isArray(liveSummary?.waitingSteps) ? liveSummary.waitingSteps : []
       const waitingKey = liveWaitingSteps.map(w => w?.stepIndex ?? '').join(',')
       const liveStepCount = liveSummary?.stepCount !== undefined ? Number(liveSummary.stepCount) : null
@@ -455,7 +613,14 @@ export async function loadAntigravityIdeSessions({
       const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}`
       const cached = sessionParseCache.get(item.convId)
       if (cached && cached.cacheKey === cacheKey && cached.session) {
-        if (cached.session.isSubagent) continue
+        if (cached.session.isSubagent) {
+          rememberSubagentDetection(item._subSig, true)
+          sessionParseCache.delete(item.convId)
+          continue
+        }
+        // True LRU refresh so frequently accessed large transcripts (e.g. 64 MB) never get FIFO-evicted
+        sessionParseCache.delete(item.convId)
+        sessionParseCache.set(item.convId, cached)
         // Recompute dynamic running/idle status against current `now` while skipping disk read & JSONL parse
         const hasFreshRunningSub = runningSubagents.some(s => isSubagentActivelyRunning(s.summary, now))
         const hasBgTask = hasFreshRunningSub
@@ -485,13 +650,17 @@ export async function loadAntigravityIdeSessions({
                 : turnState === 'conclusion'
                   ? '🔵 已出结论'
                   : '已完成'
-          sessions.push({
+          const nextSess = {
             ...cached.session,
             pinned: effectivePinned,
             status,
             turnState,
             statusLabel,
-          })
+          }
+          sessions.push(nextSess)
+          if (!item._isPriority && !nextSess.pinned && status !== 'running' && status !== 'approval' && !nextSess.pendingApproval) {
+            collectedNormalSessions += 1
+          }
           continue
         }
       }
@@ -526,15 +695,23 @@ export async function loadAntigravityIdeSessions({
         localRevertStepCount,
       })
       if (parsed) {
+        if (parsed.isSubagent) {
+          // Record in dedicated lightweight subagent cache — NEVER pollute or evict `sessionParseCache`!
+          rememberSubagentDetection(item._subSig, true)
+          continue
+        }
+        rememberSubagentDetection(item._subSig, false)
         parsed.pinned = effectivePinned
+        if (sessionParseCache.has(item.convId)) sessionParseCache.delete(item.convId)
         sessionParseCache.set(item.convId, { cacheKey, session: parsed })
-        while (sessionParseCache.size > 45) {
+        while (sessionParseCache.size > MAX_SESSION_PARSE_CACHE) {
           const oldestKey = sessionParseCache.keys().next().value
           if (!oldestKey) break
           sessionParseCache.delete(oldestKey)
         }
-        if (!parsed.isSubagent) {
-          sessions.push(parsed)
+        sessions.push(parsed)
+        if (!item._isPriority && !parsed.pinned && parsed.status !== 'running' && parsed.status !== 'approval' && !parsed.pendingApproval) {
+          collectedNormalSessions += 1
         }
       }
     } catch {

@@ -105,14 +105,20 @@ export async function sendNativeKeystroke(
  */
 export async function fastScanBrainDirs(
   brainDirs = [],
-  { execImpl = execFileAsync, nativeBin = getTurboNativeBinaryPath() } = {},
+  { execImpl = execFileAsync, nativeBin = getTurboNativeBinaryPath(), maxItems } = {},
 ) {
   const validDirs = (brainDirs || []).filter(Boolean).map(d => resolve(d))
   if (!nativeBin || validDirs.length === 0 || process.platform !== 'darwin') {
     return null
   }
   try {
-    const { stdout } = await execImpl(nativeBin, ['fast-scan', ...validDirs], { timeout: 2500 })
+    const cliArgs = Number.isFinite(Number(maxItems)) && Number(maxItems) > 0
+      ? ['fast-scan', '--max', String(Math.min(2000, Math.floor(Number(maxItems)))), ...validDirs]
+      : ['fast-scan', ...validDirs]
+    const { stdout } = await execImpl(nativeBin, cliArgs, {
+      timeout: 2500,
+      maxBuffer: 4 * 1024 * 1024,
+    })
     const parsed = JSON.parse(String(stdout || '{}').trim())
     if (parsed?.ok && Array.isArray(parsed.items)) {
       return parsed
