@@ -11,6 +11,7 @@ import {
   mergeTurnAssistantMessages,
 } from '../lib/workspace-ops.js'
 import { HubAgent } from '../lib/hub-agent.js'
+import { discoverDshModels } from '../lib/harnesses/dsh-headless-adapter.js'
 
 function writeZstdEvents(events) {
   const payload = `${events.map(e => JSON.stringify(e)).join('\n')}\n`
@@ -181,6 +182,48 @@ test('v0.9.64 HubAgent preserves non-zero DSH headless exit stderr across refres
     const errBubble = sess.transcript.find(m => m.isErrorNotice)
     assert.ok(errBubble, 'Expected stderr error notice bubble appended to transcript')
     assert.match(errBubble.text, /Invalid provider config/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('v0.9.64 discoverDshModels ignores plugin header - id: llm-pi-ai and parses real custom provider models cleanly', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-models-parse-'))
+  const desktopDir = join(root, 'profiles', 'desktop')
+  await mkdir(desktopDir, { recursive: true })
+  try {
+    await writeFile(
+      join(desktopDir, 'cordis.patch.yml'),
+      [
+        '- id: llm-pi-ai',
+        '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+        '  config:',
+        '    providers:',
+        '      openai:',
+        '        baseURL: https://ark.cn-beijing.volces.com/api/v3',
+        '        models:',
+        '          - id: deepseek-v4-1-flash-261017',
+        '            name: deepseek-v4-1',
+        '          - id: deepseek-v4-pro-260425',
+        '            name: deepseek-v4-pro',
+        '        apiKeyEnv: OPENAI_API_KEY',
+        '- id: agent-default-model',
+        '  name: "@deepseek-ai/dsh-agent-default-model"',
+        '  config:',
+        '    provider: openai',
+        '    model: deepseek-v4-1-flash-261017',
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const cat = discoverDshModels(root)
+    const vals = cat.models.map(m => m.value)
+    assert.ok(!vals.includes('openai::llm-pi-ai'), 'must NEVER emit fake openai::llm-pi-ai model')
+    assert.ok(vals.includes('openai::deepseek-v4-1-flash-261017'))
+    assert.ok(vals.includes('openai::deepseek-v4-pro-260425'))
+    const flash = cat.models.find(m => m.value === 'openai::deepseek-v4-1-flash-261017')
+    assert.equal(flash.label, 'deepseek-v4-1 (deepseek-v4-1-flash-261017)')
+    assert.equal(cat.defaultModel, 'openai::deepseek-v4-1-flash-261017')
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -192,22 +192,62 @@ export function discoverDshModels(dshHome) {
         }
         if (blockId === 'llm-pi-ai') {
           let currentProvider = 'openai'
+          let inProviders = false
+          let providersIndent = -1
+          let providerEntryIndent = -1
+          let inModels = false
+          let lastAddedModel = null
           for (const line of block.split('\n')) {
-            const provHeader = line.match(/^\s{6}([a-zA-Z0-9_-]+):\s*$/)
-            if (provHeader && provHeader[1] !== 'providers' && provHeader[1] !== 'models') {
-              currentProvider = provHeader[1]
+            if (!line.trim() || /^\s*#/.test(line)) continue
+            const indent = (line.match(/^(\s*)/)?.[1] || '').length
+            if (indent === 0 && /^-\s*id:\s*/.test(line)) continue
+            if (/^\s*providers:\s*$/.test(line)) {
+              inProviders = true
+              providersIndent = indent
+              providerEntryIndent = -1
+              inModels = false
+              lastAddedModel = null
+              continue
             }
-            const idLine = line.match(/^\s*-\s*id:\s*(\S+)/)
-            if (idLine) {
-              const mid = idLine[1].replace(/['"]/g, '')
-              addModel(`${currentProvider}::${mid}`, `${mid}`)
+            if (inProviders && indent <= providersIndent) {
+              inProviders = false
+              inModels = false
+              lastAddedModel = null
             }
-            const nameLine = line.match(/^\s*name:\s*(\S+)/)
-            if (nameLine && models.length > 0) {
-              const mname = nameLine[1].replace(/['"]/g, '')
-              const last = models[models.length - 1]
-              if (last && last.value.startsWith(`${currentProvider}::`) && mname && mname !== last.label) {
-                last.label = `${mname} (${last.label})`
+            if (!inProviders) continue
+            const keyMatch = line.match(/^\s*([a-zA-Z0-9_-]+):\s*$/)
+            if (keyMatch) {
+              const keyName = keyMatch[1]
+              if (keyName === 'models') {
+                inModels = true
+                lastAddedModel = null
+                continue
+              }
+              if (providerEntryIndent === -1 || indent === providerEntryIndent) {
+                providerEntryIndent = indent
+                currentProvider = keyName
+                inModels = false
+                lastAddedModel = null
+                continue
+              }
+            }
+            if (inModels) {
+              const idLine = line.match(/^\s{4,}-\s*id:\s*(\S+)/)
+              if (idLine) {
+                const mid = idLine[1].replace(/^['"]|['"]$/g, '')
+                if (mid && mid !== 'llm-pi-ai') {
+                  const prevLen = models.length
+                  addModel(`${currentProvider}::${mid}`, mid)
+                  lastAddedModel = models.length > prevLen ? models[models.length - 1] : null
+                }
+                continue
+              }
+              const nameLine = line.match(/^\s{6,}name:\s*(.+)$/)
+              if (nameLine && lastAddedModel) {
+                const mname = nameLine[1].trim().replace(/^['"]|['"]$/g, '')
+                if (mname && mname !== lastAddedModel.label && !mname.startsWith('@deepseek-ai/')) {
+                  lastAddedModel.label = `${mname} (${lastAddedModel.label})`
+                }
               }
             }
           }
