@@ -313,7 +313,7 @@ export function mergeTurnAssistantMessages(items) {
 
   for (const item of items) {
     if (!item) continue
-    if (item.role !== 'assistant') {
+    if (item.role !== 'assistant' || item.isErrorNotice) {
       flushAsst()
       const { toolCalls: _omitToolCalls, ...rest } = item
       merged.push({
@@ -1328,6 +1328,56 @@ export async function consumePendingDshInteractionResponse(
 }
 
 
+/**
+ * Extract a concise, redacted, user-friendly error message from a DSH v4 error event
+ * (`turn/end` with `reason.kind === 'error'`, `turn/error`, or `agent/error`).
+ */
+export function extractDshTurnErrorDetail(event) {
+  if (!event || typeof event !== 'object') return ''
+  const evType = String(event.type || '')
+  let errObj = null
+  if (evType === 'turn/end') {
+    const reason = event.data?.reason
+    if (!reason || reason.kind !== 'error') return ''
+    errObj = reason.error || reason
+  } else if (evType === 'turn/error' || evType === 'agent/error' || evType === 'error') {
+    errObj = event.data?.error || event.error || event.data
+  } else {
+    return ''
+  }
+  if (!errObj) return ''
+
+  const status = Number(errObj?.status || errObj?.statusCode || 0)
+  const code = String(errObj?.code || '').trim()
+  const rawMsg = typeof errObj === 'string'
+    ? errObj
+    : String(errObj?.message || errObj?.detail || errObj?.reason || '').trim()
+  const cleanMsg = cleanForChat(redactText(rawMsg), 360)
+  if (!cleanMsg && !status && !code) return ''
+
+  const hay = `${code} ${cleanMsg}`.toLowerCase()
+  let category = '执行中断'
+  if (status === 401 || status === 403 || /\bauth\b|api key|unauthorized|invalid_api_key|authentication/i.test(hay)) {
+    category = status ? `模型认证失败（HTTP ${status}）` : '模型认证失败'
+  } else if (status === 402 || /insufficient|balance|quota|billing|payment|余额|欠费/i.test(hay)) {
+    category = status ? `模型余额或额度不足（HTTP ${status}）` : '模型余额或额度不足'
+  } else if (status === 404 || /model.*not.*found|does not exist|endpoint.*not.*found/i.test(hay)) {
+    category = status ? `模型或接口不可用（HTTP ${status}）` : '模型或接口不可用'
+  } else if (status === 429 || /rate.?limit|too many requests|限流/i.test(hay)) {
+    category = status ? `请求频率超限（HTTP ${status}）` : '请求频率超限'
+  } else if (status >= 500) {
+    category = `模型服务异常（HTTP ${status}）`
+  } else if (/econn|etimedout|enotfound|fetch failed|network|socket|tls|proxy|断网|timeout/i.test(hay)) {
+    category = '网络连接异常'
+  } else if (status > 0) {
+    category = `执行中断（HTTP ${status}）`
+  } else if (code) {
+    category = `执行中断（${code}）`
+  }
+
+  return cleanMsg ? `⚠️ ${category}：${cleanMsg}` : `⚠️ ${category}`
+}
+
 export async function loadDiskSessionsFromDshHome(
   dshHome,
   { maxSessions = 25, maxMessages = 14, includeArchived = false, syncWorkspaceStorage = true } = {},
@@ -1415,28 +1465,33 @@ export async function loadDiskSessionsFromDshHome(
             ageMs: ageNow,
           },
         )
+        const hasErrNow = Boolean(cachedEntry.hasTurnError && !cachedEntry.hasConcluded)
         results.push({
           ...cachedEntry.session,
           ...(customOverride ? { title: customOverride } : {}),
           pinned: wsStorage.pinnedSet.has(cachedEntry.session.id),
           status: pendingApprovalNow ? 'approval' : isActivelyRunningNow ? 'running' : 'idle',
-          isMidTurn: Boolean(pendingApprovalNow) || !cachedEntry.hasConcluded,
+          isMidTurn: Boolean(pendingApprovalNow) || (!cachedEntry.hasConcluded && !hasErrNow),
           turnState: pendingApprovalNow
             ? 'approval'
             : isActivelyRunningNow
               ? 'running'
-              : cachedEntry.hasConcluded
-                ? 'conclusion'
-                : 'idle',
+              : hasErrNow
+                ? 'interrupted'
+                : cachedEntry.hasConcluded
+                  ? 'conclusion'
+                  : 'idle',
           statusLabel: pendingApprovalNow
             ? pendingApprovalNow.kind === 'question'
               ? '⏳ 待你选择'
               : '⏳ 待你授权'
             : isActivelyRunningNow
               ? '🟢 运行中'
-              : cachedEntry.hasConcluded
-                ? '🔵 已出结论'
-                : '已完成',
+              : hasErrNow
+                ? '⚠️ 执行中断'
+                : cachedEntry.hasConcluded
+                  ? '🔵 已出结论'
+                  : '已完成',
           pendingApproval: pendingApprovalNow || null,
           messageCount: totalTrCount,
           totalTranscriptCount: totalTrCount,
@@ -1516,6 +1571,7 @@ export async function loadDiskSessionsFromDshHome(
         let lastActivity = Math.round(fileStat.mtimeMs)
         let lastUserInputAt = 0
         let lastConclusionAt = 0
+        let lastTurnError = null
 
         for (const e of lines) {
           if (e.time && e.time > lastActivity) lastActivity = e.time
@@ -1546,6 +1602,7 @@ export async function loadDiskSessionsFromDshHome(
             if (!userText || isSystemInjectedUserText(userText)) continue
             lastUserInputAt = e.time || lastActivity
             lastConclusionAt = 0
+            lastTurnError = null
             runningSummary = '💭 正在思考与分析...'
             rawTranscript.push({
               index: rawTranscript.length,
@@ -1600,6 +1657,7 @@ export async function loadDiskSessionsFromDshHome(
             } else if (asstText) {
               lastConclusionAt = e.time || lastActivity
               lastConclusionText = asstText.slice(0, 600)
+              lastTurnError = null
             } else if (thinkingText) {
               lastConclusionAt = 0
               runningSummary = `💭 正在思考: ${thinkingText.replace(/\s+/g, ' ').slice(0, 120)}`
@@ -1612,6 +1670,26 @@ export async function loadDiskSessionsFromDshHome(
               tools: stepTools,
               time: e.time || 0,
             })
+          } else if (e.type === 'turn/end' || e.type === 'turn/error' || e.type === 'agent/error' || e.type === 'error') {
+            const errDetail = extractDshTurnErrorDetail(e)
+            if (errDetail) {
+              const errTime = e.time || lastActivity
+              lastTurnError = { text: errDetail, time: errTime }
+              lastConclusionAt = 0
+              lastOutput = errDetail.slice(0, 600)
+              runningSummary = errDetail.slice(0, 240)
+              rawTranscript.push({
+                index: rawTranscript.length,
+                role: 'assistant',
+                text: errDetail,
+                isErrorNotice: true,
+                isToolStepOnly: false,
+                waitingForInput: false,
+                thinking: '',
+                tools: [],
+                time: errTime,
+              })
+            }
           }
         }
 
@@ -1626,6 +1704,7 @@ export async function loadDiskSessionsFromDshHome(
         const rawProj = projectParts.at(-1) || '默认项目'
         const project = rawProj === 'default-workspace' ? '默认工作区' : rawProj
         const hasConcluded = lastConclusionAt > 0 && lastConclusionAt >= lastUserInputAt
+        const hasTurnError = Boolean(lastTurnError && !hasConcluded)
         let hasLock = false
         try {
           await stat(join(projPath, sessEntry.name, 'session.lock'))
@@ -1633,7 +1712,7 @@ export async function loadDiskSessionsFromDshHome(
         } catch { }
         const ageMs = Date.now() - fileStat.mtimeMs
         const isActivelyRunning =
-          hasLock && (ageMs <= 6000 || (ageMs <= 45000 && !hasConcluded))
+          hasLock && (ageMs <= 6000 || (ageMs <= 45000 && !hasConcluded && !hasTurnError))
         const customEntry = readCustomTitleEntry(customTitles[id])
         const useCustomTitle = Boolean(
           customEntry?.title && (!title || !nativeTitleTime || customEntry.updatedAt === 0 || customEntry.updatedAt >= nativeTitleTime),
@@ -1658,30 +1737,35 @@ export async function loadDiskSessionsFromDshHome(
           title: effTitle,
           pinned: wsStorage.pinnedSet.has(id),
           status: pendingApproval ? 'approval' : isActivelyRunning ? 'running' : 'idle',
-          isMidTurn: Boolean(pendingApproval) || !hasConcluded,
+          isMidTurn: Boolean(pendingApproval) || (!hasConcluded && !hasTurnError),
           turnState: pendingApproval
             ? 'approval'
             : isActivelyRunning
               ? 'running'
-              : hasConcluded
-                ? 'conclusion'
-                : 'idle',
+              : hasTurnError
+                ? 'interrupted'
+                : hasConcluded
+                  ? 'conclusion'
+                  : 'idle',
           statusLabel: pendingApproval
             ? pendingApproval.kind === 'question'
               ? '⏳ 待你选择'
               : '⏳ 待你授权'
             : isActivelyRunning
               ? '🟢 运行中'
-              : hasConcluded
-                ? '🔵 已出结论'
-                : '已完成',
+              : hasTurnError
+                ? '⚠️ 执行中断'
+                : hasConcluded
+                  ? '🔵 已出结论'
+                  : '已完成',
           pendingApproval: pendingApproval || null,
           project,
           cwd,
           lastActivity,
           updatedAt: lastActivity,
           lastConclusionAt,
-          lastOutput: lastConclusionText || lastOutput,
+          ...(hasTurnError ? { lastInterruptedAt: lastTurnError.time || lastActivity, lastError: lastTurnError.text } : {}),
+          lastOutput: hasTurnError ? lastTurnError.text : (lastConclusionText || lastOutput),
           runningSummary: runningSummary || lastOutput,
           queuedSteers: [],
           messageCount: transcript.length,
@@ -1692,6 +1776,7 @@ export async function loadDiskSessionsFromDshHome(
         dshSessionParseCache.set(zstdPath, {
           cachedKey,
           hasConcluded,
+          hasTurnError,
           nativeTitleTime,
           rawPendingInteraction,
           cachedTailCap,

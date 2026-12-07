@@ -1240,8 +1240,11 @@ export function createChatStageRenderer(deps = {}) {
     const nextFirstMsgSig = firstMsg ? `${firstMsg.role}:${String(firstMsg.text || '').slice(0, 36)}` : '';
     const prevFirstMsgSig = lastFirstMsgSigBySession.get(s.id) || '';
     lastFirstMsgSigBySession.set(s.id, nextFirstMsgSig);
-    const stalledNoticeHtml = s.isStalledMidTurn && !s.approvalObj
-      ? `<div class="chat-stalled-notice">⚠️ 本轮执行停在工具步骤后未输出最终回复（可能是电脑端网络断流或任务中断）。可点击下方「▶ 继续执行下一步」让 AI 接着完成。</div>`
+    const lastDisplayedMsg = msgs[msgs.length - 1];
+    const stalledNoticeHtml = s.isStalledMidTurn && !s.approvalObj && !lastDisplayedMsg?.isErrorNotice
+      ? (lastDisplayedMsg?.role === 'user'
+        ? `<div class="chat-stalled-notice">⚠️ 本轮发出后未收到 AI 回复（可能是模型接口报错、API Key 失效、额度不足或电脑端断网）。可切换模型后重试，或点击下方「▶ 继续执行下一步」。</div>`
+        : `<div class="chat-stalled-notice">⚠️ 本轮执行停在工具步骤后未输出最终回复（可能是电脑端网络断流或任务中断）。可点击下方「▶ 继续执行下一步」让 AI 接着完成。</div>`)
       : '';
     teardownMediaElementsIn(box);
     box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;

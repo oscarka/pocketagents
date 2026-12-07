@@ -465,19 +465,26 @@ export class HubAgent {
     this.pendingRetick = false
     this.followUpTimer = null
     this.inflightTick = null
+    this.recentDshTurnErrors = new Map()
     this.dshHeadlessRunner = new DshHeadlessRunner({
       dshHome: this.config?.dshHome,
       onTurnSettled: (sessionId, code, stderrBuf) => {
         invalidateDshSessionParseCache()
-        if (code !== 0 && sessionId) {
-          const diskSess = (this.cachedDiskSessions || []).find(s => s.id === sessionId)
-          if (diskSess) {
-            diskSess.status = 'idle'
-            diskSess.turnState = 'interrupted'
-            diskSess.lastInterruptedAt = Date.now()
-            if (stderrBuf) {
-              diskSess.lastOutput = `⚠️ 执行异常 (exit ${code}): ${String(stderrBuf).trim().slice(-200)}`
+        if (sessionId) {
+          if (code !== 0) {
+            const cleanedErr = String(stderrBuf || '').trim().slice(-280)
+            const errText = cleanedErr
+              ? `⚠️ DSH 执行异常 (exit ${code})：${cleanedErr}`
+              : `⚠️ DSH 进程异常退出 (exit ${code})，请检查模型配置或 API Key`
+            const errAt = Date.now()
+            this.recentDshTurnErrors.set(sessionId, { code, text: errText, at: errAt })
+            while (this.recentDshTurnErrors.size > 40) {
+              const oldest = this.recentDshTurnErrors.keys().next().value
+              if (!oldest) break
+              this.recentDshTurnErrors.delete(oldest)
             }
+          } else {
+            this.recentDshTurnErrors.delete(sessionId)
           }
         }
         void this.refreshDshStats(true).then(() => this.tick())
@@ -701,6 +708,44 @@ export class HubAgent {
           ds.statusLabel = '🟢 运行中'
           ds.controlMode = 'managed'
           ds.runningSummary = '💭 正在后台思考与执行...'
+        } else if (this.recentDshTurnErrors?.has(ds.id)) {
+          const errEntry = this.recentDshTurnErrors.get(ds.id)
+          const expired = !errEntry || now - errEntry.at > 10 * 60_000
+          const alreadyHasDiskError = Boolean(ds.lastError && Number(ds.lastInterruptedAt || 0) >= errEntry.at - 2000)
+          const alreadyConcluded = ds.turnState === 'conclusion' && Number(ds.lastConclusionAt || 0) >= errEntry.at - 2000
+          if (expired || alreadyHasDiskError || alreadyConcluded) {
+            this.recentDshTurnErrors.delete(ds.id)
+          } else {
+            if (!Array.isArray(ds.transcript)) ds.transcript = []
+            const alreadyAppended = ds.transcript.some(m => m?.isErrorNotice && m.text === errEntry.text)
+            if (!alreadyAppended) {
+              ds.transcript = [
+                ...ds.transcript,
+                {
+                  index: ds.transcript.length,
+                  role: 'assistant',
+                  text: errEntry.text,
+                  isErrorNotice: true,
+                  isToolStepOnly: false,
+                  waitingForInput: false,
+                  thinking: '',
+                  tools: [],
+                  time: errEntry.at,
+                },
+              ]
+              ds.messageCount = ds.transcript.length
+              ds.totalTranscriptCount = Math.max(Number(ds.totalTranscriptCount || 0), ds.transcript.length)
+            }
+            ds.status = 'idle'
+            ds.isMidTurn = false
+            ds.turnState = 'interrupted'
+            ds.statusLabel = '⚠️ 执行中断'
+            ds.lastInterruptedAt = errEntry.at
+            ds.lastError = errEntry.text
+            ds.lastOutput = errEntry.text
+            ds.lastActivity = Math.max(Number(ds.lastActivity || 0), errEntry.at)
+            ds.updatedAt = Math.max(Number(ds.updatedAt || 0), errEntry.at)
+          }
         }
         const pending = this.pendingUserPrompts.get(ds.id)
         if (!pending || pending.length === 0) continue
@@ -2933,6 +2978,7 @@ export class HubAgent {
               })
               if (headlessRes.ok && trimmedText) {
                 const nowTs = Date.now()
+                this.recentDshTurnErrors?.delete(targetId)
                 const list = this.pendingUserPrompts.get(targetId) || []
                 list.push({ text: trimmedText, time: nowTs })
                 this.pendingUserPrompts.set(targetId, list)
