@@ -51,9 +51,12 @@ export {
 
 export {
   buildDynamicVoiceContext,
+  buildCompactVoiceContextForPrompt,
+  buildVoiceSystemPrompt,
   extractFaithfulSpokenInstruction,
   guardVoiceActionPrompt,
   runNativeRuleRouter,
+  tryDeterministicByokFastPath,
 } from './voice/context-and-router.js'
 
 export { buildGeminiThinkingConfig } from './voice/provider-helpers.js'
@@ -76,6 +79,7 @@ export class VoiceCopilotEngine {
     this.turnHistory = new Map() // voiceSessionId -> recent messages
     this.focusedApprovals = new Map() // voiceSessionId -> { hostId, code, slot, announcedAt }
     this.approvalExplanationCache = new Map() // key -> { summary, explainedByBrain, at }
+    this.ttsAudioCache = new Map() // cacheKey -> { at, payload } (bounded short-phrase LRU)
   }
 
   getActiveDraft(voiceSessionId = 'default') {

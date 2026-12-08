@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { buildDynamicVoiceContext, resamplePcm16Mono } from './voice-copilot.js'
+import { prewarmVoiceEndpoint } from './voice/provider-helpers.js'
 import { assertSafeVoiceWsUrl } from './voice-vault.js'
 import { evaluateStreamingBargeIn } from './voice-bargein-gate.js'
 import { normalizeVoiceLang, parseTriageDecision } from './voice-briefing-coordinator.js'
@@ -467,8 +468,8 @@ class VolcengineSaucAdapter {
           enable_punc: true,
           enable_ddc: true,
           show_utterances: true,
-          end_window_size: 700,
-          force_to_speech_time: 1000,
+          end_window_size: 500,
+          force_to_speech_time: 800,
           result_type: 'single',
         }
 
@@ -1606,6 +1607,7 @@ export class VoiceStreamGateway {
     voiceCopilot,
     logger = console,
     connectWs = connectWebSocket,
+    prewarmEndpoint = null,
     now = () => Date.now(),
   } = {}) {
     this.hub = hub
@@ -1613,8 +1615,83 @@ export class VoiceStreamGateway {
     this.voiceCopilot = voiceCopilot
     this.logger = logger
     this.connectWs = connectWs
+    // Only invoke live DNS/TLS prewarming when using real connectWebSocket (or an explicit mock prewarmer)
+    this.prewarmEndpoint = typeof prewarmEndpoint === 'function'
+      ? prewarmEndpoint
+      : (connectWs === connectWebSocket ? prewarmVoiceEndpoint : null)
     this.now = now
     this.sessions = new Set()
+  }
+
+  _collectProfileUpstreamUrls(profileId = '') {
+    const urls = new Set()
+    const profile = this.vault?.getProfileById?.(profileId)
+    if (!profile) return []
+
+    const addStageUrl = (stage, kind) => {
+      const provider = String(stage?.provider || 'native').toLowerCase()
+      if (!provider || provider === 'native') return
+      const cred = this.vault.resolveCredential({ provider, credId: stage?.credId })
+      if (!cred) return
+      const rawBase = String(cred.baseUrl || '').trim()
+
+      if (kind === 'stt') {
+        if (provider === 'volcengine_asr' || provider === 'volcengine_voice') {
+          urls.add(rawBase && /^wss?:/i.test(rawBase) ? rawBase : 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async')
+        } else if (provider === 'dashscope') {
+          urls.add('wss://dashscope.aliyuncs.com/api-ws/v1/realtime')
+        } else if (provider === 'deepgram') {
+          urls.add('wss://api.deepgram.com/v1/listen')
+        } else if (provider === 'openai_compat') {
+          urls.add(rawBase || 'https://api.openai.com/v1')
+        }
+        return
+      }
+
+      if (kind === 'brain') {
+        if (provider === 'openai_compat') {
+          urls.add(rawBase || 'https://api.openai.com/v1')
+        } else if (provider === 'gemini') {
+          urls.add(rawBase || 'https://generativelanguage.googleapis.com/v1beta')
+        } else if (provider === 'dashscope') {
+          urls.add(rawBase || 'https://dashscope.aliyuncs.com/compatible-mode/v1')
+        } else if (provider === 'volcengine_ark' || provider === 'volcengine_voice') {
+          urls.add(rawBase || 'https://ark.cn-beijing.volces.com/api/v3')
+        }
+        return
+      }
+
+      if (kind === 'tts') {
+        if (provider === 'volcengine_tts' || provider === 'volcengine_voice') {
+          const modelId = String(stage?.model || cred.resourceId || cred.defaultModel || '')
+          const isV3 = /3\.0/i.test(modelId) || /voice\.cn-beijing\.volces\.com|\/text-to-speech/i.test(rawBase)
+          urls.add(isV3
+            ? (rawBase && !/openspeech\.bytedance\.com/i.test(rawBase) ? rawBase : 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech')
+            : (rawBase && !/\/auc\/|\/sauc\/|text-to-speech/i.test(rawBase) ? rawBase : 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'))
+        } else if (provider === 'gemini') {
+          urls.add(rawBase || 'https://generativelanguage.googleapis.com/v1beta')
+        } else if (provider === 'openai_compat') {
+          urls.add(rawBase || 'https://api.openai.com/v1')
+        }
+      }
+    }
+
+    addStageUrl(profile.stt, 'stt')
+    addStageUrl(profile.brain, 'brain')
+    addStageUrl(profile.tts, 'tts')
+    return [...urls]
+  }
+
+  _prewarmProfileUpstreams(profileId = '') {
+    if (!this.prewarmEndpoint) return
+    try {
+      const urls = this._collectProfileUpstreamUrls(profileId)
+      for (const u of urls) {
+        Promise.resolve(this.prewarmEndpoint(u, { now: this.now })).catch(() => { })
+      }
+    } catch {
+      // Prewarming is strictly best-effort and must never disrupt voice sessions
+    }
   }
 
   handleUpgrade(req, socket, head) {
@@ -1659,6 +1736,8 @@ export class VoiceStreamGateway {
       closed: false,
     }
     this.sessions.add(session)
+    // Prewarm safe DNS (SAUC) + persistent IPv4 TLS sockets (Brain & TTS) as soon as client opens WS
+    this._prewarmProfileUpstreams('')
 
     const sendClient = obj => {
       if (!session.closed && clientWs.readyState === WS_OPEN) {
@@ -1702,6 +1781,8 @@ export class VoiceStreamGateway {
         return
       }
       clientWs.ping('pa')
+      // Keep upstream Brain/TTS TLS keep-alive sockets warm across silent walk pauses (rate-limited per origin)
+      this._prewarmProfileUpstreams(session.profileId)
     }, PING_INTERVAL_MS)
     heartbeat.unref?.()
 
@@ -1732,24 +1813,27 @@ export class VoiceStreamGateway {
 
       if (list.length > 0 && useCloudTts && this.vault.state.prefs.autoPlayWalkReplies !== false) {
         session.isSpeaking = true
-        // Prefetch 1 chunk ahead for gapless speech while still aborting immediately on barge-in
-        let nextTtsPromise = this.voiceCopilot.runTts({
-          text: list[0],
-          profileId: session.profileId,
-        })
+        // Pipeline up to 2 chunks ahead so Chunk 1 has 0ms gap behind Chunk 0 while still aborting cleanly on barge-in
+        const inflight = new Map()
+        const kickChunk = idx => {
+          if (idx < list.length && !inflight.has(idx)) {
+            inflight.set(idx, this.voiceCopilot.runTts({
+              text: list[idx],
+              profileId: session.profileId,
+            }))
+          }
+        }
+        kickChunk(0)
+        kickChunk(1)
         let sentAnyAudio = false
         for (let i = 0; i < list.length; i += 1) {
           if (session.closed || session.epoch !== turnEpoch) return
-          const ttsRes = await nextTtsPromise
+          kickChunk(i)
+          const ttsRes = await inflight.get(i)
+          inflight.delete(i)
           if (session.closed || session.epoch !== turnEpoch) return
-          if (i + 1 < list.length) {
-            nextTtsPromise = this.voiceCopilot.runTts({
-              text: list[i + 1],
-              profileId: session.profileId,
-            })
-          } else {
-            nextTtsPromise = null
-          }
+          kickChunk(i + 1)
+          kickChunk(i + 2)
           if (ttsRes?.ok && ttsRes.audioBase64) {
             sentAnyAudio = true
             sendClient({
@@ -1884,6 +1968,7 @@ export class VoiceStreamGateway {
       session.focusedApproval = startMsg?.focusedApproval || null
       session.lang = normalizeVoiceLang(startMsg?.lang || session.lang)
       session.triagePending = Boolean(startMsg?.triagePending)
+      this._prewarmProfileUpstreams(session.profileId)
 
       const plan = resolveVoiceStreamPlan(this.vault, {
         requestedMode: startMsg?.mode || 'auto',
@@ -2228,6 +2313,7 @@ export class VoiceStreamGateway {
 
       if (msg.type === 'ping') {
         sendClient({ type: 'pong', ts: this.now() })
+        this._prewarmProfileUpstreams(session.profileId)
         return
       }
       if (msg.type === 'start') {

@@ -2,67 +2,22 @@ import { randomUUID } from 'node:crypto'
 import { MAX_TTS_AUDIO_BYTES, encodePcm16ToWav, resamplePcm16Mono } from './audio-and-pin.js'
 import { buildVolcHeaders, fetchWithTimeout, formatFetchError } from './provider-helpers.js'
 
-export const ttsDriverMethods = {
-  async runTts({
-    text = '',
-    profileId = '',
-    stageOverride = null,
-    voice = '',
-    speed = null,
-    credOverride = null,
-    outputFormat = 'auto',
-    sampleRate = 24000,
-  } = {}) {
-    const t0 = this.now()
-    const cleanText = String(text || '').trim()
-    if (!cleanText) {
-      return { ok: false, error: '合成文本为空', latencyMs: 0 }
-    }
-    const wantPcm16 = String(outputFormat || 'auto').toLowerCase() === 'pcm16'
-    const targetSampleRate = wantPcm16
-      ? Math.max(8000, Math.min(24000, Math.round(Number(sampleRate) || 16000)))
-      : 24000
-    const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { tts: stageOverride } : null)
-    const stageCfg = profile.tts || {}
-    const provider = String(stageCfg.provider || 'native').toLowerCase()
+const TTS_CACHE_MAX_TEXT_CHARS = 48
+const TTS_CACHE_MAX_BYTES = 160 * 1024
+const TTS_CACHE_MAX_ENTRIES = 64
+const TTS_CACHE_TTL_MS = 30 * 60_000
 
-    // Skip pure-punctuation / symbol-only chunks cleanly so cloud TTS (e.g. Volcengine Seed-TTS 3.0)
-    // never returns 502 "no audio" mid-stream and causes awkward gaps or fallbacks.
-    if (!/[\p{L}\p{N}]/u.test(cleanText)) {
-      return {
-        ok: true,
-        skippedEmpty: true,
-        provider,
-        audioBase64: '',
-        mimeType: 'audio/mpeg',
-        byteLength: 0,
-        latencyMs: 0,
-      }
-    }
-
-    if (provider === 'native') {
-      return {
-        ok: true,
-        provider: 'native',
-        model: 'browser-speech-synthesis',
-        useBrowserSpeech: true,
-        text: cleanText,
-        latencyMs: this.now() - t0,
-      }
-    }
-
-    const cred = credOverride || this.vault.resolveCredential({ provider, credId: stageCfg.credId })
-    if (!cred) {
-      return {
-        ok: false,
-        provider,
-        error: `未找到可用的 ${provider} 语音合成密钥，请先在「密钥池 (BYOK)」中添加`,
-        latencyMs: this.now() - t0,
-      }
-    }
-
-    const effectiveSpeed = Number(speed || stageCfg.speed || this.vault.state.prefs.speechRate || 1.0)
-
+async function synthesizeCloudTts({
+  t0,
+  cleanText,
+  wantPcm16,
+  targetSampleRate,
+  stageCfg,
+  provider,
+  cred,
+  voice,
+  effectiveSpeed,
+}) {
     if (provider === 'volcengine_tts' || provider === 'volcengine_voice') {
       const catalogTtsEntry = Array.isArray(cred.models) ? cred.models.find(m => m && m.kind === 'tts' && m.model) || null : null
       const resourceId = String(stageCfg.model || catalogTtsEntry?.model || (provider === 'volcengine_voice' ? 'doubao-seed-tts-3.0' : (cred.resourceId || cred.defaultModel || 'seed-tts-2.0'))).trim() || 'seed-tts-2.0'
@@ -534,5 +489,123 @@ export const ttsDriverMethods = {
     }
 
     return { ok: false, provider, error: `不支持的 TTS 服务商：${provider}`, latencyMs: this.now() - t0 }
+}
+
+export const ttsDriverMethods = {
+  async runTts({
+    text = '',
+    profileId = '',
+    stageOverride = null,
+    voice = '',
+    speed = null,
+    credOverride = null,
+    outputFormat = 'auto',
+    sampleRate = 24000,
+  } = {}) {
+    const t0 = this.now()
+    const cleanText = String(text || '').trim()
+    if (!cleanText) {
+      return { ok: false, error: '合成文本为空', latencyMs: 0 }
+    }
+    const wantPcm16 = String(outputFormat || 'auto').toLowerCase() === 'pcm16'
+    const targetSampleRate = wantPcm16
+      ? Math.max(8000, Math.min(24000, Math.round(Number(sampleRate) || 16000)))
+      : 24000
+    const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { tts: stageOverride } : null)
+    const stageCfg = profile.tts || {}
+    const provider = String(stageCfg.provider || 'native').toLowerCase()
+
+    // Skip pure-punctuation / symbol-only chunks cleanly so cloud TTS (e.g. Volcengine Seed-TTS 3.0)
+    // never returns 502 "no audio" mid-stream and causes awkward gaps or fallbacks.
+    if (!/[\p{L}\p{N}]/u.test(cleanText)) {
+      return {
+        ok: true,
+        skippedEmpty: true,
+        provider,
+        audioBase64: '',
+        mimeType: 'audio/mpeg',
+        byteLength: 0,
+        latencyMs: 0,
+      }
+    }
+
+    if (provider === 'native') {
+      return {
+        ok: true,
+        provider: 'native',
+        model: 'browser-speech-synthesis',
+        useBrowserSpeech: true,
+        text: cleanText,
+        latencyMs: this.now() - t0,
+      }
+    }
+
+    const cred = credOverride || this.vault.resolveCredential({ provider, credId: stageCfg.credId })
+    if (!cred) {
+      return {
+        ok: false,
+        provider,
+        error: `未找到可用的 ${provider} 语音合成密钥，请先在「密钥池 (BYOK)」中添加`,
+        latencyMs: this.now() - t0,
+      }
+    }
+
+    const effectiveSpeed = Number(speed || stageCfg.speed || this.vault.state.prefs.speechRate || 1.0)
+
+    // Bounded in-memory LRU cache for frequent short spoken confirmations (<= 48 chars, <= 160 KiB, 30 min TTL)
+    let cacheKey = ''
+    if (!credOverride && cleanText.length <= TTS_CACHE_MAX_TEXT_CHARS) {
+      const cacheModel = String(stageCfg.model || cred.resourceId || cred.defaultModel || '').trim()
+      const cacheVoice = String(voice || stageCfg.voice || cred.defaultVoice || '').trim()
+      const fmtKey = wantPcm16 ? `pcm:${targetSampleRate}` : 'mp3'
+      cacheKey = `${provider}|${cred.id || ''}|${cacheModel}|${cacheVoice}|${effectiveSpeed.toFixed(2)}|${fmtKey}|${cleanText}`
+      if (!this.ttsAudioCache) this.ttsAudioCache = new Map()
+      const cached = this.ttsAudioCache.get(cacheKey)
+      if (cached) {
+        if (this.now() - cached.at <= TTS_CACHE_TTL_MS) {
+          this.ttsAudioCache.delete(cacheKey)
+          this.ttsAudioCache.set(cacheKey, cached)
+          return {
+            ...cached.payload,
+            cached: true,
+            latencyMs: 0,
+          }
+        }
+        this.ttsAudioCache.delete(cacheKey)
+      }
+    }
+
+    const result = await synthesizeCloudTts.call(this, {
+      t0,
+      cleanText,
+      wantPcm16,
+      targetSampleRate,
+      stageCfg,
+      provider,
+      cred,
+      voice,
+      effectiveSpeed,
+    })
+
+    if (
+      cacheKey
+      && result?.ok
+      && !result.useBrowserSpeech
+      && result.audioBase64
+      && Number(result.byteLength) > 0
+      && Number(result.byteLength) <= TTS_CACHE_MAX_BYTES
+    ) {
+      if (!this.ttsAudioCache) this.ttsAudioCache = new Map()
+      this.ttsAudioCache.set(cacheKey, {
+        at: this.now(),
+        payload: { ...result },
+      })
+      while (this.ttsAudioCache.size > TTS_CACHE_MAX_ENTRIES) {
+        const oldestKey = this.ttsAudioCache.keys().next().value
+        this.ttsAudioCache.delete(oldestKey)
+      }
+    }
+
+    return result
   },
 }

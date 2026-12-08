@@ -402,7 +402,7 @@ export class VoicePinChallengeStore {
   }
 }
 
-export function splitIntoProgressiveTtsChunks(text = '', { firstChunkMax = 32, nextChunkMax = 140 } = {}) {
+export function splitIntoProgressiveTtsChunks(text = '', { firstChunkMax = 24, nextChunkMax = 140 } = {}) {
   const clean = String(text ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/[`*_#>-]+/g, ' ')

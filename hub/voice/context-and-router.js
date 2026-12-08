@@ -195,19 +195,94 @@ export function extractJsonObject(rawText = '') {
   }
 }
 
-export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = null, lang = 'zh') {
-  const isEn = normalizeVoiceLang(lang) === 'en'
-  const contextPayload = JSON.stringify({
-    activeHostId: ctx.activeHostId,
-    activeSessionId: ctx.activeSessionId,
-    focusedApproval: focusedApproval || null,
-    hosts: (ctx.hosts || []).map(h => ({
-      ...h,
-      workspaces: Array.isArray(h.workspaces) ? h.workspaces.slice(0, 15) : [],
-    })),
-    pendingApprovals: ctx.pendingApprovals,
-    tasks: ctx.tasks,
+const DETAIL_QUERY_RE =
+  /(?:详情|详细|具体|全文|结论|报错|错误|日志|输出|说了啥|写了啥|干了啥|总结|念一下|汇报|进度|怎么样|原命令|风险|\b(?:detail|summary|explain|error|log|output|what\s+did|risk|command|status|progress)\b)/i
+const WORKSPACE_QUERY_RE =
+  /(?:新建|创建|目录|项目|工作区|文件夹|仓库|\b(?:create|new|workspace|folder|repo|dir)\b)/i
+
+export function buildCompactVoiceContextForPrompt(ctx = {}, focusedApproval = null, userText = '') {
+  const query = String(userText || '').trim()
+  const wantsDetail = DETAIL_QUERY_RE.test(query)
+  const wantsWorkspace = WORKSPACE_QUERY_RE.test(query)
+  const rawTasks = Array.isArray(ctx.tasks) ? ctx.tasks : []
+
+  // Keep up to 10 most relevant tasks (prioritize active session, pending approvals, running tasks, and recent tasks)
+  const selectedTasks = []
+  const seenAgentKeys = new Set()
+  const addTask = t => {
+    if (!t || !t.agentId || selectedTasks.length >= 10) return
+    const key = `${t.hostId || ''}:${t.agentId}`
+    if (seenAgentKeys.has(key)) return
+    seenAgentKeys.add(key)
+    selectedTasks.push(t)
+  }
+  if (ctx.activeSessionId) {
+    addTask(rawTasks.find(t => t.agentId === ctx.activeSessionId))
+  }
+  for (const t of rawTasks) {
+    addTask(t)
+  }
+
+  let detailAttached = false
+  const compactTasks = selectedTasks.map((t, idx) => {
+    const isFocusTask = Boolean(ctx.activeSessionId && t.agentId === ctx.activeSessionId) || idx === 0
+    const includeFull = wantsDetail && !detailAttached && isFocusTask && Boolean(t.fullOutput)
+    if (includeFull) detailAttached = true
+    return {
+      hostId: t.hostId,
+      hostName: t.hostName,
+      ...(t.online === false ? { online: false } : {}),
+      agentId: t.agentId,
+      title: t.title,
+      ...(t.projectName ? { projectName: t.projectName } : {}),
+      harness: t.harness,
+      status: t.status,
+      ...(t.hasPendingApproval ? { hasPendingApproval: true } : {}),
+      ...(t.lastOutput ? { lastOutput: String(t.lastOutput).slice(0, wantsDetail ? 260 : 120) } : {}),
+      ...(includeFull ? { fullOutput: String(t.fullOutput).slice(0, 1400) } : {}),
+    }
   })
+
+  const compactApprovals = (Array.isArray(ctx.pendingApprovals) ? ctx.pendingApprovals : []).map(a => ({
+    slot: a.slot,
+    hostId: a.hostId,
+    hostName: a.hostName,
+    code: a.code,
+    agentId: a.agentId,
+    ...(a.sessionTitle ? { sessionTitle: a.sessionTitle } : {}),
+    kind: a.kind,
+    ...(a.toolName ? { toolName: a.toolName } : {}),
+    title: a.title,
+    riskLevel: a.riskLevel,
+    ...(a.riskReason ? { riskReason: a.riskReason } : {}),
+    ...(a.command ? { command: String(a.command).slice(0, 180) } : {}),
+    ...(a.fullCommand ? { fullCommand: String(a.fullCommand).slice(0, wantsDetail ? 900 : 320) } : {}),
+    ...(wantsDetail && a.recentContext ? { recentContext: String(a.recentContext).slice(0, 240) } : {}),
+    ...(Array.isArray(a.options) && a.options.length > 0 ? { options: a.options } : {}),
+    ...(Array.isArray(a.questions) && a.questions.length > 0 ? { questions: a.questions } : {}),
+  }))
+
+  return {
+    activeHostId: ctx.activeHostId || '',
+    activeSessionId: ctx.activeSessionId || '',
+    ...(focusedApproval ? { focusedApproval } : {}),
+    hosts: (ctx.hosts || []).map(h => ({
+      hostId: h.hostId,
+      hostName: h.hostName,
+      online: Boolean(h.online),
+      runningCount: Number(h.runningCount) || 0,
+      workspaces: Array.isArray(h.workspaces) ? h.workspaces.slice(0, wantsWorkspace ? 15 : 8) : [],
+    })),
+    pendingApprovals: compactApprovals,
+    tasks: compactTasks,
+  }
+}
+
+export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = null, lang = 'zh', opts = {}) {
+  const isEn = normalizeVoiceLang(lang) === 'en'
+  const contextPayload = JSON.stringify(
+    buildCompactVoiceContextForPrompt(ctx, focusedApproval, opts?.userText || ''),
+  )
 
   if (isEn) {
     return [
@@ -635,4 +710,249 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
       : '当前处于系统原生免费模式，仅支持基础口令（查进度、放行1号、拒绝2号、选第几个、停止、新建任务）。如需自由自然语言对话，可在语音配置中接入任意 BYOK 大脑模型。',
     action: { type: 'none' },
   }
+}
+
+const BYOK_MIC_PING_COMPACT_RE =
+  /^(?:喂+|喂喂+|在吗|你在吗|在不在|听得到吗|能听到吗|听得见吗|能听见吗|听到吗|听见了吗|听得到我吗|能听到我说话吗|听得清吗|能听清吗|测试|测试一下|麦好了吗|麦克风好了吗|hello|hi|hey|ping|areyouthere|canyouhearme|testing|miccheck)[啊呀呢嘛吗]*$/i
+const BYOK_FAST_STOP_COMPACT_RE =
+  /^(?:停止任务|停掉任务|停止当前任务|停掉当前任务|中断任务|中断当前任务|取消当前任务|别跑了|停下来吧|停一下吧|stoptask|stopcurrenttask|aborttask|canceltask)[吧啊呀啦哦]*$/i
+const BYOK_FAST_DISQUALIFY_RE =
+  /(?:但是|不过|顺便|然后|另外|改成|换成|帮我|告诉|追问|为什么|怎么|什么|看看|查一下|新建|创建|总结|汇报|\b(?:but|and\s+also|instead|why|how|what|check|create|tell|ask)\b|[？?])/i
+
+/**
+ * Strict, zero-false-positive 0ms deterministic fast-paths executed BEFORE calling a remote BYOK Brain LLM.
+ * Covers only ultra-clear intents where invoking a 2-4s cloud LLM adds pure latency with zero value:
+ *   1. Mic check / presence ping ("喂", "听得到吗", "can you hear me") -> 0ms instant confirmation.
+ *   2. Short unambiguous approval / reject / option select ("放行", "批准1号", "拒绝1号", "选第二个", "选B") ->
+ *      reuses the exact same anti-mixup resolver & downstream `_executeValidatedAction` (preserving L2 PIN).
+ *   3. Short unambiguous stop-task ("停止当前任务", "别跑了") when a single/active running task is clear.
+ */
+export function tryDeterministicByokFastPath(userText = '', ctx = {}) {
+  const text = String(userText || '').trim()
+  if (!text) return null
+  const compact = text.replace(/[，,。！!？?~～.\s]+/g, '')
+  if (!compact || compact.length > 20) return null
+
+  const lang = resolveVoiceLang(ctx.lang || '', text)
+  const isEn = lang === 'en'
+  const approvals = Array.isArray(ctx.pendingApprovals) ? ctx.pendingApprovals : []
+  const tasks = Array.isArray(ctx.tasks) ? ctx.tasks : []
+  const runningTasks = tasks.filter(t => t.status === 'running')
+  const focusedApproval = ctx.focusedApproval || null
+  const now = Number(ctx.now) || Date.now()
+
+  // 1. Mic check / presence ping (works anytime, saves 3.5-4.5s roundtrip on "喂" / "听得到吗")
+  if (compact.length <= 16 && BYOK_MIC_PING_COMPACT_RE.test(compact)) {
+    return {
+      fastPath: 'mic_ping',
+      expectReply: true,
+      parsed: {
+        spokenReply: isEn ? "I'm here, go ahead." : '在呢，你说。',
+        action: { type: 'none' },
+      },
+    }
+  }
+
+  // Remaining fast-paths require zero qualifying/question/chaining words so complex instructions always hit the LLM
+  if (BYOK_FAST_DISQUALIFY_RE.test(text)) return null
+
+  // 2. Short unambiguous approval / reject / option select (still passes through _executeValidatedAction + L2 PIN!)
+  if (approvals.length > 0 && compact.length <= 14) {
+    const chosenOptionIdx = extractSpokenOptionIndex(text)
+    if (chosenOptionIdx > 0) {
+      const resolved = resolveApprovalTarget(text, approvals, { focusedApproval, now })
+      if (resolved.status === 'ambiguous') {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: buildAmbiguousApprovalsReply(approvals, lang),
+            action: { type: 'none', ambiguousApprovals: true },
+          },
+        }
+      }
+      if (resolved.status === 'not_found') {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: isEn
+              ? `Could not find approval #${resolved.slot}. There are ${approvals.length} pending approvals.`
+              : `没有找到 ${resolved.slot} 号待审批，当前共有 ${approvals.length} 条待审批。`,
+            action: { type: 'none' },
+          },
+        }
+      }
+      const target = resolved.approval
+      if (target.kind === 'question' && Array.isArray(target.questions) && target.questions.length > 0) {
+        const q = target.questions[0]
+        const opts = Array.isArray(q.options) ? q.options : []
+        const picked = opts[chosenOptionIdx - 1]
+        const pickedLabel = typeof picked === 'string' ? picked : (picked?.label || (isEn ? `Option ${chosenOptionIdx}` : `选项 ${chosenOptionIdx}`))
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: isEn
+              ? `Selected option ${chosenOptionIdx} (${sanitizeTextForVoiceBriefing(pickedLabel, 32)}) for #${target.slot}.`
+              : `好的，已为 ${target.slot} 号选择第 ${chosenOptionIdx} 项：${sanitizeTextForVoiceBriefing(pickedLabel, 24)}。`,
+            action: {
+              type: 'answer_question',
+              hostId: target.hostId,
+              agentId: target.agentId,
+              code: target.code,
+              slot: target.slot,
+              optionIndex: chosenOptionIdx,
+              answers: [{ questionId: q.id || 'q_1', selected: [pickedLabel] }],
+            },
+          },
+        }
+      }
+      const denyIdx = computeDenyOptionIndex(target)
+      if (chosenOptionIdx === denyIdx) {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: isEn
+              ? `Rejected #${target.slot}: ${sanitizeTextForVoiceBriefing(target.title, 36)}.`
+              : `好的，已拒绝 ${target.slot} 号：${sanitizeTextForVoiceBriefing(target.title, 30)}。`,
+            action: {
+              type: 'reject',
+              hostId: target.hostId,
+              agentId: target.agentId,
+              code: target.code,
+              slot: target.slot,
+              optionIndex: denyIdx,
+            },
+          },
+        }
+      }
+      return {
+        fastPath: 'approval_fastpath',
+        parsed: {
+          spokenReply: target.riskLevel === 'L2'
+            ? (isEn
+              ? `High-risk action #${target.slot} detected — triggering confirmation PIN.`
+              : `检测到高危操作 ${target.slot} 号，正在启动语音确认码校验。`)
+            : (isEn
+              ? `Submitted option ${chosenOptionIdx} for #${target.slot}.`
+              : `好的，已为 ${target.slot} 号选择第 ${chosenOptionIdx} 项并提交。`),
+          action: {
+            type: 'approve',
+            hostId: target.hostId,
+            agentId: target.agentId,
+            code: target.code,
+            slot: target.slot,
+            optionIndex: chosenOptionIdx,
+          },
+        },
+      }
+    }
+
+    if (REJECT_INTENT_RE.test(text) && !/(任务|会话|新建|\btask\b|\bsession\b)/i.test(text)) {
+      const resolved = resolveApprovalTarget(text, approvals, { focusedApproval, now })
+      if (resolved.status === 'ambiguous') {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: buildAmbiguousApprovalsReply(approvals, lang),
+            action: { type: 'none', ambiguousApprovals: true },
+          },
+        }
+      }
+      if (resolved.status === 'not_found') {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: isEn
+              ? `Could not find approval #${resolved.slot}. There are ${approvals.length} pending.`
+              : `没有找到 ${resolved.slot} 号待审批，当前共有 ${approvals.length} 条。`,
+            action: { type: 'none' },
+          },
+        }
+      }
+      const target = resolved.approval
+      return {
+        fastPath: 'approval_fastpath',
+        parsed: {
+          spokenReply: isEn
+            ? `Rejected #${target.slot}: ${sanitizeTextForVoiceBriefing(target.title, 36)}.`
+            : `好的，已为你拒绝 ${target.slot} 号：${sanitizeTextForVoiceBriefing(target.title, 32)}。`,
+          action: {
+            type: 'reject',
+            hostId: target.hostId,
+            agentId: target.agentId,
+            code: target.code,
+            slot: target.slot,
+            optionIndex: computeDenyOptionIndex(target),
+          },
+        },
+      }
+    }
+
+    const isExplicitApprove = APPROVE_INTENT_RE.test(text)
+    const isNaturalApprove = NATURAL_APPROVE_UTTERANCE_RE.test(text) && !/[？?吗呢]/.test(text) && (approvals.length === 1 || Boolean(focusedApproval))
+    if (isExplicitApprove || isNaturalApprove) {
+      const resolved = resolveApprovalTarget(text, approvals, { focusedApproval, now })
+      if (resolved.status === 'ambiguous') {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: buildAmbiguousApprovalsReply(approvals, lang),
+            action: { type: 'none', ambiguousApprovals: true },
+          },
+        }
+      }
+      if (resolved.status === 'not_found') {
+        return {
+          fastPath: 'approval_fastpath',
+          parsed: {
+            spokenReply: isEn
+              ? `Could not find approval #${resolved.slot}. There are ${approvals.length} pending.`
+              : `没有找到 ${resolved.slot} 号待审批，当前共有 ${approvals.length} 条。`,
+            action: { type: 'none' },
+          },
+        }
+      }
+      const target = resolved.approval
+      return {
+        fastPath: 'approval_fastpath',
+        parsed: {
+          spokenReply: target.riskLevel === 'L2'
+            ? (isEn
+              ? `High-risk action #${target.slot} detected — triggering confirmation PIN.`
+              : `检测到高危操作 ${target.slot} 号，正在启动语音确认码校验。`)
+            : (isEn
+              ? `Approved #${target.slot}: ${sanitizeTextForVoiceBriefing(target.title, 36)}.`
+              : `好的，已放行 ${target.slot} 号：${sanitizeTextForVoiceBriefing(target.title, 32)}。`),
+          action: {
+            type: 'approve',
+            hostId: target.hostId,
+            agentId: target.agentId,
+            code: target.code,
+            slot: target.slot,
+            optionIndex: 1,
+          },
+        },
+      }
+    }
+  }
+
+  // 3. Short unambiguous stop-task when target running task is clear
+  if (runningTasks.length > 0 && compact.length <= 12 && BYOK_FAST_STOP_COMPACT_RE.test(compact)) {
+    const target = runningTasks.find(t => t.agentId === ctx.activeSessionId)
+      || (runningTasks.length === 1 ? runningTasks[0] : null)
+    if (target) {
+      return {
+        fastPath: 'stop_task_fastpath',
+        parsed: {
+          spokenReply: isEn ? `Stopping task ${target.title}.` : `好的，正在停止任务 ${target.title}。`,
+          action: {
+            type: 'stop_session',
+            hostId: target.hostId,
+            agentId: target.agentId,
+          },
+        },
+      }
+    }
+  }
+
+  return null
 }

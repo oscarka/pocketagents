@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto'
+import dns from 'node:dns'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 import tls from 'node:tls'
+import { getCachedSafeVoiceIpv4 } from './voice-vault.js'
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const DEFAULT_MAX_PAYLOAD = 4 * 1024 * 1024
@@ -401,9 +403,51 @@ export function connectWebSocket(rawUrl, { headers = {}, timeoutMs = 15_000, max
       socket.write(headerLines.join('\r\n'))
     }
 
+    const cachedIpv4 = net.isIP(host) === 0 ? getCachedSafeVoiceIpv4(host) : ''
+    const wsLookup = (hostname, opts, cb) => {
+      const fn = typeof opts === 'function' ? opts : cb
+      const lookupOpts = typeof opts === 'function' ? {} : (opts || {})
+      const hit = getCachedSafeVoiceIpv4(hostname)
+      if (hit) {
+        if (lookupOpts.all) {
+          queueMicrotask(() => fn(null, [{ address: hit, family: 4 }]))
+        } else {
+          queueMicrotask(() => fn(null, hit, 4))
+        }
+        return
+      }
+      dns.lookup(hostname, { ...lookupOpts, family: 4 }, (err4, addr4, fam4) => {
+        if (!err4) {
+          fn(null, addr4, fam4)
+          return
+        }
+        dns.lookup(hostname, lookupOpts, fn)
+      })
+    }
+
+    const connectHost = cachedIpv4 || host
     socket = isSecure
-      ? tls.connect({ host, port, servername: host, rejectUnauthorized: true }, onConnected)
-      : net.connect({ host, port }, onConnected)
+      ? tls.connect(
+          {
+            host: connectHost,
+            port,
+            servername: host,
+            rejectUnauthorized: true,
+            ...(cachedIpv4 ? {} : { lookup: wsLookup }),
+          },
+          onConnected,
+        )
+      : net.connect(
+          {
+            host: connectHost,
+            port,
+            ...(cachedIpv4 ? {} : { lookup: wsLookup }),
+          },
+          onConnected,
+        )
+    try {
+      socket.setNoDelay?.(true)
+    } catch { }
 
     let handshakeBuf = Buffer.alloc(0)
 

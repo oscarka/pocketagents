@@ -141,7 +141,7 @@ export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0, lang
   if (/^(?:再念一遍|重播|再说一遍|重复一遍|没听清再说一遍|再读一遍|重听|repeat|replay|sayagain|saythatagain|repeatthat)[吧啊呀啦哦]*$/i.test(compact)) {
     return { kind: 'queue_repeat', spokenReply: isEn ? 'Sure, repeating that for you.' : '好的，再为你念一遍。' }
   }
-  if (/^(?:先不聊了|不聊了|挂断|结束通话|结束对话|停止监听|暂停监听|退下|先退下|休息一下|休息吧|好了不用听了|不用听我说了|待命吧|静音待命|stoplistening|hangup|endcall|gostandby|standby|thatsall|that'sall|mute)[吧啊呀啦哦]*$/i.test(compact)) {
+  if (/^(?:(?:好的|好啦|好了|好吧|好|行吧|行|嗯|那就|那|ok|okay|alright|allright)?(?:先不聊了|不聊了|挂断|结束通话|结束对话|停止监听|暂停监听|退下|先退下|你先退下|你退下|休息一下|休息吧|去休息|不用听了|不用听我说了|待命|静音待命|没事了|没别的事了|没啥事了|先这样|拜拜|再见|stoplistening|hangup|endcall|gostandby|standby|thatsall|that'sall|nothingelse|bye|goodbye|mute))[吧啊呀啦哦了]*$/i.test(compact)) {
     return {
       kind: 'handsfree_pause',
       spokenReply: isEn

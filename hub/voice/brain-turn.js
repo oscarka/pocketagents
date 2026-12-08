@@ -15,6 +15,7 @@ import {
   extractJsonObject,
   guardVoiceActionPrompt,
   runNativeRuleRouter,
+  tryDeterministicByokFastPath,
 } from './context-and-router.js'
 
 export const brainTurnMethods = {
@@ -340,13 +341,29 @@ export const brainTurnMethods = {
       }
     }
 
-    // 2. Native rule-router or BYOK LLM Brain
+    // 2. Native rule-router or BYOK LLM Brain (with 0ms deterministic fast-paths for unambiguous turns)
     let parsed = null
     let provider = profile.brain?.provider || 'native'
     let model = profile.brain?.model || 'rule-router'
     let brainLatencyMs = 0
+    let matchedFastPath = ''
+    let fastPathExpectReply = false
 
-    if (provider === 'native') {
+    const fastHit = tryDeterministicByokFastPath(userText, {
+      ...ctx,
+      focusedApproval: activeFocus,
+      now: this.now(),
+      lang: effectiveLang,
+    })
+
+    if (fastHit) {
+      parsed = fastHit.parsed
+      matchedFastPath = fastHit.fastPath
+      fastPathExpectReply = Boolean(fastHit.expectReply)
+      provider = 'voice_harness'
+      model = 'deterministic-0ms'
+      brainLatencyMs = this.now() - t0
+    } else if (provider === 'native') {
       parsed = runNativeRuleRouter(userText, {
         ...ctx,
         focusedApproval: activeFocus,
@@ -356,8 +373,8 @@ export const brainTurnMethods = {
       brainLatencyMs = this.now() - t0
     } else {
       const history = this.turnHistory.get(voiceSessionId) || []
-      const systemPrompt = buildVoiceSystemPrompt(ctx, prefs.l2Policy, activeFocus, effectiveLang)
-      const llmRes = await this._callBrainModel(profile.brain, { systemPrompt, history, userText })
+      const systemPrompt = buildVoiceSystemPrompt(ctx, prefs.l2Policy, activeFocus, effectiveLang, { userText })
+      const llmRes = await this._callBrainModel(profile.brain, { systemPrompt, history, userText, jsonMode: true })
       brainLatencyMs = llmRes.latencyMs
       if (!llmRes.ok) {
         return {
@@ -549,7 +566,8 @@ export const brainTurnMethods = {
     }
 
     const expectReply = Boolean(
-      execution.requiresPin
+      fastPathExpectReply
+      || execution.requiresPin
       || execution.ambiguousApprovals
       || action?.ambiguousApprovals
       || nextFocusedApproval
@@ -567,6 +585,7 @@ export const brainTurnMethods = {
 
     return {
       ok: true,
+      ...(matchedFastPath ? { fastPath: matchedFastPath } : {}),
       provider,
       model,
       latencyMs: brainLatencyMs,

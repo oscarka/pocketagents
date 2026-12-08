@@ -435,7 +435,7 @@ export const sttAndBrainDriverMethods = {
     }
   },
 
-  async _callBrainModel(stageCfg, { systemPrompt, history = [], userText = '', credOverride = null } = {}) {
+  async _callBrainModel(stageCfg, { systemPrompt, history = [], userText = '', credOverride = null, jsonMode = false } = {}) {
     const t0 = this.now()
     const provider = String(stageCfg?.provider || 'native').toLowerCase()
     const cred = credOverride || this.vault.resolveCredential({ provider, credId: stageCfg?.credId })
@@ -512,7 +512,7 @@ export const sttAndBrainDriverMethods = {
       const url = `${base}/chat/completions`
       const messages = [
         { role: 'system', content: systemPrompt },
-        ...history.slice(-6).map(m => ({
+        ...history.slice(-4).map(m => ({
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: String(m.text || ''),
         })),
@@ -521,14 +521,22 @@ export const sttAndBrainDriverMethods = {
       const wantDisableThinking =
         String(stageCfg?.thinkingLevel || 'off').toLowerCase() === 'off' &&
         /ark\.|volces|deepseek|doubao|seed/i.test(`${base} ${model}`)
+      const wantJsonObject =
+        Boolean(jsonMode) &&
+        /ark\.|volces|deepseek|api\.openai\.com|dashscope|groq\.com/i.test(`${base} ${model}`)
 
       const baseBody = {
         model,
         messages,
         temperature: 0.2,
-        max_tokens: Number(stageCfg?.maxTokens) || 320,
+        max_tokens: Number(stageCfg?.maxTokens) || 260,
       }
-      const firstBody = wantDisableThinking ? { ...baseBody, thinking: { type: 'disabled' } } : baseBody
+      const firstBody = {
+        ...baseBody,
+        ...(wantDisableThinking ? { thinking: { type: 'disabled' } } : {}),
+        ...(wantJsonObject ? { response_format: { type: 'json_object' } } : {}),
+      }
+      const hasOptionalParams = wantDisableThinking || wantJsonObject
       const isMockFetch = this.fetch !== globalThis.fetch
       const isRetryableHttp = status => status === 429 || status === 502 || status === 503 || status === 504
       let resp = null
@@ -567,8 +575,8 @@ export const sttAndBrainDriverMethods = {
         }
       }
       let data = await resp.json().catch(() => ({}))
-      // Graceful retry without `thinking` field if an OpenAI-compat gateway rejects unknown params
-      if (!resp.ok && (resp.status === 400 || resp.status === 422 || resp.status === 500) && wantDisableThinking) {
+      // Graceful retry without optional `thinking` / `response_format` fields if a custom gateway rejects them
+      if (!resp.ok && (resp.status === 400 || resp.status === 422 || resp.status === 500) && hasOptionalParams) {
         try {
           resp = await fetchWithTimeout(this.fetch, url, {
             method: 'POST',

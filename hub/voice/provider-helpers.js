@@ -1,6 +1,232 @@
 import { randomUUID } from 'node:crypto'
-import { assertSafeVoiceTargetUrl, isBlockedVoiceBaseUrl } from '../voice-vault.js'
+import dns from 'node:dns'
+import http from 'node:http'
+import https from 'node:https'
+import { isIP } from 'node:net'
+import { assertSafeVoiceTargetUrl, getCachedSafeVoiceIpv4, isBlockedVoiceBaseUrl } from '../voice-vault.js'
 import { DEFAULT_HTTP_TIMEOUT_MS } from './audio-and-pin.js'
+
+function ipv4FirstCachedLookup(hostname, options, callback) {
+  const cb = typeof options === 'function' ? options : callback
+  const opts = typeof options === 'function' ? {} : (options || {})
+  const cachedIpv4 = getCachedSafeVoiceIpv4(hostname)
+  if (cachedIpv4) {
+    if (opts.all) {
+      queueMicrotask(() => cb(null, [{ address: cachedIpv4, family: 4 }]))
+    } else {
+      queueMicrotask(() => cb(null, cachedIpv4, 4))
+    }
+    return
+  }
+  dns.lookup(hostname, { ...opts, family: 4 }, (err4, addr4, fam4) => {
+    if (!err4) {
+      cb(null, addr4, fam4)
+      return
+    }
+    dns.lookup(hostname, opts, cb)
+  })
+}
+
+const VOICE_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 24,
+  maxFreeSockets: 8,
+  timeout: 90_000,
+  lookup: ipv4FirstCachedLookup,
+})
+
+const VOICE_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 24,
+  maxFreeSockets: 8,
+  maxCachedSessions: 64,
+  timeout: 90_000,
+  lookup: ipv4FirstCachedLookup,
+})
+
+const prewarmLastAt = new Map()
+const PREWARM_MIN_INTERVAL_MS = 35_000
+
+function normalizeBodyToBuffer(body) {
+  if (body === undefined || body === null) return null
+  if (Buffer.isBuffer(body)) return body
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  return null
+}
+
+function sendKeepAliveHttpRequest(urlStr, options = {}, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    let parsed
+    try {
+      parsed = new URL(urlStr)
+    } catch (err) {
+      reject(err)
+      return
+    }
+    const isHttps = parsed.protocol === 'https:'
+    if (!isHttps && parsed.protocol !== 'http:') {
+      reject(new Error(`Unsupported Voice API protocol: ${parsed.protocol}`))
+      return
+    }
+
+    const bodyBuf = normalizeBodyToBuffer(options.body)
+    const reqHeaders = {}
+    if (options.headers && typeof options.headers === 'object') {
+      if (typeof options.headers.forEach === 'function') {
+        options.headers.forEach((v, k) => { reqHeaders[k] = v })
+      } else {
+        for (const [k, v] of Object.entries(options.headers)) {
+          if (v !== undefined && v !== null) reqHeaders[k] = v
+        }
+      }
+    }
+    if (bodyBuf && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = String(bodyBuf.length)
+    }
+
+    const mod = isHttps ? https : http
+    const agent = isHttps ? VOICE_HTTPS_AGENT : VOICE_HTTP_AGENT
+    let settled = false
+    let timer = null
+
+    const finishErr = err => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (options.signal) options.signal.removeEventListener('abort', onAbort)
+      reject(err)
+    }
+
+    const req = mod.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname || '/'}${parsed.search || ''}`,
+        method: String(options.method || 'GET').toUpperCase(),
+        headers: reqHeaders,
+        agent,
+        ...(isHttps && isIP(parsed.hostname) === 0 ? { servername: parsed.hostname } : {}),
+      },
+      res => {
+        const status = Number(res.statusCode) || 0
+        if (status >= 300 && status < 400 && res.headers?.location) {
+          res.resume()
+          finishErr(new Error(`Unexpected redirect (${status}) blocked by SSRF policy`))
+          return
+        }
+        const chunks = []
+        res.on('data', chunk => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        })
+        res.on('error', err => finishErr(err))
+        res.on('end', () => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeout(timer)
+          if (options.signal) options.signal.removeEventListener('abort', onAbort)
+          const rawBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+          const hdrs = new Headers()
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (Array.isArray(v)) {
+              for (const item of v) hdrs.append(k, String(item))
+            } else if (v !== undefined) {
+              hdrs.set(k, String(v))
+            }
+          }
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: hdrs,
+            async text() {
+              return rawBuf.toString('utf8')
+            },
+            async json() {
+              return JSON.parse(rawBuf.toString('utf8'))
+            },
+            async arrayBuffer() {
+              return rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength)
+            },
+          })
+        })
+      },
+    )
+
+    const onAbort = () => {
+      const abortErr = new Error('The operation was aborted')
+      abortErr.name = 'AbortError'
+      try { req.destroy(abortErr) } catch { }
+      finishErr(abortErr)
+    }
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort()
+        return
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    timer = setTimeout(() => {
+      const abortErr = new Error(`Voice API request timeout after ${timeoutMs}ms`)
+      abortErr.name = 'AbortError'
+      try { req.destroy(abortErr) } catch { }
+      finishErr(abortErr)
+    }, Math.max(1000, Number(timeoutMs) || DEFAULT_HTTP_TIMEOUT_MS))
+    timer.unref?.()
+
+    req.on('socket', sock => {
+      try { sock.setNoDelay?.(true) } catch { }
+    })
+    req.on('error', err => finishErr(err))
+
+    if (bodyBuf) {
+      req.write(bodyBuf)
+    }
+    req.end()
+  })
+}
+
+/**
+ * Fire-and-forget DNS + TCP + TLS keep-alive pre-warmer for Voice Brain/TTS origins.
+ * Sends a zero-auth HEAD / probe (zero LLM tokens, zero TTS billing) so the persistent IPv4
+ * socket and TLS session ticket sit warm in VOICE_HTTPS_AGENT before the user finishes speaking.
+ */
+export async function prewarmVoiceEndpoint(rawUrl = '', { now = () => Date.now(), force = false } = {}) {
+  const s = String(rawUrl || '').trim()
+  if (!s) return false
+  let parsed
+  try {
+    parsed = new URL(s.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'))
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+  const origin = parsed.origin
+  const ts = now()
+  const prev = prewarmLastAt.get(origin) || 0
+  if (!force && ts - prev < PREWARM_MIN_INTERVAL_MS) return false
+  prewarmLastAt.set(origin, ts)
+  while (prewarmLastAt.size > 64) {
+    const oldest = prewarmLastAt.keys().next().value
+    if (!oldest) break
+    prewarmLastAt.delete(oldest)
+  }
+  try {
+    await assertSafeVoiceTargetUrl(origin, { resolveDns: true })
+    if (/^wss?:/i.test(s)) {
+      // For WebSocket origins (e.g. Volcengine SAUC), caching safe DNS IPv4 is enough without opening an extra WS
+      return true
+    }
+    await sendKeepAliveHttpRequest(`${origin}/`, { method: 'HEAD' }, 6000).catch(() => null)
+    return true
+  } catch {
+    return false
+  }
+}
 
 export function buildGeminiThinkingConfig(model = '', thinkingLevel = 'default', { isAudioStt = false } = {}) {
   const m = String(model || '').toLowerCase()
@@ -55,9 +281,15 @@ export function formatFetchError(err) {
 }
 
 export async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
-  await assertSafeVoiceTargetUrl(url, { resolveDns: fetchImpl === globalThis.fetch })
+  const isLiveFetch = fetchImpl === globalThis.fetch
+  await assertSafeVoiceTargetUrl(url, { resolveDns: isLiveFetch })
+  const isFormDataBody = typeof FormData !== 'undefined' && options?.body instanceof FormData
+  if (isLiveFetch && !isFormDataBody && /^https?:\/\//i.test(String(url || ''))) {
+    return sendKeepAliveHttpRequest(url, options, timeoutMs)
+  }
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  timer.unref?.()
   try {
     return await fetchImpl(url, { ...options, redirect: 'error', signal: ctrl.signal })
   } finally {

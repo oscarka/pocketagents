@@ -341,6 +341,28 @@ export function isBlockedVoiceBaseUrl(rawUrl = '', { allowLocal = shouldAllowLoc
   return false
 }
 
+const VOICE_DNS_CACHE_TTL_MS = 60_000
+const VOICE_DNS_CACHE_MAX_ENTRIES = 128
+const safeVoiceDnsCache = new Map()
+
+export function clearSafeVoiceDnsCache() {
+  safeVoiceDnsCache.clear()
+}
+
+export function getCachedSafeVoiceIpv4(rawHost = '', { allowLocal = shouldAllowLocalVoiceUrls() } = {}) {
+  const host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host) return ''
+  if (isIP(host) === 4) return host
+  const cacheKey = `${allowLocal ? 'local' : 'public'}:${host}`
+  const hit = safeVoiceDnsCache.get(cacheKey)
+  if (!hit) return ''
+  if (Date.now() > hit.expiresAt) {
+    safeVoiceDnsCache.delete(cacheKey)
+    return ''
+  }
+  return hit.ipv4 || ''
+}
+
 export async function assertSafeVoiceTargetUrl(
   rawUrl = '',
   { allowLocal = shouldAllowLocalVoiceUrls(), resolveDns = true } = {},
@@ -357,11 +379,33 @@ export async function assertSafeVoiceTargetUrl(
   }
   const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (!host || isIP(host) !== 0) return
+
+  const cacheKey = `${allowLocal ? 'local' : 'public'}:${host}`
+  const cached = safeVoiceDnsCache.get(cacheKey)
+  if (cached && Date.now() <= cached.expiresAt) {
+    return
+  }
+
   try {
     const records = await dnsLookup(host, { all: true })
+    let firstIpv4 = ''
     for (const rec of records || []) {
       if (rec?.address && isBlockedVoiceIp(rec.address, { allowLocal })) {
         throw new Error(`Blocked Voice API URL resolving to disallowed IP (${rec.address})`)
+      }
+      if (!firstIpv4 && rec?.address && (rec.family === 4 || isIP(rec.address) === 4)) {
+        firstIpv4 = rec.address
+      }
+    }
+    if (Array.isArray(records) && records.length > 0) {
+      safeVoiceDnsCache.set(cacheKey, {
+        ipv4: firstIpv4,
+        expiresAt: Date.now() + VOICE_DNS_CACHE_TTL_MS,
+      })
+      while (safeVoiceDnsCache.size > VOICE_DNS_CACHE_MAX_ENTRIES) {
+        const oldestKey = safeVoiceDnsCache.keys().next().value
+        if (!oldestKey) break
+        safeVoiceDnsCache.delete(oldestKey)
       }
     }
   } catch (err) {
