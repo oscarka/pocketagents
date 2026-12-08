@@ -2,6 +2,7 @@ import { esc } from './format.ts';
 
 export const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i;
 export const AUDIO_FILE_EXT_RE = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i;
+export const PDF_FILE_EXT_RE = /\.pdf$/i;
 
 export function isImageFileName(nameOrPath: string): boolean {
   return IMAGE_FILE_EXT_RE.test(String(nameOrPath || '').trim());
@@ -9,6 +10,10 @@ export function isImageFileName(nameOrPath: string): boolean {
 
 export function isAudioFileName(nameOrPath: string): boolean {
   return AUDIO_FILE_EXT_RE.test(String(nameOrPath || '').trim());
+}
+
+export function isPdfFileName(nameOrPath: string): boolean {
+  return PDF_FILE_EXT_RE.test(String(nameOrPath || '').trim().split('?')[0].split('#')[0]);
 }
 
 export interface FilePreviewRetryContext {
@@ -174,10 +179,10 @@ export function buildFastStreamUrl(
   return appendMediaAuth(raw, opts.mediaTicket || '');
 }
 
-// 文件预览统一按 kind 分流：错误给原位重试，图片走 <img>，视频走 <video>，音频走 <audio>，文本才逐行编号，二进制给提示
+// 文件预览统一按 kind 分流：错误给原位重试，图片走 <img>，视频走 <video>，音频走 <audio>，PDF 走多页 Canvas，文本才逐行编号，二进制给提示
 export function previewKind(
   preview: FilePreviewData | null | undefined
-): 'none' | 'error' | 'image' | 'video' | 'audio' | 'binary' | 'text' {
+): 'none' | 'error' | 'image' | 'video' | 'audio' | 'pdf' | 'binary' | 'text' {
   if (!preview) return 'none';
   if (preview._loadError || preview.kind === 'error') return 'error';
   if (
@@ -191,6 +196,13 @@ export function previewKind(
     isAudioFileName(preview.name || preview.relPath || '')
   ) {
     return 'audio';
+  }
+  if (
+    preview.kind === 'pdf' ||
+    isPdfFileName(preview.name || preview.relPath || '') ||
+    /^application\/pdf\b/i.test(String(preview.mime || ''))
+  ) {
+    return 'pdf';
   }
   if (
     preview.kind === 'image' &&
@@ -283,6 +295,22 @@ export function audioPreviewSrc(preview: FilePreviewData, mediaTicket = ''): str
   const raw = preview?.streamUrl || preview?.previewUrl || '';
   if (!raw) return '';
   return appendMediaAuth(raw, mediaTicket);
+}
+
+export function pdfPreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {
+  const raw = preview?.streamUrl || preview?.previewUrl || '';
+  if (!raw) return '';
+  let url = raw;
+  if (preview._reloadNonce) {
+    const sep = url.includes('?') ? '&' : '?';
+    url = `${url}${sep}_r=${encodeURIComponent(String(preview._reloadNonce))}`;
+  }
+  return appendMediaAuth(url, mediaTicket);
+}
+
+export function backupPdfPreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {
+  if (!preview?.backupStreamUrl) return '';
+  return appendMediaAuth(preview.backupStreamUrl, mediaTicket);
 }
 
 // 把 "src/lib/a.ts" 拆成 [{name:'src',path:'src'},{name:'lib',path:'src/lib'},...]

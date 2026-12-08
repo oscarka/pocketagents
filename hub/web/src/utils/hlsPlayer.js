@@ -66,6 +66,19 @@ export function teardownMediaElement(mediaEl) {
 
 export function teardownMediaElementsIn(rootEl) {
   if (!rootEl) return;
+  if (typeof rootEl._dshPdfCleanup === 'function') {
+    try { rootEl._dshPdfCleanup(); } catch {}
+    delete rootEl._dshPdfCleanup;
+  }
+  const pdfList = rootEl.querySelectorAll?.('[data-dsh-pdf-viewer="1"]');
+  if (pdfList && pdfList.length) {
+    pdfList.forEach(el => {
+      if (typeof el._dshPdfCleanup === 'function') {
+        try { el._dshPdfCleanup(); } catch {}
+        delete el._dshPdfCleanup;
+      }
+    });
+  }
   const tag = String(rootEl.tagName || '').toUpperCase();
   if (tag === 'VIDEO' || tag === 'AUDIO') {
     teardownMediaElement(rootEl);

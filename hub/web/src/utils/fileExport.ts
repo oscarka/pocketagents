@@ -127,8 +127,10 @@ export function describeFileKindLabel(fileName: string, kind: string): string {
   if (/\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|c|h|cpp|hpp|sh|bash|zsh|sql|css)$/.test(base)) {
     return '源码文件';
   }
+  if (kind === 'pdf' || /\.pdf$/.test(base)) return 'PDF 文档';
   if (kind === 'image') return '图片文件';
   if (kind === 'video') return '视频文件';
+  if (kind === 'audio') return '音频文件';
   if (kind === 'binary') return '二进制文件';
   return '文本文件';
 }

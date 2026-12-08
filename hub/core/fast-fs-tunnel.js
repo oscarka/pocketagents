@@ -67,11 +67,12 @@ export const fastFsTunnelMethods = {
     return `${cleanHost}::${cleanCwd}::${cleanPath}::${variant}`
   },
 
-  storeMediaStreamCache(key, entry, ttlMs = 90_000) {
+  storeMediaStreamCache(key, entry, ttlMs = 90_000, maxItemBytes = 2 * 1024 * 1024) {
     const cleanKey = String(key ?? '').trim()
     if (!cleanKey || !entry || !Buffer.isBuffer(entry.buffer)) return
     const byteLen = entry.buffer.length
-    if (byteLen === 0 || byteLen > 2 * 1024 * 1024) return
+    const capBytes = Math.max(1, Number(maxItemBytes) || 2 * 1024 * 1024)
+    if (byteLen === 0 || byteLen > capBytes) return
     const existing = this.mediaStreamCache.get(cleanKey)
     if (existing) {
       this.mediaStreamCacheBytes = Math.max(0, this.mediaStreamCacheBytes - existing.buffer.length)

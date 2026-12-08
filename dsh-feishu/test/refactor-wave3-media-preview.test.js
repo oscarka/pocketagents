@@ -43,7 +43,8 @@ test('Wave 3 file-preview helpers: workspace relPath, changed-files meta, icons,
   assert.equal(fileEntryIcon({ name: 'shot.png' }), '🖼️')
   assert.equal(fileEntryIcon({ name: 'index.html' }), '🌐')
   assert.equal(fileEntryIcon({ name: 'guide.md' }), '📋')
-  assert.equal(fileEntryIcon({ name: 'report.pdf' }), '📄')
+  assert.equal(fileEntryIcon({ name: 'report.pdf' }), '📕')
+  assert.equal(fileEntryIcon({ name: 'notes.txt' }), '📄')
 
   const audioHtml = buildPreviewAudioBodyHtml(
     { name: 'memo.mp3', relPath: 'memo.mp3', streamUrl: '/api/hosts/h1/fs/stream?path=memo.mp3', size: 8192 },

@@ -7,6 +7,7 @@ import { formatAssistantText } from '../utils/markdown.ts';
 import {
   audioPreviewSrc,
   backupImagePreviewSrc,
+  backupPdfPreviewSrc,
   buildBreadcrumbSegments,
   buildSandboxedHtmlSrcdoc,
   escapeSrcdocAttr,
@@ -15,6 +16,8 @@ import {
   isAudioFileName,
   isHtmlFileName,
   isImageFileName,
+  isPdfFileName,
+  pdfPreviewSrc,
   previewKind,
   videoHlsSrc,
   videoPreviewSrc,
@@ -294,9 +297,63 @@ export function fileEntryIcon(entry) {
   const name = String(entry?.name || entry?.relPath || '').toLowerCase();
   if (/\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/.test(name)) return '🎬';
   if (/\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/.test(name)) return '🖼️';
+  if (/\.pdf$/.test(name)) return '📕';
   if (/\.(html?|xhtml)$/.test(name)) return '🌐';
   if (/\.(md|markdown|mdx)$/.test(name)) return '📋';
   return '📄';
+}
+
+export function buildPreviewPdfBodyHtml(preview, hostId, mt, dlUrl, inDrawer) {
+  const pdfSrc = pdfPreviewSrc(preview, mt);
+  const backupSrc = backupPdfPreviewSrc(preview, mt);
+  const bodyMinHeight = inDrawer ? 'min-height:360px;' : 'min-height:calc(100% - 44px);';
+  const sizeBadge = preview.size > 0 ? formatBytes(preview.size) : '准备中…';
+  return `<div class="file-preview-body pdf-preview-body" data-dsh-pdf-viewer="1" data-pdf-src="${esc(pdfSrc)}" data-backup-src="${esc(backupSrc)}" data-pdf-bytes="${Number(preview.size || 0)}" style="${bodyMinHeight}">
+        <div class="pdf-preview-toolbar">
+          <div class="pdf-toolbar-group">
+            <span class="pdf-page-indicator" data-pdf-page-indicator="1">📕 PDF</span>
+            <span class="pdf-status-meta" data-pdf-status="1">${esc(sizeBadge)}</span>
+          </div>
+          <div class="pdf-toolbar-group">
+            <button type="button" class="pdf-zoom-btn" data-pdf-zoom-out="1" aria-label="缩小">−</button>
+            <span class="pdf-zoom-label" data-pdf-zoom-label="1">100%</span>
+            <button type="button" class="pdf-zoom-btn" data-pdf-zoom-in="1" aria-label="放大">+</button>
+            <button type="button" class="pdf-zoom-btn is-fit" data-pdf-zoom-fit="1">适配</button>
+          </div>
+        </div>
+        <div class="pdf-loader-box" data-pdf-loader="1">
+          <div class="file-loading-dot"></div>
+          <div class="pdf-progress-track"><div class="pdf-progress-fill" data-pdf-progress-bar="1"></div></div>
+          <div class="pdf-progress-text" data-pdf-progress-text="1">正在加载 PDF 文档…</div>
+        </div>
+        <div class="pdf-error-box" data-pdf-error="1" style="display:none;">
+          <div style="font-size:30px;">📕</div>
+          <div class="pdf-error-text" data-pdf-error-text="1">PDF 加载失败</div>
+          <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:8px;">
+            <button type="button" class="media-toolbar-pill" onclick="retryFilePreview('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">🔄 重新加载</button>
+            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'document.pdf')}', this)">⬇️ 保存/分享原文件</button>` : ''}
+          </div>
+        </div>
+        <div class="pdf-pages-scroll" data-pdf-pages="1"></div>
+      </div>`;
+}
+
+async function mountPreviewPdfViewer(container) {
+  const pdfEl = container?.querySelector?.('[data-dsh-pdf-viewer="1"]');
+  if (!pdfEl) return;
+  try {
+    const mod = await import('../utils/pdfViewer.js');
+    if (typeof mod?.mountPdfPreviewElement === 'function') {
+      await mod.mountPdfPreviewElement(pdfEl);
+    }
+  } catch (err) {
+    const loaderEl = pdfEl.querySelector?.('[data-pdf-loader="1"]');
+    const errEl = pdfEl.querySelector?.('[data-pdf-error="1"]');
+    const errTxt = pdfEl.querySelector?.('[data-pdf-error-text="1"]');
+    if (loaderEl) loaderEl.style.display = 'none';
+    if (errEl) errEl.style.display = 'flex';
+    if (errTxt) errTxt.textContent = `PDF 预览引擎加载失败：${err?.message || err}`;
+  }
 }
 
 export function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
@@ -792,6 +849,14 @@ export function createFilePreviewController(deps = {}) {
       renderFilePanes();
       return;
     }
+    if (preview.streamUrl && (preview.kind === 'pdf' || isPdfFileName(preview.name || preview.relPath || ''))) {
+      preview.kind = 'pdf';
+      preview._loadError = '';
+      preview._reloadNonce = (Number(preview._reloadNonce) || 0) + 1;
+      renderAll();
+      renderFilePanes();
+      return;
+    }
     const ctx = preview._retryContext;
     if (ctx && ctx.relPath) {
       void clickRealFileEntry(ctx.hostId || hostId, ctx.agentId || '', ctx.cwd || '', ctx.relPath, false, Boolean(inDrawer), {
@@ -893,7 +958,7 @@ export function createFilePreviewController(deps = {}) {
       const isHtml = kind === 'text' && isHtmlFileName(preview.name || preview.relPath || '');
       const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
       const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
-      const stableStamp = kind === 'image' && preview.streamUrl
+      const stableStamp = (kind === 'image' || kind === 'pdf') && preview.streamUrl
         ? `r${preview._reloadNonce || 0}`
         : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
       const activeVideoQ = kind === 'video' ? resolveEffectiveVideoQuality(preview) : '';
@@ -937,7 +1002,9 @@ export function createFilePreviewController(deps = {}) {
           ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg)
           : kind === 'audio'
             ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, true)
-            : kind === 'binary'
+            : kind === 'pdf'
+              ? buildPreviewPdfBodyHtml(preview, host.hostId, mt, dlUrl, true)
+              : kind === 'binary'
             ? `<div class="file-preview-body" style="padding:32px 16px;background:#0f172a;color:#94a3b8;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
                    <div style="font-size:32px;">📦</div>
                    <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
@@ -983,6 +1050,8 @@ export function createFilePreviewController(deps = {}) {
         if (vidEl) void mountSmartVideoElement(vidEl);
       } else if (kind === 'image') {
         syncMountedPreviewImage(body);
+      } else if (kind === 'pdf') {
+        void mountPreviewPdfViewer(body);
       }
       return;
     }
@@ -1290,6 +1359,33 @@ export function createFilePreviewController(deps = {}) {
         kind: 'audio',
         size: knownSize,
         streamUrl: `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`,
+        _retryContext: retryContext,
+        _showInDrawer: Boolean(inDrawer),
+        _showInMain: !inDrawer,
+      });
+      return;
+    }
+
+    if (!isDemoMode && isPdfFileName(cleanRelPath)) {
+      const buildRawStream = targetPath => {
+        const sq = new URLSearchParams({
+          path: String(targetPath || ''),
+          ...(cwd ? { cwd: String(cwd) } : {}),
+          ...(agentId ? { agentId: String(agentId) } : {}),
+        }).toString();
+        return `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`;
+      };
+      pinPreviewBox({
+        at: now(),
+        agentId: agentId || '',
+        relPath: cleanRelPath,
+        name: baseName,
+        ext: '.pdf',
+        mime: 'application/pdf',
+        kind: 'pdf',
+        size: knownSize,
+        streamUrl: buildRawStream(cleanRelPath),
+        ...(backupRelPath ? { backupStreamUrl: buildRawStream(backupRelPath) } : {}),
         _retryContext: retryContext,
         _showInDrawer: Boolean(inDrawer),
         _showInMain: !inDrawer,
@@ -1640,7 +1736,7 @@ export function createFilePreviewController(deps = {}) {
       const isHtml = kind === 'text' && isHtmlFileName(preview.name || preview.relPath || '');
       const rawMdMode = Boolean(windowRef && windowRef.__dshRawMdPreview);
       const rawHtmlMode = Boolean(windowRef && windowRef.__dshRawHtmlPreview);
-      const stableStamp = kind === 'image' && preview.streamUrl
+      const stableStamp = (kind === 'image' || kind === 'pdf') && preview.streamUrl
         ? `r${preview._reloadNonce || 0}`
         : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
       const activeVideoQ = kind === 'video' ? resolveEffectiveVideoQuality(preview) : '';
@@ -1684,7 +1780,9 @@ export function createFilePreviewController(deps = {}) {
           ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg)
           : kind === 'audio'
             ? buildPreviewAudioBodyHtml(preview, mt, dlUrl, false)
-            : kind === 'binary'
+            : kind === 'pdf'
+              ? buildPreviewPdfBodyHtml(preview, host.hostId, mt, dlUrl, false)
+              : kind === 'binary'
             ? `<div class="file-preview-body" style="padding:36px 16px;background:#0f172a;color:#94a3b8;min-height:calc(100% - 44px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
                    <div style="font-size:36px;">📦</div>
                    <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
@@ -1733,6 +1831,8 @@ export function createFilePreviewController(deps = {}) {
         if (vidEl) void mountSmartVideoElement(vidEl);
       } else if (kind === 'image') {
         syncMountedPreviewImage(container);
+      } else if (kind === 'pdf') {
+        void mountPreviewPdfViewer(container);
       }
       return;
     }

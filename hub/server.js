@@ -34,6 +34,7 @@ import {
 
 const gzipAsync = promisify(gzip)
 const HUB_MEDIA_CACHE_MAX_ITEM_BYTES = 2 * 1024 * 1024
+const HUB_PDF_CACHE_MAX_ITEM_BYTES = 8 * 1024 * 1024
 const HUB_HLS_CACHE_MAX_ITEM_BYTES = 3.5 * 1024 * 1024
 
 function normalizeFsSecurityPath(raw = '') {
@@ -655,6 +656,42 @@ export function createHubServer({
       }
     }
 
+    if (readMethod === 'GET' && pathname.startsWith('/pdfjs/')) {
+      const pdfMatch = /^\/pdfjs\/(cmaps|standard_fonts)\/([A-Za-z0-9._-]+)$/.exec(pathname)
+      if (!pdfMatch) {
+        return {
+          status: 404,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          body: 'Not found',
+        }
+      }
+      const [, subDir, fileName] = pdfMatch
+      const filePath = join(__dirname, 'public', 'pdfjs', subDir, fileName)
+      const ct = fileName.endsWith('.pfb') || fileName.endsWith('.ttf') || fileName.endsWith('.otf')
+        ? 'application/octet-stream'
+        : fileName.endsWith('.bcmap')
+          ? 'application/octet-stream'
+          : 'text/plain; charset=utf-8'
+      try {
+        const buf = await readFile(filePath)
+        return {
+          status: 200,
+          headers: {
+            'content-type': ct,
+            'content-length': String(buf.length),
+            'cache-control': 'public, max-age=31536000, immutable',
+          },
+          buffer: method === 'HEAD' ? Buffer.alloc(0) : buf,
+        }
+      } catch {
+        return {
+          status: 404,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          body: 'PDF asset not found',
+        }
+      }
+    }
+
     if (readMethod === 'GET' && pathname.startsWith('/assets/')) {
       const rel = pathname.slice('/assets/'.length)
       if (!rel || rel.includes('..') || rel.includes('/')) {
@@ -667,7 +704,7 @@ export function createHubServer({
       const assetsDir = join(__dirname, 'public', 'assets')
       const contentType = rel.endsWith('.css')
         ? 'text/css; charset=utf-8'
-        : rel.endsWith('.js')
+        : rel.endsWith('.js') || rel.endsWith('.mjs')
           ? 'application/javascript; charset=utf-8'
           : rel.endsWith('.svg')
             ? 'image/svg+xml; charset=utf-8'
@@ -678,7 +715,7 @@ export function createHubServer({
                 : rel.endsWith('.woff2')
                   ? 'font/woff2'
                   : 'application/octet-stream'
-      const isTextAsset = rel.endsWith('.css') || rel.endsWith('.js') || rel.endsWith('.svg')
+      const isTextAsset = rel.endsWith('.css') || rel.endsWith('.js') || rel.endsWith('.mjs') || rel.endsWith('.svg')
       try {
         const assetPath = join(assetsDir, rel)
         if (isTextAsset) {
@@ -1886,6 +1923,7 @@ export function createHubServer({
         const isAudioPath = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i.test(reqPath)
         const isImagePath = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i.test(reqPath)
         const isHtmlPath = /\.(html?|xhtml)$/i.test(reqPath)
+        const isPdfPath = /\.pdf$/i.test(reqPath)
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const hasMediaTicket = Boolean(mtParam && hub.verifyMediaTicket(mtParam))
         const allowSandboxCors = hasMediaTicket && !download
@@ -1894,7 +1932,7 @@ export function createHubServer({
           .toLowerCase()
         const exposeHeaders =
           'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
-        const mediaCacheEligible = (isImagePath || isHtmlPath) && !rangeHeader && !download && !transcode && !fastPreview
+        const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath) && !rangeHeader && !download && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
           ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw })
@@ -1962,7 +2000,7 @@ export function createHubServer({
             download,
             raw,
           },
-          { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath ? 60_000 : 30_000, signal },
+          { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath || isPdfPath ? 60_000 : 30_000, signal },
         )
         if (out.status === 304) {
           out.stream?.resume?.()
@@ -2006,6 +2044,9 @@ export function createHubServer({
           }
           if (audioMimeMap[extKey]) rawStreamMime = audioMimeMap[extKey]
         }
+        if (isPdfPath && (!rawStreamMime || rawStreamMime === 'application/octet-stream')) {
+          rawStreamMime = 'application/pdf'
+        }
         const isSvgMime = /^image\/svg\+xml\b/i.test(rawStreamMime)
         const isActiveHtmlMime = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(rawStreamMime)
         const serveSvgAsImage = !download && isSvgMime && secFetchDest === 'image'
@@ -2039,17 +2080,18 @@ export function createHubServer({
             ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(out.meta.name)}` }
             : {}),
         }
+        const itemCacheMaxBytes = isPdfPath ? HUB_PDF_CACHE_MAX_ITEM_BYTES : HUB_MEDIA_CACHE_MAX_ITEM_BYTES
         const shouldCacheStreamResponse =
           Boolean(mediaCacheKey) &&
           (out.status || 200) === 200 &&
-          (String(out.meta?.mime || '').toLowerCase().startsWith('image/') || isHtmlPath)
+          (String(out.meta?.mime || '').toLowerCase().startsWith('image/') || isHtmlPath || isPdfPath)
         if (out.stream) {
           const declaredByteLen = Number(out.meta?.byteLength)
           const canTeeCache =
             shouldCacheStreamResponse &&
             Number.isFinite(declaredByteLen) &&
             declaredByteLen > 0 &&
-            declaredByteLen <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES
+            declaredByteLen <= itemCacheMaxBytes
           return {
             status: out.status || 200,
             headers: {
@@ -2064,6 +2106,7 @@ export function createHubServer({
             ...(canTeeCache
               ? {
                 expectedBytes: declaredByteLen,
+                cacheMaxBytes: itemCacheMaxBytes,
                 onCompleteBuffer: fullBuf => {
                   hub.storeMediaStreamCache(mediaCacheKey, {
                     buffer: fullBuf,
@@ -2075,14 +2118,14 @@ export function createHubServer({
                     variant: out.meta?.variant || '',
                     isThumb: Boolean(out.meta?.isThumb),
                     origSize: Number(out.meta?.origSize) || 0,
-                  })
+                  }, 90_000, itemCacheMaxBytes)
                 },
               }
               : {}),
           }
         }
         const buf = out.buffer ?? Buffer.from(out.meta?.content ?? '', 'utf8')
-        if (shouldCacheStreamResponse && buf.length > 0 && buf.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES) {
+        if (shouldCacheStreamResponse && buf.length > 0 && buf.length <= itemCacheMaxBytes) {
           hub.storeMediaStreamCache(mediaCacheKey, {
             buffer: buf,
             mime: cachedDefaultMime,
@@ -2093,7 +2136,7 @@ export function createHubServer({
             variant: out.meta?.variant || '',
             isThumb: Boolean(out.meta?.isThumb),
             origSize: Number(out.meta?.origSize) || 0,
-          })
+          }, 90_000, itemCacheMaxBytes)
         }
         return {
           status: out.status || 200,
