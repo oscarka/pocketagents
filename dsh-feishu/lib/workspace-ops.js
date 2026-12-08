@@ -2690,6 +2690,88 @@ function matchesSessionReferencedSet(candidatePaths = [], sessionReferencedFiles
   return false
 }
 
+const SUBDIR_FALLBACK_SKIP_DIRS = new Set([
+  ...IGNORED_DIRS,
+  'venv',
+  '.venv',
+  '__pycache__',
+  'target',
+  'vendor',
+  'coverage',
+])
+
+async function findRelativeFileInWorkspaceSubdirs(
+  root,
+  rawRel,
+  { sessionReferencedFiles = null, isStream = false, homeRoot = '' } = {},
+) {
+  if (!root || !rawRel || isOverbroadWorkspaceRoot(root, { homeRoot })) return null
+  const rawRelNorm = String(rawRel).replace(/\\/g, '/').replace(/^\.\//, '').trim()
+  if (!rawRelNorm || rawRelNorm.includes('..')) return null
+  const relSegments = rawRelNorm.split('/').filter(Boolean)
+  if (relSegments.length === 0 || relSegments.some(seg => seg.startsWith('.'))) {
+    return null
+  }
+
+  const tryCandidate = async candidatePath => {
+    try {
+      const safe = await resolveSafeTarget(root, candidatePath)
+      if (isSensitiveHostPath(safe, { isStream, homeRoot })) return null
+      const st = await stat(safe)
+      if (!st.isFile()) return null
+      return {
+        realFile: safe,
+        relPath: relative(root, safe).replace(/\\/g, '/'),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  if (sessionReferencedFiles && sessionReferencedFiles.size > 0) {
+    const isCaseInsensitiveFs = process.platform === 'darwin' || process.platform === 'win32'
+    const rootPrefix = `${root.replace(/\\/g, '/').replace(/\/+$/, '')}/`
+    const rootPrefixCmp = isCaseInsensitiveFs ? rootPrefix.toLowerCase() : rootPrefix
+    const suffix = `/${rawRelNorm}`
+    const suffixCmp = isCaseInsensitiveFs ? suffix.toLowerCase() : suffix
+    for (const refPath of sessionReferencedFiles) {
+      const normRef = String(refPath || '').replace(/\\/g, '/')
+      const cmpRef = isCaseInsensitiveFs ? normRef.toLowerCase() : normRef
+      if (!cmpRef.startsWith(rootPrefixCmp) || !cmpRef.endsWith(suffixCmp)) continue
+      const hit = await tryCandidate(normRef)
+      if (hit) return hit
+    }
+  }
+
+  const queue = [{ dir: root, depth: 0 }]
+  let visitedDirs = 0
+  const MAX_VISITED_DIRS = 64
+  while (queue.length > 0 && visitedDirs < MAX_VISITED_DIRS) {
+    const current = queue.shift()
+    if (!current || current.depth >= 2) continue
+    let entries = []
+    try {
+      entries = await readdir(current.dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (visitedDirs >= MAX_VISITED_DIRS) break
+      if (!entry.isDirectory()) continue
+      const name = String(entry.name || '')
+      if (!name || name.startsWith('.') || SUBDIR_FALLBACK_SKIP_DIRS.has(name.toLowerCase())) continue
+      const subDir = join(current.dir, name)
+      visitedDirs += 1
+      const hit = await tryCandidate(resolve(subDir, rawRelNorm))
+      if (hit) return hit
+      if (current.depth + 1 < 2) {
+        queue.push({ dir: subDir, depth: current.depth + 1 })
+      }
+    }
+  }
+  return null
+}
+
 async function resolveWorkspaceOrArtifactFile(
   workspaceRoot,
   relPath = '',
@@ -2729,6 +2811,9 @@ async function resolveWorkspaceOrArtifactFile(
   const root = workspaceRoot ? await resolveRealRoot(workspaceRoot) : ''
   const isAbsPath = cleanedInput.startsWith('/') || /^[A-Za-z]:[/\\]/.test(cleanedInput)
   let realFile = ''
+  let returnRelPath = originalRel.startsWith('/') || originalRel.startsWith('file://')
+    ? originalRel
+    : rawRel
   if (isAbsPath) {
     const candidateAbs = resolve(cleanedInput)
     const candidateReal = await realpath(candidateAbs).catch(() => candidateAbs)
@@ -2819,7 +2904,25 @@ async function resolveWorkspaceOrArtifactFile(
     }
   } else if (root) {
     const targetFile = resolve(root, rawRel)
-    realFile = await resolveSafeTarget(root, targetFile)
+    try {
+      realFile = await resolveSafeTarget(root, targetFile)
+    } catch (directErr) {
+      if (String(directErr?.message || '') === '文件或目录不存在') {
+        const subHit = await findRelativeFileInWorkspaceSubdirs(root, rawRel, {
+          sessionReferencedFiles,
+          isStream,
+          homeRoot,
+        })
+        if (subHit) {
+          realFile = subHit.realFile
+          returnRelPath = subHit.relPath
+        } else {
+          throw directErr
+        }
+      } else {
+        throw directErr
+      }
+    }
   } else {
     return {
       ok: false,
@@ -2827,10 +2930,6 @@ async function resolveWorkspaceOrArtifactFile(
       error: strictRootDenied ? '安全策略拦截：请求目录不在已授权工作区范围内' : '该任务未关联工作区目录',
     }
   }
-
-  const returnRelPath = originalRel.startsWith('/') || originalRel.startsWith('file://')
-    ? originalRel
-    : rawRel
 
   let info = null
   try {
@@ -3864,7 +3963,7 @@ export async function prepareWorkspaceFileStream(
     isStream: true,
   })
   if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
-  const { realFile, info, ext, name } = resolved
+  const { realFile, info, returnRelPath, ext, name } = resolved
 
   let streamFile = realFile
   let streamSize = info.size
@@ -3966,6 +4065,7 @@ export async function prepareWorkspaceFileStream(
     return {
       ok: true,
       status: 304,
+      relPath: returnRelPath,
       name,
       mime: streamMime,
       etag,
@@ -3994,6 +4094,7 @@ export async function prepareWorkspaceFileStream(
     return {
       ok: true,
       status: 200,
+      relPath: returnRelPath,
       name,
       mime: streamMime,
       etag,
@@ -4040,6 +4141,7 @@ export async function prepareWorkspaceFileStream(
         return {
           ok: true,
           status: 206,
+          relPath: returnRelPath,
           name,
           mime: textMime,
           etag,
@@ -4062,6 +4164,7 @@ export async function prepareWorkspaceFileStream(
       return {
         ok: true,
         status: 200,
+        relPath: returnRelPath,
         name,
         mime: textMime,
         etag,
@@ -4103,6 +4206,7 @@ export async function prepareWorkspaceFileStream(
     return {
       ok: true,
       status: 206,
+      relPath: returnRelPath,
       name,
       mime: streamMime,
       etag,
@@ -4134,6 +4238,7 @@ export async function prepareWorkspaceFileStream(
     return {
       ok: true,
       status: 206,
+      relPath: returnRelPath,
       name,
       mime: streamMime,
       etag,
@@ -4162,6 +4267,7 @@ export async function prepareWorkspaceFileStream(
       return {
         ok: true,
         status: 200,
+        relPath: returnRelPath,
         name,
         mime: textMime,
         etag,
@@ -4182,6 +4288,7 @@ export async function prepareWorkspaceFileStream(
     return {
       ok: true,
       status: 200,
+      relPath: returnRelPath,
       name,
       mime: streamMime,
       etag,
@@ -4203,6 +4310,7 @@ export async function prepareWorkspaceFileStream(
   return {
     ok: true,
     status: 200,
+    relPath: returnRelPath,
     name,
     mime: streamMime,
     etag,

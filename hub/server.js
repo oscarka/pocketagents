@@ -1889,8 +1889,11 @@ export function createHubServer({
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const hasMediaTicket = Boolean(mtParam && hub.verifyMediaTicket(mtParam))
         const allowSandboxCors = hasMediaTicket && !download
+        const secFetchDest = String(headers['sec-fetch-dest'] ?? headers['Sec-Fetch-Dest'] ?? '')
+          .trim()
+          .toLowerCase()
         const exposeHeaders =
-          'content-range, content-length, accept-ranges, etag, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
+          'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
         const mediaCacheEligible = (isImagePath || isHtmlPath) && !rangeHeader && !download && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
@@ -1907,14 +1910,19 @@ export function createHubServer({
                   'accept-ranges': 'bytes',
                   'cache-control': 'private, max-age=300',
                   'x-dsh-hub-cache': '1',
+                  ...(cachedMedia.isSvg ? { vary: 'Sec-Fetch-Dest' } : {}),
                 },
                 body: '',
               }
             }
+            const isCachedSvg = Boolean(cachedMedia.isSvg)
+            const serveCachedSvgAsImage = !download && isCachedSvg && secFetchDest === 'image'
             return {
               status: 200,
               headers: {
-                'content-type': cachedMedia.mime || 'application/octet-stream',
+                'content-type': serveCachedSvgAsImage
+                  ? 'image/svg+xml; charset=utf-8'
+                  : (cachedMedia.mime || 'application/octet-stream'),
                 'content-length': String(cachedMedia.buffer.length),
                 'accept-ranges': 'bytes',
                 'cache-control': 'private, max-age=300',
@@ -1922,7 +1930,13 @@ export function createHubServer({
                 ...(allowSandboxCors ? { 'access-control-allow-origin': '*' } : {}),
                 'x-dsh-hub-cache': '1',
                 'x-content-type-options': 'nosniff',
-                'content-security-policy': "default-src 'none'; sandbox",
+                'content-security-policy': serveCachedSvgAsImage
+                  ? "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+                  : "default-src 'none'; sandbox",
+                ...(isCachedSvg ? { vary: 'Sec-Fetch-Dest' } : {}),
+                ...(cachedMedia.relPath
+                  ? { 'x-dsh-resolved-path': encodeURIComponent(String(cachedMedia.relPath)) }
+                  : {}),
                 ...(cachedMedia.etag ? { etag: cachedMedia.etag } : {}),
                 ...(cachedMedia.variant ? { 'x-dsh-media-variant': cachedMedia.variant } : {}),
                 ...(cachedMedia.isThumb ? { 'x-dsh-thumb': '1' } : {}),
@@ -1992,17 +2006,27 @@ export function createHubServer({
           }
           if (audioMimeMap[extKey]) rawStreamMime = audioMimeMap[extKey]
         }
-        const isActiveHtmlMime = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)\b/i.test(rawStreamMime)
-        const safeStreamMime = !download && isActiveHtmlMime ? 'text/plain; charset=utf-8' : rawStreamMime
+        const isSvgMime = /^image\/svg\+xml\b/i.test(rawStreamMime)
+        const isActiveHtmlMime = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(rawStreamMime)
+        const serveSvgAsImage = !download && isSvgMime && secFetchDest === 'image'
+        const cachedDefaultMime =
+          !download && (isActiveHtmlMime || isSvgMime) ? 'text/plain; charset=utf-8' : rawStreamMime
+        const safeStreamMime = serveSvgAsImage ? 'image/svg+xml; charset=utf-8' : cachedDefaultMime
         const commonMediaHeaders = {
           'content-type': safeStreamMime,
           'accept-ranges': 'bytes',
           'cache-control': 'private, max-age=300',
           'x-accel-buffering': 'no',
           'x-content-type-options': 'nosniff',
-          'content-security-policy': "default-src 'none'; sandbox",
+          'content-security-policy': serveSvgAsImage
+            ? "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+            : "default-src 'none'; sandbox",
+          ...(isSvgMime ? { vary: 'Sec-Fetch-Dest' } : {}),
           'access-control-expose-headers': exposeHeaders,
           ...(allowSandboxCors ? { 'access-control-allow-origin': '*' } : {}),
+          ...(out.meta?.relPath
+            ? { 'x-dsh-resolved-path': encodeURIComponent(String(out.meta.relPath)) }
+            : {}),
           ...(out.meta?.etag ? { etag: out.meta.etag } : {}),
           ...(out.meta?.contentRange ? { 'content-range': out.meta.contentRange } : {}),
           ...(out.meta?.variant ? { 'x-dsh-media-variant': String(out.meta.variant) } : {}),
@@ -2043,7 +2067,9 @@ export function createHubServer({
                 onCompleteBuffer: fullBuf => {
                   hub.storeMediaStreamCache(mediaCacheKey, {
                     buffer: fullBuf,
-                    mime: safeStreamMime,
+                    mime: cachedDefaultMime,
+                    isSvg: isSvgMime,
+                    relPath: out.meta?.relPath || '',
                     etag: out.meta?.etag || '',
                     name: out.meta?.name || '',
                     variant: out.meta?.variant || '',
@@ -2059,7 +2085,9 @@ export function createHubServer({
         if (shouldCacheStreamResponse && buf.length > 0 && buf.length <= HUB_MEDIA_CACHE_MAX_ITEM_BYTES) {
           hub.storeMediaStreamCache(mediaCacheKey, {
             buffer: buf,
-            mime: safeStreamMime,
+            mime: cachedDefaultMime,
+            isSvg: isSvgMime,
+            relPath: out.meta?.relPath || '',
             etag: out.meta?.etag || '',
             name: out.meta?.name || '',
             variant: out.meta?.variant || '',
@@ -3438,6 +3466,7 @@ export function createHubServer({
         },
         async text() {
           if (out.body !== undefined) return String(out.body)
+          if (out.buffer !== undefined) return Buffer.from(out.buffer).toString('utf8')
           if (out.json !== undefined) return JSON.stringify(out.json)
           return ''
         },

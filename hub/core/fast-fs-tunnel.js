@@ -80,6 +80,8 @@ export const fastFsTunnelMethods = {
     this.mediaStreamCache.set(cleanKey, {
       buffer: entry.buffer,
       mime: String(entry.mime || 'application/octet-stream'),
+      isSvg: Boolean(entry.isSvg),
+      relPath: String(entry.relPath || ''),
       etag: String(entry.etag || ''),
       name: String(entry.name || ''),
       variant: String(entry.variant || ''),

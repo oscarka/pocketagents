@@ -66,6 +66,165 @@ export function sleepMs(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+const SUBDIR_DISCOVERY_SKIP = new Set([
+  'node_modules',
+  '.git',
+  '__pycache__',
+  'venv',
+  '.venv',
+  'target',
+  'vendor',
+  'coverage',
+]);
+
+export function isHostAnsweredNotFound(status, data) {
+  if (Number(status) !== 404 || !data || typeof data !== 'object' || data.ok !== false) {
+    return false;
+  }
+  if (data.hostId) return true;
+  const err = String(data.error || '').trim();
+  return Boolean(err && !/^(?:not found|cannot\s+get\b)/i.test(err));
+}
+
+export function isRelativeWorkspacePath(relPath) {
+  const clean = String(relPath || '').replace(/\\/g, '/').trim();
+  if (!clean) return false;
+  if (clean.startsWith('/') || clean.startsWith('~') || /^[A-Za-z]:\//.test(clean)) return false;
+  if (clean === '..' || clean.startsWith('../') || clean.includes('/../') || clean.endsWith('/..')) return false;
+  return true;
+}
+
+export function collectSessionCandidateRelPaths(session, cwd, targetRelPath, maxCandidates = 8) {
+  const cleanTarget = String(targetRelPath || '')
+    .replace(/^file:\/\//i, '')
+    .replace(/#L\d+(?:-L?\d+)?$/i, '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .trim();
+  if (!isRelativeWorkspacePath(cleanTarget)) return [];
+
+  const cleanCwd = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '').trim();
+  const seenPaths = [];
+  const seenPathSet = new Set();
+
+  const recordRawPath = raw => {
+    let s = String(raw || '')
+      .trim()
+      .replace(/^[<("'`]+/, '')
+      .replace(/[>)"'`,.;:!?）】，。；]+$/, '')
+      .replace(/^file:\/\//i, '')
+      .replace(/#L\d+(?:-L?\d+)?$/i, '')
+      .replace(/\\/g, '/')
+      .trim();
+    if (!s || /^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return;
+    const rel = toWorkspaceRelPath(cleanCwd, s).replace(/^\.\//, '').replace(/\/+/g, '/');
+    if (!isRelativeWorkspacePath(rel) || !rel.includes('/')) return;
+    if (seenPathSet.has(rel)) return;
+    seenPathSet.add(rel);
+    seenPaths.push(rel);
+  };
+
+  const scanText = text => {
+    const src = String(text || '');
+    if (!src) return;
+    if (cleanCwd) {
+      const escapedCwd = cleanCwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const absRe = new RegExp(`${escapedCwd}/[^\\s<>)"'\`\\]）】，。；]+`, 'g');
+      let m;
+      while ((m = absRe.exec(src)) !== null) {
+        recordRawPath(m[0]);
+      }
+    }
+    const relRe = /(?:^|[\s(`"'<\[（【])((?:\.\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)+\.[A-Za-z0-9]{1,10})(?=$|[\s)`"'>\]）】，。；:#?])/g;
+    let rm;
+    while ((rm = relRe.exec(src)) !== null) {
+      recordRawPath(rm[1]);
+    }
+  };
+
+  if (session && typeof session === 'object') {
+    if (Array.isArray(session.artifacts)) {
+      for (const a of session.artifacts) {
+        if (a?.path) recordRawPath(a.path);
+      }
+    }
+    if (Array.isArray(session.changedFiles)) {
+      for (const cf of session.changedFiles) {
+        if (cf?.path) recordRawPath(cf.path);
+        if (cf?.relPath) recordRawPath(cf.relPath);
+      }
+    }
+    if (typeof session.lastOutput === 'string') {
+      scanText(session.lastOutput);
+    }
+    if (Array.isArray(session.transcript)) {
+      for (let i = session.transcript.length - 1; i >= 0; i -= 1) {
+        const msg = session.transcript[i];
+        if (!msg || typeof msg !== 'object') continue;
+        if (typeof msg.text === 'string') scanText(msg.text);
+        if (typeof msg.content === 'string') scanText(msg.content);
+        if (Array.isArray(msg.artifacts)) {
+          for (const a of msg.artifacts) {
+            if (a?.path) recordRawPath(a.path);
+          }
+        }
+        if (Array.isArray(msg.tools)) {
+          for (const tl of msg.tools) {
+            if (tl?.commandLine) scanText(tl.commandLine);
+            if (tl?.summary) scanText(tl.summary);
+          }
+        }
+      }
+    }
+  }
+
+  const targetLower = cleanTarget.toLowerCase();
+  const targetSegs = cleanTarget.split('/').filter(Boolean);
+  const firstSeg = targetSegs.length > 1 ? targetSegs[0] : '';
+  const firstSegNeedle = firstSeg ? `/${firstSeg.toLowerCase()}/` : '';
+
+  const tier1ExactSuffix = [];
+  const tier2PrefixInfer = [];
+  const tier3RootPrefix = [];
+  const added = new Set([cleanTarget]);
+
+  const pushCandidate = (bucket, cand) => {
+    const norm = String(cand || '').replace(/\/+/g, '/').replace(/^\.\//, '').trim();
+    if (!isRelativeWorkspacePath(norm) || added.has(norm)) return;
+    added.add(norm);
+    bucket.push(norm);
+  };
+
+  for (const p of seenPaths) {
+    const pLower = p.toLowerCase();
+    if (pLower.endsWith('/' + targetLower)) {
+      pushCandidate(tier1ExactSuffix, p);
+      continue;
+    }
+    if (firstSegNeedle) {
+      const idx = pLower.indexOf(firstSegNeedle);
+      if (idx > 0) {
+        const prefix = p.slice(0, idx);
+        pushCandidate(tier2PrefixInfer, `${prefix}/${cleanTarget}`);
+      }
+    } else {
+      const slashIdx = p.lastIndexOf('/');
+      if (slashIdx > 0) {
+        pushCandidate(tier2PrefixInfer, `${p.slice(0, slashIdx)}/${cleanTarget}`);
+      }
+    }
+    const parts = p.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      const topDir = parts[0];
+      if (topDir && topDir.toLowerCase() !== firstSeg.toLowerCase() && !SUBDIR_DISCOVERY_SKIP.has(topDir.toLowerCase())) {
+        pushCandidate(tier3RootPrefix, `${topDir}/${cleanTarget}`);
+      }
+    }
+  }
+
+  return [...tier1ExactSuffix, ...tier2PrefixInfer, ...tier3RootPrefix].slice(0, Math.max(1, maxCandidates));
+}
+
 export function toWorkspaceRelPath(cwd, rawPath) {
   let clean = String(rawPath || '').replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
   const cleanCwd = String(cwd || '').replace(/\/+$/, '').trim();
@@ -449,6 +608,12 @@ export function createFilePreviewController(deps = {}) {
     const backupRelPath = opts?.backupRelPath
       ? toWorkspaceRelPath(fileProjectCwd, String(opts.backupRelPath))
       : '';
+    const sessionFallbacks = collectSessionCandidateRelPaths(found.session, fileProjectCwd, relPath);
+    const fallbackRelPaths = [];
+    if (backupRelPath && backupRelPath !== relPath) fallbackRelPaths.push(backupRelPath);
+    for (const fb of sessionFallbacks) {
+      if (fb !== relPath && !fallbackRelPaths.includes(fb)) fallbackRelPaths.push(fb);
+    }
     const baseName = relPath.split('/').filter(Boolean).pop() || relPath || 'file';
     openSheet('inChatFileSheet');
     documentRef?.body?.classList?.add('mobile-file-open');
@@ -477,6 +642,7 @@ export function createFilePreviewController(deps = {}) {
     }
     await clickRealFileEntry(found.session.hostId, found.session.id, fileProjectCwd, relPath, false, true, {
       ...(backupRelPath ? { backupRelPath } : {}),
+      ...(fallbackRelPaths.length > 0 ? { fallbackRelPaths } : {}),
     });
   }
 
@@ -502,7 +668,7 @@ export function createFilePreviewController(deps = {}) {
   }
 
   async function ensureHtmlPreviewFullLoaded(hostId, preview) {
-    if (!preview || !isHtmlFileName(preview.name || preview.relPath || '')) return;
+    if (!preview || preview.kind === 'error' || preview._loadError || !isHtmlFileName(preview.name || preview.relPath || '')) return;
     await ensureTextPreviewLoaded(hostId, preview);
     if (preview._fullHtmlFetched) return;
     const rawContent = String(preview.content || '');
@@ -631,6 +797,9 @@ export function createFilePreviewController(deps = {}) {
       void clickRealFileEntry(ctx.hostId || hostId, ctx.agentId || '', ctx.cwd || '', ctx.relPath, false, Boolean(inDrawer), {
         size: ctx.size,
         backupRelPath: ctx.backupRelPath,
+        ...(Array.isArray(ctx.fallbackRelPaths) && ctx.fallbackRelPaths.length > 0
+          ? { fallbackRelPaths: ctx.fallbackRelPaths }
+          : {}),
       });
     }
   }
@@ -1034,6 +1203,9 @@ export function createFilePreviewController(deps = {}) {
     );
     const knownSize = Number(opts?.size ?? listedEntry?.size) || 0;
     const backupRelPath = String(opts?.backupRelPath || '').trim();
+    const initialFallbacks = Array.isArray(opts?.fallbackRelPaths)
+      ? opts.fallbackRelPaths.map(p => String(p || '').trim()).filter(Boolean)
+      : [];
     const retryContext = {
       hostId,
       agentId: agentId || '',
@@ -1042,6 +1214,7 @@ export function createFilePreviewController(deps = {}) {
       inDrawer: Boolean(inDrawer),
       size: knownSize,
       ...(backupRelPath ? { backupRelPath } : {}),
+      ...(initialFallbacks.length > 0 ? { fallbackRelPaths: initialFallbacks } : {}),
     };
     const pinPreviewBox = box => {
       if (host) {
@@ -1134,91 +1307,229 @@ export function createFilePreviewController(deps = {}) {
     };
     renderAll();
 
+    const fetchWithTimeout = async (url, timeoutMs = 25000) => {
+      const canAbort = typeof AbortController === 'function';
+      const ctrl = canAbort ? new AbortController() : null;
+      const timer = ctrl
+        ? setTimeout(() => {
+            try { ctrl.abort(); } catch { }
+          }, timeoutMs)
+        : null;
+      timer?.unref?.();
+      try {
+        return await apiFetch(url, ctrl ? { signal: ctrl.signal } : {});
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const buildStreamUrlFor = targetPath => {
+      const sq = new URLSearchParams({
+        path: String(targetPath || ''),
+        ...(cwd ? { cwd: String(cwd) } : {}),
+        ...(agentId ? { agentId: String(agentId) } : {}),
+      }).toString();
+      return `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${sq}`;
+    };
+
+    let didDiscoverSubdirs = false;
+    const discoverSubdirCandidates = async (triedSet, queue) => {
+      if (didDiscoverSubdirs || isDemoMode || !cwd || !isRelativeWorkspacePath(cleanRelPath)) {
+        return false;
+      }
+      didDiscoverSubdirs = true;
+      try {
+        const listQp = new URLSearchParams({
+          cwd: String(cwd || ''),
+          path: '',
+          agentId: String(agentId || ''),
+        });
+        const listRes = await fetchWithTimeout(`/api/hosts/${encodeURIComponent(hostId)}/fs/list?${listQp.toString()}`, 10000);
+        if (loadSeq !== filePreviewLoadSeq || !listRes.ok) return false;
+        const listData = await listRes.json().catch(() => null);
+        if (loadSeq !== filePreviewLoadSeq || !listData?.ok || !Array.isArray(listData.entries)) return false;
+        const firstSegLower = cleanRelPath.includes('/') ? cleanRelPath.split('/')[0].toLowerCase() : '';
+        let addedCount = 0;
+        for (const entry of listData.entries) {
+          if (addedCount >= 6) break;
+          if (!entry?.isDirectory || !entry.name) continue;
+          const dirName = String(entry.name).trim();
+          if (!dirName || dirName.startsWith('.') || SUBDIR_DISCOVERY_SKIP.has(dirName.toLowerCase())) continue;
+          if (firstSegLower && dirName.toLowerCase() === firstSegLower) continue;
+          const cand = `${dirName}/${cleanRelPath}`;
+          if (triedSet.has(cand) || queue.includes(cand)) continue;
+          queue.push(cand);
+          addedCount += 1;
+        }
+        return addedCount > 0;
+      } catch {
+        return false;
+      }
+    };
+
+    const makeCandidateQueue = () => {
+      const queue = [];
+      const pushUnique = p => {
+        const norm = String(p || '').trim();
+        if (norm && !queue.includes(norm)) queue.push(norm);
+      };
+      pushUnique(cleanRelPath);
+      if (backupRelPath) pushUnique(backupRelPath);
+      for (const fb of initialFallbacks) pushUnique(fb);
+      return queue;
+    };
+
     // Fast single-trip path for HTML files (<= 8 MiB): download the complete gzipped document
     // ONCE via `/fs/stream` (backed by Hub RAM cache), skipping the 256 KiB truncated `/fs/read`
     // round-trip and double-render completely!
     if (!isDemoMode && isHtmlFileName(cleanRelPath) && (!knownSize || knownSize <= 8 * 1024 * 1024)) {
+      const htmlQueue = makeCandidateQueue();
+      const htmlTried = new Set();
+      let lastHostNotFoundErr = '';
       try {
-        const streamQuery = new URLSearchParams({
-          path: cleanRelPath,
-          ...(cwd ? { cwd: String(cwd) } : {}),
-          ...(agentId ? { agentId: String(agentId) } : {}),
-        }).toString();
-        const streamUrl = `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`;
-        const streamRes = await apiFetch(streamUrl);
-        if (loadSeq !== filePreviewLoadSeq) return;
-        if (streamRes.ok) {
-          const fullHtml = await streamRes.text();
+        while (htmlQueue.length > 0) {
+          const candPath = htmlQueue.shift();
+          htmlTried.add(candPath);
+          const streamUrl = buildStreamUrlFor(candPath);
+          const streamRes = await fetchWithTimeout(streamUrl, 32000);
           if (loadSeq !== filePreviewLoadSeq) return;
-          const ext = baseName.includes('.') ? '.' + (baseName.split('.').pop() || '').toLowerCase() : '.html';
-          const byteLen =
-            typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(fullHtml).length : fullHtml.length;
+          if (streamRes.ok) {
+            const fullHtml = await streamRes.text();
+            if (loadSeq !== filePreviewLoadSeq) return;
+            let resolvedRelPath = candPath;
+            const resolvedHdr = streamRes?.headers?.get?.('x-dsh-resolved-path');
+            if (resolvedHdr) {
+              try {
+                const decoded = decodeURIComponent(String(resolvedHdr)).trim();
+                if (decoded) resolvedRelPath = decoded;
+              } catch { }
+            }
+            const resolvedName = resolvedRelPath.split('/').filter(Boolean).pop() || baseName;
+            const ext = resolvedName.includes('.') ? '.' + (resolvedName.split('.').pop() || '').toLowerCase() : '.html';
+            const byteLen =
+              typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(fullHtml).length : fullHtml.length;
+            const canonicalStreamUrl = resolvedRelPath === candPath ? streamUrl : buildStreamUrlFor(resolvedRelPath);
+            pinPreviewBox({
+              ok: true,
+              at: now(),
+              agentId: agentId || '',
+              relPath: resolvedRelPath,
+              name: resolvedName,
+              ext,
+              kind: 'text',
+              size: (resolvedRelPath === cleanRelPath ? knownSize : 0) || byteLen,
+              truncated: false,
+              _fullHtmlFetched: true,
+              content: fullHtml,
+              streamUrl: canonicalStreamUrl,
+              _retryContext: retryContext,
+              _showInDrawer: Boolean(inDrawer),
+              _showInMain: !inDrawer,
+            });
+            return;
+          }
+          const errJson = await streamRes.json().catch(() => null);
+          if (loadSeq !== filePreviewLoadSeq) return;
+          if (isHostAnsweredNotFound(streamRes.status, errJson)) {
+            lastHostNotFoundErr = String(errJson?.error || '文件或目录不存在');
+            if (htmlQueue.length === 0) {
+              await discoverSubdirCandidates(htmlTried, htmlQueue);
+              if (loadSeq !== filePreviewLoadSeq) return;
+            }
+            if (htmlQueue.length > 0) continue;
+            const notFoundMsg = `${lastHostNotFoundErr}（${cleanRelPath}）`;
+            showToast('❌ 未找到文件：' + baseName);
+            pinErrorPreview(notFoundMsg);
+            return;
+          }
+          if (streamRes.status !== 404) {
+            const errMsg =
+              errJson?.error ||
+              (streamRes.status === 504
+                ? '读取网页超时，电脑响应较慢，请点击重新加载'
+                : `读取网页失败（HTTP ${streamRes.status}）`);
+            showToast('❌ 读取网页失败：' + errMsg);
+            pinErrorPreview(errMsg);
+            return;
+          }
+          // Legacy Hub route-not-found 404 (no host error payload): break to `/fs/read` fallback
+          break;
+        }
+      } catch (err) {
+        if (loadSeq !== filePreviewLoadSeq) return;
+        if (err && err.name === 'AbortError') {
+          const timeoutMsg = '读取网页超时（超过 32 秒未响应），请检查网络或点击重新加载';
+          showToast('⚠️ ' + timeoutMsg);
+          pinErrorPreview(timeoutMsg);
+          return;
+        }
+      }
+    }
+
+    try {
+      const readQueue = makeCandidateQueue();
+      const readTried = new Set();
+      let lastHostNotFoundErr = '';
+      while (readQueue.length > 0) {
+        const candPath = readQueue.shift();
+        readTried.add(candPath);
+        const qp = new URLSearchParams({
+          cwd: String(cwd || ''),
+          path: candPath,
+          agentId: String(agentId || ''),
+        });
+        const fastRes = await fetchWithTimeout(`/api/hosts/${encodeURIComponent(hostId)}/fs/read?${qp.toString()}`, 22000);
+        if (loadSeq !== filePreviewLoadSeq) return;
+        const fastData = await fastRes.json().catch(() => null);
+        if (fastRes.ok && fastData?.ok) {
+          const resolvedRel = String(fastData.relPath || candPath);
+          const resolvedName = fastData.name || resolvedRel.split('/').filter(Boolean).pop() || baseName;
           pinPreviewBox({
-            ok: true,
+            ...fastData,
             at: now(),
             agentId: agentId || '',
-            relPath: cleanRelPath,
-            name: baseName,
-            ext,
-            kind: 'text',
-            size: knownSize || byteLen,
-            truncated: false,
-            _fullHtmlFetched: true,
-            content: fullHtml,
-            streamUrl,
+            relPath: resolvedRel,
+            name: resolvedName,
+            streamUrl: fastData.streamUrl || buildStreamUrlFor(resolvedRel),
             _retryContext: retryContext,
             _showInDrawer: Boolean(inDrawer),
             _showInMain: !inDrawer,
           });
           return;
         }
-        if (streamRes.status !== 404) {
-          const errJson = await streamRes.json().catch(() => null);
-          if (errJson?.error) {
-            showToast('❌ 读取网页失败：' + errJson.error);
-            pinErrorPreview(errJson.error);
-            return;
+        if (isHostAnsweredNotFound(fastRes.status, fastData)) {
+          lastHostNotFoundErr = String(fastData?.error || '文件或目录不存在');
+          if (readQueue.length === 0) {
+            await discoverSubdirCandidates(readTried, readQueue);
+            if (loadSeq !== filePreviewLoadSeq) return;
           }
+          if (readQueue.length > 0) continue;
+          const notFoundMsg = `${lastHostNotFoundErr}（${cleanRelPath}）`;
+          showToast('❌ 未找到文件：' + baseName);
+          pinErrorPreview(notFoundMsg);
+          return;
         }
-      } catch {
-        if (loadSeq !== filePreviewLoadSeq) return;
+        if (fastRes.status !== 404) {
+          const errMsg =
+            fastData?.error ||
+            (fastRes.status === 504
+              ? '读取文件超时，电脑响应较慢，请点击重新加载'
+              : `读取文件失败（HTTP ${fastRes.status}）`);
+          showToast('❌ 读取文件失败：' + errMsg);
+          pinErrorPreview(errMsg);
+          return;
+        }
+        // Legacy Hub route-not-found 404: fall through to legacy `read_file` command
+        break;
       }
-    }
-
-    try {
-      const qp = new URLSearchParams({
-        cwd: String(cwd || ''),
-        path: cleanRelPath,
-        agentId: String(agentId || ''),
-      });
-      const fastRes = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/fs/read?${qp.toString()}`);
+    } catch (err) {
       if (loadSeq !== filePreviewLoadSeq) return;
-      const fastData = await fastRes.json().catch(() => null);
-      if (fastRes.ok && fastData?.ok) {
-        const streamQuery = new URLSearchParams({
-          path: String(fastData.relPath || cleanRelPath),
-          ...(cwd ? { cwd: String(cwd) } : {}),
-          ...(agentId ? { agentId: String(agentId) } : {}),
-        }).toString();
-        pinPreviewBox({
-          ...fastData,
-          at: now(),
-          agentId: agentId || '',
-          relPath: fastData.relPath || cleanRelPath,
-          streamUrl: fastData.streamUrl || `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${streamQuery}`,
-          _retryContext: retryContext,
-          _showInDrawer: Boolean(inDrawer),
-          _showInMain: !inDrawer,
-        });
+      if (err && err.name === 'AbortError') {
+        const timeoutMsg = '读取文件超时（超过 22 秒未响应），请检查网络或点击重新加载';
+        showToast('⚠️ ' + timeoutMsg);
+        pinErrorPreview(timeoutMsg);
         return;
       }
-      if (fastRes.status !== 404 && fastData?.error) {
-        showToast('❌ 读取文件失败：' + fastData.error);
-        pinErrorPreview(fastData.error);
-        return;
-      }
-    } catch {
-      if (loadSeq !== filePreviewLoadSeq) return;
     }
 
     let failure = '';
@@ -1235,7 +1546,8 @@ export function createFilePreviewController(deps = {}) {
       pinErrorPreview(failure);
       return;
     }
-    for (let i = 0; i < 45 && filePreviewLoading && loadSeq === filePreviewLoadSeq; i++) {
+    const legacyDeadline = now() + 15000;
+    for (let i = 0; i < 30 && now() < legacyDeadline && filePreviewLoading && loadSeq === filePreviewLoadSeq; i++) {
       await sleepMs(250);
       if (!filePreviewLoading || loadSeq !== filePreviewLoadSeq) break;
       const state = await fetchState({ silent: true });
