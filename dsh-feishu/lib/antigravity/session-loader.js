@@ -122,6 +122,87 @@ async function statConversationTranscriptInBrainDirs(brainDirs, convId) {
   return null
 }
 
+/**
+ * Extract the exact protobuf map<string, TrajectorySummary> value slice for `convId`
+ * from `agyhub_summaries_proto.pb` using its wire-format key prefix (`0x0a <len> <uuid> 0x12 <varint>`).
+ * Prevents over-reading into neighboring conversation records (which previously caused
+ * `outside-of-project` / no-workspace sessions to inherit random neighbor workspace names)
+ * and avoids matching subagent `parent_conversation_id` references (`0x2a <len> <uuid>`).
+ */
+export function extractAntigravitySummaryProtoEntry(pbBuf, convId) {
+  if (!Buffer.isBuffer(pbBuf) || !convId) return null
+  const idBuf = Buffer.from(String(convId), 'utf8')
+  let entryBuf = null
+  if (idBuf.length > 0 && idBuf.length < 128) {
+    const needle = Buffer.concat([Buffer.from([0x0a, idBuf.length]), idBuf, Buffer.from([0x12])])
+    const idx = pbBuf.indexOf(needle)
+    if (idx !== -1) {
+      let p = idx + needle.length
+      let valLen = 0
+      let shift = 0
+      let validVarint = false
+      while (p < pbBuf.length && shift <= 28) {
+        const byte = pbBuf[p++]
+        valLen |= (byte & 0x7f) << shift
+        if ((byte & 0x80) === 0) {
+          validVarint = true
+          break
+        }
+        shift += 7
+      }
+      if (validVarint && valLen > 0 && valLen <= 65536 && p + valLen <= pbBuf.length) {
+        entryBuf = pbBuf.subarray(p, p + valLen)
+      }
+    }
+  }
+  if (!entryBuf) return null
+
+  const out = { title: '', workspace: null, outsideProject: false }
+  const fileUriNeedle = Buffer.from('file:///')
+  const uriRel = entryBuf.indexOf(fileUriNeedle)
+  if (uriRel > 0) {
+    const uriLen = entryBuf[uriRel - 1]
+    let extractedPath = ''
+    if (uriLen >= 9 && uriLen < 180 && uriRel + uriLen <= entryBuf.length) {
+      extractedPath = entryBuf.subarray(uriRel + 7, uriRel + uriLen).toString('utf8')
+    } else {
+      const entryStr = entryBuf.toString('utf8')
+      const wsMatch = entryStr.match(/file:\/\/(\/Users\/[^"\r\n\x00-\x1f]+|\/home\/[^"\r\n\x00-\x1f]+)/)
+      if (wsMatch) extractedPath = wsMatch[1].replace(/B[\x20-\x7e].*$/, '')
+    }
+    if (extractedPath) {
+      const ws = inferWorkspaceFromPath(extractedPath)
+      if (ws) out.workspace = ws
+    }
+  }
+  if (!out.workspace && entryBuf.includes(Buffer.from('outside-of-project'))) {
+    out.outsideProject = true
+    out.workspace = { cwd: '', project: '无项目', noWorkspace: true }
+  }
+  if (entryBuf.length >= 2 && entryBuf[0] === 0x0a) {
+    let p = 1
+    let tLen = 0
+    let shift = 0
+    let ok = false
+    while (p < entryBuf.length && shift <= 21) {
+      const byte = entryBuf[p++]
+      tLen |= (byte & 0x7f) << shift
+      if ((byte & 0x80) === 0) {
+        ok = true
+        break
+      }
+      shift += 7
+    }
+    if (ok && tLen >= 1 && tLen <= 200 && p + tLen <= entryBuf.length) {
+      const candTitle = entryBuf.subarray(p, p + tLen).toString('utf8').trim()
+      if (candTitle && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(candTitle)) {
+        out.title = candTitle
+      }
+    }
+  }
+  return out
+}
+
 async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
   const now = Date.now()
   const agyRoots = [...new Set(brainDirs.filter(Boolean).map(d => dirname(resolve(d))))]
@@ -134,35 +215,16 @@ async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
     for (const agyRoot of agyRoots) {
       try {
         const pbBuf = await readFile(join(agyRoot, 'agyhub_summaries_proto.pb'))
-        const pbStr = pbBuf.toString('utf8')
-        const fileUriNeedle = Buffer.from('file:///')
         for (const item of candidates) {
-          const bufIdx = pbBuf.indexOf(item.convId)
-          if (bufIdx === -1) continue
-          const subBuf = pbBuf.subarray(bufIdx, Math.min(pbBuf.length, bufIdx + 650))
-          const slice = pbStr.slice(pbStr.indexOf(item.convId), pbStr.indexOf(item.convId) + 600)
-          const existing = protoBaseMap.get(item.convId) || { title: '', workspace: null }
-          const uriRel = subBuf.indexOf(fileUriNeedle)
-          if (uriRel > 0 && !existing.workspace) {
-            const uriLen = subBuf[uriRel - 1]
-            let extractedPath = ''
-            if (uriLen >= 9 && uriLen < 180 && uriRel + uriLen <= subBuf.length) {
-              extractedPath = subBuf.subarray(uriRel + 7, uriRel + uriLen).toString('utf8')
-            } else {
-              const wsMatch = slice.match(/file:\/\/(\/Users\/[^"\r\n\x00-\x1f]+|\/home\/[^"\r\n\x00-\x1f]+)/)
-              if (wsMatch) extractedPath = wsMatch[1].replace(/B[\x20-\x7e].*$/, '')
-            }
-            if (extractedPath) {
-              const ws = inferWorkspaceFromPath(extractedPath)
-              if (ws) existing.workspace = ws
-            }
+          const parsedEntry = extractAntigravitySummaryProtoEntry(pbBuf, item.convId)
+          if (!parsedEntry) continue
+          const existing = protoBaseMap.get(item.convId) || { title: '', workspace: null, outsideProject: false }
+          if (parsedEntry.workspace && !existing.workspace) {
+            existing.workspace = parsedEntry.workspace
+            existing.outsideProject = Boolean(parsedEntry.outsideProject)
           }
-          const titleMatch = slice.match(/\n\$([^\x00-\x1f\r\n]{2,90})/)
-          if (titleMatch && !existing.title) {
-            const candTitle = titleMatch[1].trim()
-            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(candTitle)) {
-              existing.title = candTitle
-            }
+          if (parsedEntry.title && !existing.title) {
+            existing.title = parsedEntry.title
           }
           protoBaseMap.set(item.convId, existing)
         }
@@ -610,7 +672,19 @@ export async function loadAntigravityIdeSessions({
           localRevertStepCount = localRevertEntry.stepCount
         }
       }
-      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}`
+      let effectiveNativeWorkspace = nativeMeta?.workspace || null
+      if (!effectiveNativeWorkspace && liveSummary && Array.isArray(liveSummary.workspaces)) {
+        const firstWsUri = liveSummary.workspaces
+          .map(w => w?.workspaceFolderAbsoluteUri || w?.uri || (typeof w === 'string' ? w : ''))
+          .find(Boolean)
+        if (firstWsUri) {
+          effectiveNativeWorkspace = inferWorkspaceFromPath(firstWsUri)
+        } else if (liveSummary.workspaces.length === 0) {
+          effectiveNativeWorkspace = { cwd: '', project: '无项目', noWorkspace: true }
+        }
+      }
+      const wsCacheKey = `${effectiveNativeWorkspace?.project || ''}:${effectiveNativeWorkspace?.noWorkspace ? 1 : 0}`
+      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${wsCacheKey}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}`
       const cached = sessionParseCache.get(item.convId)
       if (cached && cached.cacheKey === cacheKey && cached.session) {
         if (cached.session.isSubagent) {
@@ -675,7 +749,7 @@ export async function loadAntigravityIdeSessions({
         mtimeMs: item.mtimeMs,
         customTitles,
         nativeTitle: effectiveNativeTitle,
-        nativeWorkspace: nativeMeta?.workspace || null,
+        nativeWorkspace: effectiveNativeWorkspace,
         settledApprovals,
         maxMessages,
         now,

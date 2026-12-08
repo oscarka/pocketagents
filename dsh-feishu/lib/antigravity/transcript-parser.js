@@ -293,11 +293,11 @@ export function parseAntigravityTranscript(jsonlText, {
         hasWorkflowFinishPrompt = true
       }
       const { userText, inferredWs, boundWs: stepBoundWs } = parseAntigravityUserInput(step.content)
-      if (stepBoundWs && !boundWs) {
+      if (stepBoundWs && (!boundWs || boundWs.noWorkspace)) {
         boundWs = stepBoundWs
         cwd = stepBoundWs.cwd
         project = stepBoundWs.project
-      } else if (inferredWs && !boundWs) {
+      } else if (inferredWs && !boundWs && (!cwd || project === 'Antigravity IDE')) {
         cwd = inferredWs.cwd
         project = inferredWs.project
       }
@@ -1113,7 +1113,7 @@ export function parseAntigravityTranscript(jsonlText, {
     sessionRev,
     stateMeta,
     project,
-    cwd: cwd || process.cwd(),
+    cwd: boundWs?.noWorkspace ? '' : (cwd || process.cwd()),
     lastActivity,
     updatedAt: lastActivity,
     lastUserInputAt,

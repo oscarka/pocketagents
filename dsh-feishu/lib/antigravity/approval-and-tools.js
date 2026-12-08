@@ -204,7 +204,10 @@ export function parseAntigravityUserInput(content) {
     userText = userText.replace(/@\[([^\]]+)\]/g, (_, p) => `@${basename(p)}`)
   }
 
-  // Check Active Workspaces / Command Working Directory / Active Document in metadata
+  // Check Active Workspaces / Command Working Directory in metadata.
+  // Deliberately ignore `Active Document:` because it reflects whichever unrelated editor tab
+  // the user currently happens to have focused in the IDE and causes no-workspace ("无项目")
+  // sessions to randomly jump folder labels on every turn.
   let boundWs = null
   const boundMatch = raw.match(/Command Working Directory:\s*([^\r\n]+)/i)
     || raw.match(/Active Workspaces:\s*\n-\s*([^\r\n]+)/i)
@@ -213,12 +216,6 @@ export function parseAntigravityUserInput(content) {
     if (candidate) {
       boundWs = candidate
       inferredWs = candidate
-    }
-  } else {
-    const docMatch = raw.match(/Active Document:\s*([^\r\n(]+)/i)
-    if (docMatch) {
-      const candidate = inferWorkspaceFromPath(docMatch[1].trim())
-      if (candidate) inferredWs = candidate
     }
   }
 
