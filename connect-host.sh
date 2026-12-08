@@ -334,8 +334,15 @@ if [ -z "$DSH_CLI" ]; then
 fi
 
 if [ -n "$DSH_CLI" ] && [ "$NO_SERVICE" != "1" ]; then
-  echo "🔌 正在向 DeepSeek Harness 注册 dsh-feishu 插件..."
+  echo "🔌 正在向 DeepSeek Harness 注册并启用桌面审批桥接插件..."
   "$DSH_CLI" plugin --profile desktop add "$SCRIPT_DIR/dsh-feishu" >/dev/null 2>&1 || true
+fi
+if [ -f "$SCRIPT_DIR/scripts/register-dsh-desktop-bridge.mjs" ] && [ -n "$NODE_BIN" ] && [ "$NO_SERVICE" != "1" ]; then
+  if [ "$USE_ELECTRON_NODE" = "1" ]; then
+    ELECTRON_RUN_AS_NODE=1 "$NODE_BIN" "$SCRIPT_DIR/scripts/register-dsh-desktop-bridge.mjs" --dsh-home "$DSH_DIR" --plugin-dir "$SCRIPT_DIR/dsh-feishu" || true
+  else
+    "$NODE_BIN" "$SCRIPT_DIR/scripts/register-dsh-desktop-bridge.mjs" --dsh-home "$DSH_DIR" --plugin-dir "$SCRIPT_DIR/dsh-feishu" || true
+  fi
 fi
 
 PID_FILE="$DSH_DIR/hub-daemon.pid"

@@ -55,6 +55,7 @@ export async function acquireDaemonLock({
   lockPath = dshHome ? join(dshHome, 'daemon.lock') : '',
   hostId = '',
   replace = false,
+  inProcessHost = false,
   bootId = `boot-${randomBytes(6).toString('hex')}`,
   startedAt = Date.now(),
   pid = process.pid,
@@ -73,6 +74,7 @@ export async function acquireDaemonLock({
     startedAt,
     hostId,
     script,
+    ...(inProcessHost ? { inProcessHost: true } : {}),
   }
 
   const makeRelease = () => {
@@ -123,10 +125,11 @@ export async function acquireDaemonLock({
     }
 
     // Case 2: Another live daemon is holding the lock and `--replace` was not requested
-    if (!replace) {
+    // (or the lock belongs to an in-process Desktop host, which must NEVER be killed by an external daemon)
+    if (!replace || existing?.inProcessHost === true) {
       return {
         acquired: false,
-        reason: 'ALREADY_RUNNING',
+        reason: existing?.inProcessHost === true ? 'IN_PROCESS_HOST_ACTIVE' : 'ALREADY_RUNNING',
         lockPath,
         existing,
         release: () => false,

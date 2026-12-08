@@ -1294,13 +1294,14 @@ export async function writePendingDshInteractionResponse(dshHome, respEntry) {
 
 export async function consumePendingDshInteractionResponse(
   dshHome,
-  { code = '', callId = '', agentId = '' } = {},
+  { code = '', callId = '', agentId = '', toolName = '' } = {},
 ) {
   if (!dshHome) return null
   try {
     const file = join(resolve(dshHome), 'pending-interaction-responses.json')
     const existing = await readPendingDshInteractionResponses(dshHome)
     const cleanCode = String(code || '').trim().toUpperCase()
+    const cleanTool = String(toolName || '').trim().toLowerCase()
     let matched = null
     const remaining = []
     for (const item of existing) {
@@ -1308,9 +1309,13 @@ export async function consumePendingDshInteractionResponse(
       const callMatch =
         Boolean(callId && item.callId && item.callId === callId) &&
         (!agentId || !item.agentId || item.agentId === agentId)
+      const toolFallbackMatch =
+        Boolean(agentId && item.agentId === agentId) &&
+        Boolean(cleanTool && item.toolName && String(item.toolName).trim().toLowerCase() === cleanTool) &&
+        !Array.isArray(item.answers)
       const agentFallbackMatch =
         !cleanCode && !callId && Boolean(agentId && item.agentId === agentId)
-      if (!matched && (codeMatch || callMatch || agentFallbackMatch)) {
+      if (!matched && (codeMatch || callMatch || toolFallbackMatch || agentFallbackMatch)) {
         matched = item
       } else {
         remaining.push(item)
@@ -1324,6 +1329,122 @@ export async function consumePendingDshInteractionResponse(
     return matched
   } catch {
     return null
+  }
+}
+
+export async function readPendingDshInteractionAcks(dshHome) {
+  if (!dshHome) return []
+  try {
+    const file = join(resolve(dshHome), 'pending-interaction-acks.json')
+    const raw = JSON.parse(await readFile(file, 'utf8'))
+    const now = Date.now()
+    const list = Array.isArray(raw?.items) ? raw.items : []
+    return list.filter(item => item && now - (item.at || 0) <= 60_000)
+  } catch {
+    return []
+  }
+}
+
+export async function writePendingDshInteractionAck(dshHome, ackEntry) {
+  if (!dshHome || !ackEntry) return
+  try {
+    const file = join(resolve(dshHome), 'pending-interaction-acks.json')
+    const existing = await readPendingDshInteractionAcks(dshHome)
+    const cleanCode = String(ackEntry.code || '').trim().toUpperCase()
+    const cleanBridgeCode = String(ackEntry.bridgeCode || '').trim().toUpperCase()
+    const filtered = existing.filter(
+      item =>
+        !(cleanCode && String(item.code || '').toUpperCase() === cleanCode) &&
+        !(ackEntry.callId && item.callId === ackEntry.callId && item.agentId === ackEntry.agentId),
+    )
+    filtered.push({
+      ...ackEntry,
+      code: cleanCode,
+      ...(cleanBridgeCode ? { bridgeCode: cleanBridgeCode } : {}),
+      at: Date.now(),
+    })
+    await mkdir(resolve(dshHome), { recursive: true })
+    await writeFile(file, JSON.stringify({ updatedAt: Date.now(), items: filtered.slice(-40) }, null, 2), {
+      mode: 0o600,
+    })
+  } catch { }
+}
+
+export async function findPendingDshInteractionAck(
+  dshHome,
+  { code = '', callId = '', agentId = '', since = 0 } = {},
+) {
+  if (!dshHome) return null
+  const items = await readPendingDshInteractionAcks(dshHome)
+  const cleanCode = String(code || '').trim().toUpperCase()
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]
+    if (!item || (since > 0 && (item.at || 0) < since)) continue
+    const codeMatch =
+      cleanCode &&
+      (String(item.code || '').toUpperCase() === cleanCode ||
+        String(item.bridgeCode || '').toUpperCase() === cleanCode)
+    const callMatch =
+      Boolean(callId && item.callId && item.callId === callId) &&
+      (!agentId || !item.agentId || item.agentId === agentId)
+    if (codeMatch || callMatch) return item
+  }
+  return null
+}
+
+export async function writeDesktopBridgeHeartbeat(
+  dshHome,
+  { pid = process.pid, mode = 'desktop-bridge', startedAt = Date.now(), version = '' } = {},
+) {
+  if (!dshHome) return
+  try {
+    const file = join(resolve(dshHome), 'desktop-bridge-heartbeat.json')
+    await mkdir(resolve(dshHome), { recursive: true })
+    await writeFile(
+      file,
+      JSON.stringify({ pid, mode, startedAt, updatedAt: Date.now(), version }, null, 2),
+      { mode: 0o600 },
+    )
+  } catch { }
+}
+
+export async function clearDesktopBridgeHeartbeat(dshHome, pid = process.pid) {
+  if (!dshHome) return
+  try {
+    const file = join(resolve(dshHome), 'desktop-bridge-heartbeat.json')
+    const raw = JSON.parse(await readFile(file, 'utf8'))
+    if (!raw || Number(raw.pid) === Number(pid)) {
+      await rm(file, { force: true })
+    }
+  } catch { }
+}
+
+export async function readDesktopBridgeStatus(dshHome, { now = Date.now(), maxAgeMs = 15_000 } = {}) {
+  if (!dshHome) return { active: false, pid: 0, mode: '', updatedAt: 0, ageMs: Infinity }
+  try {
+    const file = join(resolve(dshHome), 'desktop-bridge-heartbeat.json')
+    const raw = JSON.parse(await readFile(file, 'utf8'))
+    const pid = Number(raw?.pid || 0)
+    const updatedAt = Number(raw?.updatedAt || 0)
+    const ageMs = updatedAt > 0 ? Math.max(0, now - updatedAt) : Infinity
+    let pidAlive = false
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0)
+        pidAlive = true
+      } catch (err) {
+        pidAlive = Boolean(err && err.code === 'EPERM')
+      }
+    }
+    return {
+      active: pidAlive && ageMs <= maxAgeMs,
+      pid,
+      mode: String(raw?.mode || ''),
+      updatedAt,
+      ageMs,
+    }
+  } catch {
+    return { active: false, pid: 0, mode: '', updatedAt: 0, ageMs: Infinity }
   }
 }
 

@@ -6,8 +6,11 @@ import { acquireDaemonLock } from './lib/daemon-lock.js'
 import { HubAgent } from './lib/hub-agent.js'
 import { safeError } from './lib/redact.js'
 import {
+  clearDesktopBridgeHeartbeat,
   consumePendingDshInteractionResponse,
   readPendingDshInteractionResponses,
+  writeDesktopBridgeHeartbeat,
+  writePendingDshInteractionAck,
 } from './lib/workspace-ops.js'
 
 export const name = 'dsh-remotecontrol'
@@ -184,6 +187,9 @@ export function apply(ctx, rawConfig) {
   }
 
   let liveWsReconcileTimer = null
+  let desktopBridgeHeartbeatTimer = null
+  let activeHeartbeatDshHome = ''
+  const bridgeStartedAt = Date.now()
   ctx.effect(() => {
     void (async () => {
       try {
@@ -209,20 +215,48 @@ export function apply(ctx, rawConfig) {
                 agentId: resp.agentId,
               })
               if (consumed && consumed.allow !== false) {
-                await agentsFacade.answerUserQuestion(
+                const ansRes = await agentsFacade.answerUserQuestion(
                   consumed.agentId,
                   consumed.callId,
                   consumed.answers,
                   consumed.questions || [],
                 )
+                if (ansRes?.ok) {
+                  await writePendingDshInteractionAck(config.dshHome, {
+                    code: consumed.code || '',
+                    callId: consumed.callId || '',
+                    agentId: consumed.agentId || '',
+                    decision: 'answered',
+                    appliedBy: 'dsh-desktop-bridge',
+                  })
+                }
               }
             }
           })()
         }, 1200)
         liveWsReconcileTimer.unref?.()
-        const settings = await loadSettings(config, process.env, {
-          allowZeroConfig: config.autoLocalHub !== false,
-        })
+        let settings
+        try {
+          settings = await loadSettings(config, process.env, {
+            allowZeroConfig: true,
+          })
+        } catch (settingsErr) {
+          logger?.warn?.(`dsh-feishu: loadSettings warning (${safeError(settingsErr)}), continuing in lightweight desktop bridge mode`)
+          settings = {
+            appId: '',
+            appSecret: '',
+            allowedOpenIds: [],
+            allowGroup: false,
+            tenantKey: '',
+            hostId: config.hostId,
+            hostName: config.hostName,
+            hubUrl: '',
+            hubToken: '',
+            autoLocalHub: false,
+            localWebPort: 0,
+            dshHome: config.dshHome,
+          }
+        }
         const initialControlChat = await readControlChat(config.controlChatFile)
         const initialRemoteState = await readRemoteState(config.remoteStateFile)
         const effectiveConfig = {
@@ -245,6 +279,66 @@ export function apply(ctx, rawConfig) {
           workbuddyAcpEndpoint: settings.workbuddyAcpEndpoint || rawConfig?.workbuddyAcpEndpoint,
           enabledHarnesses: settings.enabledHarnesses,
         }
+
+        // Check if an external standalone `daemon.mjs` is already active before starting HubAgent/LocalHub.
+        // Never kill a healthy standalone daemon; instead run as an ultra-lightweight in-process Desktop
+        // approval/question bridge so Desktop UI & Phone stay synchronized without lock fights.
+        let lightweightBridgeOnly = rawConfig?.desktopBridgeOnly === true
+        if (!lightweightBridgeOnly && (effectiveConfig.hubUrl || effectiveConfig.autoLocalHub !== false)) {
+          try {
+            daemonLock = await acquireDaemonLock({
+              dshHome: effectiveConfig.dshHome,
+              hostId: effectiveConfig.hostId,
+              replace: false,
+              inProcessHost: true,
+            })
+            if (!daemonLock.acquired) {
+              lightweightBridgeOnly = true
+              logger?.info?.(
+                `dsh-feishu: external daemon (PID ${daemonLock.existing?.pid || 'unknown'}) is already active; running in lightweight Desktop approval/question bridge mode`,
+              )
+            }
+          } catch {}
+        }
+
+        const startBridgeHeartbeat = async mode => {
+          activeHeartbeatDshHome = effectiveConfig.dshHome || config.dshHome || ''
+          if (!activeHeartbeatDshHome) return
+          const beat = () =>
+            writeDesktopBridgeHeartbeat(activeHeartbeatDshHome, {
+              pid: process.pid,
+              mode,
+              startedAt: bridgeStartedAt,
+            })
+          await beat()
+          desktopBridgeHeartbeatTimer = setInterval(() => void beat(), 4000)
+          desktopBridgeHeartbeatTimer.unref?.()
+        }
+
+        if (lightweightBridgeOnly) {
+          bridge = new FeishuBridge({
+            config: effectiveConfig,
+            agents: agentsFacade,
+            transport: null,
+            audit,
+            logger,
+            initialControlChat,
+            initialRemoteState,
+            desktopBridgeMode: true,
+          })
+          await startBridgeHeartbeat('desktop-bridge')
+          if (typeof rawConfig?.onReady === 'function') {
+            rawConfig.onReady({
+              effectiveConfig,
+              localHub: null,
+              hubAgent: null,
+              bridge,
+              mode: 'desktop-bridge',
+            })
+          }
+          return
+        }
+
         if (!effectiveConfig.hubUrl && !settings.appId && effectiveConfig.autoLocalHub !== false) {
           const { startEmbeddedLocalHub } = await import('./lib/local-hub.js')
           const candidateHub = await startEmbeddedLocalHub({
@@ -289,6 +383,7 @@ export function apply(ctx, rawConfig) {
           logger,
           initialControlChat,
           initialRemoteState,
+          desktopBridgeMode: true,
         })
         if (transport) {
           await transport.start()
@@ -296,13 +391,6 @@ export function apply(ctx, rawConfig) {
         }
 
         if (effectiveConfig.hubUrl) {
-          try {
-            daemonLock = await acquireDaemonLock({
-              dshHome: effectiveConfig.dshHome,
-              hostId: effectiveConfig.hostId,
-              replace: true,
-            })
-          } catch {}
           hubAgent = new HubAgent({
             config: effectiveConfig,
             bridge,
@@ -314,6 +402,7 @@ export function apply(ctx, rawConfig) {
           })
           hubAgent.start()
         }
+        await startBridgeHeartbeat('in-process-full')
 
         await audit.write('startup', {
           appId: settings.appId,
@@ -347,6 +436,13 @@ export function apply(ctx, rawConfig) {
       if (liveWsReconcileTimer) {
         clearInterval(liveWsReconcileTimer)
         liveWsReconcileTimer = null
+      }
+      if (desktopBridgeHeartbeatTimer) {
+        clearInterval(desktopBridgeHeartbeatTimer)
+        desktopBridgeHeartbeatTimer = null
+      }
+      if (activeHeartbeatDshHome) {
+        void clearDesktopBridgeHeartbeat(activeHeartbeatDshHome, process.pid)
       }
       try {
         daemonLock?.release?.()

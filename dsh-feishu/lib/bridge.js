@@ -22,18 +22,30 @@ import {
   removePendingDshInteraction,
   renameAgentSession,
   upsertPendingDshInteraction,
+  writePendingDshInteractionAck,
 } from './workspace-ops.js'
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const CODE_LENGTH = 6
 
 export class FeishuBridge {
-  constructor({ config, agents, transport, audit, logger, initialControlChat = '', initialRemoteState = null, now = () => Date.now() }) {
+  constructor({
+    config,
+    agents,
+    transport,
+    audit,
+    logger,
+    initialControlChat = '',
+    initialRemoteState = null,
+    desktopBridgeMode = false,
+    now = () => Date.now(),
+  }) {
     this.config = config
     this.agents = agents
     this.transport = transport
     this.audit = audit
     this.logger = logger
+    this.desktopBridgeMode = Boolean(desktopBridgeMode)
     this.now = now
     this.bindings = new Map()
     this.agentBindings = new Map()
@@ -1772,7 +1784,7 @@ export class FeishuBridge {
   onApproval(request, next) {
     if (this.disposed) return next()
     const chatId = this.controlChatId
-    const webHubEnabled = Boolean(this.hubAgent || this.config?.hubUrl)
+    const webHubEnabled = Boolean(this.hubAgent || this.config?.hubUrl || this.desktopBridgeMode)
     if (!webHubEnabled) {
       if (!chatId) return next()
       if (!this.isRemoteActive()) {
@@ -1817,6 +1829,7 @@ export class FeishuBridge {
         code,
         kind: 'approval',
         harness: 'dsh',
+        bridgeLive: true,
         agentId: entry.agentId,
         title: entry.title,
         project: entry.project,
@@ -1834,12 +1847,21 @@ export class FeishuBridge {
           code,
           callId: entry.callId,
           agentId: entry.agentId,
+          toolName: entry.toolName,
         })
         if (resp && !entry.settled) {
           const decision = resp.allow === false || resp.decision === 'rejected' ? 'rejected' : 'allowed-once'
           this.settle(entry, decision, 'web-ipc')
+          await writePendingDshInteractionAck(this.config.dshHome, {
+            code: resp.code || entry.code,
+            bridgeCode: entry.code,
+            callId: entry.callId,
+            agentId: entry.agentId,
+            decision,
+            appliedBy: 'dsh-desktop-bridge',
+          })
         }
-      }, 250)
+      }, 150)
       entry.ipcPollTimer.unref?.()
     }
     if (request.signal) {
@@ -1850,7 +1872,7 @@ export class FeishuBridge {
       }
       request.signal.addEventListener('abort', entry.abort, { once: true })
     }
-    if (chatId && this.isRemoteActive()) {
+    if (chatId && this.isRemoteActive() && this.transport) {
       const reason = reasonText(request.displayReason || request.reason) || '未提供原因'
       const text = [
         `需要审批：${this.taskTitle(request.agent)}`,
@@ -1865,7 +1887,7 @@ export class FeishuBridge {
         if (!ok && !webHubEnabled) this.settle(entry, 'unavailable', 'send_failed')
       })
     }
-    if (typeof next === 'function' && (!chatId || !this.isRemoteActive())) {
+    if (typeof next === 'function' && (this.desktopBridgeMode || !chatId || !this.transport || !this.isRemoteActive())) {
       try {
         const nextRes = next()
         if (nextRes && typeof nextRes.then === 'function') {
@@ -1953,6 +1975,7 @@ export class FeishuBridge {
         code,
         kind: 'question',
         harness: 'dsh',
+        bridgeLive: true,
         agentId: entry.agentId,
         title: entry.title,
         project: entry.project,
@@ -1973,7 +1996,8 @@ export class FeishuBridge {
           agentId: entry.agentId,
         })
         if (resp && !entry.settled) {
-          if (resp.allow === false || resp.decision === 'rejected') {
+          const decision = resp.allow === false || resp.decision === 'rejected' ? 'rejected' : 'answered'
+          if (decision === 'rejected') {
             this.settle(entry, { answers: [] }, 'web-ipc')
           } else {
             const answers = buildNormalizedQuestionAnswers(
@@ -1983,8 +2007,16 @@ export class FeishuBridge {
             )
             this.settle(entry, { answers }, 'web-ipc')
           }
+          await writePendingDshInteractionAck(this.config.dshHome, {
+            code: resp.code || entry.code,
+            bridgeCode: entry.code,
+            callId: entry.callId,
+            agentId: entry.agentId,
+            decision,
+            appliedBy: 'dsh-desktop-bridge',
+          })
         }
-      }, 250)
+      }, 150)
       entry.ipcPollTimer.unref?.()
     }
 

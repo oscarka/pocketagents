@@ -55,7 +55,8 @@ import {
   getDoubaoChatsDir,
   getDoubaoDataRoot,
 } from './harnesses/doubao-adapter.js'
-import { discoverDshModels, DshHeadlessRunner } from './harnesses/dsh-headless-adapter.js'
+import { discoverDshModels } from './harnesses/dsh-headless-adapter.js'
+import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
 import { discoverWorkBuddyModels, WorkBuddyAdapter } from './harnesses/workbuddy-adapter.js'
 import { redactText, safeError } from './redact.js'
 
@@ -270,8 +271,10 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
 import {
   clearCustomSessionTitle,
   collectHostSystemTelemetry,
+  consumePendingDshInteractionResponse,
   extractLocalFilePathsFromText,
   extractSessionTranscript,
+  findPendingDshInteractionAck,
   formatUserQuestionReplyText,
   getBuiltinAgentTempRoots,
   invalidateDshSessionParseCache,
@@ -284,6 +287,7 @@ import {
   persistCommandAttachments,
   prepareWorkspaceFileStream,
   prepareWorkspaceHlsRequest,
+  readDesktopBridgeStatus,
   readDshWorkspaceStorage,
   readHostPinnedSessionsMap,
   readPendingDshInteractions,
@@ -466,8 +470,22 @@ export class HubAgent {
     this.followUpTimer = null
     this.inflightTick = null
     this.recentDshTurnErrors = new Map()
-    this.dshHeadlessRunner = new DshHeadlessRunner({
+    this.dshApprovalAckTimeoutMs = 1600
+    this.dshHeadlessRunner = new DshAcpRunner({
       dshHome: this.config?.dshHome,
+      logger: this.logger,
+      onApprovalRequested: () => {
+        if (!this.disposed) void this.tick()
+      },
+      onUpdate: () => {
+        if (!this.disposed && !this.followUpTimer) {
+          this.followUpTimer = setTimeout(() => {
+            this.followUpTimer = null
+            if (!this.disposed) void this.refreshDshStats(true).then(() => this.tick())
+          }, 500)
+          this.followUpTimer.unref?.()
+        }
+      },
       onTurnSettled: (sessionId, code, stderrBuf) => {
         invalidateDshSessionParseCache()
         if (sessionId) {
@@ -490,6 +508,7 @@ export class HubAgent {
         void this.refreshDshStats(true).then(() => this.tick())
       },
     })
+    this.dshAcpRunner = this.dshHeadlessRunner
   }
 
   getFleetSummary() {
@@ -635,6 +654,9 @@ export class HubAgent {
     }
     if (this.agyAcpClient) {
       this.agyAcpClient.shutdown()
+    }
+    if (this.dshAcpRunner?.shutdown) {
+      this.dshAcpRunner.shutdown()
     }
     shutdownEphemeralRevertHub()
     stopAllHlsEncoders()
@@ -1656,6 +1678,8 @@ export class HubAgent {
       const existingDshCallIds = new Set(
         bridgeState.approvals.map(a => `${a?.agentId || ''}:${a?.callId || ''}`).filter(k => !k.endsWith(':')),
       )
+      const liveDshApprovalByCallKey = new Map()
+      const liveDshApprovalByAgentId = new Map()
       for (const liveApp of bridgeState.approvals) {
         if (liveApp?.code) {
           const matchedLiveTask = (bridgeState.tasks || []).find(t => t.id === liveApp.agentId) || null
@@ -1663,13 +1687,83 @@ export class HubAgent {
             session: matchedLiveTask,
             approval: liveApp,
           })
+          if (liveApp.agentId && liveApp.callId) {
+            liveDshApprovalByCallKey.set(`${liveApp.agentId}:${liveApp.callId}`, liveApp)
+          }
+          if (liveApp.agentId) {
+            liveDshApprovalByAgentId.set(liveApp.agentId, liveApp)
+          }
         }
       }
+
+      // Priority 1: Live DSH ACP native `session/request_permission` approvals
+      const acpDshApprovals = this.dshAcpRunner?.getPendingApprovals?.() || []
+      for (const acpApp of acpDshApprovals) {
+        if (!acpApp?.code) continue
+        const upperCode = String(acpApp.code).toUpperCase()
+        if (this.settledDshApprovals.has(upperCode)) continue
+        const callKey = `${acpApp.agentId || ''}:${acpApp.callId || ''}`
+        const matchedTask =
+          (bridgeState.tasks || []).find(t => t.id === acpApp.agentId) ||
+          (this.cachedDiskSessions || []).find(t => t.id === acpApp.agentId) ||
+          null
+        this.recentDshApprovals.set(upperCode, {
+          session: matchedTask,
+          approval: acpApp,
+        })
+        if (!existingDshCodes.has(upperCode) && (!acpApp.callId || !existingDshCallIds.has(callKey))) {
+          bridgeState.approvals.push(acpApp)
+          existingDshCodes.add(upperCode)
+          if (acpApp.callId) existingDshCallIds.add(callKey)
+        }
+        if (acpApp.agentId && acpApp.callId) liveDshApprovalByCallKey.set(callKey, acpApp)
+        if (acpApp.agentId) liveDshApprovalByAgentId.set(acpApp.agentId, acpApp)
+      }
+
+      // Priority 2: Live DSH Desktop in-process bridge IPC interactions (before disk fallback scan)
+      if (this.config?.dshHome) {
+        bridgeState.dshDesktopBridge = await readDesktopBridgeStatus(this.config.dshHome, { now: capturedAt })
+        const ipcItems = await readPendingDshInteractions(this.config.dshHome)
+        for (const ipcApp of ipcItems) {
+          if (!ipcApp?.code) continue
+          const upperCode = String(ipcApp.code).toUpperCase()
+          if (this.settledDshApprovals.has(upperCode)) continue
+          const callKey = `${ipcApp.agentId || ''}:${ipcApp.callId || ''}`
+          const matchedTask =
+            (bridgeState.tasks || []).find(t => t.id === ipcApp.agentId) ||
+            (this.cachedDiskSessions || []).find(t => t.id === ipcApp.agentId) ||
+            null
+          this.recentDshApprovals.set(upperCode, {
+            session: matchedTask,
+            approval: ipcApp,
+          })
+          if (!existingDshCodes.has(upperCode) && (!ipcApp.callId || !existingDshCallIds.has(callKey))) {
+            bridgeState.approvals.push(ipcApp)
+            existingDshCodes.add(upperCode)
+            if (ipcApp.callId) existingDshCallIds.add(callKey)
+          }
+          if (ipcApp.agentId && ipcApp.callId) liveDshApprovalByCallKey.set(callKey, ipcApp)
+          if (ipcApp.agentId && !liveDshApprovalByAgentId.has(ipcApp.agentId)) {
+            liveDshApprovalByAgentId.set(ipcApp.agentId, ipcApp)
+          }
+        }
+      }
+
+      // Priority 3: Disk-scanned DSH sessions (prefer live ACP / Desktop Bridge approval over disk fallback)
       if (Array.isArray(this.cachedDiskSessions) && this.cachedDiskSessions.length > 0) {
         for (const ds of this.cachedDiskSessions) {
           decorateTaskMetadata(ds, { isLiveDsh: false, now: capturedAt })
-          const diskApp = ds.pendingApproval
-          if (diskApp?.code) {
+          const liveAppForSession =
+            (ds.pendingApproval?.callId && liveDshApprovalByCallKey.get(`${ds.id}:${ds.pendingApproval.callId}`)) ||
+            liveDshApprovalByAgentId.get(ds.id) ||
+            null
+          if (liveAppForSession) {
+            ds.pendingApproval = liveAppForSession
+            ds.status = 'approval'
+            ds.turnState = 'approval'
+            ds.statusLabel = liveAppForSession.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
+          } else if (ds.pendingApproval?.code) {
+            const diskApp = ds.pendingApproval
             const upperCode = String(diskApp.code).toUpperCase()
             if (this.settledDshApprovals.has(upperCode)) {
               ds.pendingApproval = null
@@ -1711,29 +1805,13 @@ export class HubAgent {
           if (ds.cwd) wsSet.add(ds.cwd)
         }
       }
-      if (this.config?.dshHome) {
-        const ipcItems = await readPendingDshInteractions(this.config.dshHome)
-        for (const ipcApp of ipcItems) {
-          if (!ipcApp?.code) continue
-          const upperCode = String(ipcApp.code).toUpperCase()
-          if (this.settledDshApprovals.has(upperCode)) continue
-          const callKey = `${ipcApp.agentId || ''}:${ipcApp.callId || ''}`
-          const matchedTask = (bridgeState.tasks || []).find(t => t.id === ipcApp.agentId) || null
-          this.recentDshApprovals.set(upperCode, {
-            session: matchedTask,
-            approval: ipcApp,
-          })
-          if (!existingDshCodes.has(upperCode) && (!ipcApp.callId || !existingDshCallIds.has(callKey))) {
-            bridgeState.approvals.push(ipcApp)
-            existingDshCodes.add(upperCode)
-            if (ipcApp.callId) existingDshCallIds.add(callKey)
-          }
-          if (matchedTask && !matchedTask.pendingApproval) {
-            matchedTask.pendingApproval = ipcApp
-            matchedTask.status = 'approval'
-            matchedTask.turnState = 'approval'
-            matchedTask.statusLabel = ipcApp.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
-          }
+      for (const [agentId, liveApp] of liveDshApprovalByAgentId.entries()) {
+        const matchedTask = (bridgeState.tasks || []).find(t => t.id === agentId)
+        if (matchedTask && !matchedTask.pendingApproval) {
+          matchedTask.pendingApproval = liveApp
+          matchedTask.status = 'approval'
+          matchedTask.turnState = 'approval'
+          matchedTask.statusLabel = liveApp.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
         }
       }
       if (Array.isArray(this.cachedAgySessions) && this.cachedAgySessions.length > 0) {
@@ -2673,15 +2751,13 @@ export class HubAgent {
               matchedDshSession = ds
               if (ds.pendingApproval) {
                 matchedDshApproval = ds.pendingApproval
-                ds.pendingApproval = null
-                ds.status = effectiveType === 'approve' ? 'running' : 'idle'
-                ds.statusLabel = effectiveType === 'approve' ? '🟢 运行中' : '已完成'
               }
             }
           }
           const targetDshAgentId =
             cmd.agentId || matchedDshApproval?.agentId || matchedDshSession?.id || ''
           const targetCallId = cmd.callId || matchedDshApproval?.callId || ''
+          const targetToolName = cmd.toolName || matchedDshApproval?.toolName || ''
           const targetQuestions =
             Array.isArray(cmd.questions) && cmd.questions.length > 0
               ? cmd.questions
@@ -2696,15 +2772,82 @@ export class HubAgent {
               : []
             : undefined
 
-          if (code) {
-            this.settledDshApprovals.add(code)
+          const markDshInteractionSettled = async (extraCodes = []) => {
+            const codesToSettle = new Set(
+              [code, matchedDshApproval?.code, ...extraCodes]
+                .map(c => String(c || '').trim().toUpperCase())
+                .filter(Boolean),
+            )
+            for (const c of codesToSettle) {
+              this.settledDshApprovals.add(c)
+            }
+            for (const ds of this.cachedDiskSessions || []) {
+              const dsAppCode = String(ds.pendingApproval?.code || '').trim().toUpperCase()
+              const sameCall =
+                Boolean(targetCallId && ds.pendingApproval?.callId === targetCallId) &&
+                (!targetDshAgentId || ds.id === targetDshAgentId)
+              if (
+                (dsAppCode && codesToSettle.has(dsAppCode)) ||
+                sameCall ||
+                (targetDshAgentId && ds.id === targetDshAgentId && ds.pendingApproval)
+              ) {
+                if (dsAppCode) this.settledDshApprovals.add(dsAppCode)
+                ds.pendingApproval = null
+                ds.status = effectiveType === 'approve' ? 'running' : 'idle'
+                ds.turnState = effectiveType === 'approve' ? 'running' : 'idle'
+                ds.statusLabel = effectiveType === 'approve' ? '🟢 运行中' : '已完成'
+              }
+            }
+            if (this.config?.dshHome) {
+              await removePendingDshInteraction(this.config.dshHome, {
+                code,
+                callId: targetCallId,
+                agentId: targetDshAgentId,
+              })
+            }
           }
 
+          // Channel 1: Live DSH ACP native `session/request_permission` (official ACP v1 JSON-RPC)
+          if (
+            !isQuestionInteraction &&
+            this.dshAcpRunner?.hasPendingApproval?.(code, targetDshAgentId, targetCallId)
+          ) {
+            const acpRes = this.dshAcpRunner.resolveApproval({
+              code,
+              allow: effectiveType === 'approve',
+              agentId: targetDshAgentId,
+              callId: targetCallId,
+            })
+            if (acpRes?.ok) {
+              await markDshInteractionSettled([acpRes.code])
+              return acpRes
+            }
+            return acpRes
+          }
+
+          // Channel 2: Same-process FeishuBridge (when running inside DSH Desktop host directly)
+          const bridgeRes = await this.bridge.executeHubCommand({
+            ...cmd,
+            type: effectiveType,
+            agentId: targetDshAgentId,
+            callId: targetCallId,
+            questions: targetQuestions,
+            ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
+          })
+          if (bridgeRes?.ok) {
+            await markDshInteractionSettled([bridgeRes.code])
+            return bridgeRes
+          }
+
+          // Channel 3: Lightweight DSH Desktop Cordis bridge over ~/.dsh IPC with explicit ack verification
+          let desktopBridgeAck = null
           if (this.config?.dshHome) {
+            const writeStartedAt = Date.now()
             await writePendingDshInteractionResponse(this.config.dshHome, {
               code,
               callId: targetCallId,
               agentId: targetDshAgentId,
+              toolName: targetToolName,
               allow: effectiveType === 'approve',
               decision:
                 effectiveType === 'approve'
@@ -2716,27 +2859,50 @@ export class HubAgent {
               ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
               ...(targetQuestions.length > 0 ? { questions: targetQuestions } : {}),
             })
-            await removePendingDshInteraction(this.config.dshHome, {
-              code,
-              callId: targetCallId,
-              agentId: targetDshAgentId,
-            })
+            const waitBudgetMs = Math.max(
+              200,
+              Number(isQuestionInteraction ? Math.min(this.dshApprovalAckTimeoutMs || 1600, 900) : this.dshApprovalAckTimeoutMs || 1600),
+            )
+            const deadline = Date.now() + waitBudgetMs
+            while (Date.now() < deadline) {
+              desktopBridgeAck = await findPendingDshInteractionAck(this.config.dshHome, {
+                code,
+                callId: targetCallId,
+                agentId: targetDshAgentId,
+                since: writeStartedAt - 500,
+              })
+              if (desktopBridgeAck) break
+              await new Promise(r => setTimeout(r, 80))
+            }
           }
 
-          const bridgeRes = await this.bridge.executeHubCommand({
-            ...cmd,
-            type: effectiveType,
-            agentId: targetDshAgentId,
-            callId: targetCallId,
-            questions: targetQuestions,
-            ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
-          })
-          if (bridgeRes?.ok) {
-            return bridgeRes
+          if (desktopBridgeAck) {
+            await markDshInteractionSettled([desktopBridgeAck.code, desktopBridgeAck.bridgeCode])
+            if (isQuestionInteraction) {
+              return {
+                ok: true,
+                code,
+                decision: effectiveType === 'approve' ? 'answered' : 'rejected',
+                answers: normalizedAnswers || [],
+                engine: 'dsh-desktop-bridge',
+                message: effectiveType === 'approve' ? '✅ 电脑端 DSH 已收到选择并继续执行' : '已跳过该选择弹窗',
+              }
+            }
+            return {
+              ok: true,
+              code,
+              decision: effectiveType === 'approve' ? 'allowed-once' : 'rejected',
+              engine: 'dsh-desktop-bridge',
+              message:
+                effectiveType === 'approve'
+                  ? '✅ 电脑端 DSH 已收到并放行本次操作'
+                  : '已拒绝该工具调用',
+            }
           }
 
           if (isQuestionInteraction) {
             if (effectiveType !== 'approve') {
+              await markDshInteractionSettled()
               return {
                 ok: true,
                 code,
@@ -2753,31 +2919,7 @@ export class HubAgent {
               answers: normalizedAnswers || [],
             }
             const replyPreview = formatUserQuestionReplyText(JSON.stringify(questionReplyPayload))
-            if (targetDshAgentId && replyPreview) {
-              const nowTs = Date.now()
-              const list = this.pendingUserPrompts.get(targetDshAgentId) || []
-              list.push({ text: replyPreview, time: nowTs })
-              this.pendingUserPrompts.set(targetDshAgentId, list)
-              if (matchedDshSession && Array.isArray(matchedDshSession.transcript)) {
-                matchedDshSession.transcript = [
-                  ...matchedDshSession.transcript,
-                  {
-                    index: matchedDshSession.transcript.length,
-                    role: 'user',
-                    text: replyPreview,
-                    thinking: '',
-                    tools: [],
-                    toolCalls: [],
-                    time: nowTs,
-                  },
-                ]
-                matchedDshSession.lastActivity = nowTs
-                matchedDshSession.updatedAt = nowTs
-              }
-            }
             if (targetDshAgentId && this.dshHeadlessRunner) {
-              // Give any active DSH Desktop process 350ms to consume the IPC response first
-              await new Promise(r => setTimeout(r, 350))
               const hlRes = await this.dshHeadlessRunner.runTurn({
                 sessionId: targetDshAgentId,
                 text: replyPreview,
@@ -2785,6 +2927,29 @@ export class HubAgent {
                 questionReply: questionReplyPayload,
               })
               if (hlRes?.ok || hlRes?.busy) {
+                await markDshInteractionSettled()
+                if (replyPreview) {
+                  const nowTs = Date.now()
+                  const list = this.pendingUserPrompts.get(targetDshAgentId) || []
+                  list.push({ text: replyPreview, time: nowTs })
+                  this.pendingUserPrompts.set(targetDshAgentId, list)
+                  if (matchedDshSession && Array.isArray(matchedDshSession.transcript)) {
+                    matchedDshSession.transcript = [
+                      ...matchedDshSession.transcript,
+                      {
+                        index: matchedDshSession.transcript.length,
+                        role: 'user',
+                        text: replyPreview,
+                        thinking: '',
+                        tools: [],
+                        toolCalls: [],
+                        time: nowTs,
+                      },
+                    ]
+                    matchedDshSession.lastActivity = nowTs
+                    matchedDshSession.updatedAt = nowTs
+                  }
+                }
                 return {
                   ok: true,
                   code,
@@ -2793,25 +2958,36 @@ export class HubAgent {
                   message: hlRes?.ok ? '✅ 已提交选择并继续执行' : '✅ 已同步选择到电脑端 DSH',
                 }
               }
+              return hlRes
             }
             return {
-              ok: true,
+              ok: false,
               code,
-              decision: 'answered',
-              answers: normalizedAnswers || [],
-              message: '✅ 已同步选择到电脑端 DSH',
+              error: '⚠️ 未检测到电脑端 DSH 选择桥接，也无法唤醒会话提交回答，请在电脑端完成选择',
             }
           }
 
-          if (code.startsWith('DSHA-') || matchedDshApproval) {
-            return {
-              ok: true,
+          // No ack from Desktop Bridge and not handled by ACP/in-process bridge:
+          // Clean up unconsumed IPC response and NEVER fake success or clear `pendingApproval`!
+          if (this.config?.dshHome) {
+            await consumePendingDshInteractionResponse(this.config.dshHome, {
               code,
-              decision: effectiveType === 'approve' ? 'allowed-once' : 'rejected',
-              message:
-                effectiveType === 'approve'
-                  ? '✅ 已同步批准指令到电脑端 DSH'
-                  : '已拒绝该工具调用',
+              callId: targetCallId,
+              agentId: targetDshAgentId,
+              toolName: targetToolName,
+            })
+          }
+          if (code.startsWith('DSHA-') || code.startsWith('DSHACP-') || matchedDshApproval) {
+            const bridgeStatus = this.config?.dshHome
+              ? await readDesktopBridgeStatus(this.config.dshHome)
+              : { active: false }
+            return {
+              ok: false,
+              code,
+              bridgeMissing: !bridgeStatus.active,
+              error: !bridgeStatus.active
+                ? '⚠️ 批准未送达电脑端：当前未检测到 DeepSeek Harness 桌面审批桥接。请先在电脑桌面端点击「允许一次」；如需永久支持手机审批桌面端弹窗，请在电脑终端运行一次 node scripts/register-dsh-desktop-bridge.mjs 并重启 DeepSeek Harness。'
+                : '⚠️ 电脑端 DSH 未确认收到该审批（可能已在电脑端处理或已超时），待审批卡片已保留，请检查电脑桌面端状态。',
             }
           }
 
