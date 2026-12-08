@@ -514,12 +514,41 @@ export const commandsAndSharesMethods = {
     }
     if (res.type === 'load_full_transcript' && res.ok && res.agentId && Array.isArray(res.transcript)) {
       const liveTask = (host?.bridgeState?.tasks || []).find(t => t?.id === res.agentId)
-      this.fullTranscriptCache.set(`${hostId}:${res.agentId}`, {
+      const cacheKey = `${hostId}:${res.agentId}`
+      this.fullTranscriptCache.delete(cacheKey)
+      this.fullTranscriptCache.set(cacheKey, {
         at: now,
         sessionRev: liveTask?.sessionRev || '',
         totalCount: Number(res.totalCount) || res.transcript.length,
         transcript: res.transcript,
       })
+      while (this.fullTranscriptCache.size > 80) {
+        const oldestKey = this.fullTranscriptCache.keys().next().value
+        if (!oldestKey) break
+        this.fullTranscriptCache.delete(oldestKey)
+      }
+      // Also heal truncated liveTask.transcript directly so SSE deltas & persisted snapshots carry the full reply immediately
+      if (liveTask && res.transcript.length > 0) {
+        const liveTr = Array.isArray(liveTask.transcript) ? liveTask.transcript : []
+        const getLastAsstLen = tr => {
+          for (let i = tr.length - 1; i >= 0; i -= 1) {
+            if (tr[i]?.role === 'assistant' && typeof tr[i]?.text === 'string') return tr[i].text.length
+          }
+          return 0
+        }
+        const getTotalLen = tr => tr.reduce((s, m) => s + (typeof m?.text === 'string' ? m.text.length : 0), 0)
+        const slice14 = res.transcript.slice(-14)
+        if (
+          slice14.length > liveTr.length ||
+          getLastAsstLen(slice14) > getLastAsstLen(liveTr) ||
+          getTotalLen(slice14) > getTotalLen(liveTr)
+        ) {
+          liveTask.transcript = slice14
+          liveTask.totalTranscriptCount = Math.max(Number(res.totalCount) || 0, Number(liveTask.messageCount) || 0, res.transcript.length)
+          liveTask.wireTruncated = false
+          liveTask.historyTextTruncated = false
+        }
+      }
     }
     if (res.type === 'approve' || res.type === 'deny' || res.type === 'approval' || res.code) {
       const code = String(res.code || '').trim().toUpperCase()

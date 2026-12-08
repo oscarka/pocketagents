@@ -3288,8 +3288,9 @@ export class HubAgent {
             const agySessions = await loadAntigravityIdeSessions({
               brainDirs: this.config.antigravityBrainDirs || undefined,
               dshHome: this.config.dshHome,
-              maxSessions: 40,
-              maxMessages: 120,
+              maxSessions: 1,
+              maxMessages: Math.max(14, Math.min(300, Number(cmd.maxMessages) || 120)),
+              targetConversationId: targetId,
               settledApprovals: this.settledAgyApprovals,
               execImpl: this.execImpl,
               fetchImpl: this.fetch,

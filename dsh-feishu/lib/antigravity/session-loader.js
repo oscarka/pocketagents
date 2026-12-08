@@ -372,6 +372,7 @@ export async function loadAntigravityIdeSessions({
   dshHome = '',
   maxSessions = 20,
   maxMessages = 25,
+  targetConversationId = '',
   settledApprovals = new Set(),
   excludeConversationIds = new Set(),
   now = Date.now(),
@@ -381,6 +382,9 @@ export async function loadAntigravityIdeSessions({
   fastScanImpl = fastScanBrainDirs,
   homeDir = homedir(),
 } = {}) {
+  const cleanTargetConvId = String(targetConversationId || '')
+    .trim()
+    .replace(/^agy-ide:/i, '')
   let customTitles = {}
   if (dshHome) {
     try {
@@ -392,60 +396,69 @@ export async function loadAntigravityIdeSessions({
 
   const candidateById = new Map()
 
-  // Fast path: try Rust native sub-ms scanner first (returns up to 500 recent dirs)
-  const rustScan = typeof fastScanImpl === 'function' ? await fastScanImpl(brainDirs) : null
-  if (rustScan && Array.isArray(rustScan.items) && rustScan.items.length > 0) {
-    for (const item of rustScan.items) {
-      if (!item.convId || candidateById.has(item.convId) || excludeConversationIds.has(item.convId)) continue
-      candidateById.set(item.convId, {
-        convId: item.convId,
-        path: item.path,
-        mtimeMs: Number(item.mtimeMs) || 0,
-        size: Number(item.size) || 0,
-      })
+  if (cleanTargetConvId) {
+    if (!excludeConversationIds.has(cleanTargetConvId)) {
+      const targetCand = await statConversationTranscriptInBrainDirs(brainDirs, cleanTargetConvId)
+      if (targetCand) {
+        candidateById.set(targetCand.convId, targetCand)
+      }
     }
   } else {
-    for (const brainDir of brainDirs) {
-      if (!brainDir) continue
-      let entries = []
-      try {
-        entries = await readdir(brainDir, { withFileTypes: true })
-      } catch {
-        continue
-      }
-
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue
-        const convId = entry.name
-        if (convId.startsWith('.') || convId === 'tempmediaStorage') continue
-        if (candidateById.has(convId) || excludeConversationIds.has(convId)) continue
-
-        const logsDir = join(brainDir, convId, '.system_generated', 'logs')
-        const compactPath = join(logsDir, 'transcript.jsonl')
-        const fullPath = join(logsDir, 'transcript_full.jsonl')
-
-        let chosenPath = ''
-        let fileStat = null
-        for (const candidate of [compactPath, fullPath]) {
-          try {
-            const st = await stat(candidate)
-            if (st.isFile() && st.size > 20) {
-              chosenPath = candidate
-              fileStat = st
-              break
-            }
-          } catch {
-            // try next
-          }
-        }
-        if (!chosenPath || !fileStat) continue
-
-        candidateById.set(convId, {
-          convId,
-          path: chosenPath,
-          mtimeMs: Math.round(fileStat.mtimeMs),
-          size: fileStat.size,
+    // Fast path: try Rust native sub-ms scanner first (returns up to 500 recent dirs)
+    const rustScan = typeof fastScanImpl === 'function' ? await fastScanImpl(brainDirs) : null
+    if (rustScan && Array.isArray(rustScan.items) && rustScan.items.length > 0) {
+      for (const item of rustScan.items) {
+        if (!item.convId || candidateById.has(item.convId) || excludeConversationIds.has(item.convId)) continue
+        candidateById.set(item.convId, {
+          convId: item.convId,
+          path: item.path,
+          mtimeMs: Number(item.mtimeMs) || 0,
+          size: Number(item.size) || 0,
         })
+      }
+    } else {
+      for (const brainDir of brainDirs) {
+        if (!brainDir) continue
+        let entries = []
+        try {
+          entries = await readdir(brainDir, { withFileTypes: true })
+        } catch {
+          continue
+        }
+
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue
+          const convId = entry.name
+          if (convId.startsWith('.') || convId === 'tempmediaStorage') continue
+          if (candidateById.has(convId) || excludeConversationIds.has(convId)) continue
+
+          const logsDir = join(brainDir, convId, '.system_generated', 'logs')
+          const compactPath = join(logsDir, 'transcript.jsonl')
+          const fullPath = join(logsDir, 'transcript_full.jsonl')
+
+          let chosenPath = ''
+          let fileStat = null
+          for (const candidate of [compactPath, fullPath]) {
+            try {
+              const st = await stat(candidate)
+              if (st.isFile() && st.size > 20) {
+                chosenPath = candidate
+                fileStat = st
+                break
+              }
+            } catch {
+              // try next
+            }
+          }
+          if (!chosenPath || !fileStat) continue
+
+          candidateById.set(convId, {
+            convId,
+            path: chosenPath,
+            mtimeMs: Math.round(fileStat.mtimeMs),
+            size: fileStat.size,
+          })
+        }
       }
     }
   }
@@ -457,7 +470,7 @@ export async function loadAntigravityIdeSessions({
 
   const [liveSummariesMap, annFlags] = await Promise.all([
     loadLiveTrajectorySummaries({ minFreshAt: latestCandidateMtimeMs, execImpl, fetchImpl, readFileImpl, homeDir }),
-    collectAnnotationFlags(brainDirs),
+    cleanTargetConvId ? Promise.resolve({ pinnedIds: new Set(), archivedIds: new Set() }) : collectAnnotationFlags(brainDirs),
   ])
   const annPinnedIds = annFlags?.pinnedIds || new Set()
   const annArchivedIds = annFlags?.archivedIds || new Set()
@@ -520,6 +533,7 @@ export async function loadAntigravityIdeSessions({
 
   // Directly rescue any pinned session, active subagent parent, or non-subagent live main conversation
   // that was missed by the fast-scan window (e.g. buried under hundreds of subagent folders on disk).
+  if (!cleanTargetConvId) {
   const directRescueIds = new Set()
   const considerRescueId = cid => {
     if (!cid || candidateById.has(cid) || excludeConversationIds.has(cid)) return
@@ -547,6 +561,7 @@ export async function loadAntigravityIdeSessions({
       }
     }
   }
+  }
 
   // Filter out known live subagents, archived sessions, and cached offline subagents BEFORE
   // reading metadata or applying any candidate budget so subagents NEVER steal main-session slots.
@@ -556,7 +571,7 @@ export async function loadAntigravityIdeSessions({
     if (excludeConversationIds.has(cand.convId)) continue
     const liveSummary = liveSummariesMap instanceof Map ? liveSummariesMap.get(cand.convId) : null
     if (isLiveSummarySubagent(cand.convId, liveSummary)) continue
-    if (isConversationArchived(cand.convId, liveSummary, annArchivedIds)) continue
+    if (!cleanTargetConvId && isConversationArchived(cand.convId, liveSummary, annArchivedIds)) continue
     const subSig = `${cand.convId}:${cand.mtimeMs}:${cand.size || 0}`
     if (!liveSummary && subagentDetectCache.get(subSig) === true) continue
 

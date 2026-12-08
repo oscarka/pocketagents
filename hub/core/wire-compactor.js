@@ -6,11 +6,131 @@ import {
 } from '../shared/session-policy.js'
 import { ACTIVE_HEARTBEAT_WINDOW_MS, INLINE_TEXT_PREVIEW_MAX_CHARS } from './constants.js'
 
+function overlayCachedTranscriptIfRicher(cached, liveTr, task = {}) {
+  const safeLive = Array.isArray(liveTr) ? liveTr : []
+  const cachedTr = Array.isArray(cached?.transcript) ? cached.transcript : []
+  if (cachedTr.length === 0) return { transcript: safeLive, enriched: false }
+
+  const getLastAsst = tr => {
+    for (let i = tr.length - 1; i >= 0; i -= 1) {
+      if (tr[i]?.role === 'assistant' && typeof tr[i]?.text === 'string') return tr[i]
+    }
+    return null
+  }
+  const getTotalLen = tr => tr.reduce((sum, m) => sum + (typeof m?.text === 'string' ? m.text.length : 0), 0)
+  const sharesPrefix = (longer, shorter) => {
+    const a = String(longer || '')
+    const b = String(shorter || '')
+    if (!a || !b) return false
+    if (a === b) return true
+    const probe = Math.min(b.length, 80)
+    return probe >= 20 && a.startsWith(b.slice(0, probe))
+  }
+  const msgSig = m => `${m?.role || ''}:${String(m?.text || '').slice(0, 80)}`
+  const preferRicherMsg = (richMsg, liveMsg) => {
+    if (!richMsg || !liveMsg || richMsg.role !== liveMsg.role) return liveMsg
+    const richTxt = String(richMsg.text || '')
+    const liveTxt = String(liveMsg.text || '')
+    if (richTxt.length > liveTxt.length && liveTxt.length >= 60 && richTxt.startsWith(liveTxt.slice(0, Math.min(liveTxt.length, 120)))) {
+      return {
+        ...liveMsg,
+        text: richTxt,
+        ...(richMsg.thinking && (!liveMsg.thinking || String(richMsg.thinking).length > String(liveMsg.thinking).length)
+          ? { thinking: richMsg.thinking }
+          : {}),
+        ...(Array.isArray(richMsg.tools) && (!Array.isArray(liveMsg.tools) || richMsg.tools.length > liveMsg.tools.length)
+          ? { tools: richMsg.tools }
+          : {}),
+      }
+    }
+    return liveMsg
+  }
+
+  const sameOrTruncMsg = (richMsg, liveMsg) => {
+    if (!richMsg || !liveMsg || richMsg.role !== liveMsg.role) return false
+    const a = String(richMsg.text || '')
+    const b = String(liveMsg.text || '')
+    if (a === b) return true
+    return sharesPrefix(a, b) || sharesPrefix(b, a)
+  }
+
+  const cachedAsstLen = getLastAsst(cachedTr)?.text?.length || 0
+  const liveAsstLen = getLastAsst(safeLive)?.text?.length || 0
+  const cachedTotalLen = getTotalLen(cachedTr)
+  const liveTotalLen = getTotalLen(safeLive)
+  const cachedIsRicher =
+    cachedTr.length > safeLive.length ||
+    (cachedTr.length === safeLive.length && (cachedAsstLen > liveAsstLen || cachedTotalLen > liveTotalLen))
+  if (!cachedIsRicher) return { transcript: safeLive, enriched: false }
+
+  if (safeLive.length === 0) {
+    return { transcript: [...cachedTr], enriched: true }
+  }
+
+  const cLast = cachedTr[cachedTr.length - 1]
+  const lLast = safeLive[safeLive.length - 1]
+  const sameRev = Boolean(cached?.sessionRev && task?.sessionRev && cached.sessionRev === task.sessionRev)
+  const revChanged = Boolean(cached?.sessionRev && task?.sessionRev && cached.sessionRev !== task.sessionRev)
+  const tailCompatible = Boolean(
+    sameOrTruncMsg(cLast, lLast) ||
+    (() => {
+      const ca = getLastAsst(cachedTr)
+      const la = getLastAsst(safeLive)
+      return ca && la && sharesPrefix(ca.text, la.text) && cLast?.role === lLast?.role
+    })(),
+  )
+
+  if (
+    tailCompatible &&
+    cachedAsstLen >= liveAsstLen &&
+    cachedTotalLen >= liveTotalLen &&
+    (sameRev || !revChanged)
+  ) {
+    return { transcript: [...cachedTr], enriched: true }
+  }
+
+  // Overlap merge so newer user/assistant turns appended after cache stay intact while truncated older turns get healed.
+  // Require contiguous alignment (when safeLive has >=2 messages, second message must also match) and never drop trailing cached messages.
+  let matchIdx = -1
+  for (let i = cachedTr.length - 1; i >= 0; i -= 1) {
+    if (!sameOrTruncMsg(cachedTr[i], safeLive[0])) continue
+    if (safeLive.length > 1) {
+      if (i + 1 < cachedTr.length && sameOrTruncMsg(cachedTr[i + 1], safeLive[1])) {
+        matchIdx = i
+        break
+      }
+      continue
+    }
+    matchIdx = i
+    break
+  }
+  if (matchIdx >= 0 && matchIdx + safeLive.length >= cachedTr.length) {
+    const mergedTail = safeLive.map((lm, offset) => preferRicherMsg(cachedTr[matchIdx + offset], lm))
+    return { transcript: [...cachedTr.slice(0, matchIdx), ...mergedTail], enriched: true }
+  }
+
+  const lastCachedSig = msgSig(cLast)
+  const anchorInLive = lastCachedSig ? safeLive.findIndex(m => m && msgSig(m) === lastCachedSig) : -1
+  if (anchorInLive >= 0 && anchorInLive < safeLive.length - 1) {
+    const mergedAnchor = preferRicherMsg(cLast, safeLive[anchorInLive])
+    return {
+      transcript: [...cachedTr.slice(0, -1), mergedAnchor, ...safeLive.slice(anchorInLive + 1)],
+      enriched: true,
+    }
+  }
+
+  if (tailCompatible && !revChanged) {
+    return { transcript: [...cachedTr], enriched: true }
+  }
+
+  return { transcript: safeLive, enriched: false }
+}
+
 export const wireCompactorMethods = {
   compactBridgeStateForWire(
     bridgeState,
     now = this.now(),
-    { lite = false, activeSessionId = '', isPrimaryHost = true } = {},
+    { lite = false, activeSessionId = '', isPrimaryHost = true, hostId = '' } = {},
   ) {
     if (!bridgeState || typeof bridgeState !== 'object') {
       return { tasks: [], approvals: [], workspaces: [] }
@@ -44,20 +164,42 @@ export const wireCompactorMethods = {
         const taskRecentTs = getTaskRecentTimestamp(nextTask)
         const isRecentHour = taskRecentTs >= recentActiveCutoffMs
         const isMinimalSingleHostFallback = rawTasksArr.length <= 2 && taskIdx === 0
+        const cachedFullEntry =
+          hostId && nextTask?.id && this.fullTranscriptCache?.size > 0
+            ? this.fullTranscriptCache.get(`${hostId}:${nextTask.id}`)
+            : null
+        const isRecentlyHydrated = Boolean(
+          !lite && cachedFullEntry && now - (Number(cachedFullEntry.at) || 0) <= 10 * 60 * 1000,
+        )
         const isHotSession =
           isRunningOrApproval ||
           isActiveSelected ||
-          (!lite && (isPinnedHot || topRecentTaskIds.has(nextTask?.id) || isRecentHour || isMinimalSingleHostFallback))
+          (!lite && (
+            isPinnedHot ||
+            isRecentlyHydrated ||
+            topRecentTaskIds.has(nextTask?.id) ||
+            isRecentHour ||
+            isMinimalSingleHostFallback
+          ))
         const isRichLiveHot = isRunningOrApproval || isActiveSelected
         const isStaleIdlePinned =
-          !isRichLiveHot && isPinnedHot && taskRecentTs < recentDayCutoffMs && !isMinimalSingleHostFallback
+          !isRichLiveHot && !isRecentlyHydrated && isPinnedHot && taskRecentTs < recentDayCutoffMs && !isMinimalSingleHostFallback
         const maxMsgs = lite
           ? (isRichLiveHot ? 6 : 2)
           : isHotSession
             ? (isStaleIdlePinned ? 4 : 14)
             : 3
-        const rawTr = Array.isArray(nextTask?.transcript) ? nextTask.transcript : []
-        const totalTranscriptCount = Math.max(Number(nextTask?.messageCount) || 0, rawTr.length)
+        const liveRawTr = Array.isArray(nextTask?.transcript) ? nextTask.transcript : []
+        const cachedFull = ((!lite && isHotSession) || isActiveSelected) ? cachedFullEntry : null
+        const overlaid = cachedFull
+          ? overlayCachedTranscriptIfRicher(cachedFull, liveRawTr, nextTask)
+          : { transcript: liveRawTr, enriched: false }
+        const rawTr = overlaid.transcript
+        const totalTranscriptCount = Math.max(
+          Number(nextTask?.messageCount) || 0,
+          overlaid.enriched ? (Number(cachedFull?.totalCount) || 0) : 0,
+          rawTr.length,
+        )
         let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
         // Keep at least one user-role message when present so client list filters never drop the session
         if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
@@ -362,18 +504,24 @@ export const wireCompactorMethods = {
     }
 
     const msgHeadSig = m => `${m?.role || ''}:${String(m?.text || '').slice(0, 80)}`
+    const sameOrTruncMsg = (richMsg, liveMsg) => {
+      if (!richMsg || !liveMsg || richMsg.role !== liveMsg.role) return false
+      const a = String(richMsg.text || '')
+      const b = String(liveMsg.text || '')
+      if (a === b) return true
+      return sharesTextPrefix(a, b) || sharesTextPrefix(b, a)
+    }
     const findOverlapIdx = (richTr, incomingTr) => {
       if (!Array.isArray(richTr) || !Array.isArray(incomingTr) || incomingTr.length === 0) return -1
-      const firstSig = msgHeadSig(incomingTr[0])
-      const secondSig = incomingTr.length > 1 ? msgHeadSig(incomingTr[1]) : null
-      let fallbackIdx = -1
       for (let i = richTr.length - 1; i >= 0; i -= 1) {
-        if (msgHeadSig(richTr[i]) !== firstSig) continue
-        if (secondSig === null) return i
-        if (i + 1 < richTr.length && msgHeadSig(richTr[i + 1]) === secondSig) return i
-        if (fallbackIdx < 0) fallbackIdx = i
+        if (!sameOrTruncMsg(richTr[i], incomingTr[0])) continue
+        if (incomingTr.length > 1) {
+          if (i + 1 < richTr.length && sameOrTruncMsg(richTr[i + 1], incomingTr[1])) return i
+          continue
+        }
+        return i
       }
-      return fallbackIdx
+      return -1
     }
 
     let bestTr = liveTr
@@ -387,28 +535,32 @@ export const wireCompactorMethods = {
     const cachedMatchesCurrentRev = Boolean(
       cached && cached.sessionRev && liveTask?.sessionRev && cached.sessionRev === liveTask.sessionRev,
     )
-    const cachedIsRicher = Boolean(
+    const cachedIsRicherOrEqual = Boolean(
       cached &&
       cachedLen > 0 &&
       (
         cachedLen > liveTr.length ||
-        (cachedLen === liveTr.length && (cachedLastAsstLen > liveLastAsstLen || cachedTotalTextLen > liveTotalTextLen))
+        (cachedLen === liveTr.length && (
+          cachedLastAsstLen > liveLastAsstLen ||
+          cachedTotalTextLen > liveTotalTextLen ||
+          (cachedMatchesCurrentRev && cachedLastAsstLen >= liveLastAsstLen && cachedTotalTextLen >= liveTotalTextLen)
+        ))
       ),
     )
-    if (cachedIsRicher) {
+    if (cachedIsRicherOrEqual) {
       const revChanged = Boolean(
         cached.sessionRev && liveTask?.sessionRev && cached.sessionRev !== liveTask.sessionRev,
       )
       const tailCompatible = cacheTailMatchesLive(cached.transcript, liveTr)
       if (
         liveTr.length === 0 ||
-        (cachedMatchesCurrentRev && tailCompatible && cachedLastAsstLen >= liveLastAsstLen && cachedTotalTextLen >= liveTotalTextLen)
+        ((cachedMatchesCurrentRev || !revChanged) && tailCompatible && cachedLastAsstLen >= liveLastAsstLen && cachedTotalTextLen >= liveTotalTextLen)
       ) {
         fromCache = true
         bestTr = [...cached.transcript]
       } else {
         const matchIdx = findOverlapIdx(cached.transcript, liveTr)
-        if (matchIdx >= 0) {
+        if (matchIdx >= 0 && matchIdx + liveTr.length >= cached.transcript.length) {
           fromCache = true
           const mergedTail = liveTr.map((lm, offset) => preferRicherMsg(cached.transcript[matchIdx + offset], lm))
           bestTr = [...cached.transcript.slice(0, matchIdx), ...mergedTail]
@@ -547,7 +699,7 @@ export const wireCompactorMethods = {
           now,
         ),
         now,
-        { lite, activeSessionId: cleanActiveSessionId, isPrimaryHost },
+        { lite, activeSessionId: cleanActiveSessionId, isPrimaryHost, hostId: host.hostId },
       )
       return {
         ...summary,

@@ -113,16 +113,17 @@ export function preferRicherMessage(richMsg, wireMsg) {
 
 export function findTranscriptOverlapIndex(richTr, incomingTr) {
   if (!Array.isArray(richTr) || !Array.isArray(incomingTr) || incomingTr.length === 0) return -1;
-  const firstSig = msgHeadSig(incomingTr[0]);
-  const secondSig = incomingTr.length > 1 ? msgHeadSig(incomingTr[1]) : null;
-  let fallbackIdx = -1;
   for (let i = richTr.length - 1; i >= 0; i -= 1) {
-    if (msgHeadSig(richTr[i]) !== firstSig) continue;
-    if (secondSig === null) return i;
-    if (i + 1 < richTr.length && msgHeadSig(richTr[i + 1]) === secondSig) return i;
-    if (fallbackIdx < 0) fallbackIdx = i;
+    if (!sameOrTruncatedMessage(richTr[i], incomingTr[0])) continue;
+    if (incomingTr.length > 1) {
+      if (i + 1 < richTr.length && sameOrTruncatedMessage(richTr[i + 1], incomingTr[1])) {
+        return i;
+      }
+      continue;
+    }
+    return i;
   }
-  return fallbackIdx;
+  return -1;
 }
 
 export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunning = false } = {}) {
@@ -135,14 +136,18 @@ export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunni
   const wireLastLen = getLastAssistantTextLen(safeWire);
   const richTotalLen = getTotalTranscriptTextLen(safeRich);
   const wireTotalLen = getTotalTranscriptTextLen(safeWire);
+  const lastMsgMatches = sameOrTruncatedMessage(
+    safeRich[safeRich.length - 1],
+    safeWire[safeWire.length - 1],
+  );
   const tailsCompatible = areTranscriptTailsCompatible(safeRich, safeWire);
 
-  // When revision matches, tails are compatible, and session is settled, keep the fuller hydrated/expanded snapshot
-  // directly so synthetic 2-message lite previews cannot drop intermediate messages between user & final reply.
+  // When the latest message itself matches (or is a longer full version of the truncated wire tail)
+  // and the session is settled, keep the fuller hydrated/expanded snapshot directly so synthetic
+  // 2-message lite previews (`[lastUser, truncatedLastAsst]`) cannot drop intermediate turns or revert text.
   if (
-    sameRev &&
     !isRunning &&
-    tailsCompatible &&
+    (lastMsgMatches || (sameRev && tailsCompatible)) &&
     safeRich.length >= safeWire.length &&
     richLastLen >= wireLastLen &&
     richTotalLen >= wireTotalLen
@@ -151,7 +156,7 @@ export function mergeRicherTranscript(richTr, wireTr, { sameRev = false, isRunni
   }
 
   const matchIdx = findTranscriptOverlapIndex(safeRich, safeWire);
-  if (matchIdx >= 0) {
+  if (matchIdx >= 0 && matchIdx + safeWire.length >= safeRich.length) {
     const mergedTail = safeWire.map((wm, offset) => preferRicherMessage(safeRich[matchIdx + offset], wm));
     return [...safeRich.slice(0, matchIdx), ...mergedTail];
   }

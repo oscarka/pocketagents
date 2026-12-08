@@ -180,6 +180,17 @@ export function createChatStageRenderer(deps = {}) {
     await copyAssistantReply(keys[0], btnEl);
   }
 
+  async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
+    try {
+      const res = await apiFetch(url, ctrl ? { signal: ctrl.signal } : {});
+      return await res.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function hydrateColdSessionTranscript(hostId, sessionId, sessionRev = '') {
     if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId)) return;
     const hostObj = (getHubState()?.hosts || []).find(h => h && h.hostId === hostId);
@@ -191,10 +202,11 @@ export function createChatStageRenderer(deps = {}) {
       (isLikelyTruncatedReplyText(existing.transcript) || hasTruncatedEarlierTurnText(existing.transcript))
     );
     const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
+    const hostCooldownMs = prevHostAttempt?.succeeded === false ? 12000 : 60000;
     const alreadyTriedHostRecently = Boolean(
       prevHostAttempt &&
       (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) &&
-      (now() - (prevHostAttempt.at || 0) < 60000)
+      (now() - (prevHostAttempt.at || 0) < hostCooldownMs)
     );
     const revChanged = Boolean(sessionRev && existing?.sessionRev && existing.sessionRev !== sessionRev);
     if (
@@ -210,18 +222,13 @@ export function createChatStageRenderer(deps = {}) {
       const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1`;
       let data = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, 18000) : null;
         try {
-          const res = await apiFetch(url, ctrl ? { signal: ctrl.signal } : {});
-          data = await res.json();
+          data = await fetchJsonWithTimeout(url, 6000);
           if (data?.ok) break;
         } catch {
           if (attempt === 0) {
-            await new Promise(r => setTimeout(r, 350));
+            await new Promise(r => setTimeout(r, 300));
           }
-        } finally {
-          if (timer) clearTimeout(timer);
         }
       }
       const effectiveRev = data?.sessionRev || sessionRev || '';
@@ -260,42 +267,86 @@ export function createChatStageRenderer(deps = {}) {
         !(
           prevHostAttempt &&
           (!effectiveRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === effectiveRev) &&
-          (now() - (prevHostAttempt.at || 0) < 60000)
+          (now() - (prevHostAttempt.at || 0) < hostCooldownMs)
         )
       );
       if (canFallbackToHost) {
-        hostHydratedSessionRevBySession.set(sessionId, { sessionRev: effectiveRev, at: now() });
+        hostHydratedSessionRevBySession.set(sessionId, { sessionRev: effectiveRev, at: now(), succeeded: false });
         if (getActiveSessionId() === sessionId) {
           lastRenderedChatKey = '';
           renderAll();
         }
+        let gotHostTranscript = false;
+        const baselineSess = findSessionGlobal(sessionId)?.session;
+        const baselineCount = Array.isArray(baselineSess?.transcript) ? baselineSess.transcript.length : 0;
+        const baselineLastLen = getLastAssistantTextLen(baselineSess?.transcript);
+        const baselineTotalLen = getTotalTranscriptTextLen(baselineSess?.transcript);
         try {
-          const cmdRes = await dispatchHostCommand(hostId, {
-            type: 'load_full_transcript',
-            agentId: sessionId,
-            maxMessages: 14,
-          });
+          const cmdRes = await Promise.race([
+            dispatchHostCommand(hostId, {
+              type: 'load_full_transcript',
+              agentId: sessionId,
+              maxMessages: 14,
+            }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('dispatch_timeout')), 8000)),
+          ]);
           const cmdId = cmdRes?.command?.id;
           if (cmdId) {
-            for (let i = 0; i < 12; i += 1) {
-              await new Promise(r => setTimeout(r, 350));
-              const pollRes = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
-              const pollData = await pollRes.json();
-              if (pollData?.ready) {
-                if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) {
+            for (let i = 0; i < 24; i += 1) {
+              await new Promise(r => setTimeout(r, 500));
+              // Short-circuit immediately if Cloud Hub SSE already delivered a strictly richer, complete transcript
+              const liveSess = findSessionGlobal(sessionId)?.session;
+              if (liveSess && Array.isArray(liveSess.transcript) && liveSess.transcript.length > 0) {
+                const liveLastLen = getLastAssistantTextLen(liveSess.transcript);
+                const liveTotalLen = getTotalTranscriptTextLen(liveSess.transcript);
+                const sseDeliveredRicher =
+                  liveSess.transcript.length > baselineCount ||
+                  liveLastLen > baselineLastLen ||
+                  liveTotalLen > baselineTotalLen;
+                if (
+                  sseDeliveredRicher &&
+                  !liveSess._wireTruncated &&
+                  !liveSess._historyTextTruncated &&
+                  !isLikelyTruncatedReplyText(liveSess.transcript) &&
+                  !hasTruncatedEarlierTurnText(liveSess.transcript)
+                ) {
                   hydratedWireTranscriptBySession.set(sessionId, {
-                    transcript: pollData.result.transcript,
-                    sessionRev: effectiveRev,
+                    transcript: liveSess.transcript,
+                    sessionRev: liveSess.sessionRev || effectiveRev,
                     fetchedAt: now(),
                     fromHost: true,
                     complete: true,
                   });
+                  gotHostTranscript = true;
+                  break;
                 }
-                break;
+              }
+              try {
+                const pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}`, 4000);
+                if (pollData?.ready) {
+                  if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) {
+                    hydratedWireTranscriptBySession.set(sessionId, {
+                      transcript: pollData.result.transcript,
+                      sessionRev: effectiveRev,
+                      fetchedAt: now(),
+                      fromHost: true,
+                      complete: true,
+                    });
+                    gotHostTranscript = true;
+                  }
+                  break;
+                }
+              } catch {
+                // ignore transient single poll hiccup and continue within 12s window
               }
             }
           }
         } catch { }
+        hostHydratedSessionRevBySession.set(sessionId, {
+          sessionRev: effectiveRev,
+          at: now(),
+          succeeded: gotHostTranscript,
+        });
       }
     } catch { } finally {
       hydratingWireSessionIds.delete(sessionId);
@@ -347,17 +398,24 @@ export function createChatStageRenderer(deps = {}) {
         showToast(`✅ 已加载完整历史（共 ${data.transcript.length} 条）`);
         return;
       }
-      const cmdRes = await dispatchHostCommand(hostId, {
-        type: 'load_full_transcript',
-        agentId: sessionId,
-        maxMessages: 300,
-      });
+      const cmdRes = await Promise.race([
+        dispatchHostCommand(hostId, {
+          type: 'load_full_transcript',
+          agentId: sessionId,
+          maxMessages: 300,
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('请求电脑超时')), 8000)),
+      ]);
       const cmdId = cmdRes?.command?.id;
       if (cmdId) {
-        for (let i = 0; i < 14; i++) {
-          await new Promise(r => setTimeout(r, 350));
-          const pollRes = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
-          const pollData = await pollRes.json();
+        for (let i = 0; i < 24; i++) {
+          await new Promise(r => setTimeout(r, 500));
+          let pollData = null;
+          try {
+            pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}`, 4000);
+          } catch {
+            continue;
+          }
           if (pollData?.ready && Array.isArray(pollData?.result?.transcript)) {
             expandedTranscriptBySession.set(sessionId, {
               transcript: pollData.result.transcript,
