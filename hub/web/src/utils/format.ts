@@ -47,8 +47,8 @@ export function safeExternalHref(url: unknown): string {
 export function cleanPreviewText(raw: unknown): string {
   return String(raw || '')
     .replace(/```[\s\S]*?```/g, '[代码片段] ')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/!\[([^\]]*)\]\((?:<[^>\n]*>|[^)]*)\)/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:<[^>\n]*>|[^)]*)\)/g, '$1')
     .replace(/#{1,6}\s+/g, '')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')

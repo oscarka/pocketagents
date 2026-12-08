@@ -1,8 +1,69 @@
 import { esc } from './format.ts';
 import { refreshMediaUrlAuth } from './filePreview.ts';
 
+function unescapeHtmlEntities(raw: string): string {
+  return String(raw || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function parseEscapedMarkdownDest(rawDest: string) {
+  let trimmed = String(rawDest || '').trim();
+  let angleBracketed = false;
+  const angleMatch =
+    /^&lt;([^\n]*?)&gt;(?:\s+(?:&quot;[^"\n]*?&quot;|&#39;[^'\n]*?&#39;))?$/.exec(trimmed) ||
+    /^<([^\n]*?)>(?:\s+(?:"[^"\n]*?"|'[^'\n]*?'))?$/.exec(trimmed);
+  if (angleMatch) {
+    trimmed = angleMatch[1].trim();
+    angleBracketed = true;
+  } else {
+    const bareTitleMatch =
+      /^(\S+)\s+(?:&quot;[^"\n]*?&quot;|&#39;[^'\n]*?&#39;|"[^"\n]*?"|'[^'\n]*?')$/.exec(trimmed);
+    if (bareTitleMatch) {
+      trimmed = bareTitleMatch[1].trim();
+    }
+  }
+  return {
+    dest: unescapeHtmlEntities(trimmed).trim(),
+    angleBracketed,
+  };
+}
+
+function isLocalFileMarkdownDest(rawDest: string, angleBracketed = false) {
+  const dest = String(rawDest || '').trim();
+  if (!dest || dest.startsWith('#') || dest.startsWith('//')) return false;
+  if (/^file:\/\//i.test(dest)) return true;
+  if (/^[A-Za-z]:[/\\]/.test(dest)) return true;
+  // Reject any URI scheme (http:, https:, mailto:, javascript:, data:, tel:, customization:, sidecar:, conversation:, etc.)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(dest)) return false;
+  // Reject glob wildcards like report/findings-*.md
+  if (/[*?]/.test(dest)) return false;
+  // Well-known Unix absolute/home local path roots (including extensionless files like Caddyfile / Makefile)
+  if (/^(?:\/Users\/|\/home\/|\/Volumes\/|\/tmp\/|\/opt\/|\/var\/|\/private\/|~\/)/.test(dest)) {
+    return true;
+  }
+  // Bare relative paths without <...> must not contain spaces (avoids matching Chinese prose like [注](见 a.md))
+  if (!angleBracketed && /\s/.test(dest)) return false;
+  const pathWithoutAnchor = dest.replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
+  if (!pathWithoutAnchor || pathWithoutAnchor.endsWith('/')) return false;
+  if (
+    !pathWithoutAnchor.includes('/') &&
+    !pathWithoutAnchor.includes('\\') &&
+    /\.(?:com|org|net|gov|edu|vip|cn|co|uk|de|jp|xyz|site|online|store|tech)$/i.test(pathWithoutAnchor)
+  ) {
+    return false;
+  }
+  return /\.[a-zA-Z0-9]{1,10}$/.test(pathWithoutAnchor);
+}
+
 function normalizeMarkdownLocalPath(raw: string): string {
-  let clean = String(raw || '').replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim();
+  let clean = parseEscapedMarkdownDest(raw).dest
+    .replace(/^file:\/\//i, '')
+    .replace(/#L\d+(?:-L?\d+)?$/i, '')
+    .trim();
   for (let i = 0; i < 2; i += 1) {
     if (!/%[0-9a-fA-F]{2}/.test(clean)) break;
     try {
@@ -90,72 +151,81 @@ export function renderInlineMarkdown(rawLine: string): string {
     return `\u0000PH${htmlBits.length - 1}\u0000`;
   };
 
-  // 1. Markdown 图片 / 视频：![alt](url 或 /Users/... 或 file:///...)
-  safe = safe.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_m, alt, rawSrc) => {
-    const cleanAlt = String(alt || '').trim();
-    const trimmedSrc = String(rawSrc || '').trim();
-    const cleanPath = normalizeMarkdownLocalPath(trimmedSrc);
-    const pathNoQuery = cleanPath.split('?')[0] || cleanPath;
-    const isVideoMedia = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(pathNoQuery) || /^data:video\//i.test(trimmedSrc);
-    if (/^(https?:\/\/|data:(?:image|video)\/)/i.test(trimmedSrc)) {
-      if (isVideoMedia) {
+  // 1. Markdown 图片 / 视频：![alt](url 或 /Users/... 或 </Users/...> 或 file:///...)
+  safe = safe.replace(
+    /!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(((?:&lt;[^&\n]*(?:&(?!gt;|lt;)[^&\n]*)*&gt;(?:\s+(?:&quot;[^"\n]*?&quot;|&#39;[^'\n]*?&#39;))?|(?:[^()\n]|\([^()\n]*\))+))\)/g,
+    (_m, alt, rawSrc) => {
+      const cleanAlt = String(alt || '').trim();
+      const trimmedSrc = parseEscapedMarkdownDest(String(rawSrc || '')).dest;
+      const escapedSrc = esc(trimmedSrc);
+      const cleanPath = normalizeMarkdownLocalPath(trimmedSrc);
+      const pathNoQuery = cleanPath.split('?')[0] || cleanPath;
+      const isVideoMedia = /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(pathNoQuery) || /^data:video\//i.test(trimmedSrc);
+      if (/^(https?:\/\/|data:(?:image|video)\/)/i.test(trimmedSrc)) {
+        if (isVideoMedia) {
+          return stash(
+            `<span class="md-inline-video-card"><video class="md-inline-video" src="${escapedSrc}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video>${cleanAlt ? `<span class="md-inline-img-cap">🎬 ${cleanAlt}</span>` : ''
+            }</span>`
+          );
+        }
         return stash(
-          `<span class="md-inline-video-card"><video class="md-inline-video" src="${trimmedSrc}" controls playsinline webkit-playsinline preload="metadata" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video>${cleanAlt ? `<span class="md-inline-img-cap">🎬 ${cleanAlt}</span>` : ''
+          `<span class="md-inline-img-card"><img class="md-inline-img" src="${escapedSrc}" alt="${cleanAlt}" loading="lazy" onclick="event.stopPropagation(); window.openImageLightboxFromEl && window.openImageLightboxFromEl(this)" />${cleanAlt ? `<span class="md-inline-img-cap">${cleanAlt}</span>` : ''
+          }</span>`
+        );
+      }
+      const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || cleanPath || (isVideoMedia ? 'video' : 'image');
+      const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, '%27');
+      if (isVideoMedia) {
+        const rawCachedVideoSrc =
+          typeof window !== 'undefined' && (window as any).__dshInlineVideoCache
+            ? (window as any).__dshInlineVideoCache[cleanPath]
+            : '';
+        if (rawCachedVideoSrc) {
+          const cachedVideoSrc = refreshMediaUrlAuth(String(rawCachedVideoSrc));
+          const cachedHlsSrc = cachedVideoSrc.includes('/fs/stream?')
+            ? cachedVideoSrc.replace('/fs/stream?', '/fs/hls/index.m3u8?')
+            : '';
+          return stash(
+            `<span class="md-inline-video-card"><video class="md-inline-video" src="${cachedVideoSrc}" data-hls-src="${cachedHlsSrc}" data-fallback-src="${cachedVideoSrc}" controls playsinline webkit-playsinline preload="none" onplay="window.mountSmartVideoElement && window.mountSmartVideoElement(this)" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${cleanAlt || esc(baseName)
+            } · 点此打开大屏预览</span></span>`
+          );
+        }
+        return stash(
+          `<span class="md-inline-video-card md-local-video-pending" data-local-video-path="${esc(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🎬 ${cleanAlt || esc(baseName)
+          } · 正在连接视频流…（点此打开播放器）</span></span>`
+        );
+      }
+      const rawCachedSrc =
+        typeof window !== 'undefined' && (window as any).__dshInlineImgCache
+          ? (window as any).__dshInlineImgCache[cleanPath]
+          : '';
+      if (rawCachedSrc) {
+        const cachedSrc = refreshMediaUrlAuth(String(rawCachedSrc));
+        return stash(
+          `<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc(baseName)}" onerror="window.retryInlineMediaImage && window.retryInlineMediaImage(this)" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ''
           }</span>`
         );
       }
       return stash(
-        `<span class="md-inline-img-card"><img class="md-inline-img" src="${trimmedSrc}" alt="${cleanAlt}" loading="lazy" onclick="event.stopPropagation(); window.openImageLightboxFromEl && window.openImageLightboxFromEl(this)" />${cleanAlt ? `<span class="md-inline-img-cap">${cleanAlt}</span>` : ''
-        }</span>`
+        `<span class="md-inline-img-card md-local-img-pending" data-local-img-path="${esc(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🖼️ ${cleanAlt || esc(baseName)
+        } · 正在从电脑加载图片…（点此直接查看）</span></span>`
       );
     }
-    const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || cleanPath || (isVideoMedia ? 'video' : 'image');
-    const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, '%27');
-    if (isVideoMedia) {
-      const rawCachedVideoSrc =
-        typeof window !== 'undefined' && (window as any).__dshInlineVideoCache
-          ? (window as any).__dshInlineVideoCache[cleanPath]
-          : '';
-      if (rawCachedVideoSrc) {
-        const cachedVideoSrc = refreshMediaUrlAuth(String(rawCachedVideoSrc));
-        const cachedHlsSrc = cachedVideoSrc.includes('/fs/stream?')
-          ? cachedVideoSrc.replace('/fs/stream?', '/fs/hls/index.m3u8?')
-          : '';
-        return stash(
-          `<span class="md-inline-video-card"><video class="md-inline-video" src="${cachedVideoSrc}" data-hls-src="${cachedHlsSrc}" data-fallback-src="${cachedVideoSrc}" controls playsinline webkit-playsinline preload="none" onplay="window.mountSmartVideoElement && window.mountSmartVideoElement(this)" onloadedmetadata="window.onSmartVideoLoadedMeta && window.onSmartVideoLoadedMeta(this)" onerror="window.onSmartVideoError && window.onSmartVideoError(this)"></video><span class="md-inline-img-cap" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">🎬 ${cleanAlt || esc(baseName)
-          } · 点此打开大屏预览</span></span>`
-        );
-      }
-      return stash(
-        `<span class="md-inline-video-card md-local-video-pending" data-local-video-path="${esc(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🎬 ${cleanAlt || esc(baseName)
-        } · 正在连接视频流…（点此打开播放器）</span></span>`
-      );
-    }
-    const rawCachedSrc =
-      typeof window !== 'undefined' && (window as any).__dshInlineImgCache
-        ? (window as any).__dshInlineImgCache[cleanPath]
-        : '';
-    if (rawCachedSrc) {
-      const cachedSrc = refreshMediaUrlAuth(String(rawCachedSrc));
-      return stash(
-        `<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc(baseName)}" onerror="window.retryInlineMediaImage && window.retryInlineMediaImage(this)" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ''
-        }</span>`
-      );
-    }
-    return stash(
-      `<span class="md-inline-img-card md-local-img-pending" data-local-img-path="${esc(cleanPath)}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><span class="md-local-img-loader">🖼️ ${cleanAlt || esc(baseName)
-      } · 正在从电脑加载图片…（点此直接查看）</span></span>`
-    );
-  });
+  );
 
-  // 2. 本地文件链接：[label](file:///... 或 /Users/... 或 /home/... 或 C:\... 或 相对路径文件) -> 渲染为可点击文件胶囊
+  // 2. 本地文件链接：[label](file:///... 或 /Users/... 或 </Users/...> 或 C:\... 或 相对路径文件) -> 渲染为可点击文件胶囊
   safe = safe.replace(
-    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:file:\/\/\/?|\/Users\/|\/home\/|[A-Za-z]:[/\\]|(?!https?:\/\/|mailto:|javascript:|customization:\/\/|sidecar:\/\/|conversation:\/\/)[a-zA-Z0-9_.\-/~]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)(?:[^()\n]|\([^()\n]*\))*)\)/g,
-    (_m, rawLabel, rawUrl) => {
+    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:&lt;[^&\n]*(?:&(?!gt;|lt;)[^&\n]*)*&gt;(?:\s+(?:&quot;[^"\n]*?&quot;|&#39;[^'\n]*?&#39;))?|(?:[^()\n]|\([^()\n]*\))+))\)/g,
+    (fullMatch, rawLabel, rawUrl) => {
+      const parsedDest = parseEscapedMarkdownDest(String(rawUrl || ''));
+      const unwrappedDest = parsedDest.dest;
+      if (!isLocalFileMarkdownDest(unwrappedDest, parsedDest.angleBracketed)) {
+        return fullMatch;
+      }
       let cleanLabel = String(rawLabel || '').replace(/^`+|`+$/g, '').trim();
-      const lineAnchorMatch = /#(L\d+(?:-L?\d+)?)$/i.exec(rawUrl);
+      const lineAnchorMatch = /#(L\d+(?:-L?\d+)?)$/i.exec(unwrappedDest);
       const lineSuffix = lineAnchorMatch ? ` (${lineAnchorMatch[1]})` : '';
-      const cleanPath = normalizeMarkdownLocalPath(String(rawUrl || ''));
+      const cleanPath = normalizeMarkdownLocalPath(unwrappedDest);
       const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || '';
       const stem = baseName.replace(/\.[a-z0-9]+$/i, '');
       // 消除旧版 "final_report: final_report.md" / "Walkthrough: walkthrough.md" 重复前缀
@@ -217,8 +287,13 @@ export function renderInlineMarkdown(rawLine: string): string {
     }
     return stash(`<code>${code}</code>`);
   });
-  safe = safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
-    stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
+  safe = safe.replace(
+    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(((?:&lt;https?:\/\/[^&\n]*(?:&(?!gt;|lt;)[^&\n]*)*&gt;(?:\s+(?:&quot;[^"\n]*?&quot;|&#39;[^'\n]*?&#39;))?|https?:\/\/[^\s)]+))\)/gi,
+    (fullMatch, label, rawUrl) => {
+      const cleanUrl = parseEscapedMarkdownDest(String(rawUrl || '')).dest;
+      if (!/^https?:\/\//i.test(cleanUrl)) return fullMatch;
+      return stash(`<a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    }
   );
   // 3b. Antigravity 插件/面板/会话专属链接与插件市场卡片（在行内代码 stash 之后匹配，确保反引号里的示例源码不被误渲染）
   safe = safe.replace(
@@ -226,10 +301,10 @@ export function renderInlineMarkdown(rawLine: string): string {
     (_m, rawCatalogId) => stash(renderPluginCardHtml(rawCatalogId, true))
   );
   safe = safe.replace(
-    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(customization:\/\/([^\s)]+)\)/gi,
+    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\((?:&lt;)?customization:\/\/([^&\s)]+(?:&(?!gt;|lt;)[^&\s)]*)*)(?:&gt;)?\)/gi,
     (_m, rawLabel, rawDir) => {
       const cleanLabel = String(rawLabel || '').replace(/^`+|`+$/g, '').trim() || rawDir;
-      const cleanDir = String(rawDir || '').replace(/^\/+|\/+$/g, '').trim();
+      const cleanDir = unescapeHtmlEntities(String(rawDir || '')).replace(/^\/+|\/+$/g, '').trim();
       const encDir = encodeURIComponent(cleanDir).replace(/'/g, '%27');
       const encLbl = encodeURIComponent(cleanLabel).replace(/'/g, '%27');
       return stash(
@@ -238,10 +313,10 @@ export function renderInlineMarkdown(rawLine: string): string {
     }
   );
   safe = safe.replace(
-    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(sidecar:\/\/([^\s)]+)\)/gi,
+    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\((?:&lt;)?sidecar:\/\/([^&\s)]+(?:&(?!gt;|lt;)[^&\s)]*)*)(?:&gt;)?\)/gi,
     (_m, rawLabel, rawSidecar) => {
       const cleanLabel = String(rawLabel || '').replace(/^`+|`+$/g, '').trim() || rawSidecar;
-      const cleanSidecar = String(rawSidecar || '').replace(/^\/+/, '').trim();
+      const cleanSidecar = unescapeHtmlEntities(String(rawSidecar || '')).replace(/^\/+/, '').trim();
       const encSc = encodeURIComponent(cleanSidecar).replace(/'/g, '%27');
       const encLbl = encodeURIComponent(cleanLabel).replace(/'/g, '%27');
       return stash(
@@ -250,10 +325,10 @@ export function renderInlineMarkdown(rawLine: string): string {
     }
   );
   safe = safe.replace(
-    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\(conversation:\/\/([^\s)]+)\)/gi,
+    /\[((?:[^\[\]]|\[[^\]]*\])+)\]\((?:&lt;)?conversation:\/\/([^&\s)]+(?:&(?!gt;|lt;)[^&\s)]*)*)(?:&gt;)?\)/gi,
     (_m, rawLabel, rawConvId) => {
       const cleanLabel = String(rawLabel || '').replace(/^`+|`+$/g, '').trim() || rawConvId;
-      const cleanConvId = String(rawConvId || '').replace(/^\/+|\/+$/g, '').trim();
+      const cleanConvId = unescapeHtmlEntities(String(rawConvId || '')).replace(/^\/+|\/+$/g, '').trim();
       const encId = encodeURIComponent(cleanConvId).replace(/'/g, '%27');
       return stash(
         `<button type="button" class="md-plugin-chip md-conv-chip" onclick="event.stopPropagation(); openConversationDeepLink(decodeURIComponent('${encId}'))" title="跳转到对话 ${esc(cleanConvId)}"><span class="md-plugin-chip-icon">💬</span><span class="md-plugin-chip-label">${cleanLabel}</span></button>`
@@ -488,7 +563,7 @@ export function stripRedundantInjectedArtifactBlocks(
 
   const paragraphs = text.split(/\n{2,}/);
   const injectedPattern =
-    /^(?:📋\s*)?(?:\*\*)?\[[^\]]+\]\(file:\/\/([^)\n]+)\)(?:\*\*)?(?:\r?\n>\s*[^\r\n]+)*$/;
+    /^(?:📋\s*)?(?:\*\*)?\[[^\]]+\]\(<?file:\/\/([^)>\n]+)>?\)(?:\*\*)?(?:\r?\n>\s*[^\r\n]+)*$/;
 
   const filtered = paragraphs.filter((para, idx) => {
     const trimmed = para.trim();

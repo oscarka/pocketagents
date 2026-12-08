@@ -75,6 +75,42 @@ export function toWorkspaceRelPath(cwd, rawPath) {
   return clean;
 }
 
+export function resolveDocRelativePath(currentRelPath, rawTarget) {
+  const cleanTarget = String(rawTarget || '')
+    .replace(/^file:\/\//i, '')
+    .replace(/#L\d+(?:-L?\d+)?$/i, '')
+    .trim();
+  if (!cleanTarget) return '';
+  if (
+    cleanTarget.startsWith('/') ||
+    cleanTarget.startsWith('~') ||
+    /^[A-Za-z]:[/\\]/.test(cleanTarget)
+  ) {
+    return cleanTarget;
+  }
+  const cleanCurrent = String(currentRelPath || '').replace(/\\/g, '/').trim();
+  const slashIdx = cleanCurrent.lastIndexOf('/');
+  if (slashIdx <= 0) return cleanTarget;
+  const isExplicitRelative = cleanTarget.startsWith('./') || cleanTarget.startsWith('../');
+  const isBareFilename = !cleanTarget.includes('/');
+  if (!isExplicitRelative && !isBareFilename) {
+    return cleanTarget;
+  }
+  const leadingSlash = cleanCurrent.startsWith('/') ? '/' : '';
+  const baseParts = cleanCurrent.slice(0, slashIdx).split('/').filter(Boolean);
+  const relParts = cleanTarget.replace(/\\/g, '/').split('/');
+  const out = [...baseParts];
+  for (const part of relParts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return leadingSlash + out.join('/');
+}
+
 export function computeChangedFilesMeta(changedFiles) {
   if (!Array.isArray(changedFiles) || changedFiles.length === 0) {
     return { totalAdd: 0, totalDel: 0, sig: '' };
@@ -400,7 +436,16 @@ export function createFilePreviewController(deps = {}) {
       }
     }
     fileProjectCwd = found.session.cwd || '';
-    const relPath = toWorkspaceRelPath(fileProjectCwd, rawPath);
+    const drawerAlreadyOpen = Boolean(documentRef?.getElementById?.('inChatFileSheet')?.classList?.contains('open'));
+    const activeDrawerPreview = drawerAlreadyOpen
+      ? (pinnedDrawerPreviewByHost[found.host.hostId] ||
+          (found.host.lastFilePreview?._showInDrawer ? found.host.lastFilePreview : null))
+      : null;
+    const effectiveRawPath =
+      activeDrawerPreview?.relPath && !rawPath.startsWith('/') && !/^file:\/\//i.test(rawPath)
+        ? resolveDocRelativePath(activeDrawerPreview.relPath, rawPath)
+        : rawPath;
+    const relPath = toWorkspaceRelPath(fileProjectCwd, effectiveRawPath);
     const backupRelPath = opts?.backupRelPath
       ? toWorkspaceRelPath(fileProjectCwd, String(opts.backupRelPath))
       : '';
