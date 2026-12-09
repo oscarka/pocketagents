@@ -1110,7 +1110,7 @@ test('Dictation first-sentence capture contracts: echoCancellation=false, warm w
   assert.match(streamSrc, /dictation_mic_stalled/, 'WalkStreamDictationSession must detect 0-frame stalled iOS AudioWorklet capture within 900ms')
   assert.match(streamSrc, /_recoverStalledDictationCapture\(/, 'WalkStreamDictationSession must auto-recover stalled iOS mic capture with fresh AudioContext + ScriptProcessorNode')
   assert.match(streamSrc, /dictation_warm_ws_stale/, 'WalkStreamDictationSession must fast-retry stale pre-warmed WebSockets after 2.2s instead of hanging 5-6s')
-  assert.match(streamSrc, /MAX_DICTATION_PRE_READY_FRAMES\s*=\s*80/, 'dictation must buffer up to 8s before WS ready')
+  assert.match(streamSrc, /MAX_DICTATION_PRE_READY_FRAMES\s*=\s*200/, 'dictation must buffer >=8s of frames before WS ready')
   assert.match(streamSrc, /echoCancellation:\s*false/, 'WalkStreamDictationSession must disable VPIO echoCancellation to avoid iOS Sentence 1 swallow')
   assert.match(walkSrc, /needsNativeKeepAliveRelease/, 'Chat dictation must only deactivate Swift keep-alive when Walk Mode keep-alive is active')
   assert.match(holdSrc, /byokHoldMicReady/, 'Hold-to-talk overlay must track real mic readiness')
@@ -1213,7 +1213,7 @@ test('Option 1 dictation speed-up contracts: WS pre-warm pool, 15s warm mic reus
   const holdSrc = readFileSync(new URL('../../hub/web/src/hooks/useVoiceInput.ts', import.meta.url), 'utf8')
   const gwSrc = readFileSync(new URL('../../hub/voice-stream-gateway.js', import.meta.url), 'utf8')
 
-  assert.match(streamSrc, /export const WARM_DICTATION_MIC_TTL_MS\s*=\s*15_000/)
+  assert.match(streamSrc, /export const WARM_DICTATION_MIC_TTL_MS\s*=\s*90_000/)
   assert.match(streamSrc, /export function prewarmVoiceStreamSocket/)
   assert.match(streamSrc, /export function releaseWarmDictationMic/)
   assert.match(streamSrc, /takePrewarmedVoiceStreamSocket/)

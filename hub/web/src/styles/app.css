@@ -3003,6 +3003,12 @@
       transform: scale(0.99);
     }
 
+    .wechat-hold-talk-btn.holding.mic-preparing {
+      background: #fef3c7;
+      border-color: #f59e0b;
+      color: #92400e;
+    }
+
     .wechat-hold-talk-btn.is-disabled {
       opacity: 0.56;
       cursor: not-allowed;
@@ -3017,11 +3023,23 @@
       color: #a7f3d0;
     }
 
+    :root[data-theme="dark"] .wechat-hold-talk-btn.holding.mic-preparing {
+      background: rgba(245, 158, 11, 0.22);
+      border-color: #fbbf24;
+      color: #fde68a;
+    }
+
     @media (prefers-color-scheme: dark) {
       :root:not([data-theme="light"]) .wechat-hold-talk-btn.holding {
         background: rgba(16, 185, 129, 0.24);
         border-color: #34d399;
         color: #a7f3d0;
+      }
+
+      :root:not([data-theme="light"]) .wechat-hold-talk-btn.holding.mic-preparing {
+        background: rgba(245, 158, 11, 0.22);
+        border-color: #fbbf24;
+        color: #fde68a;
       }
     }
 
@@ -3093,6 +3111,26 @@
 
     .wechat-voice-overlay.zone-edit .wechat-voice-bubble-tail {
       border-top-color: #2563eb;
+    }
+
+    .wechat-voice-overlay.mic-preparing.zone-send .wechat-voice-bubble {
+      background: #475569;
+      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.35), 0 0 0 2px rgba(251, 191, 36, 0.55);
+    }
+
+    .wechat-voice-overlay.mic-preparing.zone-send .wechat-voice-bubble-tail {
+      border-top-color: #475569;
+    }
+
+    .wechat-voice-overlay.mic-preparing .wechat-voice-wave span {
+      animation: none;
+      height: 5px;
+      opacity: 0.42;
+    }
+
+    .wechat-voice-overlay.mic-live-level .wechat-voice-wave span {
+      animation: none;
+      transition: height 60ms ease-out, opacity 80ms ease-out;
     }
 
     .wechat-voice-transcript {

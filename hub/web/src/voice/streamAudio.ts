@@ -49,17 +49,17 @@ class PocketAgentsPcm16Processor extends AudioWorkletProcessor {
       this.output.push(Math.max(-1, Math.min(1, value)));
       this.cursor += this.ratio;
 
-      // 1600 samples = 100ms @ 16kHz = 3200 bytes PCM16
-      if (this.output.length >= 1600) {
-        const pcm = new Int16Array(1600);
+      // 800 samples = 50ms @ 16kHz = 1600 bytes PCM16 (halves initial worklet buffering latency)
+      if (this.output.length >= 800) {
+        const pcm = new Int16Array(800);
         let peak = 0;
-        for (let i = 0; i < 1600; i += 1) {
+        for (let i = 0; i < 800; i += 1) {
           const s = this.output[i];
           const a = Math.abs(s);
           if (a > peak) peak = a;
           pcm[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
         }
-        this.output.splice(0, 1600);
+        this.output.splice(0, 800);
         this.port.postMessage({ level: peak, pcm16: pcm.buffer }, [pcm.buffer]);
       }
     }
@@ -85,10 +85,11 @@ function getWorkletBlobUrl(): string {
 }
 
 const MAX_PRE_READY_PCM_FRAMES = 80; // ~8.0 seconds @ 100ms per frame so early speech while WS shakes hands is never dropped
-const MAX_DICTATION_PRE_READY_FRAMES = 80; // ~8.0 seconds @ 100ms per frame so Sentence 1 is never dropped on slow connects
+const MAX_DICTATION_PRE_READY_FRAMES = 200; // ~8.4s @ 42ms/frame (iOS) or ~10s @ 50ms/frame (worklet) so Sentence 1 is never dropped on slow connects
 const PREWARM_WS_IDLE_TTL_MS = 45_000;
-const PREWARM_WS_PING_INTERVAL_MS = 20_000;
-export const WARM_DICTATION_MIC_TTL_MS = 15_000;
+const PREWARM_WS_PING_INTERVAL_MS = 15_000;
+const PREWARM_WS_PONG_MAX_AGE_MS = 24_000;
+export const WARM_DICTATION_MIC_TTL_MS = 90_000;
 
 // Reusable warm AudioContext + compiled AudioWorklet for Chat/Triage dictation so iOS WKWebView
 // avoids ~250-400ms repeated `addModule()` compilation and unlocks inside the original user gesture.
@@ -99,16 +100,41 @@ const sharedDictationWorkletMap = new WeakMap<AudioContext, Promise<boolean>>();
 // cutting cross-ocean TLS/WSS cold-start from ~3.5s down to ~1.0s on button press!).
 let prewarmedWs: WebSocket | null = null;
 let prewarmedWsUrl = '';
+let prewarmedWsLastPongAt = 0;
 let prewarmedWsIdleTimer: any = null;
 let prewarmedWsPingTimer: any = null;
 
-// Short-lived (15s) warm microphone hold between consecutive chat voice turns so rapid replies
-// hit micMs ≈ 0ms, while immediately releasing on app background, chat close, Walk Mode, or 15s idle
-// so Apple Music / Spotify A2DP audio quality is preserved!
+// 90s warm microphone hold between consecutive chat voice turns so follow-up replies
+// hit micMs ≈ 0ms (bypassing iOS ~1s AirPods HFP / CoreAudio cold start), while immediately
+// releasing on app background, chat close, video playback, Walk Mode, or 90s idle so Hi-Fi A2DP music is preserved!
 let warmDictationStream: MediaStream | null = null;
+let warmDictationMicPending: { promise: Promise<MediaStream | null>; claimed: boolean } | null = null;
+let warmDictationMicGen = 0;
 let warmDictationReleaseTimer: any = null;
 let warmDictationReleaseHook: (() => void) | null = null;
 let streamLifecycleBound = false;
+
+async function openFastDictationMicStream(): Promise<MediaStream> {
+  // Disable iOS WebKit VPIO DSP (`echoCancellation`, `noiseSuppression`, `autoGainControl`) for one-way
+  // push-to-talk dictation so CoreAudio uses lightweight RemoteIO instead of ~1s VPIO cold-start;
+  // server-side SeedASR / Qwen ASR already performs neural denoising & gain normalization.
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+  } catch (err: any) {
+    const errName = String(err?.name || '');
+    if (errName === 'OverconstrainedError' || errName === 'NotSupportedError' || errName === 'TypeError') {
+      return navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    throw err;
+  }
+}
 
 function buildVoiceStreamWsUrl(authToken: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -132,6 +158,7 @@ export function closePrewarmedVoiceStreamSocket(): void {
   const ws = prewarmedWs;
   prewarmedWs = null;
   prewarmedWsUrl = '';
+  prewarmedWsLastPongAt = 0;
   if (ws) {
     try {
       ws.onopen = null;
@@ -159,6 +186,8 @@ export function disposeSharedDictationContext(): void {
 }
 
 export function releaseWarmDictationMic(): void {
+  warmDictationMicGen += 1;
+  warmDictationMicPending = null;
   if (warmDictationReleaseTimer) {
     clearTimeout(warmDictationReleaseTimer);
     warmDictationReleaseTimer = null;
@@ -184,6 +213,34 @@ export function releaseWarmDictationMic(): void {
 export function hasWarmDictationMic(): boolean {
   if (!warmDictationStream) return false;
   return warmDictationStream.getAudioTracks().some(t => t.readyState === 'live');
+}
+
+export function prewarmDictationMic(onRelease?: (() => void) | null): void {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (hasWarmDictationMic() || warmDictationMicPending) return;
+  ensureStreamLifecycleListeners();
+  const gen = ++warmDictationMicGen;
+  const entry: { promise: Promise<MediaStream | null>; claimed: boolean } = {
+    promise: openFastDictationMicStream().catch(() => null),
+    claimed: false,
+  };
+  warmDictationMicPending = entry;
+  void entry.promise.then(stream => {
+    if (warmDictationMicPending === entry) {
+      warmDictationMicPending = null;
+    }
+    if (!stream) return;
+    if (entry.claimed) return;
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if (warmDictationMicGen !== gen || isHidden) {
+      for (const t of stream.getTracks()) {
+        try { t.onended = null; t.stop(); } catch {}
+      }
+      return;
+    }
+    stashWarmDictationMic(stream, onRelease || null);
+  });
 }
 
 function ensureStreamLifecycleListeners(): void {
@@ -232,6 +289,7 @@ export function prewarmVoiceStreamSocket(authToken: string): void {
 
   ws.onopen = () => {
     if (prewarmedWs !== ws) return;
+    prewarmedWsLastPongAt = Date.now();
     if (prewarmedWsPingTimer) clearInterval(prewarmedWsPingTimer);
     prewarmedWsPingTimer = setInterval(() => {
       if (prewarmedWs !== ws || ws.readyState !== WebSocket.OPEN) {
@@ -240,6 +298,12 @@ export function prewarmVoiceStreamSocket(authToken: string): void {
       }
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch {}
     }, PREWARM_WS_PING_INTERVAL_MS);
+  };
+  ws.onmessage = ev => {
+    if (prewarmedWs !== ws || typeof ev.data !== 'string') return;
+    if (ev.data.includes('"pong"')) {
+      prewarmedWsLastPongAt = Date.now();
+    }
   };
   ws.onerror = () => {
     if (prewarmedWs === ws) closePrewarmedVoiceStreamSocket();
@@ -254,14 +318,22 @@ export function prewarmVoiceStreamSocket(authToken: string): void {
 
 function takePrewarmedVoiceStreamSocket(wsUrl: string): { ws: WebSocket; reused: boolean } {
   ensureStreamLifecycleListeners();
+  const isStaleOpen = Boolean(
+    prewarmedWs
+    && prewarmedWs.readyState === WebSocket.OPEN
+    && prewarmedWsLastPongAt > 0
+    && Date.now() - prewarmedWsLastPongAt > PREWARM_WS_PONG_MAX_AGE_MS,
+  );
   if (
     prewarmedWs
+    && !isStaleOpen
     && prewarmedWsUrl === wsUrl
     && (prewarmedWs.readyState === WebSocket.OPEN || prewarmedWs.readyState === WebSocket.CONNECTING)
   ) {
     const ws = prewarmedWs;
     prewarmedWs = null;
     prewarmedWsUrl = '';
+    prewarmedWsLastPongAt = 0;
     clearPrewarmWsTimers();
     ws.onopen = null;
     ws.onmessage = null;
@@ -293,6 +365,24 @@ function takeWarmDictationMic(): MediaStream | null {
     return null;
   }
   for (const t of tracks) {
+    try {
+      t.onended = null;
+      t.enabled = true;
+    } catch {}
+  }
+  return stream;
+}
+
+async function takePendingPrewarmDictationMic(): Promise<MediaStream | null> {
+  const entry = warmDictationMicPending;
+  if (!entry) return null;
+  entry.claimed = true;
+  warmDictationMicPending = null;
+  const stream = await entry.promise.catch(() => null);
+  if (!stream) return takeWarmDictationMic();
+  const liveTracks = stream.getAudioTracks().filter(t => t.readyState === 'live');
+  if (liveTracks.length === 0) return null;
+  for (const t of liveTracks) {
     try {
       t.onended = null;
       t.enabled = true;
@@ -705,7 +795,7 @@ export interface WalkStreamStartOptions {
     triagePending?: boolean;
   };
   speechPlayer?: WalkSpeechPlayer | null;
-  beforeMicStart?: () => Promise<void>;
+  beforeMicStart?: () => Promise<boolean | void>;
   callbacks?: WalkStreamCallbacks;
 }
 
@@ -1748,7 +1838,7 @@ export interface StreamDictationOptions {
   sttOverride?: { provider: string; credId?: string; model?: string; resourceId?: string; language?: string } | null;
   keepWarmMic?: boolean;
   onWarmMicReleased?: () => void;
-  beforeMicStart?: () => Promise<void>;
+  beforeMicStart?: () => Promise<boolean | void>;
   onLevel?: (level: number) => void;
   onMicReady?: (info: { micMs: number }) => void;
   onPartial?: (fullText: string) => void;
@@ -1792,6 +1882,7 @@ export class WalkStreamDictationSession {
   private finishResolver: (() => void) | null = null;
   private finishSettleTimer: any = null;
   private capturedPcmFrames = 0;
+  private nonZeroPcmFrames = 0;
   private deadMicWatchdogTimer: any = null;
   private deadMicRecovered = false;
   private warmWsFallbackTimer: any = null;
@@ -1956,9 +2047,12 @@ export class WalkStreamDictationSession {
     preferScriptProcessor = false,
   ): Promise<void> {
     const dedicatedOnIos = isNativeIosShell();
-    let ctx = (dedicatedOnIos || preferScriptProcessor) ? null : warmCtx;
+    // On iOS WKWebView (`isNativeIosShell()`), attach `ScriptProcessorNode(2048)` directly instead of
+    // awaiting `audioWorklet.addModule(blobUrl)` (which added +50~585ms after `getUserMedia()` in live logs!).
+    const useDirectScriptProcessor = dedicatedOnIos || preferScriptProcessor;
+    let ctx = useDirectScriptProcessor ? null : warmCtx;
     let isShared = Boolean(ctx);
-    let workletLoaded = (dedicatedOnIos || preferScriptProcessor) ? false : workletAlreadyLoaded;
+    let workletLoaded = useDirectScriptProcessor ? false : workletAlreadyLoaded;
     const ctxState = ctx ? String(ctx.state || '') : '';
     if (!ctx || ctxState === 'closed' || ctxState === 'interrupted') {
       const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
@@ -1967,13 +2061,13 @@ export class WalkStreamDictationSession {
         throw new Error('浏览器不支持 Web Audio');
       }
       ctx = new Ctor();
-      if (!dedicatedOnIos && !preferScriptProcessor) {
+      if (!useDirectScriptProcessor) {
         sharedDictationCtx = ctx;
         isShared = true;
       } else {
         isShared = false;
       }
-      workletLoaded = preferScriptProcessor ? false : await ensureDictationWorkletLoaded(ctx);
+      workletLoaded = useDirectScriptProcessor ? false : await ensureDictationWorkletLoaded(ctx);
     }
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
@@ -1996,10 +2090,11 @@ export class WalkStreamDictationSession {
     const pushFrame = (buf: ArrayBuffer, level: number) => {
       if (!this.active || this.cancelled) return;
       this.capturedPcmFrames += 1;
+      if (level > 0.0002) this.nonZeroPcmFrames += 1;
       if (!this.firstFrameAt) this.firstFrameAt = Date.now();
       this._clearDeadMicWatchdog();
       this._markMicReady();
-      this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.2)));
+      this.opts.onLevel?.(Math.min(1, Math.max(0, level * 2.4)));
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
         if (this.preReadyQueue.length > 0) this._flushPreReady();
         this.ws.send(buf);
@@ -2017,7 +2112,8 @@ export class WalkStreamDictationSession {
 
     const armDeadMicWatchdog = () => {
       this._clearDeadMicWatchdog();
-      if (preferScriptProcessor || this.deadMicRecovered) return;
+      if (this.deadMicRecovered) return;
+      const stallMs = this.usedWarmMic ? 350 : 900;
       this.deadMicWatchdogTimer = setTimeout(() => {
         this.deadMicWatchdogTimer = null;
         if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0 || this.deadMicRecovered) return;
@@ -2025,21 +2121,18 @@ export class WalkStreamDictationSession {
         const tr = this.micStream?.getAudioTracks?.()[0];
         this.opts.onDiag?.(
           'dictation_mic_stalled',
-          `ctxState=${this.inputCtx?.state || 'none'} worklet=${this.workletNode ? 1 : 0} track=${tr?.readyState || 'none'} muted=${tr?.muted ? 1 : 0}`,
+          `ctxState=${this.inputCtx?.state || 'none'} worklet=${this.workletNode ? 1 : 0} warm=${this.usedWarmMic ? 1 : 0} track=${tr?.readyState || 'none'} muted=${tr?.muted ? 1 : 0}`,
         );
         void this._recoverStalledDictationCapture();
-      }, 900);
+      }, stallMs);
     };
 
-    if (!preferScriptProcessor && workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    if (!useDirectScriptProcessor && workletLoaded && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         const node = new AudioWorkletNode(ctx, 'pocketagents-pcm16-input');
         this.workletNode = node;
         node.port.onmessage = ev => {
           const payload = ev.data;
-          if (payload?.micReady) {
-            this._markMicReady();
-          }
           if (payload?.pcm16 instanceof ArrayBuffer) {
             pushFrame(payload.pcm16, Number(payload.level) || 0);
           }
@@ -2054,7 +2147,7 @@ export class WalkStreamDictationSession {
       }
     }
 
-    const scriptNode = ctx.createScriptProcessor(4096, 1, 1);
+    const scriptNode = ctx.createScriptProcessor(2048, 1, 1);
     this.scriptNode = scriptNode;
     scriptNode.onaudioprocess = ev => {
       if (!this.active || this.cancelled) return;
@@ -2084,7 +2177,7 @@ export class WalkStreamDictationSession {
     if (this.opts.beforeMicStart) {
       try { await this.opts.beforeMicStart(); } catch {}
     }
-    await new Promise(resolve => setTimeout(resolve, nativeIos ? 150 : 50));
+    await new Promise(resolve => setTimeout(resolve, nativeIos ? 100 : 40));
     if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0) return;
     let stream: MediaStream;
     try {
@@ -2092,8 +2185,8 @@ export class WalkStreamDictationSession {
         audio: {
           channelCount: 1,
           echoCancellation: false,
-          noiseSuppression: true,
-          autoGainControl: true,
+          noiseSuppression: false,
+          autoGainControl: false,
         },
       });
       if (!this.active || this.cancelled || this.stopped) {
@@ -2126,6 +2219,7 @@ export class WalkStreamDictationSession {
     this.firstPartialAt = 0;
     this.micReadyFired = false;
     this.capturedPcmFrames = 0;
+    this.nonZeroPcmFrames = 0;
     this.deadMicRecovered = false;
     this._clearDeadMicWatchdog();
     this._clearWarmWsFallbackTimer();
@@ -2294,10 +2388,10 @@ export class WalkStreamDictationSession {
               this.warmWsFallbackTimer = setTimeout(() => {
                 this.warmWsFallbackTimer = null;
                 if (!settled && this.ws === ws && this.active && !this.cancelled) {
-                  this.opts.onDiag?.('dictation_warm_ws_stale', 'retry_fresh_ws_after_2200ms');
+                  this.opts.onDiag?.('dictation_warm_ws_stale', 'retry_fresh_ws_after_1800ms');
                   retryOrFail('预热连接响应超时，自动重连');
                 }
-              }, 2200);
+              }, 1800);
             }
           } catch {
             retryOrFail('实时听写连接发送初始化失败');
@@ -2317,43 +2411,55 @@ export class WalkStreamDictationSession {
     // Prevent unhandled rejection if WS fails while user cancels early
     this.readyPromise.catch(() => {});
 
-    // Branch B: reuse warm 15s dictation mic (0ms!) when available and Walk keep-alive isn't competing;
-    // otherwise release competing keep-alive and open mic with `echoCancellation: false` to bypass iOS VPIO delay.
+    // Branch B: reuse 90s warm dictation mic (0ms!) or adopt an in-flight pre-warm promise when Walk
+    // keep-alive isn't competing; otherwise yield keep-alive and open lightweight RemoteIO mic.
     let stream: MediaStream | null = null;
     if (this.opts.beforeMicStart) {
       releaseWarmDictationMic();
-      try { await this.opts.beforeMicStart(); } catch {}
-      if (isNativeIosShell() && !this.cancelled && !this.stopped) {
-        await new Promise(resolve => setTimeout(resolve, 120));
+      let yieldedKeepAlive = false;
+      try {
+        yieldedKeepAlive = Boolean(await this.opts.beforeMicStart());
+      } catch {}
+      if (yieldedKeepAlive && isNativeIosShell() && !this.cancelled && !this.stopped) {
+        await new Promise(resolve => setTimeout(resolve, 60));
       }
     } else {
       stream = takeWarmDictationMic();
       if (stream) {
         this.usedWarmMic = true;
         this.micOpenedAt = Date.now();
+      } else if (warmDictationMicPending) {
+        stream = await takePendingPrewarmDictationMic();
+        if (stream) {
+          this.usedWarmMic = true;
+          this.micOpenedAt = Date.now();
+        }
       }
     }
     if (this.cancelled || this.stopped) {
       if (stream) {
-        stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+        if (!this.cancelled && this.opts.keepWarmMic !== false) {
+          stashWarmDictationMic(stream, this.opts.onWarmMicReleased || null);
+        } else {
+          stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+        }
       }
       this._teardownAll({ keepWarm: false });
       return;
     }
 
     if (!stream) {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: false,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      stream = await openFastDictationMicStream();
       this.micOpenedAt = Date.now();
     }
     if (this.cancelled || this.stopped) {
-      stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+      // If user released right before cold getUserMedia resolved (e.g. AirPods 1s HFP wake),
+      // stash the newly warmed stream so their immediate retry starts in 0ms!
+      if (!this.cancelled && this.opts.keepWarmMic !== false) {
+        stashWarmDictationMic(stream, this.opts.onWarmMicReleased || null);
+      } else {
+        stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+      }
       this._teardownAll({ keepWarm: false });
       return;
     }
@@ -2362,6 +2468,10 @@ export class WalkStreamDictationSession {
     await resumeWarmP;
     const workletLoaded = await workletReadyP;
     if (this.cancelled || this.stopped) {
+      if (!this.cancelled && this.opts.keepWarmMic !== false) {
+        this.micStream = null;
+        stashWarmDictationMic(stream, this.opts.onWarmMicReleased || null);
+      }
       this._teardownAll({ keepWarm: false });
       return;
     }
@@ -2384,6 +2494,7 @@ export class WalkStreamDictationSession {
     ok: boolean;
     text?: string;
     silence?: boolean;
+    micNeverOpened?: boolean;
     cancelled?: boolean;
     error?: string;
     latencyMs?: number;
@@ -2407,7 +2518,7 @@ export class WalkStreamDictationSession {
       return { ok: true, text: '', silence: true, cancelled: true, streaming: true };
     }
 
-    // Pause & stash mic for 15s warm reuse right after tail grace (unless cancelled or Walk Mode open)
+    // Pause & stash mic for 90s warm reuse right after tail grace
     this._stopMicOnly({ keepWarm: true });
 
     // If user spoke very quickly while WS handshake was still finishing, wait up to 2.5s for ready + flush!
@@ -2446,6 +2557,7 @@ export class WalkStreamDictationSession {
         : (this.sttDoneFullText.length >= composed.length ? this.sttDoneFullText : composed)
     ).trim();
     const err = this.lastError;
+    const micNeverOpened = !this.micReadyFired && this.sentAudioFrames === 0;
     const micMs = this.micOpenedAt > 0 ? Math.max(0, this.micOpenedAt - this.startedAt) : -1;
     const firstFrameMs = this.firstFrameAt > 0 ? Math.max(0, this.firstFrameAt - this.startedAt) : -1;
     const wsMs = this.wsReadyAt > 0 ? Math.max(0, this.wsReadyAt - this.startedAt) : -1;
@@ -2453,7 +2565,7 @@ export class WalkStreamDictationSession {
     try {
       this.opts.onDiag?.(
         'dictation_metrics',
-        `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} warmMic=${this.usedWarmMic ? 1 : 0} warmWs=${this.usedWarmWs ? 1 : 0} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`,
+        `micMs=${micMs} firstFrameMs=${firstFrameMs} wsMs=${wsMs} warmMic=${this.usedWarmMic ? 1 : 0} warmWs=${this.usedWarmWs ? 1 : 0} preBuf=${this.preBufferedPeak} sentFrames=${this.sentAudioFrames} nzFrames=${this.nonZeroPcmFrames} firstPartialMs=${firstPartialMs} finalLen=${finalText.length} cum=${this.cumulativeMode ? 1 : 0}`,
       );
     } catch {}
     this._teardownAll({ keepWarm: true });
@@ -2470,6 +2582,7 @@ export class WalkStreamDictationSession {
       ok: true,
       text: finalText,
       silence: !finalText,
+      micNeverOpened,
       latencyMs: Math.max(0, Date.now() - stopT0),
       streaming: true,
     };

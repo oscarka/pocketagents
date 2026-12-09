@@ -474,13 +474,17 @@ export function syncWechatHoldBtnState(): void {
   const ph = String(input?.placeholder || '');
 
   if (holdActive || holdStopping) {
+    const isPreparingMic = Boolean(byokHoldMode && !byokHoldMicReady && !holdStopping);
     holdBtn.classList.add('holding');
+    holdBtn.classList.toggle('mic-preparing', isPreparingMic);
     holdBtn.classList.remove('is-disabled');
     if (holdLabel) {
       if (holdZone === 'cancel') {
         holdLabel.textContent = '🔴 松开 取消发送';
       } else if (holdZone === 'edit') {
         holdLabel.textContent = '🔵 松开 填入输入框改字';
+      } else if (isPreparingMic) {
+        holdLabel.textContent = '⏳ 正在打开麦克风…';
       } else {
         holdLabel.textContent = '🟢 松开 立即发送';
       }
@@ -488,7 +492,7 @@ export function syncWechatHoldBtnState(): void {
     return;
   }
 
-  holdBtn.classList.remove('holding');
+  holdBtn.classList.remove('holding', 'mic-preparing');
   if (isLocked) {
     holdBtn.classList.add('is-disabled');
     if (holdLabel) {
@@ -504,6 +508,34 @@ export function syncWechatHoldBtnState(): void {
   }
 }
 
+function updateWechatVoiceWaveLevel(level: any): void {
+  if (typeof document === 'undefined' || !document) return;
+  const overlay: any = document.getElementById('wechatVoiceOverlay');
+  if (!overlay || typeof overlay.querySelectorAll !== 'function') return;
+  const bars = overlay.querySelectorAll('.wechat-voice-wave span');
+  if (!bars || bars.length === 0) return;
+  const clamped = Math.max(0, Math.min(1, Number(level) || 0));
+  const weights = [0.55, 0.85, 1.0, 0.82, 0.52];
+  for (let i = 0; i < bars.length; i += 1) {
+    const bar = bars[i] as HTMLElement;
+    const h = Math.round(6 + clamped * 16 * (weights[i % weights.length] || 0.7));
+    bar.style.height = `${h}px`;
+    bar.style.opacity = clamped > 0.04 ? '1' : '0.72';
+  }
+}
+
+function resetWechatVoiceWaveLevel(): void {
+  if (typeof document === 'undefined' || !document) return;
+  const overlay: any = document.getElementById('wechatVoiceOverlay');
+  if (!overlay || typeof overlay.querySelectorAll !== 'function') return;
+  const bars = overlay.querySelectorAll('.wechat-voice-wave span');
+  for (let i = 0; i < bars.length; i += 1) {
+    const bar = bars[i] as HTMLElement;
+    bar.style.height = '';
+    bar.style.opacity = '';
+  }
+}
+
 function updateWechatOverlayUI(): void {
   if (typeof document === 'undefined' || !document) return;
   const overlay: any = document.getElementById('wechatVoiceOverlay');
@@ -511,10 +543,17 @@ function updateWechatOverlayUI(): void {
     const visible = Boolean(holdActive || holdStopping);
     overlay.style.display = visible ? 'flex' : 'none';
     if (visible) {
+      const isPreparingMic = Boolean(byokHoldMode && !byokHoldMicReady && !holdStopping);
+      const isLiveByokAudio = Boolean(byokHoldMode && byokHoldMicReady && !holdStopping);
       overlay.classList.remove('zone-send', 'zone-cancel', 'zone-edit');
       overlay.classList.add(
         holdZone === 'cancel' ? 'zone-cancel' : holdZone === 'edit' ? 'zone-edit' : 'zone-send'
       );
+      overlay.classList.toggle('mic-preparing', isPreparingMic);
+      overlay.classList.toggle('mic-live-level', isLiveByokAudio);
+      if (!isLiveByokAudio) {
+        resetWechatVoiceWaveLevel();
+      }
       const cancelEl = document.getElementById('wechatZoneCancel');
       const editEl = document.getElementById('wechatZoneEdit');
       if (cancelEl) cancelEl.classList.toggle('active', holdZone === 'cancel');
@@ -532,8 +571,8 @@ function updateWechatOverlayUI(): void {
             : holdZone === 'cancel'
               ? '松开手指，取消录音'
               : byokHoldIsStreaming
-                ? (byokHoldMicReady ? `⚡ 请说话 · ${byokHoldProviderLabel}实时听写中…` : '⏳ 正在打开麦克风…')
-                : (byokHoldMicReady ? `🎙️ ${byokHoldProviderLabel}录音中…松手转写` : '⏳ 正在打开麦克风…');
+                ? (byokHoldMicReady ? `🎙️ 请说话 · ${byokHoldProviderLabel}实时听写中…` : '⏳ 正在打开麦克风，亮绿后说话…')
+                : (byokHoldMicReady ? `🎙️ ${byokHoldProviderLabel}录音中…松手转写` : '⏳ 正在打开麦克风，亮绿后说话…');
           trEl.classList.add('is-placeholder');
         } else {
           trEl.textContent = '正在听你说话…';
@@ -553,12 +592,17 @@ function updateWechatOverlayUI(): void {
           statusEl.textContent = '松开手指，取消发送';
         } else if (holdZone === 'edit') {
           statusEl.textContent = '松开手指，填入输入框修改';
+        } else if (isPreparingMic) {
+          statusEl.textContent = '正在准备麦克风…';
         } else {
           statusEl.textContent = byokHoldMode
             ? (byokHoldIsStreaming ? '松开 立即发送' : `松开 ${byokHoldProviderLabel}识别发送`)
             : '松开 立即发送';
         }
       }
+    } else {
+      overlay.classList.remove('mic-preparing', 'mic-live-level');
+      resetWechatVoiceWaveLevel();
     }
   }
   syncWechatHoldBtnState();
@@ -631,6 +675,16 @@ export function setWechatVoiceMode(enabled: boolean, persist = true, focusText =
 export function toggleWechatVoiceMode(): void {
   const switchingToText = wechatVoiceMode;
   setWechatVoiceMode(!wechatVoiceMode, true, switchingToText);
+  if (!switchingToText) {
+    // Explicit user tap on 「🎙️ 语音」 expresses immediate intent to speak:
+    // pre-warm BOTH WebSocket and microphone inside this trusted click gesture!
+    try {
+      const win: any = typeof window !== 'undefined' ? window : null;
+      if (win?.__dshVoiceByokStt?.isStreaming?.()) {
+        win.__dshVoiceByokStt.prewarmMic?.();
+      }
+    } catch { }
+  }
 }
 
 export function initWechatVoiceMode(): void {
@@ -981,6 +1035,10 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
     byokHoldProviderLabel =
       (typeof byokStt.getProviderLabel === 'function' ? byokStt.getProviderLabel() : '') || '云端';
     const session = byokStt.createSession({
+      onLevel: (lvl: any) => {
+        if (activeByokHoldSession !== session || !holdActive || !byokHoldMicReady) return;
+        updateWechatVoiceWaveLevel(lvl);
+      },
       onMicReady: () => {
         if (activeByokHoldSession !== session || !holdActive) return;
         byokHoldMicReady = true;
@@ -1327,7 +1385,11 @@ export function endHoldVoice(deps?: VoiceControllerDeps): void {
         }
         if (!spoken || (res?.silence && !liveSpokenSnap)) {
           if (input) input.value = baseDraft;
-          showToast('🎙️ 未听到清晰人声，请按住重试');
+          showToast(
+            res?.micNeverOpened
+              ? '🎙️ 麦克风刚热身完成，现在再按住直接说就能秒录'
+              : '🎙️ 未听到清晰人声，请按住重试'
+          );
           return;
         }
         const mergedText = joinDraftAndSpeech(baseDraft, spoken);

@@ -17,6 +17,8 @@ import {
 import {
   WalkStreamDictationSession,
   closePrewarmedVoiceStreamSocket,
+  hasWarmDictationMic,
+  prewarmDictationMic,
   prewarmVoiceStreamSocket,
   releaseWarmDictationMic,
 } from './streamAudio';
@@ -718,6 +720,23 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         if (!st || !isChatSttStreamingModel(st)) return;
         prewarmVoiceStreamSocket(getVoiceAuthToken());
       },
+      prewarmMic: () => {
+        const st = resolveChatSttStageOverride();
+        if (!st || !isChatSttStreamingModel(st)) return;
+        prewarmVoiceStreamSocket(getVoiceAuthToken());
+        // Only pre-warm mic when Walk Mode is not actively holding the AI tab / Swift keepalive
+        if (aiTabActiveRef.current || lastKeepAliveSigRef.current) return;
+        setWalkAudioSessionMode('play-and-record');
+        prewarmDictationMic(() => {
+          if (configRef.current?.prefs?.duckMusicMode !== false) {
+            setWalkAudioSessionMode('ambient');
+          }
+          if (walkOpenRef.current && walkPhaseRef.current === 'idle' && isNativeIosShell()) {
+            void syncNativeWalkKeepAlive(true, 'chat_warm_mic_released', { force: true });
+          }
+        });
+      },
+      hasWarmMic: () => hasWarmDictationMic(),
       releaseWarmMic: () => {
         releaseWarmDictationMic();
       },
@@ -748,20 +767,27 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
 
         if (useStreaming && stageOverride) {
           const cfg = configRef.current;
+          // Only tear down native Swift keep-alive when it is ACTUALLY armed (`lastKeepAliveSigRef.current`),
+          // avoiding repeated ~2.7s CoreAudio cold-reboots across consecutive chat turns when Walk Mode is idle!
           const needsNativeKeepAliveRelease = isNativeIosShell()
-            && Boolean(walkOpenRef.current || lastKeepAliveSigRef.current);
-          const keepWarmMicAfterTurn = !walkOpenRef.current;
+            && Boolean(lastKeepAliveSigRef.current);
+          // Keep dictation mic warm for 90s on Chat/Triage screens even if Walk Mode is open in another tab;
+          // backgrounding (`app_background`) or switching to AI tab immediately releases warm mic & re-arms keep-alive.
+          const keepWarmMicAfterTurn = !aiTabActiveRef.current;
           const restoreAmbient = () => {
             if (configRef.current?.prefs?.duckMusicMode !== false) {
               setWalkAudioSessionMode('ambient');
             }
           };
+          const rearmWalkKeepAliveIfIdle = (reason: string) => {
+            if (walkOpenRef.current && walkPhaseRef.current === 'idle' && isNativeIosShell()) {
+              void syncNativeWalkKeepAlive(true, reason, { force: true });
+            }
+          };
           const restoreAmbientAndKeepAlive = (deferredAmbient = false) => {
             if (!deferredAmbient) {
               restoreAmbient();
-            }
-            if (walkOpenRef.current && walkPhaseRef.current === 'idle' && isNativeIosShell()) {
-              void syncNativeWalkKeepAlive(true, 'chat_stt_done', { force: true });
+              rearmWalkKeepAliveIfIdle('chat_stt_done');
             }
           };
           const streamSess = new WalkStreamDictationSession({
@@ -770,14 +796,12 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
             lang: getActiveVoiceLang(),
             sttOverride: stageOverride,
             keepWarmMic: keepWarmMicAfterTurn,
-            onWarmMicReleased: restoreAmbient,
-            // Only tear down native Swift keep-alive when Walk Mode keep-alive is actually active;
-            // calling `setWalkBackgroundKeepAlive(false)` unconditionally executes `AVAudioSession.setActive(false)`
-            // right before `getUserMedia()`, forcing iOS to cold-boot the mic and swallow Sentence 1!
+            onWarmMicReleased: () => {
+              restoreAmbient();
+              rearmWalkKeepAliveIfIdle('chat_warm_mic_released');
+            },
             beforeMicStart: needsNativeKeepAliveRelease
-              ? async () => {
-                  await syncNativeWalkKeepAlive(false, 'chat_stt_start');
-                }
+              ? async () => syncNativeWalkKeepAlive(false, 'chat_stt_start')
               : undefined,
             onLevel,
             onMicReady,
