@@ -322,7 +322,7 @@ export async function discoverAntigravityHubInstances({
     const normAddr = rawAddr.replace(/^localhost:/i, '127.0.0.1:')
     const token = String(csrfToken || '').trim()
     if (!normAddr || !token || seenAddresses.has(normAddr)) return
-    if (ephemeralRevertState.hub?.address && normAddr === ephemeralRevertHub.address) return
+    if (ephemeralRevertState.hub?.address && normAddr === ephemeralRevertState.hub.address) return
     seenAddresses.add(normAddr)
     const cleanDirs = [...new Set([...(Array.isArray(addDirs) ? addDirs : []), addDir].map(d => String(d || '').trim()).filter(Boolean))]
     instances.push({
@@ -357,7 +357,7 @@ export async function discoverAntigravityHubInstances({
 
         // Never treat our own on-demand ephemeral revert hub as a persistent IDE hub,
         // so Antigravity 2.0 ACP hosts never flip `hasLiveRpc` or hijack prompt routing.
-        if (ephemeralRevertState.hub?.pid && Number(pid) === ephemeralRevertHub.pid) {
+        if (ephemeralRevertState.hub?.pid && Number(pid) === ephemeralRevertState.hub.pid) {
           continue
         }
 

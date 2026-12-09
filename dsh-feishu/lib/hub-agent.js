@@ -2625,6 +2625,7 @@ export class HubAgent {
           const agySess = (this.cachedAgySessions || []).find(s => s.id === targetId)
           return await previewAntigravityRevert(targetId, cmd.stepIndex, {
             preferredCwd: cmd.cwd || agySess?.cwd || '',
+            targetText: String(cmd.targetText || ''),
             execImpl: this.execImpl,
             fetchImpl: this.fetch,
           })
@@ -2639,6 +2640,7 @@ export class HubAgent {
           const res = await revertAntigravityToStep(targetId, cmd.stepIndex, {
             conversationOnly: Boolean(cmd.conversationOnly),
             preferredCwd: cmd.cwd || agySess?.cwd || '',
+            targetText: String(cmd.targetText || ''),
             brainDirs: this.config.antigravityBrainDirs || undefined,
             execImpl: this.execImpl,
             fetchImpl: this.fetch,

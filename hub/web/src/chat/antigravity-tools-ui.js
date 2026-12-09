@@ -459,6 +459,7 @@ export function createAntigravityToolsController(deps = {}) {
         agentId: sessionId,
         cwd: activeRevertState.cwd,
         stepIndex: meta.stepIndex,
+        targetText: activeRevertState.msgText,
       });
       if (!activeRevertState || activeRevertState.previewToken !== previewToken) return;
       if (!dispatchRes || dispatchRes.ok === false) {
@@ -472,6 +473,9 @@ export function createAntigravityToolsController(deps = {}) {
       if (!activeRevertState || activeRevertState.previewToken !== previewToken) return;
       activeRevertState.loadingPreview = false;
       if (result && result.ok !== false) {
+        if (typeof result.stepIndex === 'number' && Number.isInteger(result.stepIndex) && result.stepIndex >= 0) {
+          activeRevertState.stepIndex = result.stepIndex;
+        }
         activeRevertState.previewFiles = Array.isArray(result.files) ? result.files : [];
         activeRevertState.previewError = '';
       } else {
@@ -502,6 +506,7 @@ export function createAntigravityToolsController(deps = {}) {
         agentId: st.sessionId,
         cwd: st.cwd,
         stepIndex: st.stepIndex,
+        targetText: st.msgText,
         conversationOnly: Boolean(conversationOnly),
       });
       if (!activeRevertState || activeRevertState.previewToken !== token) return;

@@ -355,6 +355,127 @@ function withRpcTimeout(ms) {
   return typeof AbortSignal?.timeout === 'function' ? { signal: AbortSignal.timeout(ms) } : {}
 }
 
+function isStepIndexOutOfBoundsError(msg) {
+  return /step_index\s+out\s+of\s+bounds/i.test(String(msg || ''))
+}
+
+function normalizeUserTextForStepMatch(raw) {
+  let s = String(raw || '').trim()
+  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(s)
+  if (reqMatch) {
+    s = reqMatch[1].trim()
+  } else {
+    s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim()
+  }
+  s = s.replace(/\[手机端上传图片附件\s*\(\d+\s*张\)[^\]]*\]:?[\s\S]*$/i, '').trim()
+  return s.replace(/\s+/g, ' ').trim()
+}
+
+function extractStepUserText(step) {
+  if (!step || typeof step !== 'object') return ''
+  const ui = step.userInput
+  if (ui && typeof ui === 'object') {
+    if (Array.isArray(ui.items) && ui.items.length > 0) {
+      const joined = ui.items
+        .map(it => (typeof it === 'string' ? it : String(it?.text || '')))
+        .filter(Boolean)
+        .join('\n')
+        .trim()
+      if (joined) return joined
+    }
+    if (typeof ui.userResponse === 'string' && ui.userResponse.trim()) return ui.userResponse
+    if (typeof ui.text === 'string' && ui.text.trim()) return ui.text
+  }
+  if (typeof step.content === 'string' && step.content.trim()) return step.content
+  return ''
+}
+
+function orderHubsForStepIndex(orderedHubs, stepIndex) {
+  if (!Array.isArray(orderedHubs) || orderedHubs.length <= 1) return orderedHubs
+  return [...orderedHubs].sort((a, b) => {
+    const aCount = Number(a?.targetSummary?.stepCount)
+    const bCount = Number(b?.targetSummary?.stepCount)
+    const aCovers = Number.isFinite(aCount) && aCount > stepIndex ? 1 : 0
+    const bCovers = Number.isFinite(bCount) && bCount > stepIndex ? 1 : 0
+    return bCovers - aCovers
+  })
+}
+
+async function resolveLiveUserStepIndexOnHub(hub, rawConvId, requestedStepIndex, targetText, fetchImpl) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-codeium-csrf-token': hub.csrfToken,
+  }
+  let actualStepCount = -1
+  try {
+    const sumResp = await fetchImpl(
+      `http://${hub.address}/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories`,
+      {
+        method: 'POST',
+        headers,
+        body: '{}',
+        ...withRpcTimeout(5000),
+      },
+    )
+    if (sumResp?.ok) {
+      const sumData = await sumResp.json().catch(() => null)
+      const sum = sumData?.trajectorySummaries?.[rawConvId]
+      const sc = Number(sum?.stepCount)
+      if (Number.isFinite(sc) && sc >= 0) actualStepCount = sc
+    }
+  } catch {
+    // ignore summary lookup error
+  }
+
+  const cleanTarget = normalizeUserTextForStepMatch(targetText)
+  if (!cleanTarget || actualStepCount <= 0) {
+    return { resolvedStepIndex: -1, actualStepCount }
+  }
+
+  const tailOffset = Math.max(0, actualStepCount - 80)
+  try {
+    const stepsResp = await fetchImpl(
+      `http://${hub.address}/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cascadeId: rawConvId, stepOffset: tailOffset }),
+        ...withRpcTimeout(6000),
+      },
+    )
+    if (!stepsResp?.ok) return { resolvedStepIndex: -1, actualStepCount }
+    const stepsData = await stepsResp.json().catch(() => null)
+    const steps = Array.isArray(stepsData?.steps) ? stepsData.steps : []
+    const baseOffset = steps.length > (actualStepCount - tailOffset) ? 0 : tailOffset
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      const st = steps[i]
+      const isUserStep = Boolean(
+        st?.userInput
+        || String(st?.type || '').toUpperCase().includes('USER_INPUT'),
+      )
+      if (!isUserStep) continue
+      const stepText = normalizeUserTextForStepMatch(extractStepUserText(st))
+      if (!stepText) continue
+      const exactMatch = stepText === cleanTarget
+      const minLen = Math.min(stepText.length, cleanTarget.length)
+      const maxLen = Math.max(stepText.length, cleanTarget.length)
+      const prefixMatch =
+        !exactMatch
+        && minLen >= 6
+        && (minLen >= 24 || minLen / maxLen >= 0.6)
+        && (stepText.startsWith(cleanTarget.slice(0, 60)) || cleanTarget.startsWith(stepText.slice(0, 60)))
+      if (!exactMatch && !prefixMatch) continue
+      const liveIdx = baseOffset + i
+      if (Number.isInteger(liveIdx) && liveIdx >= 0 && liveIdx < actualStepCount) {
+        return { resolvedStepIndex: liveIdx, actualStepCount }
+      }
+    }
+  } catch {
+    // ignore tail steps lookup error
+  }
+  return { resolvedStepIndex: -1, actualStepCount }
+}
+
 /**
  * Fast overrideConfig builder for `RevertToCascadeStep`.
  * Uses lightweight `GetCascadeModelConfigData` (~46KB, ~14ms warm) instead of downloading the entire
@@ -451,6 +572,7 @@ export async function previewAntigravityRevert(
   stepIndex,
   {
     preferredCwd = '',
+    targetText = '',
     execImpl = execFileAsync,
     fetchImpl = globalThis.fetch,
     spawnImpl = spawn,
@@ -474,7 +596,16 @@ export async function previewAntigravityRevert(
   }
 
   let hubs = await discoverAntigravityHubInstances({ execImpl, preferredCwd })
+  let triedEphemeralInitially = false
+  let reusedWarmEphemeral = false
   if (hubs.length === 0 && allowEphemeralHub) {
+    triedEphemeralInitially = true
+    reusedWarmEphemeral = Boolean(
+      ephemeralRevertState.hub
+      && ephemeralRevertState.hub.proc
+      && !ephemeralRevertState.hub.proc.killed
+      && ephemeralRevertState.hub.proc.exitCode === null,
+    )
     const eph = await ensureEphemeralRevertHub({
       execImpl,
       fetchImpl,
@@ -494,16 +625,31 @@ export async function previewAntigravityRevert(
     return { ok: false, error: '未检测到运行中的 Antigravity IDE 语言服务，请先在电脑上打开 Antigravity IDE' }
   }
 
-  const orderedHubs = await probeHubsForTrajectory(hubs, rawConvId, fetchImpl)
+  const orderedHubs = orderHubsForStepIndex(
+    await probeHubsForTrajectory(hubs, rawConvId, fetchImpl),
+    cleanStepIndex,
+  )
   let lastError = ''
-  for (const hub of orderedHubs) {
+  let sawOutOfBounds = false
+  let observedStepCount = -1
+
+  const tryPreviewOnHub = async (hub, { forceLoad = false } = {}) => {
     let stage = 'LoadTrajectory'
     try {
       const headers = {
         'Content-Type': 'application/json',
         'x-codeium-csrf-token': hub.csrfToken,
       }
-      if (!hub.hasTargetTrajectory) {
+      const summaryStepCount = Number(hub.targetSummary?.stepCount)
+      if (Number.isFinite(summaryStepCount) && summaryStepCount >= 0) {
+        observedStepCount = summaryStepCount
+      }
+      let reloadedTrajectory = false
+      const needsLoad =
+        forceLoad
+        || !hub.hasTargetTrajectory
+        || (Number.isFinite(summaryStepCount) && summaryStepCount <= cleanStepIndex)
+      if (needsLoad) {
         await fetchImpl(
           `http://${hub.address}/exa.language_server_pb.LanguageServerService/LoadTrajectory`,
           {
@@ -513,24 +659,66 @@ export async function previewAntigravityRevert(
             ...withRpcTimeout(8000),
           },
         ).catch(() => {})
+        reloadedTrajectory = true
       }
-      stage = 'GetRevertPreview'
-      const resp = await fetchImpl(
-        `http://${hub.address}/exa.language_server_pb.LanguageServerService/GetRevertPreview`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            cascadeId: rawConvId,
-            stepIndex: cleanStepIndex,
-          }),
-          ...withRpcTimeout(8000),
-        },
-      )
-      const data = await resp.json().catch(() => ({}))
-      if (resp.ok && !data?.error && !data?.code) {
+
+      const invokePreview = async targetStepIndex => {
+        stage = 'GetRevertPreview'
+        const resp = await fetchImpl(
+          `http://${hub.address}/exa.language_server_pb.LanguageServerService/GetRevertPreview`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              cascadeId: rawConvId,
+              stepIndex: targetStepIndex,
+            }),
+            ...withRpcTimeout(8000),
+          },
+        )
+        const data = await resp.json().catch(() => ({}))
+        const ok = Boolean(resp.ok && !data?.error && !data?.code)
+        const errMsg = ok ? '' : String(data?.message || data?.error || `HTTP ${resp.status}`).trim()
+        return { ok, data, errMsg }
+      }
+
+      let effectiveStepIndex = cleanStepIndex
+      let attempt = await invokePreview(effectiveStepIndex)
+      if (!attempt.ok && isStepIndexOutOfBoundsError(attempt.errMsg)) {
+        sawOutOfBounds = true
+        if (!reloadedTrajectory) {
+          stage = 'LoadTrajectory'
+          await fetchImpl(
+            `http://${hub.address}/exa.language_server_pb.LanguageServerService/LoadTrajectory`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ cascadeId: rawConvId }),
+              ...withRpcTimeout(8000),
+            },
+          ).catch(() => {})
+          reloadedTrajectory = true
+          attempt = await invokePreview(effectiveStepIndex)
+        }
+        if (!attempt.ok && isStepIndexOutOfBoundsError(attempt.errMsg)) {
+          const { resolvedStepIndex, actualStepCount } = await resolveLiveUserStepIndexOnHub(
+            hub,
+            rawConvId,
+            cleanStepIndex,
+            targetText,
+            fetchImpl,
+          )
+          if (actualStepCount >= 0) observedStepCount = actualStepCount
+          if (resolvedStepIndex >= 0 && resolvedStepIndex !== effectiveStepIndex) {
+            effectiveStepIndex = resolvedStepIndex
+            attempt = await invokePreview(effectiveStepIndex)
+          }
+        }
+      }
+
+      if (attempt.ok) {
         if (hub.kind === 'agy-ephemeral-revert') touchEphemeralRevertHubIdleTimer()
-        const rawList = Array.isArray(data?.codeEditPreviews) ? data.codeEditPreviews : []
+        const rawList = Array.isArray(attempt.data?.codeEditPreviews) ? attempt.data.codeEditPreviews : []
         const files = rawList
           .map(it => normalizeRevertPreviewItem(it, preferredCwd))
           .filter(Boolean)
@@ -538,15 +726,48 @@ export async function previewAntigravityRevert(
           ok: true,
           agentId: `${AGY_IDE_PREFIX}${rawConvId}`,
           cascadeId: rawConvId,
-          stepIndex: cleanStepIndex,
+          stepIndex: effectiveStepIndex,
           engine: hub.kind === 'agy-ephemeral-revert' ? 'agy-ephemeral-hub' : 'connect-rpc',
           files,
           fileCount: files.length,
         }
       }
-      lastError = `${stage}: ${String(data?.message || data?.error || `HTTP ${resp.status}`).trim()}`
+      lastError = `${stage}: ${attempt.errMsg}`
     } catch (err) {
       lastError = `${stage}: ${err?.message || String(err)}`
+    }
+    return null
+  }
+
+  for (const hub of orderedHubs) {
+    const res = await tryPreviewOnHub(hub)
+    if (res) return res
+  }
+
+  if (sawOutOfBounds && allowEphemeralHub && (!triedEphemeralInitially || reusedWarmEphemeral)) {
+    // Running IDE hub (or previously warm ephemeral hub) may hold a stale in-memory trajectory
+    // that lags behind steps written to disk by `agy` ACP CLI. Boot a fresh disk-reading `agy --hub`.
+    shutdownEphemeralRevertHub()
+    const freshEph = await ensureEphemeralRevertHub({
+      execImpl,
+      fetchImpl,
+      spawnImpl,
+      accessImpl,
+      cliPath,
+      home,
+      portAllocator,
+    })
+    if (freshEph.hub) {
+      const res = await tryPreviewOnHub(freshEph.hub, { forceLoad: true })
+      if (res) return res
+    }
+  }
+
+  if (sawOutOfBounds) {
+    const countHint = observedStepCount >= 0 ? `，当前最新步骤总数 ${observedStepCount}` : ''
+    return {
+      ok: false,
+      error: `该消息尚未同步到可撤回检查点或已被撤回（step ${cleanStepIndex}${countHint}），请刷新会话后再试或选择前一条消息`,
     }
   }
   return {
@@ -567,6 +788,7 @@ export async function revertAntigravityToStep(
   {
     conversationOnly = false,
     preferredCwd = '',
+    targetText = '',
     execImpl = execFileAsync,
     fetchImpl = globalThis.fetch,
     spawnImpl = spawn,
@@ -592,7 +814,16 @@ export async function revertAntigravityToStep(
   }
 
   let hubs = await discoverAntigravityHubInstances({ execImpl, preferredCwd })
+  let triedEphemeralInitially = false
+  let reusedWarmEphemeral = false
   if (hubs.length === 0 && allowEphemeralHub) {
+    triedEphemeralInitially = true
+    reusedWarmEphemeral = Boolean(
+      ephemeralRevertState.hub
+      && ephemeralRevertState.hub.proc
+      && !ephemeralRevertState.hub.proc.killed
+      && ephemeralRevertState.hub.proc.exitCode === null,
+    )
     const eph = await ensureEphemeralRevertHub({
       execImpl,
       fetchImpl,
@@ -612,16 +843,31 @@ export async function revertAntigravityToStep(
     return { ok: false, error: '未检测到运行中的 Antigravity IDE 语言服务，请先在电脑上打开 Antigravity IDE' }
   }
 
-  const orderedHubs = await probeHubsForTrajectory(hubs, rawConvId, fetchImpl)
+  const orderedHubs = orderHubsForStepIndex(
+    await probeHubsForTrajectory(hubs, rawConvId, fetchImpl),
+    cleanStepIndex,
+  )
   let lastError = ''
-  for (const hub of orderedHubs) {
+  let sawOutOfBounds = false
+  let observedStepCount = -1
+
+  const tryRevertOnHub = async (hub, { forceLoad = false } = {}) => {
     let stage = 'LoadTrajectory'
     try {
       const headers = {
         'Content-Type': 'application/json',
         'x-codeium-csrf-token': hub.csrfToken,
       }
-      if (!hub.hasTargetTrajectory) {
+      const summaryStepCount = Number(hub.targetSummary?.stepCount)
+      if (Number.isFinite(summaryStepCount) && summaryStepCount >= 0) {
+        observedStepCount = summaryStepCount
+      }
+      let reloadedTrajectory = false
+      const needsLoad =
+        forceLoad
+        || !hub.hasTargetTrajectory
+        || (Number.isFinite(summaryStepCount) && summaryStepCount <= cleanStepIndex)
+      if (needsLoad) {
         await fetchImpl(
           `http://${hub.address}/exa.language_server_pb.LanguageServerService/LoadTrajectory`,
           {
@@ -631,6 +877,7 @@ export async function revertAntigravityToStep(
             ...withRpcTimeout(8000),
           },
         ).catch(() => {})
+        reloadedTrajectory = true
       }
       // Best-effort cancel any in-flight invocation before reverting
       stage = 'CancelCascadeInvocation'
@@ -652,34 +899,74 @@ export async function revertAntigravityToStep(
         fetchImpl,
       ).catch(() => undefined)
 
-      stage = 'RevertToCascadeStep'
-      const resp = await fetchImpl(
-        `http://${hub.address}/exa.language_server_pb.LanguageServerService/RevertToCascadeStep`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            cascadeId: rawConvId,
-            stepIndex: cleanStepIndex,
-            ...(overrideConfig ? { overrideConfig } : {}),
-            conversationOnly: onlyChat,
-          }),
-          ...withRpcTimeout(14000),
-        },
-      )
-      const data = await resp.json().catch(() => ({}))
-      if (resp.ok && !data?.error && !data?.code) {
+      const invokeRevert = async targetStepIndex => {
+        stage = 'RevertToCascadeStep'
+        const resp = await fetchImpl(
+          `http://${hub.address}/exa.language_server_pb.LanguageServerService/RevertToCascadeStep`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              cascadeId: rawConvId,
+              stepIndex: targetStepIndex,
+              ...(overrideConfig ? { overrideConfig } : {}),
+              conversationOnly: onlyChat,
+            }),
+            ...withRpcTimeout(14000),
+          },
+        )
+        const data = await resp.json().catch(() => ({}))
+        const ok = Boolean(resp.ok && !data?.error && !data?.code)
+        const errMsg = ok ? '' : String(data?.message || data?.error || `HTTP ${resp.status}`).trim()
+        return { ok, data, errMsg }
+      }
+
+      let effectiveStepIndex = cleanStepIndex
+      let attempt = await invokeRevert(effectiveStepIndex)
+      if (!attempt.ok && isStepIndexOutOfBoundsError(attempt.errMsg)) {
+        sawOutOfBounds = true
+        if (!reloadedTrajectory) {
+          stage = 'LoadTrajectory'
+          await fetchImpl(
+            `http://${hub.address}/exa.language_server_pb.LanguageServerService/LoadTrajectory`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ cascadeId: rawConvId }),
+              ...withRpcTimeout(8000),
+            },
+          ).catch(() => {})
+          reloadedTrajectory = true
+          attempt = await invokeRevert(effectiveStepIndex)
+        }
+        if (!attempt.ok && isStepIndexOutOfBoundsError(attempt.errMsg)) {
+          const { resolvedStepIndex, actualStepCount } = await resolveLiveUserStepIndexOnHub(
+            hub,
+            rawConvId,
+            cleanStepIndex,
+            targetText,
+            fetchImpl,
+          )
+          if (actualStepCount >= 0) observedStepCount = actualStepCount
+          if (resolvedStepIndex >= 0 && resolvedStepIndex !== effectiveStepIndex) {
+            effectiveStepIndex = resolvedStepIndex
+            attempt = await invokeRevert(effectiveStepIndex)
+          }
+        }
+      }
+
+      if (attempt.ok) {
         if (hub.kind === 'agy-ephemeral-revert') touchEphemeralRevertHubIdleTimer()
         invalidateLiveSummariesCache()
         sessionParseCache.delete(rawConvId)
-        await recordLocalRevertCeiling(rawConvId, cleanStepIndex, brainDirs)
-        const rawUris = Array.isArray(data?.metadata?.revertedUris) ? data.metadata.revertedUris : []
+        await recordLocalRevertCeiling(rawConvId, effectiveStepIndex, brainDirs)
+        const rawUris = Array.isArray(attempt.data?.metadata?.revertedUris) ? attempt.data.metadata.revertedUris : []
         const revertedFiles = rawUris.map(u => normalizeRevertFilePath(u, preferredCwd)).filter(f => f.fileUri)
         return {
           ok: true,
           agentId: `${AGY_IDE_PREFIX}${rawConvId}`,
           cascadeId: rawConvId,
-          stepIndex: cleanStepIndex,
+          stepIndex: effectiveStepIndex,
           conversationOnly: onlyChat,
           engine: hub.kind === 'agy-ephemeral-revert' ? 'agy-ephemeral-hub' : 'connect-rpc',
           revertedFiles,
@@ -691,9 +978,40 @@ export async function revertAntigravityToStep(
               : '✅ 已撤回对话并还原代码',
         }
       }
-      lastError = `${stage}: ${String(data?.message || data?.error || `HTTP ${resp.status}`).trim()}`
+      lastError = `${stage}: ${attempt.errMsg}`
     } catch (err) {
       lastError = `${stage}: ${err?.message || String(err)}`
+    }
+    return null
+  }
+
+  for (const hub of orderedHubs) {
+    const res = await tryRevertOnHub(hub)
+    if (res) return res
+  }
+
+  if (sawOutOfBounds && allowEphemeralHub && (!triedEphemeralInitially || reusedWarmEphemeral)) {
+    shutdownEphemeralRevertHub()
+    const freshEph = await ensureEphemeralRevertHub({
+      execImpl,
+      fetchImpl,
+      spawnImpl,
+      accessImpl,
+      cliPath,
+      home,
+      portAllocator,
+    })
+    if (freshEph.hub) {
+      const res = await tryRevertOnHub(freshEph.hub, { forceLoad: true })
+      if (res) return res
+    }
+  }
+
+  if (sawOutOfBounds) {
+    const countHint = observedStepCount >= 0 ? `，当前最新步骤总数 ${observedStepCount}` : ''
+    return {
+      ok: false,
+      error: `该消息尚未同步到可撤回检查点或已被撤回（step ${cleanStepIndex}${countHint}），请刷新会话后再试或选择前一条消息`,
     }
   }
   return {
