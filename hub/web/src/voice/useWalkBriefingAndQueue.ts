@@ -516,6 +516,7 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
           voiceSessionId: voiceSessionIdRef.current,
           detailLevel: cfg.prefs.briefingDetail || 'detailed',
           lang: activeLang,
+          replyMode: 'live',
         }),
       });
       const data = await res.json().catch(() => null);

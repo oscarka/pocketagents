@@ -2416,6 +2416,14 @@ export function createHubServer({
           return { status: outcome.ok ? 200 : 404, json: outcome }
         }
 
+        if (method === 'POST' && pathname === '/api/voice/siri-action') {
+          const outcome = await voiceCopilot.handleSiriAction(body || {})
+          logger?.info?.(
+            `[voice-siri] action=${String(body?.action || 'reply')} text=${JSON.stringify(String(body?.text || '').slice(0, 60))} code=${outcome?.code || String(body?.code || '-')} exec=${outcome?.executed ? 1 : 0} ok=${outcome?.ok ? 1 : 0} ms=${outcome?.latencyMs ?? 0}`,
+          )
+          return { status: outcome.ok ? 200 : 400, json: outcome }
+        }
+
         if (method === 'POST' && pathname === '/api/voice/diag') {
           const nowMs = hub.now ? hub.now() : Date.now()
           const rawEvents = Array.isArray(body?.events) ? body.events.slice(-20) : [body || {}]

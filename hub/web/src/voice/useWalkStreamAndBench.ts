@@ -423,6 +423,7 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
     if (isAutoFollowUp) {
       const canListen = await canNativeAutoListenNow();
       if (!canListen) {
+        postNativeVoiceDiag('bg_auto_listen_skipped', `hidden=${isHiddenBg ? 1 : 0}`);
         if (configRef.current?.prefs?.duckMusicMode !== false) {
           setWalkAudioSessionMode('ambient');
         }

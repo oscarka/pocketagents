@@ -375,6 +375,8 @@ export const pushServiceMethods = {
           hostId,
           hostName,
           agentId: app.agentId,
+          sessionTitle: String(matchedTask?.title || app.title || '').slice(0, 80),
+          title: String(app.promptTitle || app.title || app.toolName || '').slice(0, 100),
           code: app.code,
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(app.agentId || '')}`,
         },

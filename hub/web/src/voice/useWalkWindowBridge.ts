@@ -384,11 +384,13 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
           setLastReplyText(spokenReply);
           setLastActionBadge(
             kind === 'approval'
-              ? `🔔 ${item.approval?.slot ? `${item.approval.slot}号` : '后台已播'}待审批 ${code}`
+              ? (item.announcedBySiri
+                ? `🎧 Siri 已播报待审批 ${code}`
+                : `🔔 ${item.approval?.slot ? `${item.approval.slot}号` : '后台已播'}待审批 ${code}`)
               : `✅ 后台已播报${item.summarizedByBrain ? ' · AI 摘要' : ''}`,
           );
         }
-        if (spokenAt > latestFreshSpokenAt && (kind === 'approval' || kind === 'completed')) {
+        if (!item.announcedBySiri && spokenAt > latestFreshSpokenAt && (kind === 'approval' || kind === 'completed')) {
           latestFreshSpokenAt = spokenAt;
           latestFreshSpokenKind = kind;
         }

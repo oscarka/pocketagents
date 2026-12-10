@@ -457,9 +457,12 @@ export function validateHumanApprovalExplanation(rawCandidate = '', approval = {
   return { ok: true, text: cleaned }
 }
 
-export function formatApprovalBriefingSpeech(approval = {}, { totalCount = 1, humanSummary = '', lang = 'zh' } = {}) {
+export function formatApprovalBriefingSpeech(approval = {}, { totalCount = 1, humanSummary = '', lang = 'zh', replyMode = 'live' } = {}) {
   if (!approval) return ''
   const isEn = normalizeVoiceLang(lang) === 'en'
+  const cleanReplyMode = ['siri_announce', 'siri_wake', 'live'].includes(String(replyMode || '').trim().toLowerCase())
+    ? String(replyMode).trim().toLowerCase()
+    : 'live'
   const slot = Number(approval.slot) || 1
   const host = String(approval.hostName || approval.hostId || (isEn ? 'your computer' : '电脑')).trim()
   const sess = String(approval.sessionTitle || '').trim()
@@ -477,14 +480,22 @@ export function formatApprovalBriefingSpeech(approval = {}, { totalCount = 1, hu
         .map((o, i) => `Option ${i + 1}, ${sanitizeTextForVoiceBriefing(typeof o === 'string' ? o : (o?.label || ''), 32)}`)
         .filter(Boolean)
         .join('; ')
-      const suffix = totalCount > 1 ? `Say #${slot} and which option to pick.` : 'Say which option to pick.'
+      const suffix = cleanReplyMode === 'siri_announce'
+        ? (totalCount > 1 ? `After this, reply ${slotTag} and which option to pick.` : 'After this, reply which option to pick.')
+        : cleanReplyMode === 'siri_wake'
+          ? 'Mic is off in background. Say Hey Siri reply in PocketAgents, or tap the notification.'
+          : (totalCount > 1 ? `Say #${slot} and which option to pick.` : 'Say which option to pick.')
       return `Question ${slotTag} from ${who}: ${qText}${optStr ? `. ${optStr}. ` : '. '}${suffix}`
     }
     const optStr = opts
       .map((o, i) => `选项${i + 1}，${sanitizeTextForVoiceBriefing(typeof o === 'string' ? o : (o?.label || ''), 24)}`)
       .filter(Boolean)
       .join('；')
-    const suffix = totalCount > 1 ? `请说${slotTag}选第几个。` : '请直接说选第几个。'
+    const suffix = cleanReplyMode === 'siri_announce'
+      ? (totalCount > 1 ? `播完直接说${slotTag}选第几个。` : '播完直接说选第几个。')
+      : cleanReplyMode === 'siri_wake'
+        ? '当前后台未开麦，可喊 Siri 回复审批，或点通知选择。'
+        : (totalCount > 1 ? `请说${slotTag}选第几个。` : '请直接说选第几个。')
     return `${slotTag}提问，${who}问你：${qText}${optStr ? `。${optStr}。` : '。'}${suffix}`
   }
 
@@ -502,9 +513,19 @@ export function formatApprovalBriefingSpeech(approval = {}, { totalCount = 1, hu
         .join(', ')}. `
     }
     if (approval.riskLevel === 'L2') {
+      if (cleanReplyMode === 'siri_wake') {
+        return `High-risk approval ${slotTag} on ${who}: ${cleanSummary}. Tap the notification to confirm, or unlock for voice PIN.`
+      }
+      if (cleanReplyMode === 'siri_announce') {
+        return `High-risk approval ${slotTag} on ${who}: ${cleanSummary}. Reply approve ${slotTag} for a confirmation PIN, or reply reject.`
+      }
       return `High-risk approval ${slotTag} on ${who}: ${cleanSummary}. Say approve ${slotTag} for a confirmation PIN, or say reject.`
     }
-    const replyCue = totalCount > 1 ? `Say approve ${slotTag} or reject ${slotTag}.` : 'Say approve or reject.'
+    const replyCue = cleanReplyMode === 'siri_announce'
+      ? (totalCount > 1 ? `After this, reply approve ${slotTag} or reject ${slotTag}.` : 'After this, reply approve or reject.')
+      : cleanReplyMode === 'siri_wake'
+        ? 'Mic is off in background. Say Hey Siri approve in PocketAgents, or tap the notification.'
+        : (totalCount > 1 ? `Say approve ${slotTag} or reject ${slotTag}.` : 'Say approve or reject.')
     return `Approval ${slotTag} on ${who}: ${cleanSummary}. ${optHint}${replyCue}`
   }
 
@@ -519,9 +540,19 @@ export function formatApprovalBriefingSpeech(approval = {}, { totalCount = 1, hu
   }
 
   if (approval.riskLevel === 'L2') {
+    if (cleanReplyMode === 'siri_wake') {
+      return `${slotTag}高危待审批，${who}：${cleanSummary}。高危操作请点通知确认，或亮屏语音核对确认码。`
+    }
+    if (cleanReplyMode === 'siri_announce') {
+      return `${slotTag}高危待审批，${who}：${cleanSummary}。播完直接说放行${slotTag}获取确认码，或说拒绝。`
+    }
     return `${slotTag}高危待审批，${who}：${cleanSummary}。如需放行请说放行${slotTag}触发确认码，或说拒绝。`
   }
-  const replyCue = totalCount > 1 ? `请说放行${slotTag}或拒绝${slotTag}。` : '请说放行或拒绝。'
+  const replyCue = cleanReplyMode === 'siri_announce'
+    ? (totalCount > 1 ? `播完直接说同意${slotTag}或拒绝${slotTag}。` : '播完直接说同意或拒绝。')
+    : cleanReplyMode === 'siri_wake'
+      ? '当前后台未开麦，可喊 Siri 同意审批，或点通知确认。'
+      : (totalCount > 1 ? `请说放行${slotTag}或拒绝${slotTag}。` : '请说放行或拒绝。')
   return `${slotTag}待审批，${who}：${cleanSummary}。${optHint}${replyCue}`
 }
 

@@ -1,6 +1,7 @@
 import { normalizeVoiceLang } from '../voice-harness.js'
-import { splitIntoProgressiveTtsChunks } from './audio-and-pin.js'
+import { formatPinForSpeech, splitIntoProgressiveTtsChunks } from './audio-and-pin.js'
 import {
+  buildAmbiguousApprovalsReply,
   formatApprovalBriefingSpeech,
   sanitizeTextForVoiceBriefing,
   translateApprovalDeterministic,
@@ -136,10 +137,14 @@ export const briefingAndDeviceMethods = {
     voiceSessionId = 'default',
     detailLevel = '',
     lang = '',
+    replyMode = 'live',
   } = {}) {
     const t0 = this.now()
     const effectiveLang = normalizeVoiceLang(lang)
     const isEn = effectiveLang === 'en'
+    const cleanReplyMode = ['siri_announce', 'siri_wake', 'live'].includes(String(replyMode || '').trim().toLowerCase())
+      ? String(replyMode).trim().toLowerCase()
+      : 'live'
     const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: hostId, activeSessionId: agentId })
 
     if (kind === 'approval') {
@@ -160,17 +165,25 @@ export const briefingAndDeviceMethods = {
         }
       }
       const focused = this.setFocusedApproval(voiceSessionId, approval)
+      // Also mirror into shared 'siri-bg' focus so Siri AppIntents / Siri Reply Extension
+      // invoked right after a background briefing always know the exact announced approval.
+      if (voiceSessionId !== 'siri-bg') {
+        this.setFocusedApproval('siri-bg', approval)
+      }
       const explained = await this.explainApprovalForVoice(approval, { profileId, lang: effectiveLang })
       const spokenReply = formatApprovalBriefingSpeech(approval, {
         totalCount: ctx.pendingApprovals.length,
         humanSummary: explained.summary,
         lang: effectiveLang,
+        replyMode: cleanReplyMode,
       })
       return {
         ok: true,
         kind: 'approval',
+        replyMode: cleanReplyMode,
         latencyMs: this.now() - t0,
         explainedByBrain: explained.explainedByBrain,
+        briefingSummary: explained.summary || '',
         spokenReply,
         spokenChunks: splitIntoProgressiveTtsChunks(spokenReply),
         focusedApproval: focused,
@@ -418,6 +431,173 @@ export const briefingAndDeviceMethods = {
       }
     } catch {
       return { ok: false, error: 'invalid_json_summary' }
+    }
+  },
+
+  /**
+   * Unified background execution endpoint for iOS Siri AppIntents ("Siri，同意审批"),
+   * Siri Announce Notifications hands-free voice replies (`INSendMessageIntent`),
+   * and Lock Screen notification quick-action buttons (`PA_APPROVE` / `PA_REJECT` / `PA_REPLY`).
+   */
+  async handleSiriAction({
+    action = 'reply',
+    text = '',
+    hostId = '',
+    code = '',
+    agentId = '',
+    profileId = '',
+    voiceSessionId = 'siri-bg',
+    lang = '',
+  } = {}) {
+    const t0 = this.now()
+    const cleanAction = String(action || 'reply').trim().toLowerCase()
+    const cleanText = String(text || '').trim()
+    const cleanHostId = String(hostId || '').trim()
+    const cleanCode = String(code || '').trim().toUpperCase()
+    const cleanAgentId = String(agentId || '').trim()
+    const effectiveLang = normalizeVoiceLang(lang || (/[\u3400-\u9fff]/.test(cleanText) ? 'zh' : 'zh'))
+    const isEn = effectiveLang === 'en'
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: cleanHostId, activeSessionId: cleanAgentId })
+
+    const explicitFocus = cleanCode
+      ? ctx.pendingApprovals.find(a => a.code === cleanCode && (!cleanHostId || a.hostId === cleanHostId)) || null
+      : null
+    const freshFocus = explicitFocus
+      || this.getFreshFocusedApproval(voiceSessionId)
+      || this.getFreshFocusedApproval('siri-bg')
+      || this.getFreshFocusedApproval('native-bg')
+      || null
+
+    if (cleanAction === 'approve' || cleanAction === 'reject') {
+      const scoped = cleanHostId
+        ? ctx.pendingApprovals.filter(a => a.hostId === cleanHostId)
+        : ctx.pendingApprovals
+      const list = scoped.length > 0 ? scoped : ctx.pendingApprovals
+      if (list.length === 0) {
+        return {
+          ok: true,
+          executed: false,
+          reason: 'no_pending',
+          latencyMs: this.now() - t0,
+          spokenReply: isEn ? 'There are no pending approvals right now.' : '当前没有待处理的审批。',
+        }
+      }
+
+      let approval = explicitFocus
+      if (!approval && cleanAgentId) {
+        const byAgent = list.filter(a => a.agentId === cleanAgentId)
+        if (byAgent.length === 1) approval = byAgent[0]
+      }
+      if (!approval && list.length === 1) {
+        approval = list[0]
+      }
+      if (!approval && freshFocus?.code) {
+        approval = list.find(
+          a => a.code === String(freshFocus.code).toUpperCase()
+            && (!freshFocus.hostId || a.hostId === freshFocus.hostId),
+        ) || null
+      }
+      if (!approval) {
+        return {
+          ok: true,
+          executed: false,
+          ambiguous: true,
+          latencyMs: this.now() - t0,
+          spokenReply: buildAmbiguousApprovalsReply(list, effectiveLang),
+        }
+      }
+
+      const exec = this._executeValidatedAction(
+        {
+          type: cleanAction,
+          hostId: approval.hostId,
+          code: approval.code,
+          slot: approval.slot,
+          agentId: approval.agentId,
+        },
+        ctx,
+        {
+          voiceSessionId,
+          focusedApproval: approval,
+          lang: effectiveLang,
+        },
+      )
+
+      if (exec?.requiresPin && exec?.pinChallenge?.pin) {
+        const spokenPin = formatPinForSpeech(exec.pinChallenge.pin, effectiveLang)
+        return {
+          ok: true,
+          executed: false,
+          requiresPin: true,
+          code: approval.code,
+          hostId: approval.hostId,
+          latencyMs: this.now() - t0,
+          spokenReply: isEn
+            ? `This is a high-risk action. Please reply with confirmation PIN ${spokenPin}, or tap the notification.`
+            : `这是高危操作，请回复确认码 ${spokenPin}，或点开通知确认。`,
+        }
+      }
+
+      const label = sanitizeTextForVoiceBriefing(approval.sessionTitle || approval.hostName || '', 18).replace(/[。！？.!?]+$/g, '')
+      if (exec?.executed) {
+        return {
+          ok: true,
+          executed: true,
+          action: cleanAction,
+          code: approval.code,
+          hostId: approval.hostId,
+          latencyMs: this.now() - t0,
+          spokenReply: isEn
+            ? (cleanAction === 'approve'
+              ? `Approved${label ? ` for ${label}` : ''}.`
+              : `Rejected${label ? ` for ${label}` : ''}.`)
+            : (cleanAction === 'approve'
+              ? `已放行${label ? `「${label}」的` : ''}审批。`
+              : `已拒绝${label ? `「${label}」的` : ''}审批。`),
+        }
+      }
+
+      return {
+        ok: false,
+        executed: false,
+        code: approval.code,
+        hostId: approval.hostId,
+        latencyMs: this.now() - t0,
+        error: exec?.error || 'approval_failed',
+        spokenReply: isEn
+          ? `Could not complete approval: ${exec?.error || 'computer offline'}.`
+          : `审批执行失败：${exec?.error || '电脑暂未在线'}。`,
+      }
+    }
+
+    if (!cleanText) {
+      return {
+        ok: false,
+        executed: false,
+        latencyMs: this.now() - t0,
+        error: 'empty_text',
+        spokenReply: isEn ? 'Please say approve, reject, or your instruction.' : '请说出同意、拒绝或具体指令。',
+      }
+    }
+
+    const turn = await this.runBrainTurn({
+      text: cleanText,
+      voiceSessionId,
+      activeHostId: cleanHostId || freshFocus?.hostId || '',
+      activeSessionId: cleanAgentId || freshFocus?.agentId || '',
+      focusedApproval: freshFocus,
+      profileId,
+      lang: effectiveLang,
+    })
+    return {
+      ok: Boolean(turn?.ok),
+      executed: Boolean(turn?.execution?.executed),
+      requiresPin: Boolean(turn?.execution?.requiresPin || turn?.pinChallenge),
+      action: turn?.action?.type || 'none',
+      code: turn?.execution?.commandPayload?.code || turn?.action?.code || cleanCode,
+      hostId: turn?.execution?.hostId || turn?.action?.hostId || cleanHostId,
+      latencyMs: this.now() - t0,
+      spokenReply: String(turn?.spokenReply || (isEn ? 'Done.' : '已收到。')).trim(),
     }
   },
 }

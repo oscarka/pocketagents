@@ -142,11 +142,13 @@ export function buildApnsPayload(payloadObj = {}) {
     || eventType === 'completed'
     || eventType === 'failed'
   )
+  const isApproval = eventType === 'approval'
   const aps = {
     alert: { title, body },
     sound: 'default',
     ...(Number.isFinite(badgeNum) && badgeNum >= 0 ? { badge: Math.min(99, Math.floor(badgeNum)) } : {}),
     ...(wakeForWalkBriefing ? { 'content-available': 1 } : {}),
+    ...(isApproval ? { 'mutable-content': 1, category: 'PA_APPROVAL' } : {}),
     'interruption-level': isUrgent ? 'time-sensitive' : 'active',
   }
   return {
@@ -154,7 +156,10 @@ export function buildApnsPayload(payloadObj = {}) {
     dsh: {
       type: eventType,
       hostId: String(payloadObj.data?.hostId || ''),
+      hostName: String(payloadObj.data?.hostName || ''),
       agentId: String(payloadObj.data?.agentId || ''),
+      sessionTitle: String(payloadObj.data?.sessionTitle || ''),
+      title: String(payloadObj.data?.title || ''),
       code: String(payloadObj.data?.code || ''),
       url: String(payloadObj.data?.url || '/'),
       tag: String(payloadObj.tag || 'dsh-notify'),
