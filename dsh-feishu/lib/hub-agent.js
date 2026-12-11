@@ -3490,15 +3490,45 @@ export class HubAgent {
         case 'upgrade_agent':
         case 'upgrade_turbo': {
           const runExec = this.execImpl || execFileAsync
+          let gitSyncOk = false
+          let gitSyncErr = ''
           try {
-            await runExec('git', ['-C', REPO_ROOT, 'fetch', 'origin', 'main'], { timeout: 30_000 })
-            await runExec('git', ['-C', REPO_ROOT, 'checkout', 'main'], { timeout: 15_000 })
-            await runExec('git', ['-C', REPO_ROOT, 'pull', '--ff-only', 'origin', 'main'], { timeout: 30_000 })
-          } catch {
+            // Prefer shallow single-branch fetch (90s timeout) so cross-region/domestic links
+            // and hosts previously on a feature branch reliably update refs/remotes/origin/main.
+            await runExec(
+              'git',
+              ['-C', REPO_ROOT, 'fetch', '--depth', '1', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
+              { timeout: 90_000 },
+            )
+            await runExec('git', ['-C', REPO_ROOT, 'checkout', '-f', '-B', 'main', 'origin/main'], { timeout: 20_000 })
+            gitSyncOk = true
+          } catch (firstErr) {
+            gitSyncErr = safeError(firstErr)
             try {
+              await runExec(
+                'git',
+                ['-C', REPO_ROOT, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
+                { timeout: 90_000 },
+              )
+              await runExec('git', ['-C', REPO_ROOT, 'checkout', '-f', '-B', 'main', 'origin/main'], { timeout: 20_000 })
               await runExec('git', ['-C', REPO_ROOT, 'reset', '--hard', 'origin/main'], { timeout: 25_000 })
-            } catch { }
+              gitSyncOk = true
+              gitSyncErr = ''
+            } catch (secondErr) {
+              gitSyncErr = safeError(secondErr) || gitSyncErr
+            }
           }
+          if (!gitSyncOk) {
+            return {
+              ok: false,
+              error: `拉取最新代码失败：${gitSyncErr || 'Git 网络超时，请稍后重试'}`,
+            }
+          }
+          let updatedVer = ''
+          try {
+            const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
+            updatedVer = String(pkg?.version || '').trim()
+          } catch { }
           try {
             await runExec(join(REPO_ROOT, 'dsh-turbo', 'enable-turbo.sh'), [], { timeout: 10_000 })
           } catch { }
@@ -3532,8 +3562,11 @@ export class HubAgent {
           }
           return {
             ok: true,
+            ...(updatedVer ? { version: updatedVer } : {}),
             engine: getTurboNativeBinaryPath() ? 'rust-native' : 'node-fsevents',
-            message: '⚡ 已同步最新代码并在后台热重启电脑端服务',
+            message: updatedVer
+              ? `⚡ 已同步最新代码 (v${updatedVer}) 并在后台热重启电脑端服务`
+              : '⚡ 已同步最新代码并在后台热重启电脑端服务',
           }
         }
         // 兼容两种叫法：Web UI 早期发 remote_toggle/enable，插件内部统一用 remote_mode/active

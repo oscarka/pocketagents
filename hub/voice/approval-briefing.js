@@ -36,7 +36,7 @@ export function extractSpokenSlotNumber(text = '') {
   if (m1) {
     return parseSmallZhOrDigit(m1[1] || m1[2] || m1[3] || m1[4])
   }
-  const m2 = /(?:批准|放行|拒绝|取消|同意|允许|跳过|驳回)\s*(?:第\s*)?([1-9一二两三四五六七八九])(?:\s*(?:号|条|个))?(?!\s*(?:项|选项|方案))/i.exec(raw)
+  const m2 = /(?:批准|放行|放心|拒绝|取消|同意|允许|跳过|驳回)\s*(?:第\s*)?([1-9一二两三四五六七八九])(?:\s*(?:号|条|个))?(?!\s*(?:项|选项|方案))/i.exec(raw)
   if (m2) {
     return parseSmallZhOrDigit(m2[1])
   }

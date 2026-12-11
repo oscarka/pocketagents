@@ -8,6 +8,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const rootDir = resolve(__dirname, '../..')
 
 test('v1.0.0 manifest version parity and clean npm packaging', () => {
+  const rootPkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
+  const expectedVer = rootPkg.version
+  assert.match(expectedVer, /^1\.\d+\.\d+$/, 'root package.json must be v1.x.y')
   const manifestPaths = [
     'package.json',
     'dsh-feishu/package.json',
@@ -18,13 +21,12 @@ test('v1.0.0 manifest version parity and clean npm packaging', () => {
   ]
   for (const rel of manifestPaths) {
     const json = JSON.parse(readFileSync(resolve(rootDir, rel), 'utf8'))
-    assert.equal(json.version, '1.0.0', `${rel} must report version 1.0.0`)
+    assert.equal(json.version, expectedVer, `${rel} must match root version ${expectedVer}`)
   }
   const mp = JSON.parse(readFileSync(resolve(rootDir, '.claude-plugin/marketplace.json'), 'utf8'))
-  assert.equal(mp.metadata.version, '1.0.0')
-  assert.equal(mp.plugins[0].version, '1.0.0')
+  assert.equal(mp.metadata.version, expectedVer)
+  assert.equal(mp.plugins[0].version, expectedVer)
 
-  const rootPkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
   assert.ok(!rootPkg.files.includes('scripts/*.mjs'), 'npm files must not include wildcard scripts/*.mjs')
   assert.ok(rootPkg.files.includes('scripts/cli.mjs'))
   assert.ok(rootPkg.files.includes('scripts/register-dsh-desktop-bridge.mjs'))

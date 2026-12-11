@@ -226,20 +226,17 @@ export function createOverlayRouter(deps = {}) {
         if (now() - startedAt > 400) {
           tracking = false;
           detachOriginListeners();
-          flushDeferredChatRender();
           return;
         }
         if (dx <= -8 || (Math.abs(dy) >= 12 && Math.abs(dy) > Math.abs(dx) * 1.12)) {
           tracking = false;
           detachOriginListeners();
-          flushDeferredChatRender();
           return;
         }
         if (dx >= 10 && dx >= Math.abs(dy) * 1.1) {
           if (canScrollHorizontally(originTarget || event.target, dx)) {
             tracking = false;
             detachOriginListeners();
-            flushDeferredChatRender();
             return;
           }
           decided = true;
@@ -248,7 +245,6 @@ export function createOverlayRouter(deps = {}) {
         } else if (Math.hypot(dx, dy) > 26) {
           tracking = false;
           detachOriginListeners();
-          flushDeferredChatRender();
           return;
         } else {
           return;

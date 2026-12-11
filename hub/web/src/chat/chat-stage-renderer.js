@@ -20,6 +20,79 @@ import { computeChangedFilesMeta } from '../media/file-preview-controller.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
 
+/**
+ * Build deterministic per-bubble anchor keys invariant to prepending older turns
+ * and tail-expanding truncated earlier turns (counts identical heads from the tail backwards).
+ */
+export function buildStableMsgAnchorKeys(msgs = []) {
+  const keys = new Array(msgs.length);
+  const tailOcc = new Map();
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    const role = String(m?.role || 'assistant');
+    if (typeof m?.stepIndex === 'number' && Number.isFinite(m.stepIndex) && m.stepIndex >= 0) {
+      keys[i] = `${role}:s:${m.stepIndex}`;
+      continue;
+    }
+    const rawHead = String(m?.text || m?.thinking || '')
+      .replace(/\s+/g, '')
+      .slice(0, 24);
+    const base = `${role}:h:${rawHead}`;
+    const occ = (tailOcc.get(base) || 0) + 1;
+    tailOcc.set(base, occ);
+    keys[i] = `${base}#${occ}`;
+  }
+  return keys;
+}
+
+export function captureViewportMessageAnchor(boxEl) {
+  if (!boxEl || typeof boxEl.querySelectorAll !== 'function' || typeof boxEl.getBoundingClientRect !== 'function') {
+    return null;
+  }
+  const boxRect = boxEl.getBoundingClientRect();
+  if (!boxRect || !Number.isFinite(boxRect.top)) return null;
+  const nodes = Array.from(boxEl.querySelectorAll('[data-msg-anchor]'));
+  if (!nodes.length) return null;
+  const readKey = el => String(el?.dataset?.msgAnchor || el?.getAttribute?.('data-msg-anchor') || '');
+  let picked = null;
+  for (const el of nodes) {
+    if (typeof el.getBoundingClientRect !== 'function') continue;
+    const rect = el.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.top)) continue;
+    const bottom = Number.isFinite(rect.bottom) ? rect.bottom : rect.top + 40;
+    if (bottom > boxRect.top + 8) {
+      picked = { key: readKey(el), offsetTop: rect.top - boxRect.top };
+      break;
+    }
+  }
+  if (!picked) {
+    const lastEl = nodes[nodes.length - 1];
+    if (lastEl && typeof lastEl.getBoundingClientRect === 'function') {
+      const rect = lastEl.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.top)) {
+        picked = { key: readKey(lastEl), offsetTop: rect.top - boxRect.top };
+      }
+    }
+  }
+  return picked && picked.key ? picked : null;
+}
+
+export function restoreViewportMessageAnchor(boxEl, anchor) {
+  if (!boxEl || !anchor || !anchor.key || typeof boxEl.querySelectorAll !== 'function' || typeof boxEl.getBoundingClientRect !== 'function') {
+    return false;
+  }
+  const nodes = Array.from(boxEl.querySelectorAll('[data-msg-anchor]'));
+  const match = nodes.find(el => String(el?.dataset?.msgAnchor || el?.getAttribute?.('data-msg-anchor') || '') === anchor.key);
+  if (!match || typeof match.getBoundingClientRect !== 'function') return false;
+  const boxRect = boxEl.getBoundingClientRect();
+  const matchRect = match.getBoundingClientRect();
+  if (!boxRect || !matchRect || !Number.isFinite(boxRect.top) || !Number.isFinite(matchRect.top)) return false;
+  const nextTop = (boxEl.scrollTop || 0) + (matchRect.top - boxRect.top) - anchor.offsetTop;
+  const maxTop = Math.max(0, (boxEl.scrollHeight || 0) - (boxEl.clientHeight || 0));
+  boxEl.scrollTop = Math.max(0, Math.min(maxTop, Math.round(nextTop)));
+  return true;
+}
+
 export function parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId = null) {
   let raw = String(m?.text || '').trim();
   const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
@@ -358,7 +431,11 @@ export function createChatStageRenderer(deps = {}) {
         renderAll();
         if (
           getActiveSessionId() === sessionId &&
-          (getChatPinnedToBottom() || isAnchorLatestReplyPending(sessionId))
+          (
+            getChatPinnedToBottom() ||
+            isAnchorLatestReplyPending(sessionId) ||
+            pendingRestoreScrollBySession.has(sessionId)
+          )
         ) {
           scheduleChatPaintAndScrollSync(sessionId);
         }
@@ -557,7 +634,7 @@ export function createChatStageRenderer(deps = {}) {
         (installingAgyCliMap[s.hostId] && now() - installingAgyCliMap[s.hostId] < 180000)
       );
       const isUpgradingThisHost = Boolean(
-        upgradingHostMap[s.hostId] && now() - upgradingHostMap[s.hostId] < 45000
+        upgradingHostMap[s.hostId] && now() - upgradingHostMap[s.hostId] < 95000
       );
       const needsUpgradeFirst = Boolean(
         isLegacyDegraded && (!hostVer || compareSemver(hostVer, '0.9.34') < 0)
@@ -825,6 +902,7 @@ export function createChatStageRenderer(deps = {}) {
     }
     const prevScrollTop = box.scrollTop;
     const prevScrollHeight = box.scrollHeight;
+    const savedViewportAnchor = !sessionSwitched ? captureViewportMessageAnchor(box) : null;
     box.dataset.dshSession = String(activeSessionId);
     const rawMsgs = s.transcript.length > 0
       ? s.transcript
@@ -894,7 +972,9 @@ export function createChatStageRenderer(deps = {}) {
       !isObserveOnly &&
       s.status !== 'running'
     );
+    const msgAnchorKeys = buildStableMsgAnchorKeys(msgs);
     const bubblesHtml = msgs.map((m, msgIdx) => {
+      const anchorAttr = ` data-msg-anchor="${esc(msgAnchorKeys[msgIdx] || '')}"`;
       if (m.role === 'user') {
         const queuedBadge = m.queuedCmdId
           ? `<div class="queued-cmd-pill"><span>⏳ 排队中（电脑上线后执行）</span><button class="cancel-queued-btn" onclick="event.stopPropagation(); cancelQueuedCommand('${escJsStr(m.queuedCmdId)}')">✕ 取消</button></div>`
@@ -939,14 +1019,14 @@ export function createChatStageRenderer(deps = {}) {
           };
           return `
             <div class="user-bubble-group">
-              <div class="bubble user">${textHtml}${mediaGridHtml}${queuedBadge}</div>
+              <div class="bubble user"${anchorAttr}>${textHtml}${mediaGridHtml}${queuedBadge}</div>
               <div class="user-bubble-actions">
                 <button type="button" class="user-revert-trigger" onclick="event.stopPropagation(); openAntigravityRevertSheet(${msgIdx})">↩ 撤回到此处</button>
               </div>
             </div>
           `;
         }
-        return `<div class="bubble user">${textHtml}${mediaGridHtml}${queuedBadge}</div>`;
+        return `<div class="bubble user"${anchorAttr}>${textHtml}${mediaGridHtml}${queuedBadge}</div>`;
       }
       const thinkId = `think-${msgIdx}`;
       const stepCountLabel = m.thinkingStepCount > 1 ? ` · 共 ${m.thinkingStepCount} 步` : '';
@@ -960,7 +1040,7 @@ export function createChatStageRenderer(deps = {}) {
           : '';
         const stepToolId = `tool-step-${msgIdx}`;
         return `
-            <div class="bubble assistant" style="padding:2px 0;">
+            <div class="bubble assistant"${anchorAttr} style="padding:2px 0;">
               ${thought}
               <details class="tool-chip-details" data-detail-id="${stepToolId}" ${openDetailIds.has(stepToolId) ? 'open' : ''} style="border:none;background:transparent;">
                 <summary style="padding:2px 0;font-size:13px;color:var(--text-secondary);">
@@ -1069,7 +1149,7 @@ export function createChatStageRenderer(deps = {}) {
         : cleanReplyText && msgArtifacts.length > 0
           ? `${copyFooterHtml}`
           : `<div style="font-size:12.5px;color:var(--muted);margin-top:4px;">⚙️ 正在思考与执行工具调用...</div>`;
-      return `<div class="bubble assistant">${thought}${tools}${bodyHtml}${artifactsCardHtml}</div>`;
+      return `<div class="bubble assistant"${anchorAttr}>${thought}${tools}${bodyHtml}${artifactsCardHtml}</div>`;
     }).join('');
 
     const sessionArtifacts = Array.isArray(s.artifacts) ? s.artifacts.filter(a => a && a.path) : [];
@@ -1333,13 +1413,16 @@ export function createChatStageRenderer(deps = {}) {
       pinChatToBottomImmediate(box);
     } else {
       setProgrammaticChatScrollUntil(now() + 150);
-      if (prevFirstMsgSig && nextFirstMsgSig !== prevFirstMsgSig && box.scrollHeight > prevScrollHeight) {
-        box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
-      } else {
-        box.scrollTop = prevScrollTop;
+      const restoredByDomAnchor = restoreViewportMessageAnchor(box, savedViewportAnchor);
+      if (!restoredByDomAnchor) {
+        if (prevFirstMsgSig && nextFirstMsgSig !== prevFirstMsgSig && box.scrollHeight > prevScrollHeight) {
+          box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
+        } else {
+          box.scrollTop = prevScrollTop;
+        }
       }
       setLastChatScrollTop(box.scrollTop);
-      setScrollBottomVisible(true);
+      setScrollBottomVisible(box.scrollHeight - box.scrollTop - box.clientHeight >= 96);
     }
     lastRenderedChatSessionId = s.id;
     if (langPref === 'en') {

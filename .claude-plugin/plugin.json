@@ -1,6 +1,6 @@
 {
   "name": "pocketagents",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Self-hosted mobile remote control for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH), and WorkBuddy. Approve Bash, Edit, MCP, and AskUserQuestion prompts from your phone with zero vendor relay.",
   "author": {
     "name": "oscarka",

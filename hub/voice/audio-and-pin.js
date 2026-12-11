@@ -268,7 +268,8 @@ export function extractSpokenPin(text = '') {
 
 export const REJECT_INTENT_RE = /(拒绝|不同意|不可以|不行|不要|不让|不准|取消|算了|先别|别执行|不要执行|别跑|驳回|跳过|停止|\breject\b|\bdeny\b|\bcancel\b|\bno\b|\bnope\b)/i
 export const APPROVE_INTENT_RE = /(批准|放行|同意|允许|通过|确认执行|准了|可以执行|执行吧|跑吧|让它跑吧?|\bapprove\b|\ballow\b|\byes\b|\bconfirm\b)/i
-export const NATURAL_APPROVE_UTTERANCE_RE = /^(?:嗯[，,\s]*)?(?:可以[呀啊吧的啦]?|行[呀啊吧啦]?|好的|好吧|没问题|没啥问题|过吧?|ok|okay|sure|go\s*ahead)[。！!~～]*$/i
+export const NATURAL_APPROVE_UTTERANCE_RE = /^(?:嗯[，,\s]*)?(?:(?:可以|行|好的|好吧|没问题|没啥问题|过|放心|放行|同意|批准|允许)[呀啊吧的啦]?[，,\s]*){1,3}[。！!~～\s]*$|^(?:ok|okay|sure|go\s*ahead)[.!~～\s]*$/i
+export const HOMOPHONE_APPROVE_WITH_SLOT_RE = /^(?:嗯[，,\s]*)?(?:第?\s*[1-9一二两三四五六七八九]\s*(?:号|条)\s*放心[呀啊吧啦]?|放心\s*(?:第\s*)?[1-9一二两三四五六七八九]\s*(?:号|条)?[呀啊吧啦]?)[。！!~～\s]*$/i
 
 export function generateSafe3DigitPin() {
   for (let i = 0; i < 12; i += 1) {

@@ -2,6 +2,17 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-12-11
+
+### Fixed
+
+- **语音审批近音词容错（`放心` → `放行`）**：针对豆包流式识别在快读场景下偶发将「放行」识别为「放心 / 放心吧 / 放心放心 / 放心1号」的问题，在**仅存在待审批项**时于 0ms 确定性快通道、规则路由器、流式/播报插嘴闸门及大脑系统提示词中同步放行上述近音变体，并严格排除「不放心 / 别放心」及疑问句，避免误把审批口令当闲聊。
+- **手机端一键远程升级电脑加固**：将宿主机 `upgrade_turbo` / `upgrade_agent` 的 Git 拉取改为 90 秒超时单分支浅拉取（`git fetch --depth 1 origin +refs/heads/main:refs/remotes/origin/main` + `checkout -f -B main origin/main`），彻底解决跨国慢网 30 秒超时被静默吞掉后空重启旧版的问题；拉取失败直接回传错误原因，手机端轮询与升级中状态同步放宽至 95 秒并补全失败/后台拉取提示与英文翻译。
+- **打开会话落点改为「你说的开始」+ 根治打开后随机跳屏**：
+  - 所有空闲 / 已出结论会话点开时统一优先定位到**最后一轮 `.bubble.user`（你说的那句话开头）**（紧随 AI 回复开头；短回复一屏装得下仍自动贴底，运行中/待审批仍自动看底部）；新出未读结论自动作废旧的自动阅读书签。
+  - 引入基于 `data-msg-anchor` 的 **DOM 消息锚点复位**（替代脆弱的像素 `scrollTop`），后台补全早先轮次正文（1400→8000 字）或加载更早历史时视口阅读位置 0px 漂移；修复 265ms 还原定时器无视手指滑动强拽、短预览误翻贴底标志、以及 iOS Safari 下视口上方图片/Mermaid 异步撑开导致页面跳动的问题。
+- **修复 GitHub Actions CI 在干净仓库误报失败**：为 `voice-siri-announce-dual-route-v0974.test.js` 的本地私有 `ios-local-shell/` 校验补齐 `existsSync` 条件跳过，确保 CI 测试、多架构 Docker 镜像与 npm OIDC 发版全绿通过。
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

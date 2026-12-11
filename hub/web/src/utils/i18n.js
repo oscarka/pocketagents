@@ -2222,6 +2222,8 @@ const REGEX_ZH_TO_EN = [
   [/^❌ 删除失败:\s*(.+)$/, '❌ Delete failed: $1'],
   [/^⚠️ 语音识别异常：(.+)$/, '⚠️ Speech recognition error: $1'],
   [/^⚠️ 语音识别已停止：(.+)$/, '⚠️ Speech recognition stopped: $1'],
+  [/^⚠️ 电脑「(.+)」升级失败：(.+)$/, (_, host, err) => `⚠️ Computer "${host}" upgrade failed: ${translateZhStringToEn(err)}`],
+  [/^⏳ 电脑「(.+)」仍在后台拉取更新，稍后下拉刷新即可查看最新版本号$/, '⏳ Computer "$1" is still updating in the background — pull to refresh shortly'],
   [/^工作区：(.+)$/, 'Workspaces: $1'],
 ];
 

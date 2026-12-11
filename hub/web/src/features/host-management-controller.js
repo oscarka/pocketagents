@@ -570,9 +570,23 @@ export function createHostManagementController(deps = {}) {
     if (getCurrentTab() === 'settings') renderSettingsTab();
     if (getActiveSessionId()) renderActiveChatStage();
     showToast(`🚀 正在为「${label}」拉取最新代码并自动热重启守护进程...`);
+    let dispatchErr = '';
     try {
-      await dispatchHostCommand(hostId, { type: 'upgrade_turbo' });
-    } catch { }
+      const dispatchRes = await dispatchHostCommand(hostId, { type: 'upgrade_turbo' });
+      if (dispatchRes && dispatchRes.ok === false) {
+        dispatchErr = String(dispatchRes.error || '电脑暂未响应');
+      }
+    } catch (err) {
+      dispatchErr = String(err?.message || err || '请求发送失败');
+    }
+    if (dispatchErr) {
+      delete upgradingHostMap[hostId];
+      invalidateSettingsKey();
+      if (getCurrentTab() === 'settings') renderSettingsTab();
+      if (getActiveSessionId()) renderActiveChatStage();
+      showToast(`⚠️ 电脑「${label}」升级失败：${dispatchErr}`);
+      return;
+    }
     const startWait = now();
     const pollUpgrade = async () => {
       await fetchState({ silent: true, forceFresh: true });
@@ -589,14 +603,26 @@ export function createHostManagementController(deps = {}) {
         showToast(`✅ 电脑「${label}」已升级至最新版本 v${targetVer}！`);
         return;
       }
-      if (now() - startWait < 45000) {
-        setTimeout(pollUpgrade, 1500);
+      const failedResult = (updatedHost?.recentResults || []).find(
+        r => (r?.type === 'upgrade_turbo' || r?.type === 'upgrade_agent') && r?.ok === false && Number(r?.at || 0) >= startWait - 2000,
+      );
+      if (failedResult) {
+        delete upgradingHostMap[hostId];
+        invalidateSettingsKey();
+        if (getCurrentTab() === 'settings') renderSettingsTab();
+        if (getActiveSessionId()) renderActiveChatStage();
+        showToast(`⚠️ 电脑「${label}」升级失败：${failedResult.error || failedResult.message || '请稍后重试'}`);
+        return;
+      }
+      if (now() - startWait < 95000) {
+        setTimeout(pollUpgrade, 2000);
       } else {
         delete upgradingHostMap[hostId];
         invalidateSettingsKey();
         if (getCurrentTab() === 'settings') renderSettingsTab();
         if (getActiveSessionId()) renderActiveChatStage();
         if (documentRef?.getElementById('turboGuideSheet')?.classList.contains('open')) openTurboGuideSheet();
+        showToast(`⏳ 电脑「${label}」仍在后台拉取更新，稍后下拉刷新即可查看最新版本号`);
       }
     };
     setTimeout(pollUpgrade, 2000);

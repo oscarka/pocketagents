@@ -251,8 +251,35 @@ export async function hydrateMermaidDiagramsIn(containerEl, opts = {}) {
       }
       setCachedSvg(cacheKey, svg);
       if (!card.isConnected && card.isConnected !== undefined) continue;
+      const scroller = typeof card.closest === 'function' ? card.closest('#chatMessages') : null;
+      let prevH = 0;
+      let wasAboveViewport = false;
+      if (
+        scroller &&
+        typeof card.getBoundingClientRect === 'function' &&
+        typeof scroller.getBoundingClientRect === 'function'
+      ) {
+        const cardRect = card.getBoundingClientRect();
+        const scrollerRect = scroller.getBoundingClientRect();
+        prevH = Number(cardRect?.height) || 0;
+        wasAboveViewport = Number.isFinite(cardRect?.top) && Number.isFinite(scrollerRect?.top) && cardRect.top < scrollerRect.top + 8;
+      }
       card.dataset.mermaidRenderedKey = cacheKey;
       applyRenderedSvgToCard(card, svg, theme);
+      if (scroller) {
+        if (wasAboveViewport && typeof card.getBoundingClientRect === 'function') {
+          const nextH = Number(card.getBoundingClientRect()?.height) || 0;
+          const delta = nextH - prevH;
+          if (delta > 0 && (scroller.scrollTop || 0) > 0) {
+            scroller.scrollTop = Math.max(0, Math.round((scroller.scrollTop || 0) + delta));
+          }
+        }
+        try {
+          if (typeof scroller.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            scroller.dispatchEvent(new CustomEvent('dsh:chat-layout-settled', { bubbles: false }));
+          }
+        } catch { }
+      }
     } catch {
       // Clean up any stray error container Mermaid might have appended to document.body
       try {

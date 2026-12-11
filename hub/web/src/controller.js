@@ -577,6 +577,7 @@ export function initHubController() {
     expandedTranscriptBySession,
     artifactsExpandedSessionIds,
     filesExpandedSessionIds,
+    isHydratingSession: sid => hydratingWireSessionIds.has(sid),
     findSessionGlobal,
     getNormalizedSessions,
     syncSessionReadToServer,

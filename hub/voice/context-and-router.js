@@ -2,6 +2,7 @@ import { basename } from 'node:path'
 import { normalizeVoiceLang } from '../voice-harness.js'
 import {
   APPROVE_INTENT_RE,
+  HOMOPHONE_APPROVE_WITH_SLOT_RE,
   NATURAL_APPROVE_UTTERANCE_RE,
   REJECT_INTENT_RE,
   classifyApprovalRisk,
@@ -354,7 +355,7 @@ export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = 
     '1. 只能引用下方实时上下文中真实存在的 hostId、agentId、slot 和 code，绝不编造。',
     '2. 每条待审批都有唯一序号 slot（1号、2号、3号…）。如果当前有多条待审批，且用户没有说出序号/会话名/单号，同时也没有刚播报过的 focusedApproval，严禁盲批！必须把 action.type 设为 "none"，简短念出 1号、2号 摘要让用户指定编号。',
     '3. 自然语义理解与审批判定（非常重要，绝不要死板只认「放行」两个字）：若存在有效的 focusedApproval（刚刚播报给用户等待确认）或当前仅有 1 条待审批：',
-    '   - 只要用户用自然中文或英文表达同意/许可（如「可以」「可以呀」「好的」「好吧」「行」「行吧」「没问题」「让它跑吧」「执行吧」「过吧」「OK」「嗯可以」「允许」「准了」「就按这个来」），直接判定为批准，必须输出 action.type="approve" 及对应的 hostId、code、slot！绝不要把「好的/可以/行吧/没问题」误判为 action.type="none" 而空等反问。',
+    '   - 只要用户用自然中文或英文表达同意/许可（如「可以」「可以呀」「好的」「好吧」「行」「行吧」「没问题」「让它跑吧」「执行吧」「过吧」「OK」「嗯可以」「允许」「准了」「就按这个来」），或语音转写把「放行」听成近音词「放心 / 放心吧 / 放心放心」（注意：「不放心/别放心」是犹豫或拒绝，绝非批准），直接判定为批准，必须输出 action.type="approve" 及对应的 hostId、code、slot！绝不要把「好的/可以/行吧/没问题/放心吧」误判为 action.type="none" 而空等反问。',
     '   - 只要用户用自然口语表达拒绝/阻止（如「不行」「不要」「算了」「先别」「别跑了」「别执行」「不让」「拒绝」「驳回」），直接输出 action.type="reject"。',
     '   - 只有当用户是在追问细节或明确表示观望（如「这是干嘛的」「具体改了哪」「有风险吗」「先等等」「等一下」「让我看看」）时，才输出 action.type="none"（或 "inspect_session"），并在 spokenReply 中明确说「这条审批我先没动」。',
     '   - 绝不虚假汇报：如果 action.type 是 "none"，spokenReply 中严禁出现「已放行 / 已批准 / 已同意 / 已拒绝 / 已执行」等字样；如果 action.type 是 "approve" 或 "reject"（且非 L2 高危），spokenReply 开头请直接明确播报「已放行 X号…」或「已拒绝 X号…」，让用户一听就知道真的执行了。',
@@ -622,7 +623,7 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
 
   // 4. Approve pending approval (strict anti-mixup; accepts both explicit keywords and natural spoken consent)
   const isNaturalConsent = NATURAL_APPROVE_UTTERANCE_RE.test(text) && !/[？?吗呢]/.test(text)
-  if (approvals.length > 0 && (APPROVE_INTENT_RE.test(text) || isNaturalConsent)) {
+  if (approvals.length > 0 && (APPROVE_INTENT_RE.test(text) || HOMOPHONE_APPROVE_WITH_SLOT_RE.test(text) || isNaturalConsent)) {
     const resolved = resolveApprovalTarget(text, approvals, { focusedApproval, now })
     if (resolved.status === 'ambiguous') {
       return {
@@ -887,7 +888,7 @@ export function tryDeterministicByokFastPath(userText = '', ctx = {}) {
       }
     }
 
-    const isExplicitApprove = APPROVE_INTENT_RE.test(text)
+    const isExplicitApprove = APPROVE_INTENT_RE.test(text) || HOMOPHONE_APPROVE_WITH_SLOT_RE.test(text)
     const isNaturalApprove = NATURAL_APPROVE_UTTERANCE_RE.test(text) && !/[？?吗呢]/.test(text) && (approvals.length === 1 || Boolean(focusedApproval))
     if (isExplicitApprove || isNaturalApprove) {
       const resolved = resolveApprovalTarget(text, approvals, { focusedApproval, now })

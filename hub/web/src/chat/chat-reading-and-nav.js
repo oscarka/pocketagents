@@ -32,6 +32,7 @@ export function createChatReadingAndNavController(deps = {}) {
     expandedTranscriptBySession = new Map(),
     artifactsExpandedSessionIds = new Set(),
     filesExpandedSessionIds = new Set(),
+    isHydratingSession = () => false,
     findSessionGlobal = () => null,
     getNormalizedSessions = () => [],
     syncSessionReadToServer = () => { },
@@ -65,6 +66,7 @@ export function createChatReadingAndNavController(deps = {}) {
   let programmaticChatScrollUntil = 0;
   let lastUserUpwardGestureAt = 0;
   let lastChatScrollTop = 0;
+  let lastKnownScrollHeight = 0;
   let chatTouchDownAt = 0;
   let pendingChatRenderAfterTouch = false;
   // Real finger / wheel scroll tracking: any user gesture immediately takes control away from auto-follow,
@@ -72,8 +74,8 @@ export function createChatReadingAndNavController(deps = {}) {
   let chatUserTouchActive = false;
   let lastUserScrollActivityAt = 0;
   let chatScrollIdleTimer = null;
-  // When opening a session with a fresh unread conclusion, keep the viewport anchored at the START
-  // of the latest AI reply (instead of the bottom) until the user touches the chat.
+  // When opening an idle/finished session (no active approval or reading bookmark), keep the viewport
+  // anchored at the START of the latest user turn (`.bubble.user`, fallback latest AI reply) until user interacts.
   let anchorLatestReplySessionId = '';
   const USER_SCROLL_SETTLE_MS = 360;
   const LATEST_REPLY_ANCHOR_OFFSET_PX = 16;
@@ -261,6 +263,7 @@ export function createChatReadingAndNavController(deps = {}) {
       box.style.transform = 'translateZ(0)';
     }
     lastChatScrollTop = box.scrollTop;
+    lastKnownScrollHeight = box.scrollHeight;
     setScrollBottomVisible(false);
   }
 
@@ -272,21 +275,31 @@ export function createChatReadingAndNavController(deps = {}) {
     const clamped = Math.max(0, Math.min(maxTop, Math.round(Number(targetTop) || 0)));
     box.scrollTop = clamped;
     lastChatScrollTop = box.scrollTop;
+    lastKnownScrollHeight = box.scrollHeight;
     const remaining = box.scrollHeight - box.scrollTop - box.clientHeight;
     setScrollBottomVisible(remaining >= 96);
   }
 
   /**
-   * Scroll so the start of the latest AI reply sits at the top of the viewport.
-   * If the whole reply already fits on screen, simply show the bottom.
+   * Scroll so the start of the latest user turn (`.bubble.user`, i.e. "我说的开始")
+   * sits near the top of the viewport, followed naturally by the AI's reply.
+   * Falls back to `.bubble.assistant .md-body` / `.bubble.assistant` when no user bubble exists.
+   * If the whole latest turn already fits on screen, simply show the bottom.
    */
   function anchorChatToLatestReplyImmediate(boxEl = null) {
     const box = boxEl || documentRef?.getElementById('chatMessages');
     if (!box) return false;
-    const bodies = typeof box.querySelectorAll === 'function'
-      ? box.querySelectorAll('.bubble.assistant .md-body')
-      : [];
-    const target = bodies && bodies.length ? bodies[bodies.length - 1] : null;
+    const queryAll = sel => (typeof box.querySelectorAll === 'function' ? box.querySelectorAll(sel) : []);
+    const userBubbles = queryAll('.bubble.user');
+    let target = userBubbles && userBubbles.length ? userBubbles[userBubbles.length - 1] : null;
+    if (!target) {
+      const bodies = queryAll('.bubble.assistant .md-body');
+      target = bodies && bodies.length ? bodies[bodies.length - 1] : null;
+    }
+    if (!target) {
+      const assistants = queryAll('.bubble.assistant');
+      target = assistants && assistants.length ? assistants[assistants.length - 1] : null;
+    }
     if (!target || typeof target.getBoundingClientRect !== 'function' || typeof box.getBoundingClientRect !== 'function') {
       pinChatToBottomImmediate(box);
       return false;
@@ -302,6 +315,7 @@ export function createChatReadingAndNavController(deps = {}) {
     programmaticChatScrollUntil = now() + 220;
     box.scrollTop = Math.max(0, Math.round(rawTop));
     lastChatScrollTop = box.scrollTop;
+    lastKnownScrollHeight = box.scrollHeight;
     chatPinnedToBottom = false;
     setScrollBottomVisible(true);
     return true;
@@ -314,11 +328,14 @@ export function createChatReadingAndNavController(deps = {}) {
     }
     const box = documentRef?.getElementById('chatMessages');
     if (box) {
+      const activeSessionId = getActiveSessionId();
       const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
-      if (dist < 48 && !isAnchorLatestReplyPending()) {
+      const scrollable = box.scrollHeight > box.clientHeight + 60;
+      if (scrollable && dist < 48 && !isAnchorLatestReplyPending(activeSessionId) && !isHydratingSession(activeSessionId)) {
         chatPinnedToBottom = true;
         setScrollBottomVisible(false);
       }
+      lastKnownScrollHeight = box.scrollHeight;
     }
     if (pendingChatRenderAfterTouch && getActiveSessionId() && chatTouchDownAt === 0) {
       pendingChatRenderAfterTouch = false;
@@ -342,11 +359,11 @@ export function createChatReadingAndNavController(deps = {}) {
       if (getActiveSessionId() !== targetSessionId) return;
       const box = documentRef?.getElementById('chatMessages');
       if (!box) return;
+      if (chatTouchDownAt > 0 || isChatUserScrolling()) return;
       if (pendingRestoreScrollBySession.has(targetSessionId)) {
         restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(targetSessionId));
         return;
       }
-      if (isChatUserScrolling()) return;
       if (isAnchorLatestReplyPending(targetSessionId)) {
         anchorChatToLatestReplyImmediate(box);
         return;
@@ -365,7 +382,9 @@ export function createChatReadingAndNavController(deps = {}) {
     chatPaintSyncTimer = setTimeout(() => {
       chatPaintSyncTimer = null;
       flushOnce();
-      pendingRestoreScrollBySession.delete(targetSessionId);
+      if (!isHydratingSession(targetSessionId)) {
+        pendingRestoreScrollBySession.delete(targetSessionId);
+      }
     }, 265);
     if (typeof chatPaintSyncTimer?.unref === 'function') {
       chatPaintSyncTimer.unref();
@@ -471,13 +490,21 @@ export function createChatReadingAndNavController(deps = {}) {
     artifactsExpandedSessionIds.delete(found.session.id);
     filesExpandedSessionIds.delete(found.session.id);
 
+    const hasFreshUnreadConclusion = Boolean(found.session.hasUnreadConclusion || srvReadForOpen?.unread);
     let restoreTop = null;
     if (typeof opts.restoreScrollTop === 'number' && opts.restoreScrollTop >= 0) {
       restoreTop = opts.restoreScrollTop;
-    } else if (!opts.fromApprovalJump && found.session.status !== 'approval') {
+    } else if (!opts.fromApprovalJump && !isRunningOrApprovalOpen) {
       const savedBm = getReadingBookmark(readingBookmarks, found.session.id);
-      if (savedBm && savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) {
-        restoreTop = savedBm.scrollTop;
+      if (savedBm) {
+        if (savedBm.mode === 'auto' && hasFreshUnreadConclusion) {
+          // A fresh unread conclusion supersedes an older auto bookmark so opening lands cleanly on the new turn.
+          if (clearAutoReadingBookmark(readingBookmarks, found.session.id)) {
+            persistReadingBookmarks();
+          }
+        } else if (savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) {
+          restoreTop = savedBm.scrollTop;
+        }
       }
     }
     if (restoreTop !== null) {
@@ -486,13 +513,15 @@ export function createChatReadingAndNavController(deps = {}) {
       anchorLatestReplySessionId = '';
     } else {
       pendingRestoreScrollBySession.delete(found.session.id);
-      const shouldAnchorLatestReply = Boolean(
+      // For idle/finished sessions (both fresh conclusions and already-read chats), anchor to the start
+      // of the latest user turn (`.bubble.user`) instead of jumping blindly to the bottom.
+      // Running sessions and pending approvals keep pinning to bottom for live output / action buttons.
+      const shouldAnchorLatestTurn = Boolean(
         !opts.fromApprovalJump
         && !isRunningOrApprovalOpen
-        && (found.session.hasUnreadConclusion || srvReadForOpen?.unread)
       );
-      anchorLatestReplySessionId = shouldAnchorLatestReply ? found.session.id : '';
-      chatPinnedToBottom = !shouldAnchorLatestReply;
+      anchorLatestReplySessionId = shouldAnchorLatestTurn ? found.session.id : '';
+      chatPinnedToBottom = !shouldAnchorLatestTurn;
     }
 
     invalidateChatKey();
@@ -588,9 +617,16 @@ export function createChatReadingAndNavController(deps = {}) {
     if (!box) return;
     let gestureStartY = 0;
     const distToBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight;
-    const releaseAutoFollowForUser = () => {
-      // The user grabbed the chat: stop auto-anchoring / bottom-following right away.
+    const cancelProgrammaticScrollTargets = () => {
       anchorLatestReplySessionId = '';
+      const activeSessionId = getActiveSessionId();
+      if (activeSessionId) {
+        pendingRestoreScrollBySession.delete(activeSessionId);
+      }
+    };
+    const releaseAutoFollowForUser = () => {
+      // The user grabbed the chat: stop auto-anchoring / bookmark-restore / bottom-following right away.
+      cancelProgrammaticScrollTargets();
       if (distToBottom() > 2) {
         chatPinnedToBottom = false;
       }
@@ -599,7 +635,7 @@ export function createChatReadingAndNavController(deps = {}) {
     box.addEventListener('touchstart', e => {
       chatUserTouchActive = true;
       lastUserScrollActivityAt = now();
-      anchorLatestReplySessionId = '';
+      cancelProgrammaticScrollTargets();
       if (e.touches && e.touches.length === 1) {
         gestureStartY = e.touches[0].clientY;
       }
@@ -624,6 +660,7 @@ export function createChatReadingAndNavController(deps = {}) {
     box.addEventListener('touchcancel', onTouchEnd, { passive: true });
     box.addEventListener('wheel', e => {
       lastUserScrollActivityAt = now();
+      cancelProgrammaticScrollTargets();
       if (e.deltaY < -4) {
         lastUserUpwardGestureAt = now();
         releaseAutoFollowForUser();
@@ -633,7 +670,7 @@ export function createChatReadingAndNavController(deps = {}) {
     box.addEventListener('pointerdown', e => {
       if (e?.pointerType === 'mouse' || e?.pointerType === 'pen') {
         lastUserScrollActivityAt = now();
-        anchorLatestReplySessionId = '';
+        cancelProgrammaticScrollTargets();
         scheduleChatScrollIdleFlush();
       }
     }, { passive: true });
@@ -648,6 +685,7 @@ export function createChatReadingAndNavController(deps = {}) {
         scheduleChatScrollIdleFlush();
       } else if (e?.key === 'PageDown' || e?.key === 'End' || e?.key === 'ArrowDown' || e?.key === ' ') {
         lastUserScrollActivityAt = now();
+        cancelProgrammaticScrollTargets();
         scheduleChatScrollIdleFlush();
       }
     });
@@ -657,6 +695,7 @@ export function createChatReadingAndNavController(deps = {}) {
       const dist = distToBottom();
       const activeSessionId = getActiveSessionId();
       const movedUp = box.scrollTop < lastChatScrollTop - 1;
+      const scrollable = box.scrollHeight > box.clientHeight + 60;
       const userDriven = chatUserTouchActive || t - lastUserScrollActivityAt < USER_SCROLL_SETTLE_MS;
       if (userDriven) {
         // Chain iOS momentum scrolling so it still counts as the user's own scroll.
@@ -665,13 +704,13 @@ export function createChatReadingAndNavController(deps = {}) {
       }
       if (userDriven && movedUp) {
         lastUserUpwardGestureAt = t;
-        anchorLatestReplySessionId = '';
+        cancelProgrammaticScrollTargets();
         if (dist >= 8) {
           chatPinnedToBottom = false;
           setScrollBottomVisible(dist >= 96);
         }
       } else if (dist < 48) {
-        if (!isAnchorLatestReplyPending(activeSessionId)) {
+        if (scrollable && !isAnchorLatestReplyPending(activeSessionId) && !isHydratingSession(activeSessionId)) {
           chatPinnedToBottom = true;
         }
         setScrollBottomVisible(false);
@@ -696,6 +735,7 @@ export function createChatReadingAndNavController(deps = {}) {
         setScrollBottomVisible(true);
       }
       lastChatScrollTop = box.scrollTop;
+      lastKnownScrollHeight = box.scrollHeight;
     }, { passive: true });
 
     if (documentRef) {
@@ -718,13 +758,45 @@ export function createChatReadingAndNavController(deps = {}) {
       if (chatPinnedToBottom) pinChatToBottomImmediate(box);
     };
 
-    box.addEventListener('load', () => {
-      autoFollowAfterLayoutChange();
-      const raf = windowRef?.requestAnimationFrame || (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
-      if (raf) {
-        raf(autoFollowAfterLayoutChange);
+    box.addEventListener('load', evt => {
+      const prevSh = lastKnownScrollHeight;
+      const activeSessionId = getActiveSessionId();
+      const willAutoFollow =
+        !(chatTouchDownAt > 0 || isChatUserScrolling()) &&
+        !(activeSessionId && pendingRestoreScrollBySession.has(activeSessionId)) &&
+        (isAnchorLatestReplyPending(activeSessionId) || chatPinnedToBottom);
+      if (willAutoFollow) {
+        autoFollowAfterLayoutChange();
+        const raf = windowRef?.requestAnimationFrame || (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+        if (raf) {
+          raf(autoFollowAfterLayoutChange);
+        }
+      } else if (
+        prevSh > 0 &&
+        box.scrollHeight > prevSh &&
+        box.scrollTop > 0 &&
+        evt?.target &&
+        typeof evt.target.getBoundingClientRect === 'function' &&
+        typeof box.getBoundingClientRect === 'function'
+      ) {
+        // Manual iOS Safari overflow-anchor: when an image above the viewport decodes and expands,
+        // compensate scrollTop by the exact height delta so visible reading text stays stationary.
+        const targetRect = evt.target.getBoundingClientRect();
+        const boxRect = box.getBoundingClientRect();
+        if (Number.isFinite(targetRect?.top) && Number.isFinite(boxRect?.top) && targetRect.top < boxRect.top + 8) {
+          const delta = box.scrollHeight - prevSh;
+          programmaticChatScrollUntil = now() + 120;
+          box.scrollTop = Math.max(0, Math.round(box.scrollTop + delta));
+          lastChatScrollTop = box.scrollTop;
+        }
       }
+      lastKnownScrollHeight = box.scrollHeight;
     }, true);
+
+    box.addEventListener('dsh:chat-layout-settled', () => {
+      autoFollowAfterLayoutChange();
+      lastKnownScrollHeight = box.scrollHeight;
+    });
 
     if (typeof ResizeObserver === 'function') {
       try {
@@ -744,14 +816,22 @@ export function createChatReadingAndNavController(deps = {}) {
     getChatPinnedToBottom: () => chatPinnedToBottom,
     setChatPinnedToBottom: v => {
       chatPinnedToBottom = Boolean(v);
-      if (chatPinnedToBottom) anchorLatestReplySessionId = '';
+      if (chatPinnedToBottom) {
+        anchorLatestReplySessionId = '';
+        const sid = getActiveSessionId();
+        if (sid) pendingRestoreScrollBySession.delete(sid);
+      }
     },
     isChatUserScrolling,
     isAnchorLatestReplyPending,
     clearAnchorLatestReply,
     anchorChatToLatestReplyImmediate,
     setProgrammaticChatScrollUntil: v => { programmaticChatScrollUntil = Number(v) || 0; },
-    setLastChatScrollTop: v => { lastChatScrollTop = Number(v) || 0; },
+    setLastChatScrollTop: v => {
+      lastChatScrollTop = Number(v) || 0;
+      const box = documentRef?.getElementById('chatMessages');
+      if (box) lastKnownScrollHeight = box.scrollHeight || 0;
+    },
     getChatTouchDownAt: () => chatTouchDownAt,
     setChatTouchDownAt: v => { chatTouchDownAt = Number(v) || 0; },
     getPendingChatRenderAfterTouch: () => pendingChatRenderAfterTouch,

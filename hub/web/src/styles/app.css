@@ -1411,6 +1411,7 @@
       min-height: 0;
       overflow-y: auto;
       overflow-x: hidden;
+      overflow-anchor: auto;
       padding: 18px 16px;
       display: flex;
       flex-direction: column;

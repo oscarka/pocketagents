@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
@@ -245,8 +246,13 @@ test('VoiceCopilot.buildProactiveBriefing forwards replyMode, mirrors siri-bg fo
   assert.equal(hubL2.hosts.get('mac-air').commands.length, 0, 'L2 must never execute without PIN')
 })
 
-test('iOS native shell & extension contracts wire dual-route Siri handoff, AppIntents, and App Group entitlements', async () => {
-  const audioSwift = await readFile(resolve(REPO_ROOT, 'ios-local-shell/PocketAgentsShell/NativeAudioBridge.swift'), 'utf8')
+test('iOS native shell & extension contracts wire dual-route Siri handoff, AppIntents, and App Group entitlements', async t => {
+  const audioSwiftPath = resolve(REPO_ROOT, 'ios-local-shell/PocketAgentsShell/NativeAudioBridge.swift')
+  if (!existsSync(audioSwiftPath)) {
+    t.skip('ios-local-shell is gitignored and absent in clean CI checkouts')
+    return
+  }
+  const audioSwift = await readFile(audioSwiftPath, 'utf8')
   const pushSwift = await readFile(resolve(REPO_ROOT, 'ios-local-shell/PocketAgentsShell/NativePushBridge.swift'), 'utf8')
   const intentsSwift = await readFile(resolve(REPO_ROOT, 'ios-local-shell/PocketAgentsShell/PocketAgentsIntents.swift'), 'utf8')
   const nseSwift = await readFile(resolve(REPO_ROOT, 'ios-local-shell/PocketAgentsNotificationService/NotificationService.swift'), 'utf8')

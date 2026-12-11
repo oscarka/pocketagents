@@ -209,7 +209,7 @@ export function createSettingsPanel(deps) {
           ? Math.round((h.totalBytes || 0) / 10240)
           : 0,
         agentVersion: h.bridgeState?.agentVersion || '',
-        upgrading: Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 45000),
+        upgrading: Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 95000),
         agyCli: (() => {
           const m = computeHostAgyCliMeta(h, installingAgyCliMap);
           return `${m.mode}:${m.needsCliInstall ? 1 : 0}:${m.needsCliLogin ? 1 : 0}:${m.installing ? 1 : 0}:${m.installError}`;
@@ -285,7 +285,7 @@ export function createSettingsPanel(deps) {
               const sessCount = (h.bridgeState?.tasks || []).length;
               const runCount = h.runningCount || 0;
               const hostVer = String(h.bridgeState?.agentVersion || '');
-              const isUpgrading = Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 45000);
+              const isUpgrading = Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 95000);
               const isOutdated = Boolean(isHostLive && !isRevoked && (!hostVer || deps.compareSemver(hostVer, hubVer) < 0));
               const agyCliMeta = computeHostAgyCliMeta(h, installingAgyCliMap);
 
@@ -570,7 +570,7 @@ export function createSettingsPanel(deps) {
             const sessCount = (h.bridgeState?.tasks || []).length;
             const runCount = h.runningCount || 0;
             const hostVer = String(h.bridgeState?.agentVersion || '');
-            const isUpgrading = Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 45000);
+            const isUpgrading = Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 95000);
             const isOutdated = Boolean(isHostLive && !isRevoked && (!hostVer || deps.compareSemver(hostVer, hubVer) < 0));
             const agyCliMeta = computeHostAgyCliMeta(h, installingAgyCliMap);
             const dotClass = isRevoked ? 'revoked' : isHostLive ? 'online' : 'offline';
@@ -650,7 +650,7 @@ export function createSettingsPanel(deps) {
     const turboShort = h.bridgeState?.turbo?.enabled ? '极速同步' : '轮询模式';
     const shortFp = (h.fingerprint || (state.langPref === 'en' ? 'Pinned' : '已锁定')).slice(0, 14);
     const hostVer = String(h.bridgeState?.agentVersion || '');
-    const isUpgradingHost = Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 45000);
+    const isUpgradingHost = Boolean(upgradingHostMap[h.hostId] && Date.now() - upgradingHostMap[h.hostId] < 95000);
     const isHostOutdated = Boolean(isHostLive && !isRevoked && (!hostVer || deps.compareSemver(hostVer, hubVer) < 0));
     const agyCliMeta = computeHostAgyCliMeta(h, installingAgyCliMap);
     const agyPillStatus = agyCliMeta.mode === 'connect-rpc'

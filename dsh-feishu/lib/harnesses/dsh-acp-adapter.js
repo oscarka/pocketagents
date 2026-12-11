@@ -556,7 +556,7 @@ export class DshAcpRunner {
         'initialize',
         {
           protocolVersion: ACP_PROTOCOL_VERSION,
-          clientInfo: { name: 'pocketagents', version: '1.0.0' },
+          clientInfo: { name: 'pocketagents', version: '1.0.1' },
           clientCapabilities: {},
         },
         { timeoutMs: Math.min(this.rpcTimeoutMs, 20_000) },
