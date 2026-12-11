@@ -8,7 +8,7 @@ import {
   snapToCleanSpeechOffset,
 } from '../utils/speech.js';
 
-export const SPEECH_RATES = [1, 1.25, 1.5];
+export const SPEECH_RATES = [1, 1.25, 1.5, 2, 3];
 export const TRIAGE_SPEECH_MSG_IDX = -101;
 
 export function createChatSpeechController(deps = {}) {
@@ -28,6 +28,7 @@ export function createChatSpeechController(deps = {}) {
 
   const activeSpeechState = {
     playing: false,
+    usingCloudTts: false,
     sessionId: '',
     msgIdx: -1,
     rawSourceText: '',
@@ -137,6 +138,7 @@ export function createChatSpeechController(deps = {}) {
     activeSpeechState.runId += 1;
     const wasPlaying = activeSpeechState.playing;
     activeSpeechState.playing = false;
+    activeSpeechState.usingCloudTts = false;
     activeSpeechState.sessionId = '';
     activeSpeechState.msgIdx = -1;
     activeSpeechState.rawSourceText = '';
@@ -225,6 +227,7 @@ export function createChatSpeechController(deps = {}) {
 
       const nowMs = now();
       activeSpeechState.playing = true;
+      activeSpeechState.usingCloudTts = false;
       activeSpeechState.sessionId = effectiveSessionId;
       activeSpeechState.msgIdx = msgIdx;
       activeSpeechState.rawSourceText = rawText;
@@ -423,23 +426,36 @@ export function createChatSpeechController(deps = {}) {
     };
 
     const launchCloudChatTts = () => {
+      const nowMs = now();
       activeSpeechState.playing = true;
+      activeSpeechState.usingCloudTts = true;
       activeSpeechState.sessionId = effectiveSessionId;
       activeSpeechState.msgIdx = msgIdx;
       activeSpeechState.rawSourceText = rawText;
       activeSpeechState.hasDistinctSummary = prepared.hasDistinctSummary;
       activeSpeechState.fullSpokenText = fullSpokenText;
+      activeSpeechState.docLang = prepared.docLang;
+      activeSpeechState.segmentBaseOffset = actualBaseOffset;
+      activeSpeechState.segmentStartedAt = nowMs;
+      activeSpeechState.segmentRate = activeSpeechState.rate;
+      activeSpeechState.boundaryCharOffset = -1;
+      activeSpeechState.boundaryUpdatedAt = 0;
       syncSpeechFooterDom();
       void acquireSpeechWakeLock(myRunId);
-      void windowRef.__dshVoiceByokSpeak(remainingText, () => {
-        if (activeSpeechState.runId !== myRunId) return;
-        activeSpeechState.playing = false;
-        activeSpeechState.sessionId = '';
-        activeSpeechState.msgIdx = -1;
-        activeSpeechState.rawSourceText = '';
-        releaseSpeechRuntimeHandles();
-        syncSpeechFooterDom();
-      });
+      void windowRef.__dshVoiceByokSpeak(
+        remainingText,
+        () => {
+          if (activeSpeechState.runId !== myRunId) return;
+          activeSpeechState.playing = false;
+          activeSpeechState.usingCloudTts = false;
+          activeSpeechState.sessionId = '';
+          activeSpeechState.msgIdx = -1;
+          activeSpeechState.rawSourceText = '';
+          releaseSpeechRuntimeHandles();
+          syncSpeechFooterDom();
+        },
+        { rate: activeSpeechState.rate },
+      );
     };
 
     const hasCloudChatTtsConfigured = () => {
@@ -528,7 +544,18 @@ export function createChatSpeechController(deps = {}) {
       storage?.setItem('dsh_tts_rate', String(activeSpeechState.rate));
     } catch { }
     if (isCurrentlySpeakingThis) {
-      startAssistantSpeech(msgIdx, { startOffset: resumeOffset });
+      if (
+        activeSpeechState.usingCloudTts &&
+        typeof windowRef?.__dshVoiceByokSetRate === 'function' &&
+        windowRef.__dshVoiceByokSetRate(activeSpeechState.rate)
+      ) {
+        activeSpeechState.segmentBaseOffset = resumeOffset;
+        activeSpeechState.segmentStartedAt = now();
+        activeSpeechState.segmentRate = activeSpeechState.rate;
+        syncSpeechFooterDom();
+      } else {
+        startAssistantSpeech(msgIdx, { startOffset: resumeOffset });
+      }
     } else {
       syncSpeechFooterDom();
     }

@@ -558,11 +558,14 @@ class StreamAudioOutputPlayer {
   }
 
   setPlaybackRate(rate: number): void {
-    this.playbackRate = Math.max(0.75, Math.min(2.0, Number(rate) || 1.0));
+    this.playbackRate = Math.max(0.75, Math.min(3.0, Number(rate) || 1.0));
     for (const node of this.activeNodes) {
       try { node.playbackRate.value = this.playbackRate; } catch {}
     }
     if (this.fallbackAudio) {
+      try { (this.fallbackAudio as any).preservesPitch = true; } catch {}
+      try { (this.fallbackAudio as any).webkitPreservesPitch = true; } catch {}
+      try { this.fallbackAudio.defaultPlaybackRate = this.playbackRate; } catch {}
       try { this.fallbackAudio.playbackRate = this.playbackRate; } catch {}
     }
   }
@@ -634,6 +637,9 @@ class StreamAudioOutputPlayer {
     this.fallbackUrl = url;
     const audio = new Audio(url);
     (audio as any).playsInline = true;
+    try { (audio as any).preservesPitch = true; } catch {}
+    try { (audio as any).webkitPreservesPitch = true; } catch {}
+    try { audio.defaultPlaybackRate = this.playbackRate; } catch {}
     try { audio.playbackRate = this.playbackRate; } catch {}
     this.fallbackAudio = audio;
     await new Promise<void>(resolve => {
@@ -974,7 +980,7 @@ export class WalkVoiceStreamClient {
   }
 
   setPlaybackRate(rate: number): void {
-    this.speechRate = Math.max(0.75, Math.min(2.0, Number(rate) || 1.0));
+    this.speechRate = Math.max(0.75, Math.min(3.0, Number(rate) || 1.0));
     this.outputPlayer?.setPlaybackRate(this.speechRate);
     this.speechPlayer?.setPlaybackRate(this.speechRate);
   }

@@ -33,12 +33,13 @@ function createMemStorage() {
 test('Wave 4 chat-speech-controller: renders footer, switches mode/rate, and routes cloud TTS cleanly', () => {
   const storage = createMemStorage()
   let spokenText = ''
+  let spokenOpts = null
   let stopCalled = 0
   const winStub = {
     speechSynthesis: { getVoices: () => [], cancel() {} },
     SpeechSynthesisUtterance: class { constructor(t) { this.text = t } },
     __dshVoiceByokCanSpeak: () => true,
-    __dshVoiceByokSpeak: (txt, onDone) => { spokenText = txt; return onDone },
+    __dshVoiceByokSpeak: (txt, onDone, opts) => { spokenText = txt; spokenOpts = opts || null; return onDone },
     __dshVoiceByokStopSpeak: () => { stopCalled += 1 },
   }
   const ctrl = createChatSpeechController({
@@ -50,7 +51,7 @@ test('Wave 4 chat-speech-controller: renders footer, switches mode/rate, and rou
     storage,
   })
 
-  assert.deepEqual(SPEECH_RATES, [1, 1.25, 1.5])
+  assert.deepEqual(SPEECH_RATES, [1, 1.25, 1.5, 2, 3])
   assert.equal(TRIAGE_SPEECH_MSG_IDX, -101)
   const idleFooter = ctrl.renderAssistantFooterHtml('s1', 0, '你好世界')
   assert.match(idleFooter, /toggleSpeakAssistantReply\(0\)/)
@@ -58,6 +59,7 @@ test('Wave 4 chat-speech-controller: renders footer, switches mode/rate, and rou
   ctrl.toggleSpeakAssistantReply(0)
   assert.equal(ctrl.activeSpeechState.playing, true)
   assert.match(spokenText, /第一段总结内容/)
+  assert.equal(spokenOpts?.rate, 1)
   const playingFooter = ctrl.renderAssistantFooterHtml('s1', 0, '第一段总结内容。第二段补充说明。')
   assert.match(playingFooter, /stopAssistantSpeech\(\)/)
   assert.match(playingFooter, /cycleAssistantSpeechRate\(0\)/)
@@ -65,6 +67,7 @@ test('Wave 4 chat-speech-controller: renders footer, switches mode/rate, and rou
   ctrl.cycleAssistantSpeechRate(0)
   assert.equal(ctrl.activeSpeechState.rate, 1.25)
   assert.equal(storage.getItem('dsh_tts_rate'), '1.25')
+  assert.equal(spokenOpts?.rate, 1.25)
 
   ctrl.stopAssistantSpeech()
   assert.equal(ctrl.activeSpeechState.playing, false)

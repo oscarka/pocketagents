@@ -621,7 +621,9 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
           setSoundCheckMsg({ ok: true, text: '免费本机播报已开始（请确保手机未静音）' });
           return;
         }
-        const played = await playerRef.current?.playAudioBase64(data.audioBase64, data.mimeType);
+        const played = await playerRef.current?.playAudioBase64(data.audioBase64, data.mimeType, {
+          appliedSpeed: Number(data.appliedSpeed) > 0 ? Number(data.appliedSpeed) : 1.0,
+        });
         if (!played) {
           setSoundCheckMsg({ ok: false, text: `云端音频已返回 (${data.latencyMs ?? 0}ms)，但手机拦截了播放，请检查静音键或再点一次试听` });
           return;

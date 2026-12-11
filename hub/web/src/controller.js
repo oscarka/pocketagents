@@ -2048,11 +2048,22 @@ export function initHubController() {
         localStorage.setItem('dsh_tts_rate', String(activeSpeechState.rate));
       } catch { }
       if (isSpeakingThis) {
-        startAssistantSpeech(TRIAGE_SPEECH_MSG_IDX, {
-          startOffset: resumeOffset,
-          rawTextOverride: rawText || activeSpeechState.rawSourceText,
-          sessionIdOverride: sessionId,
-        });
+        if (
+          activeSpeechState.usingCloudTts &&
+          typeof window.__dshVoiceByokSetRate === 'function' &&
+          window.__dshVoiceByokSetRate(activeSpeechState.rate)
+        ) {
+          activeSpeechState.segmentBaseOffset = resumeOffset;
+          activeSpeechState.segmentStartedAt = Date.now();
+          activeSpeechState.segmentRate = activeSpeechState.rate;
+          syncSpeechFooterDom();
+        } else {
+          startAssistantSpeech(TRIAGE_SPEECH_MSG_IDX, {
+            startOffset: resumeOffset,
+            rawTextOverride: rawText || activeSpeechState.rawSourceText,
+            sessionIdOverride: sessionId,
+          });
+        }
       } else {
         syncSpeechFooterDom();
       }

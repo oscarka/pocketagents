@@ -69,7 +69,7 @@ export function VoiceCopilotSheets() {
   });
 
   const cyclePlaybackSpeed = () => {
-    const steps = [1.0, 1.25, 1.5, 1.75, 2.0, 0.75];
+    const steps = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 0.75];
     const idx = steps.findIndex(s => Math.abs(s - currentSpeed) < 0.06);
     const nextRate = steps[(idx + 1) % steps.length];
     void applyPlaybackControl({ kind: 'set_speed', speechRate: nextRate });

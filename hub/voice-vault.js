@@ -487,7 +487,7 @@ function normalizeStageConfig(input = {}, stage = 'stt') {
     ...base,
     voice: String(input?.voice ?? '').trim().slice(0, 120),
     format: String(input?.format || 'mp3').trim().toLowerCase() === 'wav' ? 'wav' : 'mp3',
-    speed: Number.isFinite(speed) && speed >= 0.5 && speed <= 2.0 ? Math.round(speed * 100) / 100 : 1.0,
+    speed: Number.isFinite(speed) && speed >= 0.5 && speed <= 3.0 ? Math.round(speed * 100) / 100 : 1.0,
   }
 }
 
@@ -528,7 +528,7 @@ function normalizePrefs(input = {}) {
     chatSttTarget,
     chatTtsTarget,
     autoPlayWalkReplies: input?.autoPlayWalkReplies !== undefined ? Boolean(input.autoPlayWalkReplies) : true,
-    speechRate: Number.isFinite(speechRate) && speechRate >= 0.6 && speechRate <= 2.0
+    speechRate: Number.isFinite(speechRate) && speechRate >= 0.6 && speechRate <= 3.0
       ? Math.round(speechRate * 100) / 100
       : 1.0,
   }

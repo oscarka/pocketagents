@@ -47,7 +47,7 @@ export function classifyVoiceReply(utter = '') {
 // ── 2. Tier 0：0ms 确定性播报控速与队列控制快轨（不走大模型） ────────────────────
 function clampRate(val) {
   const n = Math.round(Number(val) * 20) / 20
-  return Math.max(0.75, Math.min(2.0, Number.isFinite(n) ? n : 1.0))
+  return Math.max(0.75, Math.min(3.0, Number.isFinite(n) ? n : 1.0))
 }
 
 const SPEED_CN_MAP = {
@@ -57,6 +57,9 @@ const SPEED_CN_MAP = {
   一点七五倍: 1.75,
   两倍: 2.0,
   二倍: 2.0,
+  两点五倍: 2.5,
+  二点五倍: 2.5,
+  三倍: 3.0,
   零点七五倍: 0.75,
   零点八倍: 0.8,
 }
@@ -71,9 +74,9 @@ export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0, lang
   const cur = clampRate(currentRate)
   const isEn = normalizeVoiceLang(lang, raw) === 'en'
 
-  // Explicit numeric speed: "1.5倍速", "调到1.25倍", "2倍速", "1.5x", "set speed to 1.5"
-  const numRate = /(?:调到|设成|设为|换成|语速)?([0-2](?:\.\d{1,2})?)倍(?:速)?$/.exec(compact)
-  if (numRate && /^(?:调到|设成|设为|换成|语速|播报|语音)?[0-2](?:\.\d{1,2})?倍(?:速)?$/.test(compact)) {
+  // Explicit numeric speed: "1.5倍速", "调到1.25倍", "2倍速", "3倍速", "1.5x", "set speed to 3"
+  const numRate = /(?:调到|设成|设为|换成|语速)?([0-3](?:\.\d{1,2})?)倍(?:速)?$/.exec(compact)
+  if (numRate && /^(?:调到|设成|设为|换成|语速|播报|语音)?[0-3](?:\.\d{1,2})?倍(?:速)?$/.test(compact)) {
     const nextRate = clampRate(parseFloat(numRate[1]))
     return {
       kind: 'set_speed',
@@ -82,7 +85,7 @@ export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0, lang
     }
   }
 
-  const enNumRate = /^(?:set\s+speed\s+(?:to\s+)?|speed\s+(?:to\s+)?|playback\s+speed\s+)?([0-2](?:\.\d{1,2})?)\s*x(?:\s+speed)?[.!?\s]*$/i.exec(raw)
+  const enNumRate = /^(?:set\s+speed\s+(?:to\s+)?|speed\s+(?:to\s+)?|playback\s+speed\s+)?([0-3](?:\.\d{1,2})?)\s*x(?:\s+speed)?[.!?\s]*$/i.exec(raw)
   if (enNumRate) {
     const nextRate = clampRate(parseFloat(enNumRate[1]))
     return {
@@ -109,8 +112,8 @@ export function parsePlaybackControlFastPath(utter = '', currentRate = 1.0, lang
       kind: 'set_speed',
       speechRate: nextRate,
       spokenReply: isEn
-        ? (nextRate >= 2.0 && cur >= 2.0 ? 'Already at maximum 2x speed.' : `Speed increased to ${nextRate}x.`)
-        : (nextRate >= 2.0 && cur >= 2.0 ? '已经是最快 2 倍速了。' : `已加速到 ${nextRate} 倍速。`),
+        ? (nextRate >= 3.0 && cur >= 3.0 ? 'Already at maximum 3x speed.' : `Speed increased to ${nextRate}x.`)
+        : (nextRate >= 3.0 && cur >= 3.0 ? '已经是最快 3 倍速了。' : `已加速到 ${nextRate} 倍速。`),
     }
   }
   if (/^(?:再)?(?:减速|慢一点|慢点|说慢点|说慢一点|念慢点|念慢一点|播慢点|播慢一点|放慢|慢些|太快了|太快了慢点|slower|slowdown|speakslower|talkslower|goslower)[吧啊呀啦哦]*$/i.test(compact)) {

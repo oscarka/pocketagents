@@ -187,11 +187,11 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
         speechRate: cfg.prefs.speechRate || 1.0,
         duckMusicMode: duckMusic,
         keepAudioSessionAfter: Boolean(opts.keepAudioSessionAfter),
-        fetchTts: async (text, signal) => {
+        fetchTts: async (text, signal, liveRate) => {
           const r = await apiCall('/api/voice/tts', {
             method: 'POST',
             signal,
-            body: JSON.stringify({ text, profileId: cfg.activeProfile.id }),
+            body: JSON.stringify({ text, profileId: cfg.activeProfile.id, speed: liveRate }),
           });
           return r.json().catch(() => ({ ok: false }));
         },

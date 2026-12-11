@@ -52,6 +52,7 @@ async function synthesizeCloudTts({
         const volc3Rate = wantPcm16
           ? (targetSampleRate <= 8000 ? 8000 : targetSampleRate <= 16000 ? 16000 : 24000)
           : 24000
+        const serverSpeed3 = Math.max(0.5, Math.min(2.0, Math.round(effectiveSpeed * 100) / 100))
         const reqBody3 = {
           text: cleanText,
           model_id: modelId3,
@@ -60,7 +61,7 @@ async function synthesizeCloudTts({
             format: wantPcm16 ? 'pcm' : 'mp3',
             sample_rate: volc3Rate,
           },
-          ...(effectiveSpeed !== 1.0 ? { voice_settings: { speed: effectiveSpeed } } : {}),
+          ...(serverSpeed3 !== 1.0 ? { voice_settings: { speed: serverSpeed3 } } : {}),
         }
         let lastSeedTts3Err = null
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -137,6 +138,7 @@ async function synthesizeCloudTts({
                 ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: audioBuf } : {}),
                 audioBase64: audioBuf.toString('base64'),
                 byteLength: audioBuf.length,
+                appliedSpeed: serverSpeed3,
                 latencyMs,
               }
             }
@@ -204,6 +206,7 @@ async function synthesizeCloudTts({
             ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: merged3 } : {}),
             audioBase64: merged3.toString('base64'),
             byteLength: merged3.length,
+            appliedSpeed: serverSpeed3,
             latencyMs,
           }
         }
@@ -224,7 +227,9 @@ async function synthesizeCloudTts({
         : 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'
       const speaker = voice || stageCfg.voice || catalogTtsEntry?.voice || cred.defaultVoice || 'zh_female_vv_uranus_bigtts'
       const headers = buildVolcHeaders(cred, resourceId, 'volcengine_tts')
-      const speechRate = Math.max(-50, Math.min(100, Math.round((effectiveSpeed - 1) * 50)))
+      // Volcengine V3 unidirectional audio_params.speech_rate: [-50, 100] maps linearly to [0.5x, 2.0x]
+      const serverSpeed2 = Math.max(0.5, Math.min(2.0, Math.round(effectiveSpeed * 100) / 100))
+      const speechRate = Math.max(-50, Math.min(100, Math.round((serverSpeed2 - 1) * 100)))
       const volcRate = wantPcm16 ? (targetSampleRate <= 8000 ? 8000 : targetSampleRate <= 16000 ? 16000 : 24000) : 24000
       const reqBody = {
         user: { uid: 'pocketagents-walk' },
@@ -282,6 +287,7 @@ async function synthesizeCloudTts({
           ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: audioBuf } : {}),
           audioBase64: audioBuf.toString('base64'),
           byteLength: audioBuf.length,
+          appliedSpeed: serverSpeed2,
           latencyMs,
         }
       }
@@ -331,6 +337,7 @@ async function synthesizeCloudTts({
         ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: merged } : {}),
         audioBase64: merged.toString('base64'),
         byteLength: merged.length,
+        appliedSpeed: serverSpeed2,
         latencyMs,
       }
     }
@@ -395,6 +402,7 @@ async function synthesizeCloudTts({
           pcmBuffer: resampled,
           audioBase64: resampled.toString('base64'),
           byteLength: resampled.length,
+          appliedSpeed: 1.0,
           latencyMs,
         }
       }
@@ -409,6 +417,7 @@ async function synthesizeCloudTts({
         mimeType: finalMime,
         audioBase64: finalBuf.toString('base64'),
         byteLength: finalBuf.length,
+        appliedSpeed: 1.0,
         latencyMs,
       }
     }
@@ -418,6 +427,9 @@ async function synthesizeCloudTts({
       const chosenVoice = voice || stageCfg.voice || cred.defaultVoice || 'alloy'
       const base = cred.baseUrl || 'https://api.openai.com/v1'
       const url = `${base}/audio/speech`
+      // Cap upstream OpenAI-compatible speed at 2.0 so third-party proxies never 400 on 3x;
+      // client applies residual pitch-preserved multiplier via appliedSpeed.
+      const serverSpeedOpenAi = Math.max(0.5, Math.min(2.0, Math.round(effectiveSpeed * 100) / 100))
       const resp = await fetchWithTimeout(this.fetch, url, {
         method: 'POST',
         headers: {
@@ -429,7 +441,7 @@ async function synthesizeCloudTts({
           input: cleanText,
           voice: chosenVoice,
           response_format: wantPcm16 ? 'pcm' : 'mp3',
-          speed: effectiveSpeed,
+          speed: serverSpeedOpenAi,
         }),
       })
       const latencyMs = this.now() - t0
@@ -484,6 +496,7 @@ async function synthesizeCloudTts({
         ...(wantPcm16 ? { sampleRate: targetSampleRate, pcmBuffer: buf } : {}),
         audioBase64: buf.toString('base64'),
         byteLength: buf.length,
+        appliedSpeed: serverSpeedOpenAi,
         latencyMs,
       }
     }
@@ -550,7 +563,10 @@ export const ttsDriverMethods = {
       }
     }
 
-    const effectiveSpeed = Number(speed || stageCfg.speed || this.vault.state.prefs.speechRate || 1.0)
+    const rawSpeed = Number(speed || stageCfg.speed || this.vault.state.prefs.speechRate || 1.0)
+    const effectiveSpeed = Number.isFinite(rawSpeed)
+      ? Math.max(0.5, Math.min(3.0, Math.round(rawSpeed * 100) / 100))
+      : 1.0
 
     // Bounded in-memory LRU cache for frequent short spoken confirmations (<= 48 chars, <= 160 KiB, 30 min TTL)
     let cacheKey = ''

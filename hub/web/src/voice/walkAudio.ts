@@ -44,8 +44,9 @@ export interface NativeAudioBridgeApi {
   playBase64Audio?: (
     base64: string,
     mimeType?: string,
-    opts?: { duckMusic?: boolean; keepSessionAfter?: boolean },
+    opts?: { duckMusic?: boolean; keepSessionAfter?: boolean; rate?: number },
   ) => Promise<boolean>;
+  setPlaybackRate?: (rate: number) => Promise<boolean>;
   speakSystemText?: (
     text: string,
     rate?: number,
@@ -1151,9 +1152,15 @@ export class WalkBargeInMonitor {
   }
 }
 
+// Minimal 1-sample silent PCM WAV for synchronous iOS Safari HTMLAudioElement gesture unlock
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
 export class WalkSpeechPlayer {
   private runId = 0;
   private activeAudio: HTMLAudioElement | null = null;
+  private activeHtmlResolve: ((ok: boolean) => void) | null = null;
+  private unlockedHtmlAudio: HTMLAudioElement | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
   private activeGain: GainNode | null = null;
   private playbackCtx: AudioContext | null = null;
@@ -1173,17 +1180,46 @@ export class WalkSpeechPlayer {
   }
 
   private currentPlaybackRate = 1.0;
+  private activeChunkAppliedSpeed = 1.0;
+  private usingNativePlayback = false;
+
+  computeClientRateMultiplier(appliedSpeed = this.activeChunkAppliedSpeed): number {
+    const base = Number(appliedSpeed) > 0 ? Number(appliedSpeed) : 1.0;
+    const target = Number(this.currentPlaybackRate) > 0 ? Number(this.currentPlaybackRate) : 1.0;
+    return Math.max(0.5, Math.min(4.0, Math.round((target / base) * 100) / 100));
+  }
+
+  private applyHtmlAudioRate(audio: HTMLAudioElement, rate: number): void {
+    try { (audio as any).preservesPitch = true; } catch {}
+    try { (audio as any).webkitPreservesPitch = true; } catch {}
+    try { (audio as any).mozPreservesPitch = true; } catch {}
+    try { audio.defaultPlaybackRate = rate; } catch {}
+    try { audio.playbackRate = rate; } catch {}
+  }
 
   setPlaybackRate(rate: number): number {
-    const r = Math.max(0.75, Math.min(2.0, Math.round((Number(rate) || 1.0) * 20) / 20));
+    const r = Math.max(0.75, Math.min(3.0, Math.round((Number(rate) || 1.0) * 20) / 20));
     this.currentPlaybackRate = r;
+    const mult = this.computeClientRateMultiplier(this.activeChunkAppliedSpeed);
     if (this.activeSource) {
-      try { this.activeSource.playbackRate.value = r; } catch {}
+      try { this.activeSource.playbackRate.value = mult; } catch {}
     }
     if (this.activeAudio) {
-      try { this.activeAudio.playbackRate = r; } catch {}
+      this.applyHtmlAudioRate(this.activeAudio, mult);
+    }
+    if (this.usingNativePlayback) {
+      const nativeBridge = getNativeAudioBridge();
+      if (nativeBridge?.setPlaybackRate) {
+        void nativeBridge.setPlaybackRate(mult).catch(() => {});
+      }
     }
     return r;
+  }
+
+  canChangeRateLive(): boolean {
+    if (!this.playing) return false;
+    if (!this.usingNativePlayback) return true;
+    return Boolean(getNativeAudioBridge()?.setPlaybackRate);
   }
 
   getPlaybackRate(): number {
@@ -1197,21 +1233,56 @@ export class WalkSpeechPlayer {
   unlockAudio(): void {
     try {
       const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
-      if (!Ctor) return;
-      if (!this.playbackCtx || this.playbackCtx.state === 'closed') {
-        this.playbackCtx = new Ctor();
+      if (Ctor) {
+        if (!this.playbackCtx || this.playbackCtx.state === 'closed') {
+          this.playbackCtx = new Ctor();
+        }
+        if (this.playbackCtx.state === 'suspended') {
+          void this.playbackCtx.resume().catch(() => {});
+        }
+        // 1-sample silent buffer unlock for iOS WebKit
+        const buf = this.playbackCtx.createBuffer(1, 1, 22050);
+        const src = this.playbackCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.playbackCtx.destination);
+        src.start(0);
       }
-      if (this.playbackCtx.state === 'suspended') {
-        void this.playbackCtx.resume().catch(() => {});
-      }
-      // 1-sample silent buffer unlock for iOS WebKit
-      const buf = this.playbackCtx.createBuffer(1, 1, 22050);
-      const src = this.playbackCtx.createBufferSource();
-      src.buffer = buf;
-      src.connect(this.playbackCtx.destination);
-      src.start(0);
     } catch {
       // ignore unlock errors on unsupported browsers
+    }
+    // Also prime a reusable HTMLAudioElement on non-native Safari so pitch-preserved 2x/3x
+    // playback succeeds even after async TTS fetch() calls.
+    try {
+      if (!getNativeAudioBridge()?.playBase64Audio && typeof Audio !== 'undefined') {
+        if (!this.unlockedHtmlAudio) {
+          const a = new Audio();
+          (a as any).playsInline = true;
+          a.preload = 'auto';
+          this.unlockedHtmlAudio = a;
+        }
+        if (!this.playing && this.unlockedHtmlAudio.paused) {
+          const a = this.unlockedHtmlAudio;
+          a.muted = true;
+          a.src = SILENT_WAV_DATA_URI;
+          const p = a.play();
+          if (p && typeof p.then === 'function') {
+            p.then(() => {
+              try {
+                if (!this.playing && this.unlockedHtmlAudio === a) {
+                  a.pause();
+                  a.muted = false;
+                }
+              } catch {}
+            }).catch(() => {
+              try { a.muted = false; } catch {}
+            });
+          } else {
+            a.muted = false;
+          }
+        }
+      }
+    } catch {
+      // ignore unlock errors
     }
   }
 
@@ -1222,6 +1293,8 @@ export class WalkSpeechPlayer {
   stop(): void {
     this.runId += 1;
     this.playing = false;
+    this.usingNativePlayback = false;
+    this.activeChunkAppliedSpeed = 1.0;
     if (this.abortCtrl) {
       try { this.abortCtrl.abort(); } catch {}
       this.abortCtrl = null;
@@ -1235,11 +1308,23 @@ export class WalkSpeechPlayer {
       this.activeSource = null;
     }
     if (this.activeAudio) {
-      try {
-        this.activeAudio.pause();
-        this.activeAudio.src = '';
-      } catch {}
+      const a = this.activeAudio;
       this.activeAudio = null;
+      try {
+        a.onended = null;
+        a.onerror = null;
+        a.onloadedmetadata = null;
+        a.onplay = null;
+        a.pause();
+        if (a !== this.unlockedHtmlAudio) {
+          a.src = '';
+        }
+      } catch {}
+    }
+    if (this.activeHtmlResolve) {
+      const resolvePending = this.activeHtmlResolve;
+      this.activeHtmlResolve = null;
+      try { resolvePending(false); } catch {}
     }
     if (this.activeObjectUrl) {
       try { URL.revokeObjectURL(this.activeObjectUrl); } catch {}
@@ -1256,12 +1341,70 @@ export class WalkSpeechPlayer {
     }
   }
 
+  private playViaHtmlAudio(bytes: Uint8Array, mimeType: string, myRun: number): Promise<boolean> {
+    const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
+      type: mimeType || 'audio/mpeg',
+    });
+    const url = URL.createObjectURL(blob);
+    if (this.runId !== myRun) {
+      URL.revokeObjectURL(url);
+      return Promise.resolve(false);
+    }
+    this.activeObjectUrl = url;
+    const audio = this.unlockedHtmlAudio || new Audio();
+    (audio as any).playsInline = true;
+    audio.muted = false;
+    audio.volume = this.currentVolume;
+    audio.onended = null;
+    audio.onerror = null;
+    audio.onloadedmetadata = null;
+    audio.onplay = null;
+    audio.src = url;
+    const applyCurrentRate = () => {
+      if (this.activeAudio !== audio || this.runId !== myRun) return;
+      this.applyHtmlAudioRate(audio, this.computeClientRateMultiplier(this.activeChunkAppliedSpeed));
+    };
+    this.activeAudio = audio;
+    applyCurrentRate();
+
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      const cleanup = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.activeHtmlResolve === cleanup) {
+          this.activeHtmlResolve = null;
+        }
+        audio.onended = null;
+        audio.onerror = null;
+        audio.onloadedmetadata = null;
+        audio.onplay = null;
+        if (this.activeAudio === audio) this.activeAudio = null;
+        if (this.activeObjectUrl === url) {
+          URL.revokeObjectURL(url);
+          this.activeObjectUrl = '';
+        }
+        resolve(ok && this.runId === myRun);
+      };
+      this.activeHtmlResolve = cleanup;
+      audio.onloadedmetadata = applyCurrentRate;
+      audio.onplay = applyCurrentRate;
+      audio.onended = () => cleanup(true);
+      audio.onerror = () => cleanup(false);
+      const p = audio.play();
+      if (p && typeof p.then === 'function') {
+        p.then(applyCurrentRate, () => cleanup(false));
+      }
+    });
+  }
+
   async playAudioBase64(
     base64: string,
     mimeType = 'audio/mpeg',
-    opts: { duckMusic?: boolean; keepSessionAfter?: boolean } = {},
+    opts: { duckMusic?: boolean; keepSessionAfter?: boolean; appliedSpeed?: number; preferHtmlAudio?: boolean } = {},
   ): Promise<boolean> {
     const myRun = this.runId;
+    this.activeChunkAppliedSpeed = Number(opts.appliedSpeed) > 0 ? Number(opts.appliedSpeed) : 1.0;
     // Always cancel any browser WebKit speechSynthesis before playing cloud MP3/WAV
     // so Apple machine voice can NEVER overlap with Doubao / cloud TTS!
     try {
@@ -1270,20 +1413,48 @@ export class WalkSpeechPlayer {
       }
     } catch {}
     const nativeBridge = getNativeAudioBridge();
-    if (nativeBridge?.playBase64Audio) {
+    const clientRate = this.computeClientRateMultiplier(this.activeChunkAppliedSpeed);
+    const isForeground = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const needsClientRate = Math.abs(clientRate - 1.0) > 0.03;
+    const nativeSupportsRate = Boolean(nativeBridge?.setPlaybackRate);
+    const preferHtmlForLiveOrRate = isForeground && (
+      (Boolean(opts.preferHtmlAudio) && !nativeSupportsRate)
+      || (needsClientRate && !nativeSupportsRate)
+    );
+
+    const tryNative = async (): Promise<boolean> => {
+      if (!nativeBridge?.playBase64Audio) return false;
+      this.usingNativePlayback = true;
       try {
         const ok = await nativeBridge.playBase64Audio(base64, mimeType || 'audio/mpeg', {
           duckMusic: opts.duckMusic !== false,
           keepSessionAfter: Boolean(opts.keepSessionAfter),
+          rate: this.computeClientRateMultiplier(this.activeChunkAppliedSpeed),
         });
         return Boolean(ok) && this.runId === myRun;
       } catch {
         return false;
+      } finally {
+        if (this.runId === myRun) this.usingNativePlayback = false;
       }
+    };
+
+    if (nativeBridge?.playBase64Audio && !preferHtmlForLiveOrRate) {
+      return tryNative();
     }
+
     const bin = atob(base64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+
+    // Prefer pitch-preserved HTMLAudioElement when live speed switching or client time-stretching (e.g. 3x) is active.
+    if (isForeground && (Boolean(opts.preferHtmlAudio) || needsClientRate)) {
+      const htmlOk = await this.playViaHtmlAudio(bytes, mimeType || 'audio/mpeg', myRun);
+      if (htmlOk || this.runId !== myRun) return htmlOk;
+      if (nativeBridge?.playBase64Audio) {
+        return tryNative();
+      }
+    }
 
     // Prefer unlocked Web Audio API (immune to iOS Safari async HTMLAudioElement autoplay block)
     if (this.playbackCtx && this.playbackCtx.state !== 'closed') {
@@ -1308,7 +1479,7 @@ export class WalkSpeechPlayer {
           const gain = this.playbackCtx!.createGain();
           gain.gain.value = this.currentVolume;
           src.buffer = decoded;
-          try { src.playbackRate.value = this.currentPlaybackRate; } catch {}
+          try { src.playbackRate.value = this.computeClientRateMultiplier(this.activeChunkAppliedSpeed); } catch {}
           src.connect(gain);
           gain.connect(this.playbackCtx!.destination);
           this.activeSource = src;
@@ -1327,34 +1498,12 @@ export class WalkSpeechPlayer {
       }
     }
 
-    const blob = new Blob([bytes], { type: mimeType || 'audio/mpeg' });
-    const url = URL.createObjectURL(blob);
-    if (this.runId !== myRun) {
-      URL.revokeObjectURL(url);
-      return false;
+    const fallbackHtmlOk = await this.playViaHtmlAudio(bytes, mimeType || 'audio/mpeg', myRun);
+    if (fallbackHtmlOk || this.runId !== myRun) return fallbackHtmlOk;
+    if (nativeBridge?.playBase64Audio) {
+      return tryNative();
     }
-    this.activeObjectUrl = url;
-    const audio = new Audio(url);
-    (audio as any).playsInline = true;
-    try { audio.playbackRate = this.currentPlaybackRate; } catch {}
-    this.activeAudio = audio;
-
-    return new Promise<boolean>(resolve => {
-      const cleanup = (ok: boolean) => {
-        if (this.activeAudio === audio) this.activeAudio = null;
-        if (this.activeObjectUrl === url) {
-          URL.revokeObjectURL(url);
-          this.activeObjectUrl = '';
-        }
-        resolve(ok);
-      };
-      audio.onended = () => cleanup(true);
-      audio.onerror = () => cleanup(false);
-      const p = audio.play();
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => cleanup(false));
-      }
-    });
+    return false;
   }
 
   async speakNativeBrowser(
@@ -1365,6 +1514,7 @@ export class WalkSpeechPlayer {
     const myRun = this.runId;
     const nativeBridge = getNativeAudioBridge();
     if (nativeBridge?.speakSystemText) {
+      this.usingNativePlayback = true;
       try {
         const ok = await nativeBridge.speakSystemText(text, rate, {
           duckMusic: opts.duckMusic !== false,
@@ -1373,6 +1523,8 @@ export class WalkSpeechPlayer {
         return Boolean(ok) && this.runId === myRun;
       } catch {
         return false;
+      } finally {
+        if (this.runId === myRun) this.usingNativePlayback = false;
       }
     }
     return new Promise<boolean>(resolve => {
@@ -1384,7 +1536,7 @@ export class WalkSpeechPlayer {
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text);
         u.lang = /[\u4e00-\u9fa5]/.test(text) ? 'zh-CN' : 'en-US';
-        u.rate = Math.max(0.6, Math.min(2.0, Number(rate) || 1.0));
+        u.rate = Math.max(0.6, Math.min(3.0, Number(rate) || 1.0));
         u.onend = () => resolve(this.runId === myRun);
         u.onerror = () => resolve(false);
         window.speechSynthesis.speak(u);
@@ -1400,6 +1552,7 @@ export class WalkSpeechPlayer {
       useCloudTts,
       fetchTts,
       speechRate = 1.0,
+      preferHtmlAudio = false,
       duckMusicMode = false,
       keepAudioSessionAfter = false,
       allowNativeFallback = false,
@@ -1408,8 +1561,22 @@ export class WalkSpeechPlayer {
       onCloudTtsError,
     }: {
       useCloudTts: boolean;
-      fetchTts: (text: string, signal: AbortSignal) => Promise<{ ok: boolean; audioBase64?: string; mimeType?: string; useBrowserSpeech?: boolean; skippedEmpty?: boolean; error?: string; latencyMs?: number }>;
+      fetchTts: (
+        text: string,
+        signal: AbortSignal,
+        liveSpeechRate: number,
+      ) => Promise<{
+        ok: boolean;
+        audioBase64?: string;
+        mimeType?: string;
+        appliedSpeed?: number;
+        useBrowserSpeech?: boolean;
+        skippedEmpty?: boolean;
+        error?: string;
+        latencyMs?: number;
+      }>;
       speechRate?: number;
+      preferHtmlAudio?: boolean;
       duckMusicMode?: boolean;
       keepAudioSessionAfter?: boolean;
       allowNativeFallback?: boolean;
@@ -1448,7 +1615,7 @@ export class WalkSpeechPlayer {
           }
         }
         try {
-          const r = await fetchTts(text, ctrl.signal);
+          const r = await fetchTts(text, ctrl.signal, this.currentPlaybackRate);
           if (r?.skippedEmpty || (r?.ok && r.audioBase64) || r?.useBrowserSpeech) {
             return r;
           }
@@ -1465,7 +1632,7 @@ export class WalkSpeechPlayer {
 
     try {
       if (!useCloudTts) {
-        await this.speakNativeBrowser(list.join(' '), speechRate, {
+        await this.speakNativeBrowser(list.join(' '), this.currentPlaybackRate, {
           duckMusic: duckMusicMode,
           keepSessionAfter: keepAudioSessionAfter,
         });
@@ -1499,6 +1666,8 @@ export class WalkSpeechPlayer {
         const chunkOpts = {
           duckMusic: duckMusicMode,
           keepSessionAfter: keepAudioSessionAfter || i + 1 < list.length,
+          appliedSpeed: Number(res?.appliedSpeed) > 0 ? Number(res.appliedSpeed) : 1.0,
+          preferHtmlAudio: Boolean(preferHtmlAudio),
         };
 
         if (res?.ok && res.audioBase64) {
@@ -1506,13 +1675,13 @@ export class WalkSpeechPlayer {
           if (played) {
             anyCloudPlayed = true;
           } else if (this.runId === myRun && !anyCloudPlayed && allowNativeFallback) {
-            await this.speakNativeBrowser(list[i], speechRate, chunkOpts);
+            await this.speakNativeBrowser(list[i], this.currentPlaybackRate, chunkOpts);
           }
         } else if (this.runId === myRun) {
           // NEVER mix Apple machine voice mid-sentence into a Doubao / cloud TTS stream!
           // Only fall back to native voice if chunk 0 failed completely AND caller explicitly enabled fallback.
           if (!anyCloudPlayed && allowNativeFallback) {
-            await this.speakNativeBrowser(list[i], speechRate, chunkOpts);
+            await this.speakNativeBrowser(list[i], this.currentPlaybackRate, chunkOpts);
           } else if (!reportedCloudErr) {
             reportedCloudErr = true;
             onCloudTtsError?.(String(res?.error || '云端语音合成暂时失败，已跳过该段'));
@@ -1522,6 +1691,8 @@ export class WalkSpeechPlayer {
     } finally {
       if (this.runId === myRun) {
         this.playing = false;
+        this.usingNativePlayback = false;
+        this.activeChunkAppliedSpeed = 1.0;
         this.abortCtrl = null;
         if (duckMusicMode && !keepAudioSessionAfter) {
           setWalkAudioSessionMode('ambient');

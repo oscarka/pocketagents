@@ -615,7 +615,13 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
       return resolveFeatureStageConfig(ttsTarget, 'tts', cfg?.activeProfile, cfg?.credentials || []);
     };
     (window as any).__dshVoiceByokCanSpeak = () => Boolean(resolveChatTtsStageOverride());
-    (window as any).__dshVoiceByokSpeak = async (text: string, onDone?: () => void) => {
+    (window as any).__dshVoiceByokSpeak = async (
+      text: string,
+      onDone?: () => void,
+      opts?: { rate?: number },
+    ) => {
+      // Unlock audio synchronously inside the user tap gesture BEFORE any async await
+      playerRef.current?.unlockAudio();
       if (!configLoadedRef.current) {
         await refreshConfig(true);
       }
@@ -635,11 +641,16 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
           return acc;
         }, []);
       if (!chunks.length) return false;
+      const requestedRate = Number(opts?.rate);
+      const effectiveRate = Number.isFinite(requestedRate) && requestedRate > 0
+        ? Math.max(0.75, Math.min(3.0, requestedRate))
+        : (cfg.prefs.speechRate || 1.0);
       await playerRef.current!.speakChunksProgressive(chunks, {
         useCloudTts: true,
         allowNativeFallback: false,
-        speechRate: cfg.prefs.speechRate || 1.0,
-        fetchTts: async (chunk, signal) => {
+        speechRate: effectiveRate,
+        preferHtmlAudio: true,
+        fetchTts: async (chunk, signal, liveRate) => {
           const r = await apiCall('/api/voice/tts', {
             method: 'POST',
             signal,
@@ -647,6 +658,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
               text: chunk,
               profileId: cfg.activeProfile.id,
               stageOverride,
+              speed: liveRate,
             }),
           });
           return r.json().catch(() => ({ ok: false }));
@@ -659,6 +671,12 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         },
       });
       return true;
+    };
+    (window as any).__dshVoiceByokSetRate = (rate: number) => {
+      const player = playerRef.current;
+      if (!player) return false;
+      player.setPlaybackRate(rate);
+      return player.canChangeRateLive();
     };
     (window as any).__dshVoiceByokStopSpeak = () => {
       playerRef.current?.stop();
