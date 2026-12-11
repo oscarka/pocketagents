@@ -67,6 +67,29 @@ export function createChatReadingAndNavController(deps = {}) {
   let lastChatScrollTop = 0;
   let chatTouchDownAt = 0;
   let pendingChatRenderAfterTouch = false;
+  // Real finger / wheel scroll tracking: any user gesture immediately takes control away from auto-follow,
+  // and re-renders are deferred until the scroll (incl. iOS momentum) settles so the page never jumps mid-read.
+  let chatUserTouchActive = false;
+  let lastUserScrollActivityAt = 0;
+  let chatScrollIdleTimer = null;
+  // When opening a session with a fresh unread conclusion, keep the viewport anchored at the START
+  // of the latest AI reply (instead of the bottom) until the user touches the chat.
+  let anchorLatestReplySessionId = '';
+  const USER_SCROLL_SETTLE_MS = 360;
+  const LATEST_REPLY_ANCHOR_OFFSET_PX = 16;
+
+  function isChatUserScrolling() {
+    return chatUserTouchActive || now() - lastUserScrollActivityAt < USER_SCROLL_SETTLE_MS;
+  }
+
+  function isAnchorLatestReplyPending(sessionId = getActiveSessionId()) {
+    const sid = String(sessionId || '');
+    return Boolean(sid) && anchorLatestReplySessionId === sid;
+  }
+
+  function clearAnchorLatestReply() {
+    anchorLatestReplySessionId = '';
+  }
 
   function persistReadingBookmarks() {
     if (isDemoMode) return;
@@ -253,6 +276,64 @@ export function createChatReadingAndNavController(deps = {}) {
     setScrollBottomVisible(remaining >= 96);
   }
 
+  /**
+   * Scroll so the start of the latest AI reply sits at the top of the viewport.
+   * If the whole reply already fits on screen, simply show the bottom.
+   */
+  function anchorChatToLatestReplyImmediate(boxEl = null) {
+    const box = boxEl || documentRef?.getElementById('chatMessages');
+    if (!box) return false;
+    const bodies = typeof box.querySelectorAll === 'function'
+      ? box.querySelectorAll('.bubble.assistant .md-body')
+      : [];
+    const target = bodies && bodies.length ? bodies[bodies.length - 1] : null;
+    if (!target || typeof target.getBoundingClientRect !== 'function' || typeof box.getBoundingClientRect !== 'function') {
+      pinChatToBottomImmediate(box);
+      return false;
+    }
+    const boxRect = box.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const rawTop = (box.scrollTop || 0) + (targetRect.top - boxRect.top) - LATEST_REPLY_ANCHOR_OFFSET_PX;
+    const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+    if (rawTop >= maxTop - 2) {
+      pinChatToBottomImmediate(box);
+      return true;
+    }
+    programmaticChatScrollUntil = now() + 220;
+    box.scrollTop = Math.max(0, Math.round(rawTop));
+    lastChatScrollTop = box.scrollTop;
+    chatPinnedToBottom = false;
+    setScrollBottomVisible(true);
+    return true;
+  }
+
+  function flushDeferredChatRenderIfIdle() {
+    if (isChatUserScrolling()) {
+      scheduleChatScrollIdleFlush();
+      return;
+    }
+    const box = documentRef?.getElementById('chatMessages');
+    if (box) {
+      const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+      if (dist < 48 && !isAnchorLatestReplyPending()) {
+        chatPinnedToBottom = true;
+        setScrollBottomVisible(false);
+      }
+    }
+    if (pendingChatRenderAfterTouch && getActiveSessionId() && chatTouchDownAt === 0) {
+      pendingChatRenderAfterTouch = false;
+      renderActiveChatStage();
+    }
+  }
+
+  function scheduleChatScrollIdleFlush() {
+    if (chatScrollIdleTimer) clearTimeout(chatScrollIdleTimer);
+    chatScrollIdleTimer = setTimeout(() => {
+      chatScrollIdleTimer = null;
+      flushDeferredChatRenderIfIdle();
+    }, USER_SCROLL_SETTLE_MS + 40);
+  }
+
   function scheduleChatPaintAndScrollSync(targetSessionId) {
     const flushOnce = () => {
       if (getActiveSessionId() !== targetSessionId) return;
@@ -260,6 +341,11 @@ export function createChatReadingAndNavController(deps = {}) {
       if (!box) return;
       if (pendingRestoreScrollBySession.has(targetSessionId)) {
         restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(targetSessionId));
+        return;
+      }
+      if (isChatUserScrolling()) return;
+      if (isAnchorLatestReplyPending(targetSessionId)) {
+        anchorChatToLatestReplyImmediate(box);
         return;
       }
       if (!chatPinnedToBottom) return;
@@ -387,9 +473,16 @@ export function createChatReadingAndNavController(deps = {}) {
     if (restoreTop !== null) {
       pendingRestoreScrollBySession.set(found.session.id, restoreTop);
       chatPinnedToBottom = false;
+      anchorLatestReplySessionId = '';
     } else {
       pendingRestoreScrollBySession.delete(found.session.id);
-      chatPinnedToBottom = true;
+      const shouldAnchorLatestReply = Boolean(
+        !opts.fromApprovalJump
+        && !isRunningOrApprovalOpen
+        && (found.session.hasUnreadConclusion || srvReadForOpen?.unread)
+      );
+      anchorLatestReplySessionId = shouldAnchorLatestReply ? found.session.id : '';
+      chatPinnedToBottom = !shouldAnchorLatestReply;
     }
 
     invalidateChatKey();
@@ -428,6 +521,7 @@ export function createChatReadingAndNavController(deps = {}) {
     if (activeSessionId) {
       captureLeavingSessionReadingState(activeSessionId);
     }
+    anchorLatestReplySessionId = '';
     stopVoiceInput();
     try { windowRef?.__dshVoiceByokStt?.releaseWarmMic?.(); } catch { }
     stopAssistantSpeech();
@@ -454,6 +548,7 @@ export function createChatReadingAndNavController(deps = {}) {
 
   function scrollToChatBottom() {
     chatPinnedToBottom = true;
+    anchorLatestReplySessionId = '';
     const activeSessionId = getActiveSessionId();
     if (activeSessionId) {
       pendingRestoreScrollBySession.delete(activeSessionId);
@@ -482,32 +577,74 @@ export function createChatReadingAndNavController(deps = {}) {
     const box = documentRef?.getElementById('chatMessages');
     if (!box) return;
     let gestureStartY = 0;
+    const distToBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight;
+    const releaseAutoFollowForUser = () => {
+      // The user grabbed the chat: stop auto-anchoring / bottom-following right away.
+      anchorLatestReplySessionId = '';
+      if (distToBottom() > 2) {
+        chatPinnedToBottom = false;
+      }
+    };
+
     box.addEventListener('touchstart', e => {
+      chatUserTouchActive = true;
+      lastUserScrollActivityAt = now();
+      anchorLatestReplySessionId = '';
       if (e.touches && e.touches.length === 1) {
         gestureStartY = e.touches[0].clientY;
       }
     }, { passive: true });
     box.addEventListener('touchmove', e => {
+      lastUserScrollActivityAt = now();
       if (e.touches && e.touches.length === 1) {
         const dy = e.touches[0].clientY - gestureStartY;
-        if (dy > 10) {
+        if (dy > 8) {
           lastUserUpwardGestureAt = now();
+          releaseAutoFollowForUser();
+          if (dy > 24) chatPinnedToBottom = false;
         }
       }
     }, { passive: true });
+    const onTouchEnd = () => {
+      chatUserTouchActive = false;
+      lastUserScrollActivityAt = now();
+      scheduleChatScrollIdleFlush();
+    };
+    box.addEventListener('touchend', onTouchEnd, { passive: true });
+    box.addEventListener('touchcancel', onTouchEnd, { passive: true });
     box.addEventListener('wheel', e => {
+      lastUserScrollActivityAt = now();
       if (e.deltaY < -4) {
         lastUserUpwardGestureAt = now();
+        releaseAutoFollowForUser();
       }
+      scheduleChatScrollIdleFlush();
     }, { passive: true });
 
     box.addEventListener('scroll', () => {
-      const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+      const t = now();
+      const dist = distToBottom();
       const activeSessionId = getActiveSessionId();
-      if (dist < 48) {
-        chatPinnedToBottom = true;
+      const movedUp = box.scrollTop < lastChatScrollTop - 1;
+      const userDriven = chatUserTouchActive || t - lastUserScrollActivityAt < USER_SCROLL_SETTLE_MS;
+      if (userDriven) {
+        // Chain iOS momentum scrolling so it still counts as the user's own scroll.
+        lastUserScrollActivityAt = t;
+        scheduleChatScrollIdleFlush();
+      }
+      if (userDriven && movedUp) {
+        lastUserUpwardGestureAt = t;
+        anchorLatestReplySessionId = '';
+        if (dist >= 8) {
+          chatPinnedToBottom = false;
+          setScrollBottomVisible(dist >= 96);
+        }
+      } else if (dist < 48) {
+        if (!isAnchorLatestReplyPending(activeSessionId)) {
+          chatPinnedToBottom = true;
+        }
         setScrollBottomVisible(false);
-        if (now() >= programmaticChatScrollUntil && activeSessionId) {
+        if (t >= programmaticChatScrollUntil && activeSessionId) {
           markSessionCompletedNow(activeSessionId);
           if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
             persistReadingBookmarks();
@@ -516,10 +653,12 @@ export function createChatReadingAndNavController(deps = {}) {
             renderSessionList(nextSessions);
           }
         }
+      } else if (userDriven && dist >= 96) {
+        setScrollBottomVisible(true);
       } else if (
-        now() >= programmaticChatScrollUntil &&
-        now() - lastUserUpwardGestureAt < 1600 &&
-        box.scrollTop < lastChatScrollTop - 4 &&
+        t >= programmaticChatScrollUntil &&
+        t - lastUserUpwardGestureAt < 1600 &&
+        movedUp &&
         dist >= 96
       ) {
         chatPinnedToBottom = false;
@@ -537,25 +676,29 @@ export function createChatReadingAndNavController(deps = {}) {
       });
     }
 
+    const autoFollowAfterLayoutChange = () => {
+      if (chatTouchDownAt > 0 || isChatUserScrolling()) return;
+      const activeSessionId = getActiveSessionId();
+      if (activeSessionId && pendingRestoreScrollBySession.has(activeSessionId)) return;
+      if (isAnchorLatestReplyPending(activeSessionId)) {
+        anchorChatToLatestReplyImmediate(box);
+        return;
+      }
+      if (chatPinnedToBottom) pinChatToBottomImmediate(box);
+    };
+
     box.addEventListener('load', () => {
-      if (!chatPinnedToBottom || chatTouchDownAt > 0) return;
-      pinChatToBottomImmediate(box);
+      autoFollowAfterLayoutChange();
       const raf = windowRef?.requestAnimationFrame || (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
       if (raf) {
-        raf(() => {
-          if (chatPinnedToBottom && chatTouchDownAt === 0) {
-            pinChatToBottomImmediate(box);
-          }
-        });
+        raf(autoFollowAfterLayoutChange);
       }
     }, true);
 
     if (typeof ResizeObserver === 'function') {
       try {
         const ro = new ResizeObserver(() => {
-          if (chatPinnedToBottom && chatTouchDownAt === 0) {
-            pinChatToBottomImmediate(box);
-          }
+          autoFollowAfterLayoutChange();
         });
         ro.observe(box);
       } catch { }
@@ -568,7 +711,14 @@ export function createChatReadingAndNavController(deps = {}) {
     pendingRestoreScrollBySession,
     getApprovalReturnCtx: () => approvalReturnCtx,
     getChatPinnedToBottom: () => chatPinnedToBottom,
-    setChatPinnedToBottom: v => { chatPinnedToBottom = Boolean(v); },
+    setChatPinnedToBottom: v => {
+      chatPinnedToBottom = Boolean(v);
+      if (chatPinnedToBottom) anchorLatestReplySessionId = '';
+    },
+    isChatUserScrolling,
+    isAnchorLatestReplyPending,
+    clearAnchorLatestReply,
+    anchorChatToLatestReplyImmediate,
     setProgrammaticChatScrollUntil: v => { programmaticChatScrollUntil = Number(v) || 0; },
     setLastChatScrollTop: v => { lastChatScrollTop = Number(v) || 0; },
     getChatTouchDownAt: () => chatTouchDownAt,

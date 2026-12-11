@@ -111,6 +111,9 @@ export function createChatStageRenderer(deps = {}) {
     setLastChatScrollTop = () => {},
     getChatTouchDownAt = () => 0,
     setPendingChatRenderAfterTouch = () => {},
+    isChatUserScrolling = () => false,
+    isAnchorLatestReplyPending = () => false,
+    anchorChatToLatestReplyImmediate = () => false,
     pinChatToBottomImmediate = () => {},
     restoreChatScrollImmediate = () => {},
     scheduleChatPaintAndScrollSync = () => {},
@@ -353,7 +356,10 @@ export function createChatStageRenderer(deps = {}) {
       if (getActiveSessionId() === sessionId || getTriageCtrl()?.isOpen?.()) {
         lastRenderedChatKey = '';
         renderAll();
-        if (getActiveSessionId() === sessionId && getChatPinnedToBottom()) {
+        if (
+          getActiveSessionId() === sessionId &&
+          (getChatPinnedToBottom() || isAnchorLatestReplyPending(sessionId))
+        ) {
           scheduleChatPaintAndScrollSync(sessionId);
         }
       }
@@ -788,12 +794,18 @@ export function createChatStageRenderer(deps = {}) {
     const box = documentRef?.getElementById('chatMessages');
     if (!box) return;
     const chatTouchDownAt = getChatTouchDownAt();
-    if (
+    const sameSessionAlreadyRendered = Boolean(
       lastRenderedChatKey &&
-      box.dataset.dshSession === String(activeSessionId) &&
-      chatTouchDownAt > 0 &&
-      now() - chatTouchDownAt < 3500
+      box.dataset.dshSession === String(activeSessionId)
+    );
+    if (
+      sameSessionAlreadyRendered &&
+      (
+        (chatTouchDownAt > 0 && now() - chatTouchDownAt < 3500) ||
+        isChatUserScrolling()
+      )
     ) {
+      // Never swap the DOM under the user's finger / iOS momentum scroll; flush once scrolling settles.
       setPendingChatRenderAfterTouch(true);
       return;
     }
@@ -804,7 +816,11 @@ export function createChatStageRenderer(deps = {}) {
       Array.from(box.querySelectorAll('details[open][data-detail-id]')).map(el => el.dataset.detailId)
     );
     const sessionSwitched = box.dataset.dshSession !== String(activeSessionId) || lastRenderedChatSessionId !== s.id;
-    if (sessionSwitched) {
+    if (
+      sessionSwitched &&
+      !pendingRestoreScrollBySession.has(s.id) &&
+      !isAnchorLatestReplyPending(s.id)
+    ) {
       setChatPinnedToBottom(true);
     }
     const prevScrollTop = box.scrollTop;
@@ -1311,6 +1327,8 @@ export function createChatStageRenderer(deps = {}) {
     hydrateAntigravityPluginCards(found.host, box);
     if (pendingRestoreScrollBySession.has(s.id)) {
       restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(s.id));
+    } else if (isAnchorLatestReplyPending(s.id)) {
+      anchorChatToLatestReplyImmediate(box);
     } else if (sessionSwitched || getChatPinnedToBottom()) {
       pinChatToBottomImmediate(box);
     } else {
