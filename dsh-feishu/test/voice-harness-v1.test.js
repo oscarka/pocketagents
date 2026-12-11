@@ -31,7 +31,8 @@ test('Voice Harness v1: classifyVoiceReply & 0ms playback/queue fast-path resist
   // 0ms playback speed & queue navigation
   assert.equal(parsePlaybackControlFastPath('快一点', 1.0)?.speechRate, 1.25)
   assert.equal(parsePlaybackControlFastPath('加速', 1.75)?.speechRate, 2.0)
-  assert.equal(parsePlaybackControlFastPath('再加速', 2.0)?.speechRate, 2.0)
+  assert.equal(parsePlaybackControlFastPath('再加速', 2.0)?.speechRate, 2.25)
+  assert.equal(parsePlaybackControlFastPath('再加速', 3.0)?.speechRate, 3.0)
   assert.equal(parsePlaybackControlFastPath('慢一点', 1.0)?.speechRate, 0.75)
   assert.equal(parsePlaybackControlFastPath('1.5倍速', 1.0)?.speechRate, 1.5)
   assert.equal(parsePlaybackControlFastPath('恢复原速', 1.5)?.speechRate, 1.0)

@@ -624,9 +624,16 @@ export class VoiceVault {
         if (migrated) {
           await this.persist().catch(() => { })
         }
-      } catch {
-        // missing file or unreadable vault starts cleanly with default native profile
-        this.state = cloneDefaultState()
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          this.state = cloneDefaultState()
+        } else {
+          // Existing vault file failed decryption or JSON parse (e.g. wrong VOICE_VAULT_SECRET).
+          // Enter read-only locked state so a subsequent persist() NEVER overwrites the user's encrypted keys!
+          this._decryptFailedLocked = true
+          this._decryptError = String(err?.message || 'vault decrypt failed')
+          this.state = cloneDefaultState()
+        }
       } finally {
         this._initialized = true
       }
@@ -711,6 +718,13 @@ export class VoiceVault {
 
   async persist() {
     if (!this.vaultFile) return { ok: true, inMemory: true }
+    if (this._decryptFailedLocked) {
+      return {
+        ok: false,
+        locked: true,
+        error: '语音密钥库解密失败（请检查 VOICE_VAULT_SECRET），已锁定写入以防止覆盖原有密文',
+      }
+    }
     const writeTask = this._persistChain.then(async () => {
       await mkdir(dirname(this.vaultFile), { recursive: true, mode: 0o700 })
       const salt = randomBytes(16)
@@ -836,9 +850,24 @@ export class VoiceVault {
     const rawApiKey = input?.apiKey !== undefined ? String(input.apiKey).trim() : ''
     const rawAppId = input?.appId !== undefined ? String(input.appId).trim() : ''
     const rawAccessToken = input?.accessToken !== undefined ? String(input.accessToken).trim() : ''
-    const apiKey = rawApiKey || (input?.apiKey === undefined ? existing?.apiKey || '' : '') || (canCloneVolcSecret ? cloneSource.apiKey || '' : '')
-    const appId = rawAppId || (input?.appId === undefined ? existing?.appId || '' : '') || (canCloneVolcSecret ? cloneSource.appId || '' : '')
-    const accessToken = rawAccessToken || (input?.accessToken === undefined ? existing?.accessToken || '' : '') || (canCloneVolcSecret ? cloneSource.accessToken || '' : '')
+    // If the user edits baseUrl to point to a DIFFERENT host without re-entering a key,
+    // never silently forward the previously saved API key to the new host.
+    let baseUrlHostChanged = false
+    if (existing && input?.baseUrl !== undefined) {
+      const nextUrlPreview = sanitizeUrl(String(input.baseUrl || '').trim()) || catalogMeta?.defaultBaseUrl || ''
+      const prevUrlPreview = sanitizeUrl(String(existing.baseUrl || '').trim()) || catalogMeta?.defaultBaseUrl || ''
+      try {
+        const nextHost = nextUrlPreview ? new URL(nextUrlPreview).host.toLowerCase() : ''
+        const prevHost = prevUrlPreview ? new URL(prevUrlPreview).host.toLowerCase() : ''
+        if (nextHost && prevHost && nextHost !== prevHost) {
+          baseUrlHostChanged = true
+        }
+      } catch { }
+    }
+    const allowCarryExistingSecret = !baseUrlHostChanged
+    const apiKey = rawApiKey || (input?.apiKey === undefined && allowCarryExistingSecret ? existing?.apiKey || '' : '') || (canCloneVolcSecret ? cloneSource.apiKey || '' : '')
+    const appId = rawAppId || (input?.appId === undefined && allowCarryExistingSecret ? existing?.appId || '' : '') || (canCloneVolcSecret ? cloneSource.appId || '' : '')
+    const accessToken = rawAccessToken || (input?.accessToken === undefined && allowCarryExistingSecret ? existing?.accessToken || '' : '') || (canCloneVolcSecret ? cloneSource.accessToken || '' : '')
 
     if (provider === 'volcengine_voice' || provider === 'volcengine_asr' || provider === 'volcengine_tts') {
       if (!apiKey && !(appId && accessToken)) {

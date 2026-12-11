@@ -273,7 +273,7 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
     ? String(opts.origin || '').replace(/\/+$/, '').replace(/[^a-zA-Z0-9:/.%-]/g, '')
     : '';
   const cspOriginSrc = originPrefixForCsp ? ` ${originPrefixForCsp}` : '';
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'${cspOriginSrc} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src * data: blob:; font-src * data: blob:; connect-src 'none'; form-action 'none';">`;
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'${cspOriginSrc} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src 'self'${cspOriginSrc} data: blob:; font-src 'self'${cspOriginSrc} data: blob:; connect-src 'none'; form-action 'none';">`;
   const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">';
   const historyGuardScript = opts.disableMobileAdapter === true
     ? ''

@@ -56,11 +56,11 @@ export function createChatActionsController(deps = {}) {
     });
   }
 
-  function submitAgyApproval(hostId, code) {
+  function submitAgyApproval(hostId, code, explicitAgentId = '') {
     const idx = selectedAgyOptionIndex || 1;
     const selEl = documentRef?.querySelector(`.agy-approval-opt[data-opt-idx="${idx}"]`);
     const isDeny = selEl ? selEl.dataset.isDeny === '1' : idx === 4;
-    sendApprovalDecision(hostId, code, !isDeny, idx);
+    sendApprovalDecision(hostId, code, !isDeny, idx, explicitAgentId);
   }
 
   async function sendPromptToActiveSession() {
@@ -371,10 +371,20 @@ export function createChatActionsController(deps = {}) {
           : '⏳ 正在同步拒绝指令到电脑端...';
     showToast(optLabel);
     try {
+      // Never blindly fall back to getActiveSessionId() for cross-session approval cards:
+      // only infer activeSessionId when its live approval code actually matches `code`.
+      let resolvedAgentId = String(explicitAgentId || '').trim();
+      if (!resolvedAgentId && code) {
+        const activeSid = getActiveSessionId();
+        const activeFound = activeSid ? findSessionGlobal(activeSid) : null;
+        if (String(activeFound?.session?.approvalObj?.code || '').trim().toUpperCase() === String(code).trim().toUpperCase()) {
+          resolvedAgentId = activeSid;
+        }
+      }
       const res = await dispatchHostCommand(hostId, {
         type: 'approval',
         code,
-        agentId: explicitAgentId || getActiveSessionId() || undefined,
+        agentId: resolvedAgentId || undefined,
         allow: Boolean(allow),
         optionIndex: Number(optionIndex) || (allow ? 1 : 4),
       });

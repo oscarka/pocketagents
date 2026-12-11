@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { brotliCompressSync, createGzip, gunzipSync, gzip, gzipSync, constants as zlibConstants } from 'node:zlib'
 import { HubCore } from './hub-core.js'
+import { extractParentDirPrefix } from './core/fast-fs-tunnel.js'
 import { captureStateDigest, buildStateDelta } from './delta-state.js'
 import { VoiceVault } from './voice-vault.js'
 import { VoiceCopilotEngine } from './voice-copilot.js'
@@ -556,18 +557,37 @@ export function createHubServer({
     return hub.verifyTrustedDeviceToken?.(candidate) || null
   }
 
+  function hasAdminTrustedDevices() {
+    if (!hub.trustedDevices || hub.trustedDevices.size === 0) return false
+    for (const dev of hub.trustedDevices.values()) {
+      if (dev?.scope !== 'device') return true
+    }
+    return false
+  }
+
   function checkAuth(headers = {}, urlObj) {
     if (!expectedToken) return !requireToken
-    if (getAuthenticatedDevice(headers, urlObj)) return true
-    if (hub.deviceApprovalEnabled && hub.trustedDevices?.size > 0) {
+    const dev = getAuthenticatedDevice(headers, urlObj)
+    if (dev) {
+      // Hardware / FoloToy device-scoped tokens can ONLY access `/api/device/*` endpoints
+      return dev.scope !== 'device'
+    }
+    if (hub.deviceApprovalEnabled && hasAdminTrustedDevices()) {
       return false
     }
     return checkMasterToken(headers, urlObj)
   }
 
+  function checkDeviceApiAuth(headers = {}, urlObj) {
+    if (checkAuth(headers, urlObj)) return true
+    const dev = getAuthenticatedDevice(headers, urlObj)
+    return Boolean(dev && dev.scope === 'device')
+  }
+
   function checkHostOrAdminAuth(headers = {}, urlObj, hostId = '', { allowPending = false } = {}) {
+    const dev = getAuthenticatedDevice(headers, urlObj)
     const isAdminAllowed = hub.deviceApprovalEnabled
-      ? Boolean(getAuthenticatedDevice(headers, urlObj))
+      ? Boolean(dev && dev.scope !== 'device')
       : checkAuth(headers, urlObj)
     if (isAdminAllowed) return true
     const candidate = extractCandidateToken(headers, urlObj)
@@ -583,10 +603,10 @@ export function createHubServer({
     return false
   }
 
-  function checkMediaOrAdminAuth(headers = {}, urlObj) {
+  function checkMediaOrAdminAuth(headers = {}, urlObj, scope = null) {
     if (checkAuth(headers, urlObj)) return true
     const mt = urlObj ? String(urlObj.searchParams.get('mt') ?? '').trim() : ''
-    if (mt && hub.verifyMediaTicket(mt)) return true
+    if (mt && hub.verifyMediaTicket(mt, undefined, scope)) return true
     return false
   }
 
@@ -1286,11 +1306,19 @@ export function createHubServer({
       // mediaTicket is strictly limited to read-only media/preview streaming endpoints;
       // directory listing (/fs/list), text/meta reads (/fs/read), and WebRTC P2P (/fs/rtc-offer) always require Admin auth.
       const isReadMethod = method === 'GET' || method === 'HEAD'
-      const isReadOnlyMediaEndpoint =
-        isReadMethod &&
-        (/^\/api\/hosts\/([^/]+)\/file-preview$/.test(pathname) ||
-          /^\/api\/hosts\/([^/]+)\/fs\/stream$/.test(pathname) ||
-          /^\/api\/hosts\/([^/]+)\/fs\/hls\/(?:master\.m3u8|index\.m3u8|seg_\d{5}\.ts)$/.test(pathname))
+      const mediaEndpointMatch = isReadMethod
+        ? (
+            /^\/api\/hosts\/([^/]+)\/file-preview$/.exec(pathname)
+            || /^\/api\/hosts\/([^/]+)\/fs\/stream$/.exec(pathname)
+            || /^\/api\/hosts\/([^/]+)\/fs\/hls\/(?:master\.m3u8|index\.m3u8|seg_\d{5}\.ts)$/.exec(pathname)
+          )
+        : null
+      const isReadOnlyMediaEndpoint = Boolean(mediaEndpointMatch)
+      const isHardwareDeviceApiEndpoint =
+        (method === 'GET' && pathname === '/api/device/digest')
+        || (method === 'POST' && pathname === '/api/device/action')
+        || (method === 'POST' && pathname === '/api/device/voice-turn')
+        || ((method === 'GET' || method === 'POST') && pathname === '/api/device/tts-pcm')
 
       let sharedAuth = { ok: false, isAdmin: false, authHostId: '' }
       if (isSharedHostEndpoint) {
@@ -1308,8 +1336,23 @@ export function createHubServer({
             },
           }
         }
+      } else if (isHardwareDeviceApiEndpoint) {
+        if (!checkDeviceApiAuth(headers, urlObj)) {
+          recordApiAuthFailure(reqClientIp)
+          noteSecurityIncident({ status: 401 })
+          return {
+            status: 401,
+            json: {
+              ok: false,
+              error: 'Unauthorized: valid device token or HUB_TOKEN required',
+              authRequired: true,
+            },
+          }
+        }
       } else if (isReadOnlyMediaEndpoint) {
-        if (!checkMediaOrAdminAuth(headers, urlObj)) {
+        const mediaHostId = decodeURIComponent(mediaEndpointMatch[1] || '')
+        const mediaReqPath = urlObj.searchParams.get('path') || urlObj.searchParams.get('p') || ''
+        if (!checkMediaOrAdminAuth(headers, urlObj, { hostId: mediaHostId, path: mediaReqPath })) {
           recordApiAuthFailure(reqClientIp)
           noteSecurityIncident({ status: 401 })
           return {
@@ -1322,6 +1365,22 @@ export function createHubServer({
           }
         }
       } else if (!checkAuth(headers, urlObj)) {
+        const scopedDev = getAuthenticatedDevice(headers, urlObj)
+        if (scopedDev && scopedDev.scope === 'device') {
+          noteSecurityIncident({
+            kind: 'device_scope_escalation',
+            status: 403,
+            detail: `硬件设备凭证 ${scopedDev.id} 尝试访问管理员接口 ${pathname}，已拒绝`,
+          })
+          return {
+            status: 403,
+            json: {
+              ok: false,
+              code: 'DEVICE_SCOPE_FORBIDDEN',
+              error: 'Forbidden: hardware device tokens are limited to /api/device/* endpoints',
+            },
+          }
+        }
         recordApiAuthFailure(reqClientIp)
         const usedMasterWithoutApproval = Boolean(hub.deviceApprovalEnabled && checkMasterToken(headers, urlObj))
         if (usedMasterWithoutApproval) {
@@ -1874,14 +1933,21 @@ export function createHubServer({
         }
 
         if (fsOp === 'read') {
+          const isHtmlRead = /\.(html?|xhtml)$/i.test(reqPath)
+          const makeReadSandboxMt = resolvedP =>
+            isHtmlRead && isAdminReq
+              ? hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(resolvedP || reqPath) })
+              : ''
           const cached = hub.getFsHotCache(hostId, reqPath)
           if (cached) {
+            const sandboxMt = makeReadSandboxMt(cached.relPath || reqPath)
             return {
               status: 200,
               json: {
                 ...cached,
                 hotCache: true,
                 streamUrl: baseStreamUrl,
+                ...(sandboxMt ? { sandboxMediaTicket: sandboxMt } : {}),
               },
             }
           }
@@ -1903,10 +1969,15 @@ export function createHubServer({
           ) {
             hub.storeFsHotCache(hostId, reqPath, out.meta)
           }
+          const sandboxMt = out.ok ? makeReadSandboxMt(out.meta?.relPath || reqPath) : ''
           return {
             status: out.ok ? 200 : out.status || 404,
             json: out.meta
-              ? { ...out.meta, ...(out.ok ? { streamUrl: baseStreamUrl } : {}) }
+              ? {
+                  ...out.meta,
+                  ...(out.ok ? { streamUrl: baseStreamUrl } : {}),
+                  ...(sandboxMt ? { sandboxMediaTicket: sandboxMt } : {}),
+                }
               : { ok: false, error: 'File read failed' },
           }
         }
@@ -1925,13 +1996,24 @@ export function createHubServer({
         const isHtmlPath = /\.(html?|xhtml)$/i.test(reqPath)
         const isPdfPath = /\.pdf$/i.test(reqPath)
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
-        const hasMediaTicket = Boolean(mtParam && hub.verifyMediaTicket(mtParam))
-        const allowSandboxCors = hasMediaTicket && !download
+        const isScopedMt2 = mtParam.startsWith('mt2.')
+        const hasValidScopedMt = Boolean(
+          isScopedMt2 && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath }),
+        )
+        const hasValidMediaTicket = Boolean(
+          hasValidScopedMt || (mtParam && !isScopedMt2 && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })),
+        )
+        const reqOrigin = String(headers.origin ?? headers.Origin ?? '').trim()
+        // Never emit wildcard `*` CORS for global `mt1` tickets; sandboxed `srcdoc` iframes send `Origin: null`
+        // and receive directory-scoped `mt2` tickets, so third-party websites (`https://evil.com`) are always CORS-blocked.
+        const sandboxCorsOrigin = !download && hasValidMediaTicket
+          ? (reqOrigin === 'null' ? 'null' : (hasValidScopedMt && !reqOrigin ? 'null' : ''))
+          : ''
         const secFetchDest = String(headers['sec-fetch-dest'] ?? headers['Sec-Fetch-Dest'] ?? '')
           .trim()
           .toLowerCase()
         const exposeHeaders =
-          'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
+          'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-sandbox-mt, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
         const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath) && !rangeHeader && !download && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
@@ -1965,7 +2047,10 @@ export function createHubServer({
                 'accept-ranges': 'bytes',
                 'cache-control': 'private, max-age=300',
                 'access-control-expose-headers': exposeHeaders,
-                ...(allowSandboxCors ? { 'access-control-allow-origin': '*' } : {}),
+                ...(sandboxCorsOrigin ? { 'access-control-allow-origin': sandboxCorsOrigin } : {}),
+                ...(isHtmlPath && !download && isAdminReq
+                  ? { 'x-dsh-sandbox-mt': hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(cachedMedia.relPath || reqPath) }) }
+                  : {}),
                 'x-dsh-hub-cache': '1',
                 'x-content-type-options': 'nosniff',
                 'content-security-policy': serveCachedSvgAsImage
@@ -2064,7 +2149,10 @@ export function createHubServer({
             : "default-src 'none'; sandbox",
           ...(isSvgMime ? { vary: 'Sec-Fetch-Dest' } : {}),
           'access-control-expose-headers': exposeHeaders,
-          ...(allowSandboxCors ? { 'access-control-allow-origin': '*' } : {}),
+          ...(sandboxCorsOrigin ? { 'access-control-allow-origin': sandboxCorsOrigin } : {}),
+          ...(isHtmlPath && !download && isAdminReq
+            ? { 'x-dsh-sandbox-mt': hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(out.meta?.relPath || reqPath) }) }
+            : {}),
           ...(out.meta?.relPath
             ? { 'x-dsh-resolved-path': encodeURIComponent(String(out.meta.relPath)) }
             : {}),
@@ -2571,6 +2659,7 @@ export function createHubServer({
             name: String(body?.deviceName || 'FoloToy AI Passport').trim().slice(0, 40) || 'FoloToy AI Passport',
             userAgent: 'FoloToy-AI-Passport/1.0',
             ip: reqClientIp,
+            scope: 'device',
           })
           return {
             status: 200,
@@ -4234,6 +4323,9 @@ if (isMain) {
   }
   process.once('SIGTERM', gracefulShutdown)
   process.once('SIGINT', gracefulShutdown)
+  process.on('unhandledRejection', err => {
+    console.error('[hub] unhandledRejection:', err?.stack || err)
+  })
   server.listen(port, host, () => {
     console.log(
       formatStartupBanner({

@@ -5871,15 +5871,27 @@ test('v0.6.8: sandboxed mobile HTML live preview, relative mt asset rewriting, C
     requireToken: true,
   })
   const mediaTicket = hub.getFullState().mediaTicket
+  const scopedMt = hub.issueScopedMediaTicket({ hostId: 'mac-html', pathPrefix: '' })
 
+  // Global mt1 must NOT emit wildcard `*` CORS to arbitrary third-party origins
   const mtRes = await fetchAdapter(
     `https://dsh-hub.example.run.app/api/hosts/mac-html/fs/stream?path=app.js&mt=${encodeURIComponent(mediaTicket)}`,
+    { headers: { origin: 'https://evil.example' } },
   )
   assert.equal(mtRes.status, 200)
-  assert.equal(mtRes.headers.get('access-control-allow-origin'), '*')
+  assert.equal(mtRes.headers.get('access-control-allow-origin'), null)
+
+  // Sandboxed srcdoc iframe (`Origin: null`) with directory-scoped mt2 receives strict `null` CORS
+  const sandboxMtRes = await fetchAdapter(
+    `https://dsh-hub.example.run.app/api/hosts/mac-html/fs/stream?path=app.js&mt=${encodeURIComponent(scopedMt)}`,
+    { headers: { origin: 'null' } },
+  )
+  assert.equal(sandboxMtRes.status, 200)
+  assert.equal(sandboxMtRes.headers.get('access-control-allow-origin'), 'null')
 
   const dlRes = await fetchAdapter(
     `https://dsh-hub.example.run.app/api/hosts/mac-html/fs/stream?path=app.js&download=1&mt=${encodeURIComponent(mediaTicket)}`,
+    { headers: { origin: 'null' } },
   )
   assert.equal(dlRes.status, 200)
   assert.equal(dlRes.headers.get('access-control-allow-origin'), null)

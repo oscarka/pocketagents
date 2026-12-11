@@ -133,6 +133,7 @@ export const persistenceAndFileMethods = {
                 name: String(d.name || '已信任设备').slice(0, 80),
                 userAgent: String(d.userAgent || '').slice(0, 180),
                 ip: String(d.ip || '').slice(0, 64),
+                scope: d.scope === 'device' ? 'device' : 'admin',
                 token: String(d.token),
                 tokenPreview: String(d.tokenPreview || `${String(d.token).slice(0, 8)}...${String(d.token).slice(-4)}`),
                 approvedAt: Number(d.approvedAt) || now,

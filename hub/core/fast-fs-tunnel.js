@@ -1,17 +1,98 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 
+function normalizeScopePath(rawPath = '') {
+  const s = String(rawPath ?? '').replace(/\\/g, '/').trim()
+  if (!s) return ''
+  const isAbs = s.startsWith('/')
+  const parts = []
+  for (const seg of s.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') return null // reject traversal attempts outright
+    parts.push(seg)
+  }
+  return (isAbs ? '/' : '') + parts.join('/')
+}
+
+export function extractParentDirPrefix(rawPath = '') {
+  const norm = normalizeScopePath(rawPath)
+  if (!norm) return ''
+  const idx = norm.lastIndexOf('/')
+  if (idx < 0) return ''
+  if (idx === 0) return '/'
+  return norm.slice(0, idx)
+}
+
 export const fastFsTunnelMethods = {
   issueMediaTicket(now = this.now()) {
-    const bucketMs = 30 * 60_000
-    const exp = Math.ceil((now + 2 * 60 * 60_000) / bucketMs) * bucketMs
+    const bucketMs = 15 * 60_000
+    const exp = Math.ceil((now + 45 * 60_000) / bucketMs) * bucketMs
     const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
       .update(`mt1.${exp}`)
       .digest('base64url')
     return `mt1.${exp}.${sig}`
   },
 
-  verifyMediaTicket(ticket, now = this.now()) {
+  /**
+   * Issue a short-lived, host + directory-prefix scoped read-only media ticket (`mt2`)
+   * specifically for sandboxed HTML previews so a leaked iframe ticket can NEVER read
+   * files outside the previewed HTML file's directory or on any other host.
+   */
+  issueScopedMediaTicket({ hostId = '', pathPrefix = '', ttlMs = 15 * 60_000, now = this.now() } = {}) {
+    const cleanHost = String(hostId ?? '').trim()
+    if (!cleanHost) return ''
+    const normPrefix = normalizeScopePath(pathPrefix)
+    if (normPrefix === null) return ''
+    const safeTtl = Math.max(60_000, Math.min(30 * 60_000, Number(ttlMs) || 15 * 60_000))
+    const exp = Math.floor(now + safeTtl)
+    const hostB64 = Buffer.from(cleanHost, 'utf8').toString('base64url')
+    const prefixB64 = Buffer.from(normPrefix, 'utf8').toString('base64url')
+    const payload = `mt2.${exp}.${hostB64}.${prefixB64}`
+    const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(payload)
+      .digest('base64url')
+    return `${payload}.${sig}`
+  },
+
+  verifyMediaTicket(ticket, now = this.now(), scope = null) {
     const raw = String(ticket ?? '').trim()
+    if (raw.startsWith('mt2.')) {
+      const parts = raw.split('.')
+      if (parts.length !== 5) return false
+      const exp = Number(parts[1])
+      const hostB64 = parts[2]
+      const prefixB64 = parts[3]
+      const sig = parts[4]
+      if (!Number.isFinite(exp) || exp <= now || exp - now > 60 * 60_000 || !hostB64 || !sig) return false
+      const payload = `mt2.${parts[1]}.${hostB64}.${prefixB64}`
+      const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
+        .update(payload)
+        .digest('base64url')
+      const a = Buffer.from(sig, 'utf8')
+      const b = Buffer.from(expected, 'utf8')
+      if (a.length !== b.length || !timingSafeEqual(a, b)) return false
+      // Scoped tickets ALWAYS require a matching hostId + path within pathPrefix
+      const reqHost = String(scope?.hostId ?? '').trim()
+      if (!reqHost) return false
+      let ticketHost = ''
+      let ticketPrefix = ''
+      try {
+        ticketHost = Buffer.from(hostB64, 'base64url').toString('utf8')
+        ticketPrefix = prefixB64 ? Buffer.from(prefixB64, 'base64url').toString('utf8') : ''
+      } catch {
+        return false
+      }
+      if (!ticketHost || ticketHost !== reqHost) return false
+      const normReqPath = normalizeScopePath(scope?.path ?? '')
+      if (normReqPath === null || !normReqPath) return false
+      if (!ticketPrefix) {
+        // Workspace root relative preview: allow relative paths under workspace root (no leading `/` escape)
+        return !normReqPath.startsWith('/')
+      }
+      if (ticketPrefix === '/') {
+        return normReqPath.startsWith('/')
+      }
+      return normReqPath === ticketPrefix || normReqPath.startsWith(`${ticketPrefix}/`)
+    }
     if (!raw.startsWith('mt1.')) return false
     const parts = raw.split('.')
     if (parts.length !== 3) return false

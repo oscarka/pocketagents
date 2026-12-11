@@ -278,7 +278,8 @@ test('v0.9.49 Semantic approval flow: contextual barge-in, brain ETIMEDOUT retry
   const focus = { hostId: 'mac-air', code: 'AGY-SAFE-1', slot: 1, announcedAt: Date.now() - 1000 }
 
   // Attempt 1 fails with ETIMEDOUT -> auto-retries on attempt 2 and approves with clear confirmation!
-  const res1 = await engine.runBrainTurn({ text: '可以', voiceSessionId: 'sem1', focusedApproval: focus, profileId: profId })
+  // Use a nuanced semantic consent sentence that genuinely routes through the LLM Brain (not 0ms literal fast-path)
+  const res1 = await engine.runBrainTurn({ text: '这个命令看着没问题，先让它跑一下吧', voiceSessionId: 'sem1', focusedApproval: focus, profileId: profId })
   assert.equal(brainCalls, 2, 'brain must auto-retry transient ETIMEDOUT')
   assert.equal(res1.ok, true)
   assert.equal(res1.execution.executed, true)
@@ -286,7 +287,7 @@ test('v0.9.49 Semantic approval flow: contextual barge-in, brain ETIMEDOUT retry
 
   // Anti-false-claim guard: if LLM outputs action="none" yet claims "已放行", server blocks the lie and reopens mic!
   brainMode = 'false_claim'
-  const res2 = await engine.runBrainTurn({ text: '嗯可以吧', voiceSessionId: 'sem2', focusedApproval: focus, profileId: profId })
+  const res2 = await engine.runBrainTurn({ text: '感觉差不多应该行吧你帮我看下', voiceSessionId: 'sem2', focusedApproval: focus, profileId: profId })
   assert.equal(res2.ok, true)
   assert.equal(res2.execution.executed, false)
   assert.match(res2.spokenReply, /目前还没执行/, 'server must block false "已放行" claim when nothing executed')

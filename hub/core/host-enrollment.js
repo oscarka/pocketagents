@@ -139,6 +139,7 @@ export const hostEnrollmentMethods = {
     hostName = '',
     platform = '',
     arch = '',
+    identity = null,
     clientKey = 'global',
   } = {}) {
     const now = this.now()
@@ -198,16 +199,20 @@ export const hostEnrollmentMethods = {
 
     const existing = this.hosts.get(cleanHostId)
     if (
-      this.deviceApprovalEnabled
-      && existing
+      existing
       && existing.hostToken
       && existing.trust?.status !== 'revoked'
       && existing.trust?.status !== 'pending_approval'
     ) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: `电脑 ${cleanHostId} 已绑定受信任凭证；为防越权接管，请先在手机「设备与设置」吊销旧凭证后再重新接入`,
+      const existingPub = String(existing.trust?.pinnedPublicKey || existing.identity?.publicKey || '').trim()
+      const incomingPub = String(identity?.publicKey || '').trim()
+      const sameKnownIdentity = Boolean(existingPub && incomingPub && existingPub === incomingPub)
+      if (this.deviceApprovalEnabled || !sameKnownIdentity) {
+        return {
+          ok: false,
+          statusCode: 409,
+          error: `电脑 ${cleanHostId} 已绑定受信任凭证；为防越权接管，请先在手机「设备与设置」吊销旧凭证后再重新接入`,
+        }
       }
     }
     const record = existing ?? {
@@ -226,6 +231,12 @@ export const hostEnrollmentMethods = {
     record.hostName = cleanHostName
     if (platform) record.platform = String(platform)
     if (arch) record.arch = String(arch)
+    if (identity && typeof identity === 'object' && identity.publicKey) {
+      record.identity = {
+        publicKey: String(identity.publicKey).slice(0, 256),
+        fingerprint: String(identity.fingerprint || '').slice(0, 128),
+      }
+    }
     record.lastSeen = now
     record.hostToken = hostToken
     record.hostTokenCreatedAt = now

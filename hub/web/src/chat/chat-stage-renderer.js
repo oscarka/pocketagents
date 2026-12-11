@@ -106,36 +106,36 @@ export function createChatStageRenderer(deps = {}) {
     optimisticPreviewImagesByOptId = new Map(),
     pendingRestoreScrollBySession = new Map(),
     getChatPinnedToBottom = () => true,
-    setChatPinnedToBottom = () => {},
-    setProgrammaticChatScrollUntil = () => {},
-    setLastChatScrollTop = () => {},
+    setChatPinnedToBottom = () => { },
+    setProgrammaticChatScrollUntil = () => { },
+    setLastChatScrollTop = () => { },
     getChatTouchDownAt = () => 0,
-    setPendingChatRenderAfterTouch = () => {},
+    setPendingChatRenderAfterTouch = () => { },
     isChatUserScrolling = () => false,
     isAnchorLatestReplyPending = () => false,
     anchorChatToLatestReplyImmediate = () => false,
-    pinChatToBottomImmediate = () => {},
-    restoreChatScrollImmediate = () => {},
-    scheduleChatPaintAndScrollSync = () => {},
-    setScrollBottomVisible = () => {},
-    renderChatReturnBanner = () => {},
-    reconcileDeliveredComposerDraft = () => {},
-    switchComposerSession = () => {},
-    updateChatModelPill = () => {},
-    renderAttachmentStrip = () => {},
+    pinChatToBottomImmediate = () => { },
+    restoreChatScrollImmediate = () => { },
+    scheduleChatPaintAndScrollSync = () => { },
+    setScrollBottomVisible = () => { },
+    renderChatReturnBanner = () => { },
+    reconcileDeliveredComposerDraft = () => { },
+    switchComposerSession = () => { },
+    updateChatModelPill = () => { },
+    renderAttachmentStrip = () => { },
     isWechatVoiceMode = () => false,
-    syncWechatHoldBtnState = () => {},
+    syncWechatHoldBtnState = () => { },
     renderAssistantFooterHtml = () => '',
     getDshQuestionDraft = () => ({}),
-    resetSelectedAgyOptionIndex = () => {},
-    hydrateInlineChatImages = async () => {},
-    hydrateAntigravityPluginCards = () => {},
+    resetSelectedAgyOptionIndex = () => { },
+    hydrateInlineChatImages = async () => { },
+    hydrateAntigravityPluginCards = () => { },
     findSessionGlobal = () => null,
     apiFetch = () => Promise.reject(new Error('apiFetch not configured')),
     dispatchHostCommand = async () => ({ ok: false }),
     copyText = async () => false,
-    renderAll = () => {},
-    showToast = () => {},
+    renderAll = () => { },
+    showToast = () => { },
     documentRef = typeof document !== 'undefined' ? document : null,
     windowRef = typeof window !== 'undefined' ? window : null,
     now = () => Date.now(),
@@ -1224,23 +1224,23 @@ export function createChatStageRenderer(deps = {}) {
           </div>
         </div>
       ` : isAgyApproval ? (() => {
-        const agyOpts = s.approvalObj.options && s.approvalObj.options.length > 0
-          ? s.approvalObj.options
-          : [
-              { index: 1, label: 'Yes, allow this time' },
-              { index: 2, label: 'Yes, and always allow in this conversation' },
-              { index: 3, label: 'Yes, and always allow' },
-              { index: 4, label: 'No (tell the agent what to do instead)' },
-            ];
-        const isDenyOption = (opt, pos) => {
-          const lbl = String(opt?.label || '').trim().toLowerCase();
-          if (/^(no\b|deny\b|reject\b|skip\b|拒绝|取消)/.test(lbl)) return true;
-          const idx = Number(opt?.index) || (pos + 1);
-          return agyOpts.length >= 4 && idx === 4;
-        };
-        const denyOpt = agyOpts.find((o, i) => isDenyOption(o, i));
-        const denyIdx = Number(denyOpt?.index) || (agyOpts.length === 2 ? 2 : 4);
-        return `
+      const agyOpts = s.approvalObj.options && s.approvalObj.options.length > 0
+        ? s.approvalObj.options
+        : [
+          { index: 1, label: 'Yes, allow this time' },
+          { index: 2, label: 'Yes, and always allow in this conversation' },
+          { index: 3, label: 'Yes, and always allow' },
+          { index: 4, label: 'No (tell the agent what to do instead)' },
+        ];
+      const isDenyOption = (opt, pos) => {
+        const lbl = String(opt?.label || '').trim().toLowerCase();
+        if (/^(no\b|deny\b|reject\b|skip\b|拒绝|取消)/.test(lbl)) return true;
+        const idx = Number(opt?.index) || (pos + 1);
+        return agyOpts.length >= 4 && idx === 4;
+      };
+      const denyOpt = agyOpts.find((o, i) => isDenyOption(o, i));
+      const denyIdx = Number(denyOpt?.index) || (agyOpts.length === 2 ? 2 : 4);
+      return `
         <div class="agy-approval-card">
           <div class="agy-approval-header">
             <span class="agy-approval-term-icon">&gt;_</span>
@@ -1251,30 +1251,30 @@ export function createChatStageRenderer(deps = {}) {
           ${approvalStatusNoticeHtml}
           <div class="agy-approval-options">
             ${agyOpts.map((opt, pos) => {
-              const optIdx = Number(opt.index) || (pos + 1);
-              const optIsDeny = isDenyOption(opt, pos);
-              return `
-              <button type="button" class="agy-approval-opt ${optIdx === 1 ? 'selected' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx})" ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', ${!optIsDeny}, ${optIdx})"`}>
+        const optIdx = Number(opt.index) || (pos + 1);
+        const optIsDeny = isDenyOption(opt, pos);
+        return `
+              <button type="button" class="agy-approval-opt ${optIdx === 1 ? 'selected' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx})" ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', ${!optIsDeny}, ${optIdx}, '${escJsStr(s.id)}')"`}>
                 <span class="agy-opt-num">${optIdx}</span>
                 <span>${esc(opt.label)}</span>
               </button>
             `;
-            }).join('')}
+      }).join('')}
           </div>
           <div class="agy-approval-footer">
-            <button type="button" class="agy-btn-skip" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, ${denyIdx})"`}>Skip</button>
-            <button type="button" class="agy-btn-submit" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitAgyApproval('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}')"`}>${s.approvalObj.settling ? '⏳ 处理中...' : 'Submit <span>↵</span>'}</button>
+            <button type="button" class="agy-btn-skip" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, ${denyIdx}, '${escJsStr(s.id)}')"`}>Skip</button>
+            <button type="button" class="agy-btn-submit" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitAgyApproval('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', '${escJsStr(s.id)}')"`}>${s.approvalObj.settling ? '⏳ 处理中...' : 'Submit <span>↵</span>'}</button>
           </div>
         </div>
       `;
-      })() : `
+    })() : `
         <div class="inline-approval-card">
           <div class="inline-approval-title">⏳ 等待你确认工具调用：${esc(s.approvalObj.toolName)}</div>
           <div class="inline-approval-cmd">${esc(s.approvalObj.reason || '请求执行权限')}</div>
           ${approvalStatusNoticeHtml}
           <div class="inline-approval-btns">
-            <button style="background:#10b981;color:#fff;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', true, 1)"`}>${s.approvalObj.settling ? '⏳ 正在同步...' : '✅ 允许执行'}</button>
-            <button style="background:#fee2e2;color:#dc2626;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, 4)"`}>✕ 拒绝</button>
+            <button style="background:#10b981;color:#fff;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', true, 1, '${escJsStr(s.id)}')"`}>${s.approvalObj.settling ? '⏳ 正在同步...' : '✅ 允许执行'}</button>
+            <button style="background:#fee2e2;color:#dc2626;${s.approvalObj.settling ? 'opacity:0.6;cursor:not-allowed;' : ''}" ${s.approvalObj.settling ? 'disabled' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, 4, '${escJsStr(s.id)}')"`}>✕ 拒绝</button>
           </div>
         </div>
       `) : (syncingApproval ? `

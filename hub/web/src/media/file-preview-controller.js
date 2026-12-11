@@ -982,7 +982,7 @@ export function createFilePreviewController(deps = {}) {
           relPath: preview.relPath || preview.name || '',
           cwd: fileProjectCwd || found.session?.cwd || '',
           agentId: preview.agentId || found.session?.id || '',
-          mediaTicket: mt,
+          mediaTicket: preview._sandboxMediaTicket || preview.sandboxMediaTicket || '',
           origin: locationRef ? locationRef.origin : '',
           fitMode: htmlFitMode,
         })
@@ -1500,6 +1500,7 @@ export function createFilePreviewController(deps = {}) {
                 if (decoded) resolvedRelPath = decoded;
               } catch { }
             }
+            const sandboxMtHdr = String(streamRes?.headers?.get?.('x-dsh-sandbox-mt') || '').trim();
             const resolvedName = resolvedRelPath.split('/').filter(Boolean).pop() || baseName;
             const ext = resolvedName.includes('.') ? '.' + (resolvedName.split('.').pop() || '').toLowerCase() : '.html';
             const byteLen =
@@ -1516,6 +1517,7 @@ export function createFilePreviewController(deps = {}) {
               size: (resolvedRelPath === cleanRelPath ? knownSize : 0) || byteLen,
               truncated: false,
               _fullHtmlFetched: true,
+              _sandboxMediaTicket: sandboxMtHdr,
               content: fullHtml,
               streamUrl: canonicalStreamUrl,
               _retryContext: retryContext,
@@ -1760,7 +1762,7 @@ export function createFilePreviewController(deps = {}) {
           relPath: preview.relPath || preview.name || '',
           cwd: fileProjectCwd || firstSession?.cwd || '',
           agentId: preview.agentId || agentId || '',
-          mediaTicket: mt,
+          mediaTicket: preview._sandboxMediaTicket || preview.sandboxMediaTicket || '',
           origin: locationRef ? locationRef.origin : '',
           fitMode: htmlFitMode,
         })

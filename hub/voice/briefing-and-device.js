@@ -507,6 +507,7 @@ export const briefingAndDeviceMethods = {
         }
       }
 
+      const l2Policy = this.vault?.state?.prefs?.l2Policy || 'pin'
       const exec = this._executeValidatedAction(
         {
           type: cleanAction,
@@ -519,9 +520,24 @@ export const briefingAndDeviceMethods = {
         {
           voiceSessionId,
           focusedApproval: approval,
+          l2Policy,
           lang: effectiveLang,
         },
       )
+
+      if (exec?.blockedByPolicy === 'screen_only') {
+        return {
+          ok: true,
+          executed: false,
+          blockedByPolicy: 'screen_only',
+          code: approval.code,
+          hostId: approval.hostId,
+          latencyMs: this.now() - t0,
+          spokenReply: isEn
+            ? 'This is a high-risk action and your safety policy requires phone screen confirmation.'
+            : '这是高危操作，你已开启仅限手机屏幕确认，请点开通知手动放行。',
+        }
+      }
 
       if (exec?.requiresPin && exec?.pinChallenge?.pin) {
         const spokenPin = formatPinForSpeech(exec.pinChallenge.pin, effectiveLang)

@@ -828,9 +828,9 @@ export async function loadAntigravityIdeSessions({
             // Protected by 5s high-confidence hysteresis window: do not let ps substring override recent ls-rpc waiting state
             continue
           }
-          if (settledApprovals && typeof settledApprovals.add === 'function') {
-            settledApprovals.add(s.pendingApproval.code)
-          }
+          // NOTE: Do NOT permanently add ps-heuristic matches to `settledApprovals`!
+          // A sibling terminal running `npm test` (or a reused stepIndex after revert) would otherwise
+          // permanently hide a real waiting approval card. Only hide transiently for this scan.
           s.pendingApproval = null
           s.status = 'running'
           s.turnState = 'running'

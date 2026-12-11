@@ -188,6 +188,7 @@ export const commandsAndSharesMethods = {
     const isApprovalCmd = cmdType === 'approve' || cmdType === 'deny' || cmdType === 'approval'
 
     let resolvedApprovalCode = ''
+    let resolvedApprovalAgentId = ''
     if (isApprovalCmd) {
       const requestedDecision =
         cmdType === 'approval' ? (commandPayload.allow !== false ? 'approve' : 'deny') : cmdType
@@ -195,9 +196,10 @@ export const commandsAndSharesMethods = {
         commandPayload.optionIndex !== undefined
           ? Number(commandPayload.optionIndex) || (requestedDecision === 'approve' ? 1 : 4)
           : null
+      const liveApprovals = Array.isArray(host.bridgeState?.approvals) ? host.bridgeState.approvals : null
       resolvedApprovalCode = String(commandPayload.code ?? '').trim().toUpperCase()
-      if (!resolvedApprovalCode && commandPayload.agentId && Array.isArray(host.bridgeState?.approvals)) {
-        const matched = host.bridgeState.approvals.find(a => a?.agentId === commandPayload.agentId)
+      if (!resolvedApprovalCode && commandPayload.agentId && liveApprovals) {
+        const matched = liveApprovals.find(a => a?.agentId === commandPayload.agentId)
         if (matched?.code) resolvedApprovalCode = String(matched.code).trim().toUpperCase()
       }
       if (resolvedApprovalCode) {
@@ -238,6 +240,30 @@ export const commandsAndSharesMethods = {
             hostOnline: isActivelyOnline,
             hostLastSeenAgeMs: Number.isFinite(ageMs) ? ageMs : null,
             command: existingCmd,
+          }
+        }
+        // Reject stale approval codes when the host has reported live bridgeState approvals
+        // so tapping an outdated card can NEVER approve a subsequent waiting step!
+        if (liveApprovals && host.lastSeen > 0) {
+          const liveMatch = liveApprovals.find(
+            a => String(a?.code || '').trim().toUpperCase() === resolvedApprovalCode,
+          )
+          if (liveMatch) {
+            if (liveMatch.agentId) {
+              resolvedApprovalAgentId = String(liveMatch.agentId)
+            }
+          } else {
+            const hasLiveApprovalsForHost = liveApprovals.length > 0
+            const hadLedgerEntry = Boolean(existingEntry)
+            if (hasLiveApprovalsForHost || hadLedgerEntry) {
+              return {
+                ok: false,
+                statusCode: 409,
+                code: 'STALE_APPROVAL',
+                stale: true,
+                error: '该审批已处理或已过期，请刷新查看最新状态',
+              }
+            }
           }
         }
       }
@@ -296,6 +322,7 @@ export const commandsAndSharesMethods = {
       createdAt: now,
       queued: !isActivelyOnline,
       ...cleanPayload,
+      ...(resolvedApprovalAgentId ? { agentId: resolvedApprovalAgentId } : {}),
       ...(expiresAt > 0 ? { expiresAt } : {}),
       ...(resolvedApprovalCode ? { code: resolvedApprovalCode } : {}),
     }
@@ -304,7 +331,7 @@ export const commandsAndSharesMethods = {
       this.approvalLedger.set(`${cleanHostId}:${resolvedApprovalCode}`, {
         actionId: cmd.id,
         hostId: cleanHostId,
-        agentId: String(commandPayload.agentId || ''),
+        agentId: String(resolvedApprovalAgentId || commandPayload.agentId || ''),
         code: resolvedApprovalCode,
         decision,
         optionIndex: Number(commandPayload.optionIndex) || 1,

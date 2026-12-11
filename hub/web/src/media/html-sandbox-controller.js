@@ -110,7 +110,7 @@ export function createHtmlSandboxController(deps = {}) {
         relPath: activeHtmlOverlay.relPath || '',
         cwd: activeHtmlOverlay.cwd || '',
         agentId: activeHtmlOverlay.agentId || '',
-        mediaTicket: activeHtmlOverlay.isInlineSnippet ? '' : (getHubState()?.mediaTicket || ''),
+        mediaTicket: activeHtmlOverlay.isInlineSnippet ? '' : (activeHtmlOverlay.sandboxMediaTicket || ''),
         origin: locationRef ? locationRef.origin : '',
         fitMode: htmlFitMode,
       });
@@ -136,6 +136,7 @@ export function createHtmlSandboxController(deps = {}) {
       relPath: opts?.relPath || '',
       cwd: opts?.cwd || '',
       agentId: opts?.agentId || '',
+      sandboxMediaTicket: String(opts?.sandboxMediaTicket || ''),
       isInlineSnippet: Boolean(opts?.isInlineSnippet),
       showSource: false,
     };
@@ -173,6 +174,7 @@ export function createHtmlSandboxController(deps = {}) {
       hostId,
       relPath: preview.relPath || preview.name || '',
       cwd: getFileProjectCwd() || found?.session?.cwd || '',
+      sandboxMediaTicket: preview._sandboxMediaTicket || preview.sandboxMediaTicket || '',
       agentId: preview.agentId || found?.session?.id || '',
     });
   }

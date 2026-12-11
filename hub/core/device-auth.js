@@ -161,7 +161,7 @@ export const deviceAuthMethods = {
     return { ok: true, securitySummary: this.getSecuritySummary() }
   },
 
-  registerTrustedDevice({ deviceId = '', name = '', userAgent = '', ip = '' } = {}) {
+  registerTrustedDevice({ deviceId = '', name = '', userAgent = '', ip = '', scope = 'admin' } = {}) {
     const now = this.now()
     const cleanId =
       String(deviceId || '')
@@ -169,12 +169,14 @@ export const deviceAuthMethods = {
         .replace(/[^a-zA-Z0-9._-]/g, '')
         .slice(0, 64) || `devid_${randomBytes(6).toString('hex')}`
     const existing = this.trustedDevices.get(cleanId)
+    const normalizedScope = scope === 'device' ? 'device' : (existing?.scope === 'device' ? 'device' : 'admin')
     const token = existing?.token || `dev_${randomBytes(24).toString('hex')}`
     const entry = {
       id: cleanId,
       name: String(name || existing?.name || '已信任设备').trim().slice(0, 80) || '已信任设备',
       userAgent: String(userAgent || existing?.userAgent || '').slice(0, 180),
       ip: String(ip || existing?.ip || '').slice(0, 64),
+      scope: normalizedScope,
       token,
       tokenPreview: `${token.slice(0, 8)}...${token.slice(-4)}`,
       approvedAt: existing?.approvedAt || now,
@@ -392,7 +394,9 @@ export const deviceAuthMethods = {
     if (!this.trustedDevices.has(cleanId)) {
       return { ok: false, error: '未找到指定信任设备' }
     }
-    if (this.deviceApprovalEnabled && this.trustedDevices.size <= 1) {
+    const target = this.trustedDevices.get(cleanId)
+    const adminCount = [...this.trustedDevices.values()].filter(d => d?.scope !== 'device').length
+    if (this.deviceApprovalEnabled && target?.scope !== 'device' && adminCount <= 1) {
       return { ok: false, error: '这是最后一台受信任设备，为防止将自己锁在外面，请先关闭「新设备登录审批」或先批准另一台设备' }
     }
     this.trustedDevices.delete(cleanId)

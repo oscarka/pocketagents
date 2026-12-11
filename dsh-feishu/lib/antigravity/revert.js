@@ -879,17 +879,19 @@ export async function revertAntigravityToStep(
         ).catch(() => {})
         reloadedTrajectory = true
       }
-      // Best-effort cancel any in-flight invocation before reverting
-      stage = 'CancelCascadeInvocation'
-      await fetchImpl(
-        `http://${hub.address}/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ cascadeId: rawConvId }),
-          ...withRpcTimeout(3000),
-        },
-      ).catch(() => {})
+      // Only cancel an in-flight invocation on the hub that actually holds/loaded this trajectory
+      if (hub.hasTargetTrajectory || reloadedTrajectory) {
+        stage = 'CancelCascadeInvocation'
+        await fetchImpl(
+          `http://${hub.address}/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ cascadeId: rawConvId }),
+            ...withRpcTimeout(3000),
+          },
+        ).catch(() => {})
+      }
 
       stage = 'GetCascadeModelConfigData'
       const overrideConfig = await resolveFastRevertOverrideConfig(

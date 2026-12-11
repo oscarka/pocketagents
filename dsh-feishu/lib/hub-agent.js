@@ -2647,6 +2647,17 @@ export class HubAgent {
           })
           if (res?.ok) {
             await this.agyAcpClient?.releaseSession?.(targetId).catch(() => {})
+            // Clear settled approval codes for this conversation because revert reuses step indices
+            const rawRevertConv = targetId.replace(/^agy-ide:/i, '')
+            const convTag = rawRevertConv.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase()
+            if (convTag && this.settledAgyApprovals) {
+              const prefix = `AGY-${convTag}-`
+              for (const c of [...this.settledAgyApprovals]) {
+                if (String(c).toUpperCase().startsWith(prefix)) {
+                  this.settledAgyApprovals.delete(c)
+                }
+              }
+            }
             this.pendingUserPrompts.delete(targetId)
             this.lastFullHeartbeatAt = 0
             this.lastAckedBridgeStateSig = ''
@@ -2678,14 +2689,46 @@ export class HubAgent {
             const remembered = code ? this.recentAgyApprovals.get(code) : null
             let matchedSession = remembered?.session || null
             let matchedApproval = remembered?.approval || null
-            for (const s of this.cachedAgySessions || []) {
-              if (s.pendingApproval?.code?.toUpperCase() === code || (cmd.agentId && s.id === cmd.agentId)) {
-                matchedSession = s
-                if (s.pendingApproval) {
+            // 1) Strictly match by approval code FIRST so a stale code can NEVER hijack a newer waiting step!
+            if (code) {
+              for (const s of this.cachedAgySessions || []) {
+                if (s.pendingApproval?.code?.toUpperCase() === code) {
+                  matchedSession = s
                   matchedApproval = s.pendingApproval
-                  s.pendingApproval = null
-                  s.status = effectiveType === 'approve' ? 'running' : 'idle'
-                  s.statusLabel = effectiveType === 'approve' ? '🟢 运行中' : '已完成'
+                  break
+                }
+              }
+              // Check if the target session currently has a DIFFERENT pending approval code -> refuse as stale!
+              const agentSession = (this.cachedAgySessions || []).find(
+                s => s.id === (matchedSession?.id || cmd.agentId),
+              )
+              if (
+                agentSession?.pendingApproval?.code &&
+                agentSession.pendingApproval.code.toUpperCase() !== code
+              ) {
+                return {
+                  ok: false,
+                  stale: true,
+                  code,
+                  error: '该审批已过期，当前等待的是另一个步骤，已阻止误放行',
+                }
+              }
+              if (matchedSession && matchedSession.pendingApproval?.code?.toUpperCase() === code) {
+                matchedSession.pendingApproval = null
+                matchedSession.status = effectiveType === 'approve' ? 'running' : 'idle'
+                matchedSession.statusLabel = effectiveType === 'approve' ? '🟢 运行中' : '已完成'
+              }
+            } else if (cmd.agentId) {
+              for (const s of this.cachedAgySessions || []) {
+                if (s.id === cmd.agentId) {
+                  matchedSession = s
+                  if (s.pendingApproval) {
+                    matchedApproval = s.pendingApproval
+                    s.pendingApproval = null
+                    s.status = effectiveType === 'approve' ? 'running' : 'idle'
+                    s.statusLabel = effectiveType === 'approve' ? '🟢 运行中' : '已完成'
+                  }
+                  break
                 }
               }
             }
@@ -2704,6 +2747,10 @@ export class HubAgent {
             )
             if (res?.ok && code) {
               this.settledAgyApprovals.add(code)
+              while (this.settledAgyApprovals.size > 300) {
+                const oldest = this.settledAgyApprovals.values().next().value
+                this.settledAgyApprovals.delete(oldest)
+              }
             }
             this.logger?.log?.(
               `[dsh-feishu] Antigravity ${effectiveType} (${code}, option=${cmd.optionIndex ?? 1}) -> ok=${res?.ok} engine=${res?.engine || 'fallback'} msg=${res?.message || res?.error || ''}`,
@@ -2745,19 +2792,39 @@ export class HubAgent {
           const rememberedDsh = code ? this.recentDshApprovals.get(code) : null
           let matchedDshSession = rememberedDsh?.session || null
           let matchedDshApproval = rememberedDsh?.approval || null
-          for (const ds of this.cachedDiskSessions || []) {
-            if (
-              ds.pendingApproval?.code?.toUpperCase() === code ||
-              (cmd.agentId && ds.id === cmd.agentId)
-            ) {
-              matchedDshSession = ds
-              if (ds.pendingApproval) {
+          if (code) {
+            for (const ds of this.cachedDiskSessions || []) {
+              if (ds.pendingApproval?.code?.toUpperCase() === code) {
+                matchedDshSession = ds
                 matchedDshApproval = ds.pendingApproval
+                break
+              }
+            }
+            const agentDiskSess = (this.cachedDiskSessions || []).find(
+              ds => ds.id === (matchedDshSession?.id || cmd.agentId),
+            )
+            if (
+              agentDiskSess?.pendingApproval?.code &&
+              agentDiskSess.pendingApproval.code.toUpperCase() !== code
+            ) {
+              return {
+                ok: false,
+                stale: true,
+                code,
+                error: '该审批已过期，当前等待的是另一个步骤，已阻止误放行',
+              }
+            }
+          } else if (cmd.agentId) {
+            for (const ds of this.cachedDiskSessions || []) {
+              if (ds.id === cmd.agentId) {
+                matchedDshSession = ds
+                if (ds.pendingApproval) matchedDshApproval = ds.pendingApproval
+                break
               }
             }
           }
           const targetDshAgentId =
-            cmd.agentId || matchedDshApproval?.agentId || matchedDshSession?.id || ''
+            matchedDshApproval?.agentId || matchedDshSession?.id || cmd.agentId || ''
           const targetCallId = cmd.callId || matchedDshApproval?.callId || ''
           const targetToolName = cmd.toolName || matchedDshApproval?.toolName || ''
           const targetQuestions =
@@ -2783,16 +2850,18 @@ export class HubAgent {
             for (const c of codesToSettle) {
               this.settledDshApprovals.add(c)
             }
+            while (this.settledDshApprovals.size > 300) {
+              const oldest = this.settledDshApprovals.values().next().value
+              this.settledDshApprovals.delete(oldest)
+            }
             for (const ds of this.cachedDiskSessions || []) {
               const dsAppCode = String(ds.pendingApproval?.code || '').trim().toUpperCase()
               const sameCall =
                 Boolean(targetCallId && ds.pendingApproval?.callId === targetCallId) &&
                 (!targetDshAgentId || ds.id === targetDshAgentId)
-              if (
-                (dsAppCode && codesToSettle.has(dsAppCode)) ||
-                sameCall ||
-                (targetDshAgentId && ds.id === targetDshAgentId && ds.pendingApproval)
-              ) {
+              const codeMatches = Boolean(dsAppCode && codesToSettle.has(dsAppCode))
+              const allowAgentOnlyClear = !code && Boolean(targetDshAgentId && ds.id === targetDshAgentId && ds.pendingApproval)
+              if (codeMatches || sameCall || allowAgentOnlyClear) {
                 if (dsAppCode) this.settledDshApprovals.add(dsAppCode)
                 ds.pendingApproval = null
                 ds.status = effectiveType === 'approve' ? 'running' : 'idle'

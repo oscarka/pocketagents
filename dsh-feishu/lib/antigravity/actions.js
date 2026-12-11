@@ -84,13 +84,19 @@ export async function executeAntigravityIdeAction(action, {
             const sumData = sumResp?.ok ? await sumResp.json().catch(() => null) : null
             const summaries = sumData?.trajectorySummaries || {}
 
+            const codeStepMatch = /^AGY-[A-Z0-9]+-(\d+)$/i.exec(String(action?.code || '').trim())
+            const expectedStepIndex = Number.isInteger(action?.pendingApproval?.waitingStepIndex)
+              ? action.pendingApproval.waitingStepIndex
+              : (codeStepMatch ? Number(codeStepMatch[1]) : null)
+
             let targetConvId = primaryConvId
-            if (!targetConvId) {
-              for (const [cid, sum] of Object.entries(summaries)) {
-                if (Array.isArray(sum?.waitingSteps) && sum.waitingSteps.length > 0) {
-                  targetConvId = cid
-                  break
-                }
+            if (!targetConvId && expectedStepIndex === null && !action?.code) {
+              // Only infer a waiting conversation when neither agentId nor approval code was supplied
+              const waitingCids = Object.entries(summaries)
+                .filter(([, sum]) => Array.isArray(sum?.waitingSteps) && sum.waitingSteps.length > 0)
+                .map(([cid]) => cid)
+              if (waitingCids.length === 1) {
+                targetConvId = waitingCids[0]
               }
             }
 
@@ -122,9 +128,20 @@ export async function executeAntigravityIdeAction(action, {
 
             const liveSummary = targetConvId ? summaries[targetConvId] : null
             const waitingSteps = Array.isArray(liveSummary?.waitingSteps) ? liveSummary.waitingSteps : []
-            let waitingEntry = waitingSteps[waitingSteps.length - 1] || null
+            const extractEntryStepIdx = entry => {
+              const n = entry?.step?.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? entry?.stepIndex ?? entry?.index
+              return Number.isInteger(n) ? n : null
+            }
+            let waitingEntry = null
+            let sawStepMismatch = false
+            if (expectedStepIndex !== null && waitingSteps.length > 0) {
+              waitingEntry = waitingSteps.find(w => extractEntryStepIdx(w) === expectedStepIndex) || null
+              if (!waitingEntry) sawStepMismatch = true
+            } else {
+              waitingEntry = waitingSteps[waitingSteps.length - 1] || null
+            }
 
-            if (!waitingEntry && targetConvId && sumResp?.ok) {
+            if (!waitingEntry && !sawStepMismatch && targetConvId && sumResp?.ok) {
               try {
                 const stepsResp = await fetchImpl(
                   `http://${hub.address}/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps`,
@@ -145,8 +162,13 @@ export async function executeAntigravityIdeAction(action, {
                     // ONLY match steps genuinely still waiting for user interaction!
                     // Completed/running steps retain `requestedInteraction` in history and must NEVER be re-submitted.
                     if (st?.status === 'CORTEX_STEP_STATUS_WAITING') {
+                      const sIdx = st?.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? idx
+                      if (expectedStepIndex !== null && sIdx !== expectedStepIndex) {
+                        sawStepMismatch = true
+                        continue
+                      }
                       waitingEntry = {
-                        stepIndex: st?.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? idx,
+                        stepIndex: sIdx,
                         step: st,
                       }
                       break
@@ -155,6 +177,15 @@ export async function executeAntigravityIdeAction(action, {
                 }
               } catch {
                 // ignore step probe failure
+              }
+            }
+
+            if (sawStepMismatch && !waitingEntry) {
+              return {
+                ok: false,
+                stale: true,
+                engine: 'connect-rpc-stale-step',
+                error: '该审批步骤已结束或已切换为新步骤，已拦截本次旧审批防止误放行',
               }
             }
 
