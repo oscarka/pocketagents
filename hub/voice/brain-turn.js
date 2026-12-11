@@ -356,6 +356,8 @@ export const brainTurnMethods = {
       lang: effectiveLang,
     })
 
+    let degradedFromCloudBrain = false
+    let degradedBrainError = ''
     if (fastHit) {
       parsed = fastHit.parsed
       matchedFastPath = fastHit.fastPath
@@ -377,19 +379,38 @@ export const brainTurnMethods = {
       const llmRes = await this._callBrainModel(profile.brain, { systemPrompt, history, userText, jsonMode: true })
       brainLatencyMs = llmRes.latencyMs
       if (!llmRes.ok) {
-        return {
-          ok: false,
-          provider: llmRes.provider,
-          model: llmRes.model || model,
-          latencyMs: brainLatencyMs,
-          error: llmRes.error,
+        const ruleFallback = runNativeRuleRouter(userText, {
+          ...ctx,
+          focusedApproval: activeFocus,
+          now: this.now(),
+          lang: effectiveLang,
+        })
+        if (ruleFallback?.action?.type && ruleFallback.action.type !== 'none') {
+          degradedFromCloudBrain = true
+          degradedBrainError = llmRes.error || ''
+          provider = 'native_fallback'
+          model = 'rule-router'
+          parsed = ruleFallback
+        } else {
+          return {
+            ok: false,
+            degraded: true,
+            provider: llmRes.provider,
+            model: llmRes.model || model,
+            latencyMs: brainLatencyMs,
+            error: llmRes.error,
+            spokenReply: isEn
+              ? 'Cloud voice brain is temporarily unavailable. Please check your API key or try a basic command like approve or check status.'
+              : '云端语音大脑暂不可用，请检查 API 密钥或余额；基础口令（如同意、查进度）仍可直接使用。',
+          }
         }
-      }
-      provider = llmRes.provider
-      model = llmRes.model
-      parsed = extractJsonObject(llmRes.rawText) || {
-        spokenReply: llmRes.rawText.slice(0, 220) || (isEn ? 'Got it.' : '收到。'),
-        action: { type: 'none' },
+      } else {
+        provider = llmRes.provider
+        model = llmRes.model
+        parsed = extractJsonObject(llmRes.rawText) || {
+          spokenReply: llmRes.rawText.slice(0, 220) || (isEn ? 'Got it.' : '收到。'),
+          action: { type: 'none' },
+        }
       }
     }
 
@@ -586,6 +607,7 @@ export const brainTurnMethods = {
     return {
       ok: true,
       ...(matchedFastPath ? { fastPath: matchedFastPath } : {}),
+      ...(degradedFromCloudBrain ? { degraded: true, brainError: degradedBrainError } : {}),
       provider,
       model,
       latencyMs: brainLatencyMs,

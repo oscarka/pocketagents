@@ -689,7 +689,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
     try {
       const res = await apiCall('/api/voice/health-check', {
         method: 'POST',
-        body: JSON.stringify({ profileId: activeProf?.id || '' }),
+        body: JSON.stringify({ profileId: activeProf?.id || '', lang: getLangPref() }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !Array.isArray(data.steps)) {

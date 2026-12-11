@@ -2,6 +2,22 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.0.0] - 2026-12-11
+
+### Added
+
+- **全双工实时语音 AI 中枢（`/api/voice/stream`）**：新增 WebSocket 流式语音通道与统一多供应商路由，支持火山豆包流式识别 2.0 / 语音合成 3.0、阿里云百炼 Qwen Omni 端到端实时通话、Deepgram Nova-3、OpenAI Realtime 与 Google Gemini；内置零流量本地人声唤醒值守、抗回声随时插嘴打断、0ms 确定性快通道指令、多轮新建任务核对单，以及全局 BYOK 加密密钥库（AES-256-GCM）。
+- **自适应底部中控导航**：未配置可用云端 AI 语音密钥时，底部中间展示经典 **`📂 项目文件`** 入口并直达项目文件树；配置并启用云端 AI 语音密钥后，自动升级为悬浮 **C 位 AI 指挥中枢**。
+- **富媒体文档与长报告阅读体验**：新增内置 **PDF 高清预览器**（`pdfjs-dist`）、聊天内 **Mermaid 流程图渲染与灯箱**、**HTML 隔离沙盒移动端自适应缩放与翻页器**、**HLS 多清晰度视频切换**、**会话「📖 待读」书签与自动续读位置**、**审批跳转一键返回原阅读位横幅**，以及会话内 `🔊 播报` **`1x–3x` 无重启实时变速**。
+- **多引擎深度集成与外部插件协议 v1.1**：新增 **DeepSeek Harness 桌面端双向审批桥接**（`scripts/register-dsh-desktop-bridge.mjs`）、Antigravity IDE 2.8+ `hub_<PORT>.json` 服务发现、步骤撤回（Revert）、无项目会话防漂移锁定，以及支持多插件工作区白名单与受限反向发消息的 **External Plugin Protocol v1.1**；支持锁屏 AirPods/CarPlay Siri 播报与云端 TTS 双路由。
+
+### Security & Fixed
+
+- **审批防过期与跨会话锁定**：Hub 校验并拒绝已失效审批码（`409 STALE_APPROVAL`）且始终绑定实时权威 `agentId`；宿主机严格按 `code` 与 `expectedStepIndex` 匹配审批，禁止错批新弹窗或错误取消无关轨迹。
+- **目录级作用域 HTML 沙盒票据（`mt2`）与 CORS/CSP 收紧**：HTML 沙盒预览仅签发限定到父目录前缀的 `mt2` 票据，不再把全局 `mt1` 传入 iframe；移除全局 `mt1` 的 `*` 通配 CORS，收紧沙盒 `img-src`/`font-src` CSP。
+- **零信任凭证与主机注册加固**：硬件/Siri 专属令牌隔离为 `scope: 'device'`（访问管理接口返回 `403 DEVICE_SCOPE_FORBIDDEN`）；配对注册无条件阻断对已绑定主机的越权抢占（`409`）；VoiceVault 解密失败自动进入只读锁定防覆盖密文且禁止跨 `baseUrl` 域名携带已存密钥；移除硬编码个人 Bundle ID 与公开 TURN 默认密钥，收窄 npm `files` 打包范围。
+- **AI 密钥兜底与移动端/桌面端隔离修复**：补齐流式 `useNativeTts` 播放、云端大脑失败规则兜底与语音报错提示、TTS 鉴权错误立即停止无效重试且禁止混入机器音、删除密钥自动还原孤儿阶段为 `native`；修复横屏/iPad/原生壳套用桌面边框、滑卡批阅触摸双确认、桌面双栏回底按钮与 `mobile-chat-open` 阻塞热更、长结论上翻跳回底部等问题，并补全高频界面英文翻译。
+
 ## [0.9.19] - 2026-11-24
 
 ### Fixed

@@ -25,7 +25,24 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
   const { recorderRef, streamClientRef, assistantStreamBufRef, playerRef, nativeRecRef, voiceSessionIdRef, focusedApprovalRef, focusedSessionRef, coordinatorRef, activeBriefingItemRef, walkOpenRef, walkPhaseRef, aiTabActiveRef, userPausedHandsFreeRef, lastKeepAliveSigRef, configRef } = bag.refs;
 
   const applyStreamTurnResult = (data: any, heardText = '', fromRealtimeTool = false) => {
-    if (!data || !data.ok) return;
+    if (!data) return;
+    if (!data.ok) {
+      const activeLang = getActiveVoiceLang();
+      const errMsg = String(
+        data.spokenReply
+        || data.error
+        || (activeLang === 'en' ? 'Voice brain request failed. Check API key and network.' : '语音大脑调用失败，请检查密钥与网络'),
+      ).trim();
+      setLastReplyText(errMsg);
+      setLastActionBadge('❌ 调用失败');
+      playEarcon('alert');
+      if (streamClientRef.current?.isActive()) {
+        setWalkPhase('listening');
+      } else {
+        setWalkPhase('idle');
+      }
+      return;
+    }
     const clean = String(heardText || data.userText || '').trim();
 
     // 0ms Streaming Triage Decision fast-path
@@ -254,6 +271,31 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
           onAssistantDone: text => {
             assistantStreamBufRef.current = '';
             if (text) setLastReplyText(text);
+          },
+          onNativeTtsNeeded: (replyText, chunks) => {
+            const curCfg = configRef.current;
+            if (!curCfg?.prefs?.autoPlayWalkReplies) {
+              setWalkPhase(streamClientRef.current?.isActive() ? 'listening' : 'idle');
+              return;
+            }
+            const speakList = Array.isArray(chunks) && chunks.length ? chunks : [replyText];
+            void playerRef.current?.speakChunksProgressive(speakList, {
+              useCloudTts: false,
+              allowNativeFallback: true,
+              speechRate: curCfg.prefs.speechRate || 1.0,
+              duckMusicMode: curCfg.prefs.duckMusicMode !== false,
+              keepAudioSessionAfter: Boolean(streamClientRef.current?.isActive()),
+              fetchTts: async () => ({ ok: false }),
+              onStateChange: playing => {
+                if (playing) {
+                  setWalkPhase('speaking');
+                } else if (streamClientRef.current?.isActive()) {
+                  setWalkPhase('listening');
+                } else {
+                  setWalkPhase('idle');
+                }
+              },
+            });
           },
           onSpeakingChange: speaking => {
             if (speaking) {

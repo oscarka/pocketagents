@@ -769,6 +769,7 @@ export interface WalkStreamCallbacks {
   onTurnResult?: (turn: any, fromRealtimeTool?: boolean) => void;
   onAssistantDelta?: (delta: string) => void;
   onAssistantDone?: (text: string) => void;
+  onNativeTtsNeeded?: (replyText: string, chunks: string[]) => void;
   onSpeakingChange?: (speaking: boolean) => void;
   onBargeIn?: (reason: string, text: string) => void;
   onIdleStandby?: (idleMs: number) => void;
@@ -824,6 +825,7 @@ export class WalkVoiceStreamClient {
   private speechRate = 1.0;
   private preReadyPcmQueue: ArrayBuffer[] = [];
   private activeReplyText = '';
+  private activeReplyChunks: string[] = [];
   private hasPendingApproval = false;
   private lastReportedSpeaking = false;
   private userSpeaking = false;
@@ -1695,9 +1697,16 @@ export class WalkVoiceStreamClient {
         this.thinking = false;
         this.postWakeFirstFinalPending = false;
         const turn = msg.turn;
-        const chunks = Array.isArray(turn?.spokenChunks) ? turn.spokenChunks.join(' ') : '';
-        const spoken = String(chunks || turn?.spokenReply || '').trim();
-        if (spoken) this.activeReplyText = spoken;
+        const chunkList = Array.isArray(turn?.spokenChunks)
+          ? turn.spokenChunks.map((c: any) => String(c || '').trim()).filter(Boolean)
+          : [];
+        const spoken = String(chunkList.join(' ') || turn?.spokenReply || '').trim();
+        if (spoken) {
+          this.activeReplyText = spoken;
+          this.activeReplyChunks = chunkList.length > 0 ? chunkList : [spoken];
+        } else {
+          this.activeReplyChunks = [];
+        }
         if (turn?.nextFocusedApproval !== undefined) {
           this.hasPendingApproval = Boolean(turn.nextFocusedApproval);
         }
@@ -1713,7 +1722,10 @@ export class WalkVoiceStreamClient {
       }
       case 'assistant_done': {
         const full = String(msg.text || '');
-        if (full) this.activeReplyText = full;
+        if (full) {
+          this.activeReplyText = full;
+          if (!this.activeReplyChunks.length) this.activeReplyChunks = [full];
+        }
         this.cb.onAssistantDone?.(full);
         break;
       }
@@ -1733,6 +1745,13 @@ export class WalkVoiceStreamClient {
       }
       case 'audio_done':
         this.thinking = false;
+        if (msg.useNativeTts && evEpoch >= this.currentEpoch && this.activeReplyText && this.cb.onNativeTtsNeeded) {
+          const replyText = this.activeReplyText;
+          const chunks = this.activeReplyChunks.length > 0 ? [...this.activeReplyChunks] : [replyText];
+          this.activeReplyChunks = [];
+          this.cb.onNativeTtsNeeded(replyText, chunks);
+          break;
+        }
         if (msg.useNativeTts || !this.isSpeaking()) {
           this._syncSpeakingState(false);
           this._armIdleTimer();
@@ -1747,7 +1766,9 @@ export class WalkVoiceStreamClient {
     const prevEpoch = this.currentEpoch;
     this.currentEpoch += 1;
     this.thinking = false;
+    this.activeReplyChunks = [];
     this._clearAudioOutput();
+    this.speechPlayer?.stop();
     this._armIdleTimer();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({

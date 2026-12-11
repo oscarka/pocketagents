@@ -24,7 +24,7 @@ export function createChatReadingAndNavController(deps = {}) {
     isDemoMode = false,
     getHubState = () => ({ hosts: [] }),
     getActiveSessionId = () => '',
-    setActiveSession = () => {},
+    setActiveSession = () => { },
     getLangPref = () => 'zh',
     getTriageCtrl = () => null,
     seenMap = {},
@@ -34,20 +34,20 @@ export function createChatReadingAndNavController(deps = {}) {
     filesExpandedSessionIds = new Set(),
     findSessionGlobal = () => null,
     getNormalizedSessions = () => [],
-    syncSessionReadToServer = () => {},
-    clearHomeScreenAppBadge = () => {},
-    invalidateChatKey = () => {},
-    renderActiveChatStage = () => {},
-    hydrateColdSessionTranscript = async () => {},
-    renderProjectStrip = () => {},
-    renderSessionList = () => {},
-    trackOverlay = () => {},
+    syncSessionReadToServer = () => { },
+    clearHomeScreenAppBadge = () => { },
+    invalidateChatKey = () => { },
+    renderActiveChatStage = () => { },
+    hydrateColdSessionTranscript = async () => { },
+    renderProjectStrip = () => { },
+    renderSessionList = () => { },
+    trackOverlay = () => { },
     dismissOverlay = (_k, fn) => fn?.(),
-    closeSheet = () => {},
-    maybeShowSwipeHint = () => {},
-    stopVoiceInput = () => {},
-    stopAssistantSpeech = () => {},
-    showToast = () => {},
+    closeSheet = () => { },
+    maybeShowSwipeHint = () => { },
+    stopVoiceInput = () => { },
+    stopAssistantSpeech = () => { },
+    showToast = () => { },
     documentRef = typeof document !== 'undefined' ? document : null,
     windowRef = typeof window !== 'undefined' ? window : null,
     storage = typeof localStorage !== 'undefined' ? localStorage : null,
@@ -242,7 +242,7 @@ export function createChatReadingAndNavController(deps = {}) {
   function setScrollBottomVisible(visible) {
     const btn = documentRef?.getElementById('scrollBottomBtn');
     if (!btn) return;
-    const chatOpen = documentRef?.getElementById('chatFullscreen')?.classList.contains('open');
+    const chatOpen = isChatStageCurrentlyOpen();
     btn.style.display = visible && chatOpen ? 'flex' : 'none';
   }
 
@@ -332,6 +332,9 @@ export function createChatReadingAndNavController(deps = {}) {
       chatScrollIdleTimer = null;
       flushDeferredChatRenderIfIdle();
     }, USER_SCROLL_SETTLE_MS + 40);
+    if (typeof chatScrollIdleTimer?.unref === 'function') {
+      chatScrollIdleTimer.unref();
+    }
   }
 
   function scheduleChatPaintAndScrollSync(targetSessionId) {
@@ -364,6 +367,9 @@ export function createChatReadingAndNavController(deps = {}) {
       flushOnce();
       pendingRestoreScrollBySession.delete(targetSessionId);
     }, 265);
+    if (typeof chatPaintSyncTimer?.unref === 'function') {
+      chatPaintSyncTimer.unref();
+    }
   }
 
   function openChat(sessionId, opts = {}) {
@@ -457,7 +463,11 @@ export function createChatReadingAndNavController(deps = {}) {
       chatEl.style.boxShadow = '';
       chatEl.classList.add('open');
     }
-    documentRef?.body?.classList?.add('mobile-chat-open');
+    if (!isDesktopSplitLayout()) {
+      documentRef?.body?.classList?.add('mobile-chat-open');
+    } else {
+      documentRef?.body?.classList?.remove('mobile-chat-open');
+    }
     artifactsExpandedSessionIds.delete(found.session.id);
     filesExpandedSessionIds.delete(found.session.id);
 
@@ -620,6 +630,27 @@ export function createChatReadingAndNavController(deps = {}) {
       }
       scheduleChatScrollIdleFlush();
     }, { passive: true });
+    box.addEventListener('pointerdown', e => {
+      if (e?.pointerType === 'mouse' || e?.pointerType === 'pen') {
+        lastUserScrollActivityAt = now();
+        anchorLatestReplySessionId = '';
+        scheduleChatScrollIdleFlush();
+      }
+    }, { passive: true });
+    documentRef?.addEventListener?.('keydown', e => {
+      if (!isChatStageCurrentlyOpen()) return;
+      const tag = String(e?.target?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || e?.target?.isContentEditable) return;
+      if (e?.key === 'PageUp' || e?.key === 'Home' || e?.key === 'ArrowUp') {
+        lastUserScrollActivityAt = now();
+        lastUserUpwardGestureAt = now();
+        releaseAutoFollowForUser();
+        scheduleChatScrollIdleFlush();
+      } else if (e?.key === 'PageDown' || e?.key === 'End' || e?.key === 'ArrowDown' || e?.key === ' ') {
+        lastUserScrollActivityAt = now();
+        scheduleChatScrollIdleFlush();
+      }
+    });
 
     box.addEventListener('scroll', () => {
       const t = now();

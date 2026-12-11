@@ -113,6 +113,7 @@ export function createHtmlSandboxController(deps = {}) {
         mediaTicket: activeHtmlOverlay.isInlineSnippet ? '' : (activeHtmlOverlay.sandboxMediaTicket || ''),
         origin: locationRef ? locationRef.origin : '',
         fitMode: htmlFitMode,
+        lang: getLangPref(),
       });
       body.style.background = '#0f172a';
       if (typeof body.querySelector === 'function') {

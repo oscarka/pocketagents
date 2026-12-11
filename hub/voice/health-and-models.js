@@ -469,7 +469,8 @@ export const healthAndModelMethods = {
    * Never dispatches commands to connected Macs; verifies real connectivity + latency + safety guard.
    */,
 
-  async runPipelineHealthCheck({ profileId = '' } = {}) {
+  async runPipelineHealthCheck({ profileId = '', lang = 'zh' } = {}) {
+    const isEn = String(lang || '').toLowerCase().startsWith('en')
     const prefs = this.vault?.state?.prefs || {}
     const mode = String(prefs.voiceMode || 'pipeline').toLowerCase() === 'realtime' ? 'realtime' : 'pipeline'
 
@@ -693,7 +694,7 @@ export const healthAndModelMethods = {
         })
       } else {
         const ttsRes = await this.runTts({
-          text: '语音中控台链路体检正常。',
+          text: isEn ? 'Voice control pipeline health check passed.' : '语音中控台链路体检正常。',
           stageOverride: ttsStage,
           credOverride: ttsCred,
         })

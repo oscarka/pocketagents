@@ -115,7 +115,7 @@ export const pushServiceMethods = {
       tokenPreview: `${cleanToken.slice(0, 8)}…${cleanToken.slice(-6)}`,
       deviceName: String(deviceName || 'iPhone 原生 App').slice(0, 64),
       apnsEnv: normEnv,
-      bundleId: String(bundleId || 'vip.agentrun.pocketagents.shell').slice(0, 128),
+      bundleId: String(bundleId || this.apnsConfig?.bundleId || '').slice(0, 128),
       appVersion: String(appVersion || '').slice(0, 32),
       userAgent: String(userAgent || '').slice(0, 160),
       createdAt: existing?.createdAt || now,

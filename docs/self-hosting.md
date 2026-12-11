@@ -152,3 +152,52 @@ docker run -d --name dsh-hub \
 ```
 
 启动后执行 `docker logs dsh-hub`，即可看到打印出的局域网访问地址与密码。
+
+---
+
+## 环境变量一览表（Hub &amp; 宿主机）
+
+### 1. Hub 核心与安全
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `HUB_TOKEN` | 是 | 无 | 管理员主密码；未设置时 Hub 默认拒绝启动 |
+| `PORT` | 否 | `8080` | Hub HTTP 监听端口 |
+| `PUBLIC_URL` | 否 | 自动推断 | 公网访问根地址（用于生成安装命令与二维码） |
+| `HUB_STATE_FILE` | 否 | `/data/hub-state.json` 或 `~/.dsh/hub-state.json` | 持久化状态文件路径（信任设备、主机、推送订阅、E2EE 分享） |
+| `HUB_SIGNING_SECRET` | 否 | 派生自 `HUB_TOKEN` + `mediaSeed` | 独立签名密钥（建议生产环境单独配置，用于 `hst_` / `mediaTicket`） |
+| `VAPID_SECRET` | 否 | 回退自 `HUB_TOKEN` | Web Push VAPID 密钥种子（建议生产环境独立设置 32 字节随机串） |
+| `TRUST_PROXY` | 否 | `0` | 置于 Nginx / Caddy / Cloudflare 后设为 `1` 以解析真实客户端 IP |
+| `TRUST_PROXY_HOPS` | 否 | `1` | 信任的反向代理跳数（防止客户端伪造 `X-Forwarded-For`） |
+| `HUB_RESET_TRUSTED_DEVICES` | 否 | `0` | 设为 `1` 重启一次可紧急清空信任设备列表（逃生通道） |
+| `ALLOW_INSECURE_NO_TOKEN` | 否 | `0` | 仅限受控内网调试允许无密码启动，**公网严禁开启** |
+
+### 2. AI 语音中枢（BYOK）与媒体隧道
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `VOICE_VAULT_SECRET` | 否 | 本机随机密钥文件 | BYOK 语音密钥库 AES-256-GCM 加密主密钥 |
+| `VOICE_VAULT_FILE` | 否 | 同状态目录 `voice-vault.enc.json` | 加密语音密钥库落盘路径（`0600`） |
+| `VOICE_ALLOW_LOCAL_URLS` | 否 | `0` | 若需让云端 Hub 访问内网/本机 Ollama 等私网模型接口，设为 `1` |
+| `TURN_URLS` | 否 | 仅 STUN | 自建 coturn/TURN 中继地址（逗号分隔），改善复杂 NAT 下 WebRTC 直连 |
+| `TURN_SECRET` | 否 | 进程内随机密钥 | 与 coturn `static-auth-secret` 一致的共享密钥 |
+
+### 3. Apple APNs 原生锁屏推送（仅原生 iOS 伴侣客户端需要）
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `APNS_KEY_ID` | 否 | 空 | Apple Developer `.p8` AuthKey 的 10 位 Key ID |
+| `APNS_TEAM_ID` | 否 | 空 | Apple Developer Team ID |
+| `APNS_BUNDLE_ID` | 否 | 空 | 原生 iOS 客户端 Bundle Identifier |
+| `APNS_PRIVATE_KEY` / `APNS_PRIVATE_KEY_PATH` | 否 | 空 | `.p8` 私钥内容（支持 Base64 / `\n`）或本机路径 |
+| `APNS_ENV` | 否 | `auto` | `auto` / `sandbox` / `production` |
+
+### 4. 外部扩展插件与宿主机守护进程
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `GOAL_COPILOT_PLUGIN_URL` | 否 | 空 | 启动时预置的外部扩展插件服务地址 |
+| `GOAL_COPILOT_PLUGIN_TOKEN` | 否 | 空 | 调用外部扩展插件的 Bearer Token |
+| `FEISHU_HUB_URL` | 宿主机 | 空 | 宿主机守护进程连接的自托管 Hub 地址 |
+| `FEISHU_HOST_TOKEN` | 宿主机 | 自动写入 `feishu-host.json` | 单机独立 HMAC 签名凭证（`hst_...`） |
+| `FEISHU_ALLOWED_OPEN_IDS` | 飞书可选 | 空 | 允许通过飞书机器人远控的 `open_id` 白名单（逗号分隔） |

@@ -1445,3 +1445,44 @@ export function diagnoseVoiceCombination(voiceCfg) {
     },
   };
 }
+
+function hasUsableCredentialSecret(cred) {
+  if (!cred || cred.enabled === false) return false;
+  if (cred.hasApiKey === false && cred.hasAccessToken === false) return false;
+  if (cred.hasApiKey || (cred.hasAppId && cred.hasAccessToken) || cred.hasAccessToken) return true;
+  if (cred.apiKey || cred.accessToken) return true;
+  const hasExplicitFlags = 'hasApiKey' in cred || 'hasAccessToken' in cred || 'apiKey' in cred || 'accessToken' in cred;
+  return !hasExplicitFlags;
+}
+
+/**
+ * Returns true only when the user has a complete, enabled cloud AI voice setup backing the
+ * active mode/profile (so bottom center tab upgrades from classic "Files" to the AI Command Orb).
+ */
+export function hasReadyCloudVoiceConfig(voiceCfg) {
+  if (!voiceCfg || typeof voiceCfg !== 'object') return false;
+  const creds = (Array.isArray(voiceCfg.credentials) ? voiceCfg.credentials : []).filter(hasUsableCredentialSecret);
+  if (creds.length === 0) return false;
+
+  const prefs = voiceCfg.prefs || {};
+  const mode = String(prefs.voiceMode || 'pipeline').toLowerCase();
+  if (mode === 'realtime') {
+    const rtCred = (prefs.realtimeCredId && creds.find(c => c.id === prefs.realtimeCredId && isCredentialRealtimeCapable(c)))
+      || creds.find(c => isCredentialRealtimeCapable(c))
+      || null;
+    return Boolean(rtCred);
+  }
+
+  const prof = voiceCfg.activeProfile || null;
+  if (!prof || prof.id === 'native') return false;
+  let hasResolvedCloudStage = false;
+  for (const st of [prof.stt, prof.brain, prof.tts]) {
+    if (!st || !st.provider || st.provider === 'native') continue;
+    const resolved = resolveStageCred(st, creds);
+    if (!resolved) {
+      return false;
+    }
+    hasResolvedCloudStage = true;
+  }
+  return hasResolvedCloudStage;
+}

@@ -1126,11 +1126,20 @@ export function initHubController() {
     renderSessionList();
   }
 
+  // 标记 iOS 原生壳环境，确保 iPad / 横屏真机永远不套用桌面模拟边框
+  const isNativeIosApp = Boolean(
+    window.webkit?.messageHandlers?.pocketAgentsAudio
+    || window.webkit?.messageHandlers?.pocketAgentsPush
+    || /PocketAgentsShell/i.test(navigator.userAgent || '')
+  );
+  document.body.classList.toggle('native-ios-shell', isNativeIosApp);
+
   // 恢复桌面端视图模式偏好（默认 PhoneFrameMode，与原型图 100% 一致）
   const savedPreviewMode = localStorage.getItem('dsh_preview_mode') || 'phone';
   if (savedPreviewMode === 'desktop') {
     document.body.classList.remove('PhoneFrameMode');
     document.body.classList.add('DesktopSplitMode');
+    document.body.classList.remove('mobile-chat-open');
     document.getElementById('btnPhoneMode')?.classList.remove('active');
     document.getElementById('btnDesktopMode')?.classList.add('active');
   }
@@ -1140,6 +1149,9 @@ export function initHubController() {
     localStorage.setItem('dsh_preview_mode', mode);
     document.body.classList.toggle('PhoneFrameMode', isPhone);
     document.body.classList.toggle('DesktopSplitMode', !isPhone);
+    if (!isPhone) {
+      document.body.classList.remove('mobile-chat-open');
+    }
     document.getElementById('btnPhoneMode')?.classList.toggle('active', isPhone);
     document.getElementById('btnDesktopMode')?.classList.toggle('active', !isPhone);
     if (isPhone && filePreviewCtrl.getDesktopStageMode() === 'code') {
@@ -1395,14 +1407,6 @@ export function initHubController() {
   }
 
   function switchTab(tab) {
-    if (tab === 'files') {
-      if (activeSessionId) {
-        void openInChatFileDrawer();
-      } else {
-        showToast('📂 打开任意会话即可查看项目文件');
-      }
-      return;
-    }
     if (tab === 'settings' && currentTab === 'settings' && settingsPanel.getActiveSubpage() !== 'home') {
       closeSettingsSubpage();
       return;
@@ -1416,6 +1420,17 @@ export function initHubController() {
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     const tabBtn = document.getElementById('tab-' + tab);
     if (tabBtn) tabBtn.classList.add('active');
+    if (tab === 'files') {
+      const hosts = hubState.hosts || [];
+      const host = currentHostId === 'ALL_HOSTS' ? hosts[0] : hosts.find(h => h.hostId === currentHostId);
+      if (host && !host.lastFsListing) {
+        const projs = getHostProjects(host);
+        const firstTask = (host.bridgeState?.tasks || [])[0];
+        if (projs[0]) {
+          void requestDirList(host.hostId, firstTask?.id || '', projs[0].cwd, '');
+        }
+      }
+    }
     window.dispatchEvent(new CustomEvent('dsh:tab-change', { detail: { tab: currentTab } }));
     renderAll();
   }

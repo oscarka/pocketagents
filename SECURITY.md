@@ -6,7 +6,7 @@
 
 ## Supported Versions
 
-Security fixes are delivered on the latest commit of the `main` branch. While the project is in `0.x`, interfaces and configuration options may evolve, with security fixes prioritized first.
+Security fixes are delivered on the latest commit of the `main` branch (`1.x` release line). Security fixes are always prioritized first.
 
 ## Reporting a Vulnerability
 
@@ -53,13 +53,14 @@ We will respond promptly. Please allow time for a fix before public disclosure.
 - All `/api/*` and `/fs/*` routes require authentication except public bootstrap/health endpoints (`/healthz`, `/api/health`, `/api/auth/verify`, `/api/auth/device-request/:id`, `/api/pairing/exchange`, `/api/hosts/join`), with constant-time `timingSafeEqual` token comparison. Unauthenticated `/api/health` hides hostnames and counts when accessed through a reverse proxy.
 - **Zero-Trust Phone-Approved Access Gate (`v0.9.10`)**: When enabled in Settings, every approved browser receives an individual `dev_...` credential. Even if `HUB_TOKEN` is compromised, unknown browsers are held on a 6-digit verification waiting screen while your trusted phone receives an instant Web Push & approval banner (`✓ Allow` / `🚫 Deny`), and direct API calls using bare `HUB_TOKEN` are rejected with `403 DEVICE_APPROVAL_REQUIRED`. Newly enrolled computers enter `pending_approval` quarantine until approved on your phone (`HUB_RESET_TRUSTED_DEVICES=1` provides break-glass recovery).
 - **Real-Time Intrusion Alerts**: Forged `hst_...` host tokens, sensitive path probes, password brute-force, and high-frequency unauthorized scans are logged (with real client IP when `TRUST_PROXY=1` and automatic `[REDACTED]` credential scrubbing) and pushed to your phone with per-IP cooldowns.
-- **Per-computer HMAC-signed credentials**: Enrolling a computer via an enrollment code issues a dedicated HMAC-signed host token (`hst_...`) bound to that `hostId` and pinned to the machine's Ed25519 public key fingerprint. Revoking one computer never disrupts other hosts; rotating `HUB_TOKEN` acts as a master kill-switch invalidating prior signed host tokens and media tickets.
-- **Read-only media tickets**: Inline images and `HTTP 206 Range` video streams use short-lived, path-scoped HMAC `mediaTicket` query tokens so `HUB_TOKEN` is never exposed in `<img src>` or `<video src>` URLs.
-- **Encrypted BYOK Voice Vault & SSRF Guard**: Optional BYOK voice API keys are stored encrypted with AES-256-GCM (`0600`), never echoed back in plaintext, and block cloud metadata SSRF destinations (`169.254.169.254`, `metadata.google.internal`, etc.).
+- **Per-computer HMAC-signed credentials &amp; anti-takeover**: Enrolling a computer via an enrollment code issues a dedicated HMAC-signed host token (`hst_...`) bound to that `hostId` and pinned to the machine's Ed25519 public key fingerprint. Re-joining an already-bound `hostId` with a different key is unconditionally blocked with `409` unless revoked/pending. Revoking one computer never disrupts other hosts; rotating `HUB_TOKEN` acts as a master kill-switch invalidating prior signed host tokens and media tickets.
+- **Least-privilege device token scoping (`scope: 'device'`)**: Tokens minted via `/api/device/mint-token` (for pocket hardware badges or iOS Siri/APNs helpers) are strictly scoped to `/api/device/*` endpoints and receive `403 DEVICE_SCOPE_FORBIDDEN` on all Hub admin, file, settings, and voice-vault routes.
+- **Directory-scoped HTML sandbox tickets (`mt2`) &amp; read-only media tickets (`mt1`)**: Inline images and `HTTP 206 Range` video streams use short-lived, read-only HMAC `mt1` tickets (never exposing `HUB_TOKEN` in URLs and without wildcard `*` CORS); sandboxed HTML previews receive an isolated `mt2` ticket scoped strictly to that file's parent directory prefix with strict `img-src`/`font-src` CSP and `connect-src 'none'`.
+- **Encrypted BYOK Voice Vault &amp; SSRF Guard**: Optional BYOK voice API keys are stored encrypted with AES-256-GCM (`0600`), lock read-only on decryption failure so ciphertext is never overwritten, refuse carrying saved secrets across `baseUrl` host changes, never echo plaintext back, and block cloud metadata / private-network SSRF destinations (`169.254.169.254`, `metadata.google.internal`, etc.).
 
 ### Pairing & Rate Limiting
 
-- 6-digit phone QR / pairing codes are single-use with a short TTL (3 minutes).
+- 6-digit phone QR / pairing codes are single-use with a short TTL (5 minutes).
 - Authentication and pairing endpoints enforce per-client-IP rate limiting (returning `429` on brute-force attempts, honoring `X-Forwarded-For` only when `TRUST_PROXY=1` or running on Cloud Run).
 
 ### Secret File Permissions
@@ -113,7 +114,7 @@ Please review and harden as needed for production deployments:
 
 | Secret | How to Rotate | Impact |
 | --- | --- | --- |
-| `HUB_TOKEN` | Change in Web Settings or update env var & redeploy | Browsers must sign in again; HMAC-signed `hst_...` host tokens and `mediaTicket`s derived from the old secret are also invalidated (re-enroll hosts with a fresh enrollment code) |
+| `HUB_TOKEN` | Update env var &amp; redeploy *(changing in Web Settings takes effect in-memory until next restart)* | Browsers must sign in again; HMAC-signed `hst_...` host tokens and `mediaTicket`s derived from the old secret are also invalidated (re-enroll hosts with a fresh enrollment code) |
 | Host Credential (`hst_...`) | Tap **🚫 Revoke Token** in Web Settings or delete `feishu-host.json` | Only that specific computer is disconnected and must re-enroll |
 | `VAPID_SECRET` | Update env var & redeploy | Existing Web Push subscriptions expire; re-enable Push in phone Settings |
 | Feishu `App Secret` | Reset in Feishu Open Platform console | Update `feishu.env` on Feishu-enabled hosts and restart daemon |
@@ -128,7 +129,7 @@ Please review and harden as needed for production deployments:
 
 ## 支持范围
 
-只有 `main` 分支的最新提交会收到安全修复。项目当前处于 `0.x` 阶段，接口与配置项可能变化，但安全问题的修复会优先合入。
+只有 `main` 分支（`1.x` 主线）的最新提交会收到安全修复；安全问题的修复始终最高优先级合入。
 
 ## 报告漏洞
 
@@ -175,13 +176,14 @@ Please review and harden as needed for production deployments:
 - 所有 `/api/*` 与 `/fs/*` 接口（除公开探活、设备审批轮询与配对交换接口外）均强制鉴权，并使用 `timingSafeEqual` 防止时序侧信道；反向代理后的公网未登录 `/api/health` 不再暴露主机名与主机数。
 - **零信任「手机审批门禁」（`v0.9.10`）**：在设置页开启后，每个已批准浏览器持有独立 `dev_...` 信任凭证；即便主密码 `HUB_TOKEN` 泄露，陌生浏览器也会卡在 6 位核对码等待页并立即向已信任手机推送审批通知，直接持裸主密码调管理接口会被 `403 DEVICE_APPROVAL_REQUIRED` 拦截；新配对电脑也默认进入 `pending_approval` 隔离态，需手机批准后才放行（支持 `HUB_RESET_TRUSTED_DEVICES=1` 紧急逃生）。
 - **实时入侵检测与锁屏告警**：自动识别伪造 `hst_...` 令牌、敏感凭证路径探测、密码爆破与高频扫描（`TRUST_PROXY=1` 提取真实公网 IP，日志自动 `[REDACTED]` 脱敏），带冷却机制推送至手机。
-- **每台电脑独立 HMAC 签名凭证**：通过配对码接入的每台电脑获得绑定 `hostId` 的独立 HMAC 签名 `hst_...` 凭证并锁定 Ed25519 设备指纹；吊销单台电脑不影响其他机器，轮换主密码 `HUB_TOKEN` 可一键失效全部旧签名主机凭证与媒体票据。
-- **短效只读媒体票据 (`mediaTicket`)**：聊天内嵌图片与 `HTTP 206` 视频流使用绑定文件路径与有效期的 HMAC 只读票据，避免在 `<img src>` / `<video src>` 中暴露主密码 `HUB_TOKEN`。
-- **加密语音密钥库与 SSRF 防护**：可选 BYOK 语音 API Key 采用 AES-256-GCM 加密落盘（`0600`），永不回显明文，并拦截云厂商内网元数据 SSRF 地址（`169.254.169.254`、`metadata.google.internal` 等）。
+- **每台电脑独立 HMAC 签名凭证与防抢占保护**：通过配对码接入的每台电脑获得绑定 `hostId` 的独立 HMAC 签名 `hst_...` 凭证并锁定 Ed25519 设备指纹；对已绑定活跃 `hostId` 的异源重新注册一律返回 `409` 拦截；吊销单台电脑不影响其他机器，轮换主密码 `HUB_TOKEN` 可一键失效全部旧签名主机凭证与媒体票据。
+- **硬件/快捷通道令牌最小权限隔离（`scope: 'device'`）**：通过 `/api/device/mint-token` 签发的随身硬件或 iOS 快捷审批令牌仅允许访问 `/api/device/*` 专用接口，访问任何管理、文件、设置或密钥库接口一律返回 `403 DEVICE_SCOPE_FORBIDDEN`。
+- **目录级作用域 HTML 沙盒票据（`mt2`）与只读媒体票据（`mt1`）**：图片与 `HTTP 206` 视频流使用短效只读 `mt1` 票据（URL 中永不暴露 `HUB_TOKEN`，且移除通配 `*` CORS）；HTML 沙盒预览单独签发绑定到父目录前缀的 `mt2` 票据并收紧 `img-src`/`font-src` CSP 与 `connect-src 'none'`。
+- **加密语音密钥库与 SSRF 防护**：可选 BYOK 语音 API Key 采用 AES-256-GCM 加密落盘（`0600`），解密失败时自动进入只读锁定防误覆盖密文、禁止跨 `baseUrl` 域名携带已存密钥、永不回显明文，并拦截云厂商内网元数据 SSRF 地址（`169.254.169.254`、`metadata.google.internal` 等）。
 
 ### 手机配对与防爆破限流
 
-- 6 位手机扫码/免密配对码有效期 3 分钟，一次性使用即销毁。
+- 6 位手机扫码/免密配对码有效期 5 分钟，一次性使用即销毁。
 - 登录与配对接口均按真实客户端 IP 分桶限流，超限返回 `429`（仅在 `TRUST_PROXY=1` 或 Cloud Run 环境下信任代理转发头，防止伪造 IP 绕过限流）。
 
 ### 密钥与文件权限
@@ -236,7 +238,7 @@ Please review and harden as needed for production deployments:
 
 | 密钥 | 轮换方式 | 影响 |
 | --- | --- | --- |
-| `HUB_TOKEN` | 在网页「设置 → 修改密码」或改环境变量重新部署 | 已登录浏览器需重新解锁；基于旧密码派生的 HMAC 签名 `hst_...` 主机凭证与媒体票据同步作废（电脑端用新配对码一键重连即可） |
+| `HUB_TOKEN` | 修改部署环境变量并重启生效 *（网页「设置 → 修改密码」仅在当前进程内存生效，重启后仍以环境变量为准）* | 已登录浏览器需重新解锁；基于旧密码派生的 HMAC 签名 `hst_...` 主机凭证与媒体票据同步作废（电脑端用新配对码一键重连即可） |
 | 单机凭证 (`hst_...`) | Web 总控台点「🚫 吊销凭证」或删本机 `feishu-host.json` | 仅该台电脑断开并需重新配对，不影响其他电脑 |
 | `VAPID_SECRET` | 改环境变量并重新部署 | 已有锁屏推送订阅失效，需在手机设置里重新点一次开启推送 |
 | 飞书 `App Secret` | 飞书开放平台重置 | 更新对应机器的 `feishu.env` 并重启守护进程 |

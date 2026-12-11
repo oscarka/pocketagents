@@ -459,6 +459,7 @@ export function createTriageDeckController(deps) {
   // Gesture & Voice state
   let dragging = false;
   let btnPressMoved = false;
+  let lastTouchEventAt = 0;
   let sx = 0;
   let sy = 0;
   let dx = 0;
@@ -922,7 +923,7 @@ export function createTriageDeckController(deps) {
           ${vm.canCustom ? `
             <div class="dsh-triage-custom ${customActive ? 'sel' : ''} ${isRecording ? 'rec' : ''}" id="triageCustomBox"
               onmousedown="triageCustomDown(event)" onmouseup="triageCustomUp(event)" onmouseleave="triageCustomCancel()"
-              ontouchstart="triageCustomDown(event)" ontouchend="triageCustomUp(event)">
+              ontouchstart="triageCustomDown(event)" ontouchend="triageCustomUp(event)" ontouchcancel="triageCustomCancel()">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                 <div style="display:flex;align-items:center;gap:9px;min-width:0;">
                   <div class="dsh-triage-dot">${customActive ? '✓' : ''}</div>
@@ -952,7 +953,7 @@ export function createTriageDeckController(deps) {
         </button>
         <button type="button" class="dsh-triage-btn-confirm ${btnModel.cls}" id="triageConfirmBtn"
           onmousedown="triageConfirmBtnDown(event)" onmouseup="triageConfirmBtnUp(event)" onmouseleave="triageConfirmBtnCancel()"
-          ontouchstart="triageConfirmBtnDown(event)" ontouchend="triageConfirmBtnUp(event)">
+          ontouchstart="triageConfirmBtnDown(event)" ontouchend="triageConfirmBtnUp(event)" ontouchcancel="triageConfirmBtnCancel()">
           <div class="dsh-triage-btn-prog" id="triageBtnProg"></div>
           <span class="dsh-triage-btn-t1" id="triageBtnT1">${esc(btnModel.t1)}</span>
           <span class="dsh-triage-btn-t2" id="triageBtnT2">${esc(btnModel.t2)}</span>
@@ -1948,8 +1949,13 @@ export function createTriageDeckController(deps) {
         syncConfirmBtnOnly();
       },
       triageCustomDown(e) {
-        if (e.target?.tagName === 'TEXTAREA') return;
-        e.stopPropagation();
+        if (e?.type?.startsWith('touch')) {
+          lastTouchEventAt = Date.now();
+        } else if (e?.type?.startsWith('mouse') && Date.now() - lastTouchEventAt < 650) {
+          return;
+        }
+        if (e?.target?.tagName === 'TEXTAREA') return;
+        e?.stopPropagation?.();
         isLongPress = false;
         clearTimeout(lpTimer);
         lpTimer = setTimeout(() => {
@@ -1967,8 +1973,13 @@ export function createTriageDeckController(deps) {
         }, 240);
       },
       triageCustomUp(e) {
-        if (e.target?.tagName === 'TEXTAREA') return;
-        e.stopPropagation();
+        if (e?.type?.startsWith('touch')) {
+          lastTouchEventAt = Date.now();
+        } else if (e?.type?.startsWith('mouse') && Date.now() - lastTouchEventAt < 650) {
+          return;
+        }
+        if (e?.target?.tagName === 'TEXTAREA') return;
+        e?.stopPropagation?.();
         clearTimeout(lpTimer);
         const top = getOrderedActiveCards()[0];
         if (!top) return;
@@ -1987,7 +1998,12 @@ export function createTriageDeckController(deps) {
         clearTimeout(lpTimer);
         if (isRecording) stopLiveSpeechDictation(true);
       },
-      triageConfirmBtnDown() {
+      triageConfirmBtnDown(e) {
+        if (e?.type?.startsWith('touch')) {
+          lastTouchEventAt = Date.now();
+        } else if (e?.type?.startsWith('mouse') && Date.now() - lastTouchEventAt < 650) {
+          return;
+        }
         const top = getOrderedActiveCards()[0];
         if (!top) return;
         btnPressMoved = false;
@@ -2017,7 +2033,12 @@ export function createTriageDeckController(deps) {
           }
         }, 80);
       },
-      triageConfirmBtnUp() {
+      triageConfirmBtnUp(e) {
+        if (e?.type?.startsWith('touch')) {
+          lastTouchEventAt = Date.now();
+        } else if (e?.type?.startsWith('mouse') && Date.now() - lastTouchEventAt < 650) {
+          return;
+        }
         const wasHolding = Boolean(holdTimer);
         clearInterval(holdTimer);
         holdTimer = null;

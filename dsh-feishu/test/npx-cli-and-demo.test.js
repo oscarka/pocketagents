@@ -56,7 +56,9 @@ describe('npx CLI entrypoint & package.json bin', () => {
     assert.equal(pkg.bin?.pocketagents, 'scripts/cli.mjs')
     assert.equal(pkg.bin?.pocketagent, 'scripts/cli.mjs')
     assert.equal(pkg.bin?.['dsh-remote'], 'scripts/cli.mjs')
-    assert.ok(pkg.files.includes('scripts/*.mjs'))
+    assert.ok(pkg.files.includes('scripts/cli.mjs'))
+    assert.ok(pkg.files.includes('scripts/register-dsh-desktop-bridge.mjs'))
+    assert.ok(!pkg.files.includes('scripts/*.mjs'))
     const cliPath = join(REPO_ROOT, 'scripts/cli.mjs')
     accessSync(cliPath, constants.X_OK)
     const firstLine = readFileSync(cliPath, 'utf8').split('\n')[0]

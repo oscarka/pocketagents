@@ -24,7 +24,7 @@ export function resolveApnsConfig(override = null) {
   const keyId = String(src.keyId ?? process.env.APNS_KEY_ID ?? '').trim()
   const teamId = String(src.teamId ?? process.env.APNS_TEAM_ID ?? '').trim()
   const bundleId = String(
-    src.bundleId ?? process.env.APNS_BUNDLE_ID ?? 'vip.agentrun.pocketagents.shell',
+    src.bundleId ?? process.env.APNS_BUNDLE_ID ?? '',
   ).trim()
   const defaultEnv = String(src.env ?? process.env.APNS_ENV ?? 'auto').trim().toLowerCase()
 

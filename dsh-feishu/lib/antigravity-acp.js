@@ -292,7 +292,7 @@ export class AntigravityAcpClient {
             clientCapabilities: {},
             clientInfo: {
               name: 'PocketAgents',
-              version: '0.9.48',
+              version: '1.0.0',
             },
           },
           12_000,

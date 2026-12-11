@@ -13,5 +13,7 @@ hub-state.json
 **/.dsh-uploads/
 .local-notes/
 docs/launch/
+ios-local-shell/
+.creator-launch/
 
 

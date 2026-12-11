@@ -250,7 +250,7 @@ def main():
             page.wait_for_timeout(200)
             assert "README.md" in page.locator("#inChatFileBody").inner_text(), "S6 changed files drawer missing README.md"
             # Preview README.md via real file click handler (hits Hub FS hot cache)
-            page.evaluate("window.clickRealFileEntry('mac-air', 'sess-long-report', '/Users/cc/deepseekharness-remote', 'README.md', false, true)")
+            page.evaluate("window.clickRealFileEntry('mac-air', 'sess-long-report', '/Users/dev/pocketagents', 'README.md', false, true)")
             page.wait_for_function("() => (document.getElementById('inChatFileBody')?.textContent || '').includes('PocketAgents Architecture')", timeout=5000)
             page.evaluate("window.openFileExportSheet('mac-air', true)")
             page.wait_for_selector("#fileExportSheet.open", timeout=4000)

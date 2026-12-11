@@ -16,7 +16,7 @@ If you accidentally commit a secret: rotate/revoke it immediately on the respect
 
 ## Development Setup
 
-- Node.js **20 or higher**
+- Node.js **20 or higher** *(if running Node 24 inside restricted macOS sandboxes, prefix test/build commands with `NODE_USE_SYSTEM_CA=0`)*
 - No external database or third-party service required; the Control Hub has zero runtime dependencies
 
 ```bash
@@ -67,7 +67,7 @@ Use module names for `scope`, e.g. `feat(hub): ...`, `fix(voice): ...`. Keep eac
 - [ ] New behavior includes unit/integration tests (**mandatory** when touching security boundaries)
 - [ ] Zero new runtime dependencies added to `hub/` (keeping the Hub dependency-free is intentional)
 - [ ] No secrets, real conversation transcripts, or personal file paths committed
-- [ ] User-facing changes are reflected in `README.md`, `README.en.md`, and `README.zh-CN.md`
+- [ ] User-facing changes are reflected in `README.md` and `README.zh-CN.md`
 - [ ] Changes affecting security semantics clearly describe any threat-model impact in the PR description
 
 ## Adding a New Harness Adapter
@@ -98,7 +98,7 @@ Issues and PRs are welcome in either **English** or **Chinese**.
 
 ## 开发环境
 
-- Node.js **20 或更高**
+- Node.js **20 或更高** *（在 macOS 受限沙盒下使用 Node 24 跑测试/构建时，可加前缀 `NODE_USE_SYSTEM_CA=0`）*
 - 不需要数据库、不需要外部服务；Hub 零运行时依赖
 
 ```bash
@@ -149,7 +149,7 @@ scope 用模块名，例如 `feat(hub): ...`、`fix(voice): ...`。一个 PR 聚
 - [ ] 新增行为有对应测试（涉及安全边界的**必须**有）
 - [ ] 没有新增第三方运行时依赖（Hub 保持零依赖是有意为之）
 - [ ] 没有提交密钥、真实会话、个人路径
-- [ ] 改动涉及用户可见行为时，同步更新 `README.md`、`README.en.md` 与 `README.zh-CN.md`
+- [ ] 改动涉及用户可见行为时，同步更新 `README.md` 与 `README.zh-CN.md`
 - [ ] 涉及安全语义的改动，在 PR 描述里写清威胁模型的变化
 
 ## 关于新 Harness 适配

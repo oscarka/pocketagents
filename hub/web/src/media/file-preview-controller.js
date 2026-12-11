@@ -22,7 +22,7 @@ import {
   videoHlsSrc,
   videoPreviewSrc,
 } from '../utils/filePreview.ts';
-import { applyLangToDom } from '../utils/i18n.js';
+import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 import { getHostProjects } from '../state/session-store.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
@@ -985,6 +985,7 @@ export function createFilePreviewController(deps = {}) {
           mediaTicket: preview._sandboxMediaTicket || preview.sandboxMediaTicket || '',
           origin: locationRef ? locationRef.origin : '',
           fitMode: htmlFitMode,
+          lang: getLangPref(),
         })
         : '';
       const previewBodyHtml = kind === 'error'
@@ -1765,6 +1766,7 @@ export function createFilePreviewController(deps = {}) {
           mediaTicket: preview._sandboxMediaTicket || preview.sandboxMediaTicket || '',
           origin: locationRef ? locationRef.origin : '',
           fitMode: htmlFitMode,
+          lang: getLangPref(),
         })
         : '';
       const previewBodyHtml = kind === 'error'

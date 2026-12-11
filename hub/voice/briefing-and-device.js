@@ -260,14 +260,23 @@ export const briefingAndDeviceMethods = {
           const brainInput = rawConclusion.length > 2400
             ? `${rawConclusion.slice(0, 1450)}\n……\n${rawConclusion.slice(-900)}`
             : rawConclusion
-          const llmRes = await this._callBrainModel(
-            { ...profile.brain, thinkingLevel: 'off', maxTokens: isConcise ? 160 : 480 },
-            {
-              systemPrompt: sumSystemPrompt,
-              history: [],
-              userText: `Computer: ${task.hostName}\nSession: ${task.title}\nLatest reply:\n${brainInput}`,
-            },
-          )
+          let summaryTimer = null
+          const llmRes = await Promise.race([
+            this._callBrainModel(
+              { ...profile.brain, thinkingLevel: 'off', maxTokens: isConcise ? 160 : 480 },
+              {
+                systemPrompt: sumSystemPrompt,
+                history: [],
+                userText: `Computer: ${task.hostName}\nSession: ${task.title}\nLatest reply:\n${brainInput}`,
+              },
+            ),
+            new Promise(resolve => {
+              summaryTimer = setTimeout(() => resolve({ ok: false, error: 'summary_timeout' }), 4000)
+              if (typeof summaryTimer?.unref === 'function') summaryTimer.unref()
+            }),
+          ]).finally(() => {
+            if (summaryTimer) clearTimeout(summaryTimer)
+          })
           if (llmRes.ok && llmRes.rawText) {
             const cleaned = sanitizeTextForVoiceBriefing(llmRes.rawText, isConcise ? 180 : 480)
             if (cleaned) {
@@ -605,15 +614,22 @@ export const briefingAndDeviceMethods = {
       profileId,
       lang: effectiveLang,
     })
+    const turnOk = Boolean(turn?.ok)
+    const fallbackErrReply = isEn
+      ? 'Voice brain is temporarily unavailable. Please check your API key or tap the notification.'
+      : '语音大脑暂不可用，请检查 API 密钥或点开通知手动处理。'
     return {
-      ok: Boolean(turn?.ok),
+      ok: turnOk,
       executed: Boolean(turn?.execution?.executed),
       requiresPin: Boolean(turn?.execution?.requiresPin || turn?.pinChallenge),
       action: turn?.action?.type || 'none',
       code: turn?.execution?.commandPayload?.code || turn?.action?.code || cleanCode,
       hostId: turn?.execution?.hostId || turn?.action?.hostId || cleanHostId,
+      ...(turn?.error ? { error: turn.error } : {}),
       latencyMs: this.now() - t0,
-      spokenReply: String(turn?.spokenReply || (isEn ? 'Done.' : '已收到。')).trim(),
+      spokenReply: String(
+        turn?.spokenReply || (turnOk ? (isEn ? 'Done.' : '已收到。') : fallbackErrReply),
+      ).trim(),
     }
   },
 }

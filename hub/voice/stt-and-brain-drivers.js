@@ -466,18 +466,30 @@ export const sttAndBrainDriverMethods = {
         generationConfig: {
           temperature: 0.2,
           maxOutputTokens: Number(stageCfg?.maxTokens) || 320,
-          responseMimeType: 'application/json',
+          ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
           ...(thinkingConfig ? { thinkingConfig } : {}),
         },
       }
-      const resp = await fetchWithTimeout(this.fetch, url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cred.apiKey,
-        },
-        body: JSON.stringify(payload),
-      })
+      let resp
+      try {
+        resp = await fetchWithTimeout(this.fetch, url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cred.apiKey,
+          },
+          body: JSON.stringify(payload),
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          provider,
+          model,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(formatFetchError(err), provider),
+        }
+      }
       const latencyMs = this.now() - t0
       const data = await resp.json().catch(() => ({}))
       if (!resp.ok) {

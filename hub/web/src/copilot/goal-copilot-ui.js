@@ -7,6 +7,8 @@
  * 3. 完全向后兼容 v1 单插件接口；所有展示内容与按钮 100% 由外部插件服务数据驱动。
  */
 
+import { getLangPref, translateZhStringToEn } from '../utils/i18n.js'
+
 function matchesWorkspaceRuleClient(rule = '', { cwd = '', project = '' } = {}) {
   const cleanRule = String(rule || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   if (!cleanRule) return true
@@ -1039,11 +1041,15 @@ export function createGoalCopilotUi(deps) {
       void savePluginEntry({ id: target.id, enabled: !target.enabled })
     }
     window.copilotDeletePluginConfirm = pluginId => {
-      if (typeof confirm === 'function' && !confirm(`确定删除外部插件「${pluginId}」吗？`)) return
+      const msg = `确定删除外部插件「${pluginId}」吗？`
+      const text = getLangPref() === 'en' ? translateZhStringToEn(msg) : msg
+      if (typeof confirm === 'function' && !confirm(text)) return
       void deletePluginEntry(pluginId)
     }
     window.copilotRotatePluginToken = pluginId => {
-      if (typeof confirm === 'function' && !confirm(`重新生成后，插件「${pluginId}」的旧反向密钥将立即失效，确定继续？`)) return
+      const msg = `重新生成后，插件「${pluginId}」的旧反向密钥将立即失效，确定继续？`
+      const text = getLangPref() === 'en' ? translateZhStringToEn(msg) : msg
+      if (typeof confirm === 'function' && !confirm(text)) return
       void rotatePluginInboundToken(pluginId)
     }
     window.copilotCopyGeneratedToken = () => {

@@ -196,8 +196,13 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
           return r.json().catch(() => ({ ok: false }));
         },
         onFirstLatency: onFirstTtsMs,
-        onCloudTtsError: () => {
-          toast('⚠️ 豆包语音偶发波动，已跳过该段（未混入机器音）');
+        onCloudTtsError: (errMsg: string) => {
+          const isAuthOrConfig = /401|403|404|unauthorized|forbidden|invalid|api.?key|未找到|余额|quota|开通|permission/i.test(String(errMsg || ''));
+          if (isAuthOrConfig) {
+            toast(`⚠️ 云端语音合成失败：${String(errMsg).slice(0, 64)}`);
+          } else {
+            toast('⚠️ 云端语音合成暂不可用，已跳过该段（未混入机器音）');
+          }
         },
         onStateChange: playing => {
           if (!playing && walkPhaseRef.current === 'speaking') {
@@ -286,9 +291,18 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
         playEarcon('alert');
         setWalkPhase('idle');
         if (duckMusic) setWalkAudioSessionMode('ambient');
-        const errMsg = data?.error || (activeLang === 'en' ? 'Voice brain request failed. Check API key and network.' : '语音大脑调用失败，请检查密钥与网络');
+        const errMsg = data?.spokenReply || data?.error || (activeLang === 'en' ? 'Voice brain request failed. Check API key and network.' : '语音大脑调用失败，请检查密钥与网络');
         setLastReplyText(errMsg);
         setLastActionBadge('❌ 调用失败');
+        if (walkOpenRef.current && configRef.current?.prefs?.autoPlayWalkReplies) {
+          void playerRef.current?.speakChunksProgressive([String(errMsg)], {
+            useCloudTts: false,
+            allowNativeFallback: true,
+            speechRate: configRef.current?.prefs?.speechRate || 1.0,
+            duckMusicMode: duckMusic,
+            fetchTts: async () => ({ ok: false }),
+          });
+        }
         return;
       }
 

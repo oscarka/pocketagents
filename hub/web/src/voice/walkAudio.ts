@@ -1601,6 +1601,11 @@ export class WalkSpeechPlayer {
     }
     onStateChange?.(true);
 
+    const isNonRetryableTtsError = (err: unknown): boolean =>
+      /401|403|404|unauthorized|forbidden|invalid.{0,20}key|api.?key|未找到|余额|quota|insufficient|开通|permission/i.test(
+        String(err || ''),
+      );
+
     const fetchChunkWithRetry = async (text: string) => {
       const delays = [0, 450, 1000];
       let lastRes: any = { ok: false, error: 'TTS failed' };
@@ -1620,11 +1625,17 @@ export class WalkSpeechPlayer {
             return r;
           }
           lastRes = r || { ok: false };
+          if (isNonRetryableTtsError(lastRes?.error)) {
+            return lastRes;
+          }
         } catch (err: any) {
           if (ctrl.signal.aborted || err?.name === 'AbortError') {
             return { ok: false, aborted: true };
           }
           lastRes = { ok: false, error: String(err?.message || 'network error') };
+          if (isNonRetryableTtsError(lastRes.error)) {
+            return lastRes;
+          }
         }
       }
       return lastRes;
@@ -1640,51 +1651,67 @@ export class WalkSpeechPlayer {
       }
 
       let anyCloudPlayed = false;
+      let lockedNativeFallback = false;
       let reportedCloudErr = false;
 
       // Pipeline prefetch: while chunk i plays, start synthesizing chunk i+1!
       let nextPromise: Promise<any> | null = fetchChunkWithRetry(list[0]);
       for (let i = 0; i < list.length; i += 1) {
         if (this.runId !== myRun) break;
+        const chunkOptsBase = {
+          duckMusic: duckMusicMode,
+          keepSessionAfter: keepAudioSessionAfter || i + 1 < list.length,
+        };
+        if (lockedNativeFallback) {
+          await this.speakNativeBrowser(list[i], this.currentPlaybackRate, chunkOptsBase);
+          continue;
+        }
         const res = await nextPromise;
         if (this.runId !== myRun || res?.aborted) break;
-
-        if (i + 1 < list.length) {
-          nextPromise = fetchChunkWithRetry(list[i + 1]);
-        } else {
-          nextPromise = null;
-        }
 
         if (i === 0 && typeof res?.latencyMs === 'number') {
           onFirstLatency?.(res.latencyMs);
         }
 
         if (res?.skippedEmpty) {
+          nextPromise = i + 1 < list.length ? fetchChunkWithRetry(list[i + 1]) : null;
           continue;
         }
 
         const chunkOpts = {
-          duckMusic: duckMusicMode,
-          keepSessionAfter: keepAudioSessionAfter || i + 1 < list.length,
+          ...chunkOptsBase,
           appliedSpeed: Number(res?.appliedSpeed) > 0 ? Number(res.appliedSpeed) : 1.0,
           preferHtmlAudio: Boolean(preferHtmlAudio),
         };
 
         if (res?.ok && res.audioBase64) {
+          nextPromise = i + 1 < list.length ? fetchChunkWithRetry(list[i + 1]) : null;
           const played = await this.playAudioBase64(res.audioBase64, res.mimeType || 'audio/mpeg', chunkOpts);
           if (played) {
             anyCloudPlayed = true;
           } else if (this.runId === myRun && !anyCloudPlayed && allowNativeFallback) {
+            lockedNativeFallback = true;
+            nextPromise = null;
             await this.speakNativeBrowser(list[i], this.currentPlaybackRate, chunkOpts);
           }
         } else if (this.runId === myRun) {
-          // NEVER mix Apple machine voice mid-sentence into a Doubao / cloud TTS stream!
-          // Only fall back to native voice if chunk 0 failed completely AND caller explicitly enabled fallback.
+          // NEVER mix Apple machine voice mid-sentence into a cloud TTS stream!
+          // Only fall back to native voice if chunk 0 failed completely AND caller explicitly enabled fallback;
+          // once locked to native, keep remaining chunks native so voices never interleave.
           if (!anyCloudPlayed && allowNativeFallback) {
+            lockedNativeFallback = true;
+            nextPromise = null;
             await this.speakNativeBrowser(list[i], this.currentPlaybackRate, chunkOpts);
-          } else if (!reportedCloudErr) {
-            reportedCloudErr = true;
-            onCloudTtsError?.(String(res?.error || '云端语音合成暂时失败，已跳过该段'));
+          } else {
+            if (!reportedCloudErr) {
+              reportedCloudErr = true;
+              onCloudTtsError?.(String(res?.error || '云端语音合成暂时失败，已跳过该段'));
+            }
+            if (isNonRetryableTtsError(res?.error)) {
+              nextPromise = null;
+              break;
+            }
+            nextPromise = i + 1 < list.length ? fetchChunkWithRetry(list[i + 1]) : null;
           }
         }
       }

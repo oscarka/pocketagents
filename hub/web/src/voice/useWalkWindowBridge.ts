@@ -663,8 +663,13 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
           });
           return r.json().catch(() => ({ ok: false }));
         },
-        onCloudTtsError: () => {
-          toast('⚠️ 云端语音合成偶发波动，已自动跳过该句（未混入机器音）');
+        onCloudTtsError: (errMsg: string) => {
+          const isAuthOrConfig = /401|403|404|unauthorized|forbidden|invalid|api.?key|未找到|余额|quota|开通|permission/i.test(String(errMsg || ''));
+          if (isAuthOrConfig) {
+            toast(`⚠️ 云端语音合成失败：${String(errMsg).slice(0, 64)}`);
+          } else {
+            toast('⚠️ 云端语音合成偶发波动，已自动跳过该句（未混入机器音）');
+          }
         },
         onStateChange: playing => {
           if (!playing) onDone?.();

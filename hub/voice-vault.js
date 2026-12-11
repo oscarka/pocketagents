@@ -987,16 +987,43 @@ export class VoiceVault {
       const replacement = this.state.credentials.find(c => c.provider === removed.provider && c.enabled !== false)
       if (replacement) replacement.active = true
     }
-    // Clear dangling credId references in custom profiles so they fall back cleanly to active pool key
+    // Clear dangling credId references in custom profiles; if no enabled fallback key exists
+    // for that provider, degrade the orphaned stage cleanly back to `'native'` so it never dead-ends.
+    const hasProviderKey = prov =>
+      Boolean(prov && prov !== 'native' && this.state.credentials.some(c => c.provider === prov && c.enabled !== false))
     for (const prof of this.state.profiles) {
       if (prof.builtin) continue
-      if (prof.stt?.credId === cleanId) prof.stt.credId = ''
-      if (prof.brain?.credId === cleanId) prof.brain.credId = ''
-      if (prof.tts?.credId === cleanId) prof.tts.credId = ''
-      if (Array.isArray(prof.stt?.fallbackChain)) {
-        for (const step of prof.stt.fallbackChain) {
-          if (step.credId === cleanId) step.credId = ''
+      if (prof.stt && prof.stt.provider !== 'native') {
+        if (prof.stt.credId === cleanId) prof.stt.credId = ''
+        if (!hasProviderKey(prof.stt.provider)) {
+          prof.stt.provider = 'native'
+          prof.stt.credId = ''
+          prof.stt.model = 'browser-web-speech'
         }
+      }
+      if (prof.brain && prof.brain.provider !== 'native') {
+        if (prof.brain.credId === cleanId) prof.brain.credId = ''
+        if (!hasProviderKey(prof.brain.provider)) {
+          prof.brain.provider = 'native'
+          prof.brain.credId = ''
+          prof.brain.model = 'rule-router'
+        }
+      }
+      if (prof.tts && prof.tts.provider !== 'native') {
+        if (prof.tts.credId === cleanId) prof.tts.credId = ''
+        if (!hasProviderKey(prof.tts.provider)) {
+          prof.tts.provider = 'native'
+          prof.tts.credId = ''
+          prof.tts.model = 'browser-speech-synthesis'
+          prof.tts.voice = 'system-default'
+        }
+      }
+      if (Array.isArray(prof.stt?.fallbackChain)) {
+        prof.stt.fallbackChain = prof.stt.fallbackChain.filter(step => {
+          if (!step) return false
+          if (step.credId === cleanId) step.credId = ''
+          return step.provider === 'native' || hasProviderKey(step.provider)
+        })
       }
     }
     if (

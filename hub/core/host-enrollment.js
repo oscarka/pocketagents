@@ -455,7 +455,7 @@ export const hostEnrollmentMethods = {
 
   getTurnCredentials({
     turnUrls = process.env.TURN_URLS ? process.env.TURN_URLS.split(',').map(s => s.trim()).filter(Boolean) : [],
-    turnSecret = process.env.TURN_SECRET || 'dsh-selfhosted-turn-secret',
+    turnSecret = process.env.TURN_SECRET || this._ephemeralTurnSecret || (this._ephemeralTurnSecret = randomBytes(24).toString('hex')),
     ttlSeconds = 3600,
   } = {}) {
     const safeTtl = Math.max(60, Math.min(3600, Number(ttlSeconds) || 3600))

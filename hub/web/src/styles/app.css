@@ -155,7 +155,7 @@
       color: #0f172a;
     }
 
-    @media (max-width: 768px) {
+    @media (max-width: 768px), (hover: none), (pointer: coarse) {
       .preview-toolbar {
         display: none;
       }
@@ -164,6 +164,15 @@
       body {
         background: var(--surface);
       }
+    }
+
+    body.native-ios-shell .preview-toolbar {
+      display: none !important;
+    }
+
+    body.native-ios-shell,
+    html:has(body.native-ios-shell) {
+      background: var(--surface);
     }
 
     /* ==================== 整体容器：支持「iPhone 单栏」与「桌面双栏」无缝切换 ==================== */
@@ -178,11 +187,11 @@
       margin: 0 auto;
     }
 
-    @media (min-width: 769px) {
-      body.PhoneFrameMode .app-shell {
+    @media (min-width: 769px) and (hover: hover) and (pointer: fine) {
+      body.PhoneFrameMode:not(.native-ios-shell) .app-shell {
         max-width: 402px;
-        height: 856px;
-        margin: calc((100dvh - 856px) / 2) auto;
+        height: min(856px, calc(100dvh - 24px));
+        margin: max(12px, calc((100dvh - min(856px, calc(100dvh - 24px))) / 2)) auto;
         border-radius: 46px;
         border: 11px solid #0f172a;
         box-shadow: 0 30px 80px -15px rgba(15, 23, 42, 0.45);

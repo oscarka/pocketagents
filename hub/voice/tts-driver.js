@@ -243,11 +243,24 @@ async function synthesizeCloudTts({
           },
         },
       }
-      const resp = await fetchWithTimeout(this.fetch, url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(reqBody),
-      })
+      let resp
+      try {
+        resp = await fetchWithTimeout(this.fetch, url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(reqBody),
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          provider,
+          model: resourceId,
+          voice: speaker,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(formatFetchError(err), provider),
+        }
+      }
       const latencyMs = this.now() - t0
       const contentType = String(resp.headers?.get?.('content-type') || '').toLowerCase()
       if (!resp.ok) {
@@ -358,14 +371,27 @@ async function synthesizeCloudTts({
           },
         },
       }
-      const resp = await fetchWithTimeout(this.fetch, url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cred.apiKey,
-        },
-        body: JSON.stringify(payload),
-      })
+      let resp
+      try {
+        resp = await fetchWithTimeout(this.fetch, url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cred.apiKey,
+          },
+          body: JSON.stringify(payload),
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: voiceName,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(formatFetchError(err), provider),
+        }
+      }
       const latencyMs = this.now() - t0
       const data = await resp.json().catch(() => ({}))
       if (!resp.ok) {
@@ -430,20 +456,33 @@ async function synthesizeCloudTts({
       // Cap upstream OpenAI-compatible speed at 2.0 so third-party proxies never 400 on 3x;
       // client applies residual pitch-preserved multiplier via appliedSpeed.
       const serverSpeedOpenAi = Math.max(0.5, Math.min(2.0, Math.round(effectiveSpeed * 100) / 100))
-      const resp = await fetchWithTimeout(this.fetch, url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cred.apiKey}`,
-        },
-        body: JSON.stringify({
+      let resp
+      try {
+        resp = await fetchWithTimeout(this.fetch, url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cred.apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            input: cleanText,
+            voice: chosenVoice,
+            response_format: wantPcm16 ? 'pcm' : 'mp3',
+            speed: serverSpeedOpenAi,
+          }),
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          provider,
           model,
-          input: cleanText,
           voice: chosenVoice,
-          response_format: wantPcm16 ? 'pcm' : 'mp3',
-          speed: serverSpeedOpenAi,
-        }),
-      })
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(formatFetchError(err), provider),
+        }
+      }
       const latencyMs = this.now() - t0
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}))

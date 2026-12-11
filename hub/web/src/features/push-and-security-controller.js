@@ -104,8 +104,8 @@ export function createPushAndSecurityController(deps = {}) {
           deviceToken: token,
           deviceName: st?.deviceName || 'iPhone 原生 App (PocketAgents)',
           apnsEnv: st?.apnsEnv || 'sandbox',
-          bundleId: st?.bundleId || 'vip.agentrun.pocketagents.shell',
-          appVersion: st?.appVersion || '1.1.0',
+          bundleId: st?.bundleId || '',
+          appVersion: st?.appVersion || '1.0.0',
         }),
       });
       return await res.json().catch(() => null);
@@ -298,8 +298,8 @@ export function createPushAndSecurityController(deps = {}) {
             deviceToken: regRes.deviceToken,
             deviceName: regRes.deviceName || 'iPhone 原生 App (PocketAgents)',
             apnsEnv: regRes.apnsEnv || 'sandbox',
-            bundleId: regRes.bundleId || 'vip.agentrun.pocketagents.shell',
-            appVersion: regRes.appVersion || '1.1.0',
+            bundleId: regRes.bundleId || '',
+            appVersion: regRes.appVersion || '1.0.0',
           }),
         });
         const data = await res.json().catch(() => ({}));

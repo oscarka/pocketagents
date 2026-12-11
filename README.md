@@ -236,10 +236,11 @@ The background daemon automatically discovers local sessions across all 6 suppor
 
 As PocketAgents adds more AI-assisted workflows, model credentials and feature settings are cleanly decoupled under **Settings → AI &amp; Features**:
 
-- **Global AI Model Pool (`AI Models & Providers`)**: Add your BYOK API keys once (Google Gemini, Volcengine Doubao Seed-ASR 2.0 / Seed-TTS 3.0, DeepSeek, Ark, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible endpoint — encrypted at rest with AES-256-GCM) with 1-tap inline connectivity probes and clear usage badges showing which features use each provider.
-- **Independent Chat Voice (`Chat Voice`)**: Configure chat hold-to-talk dictation (STT) and reply read-aloud (`🔊 Listen` TTS) independently from Walk Mode — for example, pairing **Volcengine Seed-ASR** for dictation and **Volcengine Seed-TTS 3.0** for playback, or keeping either on free device-native speech.
-- **`🎧 Walk Mode (Beta)`**: Hands-free listening, proactive spoken task briefings (`Detailed` / `Full Readout` / `Concise`), and voice command approvals with an adaptive Light/Dark/System UI, an Apple Music-style collapsible **Floating Mini Bar** (so you can keep browsing chats &amp; code while Walk Mode runs), and a 1ms 3-digit voice PIN guard (`L2`) on destructive shell commands.
-- **`🎯 Goal Copilot (Beta)`**: Optional plug-and-play external reviewer &amp; goal supervisor bridge for unattended long-running coding sessions (zero footprint when disabled).
+- **Global AI Model Pool (`AI Models & Providers`)**: Add your BYOK API keys once (Google Gemini, Volcengine Doubao Seed-ASR 2.0 / Seed-TTS 3.0, Alibaba DashScope Qwen Omni Realtime, Deepgram Nova-3, DeepSeek, Ark, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible endpoint — encrypted at rest with AES-256-GCM) with 1-tap inline connectivity probes and clear usage badges showing which features use each provider.
+- **Adaptive Bottom Navigation**: Users who haven't added cloud AI voice keys see the classic **`📂 Files`** button in the center of the bottom bar; once an enabled cloud AI voice key is configured, it automatically upgrades into the elevated C-position **AI Command Orb** (while the TopBar `🎧` shortcut and **Settings → AI Models** remain reachable anytime).
+- **Independent Chat Voice (`Chat Voice`)**: Configure chat hold-to-talk dictation (STT) and reply read-aloud (`🔊 Listen` TTS with live `1x–3x` speed switching) independently from Walk Mode — or keep either on free device-native speech.
+- **`🎧 Walk Mode (Beta)`**: Hands-free real-time streaming voice hub (pipeline or 1-key Realtime), zero-traffic local voice-wake standby, proactive spoken task briefings (`Detailed` / `Full Readout` / `Concise`), an Apple Music-style collapsible **Floating Mini Bar**, and a 1ms 3-digit voice PIN guard (`L2`) on destructive shell commands.
+- **`🎯 External Plugins (Protocol v1.1)`**: Optional plug-and-play external companion services rendered below AI replies, with per-workspace allowlists and strictly scoped inbound prompt dispatch (approvals, file access, and settings are blocked).
 
 > [!IMPORTANT]
 > **Walk Mode `(Beta)` — Web vs. Full Native iOS Companion App**
@@ -264,6 +265,23 @@ As PocketAgents adds more AI-assisted workflows, model credentials and feature s
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-11 · v1.0.0</code> — Voice AI Hub, Adaptive Center Tab, PDF / Mermaid / HTML Previews, Reading Bookmarks, DSH Desktop Bridge &amp; Release Security Hardening</strong></summary>
+
+- **Real-Time Voice AI Hub &amp; Adaptive Navigation (`v1.0.0`)**:
+  - Shipped full-duplex WebSocket streaming voice (`/api/voice/stream`) supporting **Volcengine Doubao Stream ASR 2.0 / TTS 3.0**, **Alibaba DashScope Qwen Omni Realtime**, **Deepgram Nova-3**, **OpenAI Realtime**, and **Google Gemini**, with zero-traffic local voice-wake standby, barge-in echo cancellation, 0ms deterministic fast-path commands, and multi-turn new-task draft confirmation.
+  - Added **adaptive bottom-bar navigation**: fresh installs without cloud AI keys keep the classic **`📂 Files`** center tab; once a valid cloud AI voice key is active, the center tab upgrades automatically into the **AI Command Orb**.
+  - Expanded in-chat `🔊 Listen` &amp; Walk Mode playback speed to **`1x / 1.25x / 1.5x / 2x / 3x`** with zero-restart live rate switching and pitch-preserved residual scaling; hardened every cloud AI failure path with clean native/rule-router fallbacks.
+- **Rich Mobile Media, Document Previews &amp; Reading Flow**:
+  - Added built-in **PDF canvas viewer** (`pdfjs-dist` with pinch-zoom &amp; page navigation), inline **Mermaid diagram rendering** with fullscreen lightbox, mobile auto-fit &amp; paged slide navigation for **sandboxed HTML previews**, and smart **HLS / 206 Range** video quality switching (`Auto / 480p / 720p / Original`).
+  - Added **Reading Bookmarks (`📖 To Read`)**, automatic scroll-position resume, an **Approval-Jump Return Banner** (`↩ Return Now`), and gesture-locked scroll anchoring so scrolling upward never snaps back to the bottom.
+- **Deep Harness Integrations (DSH Desktop, Antigravity IDE 2.8+ &amp; External Plugins v1.1)**:
+  - Added **DSH Desktop bidirectional approval bridge** (`scripts/register-dsh-desktop-bridge.mjs`), Antigravity **step revert**, no-workspace (`无项目`) stability lock, `hub_<PORT>.json` discovery, and **External Plugin Protocol v1.1** (multi-plugin workspace allowlists + scoped inbound prompt dispatch).
+- **1.0.0 Security &amp; Reliability Hardening**:
+  - Enforced **directory-scoped `mt2` HTML sandbox tickets** (removing global `mt1` access &amp; wildcard CORS from sandboxed iframes), **stale approval code rejection (`409 STALE_APPROVAL`)** with cross-session binding checks, **`scope: 'device'` token isolation** (`403 DEVICE_SCOPE_FORBIDDEN` on admin routes), unconditional enrollment host-takeover protection (`409`), read-only vault lock on decrypt failure, and full English/Chinese UI parity.
+
+</details>
+
+<details>
 <summary><strong><code>2026-11-25 – 2026-11-26 · v0.9.15–v0.9.41</code> — Decoupled AI Model Pool &amp; Chat Voice, Walk Mode (Beta) Floating Mini Bar, Antigravity 2.0 <code>agy</code> ACP Bridge &amp; Volcengine 3.0</strong></summary>
 
 - **Decoupled AI Model Pool, Independent Chat Voice &amp; `(Beta)` Feature Labels (`v0.9.41`)**:

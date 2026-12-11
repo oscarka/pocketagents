@@ -31,8 +31,10 @@ export function resolveRelativeAssetPath(baseFilePath, assetRef) {
   return (isAbs ? '/' : '') + baseParts.join('/');
 }
 
-function buildMobileFitAndSlideAdapterScript(initialFitMode = 'fit') {
+function buildMobileFitAndSlideAdapterScript(initialFitMode = 'fit', lang = 'zh') {
   const safeInitMode = initialFitMode === 'actual' ? 'actual' : 'fit';
+  const prevLabel = lang === 'en' ? '‹ Prev' : '‹ 上一页';
+  const nextLabel = lang === 'en' ? 'Next ›' : '下一页 ›';
   return `<script data-dsh-mobile-adapter="1">(function(){
 var fitMode='${safeInitMode}';
 var styleEl=null;
@@ -136,7 +138,7 @@ function ensureSlideNav(){
     navEl=document.createElement('div');
     navEl.id='__dshSlideNav';
     navEl.setAttribute('style','position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:2147483647;display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,0.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.18);box-shadow:0 8px 24px rgba(0,0,0,0.42);color:#f8fafc;font:600 12.5px/1 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;user-select:none;-webkit-user-select:none;');
-    navEl.innerHTML='<button type="button" data-dsh-slide-prev="1" style="border:none;background:rgba(255,255,255,0.14);color:#fff;border-radius:999px;padding:7px 12px;font:600 12px/1 -apple-system,sans-serif;white-space:nowrap;flex-shrink:0;cursor:pointer;">‹ 上一页</button><span data-dsh-slide-pos="1" style="min-width:44px;text-align:center;font-variant-numeric:tabular-nums;color:#e2e8f0;white-space:nowrap;flex-shrink:0;">1 / '+slideEls.length+'</span><button type="button" data-dsh-slide-next="1" style="border:none;background:rgba(255,255,255,0.14);color:#fff;border-radius:999px;padding:7px 12px;font:600 12px/1 -apple-system,sans-serif;white-space:nowrap;flex-shrink:0;cursor:pointer;">下一页 ›</button>';
+    navEl.innerHTML='<button type="button" data-dsh-slide-prev="1" style="border:none;background:rgba(255,255,255,0.14);color:#fff;border-radius:999px;padding:7px 12px;font:600 12px/1 -apple-system,sans-serif;white-space:nowrap;flex-shrink:0;cursor:pointer;">${prevLabel}</button><span data-dsh-slide-pos="1" style="min-width:44px;text-align:center;font-variant-numeric:tabular-nums;color:#e2e8f0;white-space:nowrap;flex-shrink:0;">1 / '+slideEls.length+'</span><button type="button" data-dsh-slide-next="1" style="border:none;background:rgba(255,255,255,0.14);color:#fff;border-radius:999px;padding:7px 12px;font:600 12px/1 -apple-system,sans-serif;white-space:nowrap;flex-shrink:0;cursor:pointer;">${nextLabel}</button>';
     var prevBtn=navEl.querySelector('[data-dsh-slide-prev]');
     var nextBtn=navEl.querySelector('[data-dsh-slide-next]');
     if(prevBtn)prevBtn.addEventListener('click',function(e){e.stopPropagation();dispatchSlideKey(-1);});
@@ -315,7 +317,7 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
   // Inject zero-dependency mobile auto-fit scaling + touch slide navigation adapter
   // (runs after asset rewriting so adapter code is untouched and keeps full sandbox/CSP isolation).
   if (opts.disableMobileAdapter !== true) {
-    const adapterScript = buildMobileFitAndSlideAdapterScript(opts.fitMode || 'fit');
+    const adapterScript = buildMobileFitAndSlideAdapterScript(opts.fitMode || 'fit', opts.lang || 'zh');
     if (/<\/body>/i.test(html)) {
       html = html.replace(/<\/body>/i, `${adapterScript}</body>`);
     } else if (/<\/html>/i.test(html)) {
