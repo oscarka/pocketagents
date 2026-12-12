@@ -54,8 +54,11 @@ test('formatApprovalBriefingSpeech adapts spoken reply cues cleanly across live,
   assert.doesNotMatch(liveZh, /Siri/)
 
   const siriAnnounceZh = formatApprovalBriefingSpeech(normalApproval, { totalCount: 1, humanSummary: '运行测试脚本', lang: 'zh', replyMode: 'siri_announce' })
-  assert.match(siriAnnounceZh, /播完直接说同意或拒绝/)
-  assert.doesNotMatch(siriAnnounceZh, /喊 Siri/)
+  assert.equal(siriAnnounceZh, 'cc的MacBook Air：运行测试脚本')
+  assert.doesNotMatch(siriAnnounceZh, /播完直接说|选项1允许|1号待审批|喊 Siri/)
+
+  const siriAnnounceMultiZh = formatApprovalBriefingSpeech(normalApproval, { totalCount: 2, humanSummary: '运行测试脚本', lang: 'zh', replyMode: 'siri_announce' })
+  assert.equal(siriAnnounceMultiZh, '1号 · cc的MacBook Air：运行测试脚本')
 
   const siriWakeZh = formatApprovalBriefingSpeech(normalApproval, { totalCount: 1, humanSummary: '运行测试脚本', lang: 'zh', replyMode: 'siri_wake' })
   assert.match(siriWakeZh, /当前后台未开麦/)
@@ -65,11 +68,15 @@ test('formatApprovalBriefingSpeech adapts spoken reply cues cleanly across live,
   assert.match(siriWakeEn, /Hey Siri approve in PocketAgents/)
 
   const siriAnnounceEn = formatApprovalBriefingSpeech(normalApproval, { totalCount: 1, humanSummary: 'run test script', lang: 'en', replyMode: 'siri_announce' })
-  assert.match(siriAnnounceEn, /After this, reply approve or reject/)
+  assert.equal(siriAnnounceEn, 'cc的MacBook Air: run test script')
+  assert.doesNotMatch(siriAnnounceEn, /After this, reply|Approval #1/)
 
   const l2Approval = { ...normalApproval, riskLevel: 'L2', title: 'Delete database' }
   const l2WakeZh = formatApprovalBriefingSpeech(l2Approval, { totalCount: 1, humanSummary: '删除数据库', lang: 'zh', replyMode: 'siri_wake' })
   assert.match(l2WakeZh, /高危操作请点通知确认/)
+  const l2AnnounceZh = formatApprovalBriefingSpeech(l2Approval, { totalCount: 1, humanSummary: '删除数据库', lang: 'zh', replyMode: 'siri_announce' })
+  assert.match(l2AnnounceZh, /⚠️ 高危（cc的MacBook Air）：删除数据库（需确认码）/)
+  assert.doesNotMatch(l2AnnounceZh, /播完直接说/)
 
   const questionItem = {
     slot: 1,
@@ -79,10 +86,9 @@ test('formatApprovalBriefingSpeech adapts spoken reply cues cleanly across live,
     kind: 'question',
     questions: [{ question: '要走哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
   }
-  assert.match(
-    formatApprovalBriefingSpeech(questionItem, { totalCount: 1, lang: 'zh', replyMode: 'siri_announce' }),
-    /播完直接说选第几个/,
-  )
+  const qAnnounceZh = formatApprovalBriefingSpeech(questionItem, { totalCount: 1, lang: 'zh', replyMode: 'siri_announce' })
+  assert.match(qAnnounceZh, /cc的MacBook Air：要走哪个方案？/)
+  assert.doesNotMatch(qAnnounceZh, /播完直接说选第几个/)
   assert.match(
     formatApprovalBriefingSpeech(questionItem, { totalCount: 1, lang: 'zh', replyMode: 'siri_wake' }),
     /喊 Siri 回复审批/,
@@ -138,7 +144,7 @@ test('VoiceCopilot.buildProactiveBriefing forwards replyMode, mirrors siri-bg fo
   const vault = new VoiceVault({ filePath: '' })
   const copilot = new VoiceCopilotEngine({ hub, vault, now: () => 1_800_000_000_000 })
 
-  // 1. Briefing with siri_announce returns hands-free cue & mirrors focus to siri-bg
+  // 1. Briefing with siri_announce returns concise eye-and-ear-friendly summary (zero voice boilerplate) & mirrors focus to siri-bg
   const briefAnnounce = await copilot.buildProactiveBriefing({
     kind: 'approval',
     hostId: 'mac-air',
@@ -149,7 +155,8 @@ test('VoiceCopilot.buildProactiveBriefing forwards replyMode, mirrors siri-bg fo
   })
   assert.equal(briefAnnounce.ok, true)
   assert.equal(briefAnnounce.replyMode, 'siri_announce')
-  assert.match(briefAnnounce.spokenReply, /播完直接说同意或拒绝/)
+  assert.match(briefAnnounce.spokenReply, /^cc的MacBook Air：/)
+  assert.doesNotMatch(briefAnnounce.spokenReply, /播完直接说|选项1允许|1号待审批/)
 
   // 2. Briefing with siri_wake explicitly reminds user to say Siri
   const briefWake = await copilot.buildProactiveBriefing({
@@ -274,9 +281,13 @@ test('iOS native shell & extension contracts wire dual-route Siri handoff, AppIn
   assert.match(intentsSwift, /authenticationPolicy: IntentAuthenticationPolicy = \.alwaysAllowed/)
   assert.match(intentsSwift, /openAppWhenRun: Bool = false/)
 
+  assert.match(nseSwift, /detectSiriAnnounceRoute/)
+  assert.match(nseSwift, /settings\.announcementSetting == \.enabled/)
+  assert.match(nseSwift, /shouldEnrichForSiri/)
   assert.match(nseSwift, /INSendMessageIntent/)
   assert.match(nseSwift, /"replyMode": "siri_announce"/)
   assert.match(nseSwift, /mutable\.updating\(from: intent\)/)
+  assert.doesNotMatch(nseSwift, /播完直接说同意或拒绝/)
 
   assert.match(replySwift, /INSendMessageIntentHandling/)
   assert.match(replySwift, /INSearchForMessagesIntentHandling/)
