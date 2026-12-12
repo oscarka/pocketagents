@@ -33,6 +33,7 @@ export function createChatReadingAndNavController(deps = {}) {
     artifactsExpandedSessionIds = new Set(),
     filesExpandedSessionIds = new Set(),
     isHydratingSession = () => false,
+    maybeRefreshStateOnChatOpen = () => { },
     findSessionGlobal = () => null,
     getNormalizedSessions = () => [],
     syncSessionReadToServer = () => { },
@@ -91,6 +92,14 @@ export function createChatReadingAndNavController(deps = {}) {
 
   function clearAnchorLatestReply() {
     anchorLatestReplySessionId = '';
+  }
+
+  function reanchorLatestTurn(sessionId = getActiveSessionId()) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return;
+    pendingRestoreScrollBySession.delete(sid);
+    anchorLatestReplySessionId = sid;
+    chatPinnedToBottom = false;
   }
 
   function persistReadingBookmarks() {
@@ -527,6 +536,9 @@ export function createChatReadingAndNavController(deps = {}) {
     invalidateChatKey();
     renderActiveChatStage(found);
     scheduleChatPaintAndScrollSync(found.session.id);
+    if (!opts.fromPushSync) {
+      try { maybeRefreshStateOnChatOpen(found.session); } catch { }
+    }
     if (
       (
         found.session._wireTruncated ||
@@ -825,6 +837,7 @@ export function createChatReadingAndNavController(deps = {}) {
     isChatUserScrolling,
     isAnchorLatestReplyPending,
     clearAnchorLatestReply,
+    reanchorLatestTurn,
     anchorChatToLatestReplyImmediate,
     setProgrammaticChatScrollUntil: v => { programmaticChatScrollUntil = Number(v) || 0; },
     setLastChatScrollTop: v => {

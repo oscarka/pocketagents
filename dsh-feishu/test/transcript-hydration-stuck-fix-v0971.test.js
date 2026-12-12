@@ -64,11 +64,11 @@ test('v0.9.71 Hub heals liveTask & overlays fullTranscriptCache onto /api/state 
     bridgeState: { tasks: [...fillerTasks, coldTruncatedTask], approvals: [], workspaces: ['/repo'] },
   })
 
-  // Before hydration, cold session in SSE /api/state is compact & marked wireTruncated=true
+  // Before hydration, cold session in SSE /api/state is compact (600-char cold preview cap) & marked wireTruncated=true
   const beforeState = hub.getFullState()
   const beforeTask = beforeState.hosts[0].bridgeState.tasks.find(t => t.id === coldTruncatedTask.id)
   assert.equal(beforeTask.wireTruncated, true)
-  assert.equal(beforeTask.transcript.at(-1).text.length, 2000)
+  assert.equal(beforeTask.transcript.at(-1).text.length, 600)
 
   // Simulate Mac returning load_full_transcript with all 16 full messages
   const full16 = []

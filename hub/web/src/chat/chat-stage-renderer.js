@@ -256,7 +256,7 @@ export function createChatStageRenderer(deps = {}) {
     await copyAssistantReply(keys[0], btnEl);
   }
 
-  async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
+  async function fetchJsonWithTimeout(url, timeoutMs = 15000) {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
     try {
@@ -299,11 +299,11 @@ export function createChatStageRenderer(deps = {}) {
       let data = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          data = await fetchJsonWithTimeout(url, 6000);
+          data = await fetchJsonWithTimeout(url, 18000);
           if (data?.ok) break;
         } catch {
           if (attempt === 0) {
-            await new Promise(r => setTimeout(r, 300));
+            await new Promise(r => setTimeout(r, 400));
           }
         }
       }
@@ -364,12 +364,13 @@ export function createChatStageRenderer(deps = {}) {
               agentId: sessionId,
               maxMessages: 14,
             }),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('dispatch_timeout')), 8000)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('dispatch_timeout')), 15000)),
           ]);
           const cmdId = cmdRes?.command?.id;
           if (cmdId) {
-            for (let i = 0; i < 24; i += 1) {
-              await new Promise(r => setTimeout(r, 500));
+            const pollDeadline = now() + 30000;
+            for (let i = 0; i < 24 && now() < pollDeadline; i += 1) {
+              await new Promise(r => setTimeout(r, i < 4 ? 600 : 1000));
               // Short-circuit immediately if Cloud Hub SSE already delivered a strictly richer, complete transcript
               const liveSess = findSessionGlobal(sessionId)?.session;
               if (liveSess && Array.isArray(liveSess.transcript) && liveSess.transcript.length > 0) {
@@ -398,7 +399,7 @@ export function createChatStageRenderer(deps = {}) {
                 }
               }
               try {
-                const pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}`, 4000);
+                const pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}?compact=1`, 15000);
                 if (pollData?.ready) {
                   if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) {
                     hydratedWireTranscriptBySession.set(sessionId, {
@@ -413,7 +414,7 @@ export function createChatStageRenderer(deps = {}) {
                   break;
                 }
               } catch {
-                // ignore transient single poll hiccup and continue within 12s window
+                // ignore transient single poll hiccup and continue within 30s window
               }
             }
           }
@@ -1372,7 +1373,10 @@ export function createChatStageRenderer(deps = {}) {
         </div>
       `;
 
-    const isHydratingColdNow = Boolean(hydratingWireSessionIds.has(s.id));
+    const isHydratingColdNow = Boolean(
+      hydratingWireSessionIds.has(s.id) &&
+      (s._wireTruncated || isLikelyTruncatedReplyText(s.transcript))
+    );
     const loadEarlierHtml = isHydratingColdNow
       ? `<div style="text-align:center;font-size:12px;color:var(--muted);margin:4px 0 10px;">⏳ 正在同步完整对话内容…</div>`
       : s.omittedTranscriptCount > 0

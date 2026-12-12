@@ -185,9 +185,9 @@ export const wireCompactorMethods = {
         const isStaleIdlePinned =
           !isRichLiveHot && !isRecentlyHydrated && isPinnedHot && taskRecentTs < recentDayCutoffMs && !isMinimalSingleHostFallback
         const maxMsgs = lite
-          ? (isRichLiveHot ? 6 : 2)
+          ? (isRichLiveHot ? 2 : 2)
           : isHotSession
-            ? (isStaleIdlePinned ? 4 : 14)
+            ? ((isRichLiveHot || isRecentlyHydrated) ? 14 : 4)
             : 3
         const liveRawTr = Array.isArray(nextTask?.transcript) ? nextTask.transcript : []
         const cachedFull = ((!lite && isHotSession) || isActiveSelected) ? cachedFullEntry : null
@@ -243,12 +243,12 @@ export const wireCompactorMethods = {
           const { toolCalls: _omitTc, ...mRest } = m
           if (m.role !== 'assistant') {
             const maxUserText = lite
-              ? (isRichLiveHot ? 4000 : 280)
+              ? (isRichLiveHot ? 4000 : 100)
               : isRichLiveHot
                 ? Infinity
                 : isHotSession
                   ? 1600
-                  : 1200
+                  : 240
             if (typeof m.text === 'string' && m.text.length > maxUserText) {
               if (lite || !isHotSession) wireTruncated = true
               else historyTextTruncated = true
@@ -259,7 +259,7 @@ export const wireCompactorMethods = {
           const isHotRecent = isHotSession && (mIdx >= recentCutoff || mIdx === lastAssistantIdx)
           const isLatestAsst = mIdx === lastAssistantIdx
           const maxText = lite
-            ? (isRichLiveHot ? (isLatestAsst ? 12000 : 2400) : 280)
+            ? (isRichLiveHot ? (isLatestAsst ? 12000 : 2400) : 160)
             : isLatestAsst && isHotSession
               ? 48000
               : isRichLiveHot && isHotRecent
@@ -269,8 +269,8 @@ export const wireCompactorMethods = {
                   : isHotSession
                     ? 1400
                     : isLatestAsst
-                      ? 2400
-                      : 300
+                      ? 600
+                      : 120
           const maxThink = lite
             ? (isRichLiveHot ? 600 : 0)
             : isRichLiveHot && isLatestAsst
@@ -366,65 +366,141 @@ export const wireCompactorMethods = {
           }
         }
         const compactTaskMeta = (lite || !isHotSession) && !isRichLiveHot
-        const maxLastOutput = compactTaskMeta ? 220 : 600
+        const isIdleHotMeta = !lite && isHotSession && !isRichLiveHot
+        const hasAsstTextInTr = compactedTr.some(m => m?.role === 'assistant' && typeof m.text === 'string' && m.text.trim().length > 0)
+        const maxLastOutput = lite
+          ? (hasAsstTextInTr ? 0 : 140)
+          : compactTaskMeta
+            ? (hasAsstTextInTr ? 0 : 180)
+            : isIdleHotMeta
+              ? (hasAsstTextInTr ? 180 : 400)
+              : 600
         const rawChangedFiles = Array.isArray(nextTask?.changedFiles) ? nextTask.changedFiles : undefined
         const rawTaskArtifacts = Array.isArray(nextTask?.artifacts) ? nextTask.artifacts : undefined
         if (compactTaskMeta) {
-          if ((rawChangedFiles && rawChangedFiles.length > (lite ? 0 : 5)) || (rawTaskArtifacts && rawTaskArtifacts.length > (lite ? 0 : 4))) {
+          if ((rawChangedFiles && rawChangedFiles.length > (lite ? 0 : 3)) || (rawTaskArtifacts && rawTaskArtifacts.length > (lite ? 0 : 2))) {
             wireTruncated = true
           }
         }
+        const slimChangedFile = cf =>
+          typeof cf === 'string'
+            ? cf
+            : {
+              name: cf?.name,
+              path: cf?.path,
+              displayPath: cf?.displayPath,
+              status: cf?.status,
+              added: cf?.added,
+              removed: cf?.removed,
+              additions: cf?.additions,
+              deletions: cf?.deletions,
+            }
+        const slimArtifact = a => ({
+          name: a?.name,
+          path: a?.path,
+          kind: a?.kind,
+          title: a?.title,
+        })
+        const buildCappedArtifacts = (list, limit) => {
+          const picked = []
+          const seenPaths = new Set()
+          if (walkthroughArt?.path) {
+            picked.push(slimArtifact(walkthroughArt))
+            seenPaths.add(walkthroughArt.path)
+          }
+          // Prefer newest artifacts first when capped (e.g. long-running conversations with 100+ artifacts)
+          for (let i = list.length - 1; i >= 0 && picked.length < limit; i -= 1) {
+            const a = list[i]
+            const p = a?.path || ''
+            if (p && seenPaths.has(p)) continue
+            if (p) seenPaths.add(p)
+            picked.push(slimArtifact(a))
+          }
+          return picked
+        }
+        const omitTaskFields = (compactTaskMeta || isIdleHotMeta) ? ['recentActivity', 'toolCalls'] : ['toolCalls']
         return compactTaskPreservingMetadata(nextTask, {
-          ...(compactTaskMeta ? { recentActivity: undefined } : {}),
-          ...(compactTaskMeta && rawChangedFiles
+          ...((compactTaskMeta || isIdleHotMeta) ? { recentActivity: undefined } : {}),
+          ...(rawChangedFiles
             ? {
               changedFiles: lite
-                ? []
-                : rawChangedFiles.slice(-6).map(cf =>
-                  typeof cf === 'string'
-                    ? cf
-                    : {
-                      name: cf?.name,
-                      path: cf?.path,
-                      displayPath: cf?.displayPath,
-                      status: cf?.status,
-                      added: cf?.added,
-                      removed: cf?.removed,
-                      additions: cf?.additions,
-                      deletions: cf?.deletions,
-                    },
-                ),
+                ? (isRichLiveHot ? rawChangedFiles.slice(-8).map(slimChangedFile) : [])
+                : compactTaskMeta
+                  ? rawChangedFiles.slice(-3).map(slimChangedFile)
+                  : isIdleHotMeta
+                    ? rawChangedFiles.slice(-12).map(slimChangedFile)
+                    : rawChangedFiles.slice(-24).map(slimChangedFile),
             }
             : {}),
-          ...(compactTaskMeta && rawTaskArtifacts
+          ...(rawTaskArtifacts
             ? {
               artifacts: lite
-                ? []
-                : rawTaskArtifacts.slice(0, 3).map(a => ({
-                  name: a?.name,
-                  path: a?.path,
-                  kind: a?.kind,
-                  title: a?.title,
-                })),
+                ? (isRichLiveHot ? buildCappedArtifacts(rawTaskArtifacts, 4) : [])
+                : compactTaskMeta
+                  ? rawTaskArtifacts.slice(0, 2).map(slimArtifact)
+                  : isIdleHotMeta
+                    ? buildCappedArtifacts(rawTaskArtifacts, 6)
+                    : buildCappedArtifacts(rawTaskArtifacts, 12),
             }
             : {}),
           lastOutput:
-            typeof nextTask?.lastOutput === 'string' && nextTask.lastOutput.length > maxLastOutput
-              ? nextTask.lastOutput.slice(0, maxLastOutput)
-              : nextTask?.lastOutput,
+            maxLastOutput === 0
+              ? ''
+              : typeof nextTask?.lastOutput === 'string' && nextTask.lastOutput.length > maxLastOutput
+                ? nextTask.lastOutput.slice(0, maxLastOutput)
+                : nextTask?.lastOutput,
           totalTranscriptCount,
           omittedTranscriptCount,
           hasMoreTranscript: omittedTranscriptCount > 0,
           wireTruncated,
           ...(historyTextTruncated ? { historyTextTruncated: true } : {}),
           transcript: compactedTr,
-        }, { omitFields: compactTaskMeta ? ['recentActivity', 'toolCalls'] : ['toolCalls'] })
+        }, { omitFields: omitTaskFields })
       })
 
+    if (lite) {
+      const { modelCatalog: _omitMc, antigravityPlugins: _omitAp, ...restBridge } = bridgeState
+      return {
+        ...restBridge,
+        tasks,
+      }
+    }
     return {
       ...bridgeState,
       tasks,
     }
+  },
+
+  compactTranscriptForCompactWire(transcript, { maxMessages = 14 } = {}) {
+    if (!Array.isArray(transcript)) return []
+    const sliced = maxMessages > 0 && transcript.length > maxMessages ? transcript.slice(-maxMessages) : transcript
+    return sliced.map((m, idx, arr) => {
+      if (!m || typeof m !== 'object') return m
+      const { toolCalls: _omitTc, ...mRest } = m
+      if (m.role !== 'assistant') return mRest
+      const isLatest = idx === arr.length - 1
+      const maxThink = isLatest ? 4000 : 300
+      const maxTools = isLatest ? 16 : 4
+      const maxCmd = isLatest ? 400 : 120
+      const rawTools = Array.isArray(m.tools) ? m.tools : Array.isArray(m.toolCalls) ? m.toolCalls : []
+      return {
+        ...mRest,
+        thinking:
+          typeof m.thinking === 'string' && m.thinking.length > maxThink
+            ? `${m.thinking.slice(0, maxThink)}\n...(历史思考已折叠)...`
+            : m.thinking,
+        tools: rawTools.slice(0, maxTools).map(tl =>
+          typeof tl === 'string'
+            ? { name: tl, id: '', summary: '', commandLine: '执行完毕' }
+            : {
+              name: tl?.name || 'tool',
+              id: tl?.id || '',
+              summary: tl?.summary ? String(tl.summary).slice(0, 140) : '',
+              commandLine: tl?.commandLine ? String(tl.commandLine).slice(0, maxCmd) : '执行完毕',
+            },
+        ),
+      }
+    })
   },
 
   getSessionFullTranscript(hostId, agentId, { compact = false } = {}) {
@@ -597,33 +673,7 @@ export const wireCompactorMethods = {
       bestTr.length,
     )
     const outTranscript = compact
-      ? bestTr.slice(-14).map((m, idx, arr) => {
-        if (!m || typeof m !== 'object') return m
-        const { toolCalls: _omitTc, ...mRest } = m
-        if (m.role !== 'assistant') return mRest
-        const isLatest = idx === arr.length - 1
-        const maxThink = isLatest ? 4000 : 300
-        const maxTools = isLatest ? 16 : 4
-        const maxCmd = isLatest ? 400 : 120
-        const rawTools = Array.isArray(m.tools) ? m.tools : Array.isArray(m.toolCalls) ? m.toolCalls : []
-        return {
-          ...mRest,
-          thinking:
-            typeof m.thinking === 'string' && m.thinking.length > maxThink
-              ? `${m.thinking.slice(0, maxThink)}\n...(历史思考已折叠)...`
-              : m.thinking,
-          tools: rawTools.slice(0, maxTools).map(tl =>
-            typeof tl === 'string'
-              ? { name: tl, id: '', summary: '', commandLine: '执行完毕' }
-              : {
-                name: tl?.name || 'tool',
-                id: tl?.id || '',
-                summary: tl?.summary ? String(tl.summary).slice(0, 140) : '',
-                commandLine: tl?.commandLine ? String(tl.commandLine).slice(0, maxCmd) : '执行完毕',
-              },
-          ),
-        }
-      })
+      ? this.compactTranscriptForCompactWire(bestTr, { maxMessages: 14 })
       : bestTr
     const hasMore = outTranscript.length < totalCount || staleCache
     const lastOutAsstLen = getLastAsstLen(outTranscript)
@@ -665,6 +715,7 @@ export const wireCompactorMethods = {
       hasMore,
       fromCache,
       maybeTruncated,
+      latestMaybeTruncated: Boolean(!(cachedMatchesCurrentRev && fromCache && !staleCache) && latestMaybeTruncated),
       sessionRev: liveTask?.sessionRev || cached?.sessionRev || '',
       transcript: outTranscript,
     }
@@ -733,54 +784,69 @@ export const wireCompactorMethods = {
           baselineSameCount: ic.baselineSameCount || 0,
           baselineTotalCount: ic.baselineTotalCount || 0,
         })),
-        recentResults: (host.recentResults ?? [])
-          .slice(-8)
-          .reverse()
-          .map(r => {
-            if (!r) return r
-            if (lite) {
-              return {
-                id: r.id,
-                type: r.type,
-                agentId: r.agentId,
-                ok: r.ok,
-                cancelled: r.cancelled,
-                expired: r.expired,
-                error: r.error,
-                at: r.at,
-                ...(typeof r.text === 'string' ? { text: r.text.slice(0, 200) } : {}),
+        recentResults: lite
+          ? []
+          : (host.recentResults ?? [])
+            .slice(-8)
+            .reverse()
+            .map(r => {
+              if (!r) return r
+              if (
+                r.dataBase64 ||
+                Array.isArray(r.transcript) ||
+                (typeof r.content === 'string' && r.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS)
+              ) {
+                const { dataBase64, content, transcript, ...rest } = r
+                return {
+                  ...rest,
+                  ...(typeof rest.text === 'string' && rest.text.length > 400 ? { text: rest.text.slice(0, 400) } : {}),
+                  hasBlob: true,
+                }
               }
-            }
-            if (
-              r.dataBase64 ||
-              Array.isArray(r.transcript) ||
-              (typeof r.content === 'string' && r.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS)
-            ) {
-              const { dataBase64, content, transcript, ...rest } = r
-              return {
-                ...rest,
-                ...(typeof rest.text === 'string' && rest.text.length > 400 ? { text: rest.text.slice(0, 400) } : {}),
-                hasBlob: true,
+              if (typeof r.text === 'string' && r.text.length > 400) {
+                return { ...r, text: r.text.slice(0, 400) }
               }
-            }
-            if (typeof r.text === 'string' && r.text.length > 400) {
-              return { ...r, text: r.text.slice(0, 400) }
-            }
-            return r
-          }),
+              return r
+            }),
       }
     })
-    const snapshots = [...this.snapshots.values()]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .map(s => ({
-        id: s.id,
-        createdAt: s.createdAt,
-        meta: s.meta,
-      }))
-    const migrations = [...this.migrations.values()]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 10)
-    const shares = this.listShares()
+    const activeTaskIds = new Set()
+    for (const h of hosts) {
+      for (const t of h?.bridgeState?.tasks || []) {
+        if (t?.id) activeTaskIds.add(String(t.id))
+      }
+    }
+    const wireSessionReadState = {}
+    for (const [k, v] of this.sessionReadState.entries()) {
+      if (activeTaskIds.size === 0 || activeTaskIds.has(k)) {
+        wireSessionReadState[k] = v
+      }
+    }
+    const wireSessionPinState = {}
+    for (const [k, v] of this.sessionPinState.entries()) {
+      if (activeTaskIds.size === 0 || activeTaskIds.has(k) || Boolean(v?.pinned)) {
+        wireSessionPinState[k] = v
+      }
+    }
+    const snapshots = lite
+      ? []
+      : [...this.snapshots.values()]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map(s => ({
+          id: s.id,
+          createdAt: s.createdAt,
+          meta: s.meta,
+        }))
+    const migrations = lite
+      ? []
+      : [...this.migrations.values()]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 10)
+    const shares = lite ? [] : this.listShares()
+    const rawSecuritySummary = this.getSecuritySummary(now)
+    const wireSecuritySummary = lite && rawSecuritySummary && typeof rawSecuritySummary === 'object'
+      ? { ...rawSecuritySummary, recentEvents: [] }
+      : rawSecuritySummary
     if (prunedAnyHost) {
       this.stateSeq += 1
       void this.persist()
@@ -795,13 +861,13 @@ export const wireCompactorMethods = {
       pushSubscriptions: this.listPushSubscriptions(),
       apnsDevices: this.listApnsDevices(),
       apnsConfig: getApnsPublicStatus(this.apnsConfig),
-      pushHistory: this.pushHistory.slice(-10).reverse(),
-      securitySummary: this.getSecuritySummary(now),
+      pushHistory: lite ? [] : this.pushHistory.slice(-10).reverse(),
+      securitySummary: wireSecuritySummary,
       accessControl: this.getAccessControlState(),
       stats: this.getUsageStats(),
       enrollment: this.getOrCreateEnrollmentCode(),
-      sessionReadState: Object.fromEntries(this.sessionReadState),
-      sessionPinState: Object.fromEntries(this.sessionPinState),
+      sessionReadState: wireSessionReadState,
+      sessionPinState: wireSessionPinState,
       hosts,
       snapshots,
       migrations,

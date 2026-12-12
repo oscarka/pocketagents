@@ -5212,17 +5212,20 @@ test('v0.5.9 Mobile Foreground Connection Stability: hot/cold wire compaction bu
 
   const wireState = hub.getFullState()
   const hotTask = wireState.hosts[0].bridgeState.tasks[0]
+  const runningTask = wireState.hosts[0].bridgeState.tasks[1]
   const coldTask = wireState.hosts[0].bridgeState.tasks[8]
 
-  // Hot top session retains 14 messages; recent reply budget is full 48,000 chars (zero conclusion truncation)
-  assert.equal(hotTask.transcript.length, 14)
-  assert.equal(hotTask.omittedTranscriptCount, 4)
+  // Idle hot top session retains 4 recent messages (2 turns) with full 48,000-char latest reply (zero conclusion truncation),
+  // while live running sessions retain up to 14 messages in `/api/state`.
+  assert.equal(hotTask.transcript.length, 4)
+  assert.equal(hotTask.omittedTranscriptCount, 14)
   assert.equal(hotTask.transcript.at(-1).text.length, 48_000)
+  assert.equal(runningTask.transcript.length, 10)
 
-  // Cold historical idle session (index >= 6 & older than 60m) compacts to 3 messages & <=2,400 chars, marking wireTruncated: true
+  // Cold historical idle session (index >= 6 & older than 60m) compacts to 3 messages & <=600 chars, marking wireTruncated: true
   assert.equal(coldTask.transcript.length, 3)
   assert.equal(coldTask.wireTruncated, true)
-  assert.equal(coldTask.transcript.at(-1).text.length, 2400)
+  assert.equal(coldTask.transcript.at(-1).text.length, 600)
 
   // On-demand hydration via getSessionFullTranscript still returns all 10 uncompacted messages (full >28k chars)!
   const hydrated = hub.getSessionFullTranscript('mac-1', 'sess-1-8')

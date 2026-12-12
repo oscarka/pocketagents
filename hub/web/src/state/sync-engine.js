@@ -60,6 +60,8 @@ export function createSyncEngine(deps = {}) {
   let stateFetchInFlight = false;
   let inFlightStatePromise = null;
   let inFlightStateToken = '';
+  let activeFetchController = null;
+  let activeFetchStartedAt = 0;
   let inFlightNeedsFollowup = false;
   let inFlightFollowupMinSeq = 0;
   let lastStateFetchAt = 0;
@@ -208,8 +210,8 @@ export function createSyncEngine(deps = {}) {
     }
   }
 
-  async function fetchStateOnceWithTimeout(timeoutMs = 30000) {
-    if (!hasLoadedInitialState) {
+  async function fetchStateOnceWithTimeout(timeoutMs = 20000, { preferFull = false } = {}) {
+    if (!hasLoadedInitialState && !preferFull) {
       const preloaded = windowRef ? windowRef.__dshPreloadState : null;
       if (preloaded) {
         windowRef.__dshPreloadState = null;
@@ -229,13 +231,15 @@ export function createSyncEngine(deps = {}) {
         }
       }
     }
-    const useFullEndpoint = hasLoadedInitialState;
+    const useFullEndpoint = hasLoadedInitialState || Boolean(preferFull);
     // Always fetch canonical `/api/state` (or `/api/state?lite=1`) without `?activeSession=` so
     // the local wire projection matches `/api/events?delta=1&tp=1` bit-for-bit; cold chats hydrate
     // via `/transcript?compact=1` into an isolated overlay without mutating `hubState`.
     const stateUrl = useFullEndpoint ? '/api/state' : '/api/state?lite=1';
     const canAbort = typeof AbortController === 'function';
     const ctrl = canAbort ? new AbortController() : null;
+    activeFetchController = ctrl;
+    activeFetchStartedAt = now();
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
     try {
       const res = await apiFetch(
@@ -249,10 +253,13 @@ export function createSyncEngine(deps = {}) {
       return json;
     } finally {
       if (timer) clearTimeout(timer);
+      if (activeFetchController === ctrl) {
+        activeFetchController = null;
+      }
     }
   }
 
-  async function runSingleStateFetch({ silent = false } = {}) {
+  async function runSingleStateFetch({ silent = false, preferFull = false } = {}) {
     const mySeq = ++stateFetchSeq;
     stateFetchInFlight = true;
     try {
@@ -260,7 +267,7 @@ export function createSyncEngine(deps = {}) {
       let lastErr = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          data = await fetchStateOnceWithTimeout(30000);
+          data = await fetchStateOnceWithTimeout(20000, { preferFull });
           lastErr = null;
           break;
         } catch (err) {
@@ -321,7 +328,7 @@ export function createSyncEngine(deps = {}) {
           fullStateUpgradeQueued = true;
           setTimeout(() => {
             fullStateUpgradeQueued = false;
-            if ((getToken() || !isAuthLockConfirmed()) && !hasLoadedFullState) {
+            if ((getToken() || !isAuthLockConfirmed()) && !hasLoadedFullState && !stateFetchInFlight) {
               void fetchState({ silent: true, forceFresh: true });
             }
           }, 120);
@@ -359,12 +366,22 @@ export function createSyncEngine(deps = {}) {
     }
     const silent = Boolean(opts && typeof opts === 'object' && opts.silent);
     const forceFresh = Boolean(opts && typeof opts === 'object' && opts.forceFresh);
+    const abortStale = Boolean(opts && typeof opts === 'object' && opts.abortStale);
+    const preferFull = Boolean(opts && typeof opts === 'object' && opts.preferFull);
     const minSeq = Number(opts && typeof opts === 'object' ? opts.minSeq : 0) || 0;
     const reqToken = getToken();
     if (inFlightStatePromise) {
-      if (reqToken !== inFlightStateToken) {
+      const stalledTooLong = Boolean(
+        abortStale &&
+        activeFetchStartedAt > 0 &&
+        now() - activeFetchStartedAt >= 6000
+      );
+      if (reqToken !== inFlightStateToken || stalledTooLong) {
         stateFetchSeq += 1;
+        try { activeFetchController?.abort(); } catch { }
+        activeFetchController = null;
         inFlightStatePromise = null;
+        stateFetchInFlight = false;
         inFlightNeedsFollowup = false;
         inFlightFollowupMinSeq = 0;
       } else {
@@ -377,13 +394,13 @@ export function createSyncEngine(deps = {}) {
     }
     inFlightStateToken = reqToken;
     const currentPromise = (async () => {
-      let res = await runSingleStateFetch({ silent });
+      let res = await runSingleStateFetch({ silent, preferFull });
       const latestSeq = Number(getHubState()?.stateSeq || 0);
       const alreadyCaughtUp = inFlightFollowupMinSeq > 0 && latestSeq >= inFlightFollowupMinSeq;
       if (inFlightNeedsFollowup && !alreadyCaughtUp && res?.ok && getToken() === reqToken) {
         inFlightNeedsFollowup = false;
         inFlightFollowupMinSeq = 0;
-        res = await runSingleStateFetch({ silent: true });
+        res = await runSingleStateFetch({ silent: true, preferFull });
       }
       inFlightNeedsFollowup = false;
       inFlightFollowupMinSeq = 0;
@@ -619,12 +636,12 @@ export function createSyncEngine(deps = {}) {
   function manualReconnectNow() {
     setConnectionBanner(true, '🔄 正在重新连接总控台…');
     closeSSE();
-    void fetchState({ forceFresh: true }).finally(() => {
+    void fetchState({ forceFresh: true, abortStale: true, preferFull: true }).finally(() => {
       connectSSE();
     });
   }
 
-  function resumeForegroundSync({ resetTransforms = false, fromBackground = false } = {}) {
+  function resumeForegroundSync({ resetTransforms = false, fromBackground = false, force = false } = {}) {
     clearHomeScreenAppBadge();
     if (resetTransforms && documentRef) {
       const chatEl = documentRef.getElementById('chatFullscreen');
@@ -638,13 +655,18 @@ export function createSyncEngine(deps = {}) {
     if (!getToken() || isAuthLockConfirmed()) return;
     const idleMs = now() - lastSseEventAt;
     const needReconnect = !sseConnected || idleMs > 5000;
-    const shouldReconnect = needReconnect || resumedFromHidden;
-    const needFetch = shouldReconnect || idleMs > 1500;
+    const shouldReconnect = needReconnect || resumedFromHidden || (Boolean(force) && idleMs > 3000);
+    const needFetch = Boolean(force) || shouldReconnect || idleMs > 1500;
     if (shouldReconnect) {
       closeSSE();
     }
     if (needFetch) {
-      void fetchState({ silent: true, forceFresh: true }).finally(() => {
+      void fetchState({
+        silent: true,
+        forceFresh: true,
+        abortStale: true,
+        preferFull: hasLoadedInitialState || Boolean(getActiveSessionId()),
+      }).finally(() => {
         if (isBackgroundSyncPaused()) return;
         if (shouldReconnect || !sseConnected) {
           connectSSE();
@@ -659,11 +681,17 @@ export function createSyncEngine(deps = {}) {
     onAfterFetch = null,
     coalesceIfInFlight = false,
     forceReconnect = false,
+    preferFull = false,
   } = {}) {
     wasHiddenSinceLastSync = false;
     const needSse = Boolean(forceReconnect) || !sseConnected || now() - lastSseEventAt > 4000;
     if (needSse) closeSSE();
-    if (coalesceIfInFlight && stateFetchInFlight) {
+    const stalledFetch = Boolean(
+      stateFetchInFlight &&
+      activeFetchStartedAt > 0 &&
+      now() - activeFetchStartedAt >= 6000
+    );
+    if (coalesceIfInFlight && stateFetchInFlight && !stalledFetch) {
       inFlightNeedsFollowup = true;
       if (needSse || typeof onAfterFetch === 'function') {
         void inFlightStatePromise?.finally(() => {
@@ -673,7 +701,12 @@ export function createSyncEngine(deps = {}) {
       }
       return;
     }
-    void fetchState({ silent: true, forceFresh: true }).finally(() => {
+    void fetchState({
+      silent: true,
+      forceFresh: true,
+      abortStale: true,
+      preferFull: Boolean(preferFull || forceReconnect),
+    }).finally(() => {
       if (typeof onAfterFetch === 'function') onAfterFetch();
       if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
     });
@@ -708,7 +741,7 @@ export function createSyncEngine(deps = {}) {
       windowRef.addEventListener('online', () => {
         setConnectionBanner(false);
         closeSSE();
-        void fetchState({ silent: true, forceFresh: true }).finally(() => {
+        void fetchState({ silent: true, forceFresh: true, abortStale: true }).finally(() => {
           if (!isBackgroundSyncPaused()) {
             connectSSE();
           }
@@ -786,7 +819,11 @@ export function createSyncEngine(deps = {}) {
     startWatchdog,
     stopWatchdog,
     runWatchdogTick,
+    getLastSyncActivityAt: () => Math.max(lastSseEventAt, lastStateFetchAt),
+    isSseHealthy: () => Boolean(sseConnected && now() - lastSseEventAt < STALE_SSE_TIMEOUT_MS),
     isSseConnected: () => sseConnected,
+    isStateFetchInFlight: () => stateFetchInFlight,
+    getActiveFetchAgeMs: () => (stateFetchInFlight && activeFetchStartedAt > 0 ? Math.max(0, now() - activeFetchStartedAt) : 0),
     getLastSseEventAt: () => lastSseEventAt,
     hasLoadedInitialState: () => hasLoadedInitialState,
     hasLoadedFullState: () => hasLoadedFullState,

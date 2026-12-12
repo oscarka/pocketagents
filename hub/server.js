@@ -15,7 +15,7 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { brotliCompressSync, createGzip, gunzipSync, gzip, gzipSync, constants as zlibConstants } from 'node:zlib'
+import { brotliCompress, brotliCompressSync, createGzip, gunzipSync, gzip, gzipSync, constants as zlibConstants } from 'node:zlib'
 import { HubCore } from './hub-core.js'
 import { extractParentDirPrefix } from './core/fast-fs-tunnel.js'
 import { captureStateDigest, buildStateDelta } from './delta-state.js'
@@ -34,6 +34,7 @@ import {
 } from './device-api.js'
 
 const gzipAsync = promisify(gzip)
+const brotliAsync = promisify(brotliCompress)
 const HUB_MEDIA_CACHE_MAX_ITEM_BYTES = 2 * 1024 * 1024
 const HUB_PDF_CACHE_MAX_ITEM_BYTES = 8 * 1024 * 1024
 const HUB_HLS_CACHE_MAX_ITEM_BYTES = 3.5 * 1024 * 1024
@@ -2264,7 +2265,15 @@ export function createHubServer({
       }
       if (method === 'GET' && cmdResultMatch) {
         const cmdId = decodeURIComponent(cmdResultMatch[1])
-        const result = hub.getCommandResult(cmdId)
+        const compact = urlObj.searchParams.get('compact') === '1'
+        const rawResult = hub.getCommandResult(cmdId)
+        const result =
+          compact && rawResult && Array.isArray(rawResult.transcript)
+            ? {
+              ...rawResult,
+              transcript: hub.compactTranscriptForCompactWire(rawResult.transcript, { maxMessages: 0 }),
+            }
+            : rawResult
         return { status: 200, json: { ok: true, ready: Boolean(result), result } }
       }
 
@@ -4203,6 +4212,27 @@ async function sendJson(res, status, data, reqHeaders = {}) {
   const payload = JSON.stringify(data)
   const baseHeaders = buildSecurityResponseHeaders(reqHeaders)
   const acceptEncoding = String(reqHeaders?.['accept-encoding'] ?? reqHeaders?.['Accept-Encoding'] ?? '')
+  if (payload.length > 2048 && /\bbr\b/i.test(acceptEncoding)) {
+    try {
+      const br = await brotliAsync(Buffer.from(payload, 'utf8'), {
+        params: {
+          [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+        },
+      })
+      res.writeHead(status, {
+        ...baseHeaders,
+        'content-type': 'application/json; charset=utf-8',
+        'content-encoding': 'br',
+        'content-length': String(br.length),
+        'cache-control': 'no-store',
+      })
+      res.end(br)
+      return
+    } catch {
+      // fall through to gzip / uncompressed
+    }
+  }
   if (payload.length > 1024 && /\bgzip\b/i.test(acceptEncoding)) {
     try {
       const gz = await gzipAsync(Buffer.from(payload, 'utf8'))

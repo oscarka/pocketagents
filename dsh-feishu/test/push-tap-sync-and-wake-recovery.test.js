@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -282,7 +283,120 @@ test('controller native iOS push tap (__dshHandleNativePushTap) routes through u
 
   assert.match(ctrlSrc, /function handlePushTargetOpenAndSync\(/)
   assert.match(ctrlSrc, /__dshHandleNativePushTap:\s*\(payload = \{\}\) => \{\s*try \{\s*handlePushTargetOpenAndSync\(payload\);/)
-  assert.match(ctrlSrc, /syncEngine\.handlePushNotificationSync\(\{\s*forceReconnect:\s*true,/)
+  assert.match(ctrlSrc, /__dshOnAppForeground:\s*\(\) => \{/)
+  assert.match(ctrlSrc, /syncEngine\.handlePushNotificationSync\(\{\s*forceReconnect:\s*true,\s*preferFull:\s*true,/)
   assert.match(rendererSrc, /isApprovalPushSyncingForSession/)
   assert.match(rendererSrc, /data-syncing-approval="1"/)
+})
+
+test('abortStale aborts a hanging pre-sleep /api/state fetch instead of waiting 30s, and push tap bypasses lite=1', async () => {
+  let clock = 500_000
+  let hubState = { ok: true, stateSeq: 1, hosts: [] }
+  const calls = []
+  let abortedFirst = false
+  const { FakeEventSource } = createFakeEventSourceFactory()
+
+  const engine = createSyncEngine({
+    getToken: () => 'tok-zombie',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    apiFetch: (url, init = {}) => {
+      const idx = calls.length
+      calls.push({ url, signal: init.signal })
+      if (idx === 0) {
+        // Simulate a frozen iOS keep-alive socket that hangs until aborted
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            abortedFirst = true
+            reject(new Error('AbortError'))
+          })
+        })
+      }
+      return Promise.resolve({
+        json: async () => ({ ok: true, stateSeq: 99, hosts: [] }),
+      })
+    },
+    EventSourceImpl: FakeEventSource,
+    documentRef: { visibilityState: 'visible', getElementById: () => null, querySelectorAll: () => [] },
+    windowRef: { dispatchEvent: () => {} },
+    storage: null,
+    sessionStoreRef: null,
+    now: () => clock,
+  })
+
+  // Start initial fetch that hangs on a dead socket
+  const hangingPromise = engine.fetchState({ silent: true })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, '/api/state?lite=1')
+
+  // 7 seconds later (past 6s stale threshold, avoiding false aborts on healthy 2-5s cross-ocean links),
+  // user taps a push notification -> must ABORT hanging fetch and fetch full /api/state directly!
+  clock += 7000
+  let afterCalled = false
+  engine.handlePushNotificationSync({
+    forceReconnect: true,
+    preferFull: true,
+    onAfterFetch: () => { afterCalled = true },
+  })
+  await new Promise(r => setTimeout(r, 20))
+  await hangingPromise.catch(() => {})
+
+  assert.equal(abortedFirst, true, 'must abort stalled pre-sleep fetch instead of piggybacking for 30s')
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].url, '/api/state', 'push tap must bypass lite=1 and fetch full /api/state directly')
+  assert.equal(hubState.stateSeq, 99)
+  assert.equal(afterCalled, true)
+})
+
+test('openChat triggers freshness sync on manual tap (skips duplicate on fromPushSync) and reanchorLatestTurn resets viewport anchor', () => {
+  const session = {
+    id: 'agy-ide:sess-fresh',
+    hostId: 'mac-air',
+    title: '新结论会话',
+    status: 'idle',
+    turnState: 'conclusion',
+    updatedAt: 2000,
+    transcript: [],
+  }
+  let refreshCount = 0
+  const chatNav = createChatReadingAndNavController({
+    isDemoMode: true,
+    findSessionGlobal: id => (id === session.id ? { session, host: { hostId: 'mac-air' } } : null),
+    getNormalizedSessions: () => [session],
+    maybeRefreshStateOnChatOpen: () => { refreshCount += 1 },
+    documentRef: {
+      getElementById: () => null,
+      body: { classList: { add: () => {}, remove: () => {} } },
+    },
+    windowRef: { innerWidth: 390 },
+    storage: null,
+  })
+
+  chatNav.openChat(session.id)
+  assert.equal(refreshCount, 1, 'manual openChat triggers freshness check')
+
+  chatNav.openChat(session.id, { fromPushSync: true })
+  assert.equal(refreshCount, 1, 'push-sync openChat skips duplicate freshness check')
+
+  chatNav.setChatPinnedToBottom(true)
+  assert.equal(chatNav.isAnchorLatestReplyPending(session.id), false)
+  chatNav.reanchorLatestTurn(session.id)
+  assert.equal(chatNav.isAnchorLatestReplyPending(session.id), true)
+  assert.equal(chatNav.getChatPinnedToBottom(), false)
+})
+
+test('optional local iOS shell WebShellView flushes pending push taps and invokes __dshOnAppForeground on didBecomeActive', async t => {
+  const webShellPath = join(process.cwd(), 'ios-local-shell/PocketAgentsShell/WebShellView.swift')
+  const pushBridgePath = join(process.cwd(), 'ios-local-shell/PocketAgentsShell/NativePushBridge.swift')
+  if (!existsSync(webShellPath) || !existsSync(pushBridgePath)) {
+    t.skip('ios-local-shell is gitignored and absent in clean CI checkouts')
+    return
+  }
+  const [webShellSrc, pushBridgeSrc] = await Promise.all([
+    readFile(webShellPath, 'utf8'),
+    readFile(pushBridgePath, 'utf8'),
+  ])
+  assert.match(webShellSrc, /NativePushBridge\.shared\.flushPendingTapIfPossible\(\)/)
+  assert.match(webShellSrc, /window\.__dshOnAppForeground/)
+  assert.match(pushBridgeSrc, /retryRemaining:\s*Int\s*=\s*2/)
 })
