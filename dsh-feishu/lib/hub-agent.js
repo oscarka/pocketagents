@@ -13,6 +13,7 @@ import { getTaskRecentTimestamp, pickTopRecentTaskIds } from '../../hub/shared/s
 import {
   AntigravityAcpClient,
   detectAntigravityHostStatus,
+  formatAntigravityTurnErrorNotice,
   installAntigravityCli,
   triggerAntigravityCliLogin,
 } from './antigravity-acp.js'
@@ -1628,7 +1629,7 @@ export class HubAgent {
         .map(t => {
           const tr = Array.isArray(t.transcript) ? t.transcript : []
           const last = tr.at(-1)
-          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${t.model || ''}:${t.pendingApproval?.code || ''}`
+          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${t.model || ''}:${t.pendingApproval?.code || ''}`
         })
         .join('|')
       : ''
@@ -1648,6 +1649,65 @@ export class HubAgent {
       ? `${permPol.updatedAt || 0}:${permPol.defaultMode || ''}:${Object.keys(permPol.harnesses || {}).length}:${Object.keys(permPol.conversations || {}).length}`
       : ''
     return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${agyStatusSig}#${permPolSig}`
+  }
+
+  applyAgyAcpErrorOverlay(rawAgySess, acpErr, now = Date.now()) {
+    if (!rawAgySess || !acpErr) return rawAgySess
+    const rawId = rawAgySess.rawId || toRawConversationId(rawAgySess.id)
+    const errAt = Number(acpErr.at || 0)
+    const expired = !errAt || now - errAt > 15 * 60_000
+    const alreadyHasDiskError = Boolean(
+      rawAgySess.lastError && Number(rawAgySess.lastInterruptedAt || 0) >= errAt - 2000,
+    )
+    const alreadyConcluded =
+      rawAgySess.turnState === 'conclusion' && Number(rawAgySess.lastConclusionAt || 0) >= errAt - 2000
+    const newerUserPromptOnDisk = Number(rawAgySess.lastUserInputAt || 0) > errAt + 2000
+    const diskIsActive = rawAgySess.status === 'running' || rawAgySess.status === 'approval'
+    if (expired || alreadyHasDiskError || alreadyConcluded || newerUserPromptOnDisk || diskIsActive) {
+      if (rawId) this.agyAcpClient?.clearTurnError?.(rawId)
+      return rawAgySess
+    }
+    const errText =
+      acpErr.rawError && !acpErr.model && rawAgySess.model
+        ? formatAntigravityTurnErrorNotice(acpErr.rawError, rawAgySess.model)
+        : String(acpErr.text || '').trim()
+    if (!errText) return rawAgySess
+    const baseTranscript = Array.isArray(rawAgySess.transcript) ? rawAgySess.transcript : []
+    const alreadyAppended = baseTranscript.some(m => m?.isErrorNotice && m.text === errText)
+    const nextTranscript = alreadyAppended
+      ? baseTranscript
+      : [
+        ...baseTranscript,
+        {
+          index: baseTranscript.length,
+          role: 'assistant',
+          text: errText,
+          isErrorNotice: true,
+          isToolStepOnly: false,
+          waitingForInput: false,
+          thinking: '',
+          tools: [],
+          toolCalls: [],
+          time: errAt,
+        },
+      ]
+    const nextAt = Math.max(Number(rawAgySess.lastActivity || 0), errAt)
+    return {
+      ...rawAgySess,
+      transcript: nextTranscript,
+      messageCount: Math.max(Number(rawAgySess.messageCount || 0), nextTranscript.length),
+      status: 'idle',
+      isMidTurn: false,
+      turnState: 'interrupted',
+      statusLabel: '⚠️ 执行中断',
+      lastInterruptedAt: errAt,
+      lastError: errText,
+      lastOutput: errText.slice(0, 400),
+      runningSummary: errText.slice(0, 200),
+      lastActivity: nextAt,
+      updatedAt: Math.max(Number(rawAgySess.updatedAt || 0), errAt),
+      sessionRev: `${rawAgySess.sessionRev || ''}:acperr-${errAt}`,
+    }
   }
 
   async tick() {
@@ -1837,7 +1897,11 @@ export class HubAgent {
       if (Array.isArray(this.cachedAgySessions) && this.cachedAgySessions.length > 0) {
         if (!Array.isArray(bridgeState.approvals)) bridgeState.approvals = []
         const existingCodes = new Set(bridgeState.approvals.map(a => a.code))
-        const acpOverlays = this.agyAcpClient?.getActiveOverlays?.() || { runningByRawId: new Map(), approvals: [] }
+        const acpOverlays = this.agyAcpClient?.getActiveOverlays?.() || {
+          runningByRawId: new Map(),
+          approvals: [],
+          errorByRawId: new Map(),
+        }
         const acpApprovalByRawId = new Map()
         for (const acpApp of acpOverlays.approvals || []) {
           if (acpApp.rawSessionId) acpApprovalByRawId.set(acpApp.rawSessionId, acpApp)
@@ -1852,10 +1916,12 @@ export class HubAgent {
             }
           }
         }
-        for (const agySess of this.cachedAgySessions) {
+        for (const rawAgySess of this.cachedAgySessions) {
+          let agySess = { ...rawAgySess }
           const rawId = agySess.rawId || toRawConversationId(agySess.id)
           const acpTurn = rawId ? acpOverlays.runningByRawId.get(rawId) : null
           const acpApp = rawId ? acpApprovalByRawId.get(rawId) : null
+          const acpErr = rawId ? acpOverlays.errorByRawId?.get(rawId) : null
           if (acpApp && !this.settledAgyApprovals.has(acpApp.code)) {
             agySess.pendingApproval = { ...acpApp, title: agySess.title, project: agySess.project }
             agySess.status = 'approval'
@@ -1944,6 +2010,8 @@ export class HubAgent {
                 pendingObj.alwaysAllowSuggestion = policyDecision.alwaysAllowCandidate
               }
             }
+          } else if (acpErr) {
+            agySess = this.applyAgyAcpErrorOverlay(agySess, acpErr, capturedAt)
           }
           decorateTaskMetadata(agySess, { isLiveDsh: false, now: capturedAt })
           agySess.pinned = Boolean(agySess.pinned)
@@ -3231,8 +3299,19 @@ export class HubAgent {
 
           if (isAntigravityIdeSessionId(targetId)) {
             const sess = (this.cachedAgySessions || []).find(s => s.id === targetId)
+            if (type === 'prompt' || type === 'steer') {
+              this.agyAcpClient?.clearTurnError?.(targetId)
+            }
             const res = await executeAntigravityIdeAction(
-              { type, agentId: targetId, text: effectiveText, cwd: sess?.cwd || cmd.cwd, model: requestedModel, imagePaths },
+              {
+                type,
+                agentId: targetId,
+                text: effectiveText,
+                cwd: sess?.cwd || cmd.cwd,
+                model: requestedModel,
+                modelLabel: requestedModel || sess?.model || '',
+                imagePaths,
+              },
               { execImpl: this.execImpl, fetchImpl: this.fetch, acpClient: this.agyAcpClient },
             )
             if (res.ok && (type === 'prompt' || type === 'steer')) {
@@ -3497,11 +3576,14 @@ export class HubAgent {
             })
             const found = agySessions.find(s => s.id === targetId)
             if (found) {
+              const rawId = found.rawId || toRawConversationId(targetId)
+              const acpErr = rawId ? this.agyAcpClient?.getActiveOverlays?.()?.errorByRawId?.get(rawId) : null
+              const hydrated = acpErr ? this.applyAgyAcpErrorOverlay(found, acpErr) : found
               return {
                 ok: true,
                 agentId: targetId,
-                totalCount: found.messageCount || found.transcript?.length || 0,
-                transcript: found.transcript || [],
+                totalCount: hydrated.messageCount || hydrated.transcript?.length || 0,
+                transcript: hydrated.transcript || [],
               }
             }
           }

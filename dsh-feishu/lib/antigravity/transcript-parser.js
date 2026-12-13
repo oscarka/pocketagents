@@ -1,6 +1,7 @@
 import { open, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { cleanForChat, redactText } from '../redact.js'
+import { formatAntigravityTurnErrorNotice } from '../antigravity-acp.js'
 import { AGY_IDE_PREFIX, extractCustomTitleValue, inferWorkspaceFromPath } from './shared-utils.js'
 import {
   SILENT_TOOLS,
@@ -82,6 +83,22 @@ export function isSubagentActivelyRunning(subSum, now = Date.now()) {
   return true
 }
 
+function extractAntigravityErrorStepText(step) {
+  if (!step || typeof step !== 'object') return ''
+  const raw =
+    (typeof step.content === 'string' && step.content.trim() ? step.content : '')
+    || step.errorMessage?.error?.userErrorMessage
+    || step.errorMessage?.error?.shortError
+    || step.errorMessage?.error?.message
+    || step.error?.userErrorMessage
+    || step.error?.shortError
+    || step.error?.message
+    || step.error_message
+    || (typeof step.error === 'string' ? step.error : '')
+    || (typeof step.message === 'string' ? step.message : '')
+  return cleanForChat(redactText(String(raw || '').trim()), 400)
+}
+
 /**
  * Parse a single Antigravity `transcript.jsonl` content string into a normalized session object.
  */
@@ -99,6 +116,7 @@ export function parseAntigravityTranscript(jsonlText, {
   liveStatus = '',
   liveModel = '',
   liveLastModifiedMs = 0,
+  liveError = null,
   hasLiveSummary = false,
   liveWaitingSteps = null,
   liveTrajectoryMeta = null,
@@ -639,10 +657,15 @@ export function parseAntigravityTranscript(jsonlText, {
           }
         }
       }
-    } else if (stepType === 'ERROR_MESSAGE' || step.status === 'ERROR') {
+    } else if (
+      stepType === 'ERROR_MESSAGE'
+      || stepType === 'CORTEX_STEP_TYPE_ERROR_MESSAGE'
+      || step.status === 'ERROR'
+      || step.status === 'CORTEX_STEP_STATUS_ERROR'
+    ) {
       pendingApproval = null
       lastConclusionAt = 0
-      const rawErr = cleanForChat(redactText(String(step.content || '').trim()), 400)
+      const rawErr = extractAntigravityErrorStepText(step)
       const errText = rawErr || '执行流异常中断'
       if (trailingError && trailingError.text === errText) {
         trailingError.count += 1
@@ -657,10 +680,31 @@ export function parseAntigravityTranscript(jsonlText, {
     }
   }
 
+  if (
+    !trailingError
+    && !pendingApproval
+    && liveStatus !== 'CASCADE_RUN_STATUS_RUNNING'
+    && liveError?.message
+    && lastConclusionAt < lastUserInputAt
+  ) {
+    const liveErrText = cleanForChat(redactText(String(liveError.message || '').trim()), 400)
+    if (liveErrText) {
+      trailingError = {
+        text: liveErrText,
+        count: 1,
+        time: Number(liveError.at) || lastActivity,
+      }
+    }
+  }
+
+  let trailingErrorBubbleText = ''
   if (trailingError) {
-    const errBubbleText = trailingError.count > 1
-      ? `⚠️ 执行中断（连续发生 ${trailingError.count} 次）：${trailingError.text}`
-      : `⚠️ 执行中断：${trailingError.text}`
+    const resolvedErrModel = resolveAntigravityModelLabel(liveModel || transcriptModel)
+    const errBubbleText = formatAntigravityTurnErrorNotice(trailingError.text, resolvedErrModel, {
+      genericPrefix: '⚠️ 执行中断',
+      repeatCount: trailingError.count,
+    })
+    trailingErrorBubbleText = errBubbleText
     transcript.push({
       index: transcript.length,
       role: 'assistant',
@@ -1020,15 +1064,27 @@ export function parseAntigravityTranscript(jsonlText, {
     && lastStep.status !== 'RUNNING'
     && lastStepTools.length === 0
     && Boolean(String(lastStep.content || '').trim())
-  const isErrorStep = lastStepType === 'ERROR_MESSAGE' || lastStep.status === 'ERROR' || Boolean(trailingError)
+  const isErrorStep = lastStepType === 'ERROR_MESSAGE'
+    || lastStepType === 'CORTEX_STEP_TYPE_ERROR_MESSAGE'
+    || lastStep.status === 'ERROR'
+    || lastStep.status === 'CORTEX_STEP_STATUS_ERROR'
+    || Boolean(trailingError)
   const hasFinalConclusion = isConcludedStep
     || (!hasActiveBackgroundTask && !isLsRunning && !isErrorStep && lastConclusionAt > 0 && lastConclusionAt >= lastUserInputAt)
   const isMidTurn = !revertedToEmpty && (hasActiveBackgroundTask || isLsRunning || (!hasFinalConclusion && !isErrorStep))
 
+  const isTerminalQuotaOrFatalError = Boolean(
+    trailingError
+    && (
+      liveStatus === 'CASCADE_RUN_STATUS_IDLE'
+      || /quota|exhausted|resource_exhausted|usage.?limit|limit reached|insufficient.*(?:quota|balance|credit)|out of (?:quota|credits?)|billing|\b429\b|rate.?limit|too many requests|sign in|not logged in|unauthenticated|unauthorized|\b401\b|oauth|expired.*token|context.*(?:length|limit|window)|token.*limit|too long|max.*tokens/i.test(trailingError.text)
+    ),
+  )
+
   const isRecentlyActive = isLsRunning
     || hasActiveBackgroundTask
     || (isMidTurn && (now - lastActivity < 300_000) && liveStatus !== 'CASCADE_RUN_STATUS_IDLE')
-    || (isErrorStep && (now - lastActivity < 15_000))
+    || (isErrorStep && !isTerminalQuotaOrFatalError && (now - lastActivity < 15_000))
 
   const status = pendingApproval
     ? 'approval'
@@ -1118,8 +1174,11 @@ export function parseAntigravityTranscript(jsonlText, {
     updatedAt: lastActivity,
     lastUserInputAt,
     lastConclusionAt: effectiveLastConclusionAt,
-    lastInterruptedAt: isErrorStep ? lastActivity : 0,
-    lastOutput: lastConclusionText || lastOutput || String(slicedTranscript.at(-1)?.text || '').slice(0, 400) || (revertedToEmpty ? '↩ 已撤回到对话起点，可重新输入指令' : ''),
+    lastInterruptedAt: isErrorStep ? (trailingError?.time || lastActivity) : 0,
+    ...(trailingErrorBubbleText ? { lastError: trailingErrorBubbleText } : {}),
+    lastOutput: trailingErrorBubbleText
+      ? trailingErrorBubbleText.slice(0, 400)
+      : (lastConclusionText || lastOutput || String(slicedTranscript.at(-1)?.text || '').slice(0, 400) || (revertedToEmpty ? '↩ 已撤回到对话起点，可重新输入指令' : '')),
     runningSummary: runningSummary || lastOutput,
     queuedSteers: [],
     changedFiles,

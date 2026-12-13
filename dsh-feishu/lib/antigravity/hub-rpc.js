@@ -101,14 +101,35 @@ export function compareTrajectoryCandidates(a, b) {
   return addrB.localeCompare(addrA)
 }
 
-async function fetchTrajectoryPlanModel(hub, cid, sum, fetchImpl) {
-  const stepKey = String(sum.lastUserInputStepIndex ?? 0)
+function extractStepErrorMessage(step) {
+  if (!step || typeof step !== 'object') return ''
+  const raw =
+    step.errorMessage?.error?.userErrorMessage
+    || step.errorMessage?.error?.shortError
+    || step.errorMessage?.error?.message
+    || step.error?.userErrorMessage
+    || step.error?.shortError
+    || step.error?.message
+    || step.error_message
+    || (typeof step.error === 'string' ? step.error : '')
+    || (typeof step.content === 'string' ? step.content : '')
+    || (typeof step.message === 'string' ? step.message : '')
+  return String(raw || '').replace(/\s+/g, ' ').trim()
+}
+
+async function fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl) {
+  const stepKey = sum.status === 'CASCADE_RUN_STATUS_RUNNING'
+    ? `${sum.lastUserInputStepIndex ?? 0}:run`
+    : `${sum.lastUserInputStepIndex ?? 0}:${sum.stepCount ?? 0}`
   const modelCacheKey = `${hub.address}:${cid}`
   const cachedModelEntry = liveTrajectoryModelCache.get(modelCacheKey)
-  if (cachedModelEntry && cachedModelEntry.stepKey === stepKey && cachedModelEntry.planModel) {
-    return cachedModelEntry.planModel
+  if (cachedModelEntry && cachedModelEntry.stepKey === stepKey) {
+    return {
+      planModel: cachedModelEntry.planModel || '',
+      liveError: cachedModelEntry.liveError || null,
+    }
   }
-  if (sum.lastUserInputStepIndex === undefined) return ''
+  if (sum.lastUserInputStepIndex === undefined) return { planModel: '', liveError: null }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 800)
   timer.unref?.()
@@ -128,28 +149,66 @@ async function fetchTrajectoryPlanModel(hub, cid, sum, fetchImpl) {
         signal: controller.signal,
       },
     )
-    if (!stepResp?.ok) return ''
+    if (!stepResp?.ok) return { planModel: '', liveError: null }
     const stepData = await stepResp.json().catch(() => null)
     const steps = Array.isArray(stepData?.steps) ? stepData.steps : []
+    let foundModel = ''
+    let foundLiveError = null
+    let sawAssistantConclusion = false
     for (let i = steps.length - 1; i >= 0; i -= 1) {
-      const pm = steps[i]?.userInput?.userConfig?.plannerConfig?.planModel
-        || steps[i]?.metadata?.generatorModel
-      if (pm) {
-        const foundModel = String(pm).trim()
-        liveTrajectoryModelCache.set(modelCacheKey, { stepKey, planModel: foundModel })
-        if (liveTrajectoryModelCache.size > 300) {
-          const oldest = liveTrajectoryModelCache.keys().next().value
-          liveTrajectoryModelCache.delete(oldest)
-        }
-        return foundModel
+      const st = steps[i]
+      if (!st || typeof st !== 'object') continue
+      if (!foundModel) {
+        const pm = st.userInput?.userConfig?.plannerConfig?.planModel
+          || st.metadata?.generatorModel
+        if (pm) foundModel = String(pm).trim()
       }
+      if (!foundLiveError && !sawAssistantConclusion) {
+        const stType = String(st.type || '')
+        const stStatus = String(st.status || '')
+        const isErr = stType === 'CORTEX_STEP_TYPE_ERROR_MESSAGE'
+          || stType === 'ERROR_MESSAGE'
+          || stStatus === 'CORTEX_STEP_STATUS_ERROR'
+          || stStatus === 'ERROR'
+          || Boolean(st.errorMessage)
+        if (isErr) {
+          const msg = extractStepErrorMessage(st)
+          if (msg) {
+            const errAt = Date.parse(st.metadata?.createdAt || st.created_at || '') || parseSummaryModifiedMs(sum) || Date.now()
+            foundLiveError = { message: msg.slice(0, 420), at: errAt }
+          }
+        } else if (
+          (stType === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' || stType === 'PLANNER_RESPONSE')
+          && String(st.plannerResponse?.response || st.plannerResponse?.modifiedResponse || st.content || '').trim()
+        ) {
+          sawAssistantConclusion = true
+        } else if (stType === 'CORTEX_STEP_TYPE_USER_INPUT' || stType === 'USER_INPUT') {
+          sawAssistantConclusion = true
+        }
+      }
+      if (foundModel && (foundLiveError || sawAssistantConclusion)) break
+    }
+    if (foundModel || foundLiveError) {
+      liveTrajectoryModelCache.set(modelCacheKey, {
+        stepKey,
+        planModel: foundModel || cachedModelEntry?.planModel || '',
+        liveError: foundLiveError,
+      })
+      if (liveTrajectoryModelCache.size > 300) {
+        const oldest = liveTrajectoryModelCache.keys().next().value
+        liveTrajectoryModelCache.delete(oldest)
+      }
+    }
+    return {
+      planModel: foundModel || cachedModelEntry?.planModel || '',
+      liveError: foundLiveError,
     }
   } catch {
     // ignore step model lookup failure
   } finally {
     clearTimeout(timer)
   }
-  return ''
+  return { planModel: cachedModelEntry?.planModel || '', liveError: null }
 }
 
 export async function loadLiveTrajectorySummaries({
@@ -238,8 +297,9 @@ export async function loadLiveTrajectorySummaries({
       map.set(cid, sum)
       if (sum.lastUserInputStepIndex !== undefined) {
         modelLookups.push(
-          fetchTrajectoryPlanModel(hub, cid, sum, fetchImpl).then(foundModel => {
-            if (foundModel) sum.planModel = foundModel
+          fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl).then(({ planModel, liveError }) => {
+            if (planModel) sum.planModel = planModel
+            if (liveError) sum.liveError = liveError
           }),
         )
       }

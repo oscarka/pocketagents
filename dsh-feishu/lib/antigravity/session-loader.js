@@ -698,8 +698,10 @@ export async function loadAntigravityIdeSessions({
           effectiveNativeWorkspace = { cwd: '', project: '无项目', noWorkspace: true }
         }
       }
+      const liveError = liveSummary?.liveError || null
+      const liveErrorKey = liveError?.message ? `${liveError.at || 0}:${String(liveError.message).slice(0, 60)}` : ''
       const wsCacheKey = `${effectiveNativeWorkspace?.project || ''}:${effectiveNativeWorkspace?.noWorkspace ? 1 : 0}`
-      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${wsCacheKey}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}`
+      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${wsCacheKey}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}:${liveErrorKey}`
       const cached = sessionParseCache.get(item.convId)
       if (cached && cached.cacheKey === cacheKey && cached.session) {
         if (cached.session.isSubagent) {
@@ -773,6 +775,7 @@ export async function loadAntigravityIdeSessions({
         liveStatus,
         liveModel,
         liveLastModifiedMs,
+        liveError,
         hasLiveSummary,
         liveWaitingSteps,
         liveTrajectoryMeta: liveTrajMeta,

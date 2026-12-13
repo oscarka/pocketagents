@@ -2273,6 +2273,13 @@ const REGEX_ZH_TO_EN = [
   [/^⚠️ 语音识别已停止：(.+)$/, '⚠️ Speech recognition stopped: $1'],
   [/^⚠️ 电脑「(.+)」升级失败：(.+)$/, (_, host, err) => `⚠️ Computer "${host}" upgrade failed: ${translateZhStringToEn(err)}`],
   [/^⏳ 电脑「(.+)」仍在后台拉取更新，稍后下拉刷新即可查看最新版本号$/, '⏳ Computer "$1" is still updating in the background — pull to refresh shortly'],
+  [/^⚠️ 当前模型额度已用完（请切换底部模型后重试）(?:（连续发生 (\d+) 次）)?：(.+)$/, (_, n, detail) => `⚠️ Model quota exhausted (switch model below and retry)${n ? ` (${n}x)` : ''}: ${detail}`],
+  [/^⚠️ 模型当前限流或繁忙（可稍候或切换模型重试）(?:（连续发生 (\d+) 次）)?：(.+)$/, (_, n, detail) => `⚠️ Model rate-limited or busy (retry shortly or switch model)${n ? ` (${n}x)` : ''}: ${detail}`],
+  [/^🔑 Antigravity 登录态已失效（请在电脑重新登录 agy CLI）(?:（连续发生 (\d+) 次）)?：(.+)$/, (_, n, detail) => `🔑 Antigravity session expired (sign in to agy CLI on your computer)${n ? ` (${n}x)` : ''}: ${detail}`],
+  [/^⚠️ 对话上下文超长（建议新建对话继续）(?:（连续发生 (\d+) 次）)?：(.+)$/, (_, n, detail) => `⚠️ Context length limit reached (start a new chat to continue)${n ? ` (${n}x)` : ''}: ${detail}`],
+  [/^⚠️ Antigravity 执行报错(?:（连续发生 (\d+) 次）)?：(.+)$/, (_, n, detail) => `⚠️ Antigravity error${n ? ` (${n}x)` : ''}: ${detail}`],
+  [/^⚠️ 执行中断（连续发生 (\d+) 次）：(.+)$/, '⚠️ Execution interrupted ($1x): $2'],
+  [/^⚠️ 执行中断：(.+)$/, '⚠️ Execution interrupted: $1'],
   [/^工作区：(.+)$/, 'Workspaces: $1'],
 ];
 

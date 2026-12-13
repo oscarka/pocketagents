@@ -8,6 +8,7 @@ import {
   buildEnhancedApprovalOptions,
   SYNTHETIC_ALWAYS_OPTION_ID,
 } from './permission-policy.js'
+import { redactText } from './redact.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -192,6 +193,111 @@ function extractAcpTextFromContent(content) {
   return ''
 }
 
+function extractReadableErrorData(data) {
+  if (!data) return ''
+  if (typeof data === 'string') return data.trim()
+  if (typeof data === 'number' || typeof data === 'boolean') return String(data)
+  if (Array.isArray(data)) {
+    return data.map(extractReadableErrorData).filter(Boolean).join('; ').trim()
+  }
+  if (typeof data === 'object') {
+    const parts = []
+    const pushPart = val => {
+      const s = typeof val === 'string'
+        ? val.trim()
+        : (val && typeof val === 'object' ? extractReadableErrorData(val) : '')
+      if (s && !parts.some(p => p.includes(s) || s.includes(p))) {
+        parts.push(s)
+      }
+    }
+    pushPart(data.userErrorMessage)
+    pushPart(data.shortError)
+    pushPart(data.message)
+    pushPart(data.detail)
+    pushPart(data.details)
+    pushPart(data.error)
+    pushPart(data.reason)
+    if (data.resetTime || data.reset_time) {
+      pushPart(`reset: ${String(data.resetTime || data.reset_time).trim()}`)
+    }
+    if (data.retryAfter || data.retry_after) {
+      pushPart(`retry after: ${String(data.retryAfter || data.retry_after).trim()}`)
+    }
+    if (parts.length > 0) return parts.join(' · ')
+    try {
+      const serialized = JSON.stringify(data)
+      if (serialized && serialized !== '{}' && serialized !== '[]') {
+        return serialized.slice(0, 320)
+      }
+    } catch {
+      // ignore circular JSON
+    }
+  }
+  return ''
+}
+
+const GENERIC_ACP_ERROR_RE = /^(?:internal error|server error|acp rpc error|unknown error|request failed|error|acp process (?:exit|closed|error)|执行中断)$/i
+
+/**
+ * Extract a concise, human-readable, redacted error message from a JSON-RPC error object
+ * (combining `message` and structured/string `data`, where ACP returns quota/reset details).
+ */
+export function formatAcpRpcError(errObj) {
+  if (!errObj) return 'ACP RPC error'
+  if (typeof errObj === 'string') {
+    const clean = redactText(errObj).replace(/\s+/g, ' ').trim()
+    return (clean || 'ACP RPC error').slice(0, 420)
+  }
+  const msg = String(errObj.message || '').replace(/\s+/g, ' ').trim()
+  const dataDetail = extractReadableErrorData(errObj.data ?? errObj.details ?? errObj.error)
+    .replace(/\s+/g, ' ')
+    .trim()
+  let combined = ''
+  if (msg && dataDetail) {
+    if (msg.toLowerCase().includes(dataDetail.toLowerCase())) {
+      combined = msg
+    } else if (dataDetail.toLowerCase().includes(msg.toLowerCase()) || GENERIC_ACP_ERROR_RE.test(msg)) {
+      combined = dataDetail
+    } else {
+      combined = `${msg}: ${dataDetail}`
+    }
+  } else {
+    combined = msg || dataDetail || (errObj.code !== undefined ? `ACP error ${errObj.code}` : 'ACP RPC error')
+  }
+  return redactText(combined).replace(/\s+/g, ' ').trim().slice(0, 420) || 'ACP RPC error'
+}
+
+/**
+ * Classify raw Antigravity ACP / transcript errors (quota exhausted, rate limit, auth expired,
+ * context length, etc.) into clear user-facing notices while preserving exact raw details.
+ */
+export function formatAntigravityTurnErrorNotice(
+  rawErr,
+  modelLabel = '',
+  { genericPrefix = '⚠️ Antigravity 执行报错', repeatCount = 1 } = {},
+) {
+  const detail = redactText(String(rawErr || '').replace(/\s+/g, ' ').trim()).slice(0, 380) || '执行流异常中断'
+  const cleanModel = String(modelLabel || '').trim()
+  const modelTag = cleanModel && !detail.toLowerCase().includes(cleanModel.toLowerCase())
+    ? `[${cleanModel}] `
+    : ''
+  const repeatSuffix = Number(repeatCount) > 1 ? `（连续发生 ${Number(repeatCount)} 次）` : ''
+
+  if (/quota|exhausted|resource_exhausted|usage.?limit|limit reached|insufficient.*(?:quota|balance|credit)|out of (?:quota|credits?)|billing/i.test(detail)) {
+    return `⚠️ 当前模型额度已用完（请切换底部模型后重试）${repeatSuffix}：${modelTag}${detail}`
+  }
+  if (/\b429\b|rate.?limit|too many requests|overloaded|capacity|temporarily unavailable|\b503\b|service unavailable|high demand/i.test(detail)) {
+    return `⚠️ 模型当前限流或繁忙（可稍候或切换模型重试）${repeatSuffix}：${modelTag}${detail}`
+  }
+  if (/sign in|not logged in|unauthenticated|unauthorized|\b401\b|oauth|expired.*token|invalid.*credentials/i.test(detail)) {
+    return `🔑 Antigravity 登录态已失效（请在电脑重新登录 agy CLI）${repeatSuffix}：${detail}`
+  }
+  if (/context.*(?:length|limit|window)|token.*limit|too long|max.*tokens|prompt.*too.*large/i.test(detail)) {
+    return `⚠️ 对话上下文超长（建议新建对话继续）${repeatSuffix}：${detail}`
+  }
+  return `${genericPrefix}${repeatSuffix}：${detail}`
+}
+
 /**
  * Persistent official Agent Client Protocol (`agy acp --stdio --app-data-dir=antigravity`) bridge.
  *
@@ -240,6 +346,10 @@ export class AntigravityAcpClient {
     this.loadedSessions = new Set()
     // Active turns launched via ACP: convId -> { status, startedAt, updatedAt, text, thinking, tools, modelId, cwd }
     this.activeTurns = new Map()
+    // Recent ACP turn errors keyed by raw conversationId (15-min TTL) so HubAgent surfaces quota/model failures cleanly
+    this.recentTurnErrors = new Map()
+    // Short ring buffer of recent stderr lines to enrich terse RPC/process-exit errors
+    this.recentStderrLines = []
     // Pending Agent->Client `session/request_permission` callbacks keyed by approval code (AGY-ACP-...)
     this.pendingPermissions = new Map()
     // Cached live model catalog returned by `session/resume` or `session/new`
@@ -295,9 +405,19 @@ export class AntigravityAcpClient {
       child.stdout?.on('data', chunk => this._handleStdoutChunk(String(chunk || '')))
       child.stderr?.setEncoding?.('utf8')
       child.stderr?.on('data', chunk => {
-        const txt = String(chunk || '').trim()
-        if (txt && /not logged in|please sign in|unauthorized/i.test(txt)) {
-          this.authenticated = false
+        const rawLines = String(chunk || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+        const now = Date.now()
+        for (const line of rawLines) {
+          if (/not logged in|please sign in|unauthorized/i.test(line)) {
+            this.authenticated = false
+          }
+          const clean = redactText(line).slice(0, 300)
+          if (clean) {
+            this.recentStderrLines.push({ text: clean, at: now })
+            if (this.recentStderrLines.length > 8) {
+              this.recentStderrLines.splice(0, this.recentStderrLines.length - 8)
+            }
+          }
         }
       })
       child.on('error', err => {
@@ -318,7 +438,7 @@ export class AntigravityAcpClient {
             clientCapabilities: {},
             clientInfo: {
               name: 'PocketAgents',
-              version: '1.0.1',
+              version: '1.0.3',
             },
           },
           12_000,
@@ -441,7 +561,7 @@ export class AntigravityAcpClient {
       this.pendingRpc.delete(msg.id)
       clearTimeout(waiter.timer)
       if (msg.error) {
-        const errMsg = String(msg.error?.message || msg.error?.data || 'ACP RPC error')
+        const errMsg = formatAcpRpcError(msg.error)
         if (/sign in|not logged in|auth|unauthenticated/i.test(errMsg)) {
           this.authenticated = false
         }
@@ -612,7 +732,65 @@ export class AntigravityAcpClient {
       if (title) {
         turn.runningSummary = `🔧 正在执行: ${title}`.slice(0, 180)
       }
+    } else if (kind === 'error' || update.error) {
+      const errDetail = formatAcpRpcError(update.error || update)
+      if (errDetail) {
+        turn.streamError = errDetail
+        turn.runningSummary = `⚠️ ${errDetail}`.slice(0, 180)
+      }
     }
+  }
+
+  _getRecentStderrErrorHint(sinceMs = Date.now() - 8000) {
+    for (let i = this.recentStderrLines.length - 1; i >= 0; i -= 1) {
+      const item = this.recentStderrLines[i]
+      if (!item || item.at < sinceMs) break
+      if (/quota|exhausted|resource_exhausted|\b429\b|rate.?limit|overloaded|capacity|unauthenticated|unauthorized|\b401\b|\b403\b|forbidden|billing|credit|context.*length|token.*limit|\berror\b|\bfailed\b/i.test(item.text)) {
+        return item.text
+      }
+    }
+    return ''
+  }
+
+  _recordTurnError(rawId, rawErr, modelLabel = '') {
+    const now = Date.now()
+    let effectiveRaw = String(rawErr || '').replace(/\s+/g, ' ').trim()
+    if (!effectiveRaw || GENERIC_ACP_ERROR_RE.test(effectiveRaw)) {
+      const stderrHint = this._getRecentStderrErrorHint(now - 8000)
+      if (stderrHint) {
+        effectiveRaw = effectiveRaw && !stderrHint.toLowerCase().includes(effectiveRaw.toLowerCase())
+          ? `${effectiveRaw}: ${stderrHint}`
+          : stderrHint
+      }
+    }
+    effectiveRaw = redactText(effectiveRaw || '执行中断').slice(0, 420)
+    const cleanModel = String(modelLabel || '').trim()
+    const text = formatAntigravityTurnErrorNotice(effectiveRaw, cleanModel)
+    const entry = {
+      sessionId: rawId,
+      rawError: effectiveRaw,
+      text,
+      model: cleanModel,
+      at: now,
+    }
+    this.recentTurnErrors.set(rawId, entry)
+    for (const [k, v] of this.recentTurnErrors.entries()) {
+      if (!v || now - v.at > 15 * 60_000) this.recentTurnErrors.delete(k)
+    }
+    while (this.recentTurnErrors.size > 60) {
+      const oldest = this.recentTurnErrors.keys().next().value
+      if (!oldest) break
+      this.recentTurnErrors.delete(oldest)
+    }
+    this.logger?.warn?.(
+      `[dsh-feishu] Antigravity ACP turn error (${String(rawId).slice(0, 8)}${cleanModel ? ` / ${cleanModel}` : ''}): ${effectiveRaw.slice(0, 320)}`,
+    )
+    return entry
+  }
+
+  clearTurnError(sessionId) {
+    const rawId = String(sessionId || '').replace(/^agy-ide:/, '').trim()
+    if (rawId) this.recentTurnErrors.delete(rawId)
   }
 
   _captureModelsFromSessionResult(result) {
@@ -722,6 +900,7 @@ export class AntigravityAcpClient {
     text = '',
     cwd = '',
     model = '',
+    modelLabel = '',
     imagePaths = [],
   } = {}) {
     const rawId = String(sessionId || '').replace(/^agy-ide:/, '').trim()
@@ -735,6 +914,8 @@ export class AntigravityAcpClient {
     }
 
     const effectiveCwd = String(cwd || this.home || process.cwd()).trim()
+    const effectiveModelLabel = String(modelLabel || model || '').trim()
+    this.recentTurnErrors.delete(rawId)
     const wasAlreadyLoaded = this.loadedSessions.has(rawId)
     if (!wasAlreadyLoaded) {
       try {
@@ -770,9 +951,11 @@ export class AntigravityAcpClient {
       updatedAt: now,
       text: '',
       thinking: '',
+      streamError: '',
       runningSummary: '💭 正在通过官方 agy ACP 执行...',
       cwd: effectiveCwd,
       model,
+      modelLabel: effectiveModelLabel,
     })
 
     // Keep the ACP session loaded across turns: Antigravity's `session/close` calls
@@ -781,8 +964,31 @@ export class AntigravityAcpClient {
     // `revert_to_step` (`releaseSession()`) should send `session/close`.
     const dispatchPrompt = async canRetryStaleSession => {
       try {
-        await this._sendRequest('session/prompt', { sessionId: rawId, prompt: promptBlocks }, 30 * 60_000)
+        const promptRes = await this._sendRequest('session/prompt', { sessionId: rawId, prompt: promptBlocks }, 30 * 60_000)
         const cur = this.activeTurns.get(rawId)
+        const stopReason = String(promptRes?.stopReason || '').trim().toLowerCase()
+        const explicitResError = promptRes?.error
+          ? formatAcpRpcError(promptRes.error)
+          : (stopReason === 'error' || stopReason === 'refusal')
+            ? formatAcpRpcError(promptRes?.errorMessage || promptRes?.message || cur?.streamError || `ACP stopped (${stopReason})`)
+            : (!cur?.text && cur?.streamError)
+              ? cur.streamError
+              : ''
+        if (explicitResError) {
+          const recorded = this._recordTurnError(rawId, explicitResError, effectiveModelLabel)
+          if (cur && cur.turnToken === turnToken) {
+            cur.status = 'error'
+            cur.error = recorded.rawError
+            cur.updatedAt = Date.now()
+          }
+          setTimeout(() => {
+            const latest = this.activeTurns.get(rawId)
+            if (latest && latest.turnToken === turnToken && latest.status === 'error') this.activeTurns.delete(rawId)
+          }, 6000).unref?.()
+          this.onStateChange?.('turn_error', { sessionId: rawId, error: recorded.rawError, text: recorded.text })
+          return
+        }
+        this.recentTurnErrors.delete(rawId)
         if (cur && cur.turnToken === turnToken) {
           cur.status = 'done'
           cur.updatedAt = Date.now()
@@ -817,16 +1023,18 @@ export class AntigravityAcpClient {
           }
         }
         const cur = this.activeTurns.get(rawId)
+        const rawErrMsg = String(err?.message || cur?.streamError || '执行中断')
+        const recorded = this._recordTurnError(rawId, rawErrMsg, effectiveModelLabel)
         if (cur && cur.turnToken === turnToken) {
           cur.status = 'error'
-          cur.error = err?.message || '执行中断'
+          cur.error = recorded.rawError
           cur.updatedAt = Date.now()
         }
         setTimeout(() => {
           const latest = this.activeTurns.get(rawId)
           if (latest && latest.turnToken === turnToken && latest.status === 'error') this.activeTurns.delete(rawId)
         }, 6000).unref?.()
-        this.onStateChange?.('turn_error', { sessionId: rawId, error: err?.message })
+        this.onStateChange?.('turn_error', { sessionId: rawId, error: recorded.rawError, text: recorded.text })
       }
     }
 
@@ -947,6 +1155,7 @@ export class AntigravityAcpClient {
     const hadSession = this.loadedSessions.has(rawId) || this.activeTurns.has(rawId)
     this.loadedSessions.delete(rawId)
     this.activeTurns.delete(rawId)
+    this.recentTurnErrors.delete(rawId)
     if (hadSession && this.isAlive()) {
       await this._sendRequest('session/close', { sessionId: rawId }, 1500).catch(() => {})
     }
@@ -1052,6 +1261,7 @@ export class AntigravityAcpClient {
   }
 
   getActiveOverlays() {
+    const now = Date.now()
     const runningByRawId = new Map()
     for (const [rawId, turn] of this.activeTurns.entries()) {
       if (turn.status === 'running' || turn.status === 'approval') {
@@ -1062,7 +1272,15 @@ export class AntigravityAcpClient {
       const { rpcRequestId: _id, rawOptions: _opts, ...pub } = p
       return pub
     })
-    return { runningByRawId, approvals }
+    const errorByRawId = new Map()
+    for (const [rawId, errEntry] of this.recentTurnErrors.entries()) {
+      if (!errEntry || now - errEntry.at > 15 * 60_000) {
+        this.recentTurnErrors.delete(rawId)
+        continue
+      }
+      errorByRawId.set(rawId, { ...errEntry })
+    }
+    return { runningByRawId, approvals, errorByRawId }
   }
 }
 

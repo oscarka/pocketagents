@@ -678,6 +678,7 @@ export async function executeAntigravityIdeAction(action, {
           text,
           cwd: preferredCwd,
           model: action?.model,
+          modelLabel: action?.modelLabel || action?.model || '',
           imagePaths: action?.imagePaths,
         })
         if (acpRes?.ok) return acpRes
