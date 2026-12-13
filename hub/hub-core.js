@@ -69,12 +69,16 @@ export class HubCore {
     this.pushedApprovalCodes = new Set()
     this.pendingApprovalPushTimers = new Map()
     this.pendingCompletionPushTimers = new Map()
+    this.pendingFailurePushTimers = new Map()
     this.pushedCompletionSigs = new Map()
+    this.pushedFailureSigs = new Map()
     this.sessionReadState = new Map()
     this.sessionPinState = new Map()
     this.lastObservedHarnessPin = new Map()
     this.hostTaskStates = new Map()
+    this.hostTaskTurnStates = new Map()
     this.lastObservedConclusionSigs = new Map()
+    this.lastObservedInterruptedSigs = new Map()
     this.pushHistory = []
     this.securityEvents = []
     this.securityIpHits = new Map()

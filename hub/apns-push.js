@@ -190,6 +190,46 @@ export function resolveApnsAuthority(deviceEnv = '', configDefaultEnv = 'auto') 
   return APNS_HOST_PRODUCTION
 }
 
+function truncateUtf8Bytes(input = '', maxBytes = 64) {
+  const str = String(input || '').trim()
+  if (!str || maxBytes <= 0) return ''
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str
+  let out = ''
+  let bytes = 0
+  for (const ch of str) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > maxBytes) break
+    out += ch
+    bytes += chBytes
+  }
+  return out
+}
+
+/**
+ * Compute an Apple APNs `apns-collapse-id` (max 64 UTF-8 bytes) that stays unique
+ * across distinct turns (`completed` / `failed`) and distinct `approval` codes within
+ * the same session so unread lock-screen notifications do not overwrite each other.
+ */
+export function buildApnsCollapseId(payloadObj = {}) {
+  const explicit = String(payloadObj?.collapseId || '').trim()
+  if (explicit) return truncateUtf8Bytes(explicit, 64)
+  const baseTag = String(payloadObj?.tag || '').trim()
+  if (!baseTag) return ''
+  const eventType = String(payloadObj?.data?.type || '').trim().toLowerCase()
+  let rawSuffix = ''
+  if (eventType === 'completed' || eventType === 'failed') {
+    const turnKey = String(payloadObj?.data?.turnKey || '').replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 20)
+    if (turnKey) rawSuffix = `:${turnKey}`
+  } else if (eventType === 'approval') {
+    const code = String(payloadObj?.data?.code || '').replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 24)
+    if (code) rawSuffix = `:${code}`
+  }
+  if (!rawSuffix) return truncateUtf8Bytes(baseTag, 64)
+  const suffixBytes = Buffer.byteLength(rawSuffix, 'utf8')
+  const baseBudget = Math.max(8, 64 - suffixBytes)
+  return `${truncateUtf8Bytes(baseTag, baseBudget)}${rawSuffix}`
+}
+
 export function buildApnsPayload(payloadObj = {}) {
   const title = String(payloadObj.title || 'PocketAgents 通知').slice(0, 120)
   const body = String(payloadObj.body || '').slice(0, 320)
@@ -259,7 +299,7 @@ export async function sendApnsNotification(
   const authority = resolveApnsAuthority(deviceRecord?.apnsEnv, cfg.defaultEnv)
   const jwt = createApnsProviderJwt(cfg)
   const bodyJson = JSON.stringify(buildApnsPayload(payloadObj))
-  const collapseId = String(payloadObj.tag || '').trim().slice(0, 64)
+  const collapseId = buildApnsCollapseId(payloadObj)
 
   const reqHeaders = {
     ':method': 'POST',

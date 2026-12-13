@@ -428,7 +428,7 @@ export function formatWebPushNotification({
   }
 
   if (kind === 'failed') {
-    const rawErr = String(task?.lastOutput || '').trim()
+    const rawErr = String(task?.lastError || task?.lastOutput || '').trim()
     const errBody = rawErr && rawErr.startsWith('⚠️')
       ? shortenPathInText(rawErr, cwd).slice(0, 84)
       : extractCleanConclusionPushBody(rawErr, { cwd, maxChars: 84 })

@@ -242,6 +242,23 @@ export function parseAntigravityTranscript(jsonlText, {
   let pendingApproval = null
   let trailingError = null
   const pendingBackgroundTaskIds = new Set()
+  const pendingBackgroundTaskAddedAt = new Map()
+  const addPendingBackgroundTask = (taskId, ts = 0) => {
+    if (!taskId) return
+    pendingBackgroundTaskIds.add(taskId)
+    if (Number.isFinite(ts) && ts > 0) {
+      pendingBackgroundTaskAddedAt.set(taskId, ts)
+    }
+  }
+  const deletePendingBackgroundTask = taskId => {
+    if (!taskId) return
+    pendingBackgroundTaskIds.delete(taskId)
+    pendingBackgroundTaskAddedAt.delete(taskId)
+  }
+  const clearPendingBackgroundTasks = () => {
+    pendingBackgroundTaskIds.clear()
+    pendingBackgroundTaskAddedAt.clear()
+  }
   const unassignedSubagentTools = []
   const subagentToolByConvId = new Map()
   const subagentCreatedAtByConvId = new Map()
@@ -279,22 +296,24 @@ export function parseAntigravityTranscript(jsonlText, {
       lastActivity = stepTime
     }
 
-    if (stepType === 'SYSTEM_MESSAGE' || (typeof step.content === 'string' && step.content.includes('<SYSTEM_MESSAGE>'))) {
+    const isSystemMessageStep = stepType === 'SYSTEM_MESSAGE'
+      || (stepType === 'USER_INPUT' && typeof step.content === 'string' && step.content.includes('<SYSTEM_MESSAGE>'))
+    if (isSystemMessageStep) {
       const sysContent = String(step.content || '')
       const isStillRunningNotice = /\b(?:Background command is still running after|still running after \d+s)\b/i.test(sysContent)
       for (const m of sysContent.matchAll(/Task id "([^"]+)" (?:finished|was cancell?ed|cancell?ed|failed|timed out)/gi)) {
-        if (m[1]) pendingBackgroundTaskIds.delete(m[1].trim().replace(/[.,;]+$/, ''))
+        if (m[1]) deletePendingBackgroundTask(m[1].trim().replace(/[.,;]+$/, ''))
       }
       for (const m of sysContent.matchAll(/sender=([^\s\r\n>]+)/g)) {
         if (m[1]) {
           const senderId = m[1].trim().replace(/[.,;]+$/, '')
           if (isStillRunningNotice) {
-            if (senderId.includes('/task-')) {
-              pendingBackgroundTaskIds.add(senderId)
+            if (/^[A-Za-z0-9._:-]+\/task-[A-Za-z0-9._-]+$/i.test(senderId)) {
+              addPendingBackgroundTask(senderId, stepTime || lastActivity)
             }
             continue
           }
-          pendingBackgroundTaskIds.delete(senderId)
+          deletePendingBackgroundTask(senderId)
           const subTool = subagentToolByConvId.get(senderId)
           if (subTool) {
             subTool.subagentStatus = 'done'
@@ -352,7 +371,8 @@ export function parseAntigravityTranscript(jsonlText, {
       }
       if (!userText) continue
       pendingApproval = null // Previous approval is resolved once user inputs
-      pendingBackgroundTaskIds.clear()
+      clearPendingBackgroundTasks()
+      unassignedSubagentTools.length = 0
       lastConclusionAt = 0
       lastResponseWasInterimWaiting = false
       lastConclusionText = ''
@@ -462,6 +482,16 @@ export function parseAntigravityTranscript(jsonlText, {
         }
       }
 
+      // Clear any prior transient ERROR_MESSAGE once the model resumes with a non-error PLANNER_RESPONSE
+      // (including silent read-only tools like read_file/grep that `continue` below).
+      if (
+        step.status !== 'ERROR'
+        && step.status !== 'CORTEX_STEP_STATUS_ERROR'
+        && (tools.length > 0 || rawContent || rawThinking)
+      ) {
+        trailingError = null
+      }
+
       // Filter silent read-only steps or pure thinking-only steps that have no user-facing content, unless it's the very last step
       const allSilent = tools.length > 0 && tools.every(t => SILENT_TOOLS.has(t.name))
       if ((allSilent || tools.length === 0) && !rawContent && (!artifacts || artifacts.length === 0) && i < lines.length - 1) {
@@ -486,7 +516,13 @@ export function parseAntigravityTranscript(jsonlText, {
         lastResponseWasInterimWaiting = false
         runningSummary = `🔧 正在执行: ${tools.map(t => t.summary || t.name).join(' · ')}`.slice(0, 240)
       } else if (asstText && step.status !== 'RUNNING') {
-        if (pendingBackgroundTaskIds.size > 0) {
+        const curStepTs = stepTime || lastActivity
+        const hasFreshPendingBg = pendingBackgroundTaskIds.size > 0 && [...pendingBackgroundTaskIds].some(id => {
+          if (subagentToolByConvId.has(id)) return true
+          const addedAt = pendingBackgroundTaskAddedAt.get(id) || 0
+          return !addedAt || !curStepTs || (curStepTs - addedAt < 15 * 60_000)
+        })
+        if (hasFreshPendingBg) {
           lastConclusionAt = 0
           lastResponseWasInterimWaiting = true
           runningSummary = `⏳ 等待后台任务完成: ${asstText.replace(/\s+/g, ' ').slice(0, 120)}`
@@ -630,6 +666,9 @@ export function parseAntigravityTranscript(jsonlText, {
       pendingApproval = null
       lastConclusionAt = 0
       lastResponseWasInterimWaiting = false
+      if (step.status !== 'ERROR' && step.status !== 'CORTEX_STEP_STATUS_ERROR') {
+        trailingError = null
+      }
       if (stepType === 'CODE_ACTION' && typeof step.content === 'string') {
         const createdMatch = step.content.match(/Created file file:\/\/(\/[^\s\r\n]+)/i)
           || step.content.match(/\bto:\s*(\/[^\s\r\n]+\.md)\b/i)
@@ -651,11 +690,13 @@ export function parseAntigravityTranscript(jsonlText, {
         }
       }
       if (typeof step.content === 'string') {
-        const subCreatedMatch = step.content.match(/Created the following subagent:[\s\S]*?"conversationId":\s*"([^"]+)"/i)
+        const subCreatedMatch = unassignedSubagentTools.length > 0
+          ? step.content.match(/^(?:(?:Created|Completed) At:[^\r\n]+\r?\n){0,3}\s*Created the following subagent:\r?\n\{\r?\n[\s\S]{0,600}?"conversationId":\s*"([^"]+)"/i)
+          : null
         if (subCreatedMatch && subCreatedMatch[1]) {
           const subConvId = subCreatedMatch[1].trim()
-          pendingBackgroundTaskIds.add(subConvId)
           const createdTs = stepTime || lastActivity
+          addPendingBackgroundTask(subConvId, createdTs)
           if (createdTs > 0) subagentCreatedAtByConvId.set(subConvId, createdTs)
           const subTool = unassignedSubagentTools.shift()
           if (subTool) {
@@ -667,7 +708,7 @@ export function parseAntigravityTranscript(jsonlText, {
             subagentToolByConvId.set(subConvId, subTool)
           }
         }
-        const bgMatch = step.content.match(/^(?:Created At:[^\r\n]+\r?\n)?Tool is running as a background task with task id:\s*([^\s\r\n"]+)/i)
+        const bgMatch = step.content.match(/^(?:(?:Created|Completed) At:[^\r\n]+\r?\n){0,3}Tool is running as a background task with task id:\s*([^\s\r\n"]+)/i)
         if (bgMatch && bgMatch[1]) {
           const prevAsst = transcript.at(-1)
           const isDaemonTask = Boolean(
@@ -678,24 +719,24 @@ export function parseAntigravityTranscript(jsonlText, {
             || step.content.includes('daemon.mjs'),
           )
           if (!isDaemonTask) {
-            pendingBackgroundTaskIds.add(bgMatch[1].trim().replace(/[.,;]+$/, ''))
+            addPendingBackgroundTask(bgMatch[1].trim().replace(/[.,;]+$/, ''), stepTime || lastActivity)
           }
         }
-        const manageStatusMatch = step.content.match(/\bTask:\s*([^\s\r\n"]+)\r?\nStatus:\s*([A-Z_]+)/i)
+        const manageStatusMatch = step.content.match(/^(?:(?:Created|Completed) At:[^\r\n]+\r?\n){0,3}Task:\s*([^\s\r\n"]+)\r?\nStatus:\s*([A-Z_]+)/i)
         if (manageStatusMatch && manageStatusMatch[1] && manageStatusMatch[2]) {
           const managedTaskId = manageStatusMatch[1].trim().replace(/[.,;]+$/, '')
           const managedStatus = manageStatusMatch[2].trim().toUpperCase()
           if (managedStatus === 'RUNNING') {
             if (!step.content.includes('daemon.mjs')) {
-              pendingBackgroundTaskIds.add(managedTaskId)
+              addPendingBackgroundTask(managedTaskId, stepTime || lastActivity)
             }
           } else if (['DONE', 'COMPLETED', 'FAILED', 'CANCELLED', 'CANCELED', 'EXITED'].includes(managedStatus)) {
-            pendingBackgroundTaskIds.delete(managedTaskId)
+            deletePendingBackgroundTask(managedTaskId)
           }
         }
-        const manageCancelMatch = step.content.match(/\bTask\s+"([^"]+)"\s+cancell?ed\b/i)
+        const manageCancelMatch = step.content.match(/^(?:(?:Created|Completed) At:[^\r\n]+\r?\n){0,3}Task\s+"([^"]+)"\s+cancell?ed\b/i)
         if (manageCancelMatch && manageCancelMatch[1]) {
-          pendingBackgroundTaskIds.delete(manageCancelMatch[1].trim().replace(/[.,;]+$/, ''))
+          deletePendingBackgroundTask(manageCancelMatch[1].trim().replace(/[.,;]+$/, ''))
         }
       }
       if (
@@ -878,7 +919,7 @@ export function parseAntigravityTranscript(jsonlText, {
       || (subLive?.status === 'CASCADE_RUN_STATUS_RUNNING' && !isSubagentActivelyRunning(subLive, now)),
     )
     if (subFinished) {
-      pendingBackgroundTaskIds.delete(subConvId)
+      deletePendingBackgroundTask(subConvId)
       const subModMs = parseSummaryModifiedMs(subLive)
       if (lastResponseWasInterimWaiting && subModMs > 0 && now - subModMs < 15_000) {
         hasRecentSubagentHandoff = true

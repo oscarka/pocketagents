@@ -444,6 +444,13 @@ export const pushServiceMethods = {
       this.pendingCompletionPushTimers.delete(key)
     }
 
+    const cancelPendingFailure = key => {
+      const pending = this.pendingFailurePushTimers.get(key)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      this.pendingFailurePushTimers.delete(key)
+    }
+
     const computeTaskEffectiveStatus = (t, curApprovals) => {
       const curStatus = String(t?.status || 'unknown')
       const hasPendingApprovalForTask = Array.isArray(curApprovals) && curApprovals.some(a => a?.agentId === t?.id)
@@ -500,6 +507,7 @@ export const pushServiceMethods = {
         hostName: targetHostName,
         task: targetTask,
       })
+      const turnKey = `c${targetTask.lastStepIndex ?? targetTask.lastConclusionAt ?? conclusionAt}`
       void this.broadcastWebPush({
         title: formatted.title,
         body: formatted.body,
@@ -510,6 +518,7 @@ export const pushServiceMethods = {
           hostId,
           hostName: targetHostName,
           agentId: targetTask.id,
+          turnKey,
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(targetTask.id)}`,
         },
       })
@@ -523,14 +532,80 @@ export const pushServiceMethods = {
       return true
     }
 
+    const commitFailurePush = (targetTask, targetHostName, targetApprovals, { fromTimer = false } = {}) => {
+      if (!targetTask || shouldSuppressTaskPush(targetTask)) return false
+      const key = `${hostId}:${targetTask.id}`
+      const { curStatus, effectiveStatus: curEffectiveStatus } = computeTaskEffectiveStatus(targetTask, targetApprovals)
+      const isTerminalInterrupted = curEffectiveStatus === 'idle' && targetTask.turnState === 'interrupted'
+      const isExplicitErrorStatus = curStatus === 'error' || curStatus === 'failed'
+      if (!isTerminalInterrupted && !isExplicitErrorStatus) return false
+      const failureSig = `${targetTask.lastStepIndex ?? ''}:${targetTask.lastInterruptedAt || ''}:${String(targetTask.lastError || targetTask.lastOutput || curStatus).slice(0, 80)}`
+      if (failureSig && this.pushedFailureSigs.get(key) === failureSig) return false
+      if (failureSig) {
+        this.pushedFailureSigs.set(key, failureSig)
+        while (this.pushedFailureSigs.size > 400) {
+          this.pushedFailureSigs.delete(this.pushedFailureSigs.keys().next().value)
+        }
+      }
+      const interruptedAt = Math.max(Number(targetTask.lastInterruptedAt) || 0, Number(targetTask.updatedAt) || 0, this.now())
+      const existingRead = this.sessionReadState.get(targetTask.id)
+      const alreadyReadInterruption = Boolean(
+        existingRead &&
+        existingRead.unread === false &&
+        Number(existingRead.at) >= Math.max(Number(targetTask.lastInterruptedAt) || 0, Number(targetTask.updatedAt) || 0),
+      )
+      if (!alreadyReadInterruption) {
+        this.sessionReadState.set(targetTask.id, {
+          unread: true,
+          sig: '',
+          at: interruptedAt,
+        })
+        while (this.sessionReadState.size > 500) {
+          const oldest = this.sessionReadState.keys().next().value
+          if (!oldest) break
+          this.sessionReadState.delete(oldest)
+        }
+      }
+      const formatted = formatWebPushNotification({
+        kind: 'failed',
+        hosts: [...this.hosts.values()],
+        hostId,
+        hostName: targetHostName,
+        task: targetTask,
+      })
+      const turnKey = `f${targetTask.lastStepIndex ?? targetTask.lastInterruptedAt ?? interruptedAt}`
+      void this.broadcastWebPush({
+        title: formatted.title,
+        body: formatted.body,
+        tag: formatted.tag,
+        badgeCount: this.computeActionableBadgeCount(Array.isArray(targetApprovals) ? targetApprovals.length : 0),
+        data: {
+          type: 'failed',
+          hostId,
+          hostName: targetHostName,
+          agentId: targetTask.id,
+          turnKey,
+          url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(targetTask.id)}`,
+        },
+      })
+      if (fromTimer) {
+        void this.persist()
+        this.emitStateChange('task_interrupted')
+      }
+      return true
+    }
+
     for (const task of tasks) {
       const key = `${hostId}:${task.id}`
       if (shouldSuppressTaskPush(task)) {
         cancelPendingCompletion(key)
+        cancelPendingFailure(key)
         continue
       }
       const prevStatus = this.hostTaskStates.get(key)
+      const prevTurnState = this.hostTaskTurnStates.get(key)
       const prevConclusionContentSig = this.lastObservedConclusionSigs.get(key)
+      const prevInterruptedSig = this.lastObservedInterruptedSigs.get(key)
       const { curStatus, effectiveStatus } = computeTaskEffectiveStatus(task, approvals)
       this.hostTaskStates.set(key, effectiveStatus)
       while (this.hostTaskStates.size > 1200) {
@@ -538,12 +613,24 @@ export const pushServiceMethods = {
         if (!oldest) break
         this.hostTaskStates.delete(oldest)
       }
+      this.hostTaskTurnStates.set(key, String(task.turnState || ''))
+      while (this.hostTaskTurnStates.size > 1200) {
+        const oldest = this.hostTaskTurnStates.keys().next().value
+        if (!oldest) break
+        this.hostTaskTurnStates.delete(oldest)
+      }
+
+      const isConcludedIdle = effectiveStatus === 'idle' && task.turnState === 'conclusion'
+      const isInterruptedIdle = effectiveStatus === 'idle' && task.turnState === 'interrupted'
+      const isExplicitErrorStatus = curStatus === 'error' || curStatus === 'failed'
 
       if (effectiveStatus !== 'idle' || task.turnState === 'interrupted') {
         cancelPendingCompletion(key)
       }
+      if (!isInterruptedIdle && !isExplicitErrorStatus) {
+        cancelPendingFailure(key)
+      }
 
-      const isConcludedIdle = effectiveStatus === 'idle' && task.turnState === 'conclusion'
       const conclusionContentSig = isConcludedIdle
         ? `${task.lastStepIndex ?? ''}:${String(task.lastOutput || '').slice(0, 80)}`
         : ''
@@ -551,6 +638,16 @@ export const pushServiceMethods = {
         this.lastObservedConclusionSigs.set(key, conclusionContentSig)
         while (this.lastObservedConclusionSigs.size > 1200) {
           this.lastObservedConclusionSigs.delete(this.lastObservedConclusionSigs.keys().next().value)
+        }
+      }
+
+      const interruptedSig = isInterruptedIdle
+        ? `${task.lastStepIndex ?? ''}:${task.lastInterruptedAt || ''}:${String(task.lastError || task.lastOutput || '').slice(0, 80)}`
+        : ''
+      if (isInterruptedIdle && interruptedSig) {
+        this.lastObservedInterruptedSigs.set(key, interruptedSig)
+        while (this.lastObservedInterruptedSigs.size > 1200) {
+          this.lastObservedInterruptedSigs.delete(this.lastObservedInterruptedSigs.keys().next().value)
         }
       }
 
@@ -564,11 +661,14 @@ export const pushServiceMethods = {
         conclusionContentSig &&
         conclusionContentSig !== prevConclusionContentSig,
       )
-      if ((wasActiveTurn && effectiveStatus === 'idle') || fastIdleToIdleConclusion) {
-        if (task.turnState === 'interrupted') {
-          cancelPendingCompletion(key)
-          continue
-        }
+      const fastIdleToInterrupted = Boolean(
+        prevStatus === 'idle' &&
+        isInterruptedIdle &&
+        (prevTurnState !== 'interrupted' || (prevInterruptedSig && interruptedSig && interruptedSig !== prevInterruptedSig)) &&
+        (Boolean(task.lastError) || Number(task.lastInterruptedAt) > 0),
+      )
+
+      if ((wasActiveTurn && effectiveStatus === 'idle' && !isInterruptedIdle) || fastIdleToIdleConclusion) {
         const completionSig = `${task.lastStepIndex ?? ''}:${task.lastConclusionAt || ''}:${String(task.lastOutput || '').slice(0, 80)}`
         if (completionSig && this.pushedCompletionSigs.get(key) === completionSig) continue
 
@@ -592,29 +692,36 @@ export const pushServiceMethods = {
         } else if (commitCompletionPush(task, hostName, approvals, { fromTimer: false })) {
           triggeredUrgentEvent = true
         }
-      } else if ((curStatus === 'error' || curStatus === 'failed') && prevStatus !== curStatus) {
+      } else if ((wasActiveTurn && isInterruptedIdle) || fastIdleToInterrupted) {
+        if (interruptedSig && this.pushedFailureSigs.get(key) === interruptedSig) continue
+        if (this.pendingFailurePushTimers.get(key)?.failureSig === interruptedSig) continue
+
+        if (this.completionPushDebounceMs > 0) {
+          cancelPendingFailure(key)
+          const timer = setTimeout(() => {
+            this.pendingFailurePushTimers.delete(key)
+            const curHost = this.hosts.get(hostId)
+            const curTasks = Array.isArray(curHost?.bridgeState?.tasks)
+              ? curHost.bridgeState.tasks
+              : []
+            const curTask = curTasks.find(t => t?.id === task.id) || null
+            if (!curTask) return
+            const curApprovals = Array.isArray(curHost?.bridgeState?.approvals)
+              ? curHost.bridgeState.approvals
+              : []
+            commitFailurePush(curTask, curHost?.hostName || hostName, curApprovals, { fromTimer: true })
+          }, this.completionPushDebounceMs)
+          timer.unref?.()
+          this.pendingFailurePushTimers.set(key, { hostId, taskId: task.id, failureSig: interruptedSig, timer })
+        } else if (commitFailurePush(task, hostName, approvals, { fromTimer: false })) {
+          triggeredUrgentEvent = true
+        }
+      } else if (isExplicitErrorStatus && prevStatus !== curStatus) {
         cancelPendingCompletion(key)
-        const formatted = formatWebPushNotification({
-          kind: 'failed',
-          hosts: [...this.hosts.values()],
-          hostId,
-          hostName,
-          task,
-        })
-        void this.broadcastWebPush({
-          title: formatted.title,
-          body: formatted.body,
-          tag: formatted.tag,
-          badgeCount: this.computeActionableBadgeCount(approvals.length),
-          data: {
-            type: 'failed',
-            hostId,
-            hostName,
-            agentId: task.id,
-            url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(task.id)}`,
-          },
-        })
-        triggeredUrgentEvent = true
+        cancelPendingFailure(key)
+        if (commitFailurePush(task, hostName, approvals, { fromTimer: false })) {
+          triggeredUrgentEvent = true
+        }
       }
     }
     return triggeredUrgentEvent
