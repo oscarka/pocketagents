@@ -11,8 +11,9 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 test('v1.0.5 background command NotificationTimeout ("still running after Xs") keeps task active and prevents false completion push', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pa-v105-bg-timeout-'))
+  let hub = null
   try {
-    const hub = new HubCore({
+    hub = new HubCore({
       stateFile: join(root, 'hub-state.json'),
       completionPushDebounceMs: 60,
     })
@@ -166,14 +167,16 @@ test('v1.0.5 background command NotificationTimeout ("still running after Xs") k
     assert.equal(hub.pushHistory[0].data.type, 'completed')
     assert.match(hub.pushHistory[0].body, /全量 515 项测试全部通过/)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await hub?.flushPersist?.()
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 
 test('v1.0.5 subagent handoff & fresh-spawn race: interim waiting reply NEVER flips to conclusion or pushes when subagent finishes or is absent from cache', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pa-v105-sub-handoff-'))
+  let hub = null
   try {
-    const hub = new HubCore({
+    hub = new HubCore({
       stateFile: join(root, 'hub-state.json'),
       completionPushDebounceMs: 60,
     })
@@ -322,7 +325,8 @@ test('v1.0.5 subagent handoff & fresh-spawn race: interim waiting reply NEVER fl
     assert.equal(hub.pushHistory.length, 1, 'true parent final conclusion must fire exactly one push')
     assert.match(hub.pushHistory[0].body, /二次独立审计核验通过/)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await hub?.flushPersist?.()
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 
@@ -416,19 +420,20 @@ test('v1.0.5 offline subagent detection handles SessionStart hook on line 1 + se
     assert.equal(sessions[0].rawId, parentId)
     assert.equal(sessions[0].isSubagent, undefined)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 
 test('v1.0.5 broadcastWebPush emits concise audit log line when pushing to subscribed devices', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pa-v105-pushlog-'))
+  let hub = null
   const logs = []
   const origLog = console.log
   const prevSilence = process.env.DSH_SILENCE_PUSH_LOG
   delete process.env.DSH_SILENCE_PUSH_LOG
   console.log = (...args) => logs.push(args.join(' '))
   try {
-    const hub = new HubCore({
+    hub = new HubCore({
       stateFile: join(root, 'hub-state.json'),
       apnsSender: async () => ({ ok: true, statusCode: 200 }),
       apnsConfig: { configured: true, bundleId: 'vip.agentrun.pocketagents.shell' },
@@ -458,8 +463,9 @@ test('v1.0.5 broadcastWebPush emits concise audit log line when pushing to subsc
     assert.match(pushLine, /agent=agy-ide:c36d1f74-2805-/)
     assert.doesNotMatch(pushLine, /SECRET_TOKEN_12345/, 'body content must never leak into push audit logs')
   } finally {
+    await hub?.flushPersist?.()
     console.log = origLog
     if (prevSilence !== undefined) process.env.DSH_SILENCE_PUSH_LOG = prevSilence
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
