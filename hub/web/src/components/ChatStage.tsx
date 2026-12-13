@@ -40,6 +40,13 @@ export function ChatStage() {
           </div>
           <button
             type="button"
+            class="conv-perm-pill"
+            id="chatPermPill"
+            style="display:none;"
+            onClick={() => (window as any).openConversationPermissionSheet?.()}
+          ></button>
+          <button
+            type="button"
             class="icon-pill-btn mobile-only-file-btn"
             onClick={() => (window as any).openInChatFileDrawer?.()}
           >

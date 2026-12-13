@@ -1,6 +1,14 @@
 import { esc, escJsStr, escUriJsStr, formatTime } from '../utils/format.ts';
 import { compareSemver } from '../utils/semver.js';
 import { isHostLiveOnline } from '../utils/session-labels.js';
+import {
+  applyOptimisticPermissionPolicy,
+  formatAlwaysAllowFamilyLabel,
+  getHarnessDisplayName,
+  getPermissionModeMeta,
+  normalizeWebPermissionMode,
+  resolveWebEffectivePermissionPolicy,
+} from '../utils/permission-policy-ui.js';
 
 export function createHostManagementController(deps = {}) {
   const {
@@ -8,6 +16,9 @@ export function createHostManagementController(deps = {}) {
     getCurrentHostId = () => 'ALL_HOSTS',
     getCurrentTab = () => 'chats',
     getActiveSessionId = () => '',
+    getLangPref = () => 'zh',
+    applyLangToDom = null,
+    findSessionGlobal = () => null,
     apiFetch = () => Promise.reject(new Error('apiFetch not configured')),
     dispatchHostCommand = async () => ({ ok: false }),
     fetchState = async () => ({ ok: true }),
@@ -628,6 +639,262 @@ export function createHostManagementController(deps = {}) {
     setTimeout(pollUpgrade, 2000);
   }
 
+  async function _dispatchPermissionPolicyChange(hostId, cmdPayload, { confirmTurboMsg = '', successMsg = '' } = {}) {
+    const hubState = getHubState();
+    const host = (hubState.hosts || []).find(h => h.hostId === hostId);
+    if (!host) {
+      showToast('⚠️ 未找到目标电脑，请刷新后重试');
+      return { ok: false };
+    }
+    const isEn = getLangPref() === 'en';
+    if (cmdPayload.mode === 'turbo') {
+      const msg = confirmTurboMsg || (isEn
+        ? 'Enable Full Auto (Turbo)? AI tool commands under this scope will execute automatically without asking for approval. Continue?'
+        : '确认开启「🚀 全自动」？开启后该范围内的 AI 工具命令将直接自动放行、不再弹手机确认（仍保留多选/人工决策弹窗）。是否继续？');
+      if (!confirmFn(msg)) {
+        invalidateSettingsKey();
+        if (getCurrentTab() === 'settings') renderSettingsTab();
+        if (documentRef?.getElementById('conversationPermSheet')?.classList.contains('open')) {
+          renderConversationPermissionSheet();
+        }
+        return { ok: false, cancelled: true };
+      }
+    }
+
+    host.bridgeState = host.bridgeState && typeof host.bridgeState === 'object'
+      ? host.bridgeState
+      : { tasks: [], approvals: [], workspaces: [] };
+    const prevPolicy = host.bridgeState.permissionPolicy
+      ? JSON.parse(JSON.stringify(host.bridgeState.permissionPolicy))
+      : null;
+
+    host.bridgeState.permissionPolicy = applyOptimisticPermissionPolicy(prevPolicy, cmdPayload, now());
+    const rerenderAllTargets = () => {
+      invalidateSettingsKey();
+      if (getCurrentTab() === 'settings') renderSettingsTab();
+      if (getActiveSessionId()) renderActiveChatStage();
+      if (documentRef?.getElementById('conversationPermSheet')?.classList.contains('open')) {
+        renderConversationPermissionSheet();
+      }
+    };
+    rerenderAllTargets();
+
+    let res = null;
+    try {
+      res = await dispatchHostCommand(hostId, {
+        type: 'set_permission_policy',
+        ...cmdPayload,
+      });
+    } catch (err) {
+      host.bridgeState.permissionPolicy = prevPolicy;
+      rerenderAllTargets();
+      showToast(`❌ 同步审批档位失败：${err?.message || err}`);
+      return { ok: false };
+    }
+
+    if (!res || res.ok === false) {
+      host.bridgeState.permissionPolicy = prevPolicy;
+      rerenderAllTargets();
+      showToast(`❌ 同步审批档位失败：${res?.error || '电脑端未响应'}`);
+      return { ok: false };
+    }
+
+    showToast(successMsg || '✅ 已同步到电脑端并即时生效');
+    const cmdId = res?.command?.id;
+    if (cmdId) {
+      void (async () => {
+        for (let i = 0; i < 16; i += 1) {
+          await new Promise(r => setTimeout(r, i < 8 ? 220 : 600));
+          try {
+            const pollResp = await apiFetch(`/api/commands/${encodeURIComponent(cmdId)}`);
+            const data = await pollResp.json();
+            if (data?.ready || data?.command?.status === 'completed') {
+              const liveHost = (getHubState().hosts || []).find(h => h.hostId === hostId);
+              if (data.result?.ok === false) {
+                if (liveHost?.bridgeState) liveHost.bridgeState.permissionPolicy = prevPolicy;
+                rerenderAllTargets();
+                showToast(`⚠️ 电脑端保存档位失败：${data.result.error || '请升级客户端后重试'}`);
+              } else if (data.result?.permissionPolicy && liveHost?.bridgeState) {
+                liveHost.bridgeState.permissionPolicy = data.result.permissionPolicy;
+                rerenderAllTargets();
+              }
+              return;
+            }
+          } catch { }
+        }
+        await fetchState({ silent: true, forceFresh: true }).catch(() => {});
+        rerenderAllTargets();
+      })();
+    } else {
+      void fetchState({ silent: true, forceFresh: true }).catch(() => {});
+    }
+    return { ok: true };
+  }
+
+  async function setHostPermissionMode(hostId, mode, hostName = '') {
+    const cleanMode = normalizeWebPermissionMode(mode, { fallback: 'strict' });
+    const meta = getPermissionModeMeta(cleanMode);
+    const label = hostName || hostId;
+    return await _dispatchPermissionPolicyChange(
+      hostId,
+      { scope: 'host', mode: cleanMode },
+      {
+        confirmTurboMsg: `确认把「${label}」默认审批档位设为「🚀 全自动」？\n\n这台电脑上未单独设置的工具将全部免审批自动执行命令，请确认仅在可信开发环境使用。`,
+        successMsg: `✅ 「${label}」默认档已切换为 ${meta.fullLabel}`,
+      },
+    );
+  }
+
+  async function setHarnessPermissionMode(hostId, harness, mode, harnessLabel = '') {
+    const cleanMode = normalizeWebPermissionMode(mode, { allowInherit: true });
+    const label = harnessLabel || getHarnessDisplayName(harness);
+    const meta = cleanMode === 'inherit' ? null : getPermissionModeMeta(cleanMode);
+    return await _dispatchPermissionPolicyChange(
+      hostId,
+      { scope: 'harness', harness, mode: cleanMode },
+      {
+        confirmTurboMsg: `确认把本机「${label}」设为「🚀 全自动」？\n\n此后这台电脑上 ${label} 的命令与文件修改将免审批自动执行（仍可在具体某条敏感对话里单独拧紧为严格）。`,
+        successMsg: cleanMode === 'inherit'
+          ? `✅ 「${label}」已恢复跟随本机默认档`
+          : `✅ 「${label}」已单独设为 ${meta.fullLabel}`,
+      },
+    );
+  }
+
+  async function setConversationPermissionMode(hostId, conversationId, harness, mode) {
+    const cleanMode = normalizeWebPermissionMode(mode, { allowInherit: true });
+    const meta = cleanMode === 'inherit' ? null : getPermissionModeMeta(cleanMode);
+    return await _dispatchPermissionPolicyChange(
+      hostId,
+      { scope: 'conversation', conversationId, harness, mode: cleanMode },
+      {
+        confirmTurboMsg: '确认仅对当前这一条对话开启「🚀 全自动」？\n\n只影响本条对话，不影响本机其他对话；后续该对话中的工具命令将自动放行。',
+        successMsg: cleanMode === 'inherit'
+          ? '✅ 本对话已恢复跟随工具/本机设置'
+          : `✅ 当前对话已单独设为 ${meta.fullLabel}`,
+      },
+    );
+  }
+
+  async function clearConversationAlwaysAllow(hostId, conversationId, harness, familyKey = '') {
+    const famLabel = familyKey ? formatAlwaysAllowFamilyLabel(familyKey) : '';
+    return await _dispatchPermissionPolicyChange(
+      hostId,
+      { scope: 'clear_always_allow', conversationId, harness, ...(familyKey ? { familyKey } : {}) },
+      {
+        successMsg: famLabel
+          ? `✅ 已撤销本对话「${famLabel}」自动放行规则`
+          : '✅ 已清空本对话所有「始终允许」命令白名单',
+      },
+    );
+  }
+
+  function renderConversationPermissionSheet(explicitSessionId = '') {
+    const bodyEl = documentRef?.getElementById('conversationPermBody');
+    if (!bodyEl) return false;
+    const targetSid = explicitSessionId || getActiveSessionId();
+    const found = targetSid ? findSessionGlobal(targetSid) : null;
+    if (!found || !found.session || !found.host) {
+      bodyEl.innerHTML = `<div style="padding:16px;text-align:center;color:var(--muted);font-size:13px;">当前未选中有效会话</div>`;
+      return false;
+    }
+    const { session: s, host: h } = found;
+    const isHostLive = isHostLiveOnline(h);
+    const eff = resolveWebEffectivePermissionPolicy(h.bridgeState?.permissionPolicy, {
+      harness: s.harness,
+      conversationId: s.id,
+    });
+    const harnessLabel = getHarnessDisplayName(s.harness);
+    const inheritedMeta = getPermissionModeMeta(eff.inheritedMode);
+    const inheritedSourceText = eff.inheritedSource === 'harness'
+      ? `当前 ${harnessLabel} 设为「${inheritedMeta.fullLabel}」`
+      : `当前本机默认设为「${inheritedMeta.fullLabel}」`;
+    const activeChoice = eff.conversationMode || 'inherit';
+    const disabledAttr = !isHostLive ? 'disabled' : '';
+
+    const options = [
+      {
+        value: 'inherit',
+        title: '🔗 跟随工具 / 本机设置',
+        desc: inheritedSourceText,
+      },
+      {
+        value: 'strict',
+        title: '🛡️ 本对话严格审批（临时拧紧）',
+        desc: '哪怕本机或工具开了全自动，这条敏感对话依然每条命令都发手机确认',
+      },
+      {
+        value: 'sandbox_auto',
+        title: '⚡ 本对话沙箱自动',
+        desc: '项目内读写、单测与构建自动放行；联网、越界或高危命令仍弹手机确认',
+      },
+      {
+        value: 'turbo',
+        title: '🚀 本对话全自动（临时放开）',
+        desc: '本机保持严格时，也可只给这一条测试对话放开自动执行',
+      },
+    ];
+
+    const familiesHtml = eff.alwaysAllowFamilies.length > 0
+      ? `
+        <div class="perm-sheet-families">
+          <div class="perm-sheet-families-head">
+            <span>✅ 本对话已记住的「始终允许」命令 (${eff.alwaysAllowFamilies.length})</span>
+            <button type="button" class="perm-sheet-clear-btn" onclick="clearConversationAlwaysAllow('${escJsStr(h.hostId)}', '${escJsStr(s.id)}', '${escJsStr(s.harness)}', '')" ${disabledAttr}>全部撤销</button>
+          </div>
+          <div class="perm-sheet-family-chips">
+            ${eff.alwaysAllowFamilies.map(fam => `
+              <button type="button" class="perm-family-chip" onclick="clearConversationAlwaysAllow('${escJsStr(h.hostId)}', '${escJsStr(s.id)}', '${escJsStr(s.harness)}', '${escJsStr(fam)}')" ${disabledAttr}>
+                <code>${esc(formatAlwaysAllowFamilyLabel(fam))}</code>
+                <span class="perm-family-x">×</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+    bodyEl.innerHTML = `
+      <div class="perm-sheet-sub">
+        仅对「<strong>${esc(s.title || s.id)}</strong>」这一条对话生效，不影响「${esc(h.hostName)}」上的其他对话
+        ${!isHostLive ? '<div style="color:var(--red);margin-top:4px;">⚪ 该电脑当前离线，恢复在线后可切换</div>' : ''}
+      </div>
+      <div class="perm-sheet-options">
+        ${options.map(opt => {
+          const isSelected = activeChoice === opt.value;
+          return `
+            <button
+              type="button"
+              class="perm-sheet-opt ${isSelected ? 'selected' : ''}"
+              onclick="setConversationPermissionMode('${escJsStr(h.hostId)}', '${escJsStr(s.id)}', '${escJsStr(s.harness)}', '${opt.value}')"
+              ${disabledAttr}
+            >
+              <div class="perm-sheet-opt-main">
+                <div class="perm-sheet-opt-title">${esc(opt.title)}</div>
+                <div class="perm-sheet-opt-desc">${esc(opt.desc)}</div>
+              </div>
+              <span class="${isSelected ? 'perm-sheet-check' : 'perm-sheet-radio'}">${isSelected ? '✓' : ''}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      ${familiesHtml}
+      <div class="perm-sheet-note">
+        <strong>🎯 生效优先级：</strong>单条对话 &gt; 按工具设置 &gt; 本机默认。切换后免重启、立即生效。
+      </div>
+    `;
+    if (getLangPref() === 'en' && typeof applyLangToDom === 'function') {
+      applyLangToDom(bodyEl, 'en');
+    }
+    return true;
+  }
+
+  function openConversationPermissionSheet(explicitSessionId = '') {
+    if (renderConversationPermissionSheet(explicitSessionId)) {
+      openSheet('conversationPermSheet');
+    }
+  }
+
   return {
     upgradingHostMap,
     installingAgyCliMap,
@@ -655,5 +922,11 @@ export function createHostManagementController(deps = {}) {
     installHostAgyCli,
     loginHostAgyCli,
     upgradeHostTurbo,
+    setHostPermissionMode,
+    setHarnessPermissionMode,
+    setConversationPermissionMode,
+    clearConversationAlwaysAllow,
+    renderConversationPermissionSheet,
+    openConversationPermissionSheet,
   };
 }

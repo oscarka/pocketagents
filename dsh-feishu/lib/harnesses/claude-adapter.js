@@ -15,6 +15,9 @@ import { homedir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import {
+  extractAlwaysAllowCandidate,
+} from '../permission-policy.js'
+import {
   getClaudeApprovalDir,
   isClaudePermissionHookInstalled,
   touchClaudeWatcherHeartbeat,
@@ -242,6 +245,7 @@ export class ClaudeAdapter {
     maxSessions = 10,
     execImpl = undefined,
     spawnImpl = spawn,
+    permissionPolicyStore = null,
   } = {}) {
     this.id = 'claude'
     this.label = 'Claude Code'
@@ -251,6 +255,7 @@ export class ClaudeAdapter {
     this.maxSessions = maxSessions
     this.execImpl = execImpl
     this.spawnImpl = spawnImpl
+    this.permissionPolicyStore = permissionPolicyStore || null
     this.fileCache = new Map()
     this.activeRuns = new Map()
     this.deletedIds = new Set()
@@ -358,10 +363,30 @@ export class ClaudeAdapter {
     writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 0o600 })
     renameSync(tmpPath, resPath)
 
+    let rememberedPolicy = null
+    if (payload.allow && payload.optionIndex === 2 && matched && this.permissionPolicyStore) {
+      const candidate = extractAlwaysAllowCandidate({
+        kind: matched.kind,
+        toolName: matched.toolName,
+        commandLine: matched.commandLine || matched.command || '',
+        targetPath: matched.toolInput?.file_path || '',
+        cwd: matched.cwd || '',
+      })
+      if (candidate?.familyKey) {
+        const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+          harness: 'claude',
+          conversationId: matched.agentId || cleanSid,
+          familyKey: candidate.familyKey,
+        })
+        if (added?.ok) rememberedPolicy = added.permissionPolicy
+      }
+    }
+
     return {
       ok: true,
       code: targetCode,
       decision: payload.allow ? (payload.optionIndex === 2 ? 'allowed-session' : 'allowed-once') : 'rejected',
+      ...(rememberedPolicy ? { permissionPolicy: rememberedPolicy } : {}),
       message: payload.allow ? '已批准 Claude Code 工具调用' : '已拒绝 Claude Code 工具调用',
     }
   }
@@ -547,8 +572,17 @@ export class ClaudeAdapter {
       return { ok: false, error: '无效的 Claude 模型名称' }
     }
     const modelFlags = cleanModel ? ['--model', cleanModel] : []
+    const effectivePolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
+      harness: 'claude',
+      conversationId: '',
+    })
+    const permFlags = effectivePolicy?.mode === 'turbo'
+      ? ['--dangerously-skip-permissions']
+      : effectivePolicy?.mode === 'sandbox_auto'
+        ? ['--permission-mode', 'acceptEdits']
+        : []
     const promptArgs = text.startsWith('-') ? ['--', text] : [text]
-    const args = [...modelFlags, '-p', ...promptArgs]
+    const args = [...permFlags, ...modelFlags, '-p', ...promptArgs]
     if (runExec) {
       await runExec(bin || 'claude', args, { cwd: cwd || undefined, timeout: 60_000 })
       return {
@@ -605,8 +639,17 @@ export class ClaudeAdapter {
       return { ok: false, error: '无效的 Claude 模型名称' }
     }
     const modelFlags = cleanModel ? ['--model', cleanModel] : []
+    const effectivePolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
+      harness: 'claude',
+      conversationId: `${CLAUDE_SESSION_PREFIX}${rawId}`,
+    })
+    const permFlags = effectivePolicy?.mode === 'turbo'
+      ? ['--dangerously-skip-permissions']
+      : effectivePolicy?.mode === 'sandbox_auto'
+        ? ['--permission-mode', 'acceptEdits']
+        : []
     const promptArgs = prompt.startsWith('-') ? ['--', prompt] : [prompt]
-    const args = ['--resume', rawId, ...modelFlags, '-p', ...promptArgs]
+    const args = ['--resume', rawId, ...permFlags, ...modelFlags, '-p', ...promptArgs]
     if (runExec) {
       await runExec(bin || 'claude', args, { cwd: cwd || undefined, timeout: 60_000 })
       return {

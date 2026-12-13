@@ -19,6 +19,7 @@ import {
 import { computeChangedFilesMeta } from '../media/file-preview-controller.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
+import { resolveWebEffectivePermissionPolicy } from '../utils/permission-policy-ui.js';
 
 /**
  * Build deterministic per-bubble anchor keys invariant to prepending older turns
@@ -592,6 +593,39 @@ export function createChatStageRenderer(deps = {}) {
     if (chatSubEl && chatSubEl.dataset.subSig !== nextSubSig) {
       chatSubEl.dataset.subSig = nextSubSig;
       chatSubEl.innerHTML = nextSubHtml;
+    }
+
+    const chatPermPillEl = documentRef?.getElementById('chatPermPill');
+    if (chatPermPillEl) {
+      const supportsPolicy = !isObserveOnly && s.harness !== 'doubao';
+      if (!supportsPolicy) {
+        chatPermPillEl.style.display = 'none';
+        chatPermPillEl.dataset.permSig = '';
+      } else {
+        const effPol = resolveWebEffectivePermissionPolicy(found.host?.bridgeState?.permissionPolicy, {
+          harness: s.harness,
+          conversationId: s.id,
+        });
+        const isConvOverride = effPol.source === 'conversation';
+        const compactLabel = effPol.mode === 'strict'
+          ? '🛡️ 严格'
+          : effPol.mode === 'sandbox_auto'
+            ? '⚡ 沙箱'
+            : '🚀 自动';
+        const fullTitle = isConvOverride
+          ? `当前对话已单独设为：${effPol.meta.fullLabel}（点击切换）`
+          : `当前生效审批档位：${effPol.meta.fullLabel}（点击单独调整本对话）`;
+        const nextClass = `conv-perm-pill ${effPol.meta.toneClass}${isConvOverride ? ' is-overridden' : ''}`;
+        const nextPermSig = `${langPref}:${nextClass}:${compactLabel}:${isConvOverride ? 1 : 0}:${effPol.alwaysAllowFamilies.length}`;
+        chatPermPillEl.style.display = 'inline-flex';
+        if (chatPermPillEl.dataset.permSig !== nextPermSig) {
+          chatPermPillEl.dataset.permSig = nextPermSig;
+          chatPermPillEl.className = nextClass;
+          chatPermPillEl.title = fullTitle;
+          chatPermPillEl.innerHTML = `${isConvOverride ? '<span class="perm-override-dot"></span>' : ''}<span>${esc(compactLabel)}</span>`;
+          if (langPref === 'en') applyLangToDom(chatPermPillEl, langPref);
+        }
+      }
     }
 
     const offlineBannerEl = documentRef?.getElementById('chatOfflineBanner');
@@ -1314,7 +1348,7 @@ export function createChatStageRenderer(deps = {}) {
           { index: 4, label: 'No (tell the agent what to do instead)' },
         ];
       const isDenyOption = (opt, pos) => {
-        const lbl = String(opt?.label || '').trim().toLowerCase();
+        const lbl = String(typeof opt === 'string' ? opt : (opt?.label || '')).trim().toLowerCase();
         if (/^(no\b|deny\b|reject\b|skip\b|拒绝|取消)/.test(lbl)) return true;
         const idx = Number(opt?.index) || (pos + 1);
         return agyOpts.length >= 4 && idx === 4;
@@ -1332,12 +1366,15 @@ export function createChatStageRenderer(deps = {}) {
           ${approvalStatusNoticeHtml}
           <div class="agy-approval-options">
             ${agyOpts.map((opt, pos) => {
-        const optIdx = Number(opt.index) || (pos + 1);
+        const optIdx = Number(opt?.index) || (pos + 1);
+        const optLabel = typeof opt === 'string' ? opt : String(opt?.label || '');
         const optIsDeny = isDenyOption(opt, pos);
+        const isSyntheticAlways = Boolean(opt && typeof opt === 'object' && opt.isSyntheticAlways);
         return `
-              <button type="button" class="agy-approval-opt ${optIdx === 1 ? 'selected' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx})" ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', ${!optIsDeny}, ${optIdx}, '${escJsStr(s.id)}')"`}>
+              <button type="button" class="agy-approval-opt ${optIdx === 1 ? 'selected' : ''} ${isSyntheticAlways ? 'always-opt-highlight' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx})" ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', ${!optIsDeny}, ${optIdx}, '${escJsStr(s.id)}')"`}>
                 <span class="agy-opt-num">${optIdx}</span>
-                <span>${esc(opt.label)}</span>
+                <span style="min-width:0;flex:1;text-align:left;">${esc(optLabel)}</span>
+                ${isSyntheticAlways ? '<span class="always-pill">自动</span>' : ''}
               </button>
             `;
       }).join('')}

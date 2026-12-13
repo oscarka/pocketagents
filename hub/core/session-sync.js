@@ -413,6 +413,15 @@ export const sessionSyncMethods = {
         }
         if (payload.dshStats) record.dshStats = payload.dshStats
         if (payload.bridgeState) {
+          const prevPolicy = record.bridgeState?.permissionPolicy
+          const nextPolicy = payload.bridgeState?.permissionPolicy
+          if (
+            prevPolicy
+            && typeof prevPolicy === 'object'
+            && Number(prevPolicy.updatedAt || 0) > Number(nextPolicy?.updatedAt || 0)
+          ) {
+            payload.bridgeState.permissionPolicy = prevPolicy
+          }
           record.bridgeState = payload.bridgeState
           if (payload.bridgeStateSig) {
             record._lastBridgeStateSig = String(payload.bridgeStateSig)

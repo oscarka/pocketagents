@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { capSessionsPreservingImportant } from '../../../hub/shared/session-policy.js'
+import { extractAlwaysAllowCandidate } from '../permission-policy.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -579,6 +580,7 @@ export class CodexAppServerClient {
     this.idleTimeoutMs = idleTimeoutMs
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
     this.logger = logger
+    this.permissionPolicyStore = null
     this.proc = null
     this.connectPromise = null
     this.nextId = 1
@@ -587,6 +589,28 @@ export class CodexAppServerClient {
     this.pendingApprovals = new Map()
     this.loadedThreadIds = new Set()
     this.idleTimer = null
+  }
+
+  resolveTurnPolicy(threadId = '') {
+    const convId = threadId ? `${CODEX_SESSION_PREFIX}${threadId}` : ''
+    const eff = this.permissionPolicyStore?.resolveEffectivePolicy?.({
+      harness: 'codex',
+      conversationId: convId,
+    })
+    if (eff?.mode === 'turbo') {
+      return {
+        mode: 'turbo',
+        approvalPolicy: 'never',
+        sandbox: 'danger-full-access',
+        sandboxPolicy: { type: 'dangerFullAccess' },
+      }
+    }
+    return {
+      mode: eff?.mode || 'strict',
+      approvalPolicy: 'on-request',
+      sandbox: 'workspace-write',
+      sandboxPolicy: { type: 'workspaceWrite' },
+    }
   }
 
   notifyStateChange() {
@@ -919,23 +943,78 @@ export class CodexAppServerClient {
       const cmdStr = Array.isArray(params.command)
         ? params.command.join(' ')
         : String(params.command || '')
+      const agentId = `${CODEX_SESSION_PREFIX}${threadId}`
+      const effectiveCwd = params.cwd || state?.cwd || ''
+      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+        harness: 'codex',
+        conversationId: agentId,
+        kind: 'permission',
+        toolName: 'Bash',
+        commandLine: cmdStr,
+        cwd: effectiveCwd,
+      }) || null
+      if (policyDecision?.autoApprove) {
+        const autoDecision = method === 'execCommandApproval' ? 'approved' : 'accept'
+        this.sendRpcResult(jsonRpcId, { decision: autoDecision })
+        this.permissionPolicyStore?.recordAutoApproval?.({
+          harness: 'codex',
+          conversationId: agentId,
+          toolName: 'Bash',
+          commandLine: cmdStr,
+          reason: policyDecision.autoReason,
+          mode: policyDecision.effectiveMode,
+        })
+        this.logger?.log?.(
+          `[dsh-feishu] ⚡ Auto-approved Codex command (${policyDecision.autoReason}/${policyDecision.effectiveMode}): ${cmdStr.slice(0, 120)}`,
+        )
+        if (state) {
+          state.status = 'running'
+          state.turnState = 'thinking'
+          state.pendingApproval = null
+          state.runningSummary = `⚡ 已自动放行命令: ${cmdStr.slice(0, 48)}`
+          state.updatedAt = now
+        }
+        this.touchIdleTimer()
+        this.notifyStateChange()
+        return
+      }
+      const options = policyDecision?.isHighRisk
+        ? [
+          { index: 1, label: '允许本次执行 (Accept)' },
+          { index: 3, label: '拒绝 (Decline)' },
+        ]
+        : [
+          { index: 1, label: '允许本次执行 (Accept)' },
+          {
+            index: 2,
+            label: policyDecision?.alwaysAllowCandidate?.displayLabel
+              ? `本对话始终允许「${policyDecision.alwaysAllowCandidate.displayLabel}」同类命令`
+              : '本会话始终允许 (Accept for Session)',
+            ...(policyDecision?.alwaysAllowCandidate
+              ? {
+                familyKey: policyDecision.alwaysAllowCandidate.familyKey,
+                displayLabel: policyDecision.alwaysAllowCandidate.displayLabel,
+              }
+              : {}),
+          },
+          { index: 3, label: '拒绝 (Decline)' },
+        ]
       const approval = {
         code,
         kind: 'permission',
         harness: 'codex',
-        agentId: `${CODEX_SESSION_PREFIX}${threadId}`,
+        agentId,
         callId,
         toolName: 'Bash',
         promptTitle: 'Codex 请求执行命令',
         reason: params.reason || (cmdStr ? `执行命令: ${cmdStr}` : '请求终端命令执行权限'),
         command: cmdStr,
-        cwd: params.cwd || state?.cwd || '',
+        commandLine: cmdStr,
+        cwd: effectiveCwd,
         createdAt: now,
-        options: [
-          { index: 1, label: '允许本次执行 (Accept)' },
-          { index: 2, label: '本会话始终允许 (Accept for Session)' },
-          { index: 3, label: '拒绝 (Decline)' },
-        ],
+        options,
+        ...(policyDecision?.alwaysAllowCandidate ? { alwaysAllowSuggestion: policyDecision.alwaysAllowCandidate } : {}),
+        ...(policyDecision?.isHighRisk ? { isHighRisk: true } : {}),
       }
       this.pendingApprovals.set(code, {
         code,
@@ -975,22 +1054,66 @@ export class CodexAppServerClient {
           : params.grantRoot
             ? `申请目录写入权限: ${params.grantRoot}`
             : '请求修改工作区文件')
+      const agentId = `${CODEX_SESSION_PREFIX}${threadId}`
+      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+        harness: 'codex',
+        conversationId: agentId,
+        kind: 'permission',
+        toolName: toolLabel,
+        acpKind: isMcp ? 'other' : 'edit',
+        commandLine: reason,
+        targetPath: String(params.grantRoot || '').trim(),
+        cwd: state?.cwd || '',
+      }) || null
+      if (policyDecision?.autoApprove) {
+        const autoDecision = method === 'applyPatchApproval' ? 'approved' : 'accept'
+        this.sendRpcResult(jsonRpcId, { decision: autoDecision })
+        this.permissionPolicyStore?.recordAutoApproval?.({
+          harness: 'codex',
+          conversationId: agentId,
+          toolName: toolLabel,
+          commandLine: reason,
+          reason: policyDecision.autoReason,
+          mode: policyDecision.effectiveMode,
+        })
+        this.logger?.log?.(
+          `[dsh-feishu] ⚡ Auto-approved Codex ${toolLabel} (${policyDecision.autoReason}/${policyDecision.effectiveMode})`,
+        )
+        if (state) {
+          state.status = 'running'
+          state.turnState = 'thinking'
+          state.pendingApproval = null
+          state.runningSummary = `⚡ 已自动放行: ${reason.slice(0, 48)}`
+          state.updatedAt = now
+        }
+        this.touchIdleTimer()
+        this.notifyStateChange()
+        return
+      }
+      const options = policyDecision?.isHighRisk
+        ? [
+          { index: 1, label: '允许执行 (Accept)' },
+          { index: 3, label: '拒绝 (Decline)' },
+        ]
+        : [
+          { index: 1, label: '允许执行 (Accept)' },
+          { index: 2, label: '本会话始终允许 (Accept for Session)' },
+          { index: 3, label: '拒绝 (Decline)' },
+        ]
       const approval = {
         code,
         kind: 'permission',
         harness: 'codex',
-        agentId: `${CODEX_SESSION_PREFIX}${threadId}`,
+        agentId,
         callId,
         toolName: toolLabel,
         promptTitle: isMcp ? 'Codex 请求调用 MCP 工具' : 'Codex 请求修改文件',
         reason,
         cwd: state?.cwd || '',
         createdAt: now,
-        options: [
-          { index: 1, label: '允许执行 (Accept)' },
-          { index: 2, label: '本会话始终允许 (Accept for Session)' },
-          { index: 3, label: '拒绝 (Decline)' },
-        ],
+        options,
+        ...(policyDecision?.alwaysAllowCandidate ? { alwaysAllowSuggestion: policyDecision.alwaysAllowCandidate } : {}),
+        ...(policyDecision?.isHighRisk ? { isHighRisk: true } : {}),
       }
       this.pendingApprovals.set(code, {
         code,
@@ -1464,13 +1587,14 @@ export class CodexAppServerClient {
     const cleanModel = parsedModel.model
     const cleanEffort = effort || parsedModel.effort
     const resolvedCwd = cwd && existsSync(cwd) ? cwd : undefined
+    const turnPolicy = this.resolveTurnPolicy(rawId)
     const baseParams = {
       threadId: rawId,
       cwd: resolvedCwd,
       model: cleanModel,
       ...(cleanEffort ? { effort: cleanEffort } : {}),
-      approvalPolicy: 'on-request',
-      sandbox: 'workspace-write',
+      approvalPolicy: turnPolicy.approvalPolicy,
+      sandbox: turnPolicy.sandbox,
       excludeTurns: true,
     }
     try {
@@ -1506,12 +1630,13 @@ export class CodexAppServerClient {
     await this.ensureConnected()
     const targetCwd = cwd && existsSync(cwd) ? cwd : homedir()
     const { model: cleanModel, effort: cleanEffort } = parseCodexModelAndEffort(model)
+    const turnPolicy = this.resolveTurnPolicy('')
     const startRes = await this.request('thread/start', {
       cwd: targetCwd,
       model: cleanModel,
       ...(cleanEffort ? { effort: cleanEffort } : {}),
-      approvalPolicy: 'on-request',
-      sandbox: 'workspace-write',
+      approvalPolicy: turnPolicy.approvalPolicy,
+      sandbox: turnPolicy.sandbox,
     })
     const thread = startRes?.thread
     const threadId = thread?.id
@@ -1542,8 +1667,8 @@ export class CodexAppServerClient {
         cwd: targetCwd,
         model: cleanModel,
         ...(cleanEffort ? { effort: cleanEffort } : {}),
-        approvalPolicy: 'on-request',
-        sandboxPolicy: { type: 'workspaceWrite' },
+        approvalPolicy: turnPolicy.approvalPolicy,
+        sandboxPolicy: turnPolicy.sandboxPolicy,
         input: this.buildUserInputArray(prompt, imagePaths),
       })
       if (turnRes?.turn?.id) {
@@ -1646,12 +1771,14 @@ export class CodexAppServerClient {
     state.runningSummary = '💭 Codex 正在思考与执行...'
     this.notifyStateChange()
 
+    const turnPolicy = this.resolveTurnPolicy(rawId)
     const turnParams = {
       threadId: rawId,
       cwd: (cwd && existsSync(cwd) ? cwd : state.cwd) || undefined,
       model: cleanModel,
       ...(cleanEffort ? { effort: cleanEffort } : {}),
-      approvalPolicy: 'on-request',
+      approvalPolicy: turnPolicy.approvalPolicy,
+      sandboxPolicy: turnPolicy.sandboxPolicy,
       input,
     }
 
@@ -1797,17 +1924,36 @@ export class CodexAppServerClient {
       }
     }
 
+    const allowSessionRule = Boolean(allow && optionIndex === 2 && !entry.approval?.isHighRisk)
+    let rememberedPolicy = null
+    if (allowSessionRule && this.permissionPolicyStore) {
+      const cand = entry.approval?.alwaysAllowSuggestion || extractAlwaysAllowCandidate({
+        kind: entry.approval?.kind,
+        toolName: entry.approval?.toolName,
+        commandLine: entry.approval?.commandLine || entry.approval?.command || '',
+        cwd: entry.approval?.cwd || '',
+      })
+      if (cand?.familyKey) {
+        const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+          harness: 'codex',
+          conversationId: `${CODEX_SESSION_PREFIX}${entry.threadId}`,
+          familyKey: cand.familyKey,
+        })
+        if (added?.ok) rememberedPolicy = added.permissionPolicy
+      }
+    }
+
     if (entry.method === 'execCommandApproval' || entry.method === 'applyPatchApproval') {
       const decision = !allow
         ? 'denied'
-        : optionIndex === 2
+        : allowSessionRule
           ? 'approved_for_session'
           : 'approved'
       this.sendRpcResult(entry.jsonRpcId, { decision })
     } else {
       const decision = !allow
         ? 'decline'
-        : optionIndex === 2
+        : allowSessionRule
           ? 'acceptForSession'
           : 'accept'
       this.sendRpcResult(entry.jsonRpcId, { decision })
@@ -1818,7 +1964,8 @@ export class CodexAppServerClient {
       ok: true,
       code: entry.code,
       agentId: `${CODEX_SESSION_PREFIX}${entry.threadId}`,
-      decision: allow ? (optionIndex === 2 ? 'allowed-session' : 'allowed-once') : 'rejected',
+      decision: allow ? (allowSessionRule ? 'allowed-session' : 'allowed-once') : 'rejected',
+      ...(rememberedPolicy ? { permissionPolicy: rememberedPolicy } : {}),
       message: allow ? '✅ 已批准 Codex 执行操作' : '🚫 已拒绝 Codex 执行该操作',
     }
   }
@@ -1834,6 +1981,7 @@ export class CodexAdapter {
     useAppServer = undefined,
     onStateChange = null,
     logger = null,
+    permissionPolicyStore = null,
   } = {}) {
     this.id = 'codex'
     this.label = 'Codex'
@@ -1846,6 +1994,7 @@ export class CodexAdapter {
     this.useAppServer = useAppServer
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
     this.logger = logger
+    this.permissionPolicyStore = permissionPolicyStore || null
     this.fileCache = new Map()
     this.sessionDiskMap = new Map()
     this.indexCache = { mtimeMs: 0, titles: new Map() }
@@ -1858,6 +2007,29 @@ export class CodexAdapter {
       onStateChange: this.onStateChange,
       logger: this.logger,
     })
+    this.appServer.permissionPolicyStore = this.permissionPolicyStore
+  }
+
+  resolveTurnPolicy(threadId = '') {
+    const convId = threadId ? `${CODEX_SESSION_PREFIX}${threadId}` : ''
+    const eff = this.permissionPolicyStore?.resolveEffectivePolicy?.({
+      harness: 'codex',
+      conversationId: convId,
+    })
+    if (eff?.mode === 'turbo') {
+      return {
+        mode: 'turbo',
+        approvalPolicy: 'never',
+        sandbox: 'danger-full-access',
+        sandboxPolicy: { type: 'dangerFullAccess' },
+      }
+    }
+    return {
+      mode: eff?.mode || 'strict',
+      approvalPolicy: 'on-request',
+      sandbox: 'workspace-write',
+      sandboxPolicy: { type: 'workspaceWrite' },
+    }
   }
 
   notifyStateChange() {
@@ -2504,11 +2676,13 @@ export class CodexAdapter {
     ]
     const imgFlags = Array.isArray(imagePaths) ? imagePaths.filter(Boolean).flatMap(p => ['-i', p]) : []
     const promptArg = text.startsWith('-') ? ['--', text] : [text]
+    const cliPolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({ harness: 'codex', conversationId: '' })
+    const cliSandbox = cliPolicy?.mode === 'turbo' ? 'danger-full-access' : 'workspace-write'
     const args = [
       'exec',
       '--skip-git-repo-check',
       '--sandbox',
-      'workspace-write',
+      cliSandbox,
       '--json',
       ...modelFlags,
       ...imgFlags,
@@ -2594,11 +2768,16 @@ export class CodexAdapter {
     ]
     const imgFlags = Array.isArray(imagePaths) ? imagePaths.filter(Boolean).flatMap(p => ['-i', p]) : []
     const promptArg = prompt.startsWith('-') ? ['--', prompt] : [prompt]
+    const cliPolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
+      harness: 'codex',
+      conversationId: `${CODEX_SESSION_PREFIX}${rawId}`,
+    })
+    const cliSandbox = cliPolicy?.mode === 'turbo' ? 'danger-full-access' : 'workspace-write'
     const args = [
       'exec',
       '--skip-git-repo-check',
       '--sandbox',
-      'workspace-write',
+      cliSandbox,
       '--json',
       ...modelFlags,
       'resume',

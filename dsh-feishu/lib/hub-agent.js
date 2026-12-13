@@ -58,6 +58,11 @@ import {
 import { discoverDshModels } from './harnesses/dsh-headless-adapter.js'
 import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
 import { discoverWorkBuddyModels, WorkBuddyAdapter } from './harnesses/workbuddy-adapter.js'
+import {
+  buildEnhancedApprovalOptions,
+  hasNativeAlwaysAllowOption,
+  HostPermissionPolicyStore,
+} from './permission-policy.js'
 import { redactText, safeError } from './redact.js'
 
 function redactOutboundBridgeState(state) {
@@ -333,11 +338,18 @@ export class HubAgent {
     this.bootEpochMs = bootEpochMs
     this.heartbeatTimeoutMs = Math.max(100, Number(heartbeatTimeoutMs) || 12_000)
     this.heartbeatSeq = 0
+    this.permissionPolicyStore = new HostPermissionPolicyStore({
+      dshHome: this.config?.dshHome,
+      persist: Boolean(this.config?.dshHome),
+      logger: this.logger,
+    })
+    this.autoApprovingAgyCodes = new Set()
     this.agyAcpClient = !this.execImpl
       ? new AntigravityAcpClient({
         execImpl: this.execImpl,
         logger: this.logger,
         modelSlugResolver: resolveAntigravityModelSlug,
+        permissionPolicyStore: this.permissionPolicyStore,
         onStateChange: () => {
           this.scheduleFollowUpTick?.(250)
         },
@@ -370,6 +382,7 @@ export class HubAgent {
             maxSessions: this.config?.maxCodexSessions || 10,
             execImpl: this.execImpl,
             logger: this.logger,
+            permissionPolicyStore: this.permissionPolicyStore,
             onStateChange: () => {
               this.scheduleFollowUpTick(250)
             },
@@ -389,6 +402,7 @@ export class HubAgent {
             acpEndpoint: this.config?.workbuddyAcpEndpoint || undefined,
             fetchImpl: this.fetch,
             logger: this.logger,
+            permissionPolicyStore: this.permissionPolicyStore,
             onStateChange: () => {
               this.scheduleFollowUpTick(250)
             },
@@ -401,6 +415,7 @@ export class HubAgent {
             claudeHome: this.config?.claudeHome || undefined,
             maxSessions: this.config?.maxClaudeSessions || 8,
             execImpl: this.execImpl,
+            permissionPolicyStore: this.permissionPolicyStore,
           }),
         )
       }
@@ -474,6 +489,7 @@ export class HubAgent {
     this.dshHeadlessRunner = new DshAcpRunner({
       dshHome: this.config?.dshHome,
       logger: this.logger,
+      permissionPolicyStore: this.permissionPolicyStore,
       onApprovalRequested: () => {
         if (!this.disposed) void this.tick()
       },
@@ -1627,7 +1643,11 @@ export class HubAgent {
     const agyStatusSig = agySt
       ? `${agySt.mode || ''}:${agySt.hasCli ? 1 : 0}:${agySt.cliAuthenticated === true ? 1 : agySt.cliAuthenticated === false ? 0 : -1}:${agySt.installing ? 1 : 0}:${agySt.installError || ''}`
       : ''
-    return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${agyStatusSig}`
+    const permPol = bridgeState.permissionPolicy
+    const permPolSig = permPol
+      ? `${permPol.updatedAt || 0}:${permPol.defaultMode || ''}:${Object.keys(permPol.harnesses || {}).length}:${Object.keys(permPol.conversations || {}).length}`
+      : ''
+    return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${agyStatusSig}#${permPolSig}`
   }
 
   async tick() {
@@ -1852,6 +1872,78 @@ export class HubAgent {
               agySess.lastActivity = acpTurn.updatedAt
               agySess.updatedAt = acpTurn.updatedAt
             }
+          } else if (
+            agySess.pendingApproval?.code
+            && !this.settledAgyApprovals.has(agySess.pendingApproval.code)
+          ) {
+            // Antigravity Desktop Connect-RPC approval: evaluate real 3-layer permission policy + Always-Allow
+            const pendingObj = agySess.pendingApproval
+            const upperCode = String(pendingObj.code).toUpperCase()
+            const policyDecision = this.permissionPolicyStore.evaluateApproval({
+              harness: 'antigravity-ide',
+              conversationId: agySess.id,
+              kind: pendingObj.kind || 'permission',
+              toolName: pendingObj.toolName || 'tool',
+              commandLine: pendingObj.commandLine || pendingObj.reason || '',
+              cwd: agySess.cwd || '',
+            })
+            if (policyDecision?.autoApprove) {
+              if (!this.autoApprovingAgyCodes.has(upperCode)) {
+                this.autoApprovingAgyCodes.add(upperCode)
+                void executeAntigravityIdeAction(
+                  {
+                    type: 'approve',
+                    code: upperCode,
+                    optionIndex: 1,
+                    agentId: agySess.id,
+                    cwd: agySess.cwd,
+                    pendingApproval: pendingObj,
+                  },
+                  { execImpl: this.execImpl, fetchImpl: this.fetch, acpClient: this.agyAcpClient },
+                ).then(res => {
+                  if (res?.ok) {
+                    this.settledAgyApprovals.add(upperCode)
+                    this.permissionPolicyStore.recordAutoApproval({
+                      harness: 'antigravity-ide',
+                      conversationId: agySess.id,
+                      toolName: pendingObj.toolName || 'tool',
+                      commandLine: pendingObj.commandLine || pendingObj.reason || '',
+                      reason: policyDecision.autoReason,
+                      mode: policyDecision.effectiveMode,
+                    })
+                    this.logger?.log?.(
+                      `[dsh-feishu] ⚡ Auto-approved Antigravity Connect-RPC (${policyDecision.autoReason}/${policyDecision.effectiveMode}): ${String(pendingObj.commandLine || pendingObj.promptTitle || '').slice(0, 120)}`,
+                    )
+                    this.scheduleFollowUpTick?.(350)
+                  }
+                }).catch(() => {}).finally(() => {
+                  setTimeout(() => this.autoApprovingAgyCodes.delete(upperCode), 4000).unref?.()
+                })
+              }
+              agySess.pendingApproval = null
+              agySess.status = 'running'
+              agySess.turnState = 'running'
+              agySess.statusLabel = '🟢 运行中'
+              agySess.runningSummary = `⚡ 已自动放行: ${String(pendingObj.promptTitle || pendingObj.toolName || '').slice(0, 80)}`
+            } else if (!policyDecision?.isQuestion) {
+              if (policyDecision?.isHighRisk) {
+                pendingObj.isHighRisk = true
+                if (Array.isArray(pendingObj.options)) {
+                  const safeOpts = pendingObj.options.filter(o => !/always|始终允许/i.test(String(o?.label || '')))
+                  if (safeOpts.length > 0) pendingObj.options = safeOpts
+                }
+              } else if (policyDecision?.alwaysAllowCandidate && !hasNativeAlwaysAllowOption(pendingObj.options)) {
+                const baseOpts = Array.isArray(pendingObj.options) && pendingObj.options.length > 0
+                  ? pendingObj.options
+                  : [
+                    { index: 1, label: 'Allow' },
+                    { index: 2, label: 'Deny' },
+                  ]
+                const enhanced = buildEnhancedApprovalOptions(baseOpts, policyDecision.alwaysAllowCandidate)
+                pendingObj.options = enhanced.displayOptions
+                pendingObj.alwaysAllowSuggestion = policyDecision.alwaysAllowCandidate
+              }
+            }
           }
           decorateTaskMetadata(agySess, { isLiveDsh: false, now: capturedAt })
           agySess.pinned = Boolean(agySess.pinned)
@@ -1917,6 +2009,7 @@ export class HubAgent {
       bridgeState.runningCount = (bridgeState.tasks || []).filter(t => t.status === 'running').length
       bridgeState.workspaces = [...wsSet]
       bridgeState.agentVersion = AGENT_VERSION
+      bridgeState.permissionPolicy = this.permissionPolicyStore.getPublicSnapshot()
       if (this.harnessRouter) {
         if (!this.lastAdaptersHealthAt || capturedAt - this.lastAdaptersHealthAt >= 15_000) {
           this.cachedAdaptersHealth = await this.harnessRouter.getAdaptersHealth()
@@ -2158,6 +2251,7 @@ export class HubAgent {
             || cmd?.type === 'toggle_plugin'
             || cmd?.type === 'revert_preview'
             || cmd?.type === 'revert_to_step'
+            || cmd?.type === 'set_permission_policy'
           ) {
             hasFastReadCmd = true
           }
@@ -2732,11 +2826,31 @@ export class HubAgent {
                 }
               }
             }
+            let effectiveOptionIndex = cmd.optionIndex
+            let rememberedConnectRpcFamily = null
+            if (
+              effectiveType === 'approve'
+              && !this.agyAcpClient?.hasPendingPermission?.(code, matchedSession?.id || matchedApproval?.agentId || cmd.agentId)
+              && Array.isArray(matchedApproval?.options)
+            ) {
+              const pickedOpt = matchedApproval.options.find(
+                o => Number(o?.index) === Number(cmd.optionIndex) && o?.isSyntheticAlways && o?.familyKey,
+              )
+              if (pickedOpt) {
+                const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+                  harness: 'antigravity-ide',
+                  conversationId: matchedSession?.id || matchedApproval?.agentId || cmd.agentId,
+                  familyKey: pickedOpt.familyKey,
+                })
+                if (added?.ok) rememberedConnectRpcFamily = pickedOpt.displayLabel || pickedOpt.familyKey
+                effectiveOptionIndex = 1
+              }
+            }
             const res = await executeAntigravityIdeAction(
               {
                 type: effectiveType,
                 code,
-                optionIndex: cmd.optionIndex,
+                optionIndex: effectiveOptionIndex,
                 answers: cmd.answers,
                 questions: cmd.questions,
                 agentId: matchedSession?.id || matchedApproval?.agentId || cmd.agentId,
@@ -2752,13 +2866,22 @@ export class HubAgent {
                 this.settledAgyApprovals.delete(oldest)
               }
             }
+            if (rememberedConnectRpcFamily || res?.permissionPolicy) {
+              this.lastAckedBridgeStateSig = ''
+            }
             this.logger?.log?.(
               `[dsh-feishu] Antigravity ${effectiveType} (${code}, option=${cmd.optionIndex ?? 1}) -> ok=${res?.ok} engine=${res?.engine || 'fallback'} msg=${res?.message || res?.error || ''}`,
             )
             return {
               ...res,
               code,
-              decision: effectiveType === 'approve' ? 'allowed-once' : 'rejected',
+              decision: res?.decision || (effectiveType === 'approve' ? (rememberedConnectRpcFamily ? 'allowed-session-family' : 'allowed-once') : 'rejected'),
+              ...(rememberedConnectRpcFamily
+                ? {
+                  familyKey: rememberedConnectRpcFamily,
+                  permissionPolicy: this.permissionPolicyStore.getPublicSnapshot(),
+                }
+                : {}),
             }
           }
           const rememberedExt = code ? this.recentExtApprovals.get(code) : null
@@ -2780,7 +2903,7 @@ export class HubAgent {
               rememberedExt.session.status = effectiveType === 'approve' ? 'running' : 'idle'
               rememberedExt.session.statusLabel = effectiveType === 'approve' ? '🟢 运行中' : '已完成'
             }
-            return await extAdapter.resolveApproval({
+            const extRes = await extAdapter.resolveApproval({
               sessionId: cmd.agentId || rememberedExt?.session?.id || rememberedExt?.approval?.agentId || '',
               code,
               allow: effectiveType === 'approve',
@@ -2788,6 +2911,10 @@ export class HubAgent {
               answers: cmd.answers,
               questions: cmd.questions,
             })
+            if (extRes?.permissionPolicy) {
+              this.lastAckedBridgeStateSig = ''
+            }
+            return extRes
           }
           const rememberedDsh = code ? this.recentDshApprovals.get(code) : null
           let matchedDshSession = rememberedDsh?.session || null
@@ -2886,10 +3013,12 @@ export class HubAgent {
             const acpRes = this.dshAcpRunner.resolveApproval({
               code,
               allow: effectiveType === 'approve',
+              optionIndex: cmd.optionIndex,
               agentId: targetDshAgentId,
               callId: targetCallId,
             })
             if (acpRes?.ok) {
+              if (acpRes.permissionPolicy) this.lastAckedBridgeStateSig = ''
               await markDshInteractionSettled([acpRes.code])
               return acpRes
             }
@@ -3468,6 +3597,23 @@ export class HubAgent {
           this.lastAgyHostStatusAt = 0
           this.scheduleFollowUpTick?.(300)
           return loginRes
+        }
+        case 'set_permission_policy': {
+          const policyRes = this.permissionPolicyStore.applyCommand(cmd)
+          if (!policyRes?.ok) {
+            return { ok: false, error: policyRes?.error || '更新审批档位失败' }
+          }
+          this.lastAckedBridgeStateSig = ''
+          this.scheduleFollowUpTick?.(120)
+          return {
+            ok: true,
+            scope: cmd.scope,
+            harness: cmd.harness || undefined,
+            conversationId: cmd.conversationId || cmd.agentId || undefined,
+            mode: cmd.mode || undefined,
+            permissionPolicy: policyRes.permissionPolicy,
+            message: '✅ 已在电脑端生效并保存审批档位',
+          }
         }
         case 'request_ax_permission': {
           const perm = await checkAccessibilityPermission({

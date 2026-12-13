@@ -610,6 +610,16 @@ export const commandsAndSharesMethods = {
       }
     }
     if (host) {
+      if (res.ok !== false && res.permissionPolicy && typeof res.permissionPolicy === 'object') {
+        host.bridgeState = host.bridgeState && typeof host.bridgeState === 'object'
+          ? host.bridgeState
+          : { tasks: [], approvals: [], workspaces: [] }
+        const prevUpdatedAt = Number(host.bridgeState.permissionPolicy?.updatedAt || 0)
+        const nextUpdatedAt = Number(res.permissionPolicy.updatedAt || 0)
+        if (nextUpdatedAt >= prevUpdatedAt) {
+          host.bridgeState.permissionPolicy = res.permissionPolicy
+        }
+      }
       if (res.type === 'list_files' && res.ok) {
         host.lastFsListing = {
           at: this.now(),

@@ -848,6 +848,9 @@ export function initHubController() {
     getCurrentHostId: () => currentHostId,
     getCurrentTab: () => currentTab,
     getActiveSessionId: () => activeSessionId,
+    getLangPref: () => langPref,
+    applyLangToDom,
+    findSessionGlobal,
     apiFetch,
     dispatchHostCommand,
     fetchState,
@@ -883,6 +886,12 @@ export function initHubController() {
     installHostAgyCli,
     loginHostAgyCli,
     upgradeHostTurbo,
+    setHostPermissionMode,
+    setHarnessPermissionMode,
+    setConversationPermissionMode,
+    clearConversationAlwaysAllow,
+    renderConversationPermissionSheet,
+    openConversationPermissionSheet,
   } = hostMgmtCtrl;
 
   pushSecCtrl = createPushAndSecurityController({
@@ -1946,6 +1955,14 @@ export function initHubController() {
     installHostAgyCli,
     loginHostAgyCli,
     dismissChatAgyCliBanner,
+    setHostPermissionMode,
+    setHarnessPermissionMode,
+    setConversationPermissionMode,
+    clearConversationAlwaysAllow,
+    openConversationPermissionSheet,
+    toggleHostHarnessPolicyExpand: hostId => {
+      settingsPanel?.toggleHostHarnessPolicyExpand?.(hostId);
+    },
     hydrateColdSessionTranscript,
     scheduleFallbackStateSync,
     openModelPickerSheet,

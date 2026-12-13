@@ -859,6 +859,7 @@ export class WorkBuddyAdapter {
     this.spawnImpl = options.spawnImpl || cpSpawn
     this.logger = options.logger || null
     this.onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null
+    this.permissionPolicyStore = options.permissionPolicyStore || null
     this.runtimeSessions = new Map()
     this.clientsByEndpoint = new Map()
     this.pendingApprovalsByCode = new Map()
@@ -1558,6 +1559,46 @@ export class WorkBuddyAdapter {
               { optionId: 'allow_always', name: '始终允许', kind: 'allow_always' },
               { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
             ]
+        const toolName = toolCall.title || toolCall.kind || 'WorkBuddy Permission'
+        const cmdText = toolCall.rawInput?.command || toolCall.title || 'Approve tool execution'
+        const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+          harness: 'workbuddy',
+          conversationId: entry.id,
+          kind: 'permission',
+          toolName,
+          acpKind: String(toolCall.kind || ''),
+          commandLine: cmdText,
+          cwd: entry.cwd,
+        }) || null
+        if (policyDecision?.autoApprove) {
+          const allowOpt = rawOptions.find(o => String(o.kind || o.optionId || '').includes('allow') && !String(o.kind || o.optionId || '').includes('reject'))
+          const allowOptId = allowOpt?.optionId || 'allow_once'
+          void client.respond(rpcId, {
+            outcome: { outcome: 'selected', optionId: allowOptId },
+          }).catch(() => {})
+          this.permissionPolicyStore?.recordAutoApproval?.({
+            harness: 'workbuddy',
+            conversationId: entry.id,
+            toolName,
+            commandLine: cmdText,
+            reason: policyDecision.autoReason,
+            mode: policyDecision.effectiveMode,
+          })
+          this.logger?.log?.(
+            `[dsh-feishu] ⚡ Auto-approved WorkBuddy (${policyDecision.autoReason}/${policyDecision.effectiveMode}): ${truncateText(cmdText, 100)}`,
+          )
+          entry.status = 'running'
+          entry.turnState = 'running'
+          entry.pendingApproval = null
+          entry.runningSummary = `⚡ 已自动放行: ${truncateText(toolName, 48)}`
+          entry.updatedAt = Date.now()
+          this.onStateChange?.()
+          return
+        }
+        const safeRawOptions = policyDecision?.isHighRisk
+          ? rawOptions.filter(o => !/always/i.test(String(o.kind || o.optionId || o.name || '')))
+          : rawOptions
+        const finalRawOptions = safeRawOptions.length > 0 ? safeRawOptions : rawOptions
         const approval = {
           code,
           agentId: entry.id,
@@ -1565,12 +1606,14 @@ export class WorkBuddyAdapter {
           harness: 'workbuddy',
           kind: 'permission',
           interactionType: 'approval',
-          toolName: toolCall.title || toolCall.kind || 'WorkBuddy Permission',
-          promptTitle: `WorkBuddy 权限请求 · ${toolCall.title || toolCall.kind || 'Tool'}`,
-          command: toolCall.rawInput?.command || toolCall.title || 'Approve tool execution',
+          toolName,
+          promptTitle: `WorkBuddy 权限请求 · ${toolName}`,
+          command: cmdText,
+          commandLine: cmdText,
           reason: toolCall.rawInput?.command || toolCall.title || 'WorkBuddy 请求执行工具权限',
-          options: rawOptions.map(o => o.name || o.label || o.optionId),
-          rawOptions,
+          options: finalRawOptions.map(o => o.name || o.label || o.optionId),
+          rawOptions: finalRawOptions,
+          ...(policyDecision?.isHighRisk ? { isHighRisk: true } : {}),
           cwd: entry.cwd,
           createdAt: Date.now(),
         }

@@ -7,6 +7,11 @@ import {
   formatModelsCompactValue,
   formatVoiceCompactValue,
 } from '../voice/provider-routing.js';
+import {
+  getHostPolicyHarnesses,
+  getPermissionModeMeta,
+  normalizeWebPermissionMode,
+} from '../utils/permission-policy-ui.js';
 
 export const SETTINGS_SUBPAGE_TITLES = {
   hosts_list: '已接入电脑',
@@ -67,6 +72,16 @@ export function createSettingsPanel(deps) {
   let activeHostId = '';
   let lastRenderedKey = '';
   let savedHomeScrollTop = 0;
+  const expandedPolicyHosts = new Set();
+
+  function toggleHostHarnessPolicyExpand(hostId) {
+    if (!hostId) return;
+    if (expandedPolicyHosts.has(hostId)) expandedPolicyHosts.delete(hostId);
+    else expandedPolicyHosts.add(hostId);
+    lastRenderedKey = '';
+    const viewport = deps.getViewport?.();
+    if (viewport) render(viewport);
+  }
 
   function getVoiceConfig() {
     if (typeof deps.getVoiceConfig === 'function') {
@@ -215,6 +230,13 @@ export function createSettingsPanel(deps) {
           return `${m.mode}:${m.needsCliInstall ? 1 : 0}:${m.needsCliLogin ? 1 : 0}:${m.installing ? 1 : 0}:${m.installError}`;
         })(),
         turbo: h.bridgeState?.turbo?.engineLabel || '',
+        permPol: (() => {
+          const pp = h.bridgeState?.permissionPolicy;
+          const expanded = expandedPolicyHosts.has(h.hostId) ? 1 : 0;
+          if (!pp) return `strict:0:${expanded}`;
+          const hEntries = Object.entries(pp.harnesses || {}).sort().map(([k, v]) => `${k}=${v}`).join(',');
+          return `${pp.defaultMode || 'strict'}:${pp.updatedAt || 0}:${hEntries}:${(pp.recentAutoApproved || []).length}:${expanded}`;
+        })(),
         power: activeSubpage === 'host_detail'
           ? (h.bridgeState?.systemTelemetry?.power?.label || h.bridgeState?.systemTelemetry?.power?.shortLabel || '')
           : (h.bridgeState?.systemTelemetry?.power?.shortLabel || ''),
@@ -588,6 +610,13 @@ export function createSettingsPanel(deps) {
                     <span class="ios-host-dot ${dotClass}"></span>
                     <span class="ios-host-list-name">${deps.esc(h.hostName)}</span>
                     ${h.isFeishuActive ? `<span class="settings-mini-tag tone-blue">主控</span>` : ''}
+                    ${(() => {
+                      const pp = h.bridgeState?.permissionPolicy;
+                      const defMeta = getPermissionModeMeta(pp?.defaultMode || 'strict');
+                      const customCount = Object.keys(pp?.harnesses || {}).length;
+                      const tagCls = defMeta.mode === 'turbo' ? 'tone-amber' : defMeta.mode === 'sandbox_auto' ? 'tone-blue' : 'tone-muted';
+                      return `<span class="settings-mini-tag ${tagCls}">${deps.esc(defMeta.pillText)}${customCount > 0 ? ` · +${customCount}` : ''}</span>`;
+                    })()}
                     ${isRevoked ? `<span class="settings-mini-tag tone-red">已吊销</span>` : ''}
                     ${isHostLive && !isRevoked && agyCliMeta.needsCliInstall ? `<span class="settings-mini-tag tone-amber">缺 agy CLI</span>` : ''}
                     ${isHostLive && !isRevoked && agyCliMeta.needsCliLogin ? `<span class="settings-mini-tag tone-amber">待登 CLI</span>` : ''}
@@ -778,6 +807,86 @@ export function createSettingsPanel(deps) {
             <span>${h.syncMeta?.seq ? `同步 #${h.syncMeta.seq}` : ''}</span>
           </div>
         </div>
+
+        ${(() => {
+          const pp = h.bridgeState?.permissionPolicy || { defaultMode: 'strict', harnesses: {}, recentAutoApproved: [] };
+          const defaultMode = normalizeWebPermissionMode(pp.defaultMode, { fallback: 'strict' });
+          const defMeta = getPermissionModeMeta(defaultMode);
+          const harnessOverrides = pp.harnesses || {};
+          const overrideCount = Object.keys(harnessOverrides).length;
+          const isExpanded = expandedPolicyHosts.has(h.hostId);
+          const policyHarnesses = getHostPolicyHarnesses(h);
+          const autoApprovedCount = Array.isArray(pp.recentAutoApproved) ? pp.recentAutoApproved.length : 0;
+          const badgeTone = defaultMode === 'turbo' ? 'tone-amber' : defaultMode === 'sandbox_auto' ? 'tone-blue' : 'tone-muted';
+          const disabledAttr = !isHostLive || isRevoked ? 'disabled' : '';
+          return `
+            <div class="ios-card perm-policy-card" data-host-perm-card="${deps.esc(h.hostId)}">
+              <div class="perm-policy-head">
+                <div class="perm-policy-title">AI 自动审批档位</div>
+                <span class="settings-mini-tag ${badgeTone}">默认：${deps.esc(defMeta.label)}</span>
+              </div>
+              <div class="perm-policy-desc">先定一个本机默认档，切换后 1 秒内远程生效、无需重启工具；想让某个工具更严或更松，展开下方单独调即可</div>
+              <div class="perm-seg-control" role="radiogroup" aria-label="AI 自动审批档位">
+                <button type="button" class="perm-seg-btn ${defaultMode === 'strict' ? 'active active-strict' : ''}" onclick="setHostPermissionMode('${deps.escJsStr(h.hostId)}', 'strict', '${deps.escJsStr(h.hostName)}')" ${disabledAttr}>🛡️ 严格审批</button>
+                <button type="button" class="perm-seg-btn ${defaultMode === 'sandbox_auto' ? 'active active-auto' : ''}" onclick="setHostPermissionMode('${deps.escJsStr(h.hostId)}', 'sandbox_auto', '${deps.escJsStr(h.hostName)}')" ${disabledAttr}>⚡ 沙箱自动</button>
+                <button type="button" class="perm-seg-btn ${defaultMode === 'turbo' ? 'active active-turbo' : 'turbo-hint'}" onclick="setHostPermissionMode('${deps.escJsStr(h.hostId)}', 'turbo', '${deps.escJsStr(h.hostName)}')" ${disabledAttr}>🚀 全自动</button>
+              </div>
+              <div class="perm-policy-footnote ${defMeta.toneClass}">
+                <strong>${deps.esc(defMeta.fullLabel)}：</strong>${deps.esc(defMeta.desc)}
+              </div>
+
+              <div class="perm-override-section">
+                <button type="button" class="perm-override-toggle" onclick="toggleHostHarnessPolicyExpand('${deps.escJsStr(h.hostId)}')">
+                  <span class="perm-override-toggle-left">
+                    <span>🎛️ 按工具单独设置 ${isExpanded ? '▾' : '▸'}</span>
+                    ${overrideCount > 0 ? `<span class="settings-mini-tag tone-blue">已改 ${overrideCount} 项</span>` : ''}
+                  </span>
+                  <span class="perm-override-toggle-right">${isExpanded ? '收起' : '展开微调'}</span>
+                </button>
+                ${isExpanded ? `
+                  <div class="perm-harness-list">
+                    ${policyHarnesses.map(item => {
+                      const rawOv = harnessOverrides[item.id] ? normalizeWebPermissionMode(harnessOverrides[item.id], { allowInherit: true }) : 'inherit';
+                      const isCustom = rawOv !== 'inherit';
+                      const selectTone = !isCustom ? 'follow' : rawOv === 'turbo' ? 'turbo' : rawOv === 'sandbox_auto' ? 'auto' : 'strict';
+                      const subText = isCustom
+                        ? `${item.hint} · 已单独覆盖`
+                        : `跟随本机默认（${defMeta.pillText}）`;
+                      return `
+                        <div class="perm-harness-row ${isCustom ? 'is-custom' : ''}">
+                          <div class="perm-harness-meta">
+                            <div class="perm-harness-name">
+                              ${isCustom ? '<span class="perm-custom-dot"></span>' : ''}
+                              ${deps.renderHarnessBadgeHtml(item.id, 'inline')}
+                              <span>${deps.esc(item.label)}</span>
+                            </div>
+                            <div class="perm-harness-sub">${deps.esc(subText)}</div>
+                          </div>
+                          <select
+                            class="perm-harness-select ${selectTone}"
+                            aria-label="${deps.esc(item.label)} 审批档位"
+                            onchange="setHarnessPermissionMode('${deps.escJsStr(h.hostId)}', '${deps.escJsStr(item.id)}', this.value, '${deps.escJsStr(item.label)}')"
+                            ${disabledAttr}
+                          >
+                            <option value="inherit" ${!isCustom ? 'selected' : ''}>跟随默认 (${deps.esc(defMeta.shortLabel)})</option>
+                            <option value="strict" ${rawOv === 'strict' ? 'selected' : ''}>🛡️ 严格审批</option>
+                            <option value="sandbox_auto" ${rawOv === 'sandbox_auto' ? 'selected' : ''}>⚡ 沙箱自动</option>
+                            <option value="turbo" ${rawOv === 'turbo' ? 'selected' : ''}>🚀 全自动</option>
+                          </select>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+              </div>
+              ${autoApprovedCount > 0 ? `
+                <div class="perm-audit-hint">⚡ 本机近期已按策略自动放行 ${autoApprovedCount} 次安全操作 · 优先级：单条对话 &gt; 按工具设置 &gt; 本机默认</div>
+              ` : `
+                <div class="perm-audit-hint">💡 优先级：单条对话 &gt; 按工具设置 &gt; 本机默认（聊天页右上角还可对单条对话临时拧紧或放开）</div>
+              `}
+            </div>
+          `;
+        })()}
 
         <div class="ios-card">
           <div class="settings-item">
@@ -1160,5 +1269,6 @@ export function createSettingsPanel(deps) {
     closeSubpage,
     getActiveSubpage,
     syncPushSummaryBadge,
+    toggleHostHarnessPolicyExpand,
   };
 }

@@ -1,0 +1,920 @@
+import { randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+
+export const PERMISSION_POLICY_VERSION = 1
+export const PERMISSION_POLICY_FILENAME = 'permission-policy.json'
+export const SYNTHETIC_ALWAYS_OPTION_ID = '__pocketagents_always_family__'
+
+export const VALID_PERMISSION_MODES = new Set(['strict', 'sandbox_auto', 'turbo'])
+export const VALID_OVERRIDE_MODES = new Set(['inherit', 'strict', 'sandbox_auto', 'turbo'])
+
+export const SUPPORTED_POLICY_HARNESSES = [
+  'antigravity-ide',
+  'codex',
+  'claude',
+  'dsh',
+  'workbuddy',
+]
+
+// High-risk command prefixes/patterns that MUST NEVER be auto-allowed by `sandbox_auto`
+// AND MUST NEVER be offered as "Always allow similar commands" (even in strict mode).
+const HIGH_RISK_BINARIES = new Set([
+  'rm', 'rmdir', 'unlink', 'shred', 'srm',
+  'sudo', 'su', 'doas', 'pkexec',
+  'dd', 'mkfs', 'fdisk', 'diskutil', 'parted', 'mount', 'umount',
+  'shutdown', 'reboot', 'halt', 'poweroff', 'init',
+  'chmod', 'chown', 'chgrp', 'chflags', 'xattr',
+  'kill', 'killall', 'pkill',
+  'launchctl', 'systemctl', 'service', 'crontab',
+  'useradd', 'userdel', 'usermod', 'passwd', 'dscl',
+  'iptables', 'pfctl', 'ufw',
+  'osascript',
+])
+
+const NETWORK_OR_EXFIL_BINARIES = new Set([
+  'curl', 'wget', 'http', 'httpie', 'fetch',
+  'ssh', 'scp', 'sftp', 'rsync', 'ftp', 'telnet',
+  'nc', 'ncat', 'netcat', 'socat',
+  'dig', 'nslookup', 'whois', 'ping', 'traceroute',
+])
+
+// Generic interpreters/wrappers that must never become broad wildcard families like `bash:*` or `python3:*`
+// (unless paired with a specific safe test runner like `node --test` or `python3 -m pytest`).
+const UNSAFE_WILDCARD_BINARIES = new Set([
+  ...HIGH_RISK_BINARIES,
+  ...NETWORK_OR_EXFIL_BINARIES,
+  'sh', 'bash', 'zsh', 'dash', 'fish', 'csh', 'tcsh', 'ksh',
+  'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua',
+  'awk', 'sed', 'env', 'cd', 'eval', 'exec', 'source', 'xargs', 'find', 'tee',
+  'open', 'pbcopy', 'pbpaste', 'security', 'defaults', 'sqlite3', 'psql', 'mysql', 'mongosh', 'redis-cli',
+])
+
+const HIGH_RISK_COMMAND_REGEXES = [
+  /(?:^|\s|;|&|\|)rm\s+-[a-z]*[rf]/i,
+  /\bsudo\b/i,
+  /\bgit\s+push\b/i,
+  /\bgit\s+reset\s+--hard\b/i,
+  /\bgit\s+clean\s+-[a-z]*f/i,
+  /\bgit\s+branch\s+-D\b/,
+  /\bnpm\s+publish\b/i,
+  /\bpnpm\s+publish\b/i,
+  /\byarn\s+publish\b/i,
+  /\bcargo\s+publish\b/i,
+  /\b(?:drop|truncate)\s+(?:table|database|schema|view)\b/i,
+  /\bdelete\s+from\b/i,
+  /\bdocker\s+(?:rm|rmi|system\s+prune|volume\s+rm|compose\s+down\s+-v)\b/i,
+  /\bkubectl\s+(?:delete|apply|patch|exec)\b/i,
+  /\bgcloud\s+.*\bdelete\b/i,
+  /\baws\s+.*\b(?:delete|terminate|rm)\b/i,
+  /\bterraform\s+(?:destroy|apply)\b/i,
+  /\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh)\b/i,
+  />\s*\/(?:etc|System|Library|usr|bin|sbin|var)\//i,
+]
+
+// Safe read-only / local dev / test / build binaries allowed in `sandbox_auto`
+const SANDBOX_SAFE_SINGLE_BINARIES = new Set([
+  'ls', 'll', 'la', 'pwd', 'cat', 'head', 'tail', 'less', 'more', 'wc', 'stat', 'file',
+  'rg', 'grep', 'egrep', 'fgrep', 'ag', 'fd', 'tree', 'which', 'where', 'type', 'whoami', 'id', 'uname', 'date', 'echo', 'printf',
+  'diff', 'cmp', 'comm', 'sort', 'uniq', 'cut', 'tr', 'jq', 'yq',
+  'mkdir', 'touch',
+  'pytest', 'vitest', 'jest', 'mocha', 'ava', 'tap',
+  'eslint', 'prettier', 'biome', 'oxlint', 'tsc', 'tsx', 'stylelint', 'ruff', 'mypy', 'flake8', 'black', 'isort',
+  'xcodebuild', 'xcrun', 'swift', 'swiftc',
+])
+
+const SANDBOX_SAFE_TWO_TOKEN_FAMILIES = new Set([
+  'git status', 'git diff', 'git log', 'git show', 'git branch', 'git rev-parse', 'git ls-files',
+  'git describe', 'git tag', 'git stash', 'git check-ignore', 'git blame', 'git shortlog', 'git grep',
+  'npm test', 'npm run', 'npm ls', 'npm list', 'npm outdated', 'npm explain', 'npm version',
+  'pnpm test', 'pnpm run', 'pnpm ls', 'pnpm list',
+  'yarn test', 'yarn run', 'yarn list',
+  'bun test', 'bun run',
+  'deno test', 'deno check', 'deno lint', 'deno fmt',
+  'cargo test', 'cargo check', 'cargo build', 'cargo clippy', 'cargo fmt', 'cargo metadata',
+  'go test', 'go vet', 'go build', 'go list', 'go fmt', 'go version',
+  'swift test', 'swift build', 'swift package',
+  'make test', 'make check', 'make lint', 'make build',
+  'gradle test', 'mvn test',
+  'node --test', 'node --check', 'node -v', 'node --version',
+  'npm -v', 'npm --version', 'pnpm -v', 'yarn -v', 'python3 --version', 'python --version', 'git --version',
+])
+
+const SANDBOX_SAFE_NPX_TOOLS = new Set([
+  'vitest', 'jest', 'mocha', 'tsc', 'tsx', 'eslint', 'prettier', 'biome', 'oxlint', 'vite', 'next', 'astro', 'playwright',
+])
+
+const SANDBOX_SAFE_PYTHON_MODULES = new Set([
+  'pytest', 'unittest', 'py_compile', 'compileall', 'mypy', 'ruff', 'flake8', 'black', 'isort', 'json.tool',
+])
+
+const SAFE_READ_TOOLS = new Set([
+  'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'view_file_content',
+  'list_dir', 'find_by_name', 'grep_search', 'glob', 'grep', 'ls', 'search', 'think',
+  'read_terminal', 'command_status', 'list_resources', 'read_resource',
+])
+
+const SAFE_WORKSPACE_EDIT_TOOLS = new Set([
+  'edit', 'write', 'multiedit', 'notebookedit', 'edit_file', 'write_file', 'write_to_file',
+  'replace_file_content', 'multi_replace_file_content', 'apply_patch', 'str_replace_editor',
+  'create_file', 'patch', 'file_edit', 'file_write',
+])
+
+const QUESTION_TOOL_NAMES = new Set([
+  'askuserquestion', 'ask_user_question', 'ask_question', 'request_user_input', 'exitplanmode', 'question',
+])
+
+const SENSITIVE_PATH_SEGMENTS = [
+  '/.ssh/', '/.aws/', '/.gnupg/', '/.kube/', '/.dsh/', '/.config/gcloud/',
+  '/etc/', '/system/', '/library/launchdaemons/', '/library/launchagents/',
+  '/.env', '/.env.local', '/.env.production', '/id_rsa', '/id_ed25519', '/credentials',
+]
+
+export function normalizePermissionMode(rawMode, { allowInherit = false, fallback = 'strict' } = {}) {
+  const clean = String(rawMode ?? '').trim().toLowerCase()
+  if (allowInherit && (clean === 'inherit' || clean === 'default' || clean === '' || clean === 'follow')) {
+    return 'inherit'
+  }
+  if (VALID_PERMISSION_MODES.has(clean)) return clean
+  if (clean === 'auto' || clean === 'sandbox' || clean === 'sandbox-auto') return 'sandbox_auto'
+  if (clean === 'full' || clean === 'full_auto' || clean === 'bypass' || clean === 'allow_all') return 'turbo'
+  return allowInherit ? 'inherit' : fallback
+}
+
+export function normalizeHarnessKey(rawHarness = '') {
+  const clean = String(rawHarness ?? '').trim().toLowerCase()
+  if (!clean) return ''
+  if (clean === 'antigravity' || clean === 'agy' || clean === 'agy-ide' || clean === 'antigravity-ide') {
+    return 'antigravity-ide'
+  }
+  if (clean === 'claude' || clean === 'claude-code' || clean === 'claudecode') {
+    return 'claude'
+  }
+  if (clean === 'codex' || clean === 'codex-cli') {
+    return 'codex'
+  }
+  if (clean === 'workbuddy' || clean === 'codebuddy' || clean === 'wb') {
+    return 'workbuddy'
+  }
+  if (clean === 'dsh' || clean === 'dsh-acp' || clean === 'deepseek-harness') {
+    return 'dsh'
+  }
+  return clean
+}
+
+export function normalizeConversationKey(conversationId = '', harness = '') {
+  const raw = String(conversationId ?? '').trim()
+  if (!raw) return ''
+  const normHarness = normalizeHarnessKey(harness)
+  if (/^(?:agy-ide|codex|claude|workbuddy|wb|doubao):/.test(raw)) {
+    return raw.startsWith('wb:') ? `workbuddy:${raw.slice(3)}` : raw
+  }
+  if (normHarness === 'antigravity-ide') return `agy-ide:${raw}`
+  if (normHarness === 'codex') return `codex:${raw}`
+  if (normHarness === 'claude') return `claude:${raw}`
+  if (normHarness === 'workbuddy') return `workbuddy:${raw}`
+  return raw
+}
+
+export function createEmptyPermissionPolicy(now = Date.now()) {
+  return {
+    version: PERMISSION_POLICY_VERSION,
+    updatedAt: now,
+    defaultMode: 'strict',
+    harnesses: {},
+    conversations: {},
+  }
+}
+
+export function sanitizePermissionPolicy(raw = null, now = Date.now()) {
+  const base = createEmptyPermissionPolicy(now)
+  if (!raw || typeof raw !== 'object') return base
+  base.updatedAt = Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : now
+  base.defaultMode = normalizePermissionMode(raw.defaultMode, { fallback: 'strict' })
+
+  if (raw.harnesses && typeof raw.harnesses === 'object') {
+    for (const [k, v] of Object.entries(raw.harnesses)) {
+      const hk = normalizeHarnessKey(k)
+      if (!hk) continue
+      const mode = normalizePermissionMode(v, { allowInherit: true })
+      if (mode !== 'inherit') {
+        base.harnesses[hk] = mode
+      }
+    }
+  }
+
+  if (raw.conversations && typeof raw.conversations === 'object') {
+    const entries = Object.entries(raw.conversations)
+      .filter(([k, v]) => String(k || '').trim() && v && typeof v === 'object')
+      .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+      .slice(0, 120)
+    for (const [convKey, entry] of entries) {
+      const cleanKey = String(convKey).trim()
+      const mode = entry.mode ? normalizePermissionMode(entry.mode, { allowInherit: true }) : 'inherit'
+      const rawFamilies = Array.isArray(entry.alwaysAllowFamilies) ? entry.alwaysAllowFamilies : []
+      const cleanFamilies = []
+      const seenFam = new Set()
+      for (const fam of rawFamilies) {
+        const s = String(fam || '').trim()
+        if (!s || s.length > 80 || seenFam.has(s)) continue
+        seenFam.add(s)
+        cleanFamilies.push(s)
+        if (cleanFamilies.length >= 24) break
+      }
+      if (mode === 'inherit' && cleanFamilies.length === 0) continue
+      base.conversations[cleanKey] = {
+        ...(mode !== 'inherit' ? { mode } : {}),
+        alwaysAllowFamilies: cleanFamilies,
+        updatedAt: Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : base.updatedAt,
+      }
+    }
+  }
+
+  return base
+}
+
+export function getPermissionPolicyPath(dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+  return join(dshHome || join(homedir(), '.dsh'), PERMISSION_POLICY_FILENAME)
+}
+
+export function loadPermissionPolicySync(dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+  const filePath = getPermissionPolicyPath(dshHome)
+  if (!existsSync(filePath)) return createEmptyPermissionPolicy(0)
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    return sanitizePermissionPolicy(parsed)
+  } catch {
+    return createEmptyPermissionPolicy(0)
+  }
+}
+
+export function savePermissionPolicySync(policy, dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+  const dir = dshHome || join(homedir(), '.dsh')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    chmodSync(dir, 0o700)
+  } catch {
+    // ignore on filesystems without POSIX chmod
+  }
+  const clean = sanitizePermissionPolicy(policy)
+  const filePath = getPermissionPolicyPath(dir)
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+  writeFileSync(tmpPath, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 })
+  renameSync(tmpPath, filePath)
+  return clean
+}
+
+export function isSensitivePath(targetPath = '') {
+  const raw = String(targetPath || '').trim()
+  if (!raw) return false
+  const normalized = `/${raw.replace(/\\/g, '/').toLowerCase().replace(/^\/+/, '')}`
+  if (normalized.endsWith('/.env') || /\/\.env\.[a-z0-9_-]+$/i.test(normalized)) return true
+  for (const seg of SENSITIVE_PATH_SEGMENTS) {
+    if (normalized.includes(seg)) return true
+  }
+  return false
+}
+
+export function isPathInsideWorkspace(targetPath = '', cwd = '') {
+  const cleanTarget = String(targetPath || '').trim()
+  const cleanCwd = String(cwd || '').trim()
+  if (!cleanTarget || !cleanCwd) return false
+  if (isSensitivePath(cleanTarget)) return false
+  try {
+    const resolvedCwd = resolve(cleanCwd)
+    const resolvedTarget = isAbsolute(cleanTarget) ? resolve(cleanTarget) : resolve(resolvedCwd, cleanTarget)
+    if (isSensitivePath(resolvedTarget)) return false
+    const rel = relative(resolvedCwd, resolvedTarget)
+    if (!rel) return true
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+function hasUnsafeShellMetachars(command = '') {
+  const s = String(command || '')
+  return /[;&|`$<>()\r\n]/.test(s)
+}
+
+/**
+ * Safely unwrap a single leading `cd <dir> && <rest>` prefix ONLY if the target dir
+ * is inside workspace (when cwd provided) and `<rest>` itself contains zero shell metacharacters.
+ */
+function unwrapSafeLeadingCd(command = '', cwd = '') {
+  const trimmed = String(command || '').trim()
+  const m = /^cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|`$<>()]+))\s*&&\s*(.+)$/.exec(trimmed)
+  if (!m) return { command: trimmed, unwrappedCd: false, cdUnsafe: false }
+  const dirArg = m[1] || m[2] || m[3] || ''
+  const rest = String(m[4] || '').trim()
+  if (!rest || hasUnsafeShellMetachars(rest)) {
+    return { command: trimmed, unwrappedCd: false, cdUnsafe: true }
+  }
+  if (isSensitivePath(dirArg) || (cwd && !isPathInsideWorkspace(dirArg, cwd))) {
+    return { command: trimmed, unwrappedCd: false, cdUnsafe: true }
+  }
+  return { command: rest, unwrappedCd: true, cdUnsafe: false }
+}
+
+/**
+ * Strip harmless leading KEY=VALUE env assignments (without shell metacharacters)
+ * so commands like `NODE_ENV=test npm test` classify cleanly.
+ */
+function stripSimpleEnvAssignments(command = '') {
+  const tokens = String(command || '').trim().split(/\s+/).filter(Boolean)
+  let i = 0
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@+-]*$/.test(tokens[i])) {
+    i += 1
+  }
+  return tokens.slice(i)
+}
+
+export function isHighRiskCommand(command = '') {
+  const cmd = String(command || '').trim()
+  if (!cmd) return false
+  for (const re of HIGH_RISK_COMMAND_REGEXES) {
+    if (re.test(cmd)) return true
+  }
+  // Also inspect simple first binary token
+  const { command: unwrapped } = unwrapSafeLeadingCd(cmd)
+  const tokens = stripSimpleEnvAssignments(unwrapped)
+  if (tokens.length > 0) {
+    const bin = basename(tokens[0]).toLowerCase()
+    if (HIGH_RISK_BINARIES.has(bin)) return true
+  }
+  return false
+}
+
+export function isQuestionInteraction({ kind = '', toolName = '' } = {}) {
+  const cleanKind = String(kind || '').trim().toLowerCase()
+  if (cleanKind === 'question') return true
+  const cleanTool = String(toolName || '').trim().toLowerCase().replace(/[\s-]+/g, '_')
+  if (QUESTION_TOOL_NAMES.has(cleanTool)) return true
+  return false
+}
+
+function isCommandTool({ toolName = '', acpKind = '', commandLine = '' } = {}) {
+  const cleanTool = String(toolName || '').trim().toLowerCase()
+  const cleanKind = String(acpKind || '').trim().toLowerCase()
+  if (cleanKind === 'execute') return true
+  if (
+    cleanTool === 'bash'
+    || cleanTool === 'execute'
+    || cleanTool === 'run_command'
+    || cleanTool === 'shell'
+    || cleanTool === 'terminal'
+    || cleanTool === 'exec'
+    || cleanTool === 'command'
+    || cleanTool.includes('command')
+    || cleanTool.includes('bash')
+    || cleanTool.includes('shell')
+  ) {
+    return true
+  }
+  // Generic 'tool' with a shell-looking commandLine (not a pure file edit)
+  if ((cleanTool === 'tool' || !cleanTool) && commandLine && !SAFE_WORKSPACE_EDIT_TOOLS.has(cleanTool) && !SAFE_READ_TOOLS.has(cleanTool)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Extract a narrow, safe command-family candidate for per-conversation "Always Allow Similar Commands".
+ * Returns `null` if the operation is a question, high-risk, uses shell chaining/redirection,
+ * uses a generic interpreter (`bash`, `python3`, `node` without test flags), or targets sensitive paths.
+ */
+export function extractAlwaysAllowCandidate({
+  kind = '',
+  toolName = '',
+  acpKind = '',
+  commandLine = '',
+  targetPath = '',
+  cwd = '',
+} = {}) {
+  if (isQuestionInteraction({ kind, toolName })) return null
+  if (targetPath && isSensitivePath(targetPath)) return null
+
+  const cleanTool = String(toolName || '').trim()
+  const lowerTool = cleanTool.toLowerCase()
+  const cleanKind = String(acpKind || '').trim().toLowerCase()
+
+  if (!isCommandTool({ toolName: cleanTool, acpKind: cleanKind, commandLine })) {
+    if (cleanKind === 'delete') return null
+    if (SAFE_READ_TOOLS.has(lowerTool) || cleanKind === 'read' || cleanKind === 'search') {
+      const label = cleanTool || cleanKind || 'Read'
+      return { familyKey: `tool:${label.toLowerCase()}`, displayLabel: label, category: 'tool' }
+    }
+    if (SAFE_WORKSPACE_EDIT_TOOLS.has(lowerTool) || cleanKind === 'edit') {
+      if (targetPath && cwd && !isPathInsideWorkspace(targetPath, cwd)) return null
+      const label = cleanTool || 'Edit'
+      return { familyKey: `tool:${label.toLowerCase()}`, displayLabel: label, category: 'tool' }
+    }
+    return null
+  }
+
+  const rawCmd = String(commandLine || '').trim()
+  if (!rawCmd) return null
+  if (isHighRiskCommand(rawCmd)) return null
+
+  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmd, cwd)
+  if (cdUnsafe || hasUnsafeShellMetachars(innerCmd)) return null
+
+  const tokens = stripSimpleEnvAssignments(innerCmd)
+  if (tokens.length === 0) return null
+
+  const bin = basename(tokens[0]).toLowerCase()
+  const second = String(tokens[1] || '').toLowerCase()
+  const third = String(tokens[2] || '').toLowerCase()
+
+  // Special safe specific interpreter test runners: `node --test`, `python3 -m pytest`, `python3 -m unittest`
+  if (bin === 'node' && second === '--test') {
+    return { familyKey: 'cmd:node --test', displayLabel: 'node --test', category: 'command' }
+  }
+  if ((bin === 'python3' || bin === 'python') && second === '-m' && SANDBOX_SAFE_PYTHON_MODULES.has(third)) {
+    const label = `${bin} -m ${third}`
+    return { familyKey: `cmd:${label}`, displayLabel: label, category: 'command' }
+  }
+
+  if (UNSAFE_WILDCARD_BINARIES.has(bin)) return null
+
+  // Package-runner scripts: `npm run <script>`, `pnpm run <script>`, `yarn run <script>`, `npx <tool>`
+  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') && second === 'run' && third) {
+    if (/^(?:publish|deploy|release|destroy|drop|reset|clean|wipe)/i.test(third)) return null
+    const label = `${bin} run ${third}`
+    return { familyKey: `cmd:${label}`, displayLabel: label, category: 'command' }
+  }
+  if (bin === 'npx' && second) {
+    const npxTool = basename(second)
+    if (!SANDBOX_SAFE_NPX_TOOLS.has(npxTool)) return null
+    const label = `npx ${npxTool}`
+    return { familyKey: `cmd:${label}`, displayLabel: label, category: 'command' }
+  }
+
+  // Two-token safe families (`npm test`, `git status`, `cargo test`, `go test`, etc.)
+  const two = second && !second.startsWith('-') ? `${bin} ${second}` : ''
+  if (two) {
+    if (
+      two === 'git push'
+      || two === 'git reset'
+      || two === 'git clean'
+      || two === 'npm publish'
+      || two === 'pnpm publish'
+      || two === 'yarn publish'
+      || two === 'docker run'
+      || two === 'docker exec'
+      || two === 'docker rm'
+      || two === 'docker rmi'
+    ) {
+      return null
+    }
+    if (SANDBOX_SAFE_TWO_TOKEN_FAMILIES.has(two)) {
+      return { familyKey: `cmd:${two}`, displayLabel: two, category: 'command' }
+    }
+    // For other non-blacklisted dev CLI subcommands (e.g. `pytest`, `vitest`, `swift test`, `flutter test`),
+    // only allow safe read/test/build/lint subcommands or known safe single binaries.
+    if (SANDBOX_SAFE_SINGLE_BINARIES.has(bin)) {
+      return { familyKey: `cmd:${bin}`, displayLabel: bin, category: 'command' }
+    }
+    if (/^(?:test|check|lint|fmt|format|build|compile|typecheck|status|diff|log|list|ls|show|version|help|info|verify)$/i.test(second)) {
+      return { familyKey: `cmd:${two}`, displayLabel: two, category: 'command' }
+    }
+    return null
+  }
+
+  if (SANDBOX_SAFE_SINGLE_BINARIES.has(bin)) {
+    return { familyKey: `cmd:${bin}`, displayLabel: bin, category: 'command' }
+  }
+  return null
+}
+
+/**
+ * Determine whether a tool call is strictly safe for automatic approval in `sandbox_auto` mode.
+ */
+export function isSafeForSandboxAuto({
+  kind = '',
+  toolName = '',
+  acpKind = '',
+  commandLine = '',
+  targetPath = '',
+  cwd = '',
+} = {}) {
+  if (isQuestionInteraction({ kind, toolName })) return false
+  if (targetPath && isSensitivePath(targetPath)) return false
+
+  const cleanTool = String(toolName || '').trim().toLowerCase()
+  const cleanKind = String(acpKind || '').trim().toLowerCase()
+
+  if (cleanKind === 'delete' || cleanKind === 'fetch') return false
+
+  if (!isCommandTool({ toolName: cleanTool, acpKind: cleanKind, commandLine })) {
+    if (SAFE_READ_TOOLS.has(cleanTool) || cleanKind === 'read' || cleanKind === 'search' || cleanKind === 'think') {
+      return !targetPath || !isSensitivePath(targetPath)
+    }
+    if (SAFE_WORKSPACE_EDIT_TOOLS.has(cleanTool) || cleanKind === 'edit') {
+      // If targetPath is known, require workspace containment (or non-sensitive relative path)
+      if (targetPath && cwd) {
+        return isPathInsideWorkspace(targetPath, cwd)
+      }
+      return !isSensitivePath(targetPath)
+    }
+    return false
+  }
+
+  // Command execution check
+  const rawCmd = String(commandLine || '').trim()
+  if (!rawCmd || isHighRiskCommand(rawCmd)) return false
+
+  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmd, cwd)
+  if (cdUnsafe || hasUnsafeShellMetachars(innerCmd)) return false
+
+  const tokens = stripSimpleEnvAssignments(innerCmd)
+  if (tokens.length === 0) return false
+  const bin = basename(tokens[0]).toLowerCase()
+  const second = String(tokens[1] || '').toLowerCase()
+  const third = String(tokens[2] || '').toLowerCase()
+
+  if (HIGH_RISK_BINARIES.has(bin) || NETWORK_OR_EXFIL_BINARIES.has(bin)) return false
+
+  // Reject any path argument clearly escaping to sensitive system locations
+  for (const tok of tokens.slice(1)) {
+    if (isSensitivePath(tok)) return false
+  }
+
+  if (SANDBOX_SAFE_SINGLE_BINARIES.has(bin)) return true
+  if (bin === 'node' && (second === '--test' || second === '--check' || second === '-v' || second === '--version')) return true
+  if ((bin === 'python3' || bin === 'python') && second === '-m' && SANDBOX_SAFE_PYTHON_MODULES.has(third)) return true
+  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') && second === 'run' && third) {
+    return !/^(?:publish|deploy|release|destroy|drop|reset|clean|wipe)/i.test(third)
+  }
+  if (bin === 'npx' && second && SANDBOX_SAFE_NPX_TOOLS.has(basename(second))) return true
+  if (second && SANDBOX_SAFE_TWO_TOKEN_FAMILIES.has(`${bin} ${second}`)) return true
+
+  return false
+}
+
+export function resolveEffectivePolicy(policy = null, { harness = '', conversationId = '' } = {}) {
+  const safe = sanitizePermissionPolicy(policy)
+  const normHarness = normalizeHarnessKey(harness)
+  const convKey = normalizeConversationKey(conversationId, normHarness)
+  const rawConvKey = String(conversationId || '').trim()
+
+  const convEntry = (convKey && safe.conversations[convKey])
+    || (rawConvKey && safe.conversations[rawConvKey])
+    || null
+
+  const hostDefault = safe.defaultMode || 'strict'
+  const harnessMode = normHarness && safe.harnesses[normHarness] ? safe.harnesses[normHarness] : null
+  const conversationMode = convEntry?.mode && VALID_PERMISSION_MODES.has(convEntry.mode) ? convEntry.mode : null
+  const alwaysAllowFamilies = Array.isArray(convEntry?.alwaysAllowFamilies) ? [...convEntry.alwaysAllowFamilies] : []
+
+  let mode = hostDefault
+  let source = 'default'
+  if (harnessMode) {
+    mode = harnessMode
+    source = 'harness'
+  }
+  if (conversationMode) {
+    mode = conversationMode
+    source = 'conversation'
+  }
+
+  return {
+    mode,
+    source,
+    hostDefault,
+    harnessMode,
+    conversationMode,
+    alwaysAllowFamilies,
+    harness: normHarness,
+    conversationKey: convKey || rawConvKey,
+  }
+}
+
+export function evaluateApprovalWithPolicy(policy = null, request = {}) {
+  const effective = resolveEffectivePolicy(policy, {
+    harness: request.harness,
+    conversationId: request.conversationId || request.agentId || '',
+  })
+  const isQuestion = isQuestionInteraction(request)
+  const highRisk = !isQuestion && (isHighRiskCommand(request.commandLine || request.command || '') || isSensitivePath(request.targetPath || ''))
+  const candidate = isQuestion || highRisk ? null : extractAlwaysAllowCandidate(request)
+
+  if (isQuestion) {
+    return {
+      autoApprove: false,
+      autoReason: '',
+      effectiveMode: effective.mode,
+      source: effective.source,
+      isQuestion: true,
+      isHighRisk: false,
+      alwaysAllowCandidate: null,
+    }
+  }
+
+  if (effective.mode === 'turbo') {
+    return {
+      autoApprove: true,
+      autoReason: 'turbo',
+      effectiveMode: effective.mode,
+      source: effective.source,
+      isQuestion: false,
+      isHighRisk: highRisk,
+      alwaysAllowCandidate: candidate,
+    }
+  }
+
+  if (candidate && effective.alwaysAllowFamilies.includes(candidate.familyKey)) {
+    return {
+      autoApprove: true,
+      autoReason: 'conversation_always_allow',
+      effectiveMode: effective.mode,
+      source: 'conversation_always_allow',
+      isQuestion: false,
+      isHighRisk: false,
+      alwaysAllowCandidate: candidate,
+    }
+  }
+
+  if (effective.mode === 'sandbox_auto' && isSafeForSandboxAuto(request)) {
+    return {
+      autoApprove: true,
+      autoReason: 'sandbox_auto',
+      effectiveMode: effective.mode,
+      source: effective.source,
+      isQuestion: false,
+      isHighRisk: false,
+      alwaysAllowCandidate: candidate,
+    }
+  }
+
+  return {
+    autoApprove: false,
+    autoReason: '',
+    effectiveMode: effective.mode,
+    source: effective.source,
+    isQuestion: false,
+    isHighRisk: highRisk,
+    alwaysAllowCandidate: candidate,
+  }
+}
+
+export function hasNativeAlwaysAllowOption(options = []) {
+  if (!Array.isArray(options) || options.length === 0) return false
+  return options.some(opt => {
+    const kind = String(opt?.kind || '').toLowerCase()
+    const id = String(opt?.optionId || opt?.id || '').toLowerCase()
+    const label = String(opt?.label || opt?.name || (typeof opt === 'string' ? opt : '')).toLowerCase()
+    return (
+      kind.includes('allow_always')
+      || id.includes('allow_always')
+      || id.includes('always')
+      || id.includes('session')
+      || label.includes('always')
+      || label.includes('始终允许')
+      || label.includes('本会话')
+      || label.includes('本对话')
+    )
+  })
+}
+
+/**
+ * Inject PocketAgents' universal "本对话始终允许「...」同类命令" option at index 2 (right before Deny)
+ * when the native adapter did not provide an Always-Allow option and the candidate passed the safety firewall.
+ */
+export function buildEnhancedApprovalOptions(rawOptions = [], alwaysAllowCandidate = null) {
+  const normalized = (Array.isArray(rawOptions) ? rawOptions : []).map((opt, idx) => ({
+    index: idx + 1,
+    optionId: String(opt?.optionId || opt?.id || `opt_${idx + 1}`),
+    kind: String(opt?.kind || '').trim(),
+    label: String(opt?.label || opt?.name || opt?.optionId || `选项 ${idx + 1}`).trim(),
+    ...(opt?.isSyntheticAlways ? { isSyntheticAlways: true } : {}),
+    ...(opt?.familyKey ? { familyKey: opt.familyKey } : {}),
+    ...(opt?.displayLabel ? { displayLabel: opt.displayLabel } : {}),
+  }))
+
+  if (!alwaysAllowCandidate || hasNativeAlwaysAllowOption(normalized)) {
+    return {
+      rawOptions: normalized,
+      displayOptions: normalized.map(({ index, label, isSyntheticAlways, familyKey, displayLabel }) => ({
+        index,
+        label,
+        ...(isSyntheticAlways ? { isSyntheticAlways: true, familyKey, displayLabel } : {}),
+      })),
+      injectedAlwaysOption: false,
+    }
+  }
+
+  const syntheticOpt = {
+    index: 2,
+    optionId: SYNTHETIC_ALWAYS_OPTION_ID,
+    kind: 'pocketagents_always_family',
+    label: `本对话始终允许「${alwaysAllowCandidate.displayLabel}」同类命令`,
+    isSyntheticAlways: true,
+    familyKey: alwaysAllowCandidate.familyKey,
+    displayLabel: alwaysAllowCandidate.displayLabel,
+  }
+
+  // Insert directly after the first allow option (index 1) so Deny cleanly shifts to index 3
+  const nextRaw = normalized.length >= 1
+    ? [normalized[0], syntheticOpt, ...normalized.slice(1)]
+    : [syntheticOpt]
+  const reindexed = nextRaw.map((opt, idx) => ({ ...opt, index: idx + 1 }))
+
+  return {
+    rawOptions: reindexed,
+    displayOptions: reindexed.map(({ index, label, isSyntheticAlways, familyKey, displayLabel }) => ({
+      index,
+      label,
+      ...(isSyntheticAlways ? { isSyntheticAlways: true, familyKey, displayLabel } : {}),
+    })),
+    injectedAlwaysOption: true,
+  }
+}
+
+/**
+ * Stateful, disk-persisted Host Permission Policy Store shared across HubAgent & all local harness adapters.
+ */
+export class HostPermissionPolicyStore {
+  constructor({ dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'), persist = true, logger = null } = {}) {
+    this.dshHome = dshHome
+    this.persist = persist
+    this.logger = logger
+    this.policy = persist ? loadPermissionPolicySync(dshHome) : createEmptyPermissionPolicy(Date.now())
+    this.recentAutoApproved = []
+  }
+
+  reloadFromDisk() {
+    if (!this.persist) return this.policy
+    this.policy = loadPermissionPolicySync(this.dshHome)
+    return this.policy
+  }
+
+  _save() {
+    this.policy.updatedAt = Date.now()
+    if (this.persist && this.dshHome) {
+      try {
+        this.policy = savePermissionPolicySync(this.policy, this.dshHome)
+      } catch (err) {
+        this.logger?.warn?.(`[dsh-feishu] Failed to persist permission-policy.json: ${err?.message || err}`)
+      }
+    }
+    return this.policy
+  }
+
+  setHostDefaultMode(mode) {
+    const clean = normalizePermissionMode(mode, { fallback: '' })
+    if (!clean) return { ok: false, error: `无效的审批档位: ${mode}` }
+    this.policy.defaultMode = clean
+    this._save()
+    return { ok: true, permissionPolicy: this.getPublicSnapshot() }
+  }
+
+  setHarnessMode(harness, mode) {
+    const hk = normalizeHarnessKey(harness)
+    if (!hk) return { ok: false, error: '缺少工具标识 (harness)' }
+    const clean = normalizePermissionMode(mode, { allowInherit: true })
+    if (clean === 'inherit') {
+      delete this.policy.harnesses[hk]
+    } else {
+      this.policy.harnesses[hk] = clean
+    }
+    this._save()
+    return { ok: true, permissionPolicy: this.getPublicSnapshot() }
+  }
+
+  setConversationMode(conversationId, mode, { harness = '' } = {}) {
+    const key = normalizeConversationKey(conversationId, harness)
+    if (!key) return { ok: false, error: '缺少对话标识 (conversationId)' }
+    const clean = normalizePermissionMode(mode, { allowInherit: true })
+    const existing = this.policy.conversations[key] || { alwaysAllowFamilies: [] }
+    if (clean === 'inherit') {
+      delete existing.mode
+      if (!Array.isArray(existing.alwaysAllowFamilies) || existing.alwaysAllowFamilies.length === 0) {
+        delete this.policy.conversations[key]
+      } else {
+        existing.updatedAt = Date.now()
+        this.policy.conversations[key] = existing
+      }
+    } else {
+      this.policy.conversations[key] = {
+        ...existing,
+        mode: clean,
+        alwaysAllowFamilies: Array.isArray(existing.alwaysAllowFamilies) ? existing.alwaysAllowFamilies : [],
+        updatedAt: Date.now(),
+      }
+    }
+    this._save()
+    return { ok: true, permissionPolicy: this.getPublicSnapshot() }
+  }
+
+  addConversationAlwaysAllow({ conversationId = '', harness = '', familyKey = '' } = {}) {
+    const key = normalizeConversationKey(conversationId, harness)
+    const cleanFam = String(familyKey || '').trim()
+    if (!key || !cleanFam || cleanFam.length > 80) {
+      return { ok: false, error: '无效的同类命令白名单标识' }
+    }
+    // Defense-in-depth: never persist high-risk families even if called directly
+    if (cleanFam.startsWith('cmd:') && isHighRiskCommand(cleanFam.slice(4))) {
+      return { ok: false, error: '高危命令禁止加入始终允许白名单' }
+    }
+    const existing = this.policy.conversations[key] || { alwaysAllowFamilies: [] }
+    const list = Array.isArray(existing.alwaysAllowFamilies) ? [...existing.alwaysAllowFamilies] : []
+    if (!list.includes(cleanFam)) {
+      list.push(cleanFam)
+      if (list.length > 24) list.shift()
+    }
+    this.policy.conversations[key] = {
+      ...existing,
+      alwaysAllowFamilies: list,
+      updatedAt: Date.now(),
+    }
+    this._save()
+    return { ok: true, familyKey: cleanFam, permissionPolicy: this.getPublicSnapshot() }
+  }
+
+  clearConversationAlwaysAllow({ conversationId = '', harness = '', familyKey = '' } = {}) {
+    const key = normalizeConversationKey(conversationId, harness)
+    if (!key) return { ok: false, error: '缺少对话标识' }
+    const existing = this.policy.conversations[key]
+    if (!existing) return { ok: true, permissionPolicy: this.getPublicSnapshot() }
+    const cleanFam = String(familyKey || '').trim()
+    if (cleanFam) {
+      existing.alwaysAllowFamilies = (existing.alwaysAllowFamilies || []).filter(f => f !== cleanFam)
+    } else {
+      existing.alwaysAllowFamilies = []
+    }
+    if (!existing.mode && existing.alwaysAllowFamilies.length === 0) {
+      delete this.policy.conversations[key]
+    } else {
+      existing.updatedAt = Date.now()
+    }
+    this._save()
+    return { ok: true, permissionPolicy: this.getPublicSnapshot() }
+  }
+
+  applyCommand(cmd = {}) {
+    const scope = String(cmd.scope || '').trim().toLowerCase()
+    if (scope === 'host' || scope === 'default') {
+      return this.setHostDefaultMode(cmd.mode)
+    }
+    if (scope === 'harness' || scope === 'tool') {
+      return this.setHarnessMode(cmd.harness, cmd.mode)
+    }
+    if (scope === 'conversation' || scope === 'session') {
+      return this.setConversationMode(cmd.conversationId || cmd.agentId, cmd.mode, { harness: cmd.harness })
+    }
+    if (scope === 'clear_always_allow') {
+      return this.clearConversationAlwaysAllow({
+        conversationId: cmd.conversationId || cmd.agentId,
+        harness: cmd.harness,
+        familyKey: cmd.familyKey,
+      })
+    }
+    return { ok: false, error: `未知的权限设置范围: ${scope || 'empty'}` }
+  }
+
+  resolveEffectivePolicy({ harness = '', conversationId = '' } = {}) {
+    return resolveEffectivePolicy(this.policy, { harness, conversationId })
+  }
+
+  evaluateApproval(request = {}) {
+    return evaluateApprovalWithPolicy(this.policy, request)
+  }
+
+  recordAutoApproval({ harness = '', conversationId = '', toolName = '', commandLine = '', reason = '', mode = '' } = {}) {
+    this.recentAutoApproved.unshift({
+      at: Date.now(),
+      harness: normalizeHarnessKey(harness),
+      conversationId: String(conversationId || ''),
+      toolName: String(toolName || '').slice(0, 48),
+      summary: String(commandLine || toolName || '').slice(0, 120),
+      reason: String(reason || ''),
+      mode: String(mode || ''),
+    })
+    if (this.recentAutoApproved.length > 20) {
+      this.recentAutoApproved.length = 20
+    }
+  }
+
+  getPublicSnapshot() {
+    return {
+      version: PERMISSION_POLICY_VERSION,
+      updatedAt: Number(this.policy.updatedAt || 0),
+      defaultMode: this.policy.defaultMode || 'strict',
+      harnesses: { ...(this.policy.harnesses || {}) },
+      conversations: Object.fromEntries(
+        Object.entries(this.policy.conversations || {}).map(([k, v]) => [
+          k,
+          {
+            ...(v.mode ? { mode: v.mode } : {}),
+            alwaysAllowFamilies: Array.isArray(v.alwaysAllowFamilies) ? [...v.alwaysAllowFamilies] : [],
+            updatedAt: Number(v.updatedAt || 0),
+          },
+        ]),
+      ),
+      recentAutoApproved: this.recentAutoApproved.slice(0, 10),
+    }
+  }
+}

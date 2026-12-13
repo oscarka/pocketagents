@@ -393,6 +393,28 @@ export function Sheets() {
         </div>
       </div>
 
+      {/* 抽屉 6b：单条对话审批档位选择器 */}
+      <div
+        class="sheet-backdrop"
+        id="conversationPermSheet"
+        onClick={closeIfBackdrop('conversationPermSheet')}
+      >
+        <div class="sheet-panel" style="max-height:86dvh;overflow-y:auto;">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title">
+            <span>🛡️ 当前对话审批档位</span>
+            <button
+              type="button"
+              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;"
+              onClick={() => (window as any).closeSheet?.('conversationPermSheet')}
+            >
+              ✕
+            </button>
+          </div>
+          <div id="conversationPermBody"></div>
+        </div>
+      </div>
+
       {/* 抽屉 7：端到端加密分享链接结果卡片 (#2) */}
       <div
         class="sheet-backdrop"

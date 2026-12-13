@@ -19,6 +19,10 @@ import {
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  evaluateApprovalWithPolicy,
+  loadPermissionPolicySync,
+} from './permission-policy.js'
 import { redactText } from './redact.js'
 
 const UNSAFE_BASH_WILDCARD_FIRST_TOKENS = new Set([
@@ -473,6 +477,29 @@ export async function runClaudePermissionHookProcess({
   ensurePrivateDir(dir)
 
   const descriptor = buildClaudeApprovalDescriptor(hookInput)
+
+  // Real-time 3-layer permission policy check (conversation > claude harness > host default + Always-Allow families).
+  // Never auto-answer interactive questions (`AskUserQuestion` / `ExitPlanMode`).
+  if (descriptor.kind !== 'question') {
+    try {
+      const livePolicy = loadPermissionPolicySync(dshHome)
+      const policyDecision = evaluateApprovalWithPolicy(livePolicy, {
+        harness: 'claude',
+        conversationId: descriptor.agentId,
+        kind: descriptor.kind,
+        toolName: descriptor.toolName,
+        commandLine: descriptor.commandLine || descriptor.command || '',
+        targetPath: descriptor.toolInput?.file_path || '',
+        cwd: descriptor.cwd,
+      })
+      if (policyDecision?.autoApprove) {
+        return buildClaudeHookDecisionOutput(descriptor, { allow: true, optionIndex: 1 })
+      }
+    } catch {
+      // Never fail closed/crash hook on unreadable policy file; fall through to mobile approval
+    }
+  }
+
   const reqPath = join(dir, `req-${descriptor.code}.json`)
   const resPath = join(dir, `res-${descriptor.code}.json`)
   const reqTmp = `${reqPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`

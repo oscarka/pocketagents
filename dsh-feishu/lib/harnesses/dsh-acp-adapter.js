@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFile
 import { homedir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import { cleanForChat, redactText } from '../redact.js'
+import {
+  buildEnhancedApprovalOptions,
+  SYNTHETIC_ALWAYS_OPTION_ID,
+} from '../permission-policy.js'
 import { syncDshWorkspaceStorage } from '../workspace-ops.js'
 import {
   DshHeadlessRunner,
@@ -175,6 +179,7 @@ export class DshAcpRunner {
     idleCloseDelayMs = 1500,
     rpcTimeoutMs = 30_000,
     logger = null,
+    permissionPolicyStore = null,
   } = {}) {
     this.dshHome = dshHome || join(homedir(), '.dsh')
     this.binaryPath = binaryPath || findDshBinary()
@@ -185,6 +190,7 @@ export class DshAcpRunner {
     this.idleCloseDelayMs = idleCloseDelayMs
     this.rpcTimeoutMs = rpcTimeoutMs
     this.logger = logger
+    this.permissionPolicyStore = permissionPolicyStore || null
 
     this.fallbackRunner =
       fallbackRunner ||
@@ -237,16 +243,39 @@ export class DshAcpRunner {
     return null
   }
 
-  resolveApproval({ code = '', allow = true, agentId = '', callId = '' } = {}) {
+  resolveApproval({ code = '', allow = true, optionIndex = 1, agentId = '', callId = '' } = {}) {
     const entry = this._findPendingApprovalEntry({ code, agentId, callId })
     if (!entry) {
       return { ok: false, notFound: true, error: '未找到对应的 DSH ACP 待审批请求' }
     }
     this.pendingApprovals.delete(entry.code)
-    const opts = Array.isArray(entry.options) ? entry.options : []
-    const chosen = allow
-      ? opts.find(o => o?.kind === 'allow_once' || o?.optionId === 'allow-once')?.optionId || 'allow-once'
-      : opts.find(o => o?.kind === 'reject_once' || o?.optionId === 'reject-once')?.optionId || 'reject-once'
+    const rawOpts = Array.isArray(entry.rawOptions) && entry.rawOptions.length > 0
+      ? entry.rawOptions
+      : (Array.isArray(entry.options) ? entry.options : [])
+    const nativeOpts = rawOpts.filter(o => !o?.isSyntheticAlways && o?.optionId !== SYNTHETIC_ALWAYS_OPTION_ID)
+    let rememberedFamily = null
+    let chosen = null
+    if (!allow) {
+      chosen = nativeOpts.find(o => o?.kind === 'reject_once' || o?.optionId === 'reject-once' || /reject|deny/i.test(o?.kind || o?.optionId || ''))?.optionId || 'reject-once'
+    } else {
+      const idx = Math.max(0, Number(optionIndex || 1) - 1)
+      const picked = rawOpts[idx] || null
+      if (picked && (picked.isSyntheticAlways || picked.optionId === SYNTHETIC_ALWAYS_OPTION_ID)) {
+        if (picked.familyKey && this.permissionPolicyStore) {
+          const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+            harness: 'dsh',
+            conversationId: entry.sessionId,
+            familyKey: picked.familyKey,
+          })
+          if (added?.ok) rememberedFamily = picked.displayLabel || picked.familyKey
+        }
+        chosen = nativeOpts.find(o => o?.kind === 'allow_once' || o?.optionId === 'allow-once' || /allow/i.test(o?.kind || o?.optionId || ''))?.optionId || 'allow-once'
+      } else {
+        chosen = (picked && !/reject|deny/i.test(picked?.kind || picked?.optionId || '') ? picked.optionId : null)
+          || nativeOpts.find(o => o?.kind === 'allow_once' || o?.optionId === 'allow-once')?.optionId
+          || 'allow-once'
+      }
+    }
     const sent = this._sendMessage({
       jsonrpc: '2.0',
       id: entry.rpcId,
@@ -268,9 +297,19 @@ export class DshAcpRunner {
       ok: true,
       code: entry.code,
       agentId: entry.sessionId,
-      decision: allow ? 'allowed-once' : 'rejected',
+      decision: allow ? (rememberedFamily ? 'allowed-session-family' : 'allowed-once') : 'rejected',
+      ...(rememberedFamily
+        ? {
+          familyKey: rememberedFamily,
+          ...(this.permissionPolicyStore ? { permissionPolicy: this.permissionPolicyStore.getPublicSnapshot() } : {}),
+        }
+        : {}),
       engine: 'dsh-acp',
-      message: allow ? '✅ 已通过 DSH ACP 批准执行' : '已拒绝该工具调用',
+      message: !allow
+        ? '已拒绝该工具调用'
+        : rememberedFamily
+          ? `✅ 已通过 DSH ACP 批准，本对话后续「${rememberedFamily}」同类命令将自动放行`
+          : '✅ 已通过 DSH ACP 批准执行',
     }
   }
 
@@ -451,6 +490,59 @@ export class DshAcpRunner {
       const cwd = sessMeta.cwd || ''
       const project = cwd ? basename(cwd) : 'dsh'
 
+      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+        harness: 'dsh',
+        conversationId: sessionId,
+        kind: 'approval',
+        toolName,
+        commandLine,
+        cwd,
+      }) || null
+
+      if (policyDecision?.autoApprove) {
+        const allowOptId =
+          options.find(o => o?.kind === 'allow_once' || o?.optionId === 'allow-once' || /allow/i.test(o?.kind || o?.optionId || ''))?.optionId
+          || 'allow-once'
+        const sent = this._sendMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { outcome: { outcome: 'selected', optionId: allowOptId } },
+        })
+        if (sent) {
+          this.permissionPolicyStore?.recordAutoApproval?.({
+            harness: 'dsh',
+            conversationId: sessionId,
+            toolName,
+            commandLine: commandLine || reason,
+            reason: policyDecision.autoReason,
+            mode: policyDecision.effectiveMode,
+          })
+          this.logger?.log?.(
+            `[dsh-feishu] ⚡ Auto-approved DSH ACP (${policyDecision.autoReason}/${policyDecision.effectiveMode}): ${String(commandLine || toolName).slice(0, 120)}`,
+          )
+          return
+        }
+      }
+
+      const baseOpts = options.length > 0
+        ? options.map((o, idx) => ({
+          index: idx + 1,
+          optionId: String(o?.optionId || o?.id || `opt_${idx + 1}`),
+          kind: String(o?.kind || '').trim(),
+          label: String(o?.name || o?.label || o?.optionId || (o?.kind === 'allow_once' ? '允许本次执行' : '拒绝')).trim(),
+        }))
+        : [
+          { index: 1, optionId: 'allow-once', kind: 'allow_once', label: '允许本次执行' },
+          { index: 2, optionId: 'reject-once', kind: 'reject_once', label: '拒绝' },
+        ]
+      const filteredBaseOpts = policyDecision?.isHighRisk
+        ? baseOpts.filter(o => !/always/i.test(o.kind || o.optionId || o.label))
+        : baseOpts
+      const enhanced = buildEnhancedApprovalOptions(
+        filteredBaseOpts.length > 0 ? filteredBaseOpts : baseOpts,
+        policyDecision?.alwaysAllowCandidate || null,
+      )
+
       const approval = {
         code,
         kind: 'approval',
@@ -466,6 +558,9 @@ export class DshAcpRunner {
         cwd,
         promptTitle: `等待你确认工具调用：${toolName}`,
         reason,
+        options: enhanced.displayOptions,
+        ...(policyDecision?.alwaysAllowCandidate ? { alwaysAllowSuggestion: policyDecision.alwaysAllowCandidate } : {}),
+        ...(policyDecision?.isHighRisk ? { isHighRisk: true } : {}),
         createdAt: Date.now(),
       }
       this.pendingApprovals.set(code, {
@@ -474,6 +569,7 @@ export class DshAcpRunner {
         sessionId,
         callId,
         options,
+        rawOptions: enhanced.rawOptions,
         approval,
       })
       try {

@@ -57,8 +57,9 @@ export function createChatActionsController(deps = {}) {
   }
 
   function submitAgyApproval(hostId, code, explicitAgentId = '') {
-    const idx = selectedAgyOptionIndex || 1;
-    const selEl = documentRef?.querySelector(`.agy-approval-opt[data-opt-idx="${idx}"]`);
+    const domSelEl = documentRef?.querySelector('.agy-approval-opt.selected');
+    const idx = Number(domSelEl?.dataset?.optIdx) || selectedAgyOptionIndex || 1;
+    const selEl = domSelEl || documentRef?.querySelector(`.agy-approval-opt[data-opt-idx="${idx}"]`);
     const isDeny = selEl ? selEl.dataset.isDeny === '1' : idx === 4;
     sendApprovalDecision(hostId, code, !isDeny, idx, explicitAgentId);
   }

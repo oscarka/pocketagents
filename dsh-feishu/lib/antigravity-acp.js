@@ -4,6 +4,10 @@ import { access, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  buildEnhancedApprovalOptions,
+  SYNTHETIC_ALWAYS_OPTION_ID,
+} from './permission-policy.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -128,14 +132,29 @@ function summarizeAcpToolCall(toolCall = {}) {
   const title = String(toolCall.title || toolCall.name || toolCall.kind || '工具执行').trim()
   const rawInput = toolCall.rawInput || toolCall.input || toolCall.arguments || null
   let commandLine = ''
+  let targetPath = ''
   if (rawInput && typeof rawInput === 'object') {
     commandLine = String(
       rawInput.CommandLine
       || rawInput.commandLine
       || rawInput.command
+      || rawInput.TargetFile
+      || rawInput.AbsolutePath
       || rawInput.Path
       || rawInput.path
       || rawInput.filePath
+      || rawInput.file_path
+      || '',
+    ).trim()
+    targetPath = String(
+      rawInput.TargetFile
+      || rawInput.AbsolutePath
+      || rawInput.Path
+      || rawInput.path
+      || rawInput.filePath
+      || rawInput.file_path
+      || rawInput.DirectoryPath
+      || rawInput.SearchPath
       || '',
     ).trim()
     if (!commandLine) {
@@ -148,10 +167,15 @@ function summarizeAcpToolCall(toolCall = {}) {
   } else if (typeof rawInput === 'string') {
     commandLine = rawInput.trim().slice(0, 500)
   }
+  if (!targetPath && Array.isArray(toolCall.locations) && toolCall.locations[0]?.path) {
+    targetPath = String(toolCall.locations[0].path).trim()
+  }
   return {
     toolName: String(toolCall.kind || toolCall.name || 'tool').trim() || 'tool',
+    acpKind: String(toolCall.kind || '').trim(),
     promptTitle: title || 'Allow action?',
     commandLine: commandLine || title,
+    targetPath,
   }
 }
 
@@ -190,6 +214,7 @@ export class AntigravityAcpClient {
     logger = console,
     onStateChange = null,
     modelSlugResolver = null,
+    permissionPolicyStore = null,
   } = {}) {
     this.cliPath = String(cliPath || '').trim()
     this.appDataDir = String(appDataDir || 'antigravity').trim()
@@ -199,6 +224,7 @@ export class AntigravityAcpClient {
     this.logger = logger
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
     this.modelSlugResolver = typeof modelSlugResolver === 'function' ? modelSlugResolver : (m => String(m || '').trim())
+    this.permissionPolicyStore = permissionPolicyStore || null
 
     this.proc = null
     this.stdoutBuffer = ''
@@ -447,7 +473,7 @@ export class AntigravityAcpClient {
       const short = (sessionId || randomBytes(3).toString('hex')).slice(0, 6).toUpperCase()
       const code = `AGY-ACP-${short}-${id}`
       const now = Date.now()
-      const options = rawOptions.length > 0
+      const baseOptions = rawOptions.length > 0
         ? rawOptions.map((opt, idx) => ({
           index: idx + 1,
           optionId: String(opt?.optionId || opt?.id || `opt_${idx + 1}`),
@@ -460,24 +486,80 @@ export class AntigravityAcpClient {
           { index: 3, optionId: 'reject_once', kind: 'reject_once', label: 'No, reject' },
         ]
 
+      const turn = this.activeTurns.get(sessionId)
+      const agentId = sessionId ? `agy-ide:${sessionId}` : ''
+      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+        harness: 'antigravity-ide',
+        conversationId: agentId || sessionId,
+        kind: 'permission',
+        toolName: toolInfo.toolName,
+        acpKind: toolInfo.acpKind,
+        commandLine: toolInfo.commandLine,
+        targetPath: toolInfo.targetPath,
+        cwd: turn?.cwd || '',
+      }) || null
+
+      if (policyDecision?.autoApprove) {
+        const allowOpt =
+          baseOptions.find(o => /allow_once|allow/i.test(o.kind || o.optionId) && !/reject|deny/i.test(o.kind || o.optionId))
+          || baseOptions[0]
+          || { optionId: 'allow_once' }
+        try {
+          this._sendRaw({
+            jsonrpc: '2.0',
+            id,
+            result: { outcome: { outcome: 'selected', optionId: allowOpt.optionId } },
+          })
+          this.permissionPolicyStore?.recordAutoApproval?.({
+            harness: 'antigravity-ide',
+            conversationId: agentId || sessionId,
+            toolName: toolInfo.toolName,
+            commandLine: toolInfo.commandLine,
+            reason: policyDecision.autoReason,
+            mode: policyDecision.effectiveMode,
+          })
+          this.logger?.log?.(
+            `[dsh-feishu] ⚡ Auto-approved Antigravity ACP (${policyDecision.autoReason}/${policyDecision.effectiveMode}): ${String(toolInfo.commandLine || toolInfo.promptTitle).slice(0, 120)}`,
+          )
+          if (turn) {
+            turn.status = 'running'
+            turn.updatedAt = now
+            turn.runningSummary = `⚡ 已自动放行: ${toolInfo.promptTitle}`.slice(0, 180)
+          }
+          this.onStateChange?.('auto_approved', { agentId, code, toolInfo, policyDecision })
+          return
+        } catch (err) {
+          this.logger?.warn?.(`[dsh-feishu] Antigravity ACP auto-approve send failed: ${err?.message || err}`)
+        }
+      }
+
+      const filteredBaseOptions = policyDecision?.isHighRisk
+        ? baseOptions.filter(o => !/always/i.test(o.kind || o.optionId || o.label))
+        : baseOptions
+      const enhanced = buildEnhancedApprovalOptions(
+        filteredBaseOptions.length > 0 ? filteredBaseOptions : baseOptions,
+        policyDecision?.alwaysAllowCandidate || null,
+      )
+
       const approval = {
         code,
         rpcRequestId: id,
         harness: 'antigravity-ide',
-        agentId: sessionId ? `agy-ide:${sessionId}` : '',
+        agentId,
         rawSessionId: sessionId,
         toolName: toolInfo.toolName,
         promptTitle: toolInfo.promptTitle,
         subtitle: 'Antigravity ACP permission request',
         commandLine: toolInfo.commandLine,
         reason: `${toolInfo.promptTitle}${toolInfo.commandLine && toolInfo.commandLine !== toolInfo.promptTitle ? `: ${toolInfo.commandLine}` : ''}`.slice(0, 1800),
-        options: options.map(({ index, label }) => ({ index, label })),
-        rawOptions: options,
+        options: enhanced.displayOptions,
+        rawOptions: enhanced.rawOptions,
+        ...(policyDecision?.alwaysAllowCandidate ? { alwaysAllowSuggestion: policyDecision.alwaysAllowCandidate } : {}),
+        ...(policyDecision?.isHighRisk ? { isHighRisk: true } : {}),
         createdAt: now,
         expiresAt: now + 10 * 60_000,
       }
       this.pendingPermissions.set(code.toUpperCase(), approval)
-      const turn = this.activeTurns.get(sessionId)
       if (turn) {
         turn.status = 'approval'
         turn.updatedAt = now
@@ -898,15 +980,36 @@ export class AntigravityAcpClient {
     this.pendingPermissions.delete(perm.code.toUpperCase())
 
     const rawOptions = Array.isArray(perm.rawOptions) ? perm.rawOptions : []
+    const nativeOptions = rawOptions.filter(o => !o?.isSyntheticAlways && o?.optionId !== SYNTHETIC_ALWAYS_OPTION_ID)
     let chosen = null
+    let rememberedFamily = null
     if (!allow) {
-      chosen = rawOptions.find(o => /reject|deny/i.test(o.kind || o.optionId)) || null
+      chosen = nativeOptions.find(o => /reject|deny/i.test(o.kind || o.optionId)) || null
     } else {
       const idx = Math.max(0, Number(optionIndex || 1) - 1)
-      chosen = rawOptions[idx]
-        || rawOptions.find(o => /allow_once|allow/i.test(o.kind || o.optionId))
-        || rawOptions[0]
-        || null
+      const picked = rawOptions[idx] || null
+      if (picked && (picked.isSyntheticAlways || picked.optionId === SYNTHETIC_ALWAYS_OPTION_ID)) {
+        if (picked.familyKey && this.permissionPolicyStore) {
+          const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+            harness: 'antigravity-ide',
+            conversationId: perm.agentId || perm.rawSessionId,
+            familyKey: picked.familyKey,
+          })
+          if (added?.ok) {
+            rememberedFamily = picked.displayLabel || picked.familyKey
+          }
+        }
+        chosen =
+          nativeOptions.find(o => /allow_once|allow/i.test(o.kind || o.optionId) && !/reject|deny/i.test(o.kind || o.optionId))
+          || nativeOptions[0]
+          || null
+      } else {
+        chosen =
+          (picked && !/reject|deny/i.test(picked.kind || picked.optionId) ? picked : null)
+          || nativeOptions.find(o => /allow_once|allow/i.test(o.kind || o.optionId) && !/reject|deny/i.test(o.kind || o.optionId))
+          || nativeOptions[0]
+          || null
+      }
     }
 
     const outcome = chosen
@@ -933,9 +1036,18 @@ export class AntigravityAcpClient {
       ok: true,
       engine: 'agy-acp',
       code: perm.code,
-      message: allow
-        ? `✅ [Antigravity ACP] 已远程批准执行 (选项 ${optionIndex})`
-        : '🔴 [Antigravity ACP] 已远程拒绝执行',
+      ...(rememberedFamily
+        ? {
+          decision: 'allowed-session-family',
+          familyKey: rememberedFamily,
+          ...(this.permissionPolicyStore ? { permissionPolicy: this.permissionPolicyStore.getPublicSnapshot() } : {}),
+        }
+        : {}),
+      message: !allow
+        ? '🔴 [Antigravity ACP] 已远程拒绝执行'
+        : rememberedFamily
+          ? `✅ [Antigravity ACP] 已批准，本对话后续「${rememberedFamily}」同类命令将自动放行`
+          : `✅ [Antigravity ACP] 已远程批准执行 (选项 ${optionIndex})`,
     }
   }
 
