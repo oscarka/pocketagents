@@ -141,30 +141,39 @@ function rememberSubagentDetection(sig, isSub) {
 }
 
 /**
- * Fast 4 KB header check to identify offline subagent transcripts without reading multi-MB JSONL files
- * or polluting `sessionParseCache`. Only returns `true` on high-confidence parent-sender SYSTEM_MESSAGE headers.
+ * Fast header check (up to 32 KB, scanning up to 5 leading SYSTEM_MESSAGE lines to stay compatible with
+ * SessionStart hooks injected before the parent dispatch message) to identify offline subagent transcripts
+ * without reading multi-MB JSONL files or polluting `sessionParseCache`.
  */
 async function detectOfflineSubagentFromHeader(filePath, convId) {
   let fh = null
   try {
     fh = await open(filePath, 'r')
-    const buf = Buffer.allocUnsafe(4096)
+    const buf = Buffer.allocUnsafe(32768)
     const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
     if (bytesRead <= 0) return false
     const head = buf.subarray(0, bytesRead).toString('utf8')
-    const nlIdx = head.indexOf('\n')
-    const firstLine = (nlIdx >= 0 ? head.slice(0, nlIdx) : head).trim()
-    if (!firstLine || !firstLine.includes('"SYSTEM_MESSAGE"')) return false
-    const firstStep = JSON.parse(firstLine)
-    if (firstStep?.type === 'SYSTEM_MESSAGE' && typeof firstStep.content === 'string') {
-      const senderMatch = firstStep.content.match(/sender=([^\s\r\n>]+)/i)
-      if (
-        senderMatch
-        && senderMatch[1]
-        && senderMatch[1] !== convId
-        && !/^(?:user|system)$/i.test(senderMatch[1])
-      ) {
-        return true
+    const rawLines = head.split('\n')
+    let checked = 0
+    for (let i = 0; i < rawLines.length && checked < 5; i += 1) {
+      const line = rawLines[i].trim()
+      if (!line) continue
+      // Stop on truncated trailing line of the 32 KB buffer if it didn't finish with '}'
+      if (i === rawLines.length - 1 && bytesRead === buf.length && !line.endsWith('}')) break
+      checked += 1
+      if (!line.includes('"SYSTEM_MESSAGE"')) break
+      const step = JSON.parse(line)
+      if (step?.type !== 'SYSTEM_MESSAGE') break
+      if (typeof step.content === 'string') {
+        const senderMatch = step.content.match(/sender=([^\s\r\n>]+)/i)
+        if (
+          senderMatch
+          && senderMatch[1]
+          && senderMatch[1] !== convId
+          && !/^(?:user|system)$/i.test(senderMatch[1])
+        ) {
+          return true
+        }
       }
     }
   } catch {

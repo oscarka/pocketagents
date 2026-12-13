@@ -291,6 +291,18 @@ export const pushServiceMethods = {
     record.sentCount += apnsSent
     const results = [...webPushResults, ...(apnsOut.results || [])]
 
+    if (record.totalSubscriptions > 0 && process.env.DSH_SILENCE_PUSH_LOG !== '1') {
+      const pushType = String(record.data?.type || 'generic').replace(/[\r\n\s]+/g, '_')
+      const hostTag = String(record.data?.hostId || '-').replace(/[\r\n\s]+/g, '_').slice(0, 32)
+      const rawAgent = String(record.data?.agentId || '-')
+      const agentShort = rawAgent.length > 22 ? rawAgent.slice(0, 22) : rawAgent
+      const codePart = record.data?.code ? ` code=${String(record.data.code).slice(0, 32)}` : ''
+      const safeTitle = String(record.title || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 48)
+      console.log(
+        `[push] type=${pushType} sent=${record.sentCount}/${record.totalSubscriptions} web=${webPushSent}/${subs.length} apns=${apnsSent}/${apnsTotal} host=${hostTag} agent=${agentShort}${codePart} title=${JSON.stringify(safeTitle)}`,
+      )
+    }
+
     this.schedulePersist()
     return {
       ok: true,
