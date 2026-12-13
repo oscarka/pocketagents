@@ -1,5 +1,5 @@
 import { createPrivateKey, sign } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import http2 from 'node:http2'
 
 const APNS_HOST_PRODUCTION = 'https://api.push.apple.com'
@@ -11,13 +11,59 @@ let cachedJwt = {
   issuedAtSec: 0,
 }
 
+let cachedResolvedApns = {
+  sig: '',
+  value: null,
+}
+
+const apnsH2Pool = new Map()
+
+function getOrCreateApnsH2Session(authority) {
+  const existing = apnsH2Pool.get(authority)
+  if (existing && existing.session && !existing.session.destroyed && !existing.session.closed) {
+    clearTimeout(existing.idleTimer)
+    existing.idleTimer = setTimeout(() => {
+      try { existing.session.close() } catch {}
+      if (apnsH2Pool.get(authority) === existing) apnsH2Pool.delete(authority)
+    }, 55_000)
+    existing.idleTimer.unref?.()
+    return existing.session
+  }
+  const session = http2.connect(authority)
+  const record = { session, idleTimer: null }
+  const cleanup = () => {
+    clearTimeout(record.idleTimer)
+    if (apnsH2Pool.get(authority) === record) apnsH2Pool.delete(authority)
+  }
+  session.on('close', cleanup)
+  session.on('goaway', () => {
+    cleanup()
+    try { session.close() } catch {}
+  })
+  session.on('error', cleanup)
+  record.idleTimer = setTimeout(() => {
+    cleanup()
+    try { session.close() } catch {}
+  }, 55_000)
+  record.idleTimer.unref?.()
+  apnsH2Pool.set(authority, record)
+  return session
+}
+
 export function resetApnsJwtCache() {
   cachedJwt = { token: '', cacheKey: '', issuedAtSec: 0 }
+  cachedResolvedApns = { sig: '', value: null }
+  for (const [, rec] of apnsH2Pool.entries()) {
+    clearTimeout(rec.idleTimer)
+    try { rec.session.close() } catch {}
+  }
+  apnsH2Pool.clear()
 }
 
 /**
  * Resolve APNs token-based auth configuration from env vars (or explicit override).
- * Requires Apple Developer `.p8` AuthKey (ES256), Key ID, Team ID, and App Bundle ID.
+ * Memoized by env/override + `.p8` file mtime so `getFullState()` never runs sync disk I/O
+ * or OpenSSL PEM parsing on every SSE broadcast.
  */
 export function resolveApnsConfig(override = null) {
   const src = override && typeof override === 'object' ? override : {}
@@ -28,8 +74,23 @@ export function resolveApnsConfig(override = null) {
   ).trim()
   const defaultEnv = String(src.env ?? process.env.APNS_ENV ?? 'auto').trim().toLowerCase()
 
-  let privateKeyPem = String(src.privateKeyPem ?? src.privateKey ?? process.env.APNS_PRIVATE_KEY ?? '').trim()
+  const inlinePem = String(src.privateKeyPem ?? src.privateKey ?? process.env.APNS_PRIVATE_KEY ?? '').trim()
   const privateKeyPath = String(src.privateKeyPath ?? process.env.APNS_PRIVATE_KEY_PATH ?? '').trim()
+  let fileMtimeSig = ''
+  if (!inlinePem && privateKeyPath) {
+    try {
+      const st = statSync(privateKeyPath)
+      fileMtimeSig = `${Math.round(st.mtimeMs)}:${st.size}`
+    } catch {
+      fileMtimeSig = 'missing'
+    }
+  }
+  const cacheSig = `${keyId}|${teamId}|${bundleId}|${defaultEnv}|${privateKeyPath}|${fileMtimeSig}|${inlinePem.length}:${inlinePem.slice(0, 24)}:${inlinePem.slice(-16)}`
+  if (cachedResolvedApns.value && cachedResolvedApns.sig === cacheSig) {
+    return cachedResolvedApns.value
+  }
+
+  let privateKeyPem = inlinePem
   if (!privateKeyPem && privateKeyPath) {
     try {
       privateKeyPem = readFileSync(privateKeyPath, 'utf8').trim()
@@ -52,24 +113,29 @@ export function resolveApnsConfig(override = null) {
   }
 
   let keyValid = false
+  let keyObject = null
   if (privateKeyPem) {
     try {
-      createPrivateKey({ key: privateKeyPem, format: 'pem' })
+      keyObject = createPrivateKey({ key: privateKeyPem, format: 'pem' })
       keyValid = true
     } catch {
       keyValid = false
+      keyObject = null
     }
   }
 
   const configured = Boolean(keyId && teamId && bundleId && keyValid)
-  return {
+  const resolved = {
     configured,
     keyId,
     teamId,
     bundleId,
     defaultEnv,
     privateKeyPem: keyValid ? privateKeyPem : '',
+    ...(keyObject ? { _keyObject: keyObject } : {}),
   }
+  cachedResolvedApns = { sig: cacheSig, value: resolved }
+  return resolved
 }
 
 export function getApnsPublicStatus(override = null) {
@@ -207,6 +273,7 @@ export async function sendApnsNotification(
     ...(collapseId ? { 'apns-collapse-id': collapseId } : {}),
   }
 
+  const usePooledH2 = http2Connect === http2.connect
   return await new Promise(resolve => {
     let settled = false
     let client = null
@@ -214,7 +281,9 @@ export async function sendApnsNotification(
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { client?.close?.() } catch { }
+      if (!usePooledH2) {
+        try { client?.close?.() } catch { }
+      }
       resolve(out)
     }
     const timer = setTimeout(() => {
@@ -223,11 +292,16 @@ export async function sendApnsNotification(
     timer.unref?.()
 
     try {
-      client = http2Connect(authority)
-      client.on('error', err => {
+      client = usePooledH2 ? getOrCreateApnsH2Session(authority) : http2Connect(authority)
+      const onClientErr = err => {
         finish({ ok: false, error: err?.message || 'APNs HTTP/2 连接失败' })
-      })
+      }
+      client.once('error', onClientErr)
       const req = client.request(reqHeaders)
+      req.on('error', err => {
+        client.off?.('error', onClientErr)
+        finish({ ok: false, error: err?.message || 'APNs HTTP/2 流错误' })
+      })
       let status = 0
       let apnsId = ''
       const chunks = []
@@ -238,6 +312,7 @@ export async function sendApnsNotification(
       req.setEncoding('utf8')
       req.on('data', c => chunks.push(c))
       req.on('end', () => {
+        client.off?.('error', onClientErr)
         const raw = chunks.join('').trim()
         let reason = ''
         try {

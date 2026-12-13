@@ -723,9 +723,23 @@ export const wireCompactorMethods = {
 
   getFullState({ lite = false, activeSessionId = '' } = {}) {
     const now = this.now()
-    let prunedAnyHost = false
-    const summaryById = new Map(this.getHostsSummary().map(item => [item.hostId, item]))
     const cleanActiveSessionId = String(activeSessionId || '').trim()
+    // Fast memoized hit when canonical stateSeq has not advanced and caller has no custom activeSessionId
+    if (!cleanActiveSessionId) {
+      const cacheKey = lite ? '_cachedFullStateLite' : '_cachedFullStateFull'
+      const cached = this[cacheKey]
+      if (
+        cached
+        && cached.stateSeq === this.stateSeq
+        && cached.hostsSize === this.hosts.size
+        && now - cached.at < 1200
+      ) {
+        return cached.state
+      }
+    }
+    let prunedAnyHost = false
+    const hostSummaries = this.getHostsSummary()
+    const summaryById = new Map(hostSummaries.map(item => [item.hostId, item]))
     const hosts = [...this.hosts.values()].map(host => {
       if (this.pruneExpiredCommands(host, now)) {
         prunedAnyHost = true
@@ -851,7 +865,7 @@ export const wireCompactorMethods = {
       this.stateSeq += 1
       void this.persist()
     }
-    return {
+    const stateObj = {
       now,
       stateSeq: this.stateSeq,
       ...(this.buildInfo ? { build: this.buildInfo } : {}),
@@ -864,7 +878,7 @@ export const wireCompactorMethods = {
       pushHistory: lite ? [] : this.pushHistory.slice(-10).reverse(),
       securitySummary: wireSecuritySummary,
       accessControl: this.getAccessControlState(),
-      stats: this.getUsageStats(),
+      stats: this.getUsageStats(hostSummaries),
       enrollment: this.getOrCreateEnrollmentCode(),
       sessionReadState: wireSessionReadState,
       sessionPinState: wireSessionPinState,
@@ -873,5 +887,15 @@ export const wireCompactorMethods = {
       migrations,
       shares,
     }
+    if (!cleanActiveSessionId) {
+      const cacheKey = lite ? '_cachedFullStateLite' : '_cachedFullStateFull'
+      this[cacheKey] = {
+        stateSeq: this.stateSeq,
+        hostsSize: this.hosts.size,
+        at: now,
+        state: stateObj,
+      }
+    }
+    return stateObj
   },
 }

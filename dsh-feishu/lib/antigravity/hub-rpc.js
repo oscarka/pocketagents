@@ -124,6 +124,8 @@ async function fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl) {
   const modelCacheKey = `${hub.address}:${cid}`
   const cachedModelEntry = liveTrajectoryModelCache.get(modelCacheKey)
   if (cachedModelEntry && cachedModelEntry.stepKey === stepKey) {
+    liveTrajectoryModelCache.delete(modelCacheKey)
+    liveTrajectoryModelCache.set(modelCacheKey, cachedModelEntry)
     return {
       planModel: cachedModelEntry.planModel || '',
       liveError: cachedModelEntry.liveError || null,
@@ -188,19 +190,21 @@ async function fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl) {
       }
       if (foundModel && (foundLiveError || sawAssistantConclusion)) break
     }
-    if (foundModel || foundLiveError) {
-      liveTrajectoryModelCache.set(modelCacheKey, {
-        stepKey,
-        planModel: foundModel || cachedModelEntry?.planModel || '',
-        liveError: foundLiveError,
-      })
-      if (liveTrajectoryModelCache.size > 300) {
-        const oldest = liveTrajectoryModelCache.keys().next().value
-        liveTrajectoryModelCache.delete(oldest)
-      }
+    // Cache both hits and negative lookups (empty model/error) so old/subagent trajectories never re-query
+    const resolvedPlanModel = foundModel || cachedModelEntry?.planModel || ''
+    liveTrajectoryModelCache.delete(modelCacheKey)
+    liveTrajectoryModelCache.set(modelCacheKey, {
+      stepKey,
+      planModel: resolvedPlanModel,
+      liveError: foundLiveError,
+    })
+    while (liveTrajectoryModelCache.size > 400) {
+      const oldest = liveTrajectoryModelCache.keys().next().value
+      if (!oldest) break
+      liveTrajectoryModelCache.delete(oldest)
     }
     return {
-      planModel: foundModel || cachedModelEntry?.planModel || '',
+      planModel: resolvedPlanModel,
       liveError: foundLiveError,
     }
   } catch {
@@ -226,12 +230,24 @@ export async function loadLiveTrajectorySummaries({
   const now = Date.now()
   const hasWaitingInCache = Boolean(
     cachedLiveSummaries &&
-    [...cachedLiveSummaries.values()].some(
-      s =>
-        s?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
-        s?.status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' ||
-        (Array.isArray(s?.waitingSteps) && s.waitingSteps.length > 0),
-    ),
+    [...cachedLiveSummaries.values()].some(s => {
+      if (!s || typeof s !== 'object') return false
+      if (Array.isArray(s.waitingSteps) && s.waitingSteps.length > 0) return true
+      if (s.status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER') return true
+      if (s.status === 'CASCADE_RUN_STATUS_RUNNING') {
+        const modMs = parseSummaryModifiedMs(s)
+        // Exclude stale/abandoned subagents frozen for >= 15 min so TTL does not stay pinned at 350ms
+        const isSub = Boolean(
+          s.isSubagent
+          || s.trajectoryMetadata?.parentConversationId
+          || s.trajectoryMetadata?.subagentSpec
+          || Number(s.trajectoryMetadata?.nestingDepth) > 0,
+        )
+        if (isSub && modMs > 0 && now - modMs >= 15 * 60_000) return false
+        return true
+      }
+      return false
+    }),
   )
   const ttlMs = hasWaitingInCache ? 350 : cachedLiveSummariesAt >= minFreshAt ? 2500 : 150
   if (isDefaultRuntime && now - cachedLiveSummariesAt < ttlMs) {
@@ -292,20 +308,41 @@ export async function loadLiveTrajectorySummaries({
       cachedRawHubInstancesAt = 0
     }
 
-    const modelLookups = []
+    const lookupTargets = []
     for (const [cid, { hub, sum }] of bestByCid.entries()) {
       map.set(cid, sum)
-      if (sum.lastUserInputStepIndex !== undefined) {
-        modelLookups.push(
-          fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl).then(({ planModel, liveError }) => {
-            if (planModel) sum.planModel = planModel
-            if (liveError) sum.liveError = liveError
-          }),
-        )
-      }
+      if (sum.lastUserInputStepIndex === undefined) continue
+      const isSub = Boolean(
+        sum.isSubagent
+        || (sum.trajectoryMetadata?.parentConversationId && sum.trajectoryMetadata.parentConversationId !== cid)
+        || (sum.trajectoryMetadata?.rootConversationId && sum.trajectoryMetadata.rootConversationId !== cid)
+        || sum.trajectoryMetadata?.subagentSpec
+        || Number(sum.trajectoryMetadata?.nestingDepth) > 0,
+      )
+      if (isSub || sum.annotations?.archived) continue
+      lookupTargets.push({
+        cid,
+        hub,
+        sum,
+        priority: Boolean(sum.annotations?.pinned || sum.status === 'CASCADE_RUN_STATUS_RUNNING' || (Array.isArray(sum.waitingSteps) && sum.waitingSteps.length > 0)),
+        sortMs: parseSummaryModifiedMs(sum),
+      })
     }
-    if (modelLookups.length > 0) {
-      await Promise.all(modelLookups)
+    lookupTargets.sort((a, b) => (Number(b.priority) - Number(a.priority)) || (b.sortMs - a.sortMs))
+    const cappedTargets = lookupTargets.slice(0, 32)
+    if (cappedTargets.length > 0) {
+      const CONCURRENCY = 6
+      let cursor = 0
+      const workers = Array.from({ length: Math.min(CONCURRENCY, cappedTargets.length) }, async () => {
+        while (cursor < cappedTargets.length) {
+          const idx = cursor++
+          const { cid, hub, sum } = cappedTargets[idx]
+          const { planModel, liveError } = await fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl)
+          if (planModel) sum.planModel = planModel
+          if (liveError) sum.liveError = liveError
+        }
+      })
+      await Promise.all(workers)
     }
   } catch {
     // ignore discovery error
@@ -399,7 +436,8 @@ export async function discoverAntigravityHubInstances({
   const isDefaultExec = execImpl === execFileAsync
   const isDefaultDiscovery = isDefaultExec && readFileImpl === readFile && homeDir === homedir()
   const now = Date.now()
-  if (isDefaultDiscovery && cachedRawHubInstances && cachedRawHubInstances.length > 0 && now - cachedRawHubInstancesAt < 10_000) {
+  const rawHubCacheTtl = cachedRawHubInstances && cachedRawHubInstances.length > 0 ? 10_000 : 6_000
+  if (isDefaultDiscovery && Array.isArray(cachedRawHubInstances) && now - cachedRawHubInstancesAt < rawHubCacheTtl) {
     for (const inst of cachedRawHubInstances) addInstance(inst)
   } else if (typeof execImpl === 'function') {
     try {
@@ -514,7 +552,7 @@ export async function discoverAntigravityHubInstances({
           // ignore lsof failure
         }
       }
-      if (isDefaultDiscovery && instances.length > 0) {
+      if (isDefaultDiscovery) {
         cachedRawHubInstances = instances.map(inst => ({ ...inst }))
         cachedRawHubInstancesAt = now
       }
@@ -768,11 +806,17 @@ export async function discoverAntigravityModelCatalog({
     } catch { }
   }
   const fallbackModels = DEFAULT_AGY_MODELS.map(({ value, label }) => ({ value, label }))
-  return {
+  const fallbackResult = {
     defaultModel: fallbackModels[0].value,
     defaultLabel: fallbackModels[0].label,
     models: fallbackModels,
   }
+  if (isDefaultRuntime) {
+    // Negative-cache fallback for 30s (vs 5 min for live RPC) so closed IDE never spawns `ps` every 1.5s
+    cachedAgyModelCatalog = fallbackResult
+    cachedAgyModelCatalogAt = now - 270_000
+  }
+  return fallbackResult
 }
 
 export async function resolveCascadeConfigForHub(hub, rawConvId, fetchImpl, peerTrajectoryIds = [], requestedModel = '') {

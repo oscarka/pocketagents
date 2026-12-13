@@ -30,8 +30,86 @@ import {
   parseSummaryModifiedMs,
 } from './hub-rpc.js'
 
-const MAX_SESSION_PARSE_CACHE = 64
+const MAX_SESSION_PARSE_CACHE = 32
 const MAX_SUBAGENT_DETECT_CACHE = 600
+const TRANSCRIPT_TAIL_READ_THRESHOLD_BYTES = 6 * 1024 * 1024
+const TRANSCRIPT_HEAD_BYTES = 32 * 1024
+const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
+
+const protoFileStatCache = new Map()
+const pbtxtFileCache = new Map()
+const missingRescueNegCache = new Map()
+
+/**
+ * Bounded reader for huge `transcript.jsonl` files (>6 MB): preserves the first 32 KB (header/title)
+ * and the last 4 MB (recent turns, approvals, errors, changedFiles) so 64 MB conversations never
+ * pin hundreds of MB in V8 heap on active steps.
+ */
+async function readBoundedTranscriptText(filePath, fileSize = 0) {
+  if (!fileSize || fileSize <= TRANSCRIPT_TAIL_READ_THRESHOLD_BYTES) {
+    return await readFile(filePath, 'utf8')
+  }
+  let fh = null
+  try {
+    fh = await open(filePath, 'r')
+    const headLen = Math.min(TRANSCRIPT_HEAD_BYTES, fileSize)
+    const headBuf = Buffer.allocUnsafe(headLen)
+    const { bytesRead: headRead } = await fh.read(headBuf, 0, headLen, 0)
+    const headRaw = headBuf.subarray(0, headRead).toString('utf8')
+    const headCut = headRaw.lastIndexOf('\n')
+    const headPart = headCut > 0 ? headRaw.slice(0, headCut) : headRaw
+
+    const tailLen = Math.min(TRANSCRIPT_TAIL_BYTES, Math.max(0, fileSize - headRead))
+    const tailOffset = Math.max(headRead, fileSize - tailLen)
+    const tailBuf = Buffer.allocUnsafe(tailLen)
+    const { bytesRead: tailRead } = await fh.read(tailBuf, 0, tailLen, tailOffset)
+    await fh.close()
+    fh = null
+    const tailRaw = tailBuf.subarray(0, tailRead).toString('utf8')
+    const firstNl = tailRaw.indexOf('\n')
+    const tailPart = tailOffset > headRead && firstNl >= 0 ? tailRaw.slice(firstNl + 1) : tailRaw
+    return `${headPart}\n${tailPart}`
+  } catch {
+    if (fh) await fh.close().catch(() => {})
+    return await readFile(filePath, 'utf8')
+  }
+}
+
+async function readPbtxtParsedCached(pbtxtPath) {
+  try {
+    const st = await stat(pbtxtPath)
+    if (!st.isFile()) return null
+    const sig = `${Math.round(st.mtimeMs)}:${st.size}`
+    const cached = pbtxtFileCache.get(pbtxtPath)
+    if (cached && cached.sig === sig) {
+      return cached.parsed
+    }
+    const pbtxt = await readFile(pbtxtPath, 'utf8')
+    const pinned = /\bpinned:\s*true\b/i.test(pbtxt)
+    const archived = /\barchived:\s*true\b/i.test(pbtxt)
+    let title = ''
+    let hasPbtxtTitle = false
+    const m = pbtxt.match(/\btitle:\s*"((?:[^"\\]|\\.)*)"/)
+    if (m && m[1].trim()) {
+      const decoded = decodePbtxtQuotedString(m[1])
+      if (decoded) {
+        title = decoded
+        hasPbtxtTitle = true
+      }
+    }
+    const parsed = { hasPbtxt: true, pinned, archived, title, hasPbtxtTitle }
+    pbtxtFileCache.set(pbtxtPath, { sig, parsed })
+    while (pbtxtFileCache.size > 600) {
+      const oldest = pbtxtFileCache.keys().next().value
+      if (!oldest) break
+      pbtxtFileCache.delete(oldest)
+    }
+    return parsed
+  } catch {
+    pbtxtFileCache.delete(pbtxtPath)
+    return null
+  }
+}
 
 function isLiveSummarySubagent(convId, liveSummary) {
   if (!liveSummary || typeof liveSummary !== 'object') return false
@@ -206,15 +284,43 @@ export function extractAntigravitySummaryProtoEntry(pbBuf, convId) {
 async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
   const now = Date.now()
   const agyRoots = [...new Set(brainDirs.filter(Boolean).map(d => dirname(resolve(d))))]
-  const key = `${brainDirs.join('|')}:${candidates.map(c => c.convId).join(',')}`
+  // Check proto file mtime+size before re-reading the whole protobuf summary file
+  const protoSigs = await Promise.all(
+    agyRoots.map(async agyRoot => {
+      const p = join(agyRoot, 'agyhub_summaries_proto.pb')
+      try {
+        const st = await stat(p)
+        return st.isFile() ? `${p}:${Math.round(st.mtimeMs)}:${st.size}` : `${p}:0`
+      } catch {
+        return `${p}:0`
+      }
+    }),
+  )
+  const key = `${protoSigs.join('|')}#${candidates.map(c => c.convId).join(',')}`
   let protoBaseMap = null
-  if (protoMetaCacheState.map && protoMetaCacheState.key === key && now - protoMetaCacheState.at < 3000) {
+  if (protoMetaCacheState.map && protoMetaCacheState.key === key) {
     protoBaseMap = protoMetaCacheState.map
   } else {
     protoBaseMap = new Map()
     for (const agyRoot of agyRoots) {
+      const pbPath = join(agyRoot, 'agyhub_summaries_proto.pb')
       try {
-        const pbBuf = await readFile(join(agyRoot, 'agyhub_summaries_proto.pb'))
+        const st = await stat(pbPath)
+        if (!st.isFile() || st.size <= 0) continue
+        const sig = `${Math.round(st.mtimeMs)}:${st.size}`
+        const cachedBuf = protoFileStatCache.get(pbPath)
+        let pbBuf
+        if (cachedBuf && cachedBuf.sig === sig) {
+          pbBuf = cachedBuf.buf
+        } else {
+          pbBuf = await readFile(pbPath)
+          protoFileStatCache.set(pbPath, { sig, buf: pbBuf })
+          while (protoFileStatCache.size > 4) {
+            const oldest = protoFileStatCache.keys().next().value
+            if (!oldest) break
+            protoFileStatCache.delete(oldest)
+          }
+        }
         for (const item of candidates) {
           const parsedEntry = extractAntigravitySummaryProtoEntry(pbBuf, item.convId)
           if (!parsedEntry) continue
@@ -242,27 +348,22 @@ async function loadAntigravityMetadataForCandidates(brainDirs, candidates) {
     metaMap.set(cid, { ...entry, pinned: false, hasPbtxt: false, hasPbtxtTitle: false })
   }
 
-  for (const agyRoot of agyRoots) {
-    for (const item of candidates) {
-      try {
-        const pbtxt = await readFile(join(agyRoot, 'annotations', `${item.convId}.pbtxt`), 'utf8')
+  await Promise.all(
+    agyRoots.flatMap(agyRoot =>
+      candidates.map(async item => {
+        const pbInfo = await readPbtxtParsedCached(join(agyRoot, 'annotations', `${item.convId}.pbtxt`))
+        if (!pbInfo) return
         const existing = metaMap.get(item.convId) || { title: '', workspace: null, pinned: false, hasPbtxt: false, hasPbtxtTitle: false }
         existing.hasPbtxt = true
-        existing.pinned = /\bpinned:\s*true\b/i.test(pbtxt)
-        const m = pbtxt.match(/\btitle:\s*"((?:[^"\\]|\\.)*)"/)
-        if (m && m[1].trim()) {
-          const decoded = decodePbtxtQuotedString(m[1])
-          if (decoded) {
-            existing.title = decoded
-            existing.hasPbtxtTitle = true
-          }
+        existing.pinned = pbInfo.pinned
+        if (pbInfo.hasPbtxtTitle && pbInfo.title) {
+          existing.title = pbInfo.title
+          existing.hasPbtxtTitle = true
         }
         metaMap.set(item.convId, existing)
-      } catch {
-        // annotation file optional
-      }
-    }
-  }
+      }),
+    ),
+  )
 
   return metaMap
 }
@@ -288,20 +389,19 @@ async function collectAnnotationFlags(brainDirs) {
     } catch {
       continue
     }
-    for (const ent of entries) {
-      if (!ent.isFile() || !ent.name.endsWith('.pbtxt')) continue
-      try {
-        const pbtxt = await readFile(join(annDir, ent.name), 'utf8')
-        const convId = ent.name.slice(0, -'.pbtxt'.length)
-        if (/\bpinned:\s*true\b/i.test(pbtxt)) {
-          pinnedIds.add(convId)
-        }
-        if (/\barchived:\s*true\b/i.test(pbtxt)) {
-          archivedIds.add(convId)
-        }
-      } catch {
-        // ignore unreadable annotation
-      }
+    const pbFiles = entries.filter(ent => ent.isFile() && ent.name.endsWith('.pbtxt'))
+    const BATCH = 16
+    for (let i = 0; i < pbFiles.length; i += BATCH) {
+      const chunk = pbFiles.slice(i, i + BATCH)
+      await Promise.all(
+        chunk.map(async ent => {
+          const parsed = await readPbtxtParsedCached(join(annDir, ent.name))
+          if (!parsed) return
+          const convId = ent.name.slice(0, -'.pbtxt'.length)
+          if (parsed.pinned) pinnedIds.add(convId)
+          if (parsed.archived) archivedIds.add(convId)
+        }),
+      )
     }
   }
   const flags = { pinnedIds, archivedIds }
@@ -351,10 +451,15 @@ async function loadDiskArtifactsForConversation(transcriptPath) {
       }
       const desc = buildArtifactDescriptor(fullPath, meta)
       if (desc) {
+        try {
+          const mdSt = await stat(fullPath)
+          if (mdSt.isFile()) desc.mtimeMs = Math.round(mdSt.mtimeMs)
+        } catch {}
         if (meta?.updatedAt) {
           const t = Date.parse(meta.updatedAt)
           if (Number.isFinite(t)) desc.updatedAt = t
         }
+        if (!desc.updatedAt && desc.mtimeMs) desc.updatedAt = desc.mtimeMs
         out.push(desc)
       }
     }
@@ -552,12 +657,30 @@ export async function loadAntigravityIdeSessions({
     }
   }
   if (directRescueIds.size > 0) {
-    const statResults = await Promise.all(
-      [...directRescueIds].map(cid => statConversationTranscriptInBrainDirs(brainDirs, cid)),
-    )
-    for (const found of statResults) {
-      if (found && !candidateById.has(found.convId)) {
-        candidateById.set(found.convId, found)
+    const idsToStat = [...directRescueIds].filter(cid => {
+      const negAt = missingRescueNegCache.get(`${brainDirs.join('|')}:${cid}`)
+      return !(negAt && now - negAt < 45_000)
+    })
+    if (idsToStat.length > 0) {
+      const statResults = await Promise.all(
+        idsToStat.map(async cid => ({
+          cid,
+          found: await statConversationTranscriptInBrainDirs(brainDirs, cid),
+        })),
+      )
+      for (const { cid, found } of statResults) {
+        const negKey = `${brainDirs.join('|')}:${cid}`
+        if (found && !candidateById.has(found.convId)) {
+          missingRescueNegCache.delete(negKey)
+          candidateById.set(found.convId, found)
+        } else if (!found) {
+          missingRescueNegCache.set(negKey, now)
+          while (missingRescueNegCache.size > 400) {
+            const oldest = missingRescueNegCache.keys().next().value
+            if (!oldest) break
+            missingRescueNegCache.delete(oldest)
+          }
+        }
       }
     }
   }
@@ -701,9 +824,16 @@ export async function loadAntigravityIdeSessions({
       const liveError = liveSummary?.liveError || null
       const liveErrorKey = liveError?.message ? `${liveError.at || 0}:${String(liveError.message).slice(0, 60)}` : ''
       const wsCacheKey = `${effectiveNativeWorkspace?.project || ''}:${effectiveNativeWorkspace?.noWorkspace ? 1 : 0}`
-      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${maxMessages}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${wsCacheKey}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}:${liveErrorKey}`
+      const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${wsCacheKey}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}:${liveErrorKey}`
       const cached = sessionParseCache.get(item.convId)
-      if (cached && cached.cacheKey === cacheKey && cached.session) {
+      const cachedCoversMax = Boolean(
+        cached
+        && (
+          (cached.maxMessages || 40) >= maxMessages
+          || (cached.session?.messageCount || 0) <= (cached.session?.transcript?.length || 0)
+        ),
+      )
+      if (cached && cached.cacheKey === cacheKey && cached.session && cachedCoversMax) {
         if (cached.session.isSubagent) {
           rememberSubagentDetection(item._subSig, true)
           sessionParseCache.delete(item.convId)
@@ -741,8 +871,12 @@ export async function loadAntigravityIdeSessions({
                 : turnState === 'conclusion'
                   ? '🔵 已出结论'
                   : '已完成'
+          const cachedTr = Array.isArray(cached.session.transcript) && cached.session.transcript.length > maxMessages
+            ? cached.session.transcript.slice(-maxMessages)
+            : cached.session.transcript
           const nextSess = {
             ...cached.session,
+            transcript: cachedTr,
             pinned: effectivePinned,
             status,
             turnState,
@@ -757,7 +891,9 @@ export async function loadAntigravityIdeSessions({
       }
 
       const [rawText, diskArtifacts] = await Promise.all([
-        readFile(item.path, 'utf8'),
+        maxMessages > 120
+          ? readFile(item.path, 'utf8')
+          : readBoundedTranscriptText(item.path, item.size || 0),
         loadDiskArtifactsForConversation(item.path),
       ])
       const fullContentByStepIndex = await loadTruncatedStepContents(item.path, rawText)
@@ -795,7 +931,7 @@ export async function loadAntigravityIdeSessions({
         rememberSubagentDetection(item._subSig, false)
         parsed.pinned = effectivePinned
         if (sessionParseCache.has(item.convId)) sessionParseCache.delete(item.convId)
-        sessionParseCache.set(item.convId, { cacheKey, session: parsed })
+        sessionParseCache.set(item.convId, { cacheKey, maxMessages, session: parsed })
         while (sessionParseCache.size > MAX_SESSION_PARSE_CACHE) {
           const oldestKey = sessionParseCache.keys().next().value
           if (!oldestKey) break

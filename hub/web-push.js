@@ -71,6 +71,9 @@ export function generateOrLoadVapidKeys(existing = null, { seed = '' } = {}) {
   }
 }
 
+const vapidKeyObjCache = new Map()
+const vapidJwtCache = new Map()
+
 /**
  * Create RFC 8292 VAPID Authorization header (`vapid t=<jwt>, k=<pubKey>`)
  * Compatible with Apple iOS 16.4+ Web Push (web.push.apple.com), FCM, and Mozilla autopush.
@@ -79,24 +82,50 @@ export function generateOrLoadVapidKeys(existing = null, { seed = '' } = {}) {
 export function createVapidHeaders(endpoint, vapidKeys, subject = 'mailto:admin@dshtui.com') {
   const urlObj = new URL(endpoint)
   const aud = `${urlObj.protocol}//${urlObj.host}`
-  const exp = Math.floor(Date.now() / 1000) + 12 * 3600
+  const nowSec = Math.floor(Date.now() / 1000)
   const safeSubject = /\.(local|localhost|internal)$/i.test(String(subject || ''))
     ? 'mailto:admin@dshtui.com'
     : (subject || 'mailto:admin@dshtui.com')
 
+  const pubKey = String(vapidKeys?.publicKey || '')
+  const jwtCacheKey = `${pubKey}|${aud}|${safeSubject}`
+  const cachedJwtEntry = vapidJwtCache.get(jwtCacheKey)
+  if (cachedJwtEntry && cachedJwtEntry.exp - nowSec > 6 * 3600) {
+    return {
+      authorization: `vapid t=${cachedJwtEntry.jwt}, k=${pubKey}`,
+      jwt: cachedJwtEntry.jwt,
+    }
+  }
+
+  const exp = nowSec + 12 * 3600
   const headerB64 = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' })).toString('base64url')
   const payloadB64 = Buffer.from(JSON.stringify({ aud, exp, sub: safeSubject })).toString('base64url')
   const signingInput = `${headerB64}.${payloadB64}`
 
-  const privKeyObj = createPrivateKey({ key: vapidKeys.privateJwk, format: 'jwk' })
+  let privKeyObj = vapidKeyObjCache.get(pubKey)
+  if (!privKeyObj) {
+    privKeyObj = createPrivateKey({ key: vapidKeys.privateJwk, format: 'jwk' })
+    vapidKeyObjCache.set(pubKey, privKeyObj)
+    while (vapidKeyObjCache.size > 8) {
+      const oldest = vapidKeyObjCache.keys().next().value
+      if (!oldest) break
+      vapidKeyObjCache.delete(oldest)
+    }
+  }
   const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), {
     key: privKeyObj,
     dsaEncoding: 'ieee-p1363',
   })
 
   const jwt = `${signingInput}.${signature.toString('base64url')}`
+  vapidJwtCache.set(jwtCacheKey, { jwt, exp })
+  while (vapidJwtCache.size > 64) {
+    const oldest = vapidJwtCache.keys().next().value
+    if (!oldest) break
+    vapidJwtCache.delete(oldest)
+  }
   return {
-    authorization: `vapid t=${jwt}, k=${vapidKeys.publicKey}`,
+    authorization: `vapid t=${jwt}, k=${pubKey}`,
     jwt,
   }
 }

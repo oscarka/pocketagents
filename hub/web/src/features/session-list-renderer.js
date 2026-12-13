@@ -43,6 +43,10 @@ export function createSessionListRenderer(deps = {}) {
   }
 
   function renderProjectStrip(sessionsArg) {
+    if (documentRef?.body?.classList?.contains?.('mobile-chat-open')) {
+      lastRenderedStripKey = '';
+      return;
+    }
     const sessions = Array.isArray(sessionsArg) ? sessionsArg : getNormalizedSessions();
     const readingBookmarks = getReadingBookmarks();
     const currentProject = getCurrentProject();
@@ -109,6 +113,10 @@ export function createSessionListRenderer(deps = {}) {
   }
 
   function renderSessionList(sessionsArg) {
+    if (documentRef?.body?.classList?.contains?.('mobile-chat-open')) {
+      lastRenderedListKey = '';
+      return;
+    }
     const viewport = documentRef?.getElementById('mainViewport');
     if (!viewport) return;
     const hubState = getHubState();

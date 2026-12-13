@@ -295,8 +295,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      background: rgba(255, 255, 255, 0.94);
-      backdrop-filter: blur(16px);
+      background: rgba(255, 255, 255, 0.98);
       border-bottom: 1px solid var(--hairline);
       flex-shrink: 0;
       overflow: hidden;
@@ -700,6 +699,7 @@
       transition: background 0.15s, border-color 0.15s;
       width: 100%;
       min-width: 0;
+      contain: layout style;
     }
 
     .session-row.pinned-row {
@@ -1116,8 +1116,7 @@
     .bottom-tabs {
       height: calc(56px + var(--safe-bottom));
       padding-bottom: var(--safe-bottom);
-      background: rgba(255, 255, 255, 0.96);
-      backdrop-filter: blur(16px);
+      background: rgba(255, 255, 255, 0.98);
       border-top: 1px solid var(--border);
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -1245,8 +1244,7 @@
     .chat-navbar {
       height: 54px;
       padding: 0 12px;
-      background: rgba(255, 255, 255, 0.95);
-      backdrop-filter: blur(16px);
+      background: rgba(255, 255, 255, 0.98);
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
@@ -1442,8 +1440,7 @@
       padding: 8px 14px;
       border-radius: 999px;
       border: 1px solid var(--border);
-      background: rgba(255, 255, 255, 0.97);
-      backdrop-filter: blur(12px);
+      background: rgba(255, 255, 255, 0.98);
       box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
       font-size: 12.5px;
       font-weight: 700;
@@ -1537,9 +1534,7 @@
       max-width: calc(100% - 12px);
       padding: 2px 7px;
       border-radius: 999px;
-      background: rgba(15, 23, 42, 0.68);
-      backdrop-filter: blur(6px);
-      -webkit-backdrop-filter: blur(6px);
+      background: rgba(15, 23, 42, 0.78);
       color: #ffffff;
       font-size: 10.5px;
       font-weight: 600;

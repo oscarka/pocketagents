@@ -7,7 +7,8 @@ import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { gzipSync } from 'node:zlib'
+import { gzip } from 'node:zlib'
+const gzipAsync = promisify(gzip)
 import { checkAccessibilityPermission, getTurboNativeBinaryPath, TurboController } from '../../dsh-turbo/index.js'
 import { getTaskRecentTimestamp, pickTopRecentTaskIds } from '../../hub/shared/session-policy.js'
 import {
@@ -255,10 +256,11 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
       ? (isHotSession ? task.artifacts.slice(0, 12) : task.artifacts.slice(0, 6))
       : task.artifacts
 
+    const { recentActivity: _omitRecentActivity, ...taskRest } = task
     return {
-      ...task,
-      ...(typeof task.lastOutput === 'string' && task.lastOutput.length > (isHotSession ? 1600 : 400)
-        ? { lastOutput: task.lastOutput.slice(0, isHotSession ? 1600 : 400) }
+      ...taskRest,
+      ...(typeof taskRest.lastOutput === 'string' && taskRest.lastOutput.length > (isHotSession ? 1600 : 400)
+        ? { lastOutput: taskRest.lastOutput.slice(0, isHotSession ? 1600 : 400) }
         : {}),
       changedFiles,
       artifacts,
@@ -498,7 +500,7 @@ export class HubAgent {
         if (!this.disposed && !this.followUpTimer) {
           this.followUpTimer = setTimeout(() => {
             this.followUpTimer = null
-            if (!this.disposed) void this.refreshDshStats(true).then(() => this.tick())
+            if (!this.disposed) void this.refreshDshStats(false).then(() => this.tick())
           }, 500)
           this.followUpTimer.unref?.()
         }
@@ -571,7 +573,19 @@ export class HubAgent {
       },
     })
     void this.turbo.start()
+    this.lastTickCompletedAt = 0
+    this.hasActiveWork = false
     this.timer = setInterval(() => {
+      // Adaptive idle backoff: when FSEvents + Hub SSE are live and no tasks are running/awaiting approval,
+      // poll every 5s instead of 1.5s (events still trigger immediate <150ms ticks via TurboController).
+      if (
+        this.turbo?.sseConnected
+        && !this.hasActiveWork
+        && this.lastTickCompletedAt > 0
+        && Date.now() - this.lastTickCompletedAt < 5000
+      ) {
+        return
+      }
       void this.tick()
     }, this.config.hubPollMs || 1500)
     this.timer.unref?.()
@@ -734,12 +748,39 @@ export class HubAgent {
   async refreshDshStats(force = false) {
     const now = Date.now()
     try {
-      // Heavy directory byte-walk is cached for 25s, while incremental mtime-cached sessions refresh on every tick (<1ms)
-      if (force || !this.cachedStats || now - this.lastStatsAt >= 25_000) {
-        this.cachedStats = await inspectDshHome(this.config.dshHome)
-        this.lastStatsAt = now
+      const [statsRes, diskRes, agyRes, extRes] = await Promise.allSettled([
+        force || !this.cachedStats || now - this.lastStatsAt >= 25_000
+          ? inspectDshHome(this.config.dshHome)
+          : Promise.resolve(this.cachedStats),
+        loadDiskSessionsFromDshHome(this.config.dshHome),
+        this.shouldLoadAntigravityIde()
+          ? loadAntigravityIdeSessions({
+            brainDirs: this.config.antigravityBrainDirs || undefined,
+            dshHome: this.config.dshHome,
+            maxSessions: this.config.maxAntigravitySessions || 20,
+            settledApprovals: this.settledAgyApprovals,
+            excludeConversationIds: this.deletedAgyIds,
+            now,
+            execImpl: this.execImpl,
+            fetchImpl: this.fetch,
+          })
+          : Promise.resolve([]),
+        this.harnessRouter && this.harnessRouter.adapters.size > 0
+          ? this.harnessRouter.listExternalSessions({
+            dshHome: this.config.dshHome,
+            now,
+          })
+          : Promise.resolve([]),
+      ])
+      if (statsRes.status === 'fulfilled' && statsRes.value) {
+        if (force || !this.cachedStats || now - this.lastStatsAt >= 25_000) {
+          this.cachedStats = statsRes.value
+          this.lastStatsAt = now
+        }
+      } else if (statsRes.status === 'rejected') {
+        throw statsRes.reason
       }
-      this.cachedDiskSessions = await loadDiskSessionsFromDshHome(this.config.dshHome)
+      this.cachedDiskSessions = diskRes.status === 'fulfilled' && Array.isArray(diskRes.value) ? diskRes.value : []
       for (const ds of this.cachedDiskSessions) {
         if (this.dshHeadlessRunner?.isRunning(ds.id)) {
           ds.status = 'running'
@@ -819,16 +860,7 @@ export class HubAgent {
         }
       }
       if (this.shouldLoadAntigravityIde()) {
-        this.cachedAgySessions = await loadAntigravityIdeSessions({
-          brainDirs: this.config.antigravityBrainDirs || undefined,
-          dshHome: this.config.dshHome,
-          maxSessions: this.config.maxAntigravitySessions || 20,
-          settledApprovals: this.settledAgyApprovals,
-          excludeConversationIds: this.deletedAgyIds,
-          now,
-          execImpl: this.execImpl,
-          fetchImpl: this.fetch,
-        })
+        this.cachedAgySessions = agyRes.status === 'fulfilled' && Array.isArray(agyRes.value) ? agyRes.value : []
         for (const sess of this.cachedAgySessions) {
           const pending = this.pendingUserPrompts.get(sess.id)
           if (!pending || pending.length === 0) continue
@@ -869,10 +901,7 @@ export class HubAgent {
         this.cachedAgySessions = []
       }
       if (this.harnessRouter && this.harnessRouter.adapters.size > 0) {
-        this.cachedExternalSessions = await this.harnessRouter.listExternalSessions({
-          dshHome: this.config.dshHome,
-          now,
-        })
+        this.cachedExternalSessions = extRes.status === 'fulfilled' && Array.isArray(extRes.value) ? extRes.value : []
         for (const extSess of this.cachedExternalSessions) {
           const pending = this.pendingUserPrompts.get(extSess.id)
           if (!pending || pending.length === 0) continue
@@ -1284,7 +1313,7 @@ export class HubAgent {
         const artName = String(art?.name || '').toLowerCase()
         const artPath = String(art?.path || '').trim()
         if (!artPath || (artName !== 'walkthrough.md' && artName !== 'board.md')) continue
-        const mtimeKey = Number(art.mtimeMs) || 0
+        const mtimeKey = Number(art.mtimeMs || art.updatedAt) || 0
         if (mtimeKey > 0 && this.prewarmedArtifactMtimes.get(artPath) === mtimeKey) continue
         try {
           const meta = await readWorkspaceFileFastMeta(
@@ -1293,7 +1322,9 @@ export class HubAgent {
             { extraRoots },
           )
           if (meta.ok && meta.kind === 'text' && typeof meta.content === 'string' && meta.size <= 128 * 1024) {
-            this.prewarmedArtifactMtimes.set(artPath, mtimeKey || meta.mtimeMs || Date.now())
+            const effectiveMtime = Number(meta.mtimeMs) || mtimeKey || Date.now()
+            if (this.prewarmedArtifactMtimes.get(artPath) === effectiveMtime) continue
+            this.prewarmedArtifactMtimes.set(artPath, effectiveMtime)
             while (this.prewarmedArtifactMtimes.size > 100) {
               const oldest = this.prewarmedArtifactMtimes.keys().next().value
               this.prewarmedArtifactMtimes.delete(oldest)
@@ -2176,9 +2207,13 @@ export class HubAgent {
           execImpl: this.execImpl,
         })
       } catch { }
-      const outboundBridgeState = compactOutboundBridgeStateForHeartbeat(
-        redactOutboundBridgeState(bridgeState),
-        capturedAt,
+      // Compact BEFORE redacting so 19 regex passes only scan the retained outbound slice (~90% less work)
+      const outboundBridgeState = redactOutboundBridgeState(
+        compactOutboundBridgeStateForHeartbeat(bridgeState, capturedAt),
+      )
+      this.hasActiveWork = Boolean(
+        (outboundBridgeState.approvals && outboundBridgeState.approvals.length > 0)
+        || (outboundBridgeState.tasks || []).some(t => t?.status === 'running' || t?.status === 'approval'),
       )
       const bridgeStateSig = this.computeBridgeStateSig(outboundBridgeState)
       const isLiteHeartbeat = Boolean(
@@ -2230,7 +2265,7 @@ export class HubAgent {
         }
       const rawBody = JSON.stringify(hbPayload)
       const shouldGzip = this.fetch === globalThis.fetch && rawBody.length > 2048
-      const reqBody = shouldGzip ? gzipSync(Buffer.from(rawBody, 'utf8')) : rawBody
+      const reqBody = shouldGzip ? await gzipAsync(Buffer.from(rawBody, 'utf8'), { level: 3 }) : rawBody
       const reqHeaders = shouldGzip ? this.headers({ 'content-encoding': 'gzip' }) : this.headers()
       const hbReqStart = Date.now()
       const hbAbort = new AbortController()
@@ -2256,6 +2291,7 @@ export class HubAgent {
           return
         }
         this.lastHeartbeatRttMs = Math.max(1, Date.now() - hbReqStart)
+        this.lastTickCompletedAt = Date.now()
         data = await response.json()
         resultsCommitted = true
         this.lastHeartbeatFailed = false

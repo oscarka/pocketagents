@@ -15,7 +15,8 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { brotliCompress, brotliCompressSync, createGzip, gunzipSync, gzip, gzipSync, constants as zlibConstants } from 'node:zlib'
+import { brotliCompress, createGzip, gunzip, gzip, constants as zlibConstants } from 'node:zlib'
+import { getApnsPublicStatus } from './apns-push.js'
 import { HubCore } from './hub-core.js'
 import { extractParentDirPrefix } from './core/fast-fs-tunnel.js'
 import { captureStateDigest, buildStateDelta } from './delta-state.js'
@@ -34,6 +35,7 @@ import {
 } from './device-api.js'
 
 const gzipAsync = promisify(gzip)
+const gunzipAsync = promisify(gunzip)
 const brotliAsync = promisify(brotliCompress)
 const HUB_MEDIA_CACHE_MAX_ITEM_BYTES = 2 * 1024 * 1024
 const HUB_PDF_CACHE_MAX_ITEM_BYTES = 8 * 1024 * 1024
@@ -141,29 +143,62 @@ function createImageCacheTransform(expectedBytes, maxBytes, onComplete) {
 }
 
 const staticAssetMemCache = new Map()
+const staticAssetInflight = new Map()
+const STATIC_ASSET_MAX_BYTES = 16 * 1024 * 1024
+let staticAssetMemBytes = 0
 
-async function readStaticTextPrecompressed(filePath) {
-  const st = await stat(filePath)
-  const cached = staticAssetMemCache.get(filePath)
-  if (cached && cached.mtimeMs === st.mtimeMs) {
-    return cached
+async function readStaticTextPrecompressed(filePath, { needText = false, immutable = false } = {}) {
+  const existing = staticAssetMemCache.get(filePath)
+  if (existing && (!needText || typeof existing.text === 'string')) {
+    if (immutable) {
+      // Immutable hashed `/assets/*`: skip stat() syscall and promote LRU key
+      staticAssetMemCache.delete(filePath)
+      staticAssetMemCache.set(filePath, existing)
+      return existing
+    }
+    const st = await stat(filePath)
+    if (existing.mtimeMs === st.mtimeMs) {
+      staticAssetMemCache.delete(filePath)
+      staticAssetMemCache.set(filePath, existing)
+      return existing
+    }
   }
-  const rawBuf = await readFile(filePath)
-  const text = rawBuf.toString('utf8')
-  const gzBuf = rawBuf.length > 512 ? gzipSync(rawBuf, { level: 9 }) : null
-  const brBuf =
-    rawBuf.length > 512
-      ? brotliCompressSync(rawBuf, {
-        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 },
-      })
-      : null
-  const entry = { mtimeMs: st.mtimeMs, rawBuf, gzBuf, brBuf, text }
-  if (staticAssetMemCache.size > 32) {
-    const oldestKey = staticAssetMemCache.keys().next().value
-    if (oldestKey) staticAssetMemCache.delete(oldestKey)
+  const inflightKey = `${filePath}|${needText ? 1 : 0}`
+  if (staticAssetInflight.has(inflightKey)) {
+    return await staticAssetInflight.get(inflightKey)
   }
-  staticAssetMemCache.set(filePath, entry)
-  return entry
+  const promise = (async () => {
+    const st = await stat(filePath)
+    const rawBuf = await readFile(filePath)
+    const text = needText ? rawBuf.toString('utf8') : undefined
+    const [gzBuf, brBuf] = rawBuf.length > 512
+      ? await Promise.all([
+        gzipAsync(rawBuf, { level: 6 }),
+        brotliAsync(rawBuf, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } }),
+      ])
+      : [null, null]
+    const bytes = rawBuf.length + (gzBuf?.length || 0) + (brBuf?.length || 0) + (text ? text.length * 2 : 0)
+    const entry = { mtimeMs: st.mtimeMs, rawBuf, gzBuf, brBuf, text, bytes }
+    const prev = staticAssetMemCache.get(filePath)
+    if (prev) {
+      staticAssetMemBytes = Math.max(0, staticAssetMemBytes - (prev.bytes || 0))
+      staticAssetMemCache.delete(filePath)
+    }
+    staticAssetMemCache.set(filePath, entry)
+    staticAssetMemBytes += bytes
+    while ((staticAssetMemCache.size > 48 || staticAssetMemBytes > STATIC_ASSET_MAX_BYTES) && staticAssetMemCache.size > 2) {
+      const oldestKey = staticAssetMemCache.keys().next().value
+      if (!oldestKey) break
+      const evicted = staticAssetMemCache.get(oldestKey)
+      staticAssetMemBytes = Math.max(0, staticAssetMemBytes - (evicted?.bytes || 0))
+      staticAssetMemCache.delete(oldestKey)
+    }
+    return entry
+  })().finally(() => {
+    staticAssetInflight.delete(inflightKey)
+  })
+  staticAssetInflight.set(inflightKey, promise)
+  return await promise
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -456,9 +491,44 @@ export function createHubServer({
   // breaking the `resync -> /api/state -> seq_gap -> resync` infinite download loop.
   const servedFullStateDigests = new Map()
   const servedLiteStateDigests = new Map()
-  const MAX_SERVED_FULL_DIGESTS = 8
-  const MAX_SERVED_LITE_DIGESTS = 4
+  const MAX_SERVED_FULL_DIGESTS = 20
+  const MAX_SERVED_LITE_DIGESTS = 8
   const SERVED_DIGEST_TTL_MS = 60_000
+  const MAX_ADMIN_SSE_STREAMS = Math.max(8, Number(process.env.HUB_MAX_ADMIN_SSE || 32))
+  let cachedLanOrigins = null
+  let cachedLanOriginsAt = 0
+  let cachedLanOriginsKey = ''
+  function detectLanOriginsCached(port, opts = {}) {
+    const key = `${port}:${opts?.scheme || ''}`
+    const nowMs = Date.now()
+    if (cachedLanOrigins && cachedLanOriginsKey === key && nowMs - cachedLanOriginsAt < 300_000) {
+      return cachedLanOrigins
+    }
+    cachedLanOrigins = detectLanOrigins(port, opts)
+    cachedLanOriginsKey = key
+    cachedLanOriginsAt = nowMs
+    return cachedLanOrigins
+  }
+
+  function getOrComputeStateDigest(stateData, { lite = false } = {}) {
+    if (!stateData) return null
+    const seq = Number(stateData.stateSeq || 0)
+    if (seq > 0) {
+      const existing = lookupServedStateDigest(seq, { lite })
+      if (existing) return existing
+    }
+    const digest = captureStateDigest(stateData)
+    rememberServedStateDigest(digest, { lite, isDigest: true })
+    return digest
+  }
+
+  // Single Hub-level host liveness check interval (instead of repeating inside every SSE client's keepAlive)
+  const hubLivenessTimer = setInterval(() => {
+    try {
+      hub.checkHostLivenessTransitions()
+    } catch {}
+  }, 12_000)
+  hubLivenessTimer.unref?.()
 
   function rememberServedStateDigest(stateOrDigest, { lite = false, isDigest = false } = {}) {
     if (!stateOrDigest) return
@@ -662,7 +732,7 @@ export function createHubServer({
     }
 
     if (readMethod === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      const entry = await readStaticTextPrecompressed(INDEX_HTML_PATH)
+      const entry = await readStaticTextPrecompressed(INDEX_HTML_PATH, { needText: true })
       const m = /assets\/index-([A-Za-z0-9_-]+)\.js/.exec(entry.text)
       if (m?.[1]) buildInfo.uiBuild = m[1]
       return {
@@ -740,7 +810,7 @@ export function createHubServer({
       try {
         const assetPath = join(assetsDir, rel)
         if (isTextAsset) {
-          const entry = await readStaticTextPrecompressed(assetPath)
+          const entry = await readStaticTextPrecompressed(assetPath, { needText: false, immutable: true })
           return {
             status: 200,
             headers: {
@@ -748,7 +818,6 @@ export function createHubServer({
               'cache-control': 'public, max-age=31536000, immutable',
               vary: 'Accept-Encoding',
             },
-            body: entry.text,
             precompressed: entry,
           }
         }
@@ -891,9 +960,22 @@ export function createHubServer({
 
     // Service Worker for iOS 16.4+ / Android Web Push lock-screen notifications & deep-link click routing
     if (method === 'GET' && pathname === '/sw.js') {
+      const swEtag = `W/"sw-${buildInfo.version || '0'}-${buildInfo.uiBuild || '0'}"`
+      const inm = String(headers['if-none-match'] ?? headers['If-None-Match'] ?? '').trim()
+      if (inm && inm === swEtag) {
+        return {
+          status: 304,
+          headers: { etag: swEtag, 'cache-control': 'no-cache' },
+          body: '',
+        }
+      }
       return {
         status: 200,
-        headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-store' },
+        headers: {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+          etag: swEtag,
+        },
         body: renderServiceWorkerJs(buildInfo),
       }
     }
@@ -1209,7 +1291,8 @@ export function createHubServer({
         const outcome = hub.handleHeartbeat({
           ...body,
           _strictIdentityCheck: !isAdminReq,
-          ...(candidateToken && targetHostId && hub.verifySignedHostToken(targetHostId, candidateToken)
+          // Only verify signed hostToken for cold-start stateless recovery when host is not yet registered in RAM
+          ...(!hub.hosts.has(targetHostId) && candidateToken && targetHostId && hub.verifySignedHostToken(targetHostId, candidateToken)
             ? { presentedHostToken: candidateToken }
             : {}),
         })
@@ -1450,19 +1533,31 @@ export function createHubServer({
         const lite = urlObj.searchParams.get('lite') === '1'
         const activeSessionId = String(urlObj.searchParams.get('activeSession') || '').trim()
         const curDev = getAuthenticatedDevice(headers, urlObj)
+        const stateEtag = !activeSessionId
+          ? `W/"st-${hub.stateSeq}-${lite ? 'L' : 'F'}-${buildInfo.uiBuild || '0'}-${curDev?.id || 'adm'}"`
+          : ''
+        const inm = String(headers['if-none-match'] ?? headers['If-None-Match'] ?? '').trim()
+        if (stateEtag && inm && inm === stateEtag) {
+          return {
+            status: 304,
+            headers: { etag: stateEtag, 'cache-control': 'no-cache' },
+            body: '',
+          }
+        }
         const fullState = hub.getFullState({ lite, activeSessionId })
         if (!activeSessionId) {
-          rememberServedStateDigest(fullState, { lite })
+          getOrComputeStateDigest(fullState, { lite })
         }
         return {
           status: 200,
+          headers: stateEtag ? { etag: stateEtag } : undefined,
           json: {
             ok: true,
             authRequired: Boolean(expectedToken),
             currentDeviceId: curDev?.id || '',
-            lanOrigins: detectLanOrigins(reqPort, { scheme }),
+            lanOrigins: detectLanOriginsCached(reqPort, { scheme }),
             ...fullState,
-            accessControl: hub.getAccessControlState(curDev?.id || ''),
+            accessControl: curDev?.id ? hub.getAccessControlState(curDev.id) : fullState.accessControl,
           },
         }
       }
@@ -1533,6 +1628,11 @@ export function createHubServer({
             return { status: 200, json: { ok: true, preview: blob } }
           }
           if (blob.dataBase64) {
+            const fpEtag = `W/"fp-${blob.at || 0}-${blob.dataBase64.length}"`
+            const inm = String(headers['if-none-match'] ?? headers['If-None-Match'] ?? '').trim()
+            if (inm && inm === fpEtag) {
+              return { status: 304, headers: { etag: fpEtag, 'cache-control': 'private, max-age=300' }, body: '' }
+            }
             const buf = Buffer.from(blob.dataBase64, 'base64')
             const rawPreviewMime = String(blob.mime || 'application/octet-stream').toLowerCase()
             const safePreviewMime = /^(?:text\/html|application\/xhtml\+xml|text\/javascript|application\/javascript)\b/.test(rawPreviewMime)
@@ -1544,6 +1644,7 @@ export function createHubServer({
                 'content-type': safePreviewMime,
                 'content-length': String(buf.length),
                 'cache-control': 'private, max-age=300',
+                etag: fpEtag,
                 'x-content-type-options': 'nosniff',
                 'content-security-policy': "default-src 'none'; sandbox",
               },
@@ -2341,13 +2442,12 @@ export function createHubServer({
 
       // Isolated Native iOS App APNs Endpoints (completely separate from Safari Web Push VAPID)
       if (method === 'GET' && pathname === '/api/push/apns/status') {
-        const state = hub.getFullState({ lite: true })
         return {
           status: 200,
           json: {
             ok: true,
-            apnsConfig: state.apnsConfig,
-            devices: state.apnsDevices || [],
+            apnsConfig: getApnsPublicStatus(hub.apnsConfig),
+            devices: hub.listApnsDevices(),
           },
         }
       }
@@ -3062,6 +3162,11 @@ export function createHubServer({
           } catch { }
         }
         safeWrite('retry: 1000\n\n')
+        if (activeAdminSseCount >= MAX_ADMIN_SSE_STREAMS) {
+          await sendJson(res, 503, { ok: false, error: 'Too many active SSE connections' }, req.headers)
+          return
+        }
+        activeAdminSseCount += 1
         const wantDelta = urlObj.searchParams.get('delta') === '1'
         const wantGranularTasks = wantDelta && urlObj.searchParams.get('tp') === '1'
         const wantResyncSignal = wantDelta && urlObj.searchParams.get('resync') === '1'
@@ -3072,8 +3177,7 @@ export function createHubServer({
         const sendEvent = stateData => {
           lastSsePushAt = Date.now()
           if (wantDelta) {
-            prevDigest = captureStateDigest(stateData)
-            rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+            prevDigest = getOrComputeStateDigest(stateData, { lite: useLite })
           }
           safeWrite(`event: state\ndata: ${JSON.stringify({ ok: true, ...stateData })}\n\n`)
         }
@@ -3082,11 +3186,12 @@ export function createHubServer({
             sendEvent(stateData)
             return
           }
+          const sharedNextDigest = getOrComputeStateDigest(stateData, { lite: useLite })
           const { hasChanges, delta, nextDigest } = buildStateDelta(prevDigest, stateData, {
             granularTasks: wantGranularTasks,
+            nextDigest: sharedNextDigest,
           })
           prevDigest = nextDigest
-          rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
           if (!hasChanges || !delta) return
           lastSsePushAt = Date.now()
           safeWrite(`event: state_delta\ndata: ${JSON.stringify({ ok: true, ...delta })}\n\n`)
@@ -3098,14 +3203,15 @@ export function createHubServer({
               const cachedClientDigest = lookupServedStateDigest(clientSeq, { lite: useLite })
               let sentCatchupDelta = false
               if (cachedClientDigest) {
+                const sharedNextDigest = getOrComputeStateDigest(curState, { lite: useLite })
                 const catchup = buildStateDelta(cachedClientDigest, curState, {
                   granularTasks: wantGranularTasks,
+                  nextDigest: sharedNextDigest,
                 })
                 if (catchup.hasChanges && catchup.delta) {
                   const catchupPayload = JSON.stringify({ ok: true, ...catchup.delta })
                   if (!wantResyncSignal || Buffer.byteLength(catchupPayload, 'utf8') <= 65_536) {
                     prevDigest = catchup.nextDigest
-                    rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
                     lastSsePushAt = Date.now()
                     safeWrite(`event: state_delta\ndata: ${catchupPayload}\n\n`)
                     sentCatchupDelta = true
@@ -3114,10 +3220,7 @@ export function createHubServer({
               }
               if (!sentCatchupDelta) {
                 if (wantResyncSignal) {
-                  // Re-anchor server digest at current stateSeq and send a ~90B resync signal so the
-                  // mobile client fetches gzipped `/api/state` instead of choking on a 1.6MB raw SSE frame.
-                  prevDigest = captureStateDigest(curState)
-                  rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+                  prevDigest = getOrComputeStateDigest(curState, { lite: useLite })
                   safeWrite(
                     `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0},"ts":${Date.now()}}\n\n`,
                   )
@@ -3126,8 +3229,7 @@ export function createHubServer({
                 }
               }
             } else {
-              prevDigest = captureStateDigest(curState)
-              rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+              prevDigest = getOrComputeStateDigest(curState, { lite: useLite })
               safeWrite(
                 `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(curState.stateSeq) || 0}}\n\n`,
               )
@@ -3169,10 +3271,6 @@ export function createHubServer({
           }
         })
         const keepAlive = setInterval(() => {
-          hub.checkHostLivenessTransitions()
-          // Flush any pending coalesced delta BEFORE emitting `ping` and always report the
-          // stream's own anchored `prevDigest.stateSeq`, so `ping` never races a pending 1KB
-          // delta and falsely triggers a 240KB `/api/state` download on mobile!
           if (pendingSseTimer) {
             clearTimeout(pendingSseTimer)
             pendingSseTimer = null
@@ -3189,6 +3287,7 @@ export function createHubServer({
         const cleanupClientSse = () => {
           if (closed) return
           closed = true
+          activeAdminSseCount = Math.max(0, activeAdminSseCount - 1)
           clearInterval(keepAlive)
           if (pendingSseTimer) {
             clearTimeout(pendingSseTimer)
@@ -3351,7 +3450,7 @@ export function createHubServer({
       const baseSecHeaders = buildSecurityResponseHeaders(req.headers)
       const isHeadReq = req.method === 'HEAD'
       if (result.json !== undefined) {
-        await sendJson(res, result.status, result.json, req.headers)
+        await sendJson(res, result.status, result.json, req.headers, result.headers)
       } else if (result.stream) {
         if (res.destroyed || res.writableEnded) {
           result.stream.destroy?.()
@@ -3533,7 +3632,7 @@ export function createHubServer({
             }
           }
           if (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) {
-            rawBuf = gunzipSync(rawBuf, { maxOutputLength: routeLimit })
+            rawBuf = await gunzipAsync(rawBuf, { maxOutputLength: routeLimit })
           }
           const parsed = JSON.parse(rawBuf.toString('utf8'))
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -4208,16 +4307,17 @@ function buildSecurityResponseHeaders(reqHeaders = {}) {
   }
 }
 
-async function sendJson(res, status, data, reqHeaders = {}) {
+async function sendJson(res, status, data, reqHeaders = {}, extraHeaders = null) {
   const payload = JSON.stringify(data)
-  const baseHeaders = buildSecurityResponseHeaders(reqHeaders)
+  const baseHeaders = { ...buildSecurityResponseHeaders(reqHeaders), ...(extraHeaders || {}) }
   const acceptEncoding = String(reqHeaders?.['accept-encoding'] ?? reqHeaders?.['Accept-Encoding'] ?? '')
+  // Use fast Brotli q2 (~70% less e2-micro CPU than q4) when client accepts br and payload > 2 KB
   if (payload.length > 2048 && /\bbr\b/i.test(acceptEncoding)) {
     try {
       const br = await brotliAsync(Buffer.from(payload, 'utf8'), {
         params: {
           [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
-          [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 2,
         },
       })
       res.writeHead(status, {
@@ -4225,6 +4325,7 @@ async function sendJson(res, status, data, reqHeaders = {}) {
         'content-type': 'application/json; charset=utf-8',
         'content-encoding': 'br',
         'content-length': String(br.length),
+        vary: 'Accept-Encoding',
         'cache-control': 'no-store',
       })
       res.end(br)
@@ -4235,12 +4336,13 @@ async function sendJson(res, status, data, reqHeaders = {}) {
   }
   if (payload.length > 1024 && /\bgzip\b/i.test(acceptEncoding)) {
     try {
-      const gz = await gzipAsync(Buffer.from(payload, 'utf8'))
+      const gz = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 3 })
       res.writeHead(status, {
         ...baseHeaders,
         'content-type': 'application/json; charset=utf-8',
         'content-encoding': 'gzip',
         'content-length': String(gz.length),
+        vary: 'Accept-Encoding',
         'cache-control': 'no-store',
       })
       res.end(gz)
@@ -4292,24 +4394,27 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
     })
     req.on('end', () => {
       if (chunks.length === 0) return resolve({})
-      try {
-        let rawBuf = Buffer.concat(chunks)
-        const encoding = String(req.headers?.['content-encoding'] ?? req.headers?.['Content-Encoding'] ?? '').toLowerCase()
-        if (encoding === 'gzip' || (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b)) {
-          rawBuf = gunzipSync(rawBuf, { maxOutputLength: maxBytes })
+      void (async () => {
+        try {
+          let rawBuf = Buffer.concat(chunks)
+          chunks.length = 0
+          const encoding = String(req.headers?.['content-encoding'] ?? req.headers?.['Content-Encoding'] ?? '').toLowerCase()
+          if (encoding === 'gzip' || (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b)) {
+            rawBuf = await gunzipAsync(rawBuf, { maxOutputLength: maxBytes })
+          }
+          const text = rawBuf.toString('utf8')
+          const parsed = JSON.parse(text)
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return reject(new Error('Invalid JSON body'))
+          }
+          resolve(parsed)
+        } catch (err) {
+          if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /output length/i.test(String(err?.message || ''))) {
+            return reject(new Error('Request body exceeds limit'))
+          }
+          reject(new Error('Invalid JSON body'))
         }
-        const text = rawBuf.toString('utf8')
-        const parsed = JSON.parse(text)
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return reject(new Error('Invalid JSON body'))
-        }
-        resolve(parsed)
-      } catch (err) {
-        if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /output length/i.test(String(err?.message || ''))) {
-          return reject(new Error('Request body exceeds limit'))
-        }
-        reject(new Error('Invalid JSON body'))
-      }
+      })()
     })
     req.on('error', reject)
   })
@@ -4369,14 +4474,14 @@ if (isMain) {
       // so the very first user open right after any upgrade/restart is already a 0ms RAM + CDN Edge HIT.
       ; (async () => {
         try {
-          const htmlEntry = await readStaticTextPrecompressed(INDEX_HTML_PATH)
+          const htmlEntry = await readStaticTextPrecompressed(INDEX_HTML_PATH, { needText: true })
           const assetPaths = []
           const re = /\/(assets\/index-[A-Za-z0-9_-]+\.(?:js|css))/g
           let m
           while ((m = re.exec(htmlEntry.text)) !== null) {
             const rel = m[1]
             assetPaths.push(`/${rel}`)
-            await readStaticTextPrecompressed(join(__dirname, 'public', rel)).catch(() => { })
+            await readStaticTextPrecompressed(join(__dirname, 'public', rel), { needText: false, immutable: true }).catch(() => { })
           }
           const rawPub = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '')
           if (rawPub.startsWith('https://')) {

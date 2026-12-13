@@ -588,10 +588,40 @@ export function stripRedundantInjectedArtifactBlocks(
   return filtered.join('\n\n').trim();
 }
 
+const ASSISTANT_MD_CACHE = new Map();
+const MAX_ASSISTANT_MD_CACHE = 160;
+
 export function formatAssistantText(
   rawText: string,
   artifacts: any = []
 ): string {
-  return renderMarkdown(stripRedundantInjectedArtifactBlocks(rawText, artifacts));
+  const text = String(rawText || '');
+  if (!text) return '';
+  // Bypass cache when inline markdown media `![` is present because local image/video URLs
+  // dynamically transition from pending placeholders to hydrated `__dshInlineImgCache` URLs.
+  const canCache = !text.includes('![');
+  let cacheKey = '';
+  if (canCache) {
+    const artifactsSig =
+      Array.isArray(artifacts) && artifacts.length > 0
+        ? artifacts.map(a => `${a?.path || ''}\0${a?.name || ''}`).join('\n')
+        : '';
+    cacheKey = `${artifactsSig}\u0001${text}`;
+    const hit = ASSISTANT_MD_CACHE.get(cacheKey);
+    if (hit !== undefined) {
+      ASSISTANT_MD_CACHE.delete(cacheKey);
+      ASSISTANT_MD_CACHE.set(cacheKey, hit);
+      return hit;
+    }
+  }
+  const html = renderMarkdown(stripRedundantInjectedArtifactBlocks(text, artifacts));
+  if (canCache) {
+    if (ASSISTANT_MD_CACHE.size >= MAX_ASSISTANT_MD_CACHE) {
+      const oldest = ASSISTANT_MD_CACHE.keys().next().value;
+      if (oldest !== undefined) ASSISTANT_MD_CACHE.delete(oldest);
+    }
+    ASSISTANT_MD_CACHE.set(cacheKey, html);
+  }
+  return html;
 }
 

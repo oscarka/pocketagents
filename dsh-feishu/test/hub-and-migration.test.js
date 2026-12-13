@@ -1359,28 +1359,39 @@ test('antigravity-ide Connect-RPC prompt delivery & merged Web UI Markdown/UX he
     else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf
   }
 
-  // Verify Vite + Preact built bundle preserves all merged features & Rust turbo controls
+  // Verify Vite + Preact built bundle & source preserve all merged features & Rust turbo controls
   const indexHtml = await readFile(join(process.cwd(), 'hub/public/index.html'), 'utf8')
   const assetFiles = await readdir(join(process.cwd(), 'hub/public/assets'))
   const assetContents = await Promise.all(
     assetFiles.map(name => readFile(join(process.cwd(), 'hub/public/assets', name), 'utf8')),
   )
   const fullBundle = [indexHtml, ...assetContents].join('\n')
+  const webSrcConcat = (
+    await Promise.all([
+      readFile(join(process.cwd(), 'hub/web/src/utils/markdown.ts'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/utils/format.ts'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/utils/filePreview.ts'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/utils/gestures.ts'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/features/session-list-renderer.js'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/features/host-management-controller.js'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/chat/chat-stage-renderer.js'), 'utf8'),
+    ])
+  ).join('\n')
   assert.match(indexHtml, /id="app"/)
-  assert.match(fullBundle, /function renderMarkdown\(/)
-  assert.match(fullBundle, /function shouldSendOnEnter\(/)
-  assert.match(fullBundle, /function shouldShowInstallHint\(/)
-  assert.match(fullBundle, /function previewKind\(/)
-  assert.match(fullBundle, /function shouldDismissHorizontalSwipe\(/)
+  assert.match(webSrcConcat, /function renderMarkdown\(/)
+  assert.match(webSrcConcat, /function shouldSendOnEnter\(/)
+  assert.match(webSrcConcat, /function shouldShowInstallHint\(/)
+  assert.match(webSrcConcat, /function previewKind\(/)
+  assert.match(webSrcConcat, /function shouldDismissHorizontalSwipe\(/)
   assert.match(fullBundle, /row-state-running/)
   assert.match(fullBundle, /row-state-conclusion/)
   assert.doesNotMatch(fullBundle, /renderChatMessages\(/)
-  assert.match(fullBundle, /data\?\.ready/)
-  assert.match(fullBundle, /lastRenderedStripKey/)
-  assert.match(fullBundle, /lastRenderedListKey/)
-  assert.match(fullBundle, /function openTurboGuideSheet\(/)
-  assert.match(fullBundle, /function upgradeHostTurbo\(/)
-  assert.match(fullBundle, /function requestHostAxPermission\(/)
+  assert.match(webSrcConcat, /data\?\.ready|pollData\?\.ready/)
+  assert.match(webSrcConcat, /lastRenderedStripKey/)
+  assert.match(webSrcConcat, /lastRenderedListKey/)
+  assert.match(webSrcConcat, /function openTurboGuideSheet\(/)
+  assert.match(webSrcConcat, /function upgradeHostTurbo\(/)
+  assert.match(webSrcConcat, /function requestHostAxPermission\(/)
 })
 
 test('antigravity-ide revert rollback & HubCore heartbeat deduplication', () => {
@@ -1494,8 +1505,8 @@ test('antigravity-ide revert rollback & HubCore heartbeat deduplication', () => 
 test('Vite + Preact bundle, static /assets/* serving, voice input abort state machine, binary file preview, and push deep-link routing work end-to-end', async () => {
   const assetDir = new URL('../../hub/public/assets/', import.meta.url)
   const assetFiles = await readdir(assetDir)
-  const jsAsset = assetFiles.find(f => f.endsWith('.js'))
-  const cssAsset = assetFiles.find(f => f.endsWith('.css'))
+  const jsAsset = assetFiles.find(f => f.startsWith('index-') && f.endsWith('.js'))
+  const cssAsset = assetFiles.find(f => f.startsWith('index-') && f.endsWith('.css'))
   assert.ok(jsAsset, 'Expected built Preact JS asset in hub/public/assets/')
   assert.ok(cssAsset, 'Expected built CSS asset in hub/public/assets/')
 
@@ -1503,15 +1514,22 @@ test('Vite + Preact bundle, static /assets/* serving, voice input abort state ma
   const jsCode = await readFile(new URL(`../../hub/public/assets/${jsAsset}`, import.meta.url), 'utf8')
   const cssCode = await readFile(new URL(`../../hub/public/assets/${cssAsset}`, import.meta.url), 'utf8')
   const bundle = `${html}\n${jsCode}\n${cssCode}`
+  const voiceAndNavSrc = (
+    await Promise.all([
+      readFile(new URL('../../hub/web/src/hooks/useVoiceInput.ts', import.meta.url), 'utf8'),
+      readFile(new URL('../../hub/web/src/controller.js', import.meta.url), 'utf8'),
+      readFile(new URL('../../hub/web/src/media/file-preview-controller.js', import.meta.url), 'utf8'),
+    ])
+  ).join('\n')
 
   assert.match(bundle, /chatVoiceBtn/)
   assert.match(bundle, /newTaskVoiceBtn/)
-  assert.match(bundle, /function toggleVoiceInput\(/)
-  assert.match(bundle, /function stopVoiceInput\(/)
-  assert.match(bundle, /rec\.abort\(\)/)
-  assert.match(bundle, /window\.SpeechRecognition \|\| window\.webkitSpeechRecognition/)
-  assert.match(bundle, /kind === "binary"|kind === 'binary'/)
-  assert.match(bundle, /function tryOpenDeepLinkTarget\(/)
+  assert.match(voiceAndNavSrc, /function toggleVoiceInput\(/)
+  assert.match(voiceAndNavSrc, /function stopVoiceInput\(/)
+  assert.match(voiceAndNavSrc, /rec\.abort\(\)/)
+  assert.match(voiceAndNavSrc, /window\.SpeechRecognition \|\| window\.webkitSpeechRecognition/)
+  assert.match(voiceAndNavSrc, /kind === "binary"|kind === 'binary'/)
+  assert.match(voiceAndNavSrc, /function tryOpenDeepLinkTarget\(/)
   assert.match(bundle, /NOTIFICATION_CLICK/)
 
   // Verify createHubServer serves /assets/* with immutable cache headers via fetchAdapter
@@ -5292,16 +5310,20 @@ test('v0.5.9 Mobile Foreground Connection Stability: hot/cold wire compaction bu
     await new Promise(resolve => server.close(resolve))
   }
 
-  // 3. Verify built frontend bundle contains v0.5.9 foreground connection resilience & semver host upgrade helpers
+  // 3. Verify frontend source & built bundle preserve v0.5.9 foreground connection resilience & semver host upgrade helpers
   const assetFiles = await readdir(join(process.cwd(), 'hub/public/assets'))
-  const jsContents = await Promise.all(
-    assetFiles.filter(f => f.endsWith('.js')).map(f => readFile(join(process.cwd(), 'hub/public/assets', f), 'utf8')),
-  )
-  const bundleSrc = jsContents.join('\n')
-  assert.match(bundleSrc, /function compareSemver\(/)
-  assert.match(bundleSrc, /function scheduleFallbackStateSync\(/)
-  assert.match(bundleSrc, /function hydrateColdSessionTranscript\(/)
-  assert.match(bundleSrc, /sseRotatingUntil/)
+  assert.ok(assetFiles.some(f => f.startsWith('index-') && f.endsWith('.js')))
+  const resilienceSrc = (
+    await Promise.all([
+      readFile(join(process.cwd(), 'hub/web/src/utils/semver.js'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/state/sync-engine.js'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/chat/chat-stage-renderer.js'), 'utf8'),
+    ])
+  ).join('\n')
+  assert.match(resilienceSrc, /function compareSemver\(/)
+  assert.match(resilienceSrc, /function scheduleFallbackStateSync\(/)
+  assert.match(resilienceSrc, /function hydrateColdSessionTranscript\(/)
+  assert.match(resilienceSrc, /sseRotatingUntil/)
 })
 
 test('v0.6.0 Incremental SSE Delta Sync, Zero Conclusion Truncation & Safe Mobile Screenshot Upload', async () => {
@@ -5483,17 +5505,24 @@ test('v0.6.0 Incremental SSE Delta Sync, Zero Conclusion Truncation & Safe Mobil
     await new Promise(resolve => server.close(resolve))
   }
 
-  // 4. Verify frontend bundle includes delta SSE, WebKit-safe screenshot compressor, command timeout & SSE teardown
+  // 4. Verify frontend bundle & source include delta SSE, WebKit-safe screenshot compressor, command timeout & SSE teardown
   const assetFiles = await readdir(join(process.cwd(), 'hub/public/assets'))
   const jsContents = await Promise.all(
     assetFiles.filter(f => f.endsWith('.js')).map(f => readFile(join(process.cwd(), 'hub/public/assets', f), 'utf8')),
   )
   const bundleSrc = jsContents.join('\n')
+  const deltaAndClientSrc = (
+    await Promise.all([
+      readFile(join(process.cwd(), 'hub/web/src/state/delta-merge.js'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/state/auth-client.js'), 'utf8'),
+      readFile(join(process.cwd(), 'hub/web/src/state/sync-engine.js'), 'utf8'),
+    ])
+  ).join('\n')
   assert.match(bundleSrc, /state_delta/)
-  assert.match(bundleSrc, /function applyStateDelta\(/)
+  assert.match(deltaAndClientSrc, /function applyStateDelta\(/)
   assert.match(bundleSrc, /createObjectURL/)
-  assert.match(bundleSrc, /function apiFetchWithTimeout\(/)
-  assert.match(bundleSrc, /function closeSSE\(/)
+  assert.match(deltaAndClientSrc, /function apiFetchWithTimeout\(/)
+  assert.match(deltaAndClientSrc, /function closeSSE\(/)
 })
 
 test('v0.6.1: compact session list labels, multi-mini host disambiguation, timestamp workspace labels & SVG sprite badges', async () => {

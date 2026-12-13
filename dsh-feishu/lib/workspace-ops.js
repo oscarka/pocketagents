@@ -1520,28 +1520,48 @@ export async function loadDiskSessionsFromDshHome(
     return []
   }
 
-  const results = []
-  for (const projEntry of projDirs) {
-    if (!projEntry.isDirectory()) continue
-    const projPath = join(sessionsRoot, projEntry.name)
-    let sessDirs = []
-    try {
-      sessDirs = await readdir(projPath, { withFileTypes: true })
-    } catch {
-      continue
-    }
+  // Stat all non-archived sessions first, sort by recency (preserving pinned), and cap BEFORE zstd decompression
+  // so >40 historical sessions never thrash `dshSessionParseCache` to 0% hit rate.
+  const rawCandidates = []
+  await Promise.all(
+    projDirs
+      .filter(p => p.isDirectory())
+      .map(async projEntry => {
+        const projPath = join(sessionsRoot, projEntry.name)
+        let sessDirs = []
+        try {
+          sessDirs = await readdir(projPath, { withFileTypes: true })
+        } catch {
+          return
+        }
+        await Promise.all(
+          sessDirs
+            .filter(s => s.isDirectory() && !archivedSet.has(s.name))
+            .map(async sessEntry => {
+              const zstdPath = join(projPath, sessEntry.name, 'session.v4.jsonl.zstd')
+              try {
+                const fileStat = await stat(zstdPath)
+                if (fileStat.isFile() && fileStat.size >= 100) {
+                  rawCandidates.push({
+                    projPath,
+                    sessEntry,
+                    zstdPath,
+                    fileStat,
+                    isPinned: Boolean(wsStorage.pinnedSet?.has(sessEntry.name)),
+                  })
+                }
+              } catch {}
+            }),
+        )
+      }),
+  )
 
-    for (const sessEntry of sessDirs) {
-      if (!sessEntry.isDirectory()) continue
-      if (archivedSet.has(sessEntry.name)) continue
-      const zstdPath = join(projPath, sessEntry.name, 'session.v4.jsonl.zstd')
-      let fileStat
-      try {
-        fileStat = await stat(zstdPath)
-      } catch {
-        continue
-      }
-      if (!fileStat.isFile() || fileStat.size < 100) continue
+  rawCandidates.sort((a, b) => (Number(b.isPinned) - Number(a.isPinned)) || (b.fileStat.mtimeMs - a.fileStat.mtimeMs))
+  const candidateBudget = Math.max(maxSessions + 12, 36)
+  const selectedCandidates = rawCandidates.slice(0, candidateBudget)
+
+  const results = []
+  for (const { projPath, sessEntry, zstdPath, fileStat } of selectedCandidates) {
 
       const customTitleForDir = readCustomTitleEntry(customTitles[sessEntry.name])
       const cachedKey = `${Math.round(fileStat.mtimeMs)}:${fileStat.size}:${customTitleForDir?.title || ''}:${customTitleForDir?.updatedAt || 0}`
@@ -1905,7 +1925,7 @@ export async function loadDiskSessionsFromDshHome(
           tailTranscript: transcript.slice(-cachedTailCap),
           session: sessionObj,
         })
-        while (dshSessionParseCache.size > 40) {
+        while (dshSessionParseCache.size > 64) {
           const oldestKey = dshSessionParseCache.keys().next().value
           if (!oldestKey) break
           dshSessionParseCache.delete(oldestKey)
@@ -1914,15 +1934,18 @@ export async function loadDiskSessionsFromDshHome(
       } catch {
         // ignore unreadable session file
       }
-    }
   }
 
   results.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
   if (syncWorkspaceStorage && results.length > 0) {
-    try {
-      await syncDshWorkspaceStorage(dshHome, results, wsStorage)
-    } catch {
-      // ignore storage sync errors
+    const syncSig = `${resolve(dshHome)}:${results.map(r => `${r.id}:${r.cwd || ''}:${r.title || ''}`).join('|')}`
+    if (lastSyncedDshStorageSig !== syncSig) {
+      try {
+        await syncDshWorkspaceStorage(dshHome, results, wsStorage)
+        lastSyncedDshStorageSig = syncSig
+      } catch {
+        // ignore storage sync errors
+      }
     }
   }
   return capSessionsPreservingImportant(results, maxSessions, {
@@ -1930,8 +1953,11 @@ export async function loadDiskSessionsFromDshHome(
   })
 }
 
+let lastSyncedDshStorageSig = ''
+
 export function invalidateDshSessionParseCache() {
   dshSessionParseCache.clear()
+  lastSyncedDshStorageSig = ''
 }
 
 /**
@@ -2055,6 +2081,8 @@ let cachedHwPortMapAt = 0
  * Collect real-time host power/battery & network interface/latency telemetry.
  * Cached for 15s (with instant RTT updates) so 1.5s heartbeats incur zero overhead.
  */
+let telemetryRefreshPromise = null
+
 export async function collectHostSystemTelemetry({
   lastRttMs = null,
   execImpl = execFileAsync,
@@ -2063,9 +2091,10 @@ export async function collectHostSystemTelemetry({
 } = {}) {
   const now = Date.now()
   const rttMs = Number(lastRttMs) > 0 ? Math.round(Number(lastRttMs)) : null
+  const isDefaultExec = execImpl === execFileAsync
 
-  if (!force && cachedSystemTelemetry && now - cachedSystemTelemetryAt < 15_000) {
-    const net = cachedSystemTelemetry.network || {}
+  const decorateCached = base => {
+    const net = base.network || {}
     const effectiveRtt = rttMs ?? net.rttMs ?? null
     const quality = !effectiveRtt
       ? 'good'
@@ -2076,7 +2105,7 @@ export async function collectHostSystemTelemetry({
           : 'slow'
     const qualityLabel = quality === 'excellent' ? '极佳' : quality === 'good' ? '良好' : '较慢'
     return {
-      ...cachedSystemTelemetry,
+      ...base,
       network: {
         ...net,
         rttMs: effectiveRtt,
@@ -2086,6 +2115,27 @@ export async function collectHostSystemTelemetry({
         shortLabel: `${net.kindLabel || '在线'}${effectiveRtt ? ` ${effectiveRtt}ms` : ''}`,
       },
       updatedAt: now,
+    }
+  }
+
+  if (!force && cachedSystemTelemetry) {
+    const age = now - cachedSystemTelemetryAt
+    if (age < 30_000) {
+      return decorateCached(cachedSystemTelemetry)
+    }
+    // Stale-while-revalidate on real host daemon so OS subprocesses never block tick() latency
+    if (isDefaultExec && !telemetryRefreshPromise) {
+      telemetryRefreshPromise = collectHostSystemTelemetry({
+        lastRttMs: rttMs,
+        execImpl,
+        force: true,
+        platform,
+      })
+        .catch(() => cachedSystemTelemetry)
+        .finally(() => {
+          telemetryRefreshPromise = null
+        })
+      return decorateCached(cachedSystemTelemetry)
     }
   }
 
@@ -2101,33 +2151,70 @@ export async function collectHostSystemTelemetry({
     label: '电源直供',
     shortLabel: '电源直供',
   }
+  let primaryIface = ''
+  let localIp = ''
+  let hasVpn = false
 
+  const needsHwPortRefresh = platform === 'darwin' && (!cachedHwPortMap || now - cachedHwPortMapAt > 300_000)
   if (platform === 'darwin') {
-    try {
-      const res = await execImpl('/usr/bin/pmset', ['-g', 'batt'], { timeout: 1500 })
-      const stdout = typeof res === 'string' ? res : res?.stdout || ''
-      const basePower = parsePmsetBatteryOutput(stdout)
-      let smartBatteryMinutes = null
-      const needsHwEstimate =
-        basePower.hasBattery
-        && !(basePower.acPower && (basePower.state === 'charged' || Number(basePower.percent) >= 99))
-      if (needsHwEstimate) {
-        try {
-          const ioRes = await execImpl('/usr/sbin/ioreg', ['-rw0', '-f', '-c', 'AppleSmartBattery'], {
-            timeout: 1200,
-            maxBuffer: 2 * 1024 * 1024,
-          })
-          const ioOut = typeof ioRes === 'string' ? ioRes : ioRes?.stdout || ''
-          smartBatteryMinutes = parseIoregSmartBatteryMinutes(ioOut, { acPower: basePower.acPower })
-        } catch {
-          // ignore ioreg errors and fall back to sanitized pmset estimate
+    const [pmsetSettled, hwPortSettled, scutilSettled] = await Promise.allSettled([
+      execImpl('/usr/bin/pmset', ['-g', 'batt'], { timeout: 1500 }),
+      needsHwPortRefresh
+        ? execImpl('/usr/sbin/networksetup', ['-listallhardwareports'], { timeout: 1500 })
+        : Promise.resolve(null),
+      execImpl('/usr/sbin/scutil', ['--nwi'], { timeout: 1200 }),
+    ])
+    if (pmsetSettled.status === 'fulfilled') {
+      try {
+        const res = pmsetSettled.value
+        const stdout = typeof res === 'string' ? res : res?.stdout || ''
+        const basePower = parsePmsetBatteryOutput(stdout)
+        let smartBatteryMinutes = null
+        const needsHwEstimate =
+          basePower.hasBattery
+          && !(basePower.acPower && (basePower.state === 'charged' || Number(basePower.percent) >= 99))
+        if (needsHwEstimate) {
+          try {
+            const ioRes = await execImpl('/usr/sbin/ioreg', ['-rw0', '-f', '-c', 'AppleSmartBattery'], {
+              timeout: 1200,
+              maxBuffer: 2 * 1024 * 1024,
+            })
+            const ioOut = typeof ioRes === 'string' ? ioRes : ioRes?.stdout || ''
+            smartBatteryMinutes = parseIoregSmartBatteryMinutes(ioOut, { acPower: basePower.acPower })
+          } catch {
+            // ignore ioreg errors and fall back to sanitized pmset estimate
+          }
+        }
+        power = smartBatteryMinutes != null
+          ? parsePmsetBatteryOutput(stdout, { smartBatteryMinutes })
+          : basePower
+      } catch {
+        // keep default AC power
+      }
+    }
+    if (needsHwPortRefresh) {
+      const map = new Map()
+      if (hwPortSettled.status === 'fulfilled' && hwPortSettled.value) {
+        const out = typeof hwPortSettled.value === 'string' ? hwPortSettled.value : hwPortSettled.value?.stdout || ''
+        const blocks = out.split(/\n\s*\n/)
+        for (const blk of blocks) {
+          const portMatch = /Hardware Port:\s*([^\n]+)/i.exec(blk)
+          const devMatch = /Device:\s*([^\s\n]+)/i.exec(blk)
+          if (portMatch && devMatch) {
+            map.set(devMatch[1].trim(), portMatch[1].trim())
+          }
         }
       }
-      power = smartBatteryMinutes != null
-        ? parsePmsetBatteryOutput(stdout, { smartBatteryMinutes })
-        : basePower
-    } catch {
-      // keep default AC power
+      cachedHwPortMap = map
+      cachedHwPortMapAt = now
+    }
+    if (scutilSettled.status === 'fulfilled' && scutilSettled.value) {
+      const out = typeof scutilSettled.value === 'string' ? scutilSettled.value : scutilSettled.value?.stdout || ''
+      const m = /^\s*([a-z0-9]+)\s*:\s*flags[^\n]*\n\s*address\s*:\s*([0-9.]+)/im.exec(out)
+      if (m) {
+        primaryIface = m[1].trim()
+        localIp = m[2].trim()
+      }
     }
   } else if (platform === 'linux') {
     try {
@@ -2157,41 +2244,6 @@ export async function collectHostSystemTelemetry({
           label: `${percent}% · ${acPower ? '电源供电' : '电池放电'}`,
           shortLabel: `${percent}%${acPower ? '⚡' : ''}`,
         }
-      }
-    } catch { }
-  }
-
-  // Hardware port mapping on macOS (e.g., en0 -> Wi-Fi, en5 -> LAN)
-  if (platform === 'darwin' && (!cachedHwPortMap || now - cachedHwPortMapAt > 300_000)) {
-    const map = new Map()
-    try {
-      const res = await execImpl('/usr/sbin/networksetup', ['-listallhardwareports'], { timeout: 1500 })
-      const out = typeof res === 'string' ? res : res?.stdout || ''
-      const blocks = out.split(/\n\s*\n/)
-      for (const blk of blocks) {
-        const portMatch = /Hardware Port:\s*([^\n]+)/i.exec(blk)
-        const devMatch = /Device:\s*([^\s\n]+)/i.exec(blk)
-        if (portMatch && devMatch) {
-          map.set(devMatch[1].trim(), portMatch[1].trim())
-        }
-      }
-    } catch { }
-    cachedHwPortMap = map
-    cachedHwPortMapAt = now
-  }
-
-  let primaryIface = ''
-  let localIp = ''
-  let hasVpn = false
-
-  if (platform === 'darwin') {
-    try {
-      const res = await execImpl('/usr/sbin/scutil', ['--nwi'], { timeout: 1200 })
-      const out = typeof res === 'string' ? res : res?.stdout || ''
-      const m = /^\s*([a-z0-9]+)\s*:\s*flags[^\n]*\n\s*address\s*:\s*([0-9.]+)/im.exec(out)
-      if (m) {
-        primaryIface = m[1].trim()
-        localIp = m[2].trim()
       }
     } catch { }
   }

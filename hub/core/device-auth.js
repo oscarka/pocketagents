@@ -3,6 +3,8 @@ import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto
 export const deviceAuthMethods = {
   setTokenSecret(secret = '', { rotateSeed = false } = {}) {
     this.tokenSecret = String(secret ?? '').trim()
+    this._cachedMediaTicketKey = null
+    this._cachedHostTokenKey = null
     if (rotateSeed) {
       this.mediaSeed = randomBytes(32).toString('hex')
       void this.persist()
@@ -11,14 +13,20 @@ export const deviceAuthMethods = {
 
   getPrimaryMediaTicketKey() {
     const signingExtra = String(process.env.HUB_SIGNING_SECRET || '').trim()
-    // Bind persisted mediaSeed whenever stateful, Zero-Trust Device Approval is enabled, or HUB_SIGNING_SECRET is configured
-    // so a leaked HUB_TOKEN alone can NEVER forge mediaTickets offline.
     const bindSeed = Boolean(this.deviceApprovalEnabled || this.stateFile || signingExtra)
+    const sig = `${this.tokenSecret || ''}|${bindSeed ? 1 : 0}|${this.mediaSeed || ''}|${signingExtra}`
+    if (this._cachedMediaTicketKey && this._cachedMediaTicketKey.sig === sig) {
+      return this._cachedMediaTicketKey.key
+    }
+    let key
     if (this.tokenSecret) {
       const ctx = bindSeed ? `dsh-media-ticket-v2:${this.mediaSeed}:${signingExtra}` : 'dsh-media-ticket-v1'
-      return createHmac('sha256', this.tokenSecret).update(ctx).digest()
+      key = createHmac('sha256', this.tokenSecret).update(ctx).digest()
+    } else {
+      key = Buffer.from(this.mediaSeed, 'hex')
     }
-    return Buffer.from(this.mediaSeed, 'hex')
+    this._cachedMediaTicketKey = { sig, key }
+    return key
   },
 
   recordSecurityEvent({
@@ -195,7 +203,11 @@ export const deviceAuthMethods = {
       if (!dev?.token) continue
       const b = Buffer.from(String(dev.token))
       if (a.length === b.length && timingSafeEqual(a, b)) {
-        dev.lastSeen = this.now()
+        // Quantize trusted device lastSeen updates to 60s buckets to avoid churning accessControl on every SSE delta
+        const now = this.now()
+        if (!dev.lastSeen || now - Number(dev.lastSeen) >= 60_000) {
+          dev.lastSeen = now
+        }
         return dev
       }
     }
@@ -480,11 +492,17 @@ export const deviceAuthMethods = {
   getHostTokenSigningKey() {
     const signingExtra = String(process.env.HUB_SIGNING_SECRET || '').trim()
     const bindSeed = Boolean(this.deviceApprovalEnabled || signingExtra)
-    if (this.tokenSecret) {
-      const ctx = bindSeed ? `dsh-host-token-v2:${this.mediaSeed}:${signingExtra}` : 'dsh-host-token-v1'
-      return createHmac('sha256', this.tokenSecret).update(ctx).digest()
+    const sig = `${this.tokenSecret || ''}|${bindSeed ? 1 : 0}|${this.mediaSeed || ''}|${signingExtra}`
+    if (this._cachedHostTokenKey && this._cachedHostTokenKey.sig === sig) {
+      return this._cachedHostTokenKey.key
     }
-    return createHmac('sha256', Buffer.from(this.mediaSeed, 'hex')).update('dsh-host-token-v1').digest()
+    const key = this.tokenSecret
+      ? createHmac('sha256', this.tokenSecret)
+        .update(bindSeed ? `dsh-host-token-v2:${this.mediaSeed}:${signingExtra}` : 'dsh-host-token-v1')
+        .digest()
+      : createHmac('sha256', Buffer.from(this.mediaSeed, 'hex')).update('dsh-host-token-v1').digest()
+    this._cachedHostTokenKey = { sig, key }
+    return key
   },
 
   issueSignedHostToken(hostId) {

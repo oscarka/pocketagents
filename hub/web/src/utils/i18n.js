@@ -2314,14 +2314,169 @@ export function setLangPreference(nextLang) {
   return norm;
 }
 
+const CJK_OR_FULLWIDTH_RE = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/;
+const EN_TRANSLATE_CACHE = new Map();
+const MAX_EN_TRANSLATE_CACHE = 800;
+
+const COMPOUND_ZH_TO_EN_PAIRS = [
+  ['🎉 电脑已接入！第 ⑥ 步：点右侧生成二维码，用手机相机扫一扫即可免输密码直接遥控',
+    '🎉 Computer connected! Next step: tap "Phone QR Login" on the right and scan with your phone camera'],
+  ['电脑已接入！第 ⑥ 步', 'Computer connected! Next step'],
+  ['：点右侧生成二维码，用', ': tap the button on the right and scan with your '],
+  ['手机相机扫一扫', 'phone camera'],
+  ['即可免输密码直接遥控', ' for instant passwordless control'],
+  ['① 终端执行命令', '① Run 1-Line Command'],
+  ['复制下方一行命令', 'Paste in computer terminal'],
+  ['② 自动连上刷新', '② Auto-Connects Live'],
+  ['无需重启或手填', 'Zero manual config'],
+  ['③ 手机扫码遥控', '③ Scan QR on Phone'],
+  ['免输密码直接进', 'Instant passwordless login'],
+  ['用手机相机直接', 'Point your phone camera at the '],
+  ['扫下方二维码', 'QR code below'],
+  ['即可免输密码登录（也可在手机端输入 6 位码）：', ' for instant login (or enter the 6-digit code):'],
+  ['📡 局域网自动修正', '📡 LAN IP Auto-Detected'],
+  ['：你当前在电脑上用 ', ': You opened this page via '],
+  [' 打开（手机扫 localhost 会连不上），已自动将二维码切换为本机局域网地址 ',
+    ' (which phones cannot reach). Switched QR code to your LAN IP '],
+  ['。请确保手机与电脑连同一 Wi-Fi，或在下方改为公网/隧道地址：',
+    '. Keep phone & computer on the same Wi-Fi, or enter a public URL below:'],
+  ['⚠️ 注意', '⚠️ Note'],
+  [' 打开，手机无法直接访问 localhost！请在下方把地址改为电脑的局域网 IP（如 ',
+    ' — phones cannot reach localhost! Change the URL below to your computer LAN IP (e.g. '],
+  ['）或公网域名后再扫码：', ') or public domain before scanning:'],
+  ['全部 ', 'All '],
+  ['🟢 运行中 ', '🟢 Running '],
+  ['🔵 已出结论 ', '🔵 Completed '],
+  ['🧑 我: ', '🧑 Me: '],
+  ['⚡ 极速', '⚡ Turbo'],
+  ['🐢 轮询', '🐢 Polling'],
+  ['(旧版)', '(outdated)'],
+  ['✅ 远控+审批', '✅ Control + Approve'],
+  ['🔵 看会话/发指令', '🔵 View & Prompt'],
+  ['👀 观察模式', '👀 Observe-only'],
+  ['👀 仅观测', '👀 Observe-only'],
+  ['豆包电脑版', 'Doubao Desktop'],
+  ['豆包对话', 'Doubao Chat'],
+  ['豆包工作', 'Doubao Agent'],
+  ['⚪ 未安装', '⚪ Not installed'],
+  ['🔓 解锁成功', '🔓 Unlocked'],
+  ['🔓 扫码登录成功', '🔓 QR login successful'],
+  ['🔓 配对解锁成功', '🔓 Paired & unlocked'],
+  ['🔒 已锁定当前浏览器', '🔒 Browser locked'],
+  ['📋 已复制到剪贴板', '📋 Copied to clipboard'],
+  ['📋 手机免密登录链接已复制', '📋 Direct phone login link copied'],
+  ['📋 一行接入命令已复制！到电脑终端粘贴回车即可', '📋 1-line command copied! Paste and run in your terminal'],
+  ['📋 本地仓库接入命令已复制', '📋 Local repo command copied'],
+  ['AI 交付文档 / Walkthrough', 'AI Artifacts / Walkthrough'],
+  ['📝 本会话改动文件', '📝 Changed Files'],
+  ['· 改动文件', '· Changed Files'],
+  ['主控 · ', 'Primary · '],
+  [' · 主控', ' · Primary'],
+  [' · 缺 agy CLI', ' · Missing agy CLI'],
+  ['缺 agy CLI · ', 'Missing agy CLI · '],
+  [' · 待登 CLI', ' · CLI Sign-In'],
+  ['待登 CLI · ', 'CLI Sign-In · '],
+  [' · 装 CLI 中', ' · Installing CLI'],
+  ['装 CLI 中 · ', 'Installing CLI · '],
+  [' · 已吊销', ' · Revoked'],
+  ['已吊销 · ', 'Revoked · '],
+  ['可升级 · ', 'Update · '],
+  [' · 可升级', ' · Update'],
+  ['升级中 · ', 'Updating · '],
+  [' · 升级中', ' · Updating'],
+  ['已离线 · ', 'Offline · '],
+  [' · 极速同步', ' · Turbo Sync'],
+  [' · 轮询模式', ' · Polling'],
+  [' · 远控+审批', ' · Control + Approve'],
+  [' · 看会话/发指令', ' · View & Prompt'],
+  [' · 观察模式', ' · Observe-only'],
+  [' · 仅观测', ' · Observe-only'],
+  [' · 未安装', ' · Not Installed'],
+  ['指纹 ', 'Fingerprint '],
+  [' · 独立凭证 (', ' · Dedicated Token ('],
+  [' · 管理员凭证', ' · Admin Token'],
+  [' · 最近活跃 ', ' · Active '],
+  ['充电中', 'Charging'],
+  ['电池供电', 'On Battery'],
+  ['火山豆包语音', 'Doubao Voice'],
+  ['火山豆包', 'Doubao'],
+  ['火山方舟 Ark', 'Volcengine Ark'],
+  ['火山方舟', 'Volcengine Ark'],
+  ['火山引擎', 'Volcengine'],
+  ['阿里云百炼', 'Alibaba DashScope'],
+  ['硅基流动', 'SiliconFlow'],
+  ['DeepSeek 官方', 'DeepSeek'],
+  ['OpenAI 官方', 'OpenAI'],
+  ['豆包流式识别 2.0', 'Doubao Stream ASR 2.0'],
+  ['豆包流式识别', 'Doubao Live STT'],
+  ['流式识别', 'Live STT'],
+  ['录音识别', 'Batch STT'],
+  ['豆包录音识别 2.0', 'Doubao Batch ASR 2.0'],
+  ['豆包极速录音', 'Doubao Turbo ASR'],
+  ['豆包团子 3.0', 'Doubao Tuanzi 3.0'],
+  ['豆包合成 3.0 (团子)', 'Doubao TTS 3.0 (Tuanzi)'],
+  ['豆包合成 3.0', 'Doubao TTS 3.0'],
+  ['豆包合成 2.0 (vv)', 'Doubao TTS 2.0 (vv)'],
+  ['豆包合成 2.0', 'Doubao TTS 2.0'],
+  ['豆包 Seeduplex (预留)', 'Doubao Seeduplex (Preview)'],
+  ['豆包流式 2.0', 'Doubao Stream 2.0'],
+  ['千问实时听写', 'Qwen Live STT'],
+  ['千问 Omni 实时', 'Qwen Omni Live'],
+  ['千问 Flash', 'Qwen Flash'],
+  ['Nova-3 多语种流式', 'Nova-3 Multilingual Stream'],
+  ['Nova-2 流式', 'Nova-2 Stream'],
+  ['OpenAI 实时听写', 'OpenAI Live STT'],
+  ['OpenAI 语音合成', 'OpenAI TTS'],
+  ['Gemini 语音合成', 'Gemini TTS'],
+  ['方舟 DeepSeek V3', 'Ark DeepSeek V3'],
+  ['方舟 DeepSeek R1', 'Ark DeepSeek R1'],
+  ['（若该火山密钥仅开了听写未开播报，可先把上方「播报」切为「手机自带免费」）', ' (If this Volcengine key only has STT enabled, switch Speak above to Free Device TTS)'],
+  ['豆包', 'Doubao'],
+  ['大脑 ', 'Brain '],
+  [' · 静音', ' · Silence'],
+  ['未保存密钥', 'No Key'],
+  ['未填写密钥', 'No Key'],
+  ['已保存密钥', 'Key Saved'],
+  ['全部 (', 'All ('],
+  [' 个模型 · ', ' models · '],
+  ['编辑 · ', 'Edit · '],
+  ['显示名：', 'Name: '],
+  [' · 实时流式 WS', ' · Live Stream WS'],
+  [' · 录音文件上传', ' · Batch Upload'],
+  [' (流式)', ' (Stream)'],
+  [' (录音)', ' (Batch)'],
+  [' · 音色：', ' · Voice: '],
+  ['已加密保存 (', 'Encrypted ('],
+  [') · 留空保持原密钥', ') · leave blank to keep'],
+];
+
+function cacheTranslatedEn(key, value) {
+  if (key.length > 512) return value;
+  if (EN_TRANSLATE_CACHE.size >= MAX_EN_TRANSLATE_CACHE) {
+    const oldestKey = EN_TRANSLATE_CACHE.keys().next().value;
+    if (oldestKey !== undefined) EN_TRANSLATE_CACHE.delete(oldestKey);
+  }
+  EN_TRANSLATE_CACHE.set(key, value);
+  return value;
+}
+
 export function translateZhStringToEn(raw) {
   if (!raw || typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
   if (!trimmed) return raw;
+  const cached = EN_TRANSLATE_CACHE.get(raw);
+  if (cached !== undefined) {
+    EN_TRANSLATE_CACHE.delete(raw);
+    EN_TRANSLATE_CACHE.set(raw, cached);
+    return cached;
+  }
   if (EXACT_ZH_TO_EN[trimmed]) {
     const lead = raw.match(/^\s*/)?.[0] || '';
     const tail = raw.match(/\s*$/)?.[0] || '';
-    return lead + EXACT_ZH_TO_EN[trimmed] + tail;
+    return cacheTranslatedEn(raw, lead + EXACT_ZH_TO_EN[trimmed] + tail);
+  }
+  if (!CJK_OR_FULLWIDTH_RE.test(trimmed)) {
+    return raw;
   }
   for (const [pattern, replacement] of REGEX_ZH_TO_EN) {
     if (pattern.test(trimmed)) {
@@ -2330,148 +2485,17 @@ export function translateZhStringToEn(raw) {
       const out = typeof replacement === 'function'
         ? trimmed.replace(pattern, replacement)
         : trimmed.replace(pattern, replacement);
-      return lead + out + tail;
+      return cacheTranslatedEn(raw, lead + out + tail);
     }
   }
   // Substring replacements for compound strings
   let out = raw;
-  const compoundPairs = [
-    ['🎉 电脑已接入！第 ⑥ 步：点右侧生成二维码，用手机相机扫一扫即可免输密码直接遥控',
-      '🎉 Computer connected! Next step: tap "Phone QR Login" on the right and scan with your phone camera'],
-    ['电脑已接入！第 ⑥ 步', 'Computer connected! Next step'],
-    ['：点右侧生成二维码，用', ': tap the button on the right and scan with your '],
-    ['手机相机扫一扫', 'phone camera'],
-    ['即可免输密码直接遥控', ' for instant passwordless control'],
-    ['① 终端执行命令', '① Run 1-Line Command'],
-    ['复制下方一行命令', 'Paste in computer terminal'],
-    ['② 自动连上刷新', '② Auto-Connects Live'],
-    ['无需重启或手填', 'Zero manual config'],
-    ['③ 手机扫码遥控', '③ Scan QR on Phone'],
-    ['免输密码直接进', 'Instant passwordless login'],
-    ['用手机相机直接', 'Point your phone camera at the '],
-    ['扫下方二维码', 'QR code below'],
-    ['即可免输密码登录（也可在手机端输入 6 位码）：', ' for instant login (or enter the 6-digit code):'],
-    ['📡 局域网自动修正', '📡 LAN IP Auto-Detected'],
-    ['：你当前在电脑上用 ', ': You opened this page via '],
-    [' 打开（手机扫 localhost 会连不上），已自动将二维码切换为本机局域网地址 ',
-      ' (which phones cannot reach). Switched QR code to your LAN IP '],
-    ['。请确保手机与电脑连同一 Wi-Fi，或在下方改为公网/隧道地址：',
-      '. Keep phone & computer on the same Wi-Fi, or enter a public URL below:'],
-    ['⚠️ 注意', '⚠️ Note'],
-    [' 打开，手机无法直接访问 localhost！请在下方把地址改为电脑的局域网 IP（如 ',
-      ' — phones cannot reach localhost! Change the URL below to your computer LAN IP (e.g. '],
-    ['）或公网域名后再扫码：', ') or public domain before scanning:'],
-    ['全部 ', 'All '],
-    ['🟢 运行中 ', '🟢 Running '],
-    ['🔵 已出结论 ', '🔵 Completed '],
-    ['🧑 我: ', '🧑 Me: '],
-    ['⚡ 极速', '⚡ Turbo'],
-    ['🐢 轮询', '🐢 Polling'],
-    ['(旧版)', '(outdated)'],
-    ['✅ 远控+审批', '✅ Control + Approve'],
-    ['🔵 看会话/发指令', '🔵 View & Prompt'],
-    ['👀 观察模式', '👀 Observe-only'],
-    ['👀 仅观测', '👀 Observe-only'],
-    ['豆包电脑版', 'Doubao Desktop'],
-    ['豆包对话', 'Doubao Chat'],
-    ['豆包工作', 'Doubao Agent'],
-    ['⚪ 未安装', '⚪ Not installed'],
-    ['🔓 解锁成功', '🔓 Unlocked'],
-    ['🔓 扫码登录成功', '🔓 QR login successful'],
-    ['🔓 配对解锁成功', '🔓 Paired & unlocked'],
-    ['🔒 已锁定当前浏览器', '🔒 Browser locked'],
-    ['📋 已复制到剪贴板', '📋 Copied to clipboard'],
-    ['📋 手机免密登录链接已复制', '📋 Direct phone login link copied'],
-    ['📋 一行接入命令已复制！到电脑终端粘贴回车即可', '📋 1-line command copied! Paste and run in your terminal'],
-    ['📋 本地仓库接入命令已复制', '📋 Local repo command copied'],
-    ['AI 交付文档 / Walkthrough', 'AI Artifacts / Walkthrough'],
-    ['📝 本会话改动文件', '📝 Changed Files'],
-    ['· 改动文件', '· Changed Files'],
-    ['主控 · ', 'Primary · '],
-    [' · 主控', ' · Primary'],
-    [' · 缺 agy CLI', ' · Missing agy CLI'],
-    ['缺 agy CLI · ', 'Missing agy CLI · '],
-    [' · 待登 CLI', ' · CLI Sign-In'],
-    ['待登 CLI · ', 'CLI Sign-In · '],
-    [' · 装 CLI 中', ' · Installing CLI'],
-    ['装 CLI 中 · ', 'Installing CLI · '],
-    [' · 已吊销', ' · Revoked'],
-    ['已吊销 · ', 'Revoked · '],
-    ['可升级 · ', 'Update · '],
-    [' · 可升级', ' · Update'],
-    ['升级中 · ', 'Updating · '],
-    [' · 升级中', ' · Updating'],
-    ['已离线 · ', 'Offline · '],
-    [' · 极速同步', ' · Turbo Sync'],
-    [' · 轮询模式', ' · Polling'],
-    [' · 远控+审批', ' · Control + Approve'],
-    [' · 看会话/发指令', ' · View & Prompt'],
-    [' · 观察模式', ' · Observe-only'],
-    [' · 仅观测', ' · Observe-only'],
-    [' · 未安装', ' · Not Installed'],
-    ['指纹 ', 'Fingerprint '],
-    [' · 独立凭证 (', ' · Dedicated Token ('],
-    [' · 管理员凭证', ' · Admin Token'],
-    [' · 最近活跃 ', ' · Active '],
-    ['充电中', 'Charging'],
-    ['电池供电', 'On Battery'],
-    ['火山豆包语音', 'Doubao Voice'],
-    ['火山豆包', 'Doubao'],
-    ['火山方舟 Ark', 'Volcengine Ark'],
-    ['火山方舟', 'Volcengine Ark'],
-    ['火山引擎', 'Volcengine'],
-    ['阿里云百炼', 'Alibaba DashScope'],
-    ['硅基流动', 'SiliconFlow'],
-    ['DeepSeek 官方', 'DeepSeek'],
-    ['OpenAI 官方', 'OpenAI'],
-    ['豆包流式识别 2.0', 'Doubao Stream ASR 2.0'],
-    ['豆包流式识别', 'Doubao Live STT'],
-    ['流式识别', 'Live STT'],
-    ['录音识别', 'Batch STT'],
-    ['豆包录音识别 2.0', 'Doubao Batch ASR 2.0'],
-    ['豆包极速录音', 'Doubao Turbo ASR'],
-    ['豆包团子 3.0', 'Doubao Tuanzi 3.0'],
-    ['豆包合成 3.0 (团子)', 'Doubao TTS 3.0 (Tuanzi)'],
-    ['豆包合成 3.0', 'Doubao TTS 3.0'],
-    ['豆包合成 2.0 (vv)', 'Doubao TTS 2.0 (vv)'],
-    ['豆包合成 2.0', 'Doubao TTS 2.0'],
-    ['豆包 Seeduplex (预留)', 'Doubao Seeduplex (Preview)'],
-    ['豆包流式 2.0', 'Doubao Stream 2.0'],
-    ['千问实时听写', 'Qwen Live STT'],
-    ['千问 Omni 实时', 'Qwen Omni Live'],
-    ['千问 Flash', 'Qwen Flash'],
-    ['Nova-3 多语种流式', 'Nova-3 Multilingual Stream'],
-    ['Nova-2 流式', 'Nova-2 Stream'],
-    ['OpenAI 实时听写', 'OpenAI Live STT'],
-    ['OpenAI 语音合成', 'OpenAI TTS'],
-    ['Gemini 语音合成', 'Gemini TTS'],
-    ['方舟 DeepSeek V3', 'Ark DeepSeek V3'],
-    ['方舟 DeepSeek R1', 'Ark DeepSeek R1'],
-    ['（若该火山密钥仅开了听写未开播报，可先把上方「播报」切为「手机自带免费」）', ' (If this Volcengine key only has STT enabled, switch Speak above to Free Device TTS)'],
-    ['豆包', 'Doubao'],
-    ['大脑 ', 'Brain '],
-    [' · 静音', ' · Silence'],
-    ['未保存密钥', 'No Key'],
-    ['未填写密钥', 'No Key'],
-    ['已保存密钥', 'Key Saved'],
-    ['全部 (', 'All ('],
-    [' 个模型 · ', ' models · '],
-    ['编辑 · ', 'Edit · '],
-    ['显示名：', 'Name: '],
-    [' · 实时流式 WS', ' · Live Stream WS'],
-    [' · 录音文件上传', ' · Batch Upload'],
-    [' (流式)', ' (Stream)'],
-    [' (录音)', ' (Batch)'],
-    [' · 音色：', ' · Voice: '],
-    ['已加密保存 (', 'Encrypted ('],
-    [') · 留空保持原密钥', ') · leave blank to keep'],
-  ];
-  for (const [zhSub, enSub] of compoundPairs) {
+  for (const [zhSub, enSub] of COMPOUND_ZH_TO_EN_PAIRS) {
     if (out.includes(zhSub)) {
       out = out.split(zhSub).join(enSub);
     }
   }
-  return out;
+  return cacheTranslatedEn(raw, out);
 }
 
 let domHasEnTranslation = false;
@@ -2501,6 +2525,7 @@ export function applyLangToDom(root = typeof document !== 'undefined' ? document
     if (!el.hasAttribute(attrName)) return;
     const cur = el.getAttribute(attrName) || '';
     if (isEn) {
+      if (el.dataset[enKey] !== undefined && cur === el.dataset[enKey]) return;
       if (el.dataset[origKey] === undefined || cur !== el.dataset[enKey]) {
         el.dataset[origKey] = cur;
       }
@@ -2535,6 +2560,15 @@ export function applyLangToDom(root = typeof document !== 'undefined' ? document
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   let node = walker.nextNode();
   while (node) {
+    const curVal = node.nodeValue || '';
+    if (!curVal.trim()) {
+      node = walker.nextNode();
+      continue;
+    }
+    if (isEn && node.__translatedEn !== undefined && curVal === node.__translatedEn) {
+      node = walker.nextNode();
+      continue;
+    }
     const parentEl = node.parentElement;
     const parentTag = parentEl?.tagName;
     if (
@@ -2545,7 +2579,6 @@ export function applyLangToDom(root = typeof document !== 'undefined' ? document
       parentTag !== 'TEXTAREA' &&
       !parentEl?.closest?.('#triageDeckOverlay')
     ) {
-      const curVal = node.nodeValue || '';
       if (isEn) {
         if (node.__origZh === undefined || curVal !== node.__translatedEn) {
           node.__origZh = curVal;

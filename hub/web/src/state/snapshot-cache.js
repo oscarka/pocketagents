@@ -21,13 +21,13 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
         systemTelemetry: h.bridgeState.systemTelemetry || null,
         tasks: (h.bridgeState.tasks || []).map((t, tIdx) => {
           const isHot = tIdx < 8 || Boolean(t.pinned) || t.status === 'running' || t.status === 'approval';
-          const maxCachedLen = isHot ? 24000 : 600;
+          const maxCachedLen = isHot ? 6000 : 500;
           const srcTr = Array.isArray(t.transcript) ? t.transcript : [];
-          let slicedCacheTr = srcTr.slice(-(isHot ? 6 : 2));
+          let slicedCacheTr = srcTr.slice(-(isHot ? 4 : 2));
           if (slicedCacheTr.length > 0 && srcTr.some(m => m?.role === 'user') && !slicedCacheTr.some(m => m?.role === 'user')) {
             const lastUser = [...srcTr].reverse().find(m => m?.role === 'user');
             if (lastUser) {
-              slicedCacheTr = [lastUser, ...slicedCacheTr.slice(-(isHot ? 5 : 1))];
+              slicedCacheTr = [lastUser, ...slicedCacheTr.slice(-(isHot ? 3 : 1))];
             }
           }
           let cacheSliced = Boolean(t.wireTruncated || (!isHot && srcTr.length > slicedCacheTr.length));
@@ -39,7 +39,7 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
               role: m.role,
               text: rawText.slice(0, maxCachedLen),
               time: m.time,
-              ...(isHot && m.thinking ? { thinking: String(m.thinking).slice(0, 2000) } : {}),
+              ...(isHot && m.thinking ? { thinking: String(m.thinking).slice(0, 1200) } : {}),
               ...(isHot && Array.isArray(m.tools) && m.tools.length > 0 ? { tools: m.tools.slice(0, 8) } : {}),
               artifacts: m.artifacts || [],
             };

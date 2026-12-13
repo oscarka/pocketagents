@@ -51,6 +51,10 @@ export function createSyncEngine(deps = {}) {
   let initialUiBuild = detectLoadedBundleBuild(documentRef);
   const bootedFromHashedBundle = Boolean(initialUiBuild);
   let lastSavedStateCacheAt = 0;
+  let pendingIdleSnapshotHandle = null;
+  let pendingIdleSnapshotUsesRic = false;
+  let pendingIdleSnapshotState = null;
+  let pendingDeltaRenderRafId = null;
   let pendingBackgroundUiReload = false;
   let pendingTargetUiBuild = '';
 
@@ -97,15 +101,78 @@ export function createSyncEngine(deps = {}) {
     }
   }
 
-  function saveCachedHubStateSnapshot(state, { force = false } = {}) {
+  function flushCachedHubStateSnapshot(state, ts) {
     if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
-    const ts = now();
-    if (!force && ts - lastSavedStateCacheAt < 5000) return;
     lastSavedStateCacheAt = ts;
     try {
       const payload = buildCachedHubStateSnapshot(state, ts);
       if (storage) storage.setItem('dsh_hub_state_cache_v1', JSON.stringify(payload));
     } catch { }
+  }
+
+  function cancelPendingIdleSnapshot() {
+    if (pendingIdleSnapshotHandle != null) {
+      try {
+        if (pendingIdleSnapshotUsesRic && typeof windowRef?.cancelIdleCallback === 'function') {
+          windowRef.cancelIdleCallback(pendingIdleSnapshotHandle);
+        } else {
+          clearTimeout(pendingIdleSnapshotHandle);
+        }
+      } catch { }
+      pendingIdleSnapshotHandle = null;
+      pendingIdleSnapshotUsesRic = false;
+    }
+    pendingIdleSnapshotState = null;
+  }
+
+  function saveCachedHubStateSnapshot(state, { force = false } = {}) {
+    if (isDemoMode || !state || !Array.isArray(state.hosts) || state.hosts.length === 0) return;
+    const ts = now();
+    if (force) {
+      cancelPendingIdleSnapshot();
+      flushCachedHubStateSnapshot(state, ts);
+      return;
+    }
+    if (ts - lastSavedStateCacheAt < 5000) return;
+    pendingIdleSnapshotState = state;
+    if (pendingIdleSnapshotHandle != null) return;
+    const runIdleSave = () => {
+      pendingIdleSnapshotHandle = null;
+      pendingIdleSnapshotUsesRic = false;
+      const latest = pendingIdleSnapshotState;
+      pendingIdleSnapshotState = null;
+      if (latest) flushCachedHubStateSnapshot(latest, now());
+    };
+    if (windowRef && typeof windowRef.requestIdleCallback === 'function') {
+      pendingIdleSnapshotUsesRic = true;
+      pendingIdleSnapshotHandle = windowRef.requestIdleCallback(runIdleSave, { timeout: 1200 });
+    } else if (windowRef && typeof windowRef.setTimeout === 'function') {
+      pendingIdleSnapshotUsesRic = false;
+      pendingIdleSnapshotHandle = windowRef.setTimeout(runIdleSave, 350);
+    } else {
+      runIdleSave();
+    }
+  }
+
+  function scheduleDeltaRender() {
+    if (windowRef && typeof windowRef.requestAnimationFrame === 'function') {
+      if (pendingDeltaRenderRafId != null) return;
+      pendingDeltaRenderRafId = windowRef.requestAnimationFrame(() => {
+        pendingDeltaRenderRafId = null;
+        renderAll();
+        flushPendingDeepLink();
+      });
+      return;
+    }
+    renderAll();
+    flushPendingDeepLink();
+  }
+
+  function cancelPendingDeltaRender() {
+    if (pendingDeltaRenderRafId != null) {
+      try { windowRef?.cancelAnimationFrame?.(pendingDeltaRenderRafId); } catch { }
+      pendingDeltaRenderRafId = null;
+    }
   }
 
   function loadCachedHubStateSnapshot() {
@@ -300,6 +367,7 @@ export function createSyncEngine(deps = {}) {
         if (isFullPayload) {
           recoverInterruptedOutboxEntries();
         }
+        cancelPendingDeltaRender();
         renderAll();
         flushPendingDeepLink();
         void ensureLocalPushSubscriptionSynced();
@@ -600,8 +668,7 @@ export function createSyncEngine(deps = {}) {
             lastStateFetchAt = nowEvt;
             applyHubState(merged.state, { skipCache: Boolean(merged.metaOnly) });
             if (!merged.metaOnly) {
-              renderAll();
-              flushPendingDeepLink();
+              scheduleDeltaRender();
             }
           }
         } catch { }

@@ -152,10 +152,6 @@ import {
   markApprovalReturnSettled,
   shouldShowApprovalReturnBanner,
 } from './utils/readingBookmarks.js';
-import {
-  createDemoHubState,
-  createDemoSandbox,
-} from './demo-sandbox.js';
 
 export function initHubController() {
   // ==================== 1. 认证与安全 Token 管理（自动清除 URL 尾巴防止截图泄露） ====================
@@ -2378,31 +2374,33 @@ export function initHubController() {
   syncEngine.attachLifecycleListeners();
 
   if (isDemoMode) {
-    demoSandbox = createDemoSandbox({
-      getHubState: () => sessionStore.getHubState(),
-      setHubState: next => {
-        sessionStore.setHubState(next, { reconcilePins: false });
-      },
-      getLang: () => langPref,
-      onStateMutated: () => {
-        chatStageRenderer.invalidateChatKey();
-        chatStageRenderer.invalidateComposerKey();
-        sessionListRenderer.invalidate();
-        lastRenderedSettingsKey = '';
+    void import('./demo-sandbox.js').then(({ createDemoHubState, createDemoSandbox }) => {
+      demoSandbox = createDemoSandbox({
+        getHubState: () => sessionStore.getHubState(),
+        setHubState: next => {
+          sessionStore.setHubState(next, { reconcilePins: false });
+        },
+        getLang: () => langPref,
+        onStateMutated: () => {
+          chatStageRenderer.invalidateChatKey();
+          chatStageRenderer.invalidateComposerKey();
+          sessionListRenderer.invalidate();
+          lastRenderedSettingsKey = '';
+          renderAll();
+          applyLangToDom(document.body, langPref);
+        },
+        showToast,
+      });
+      sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
+      authClient.setAuthLockConfirmed(false);
+      document.getElementById('authOverlay')?.classList.remove('show');
+      updateDemoBannerCopy();
+      try {
+        initWechatVoiceMode();
         renderAll();
         applyLangToDom(document.body, langPref);
-      },
-      showToast,
-    });
-    sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
-    authClient.setAuthLockConfirmed(false);
-    document.getElementById('authOverlay')?.classList.remove('show');
-    updateDemoBannerCopy();
-    try {
-      initWechatVoiceMode();
-      renderAll();
-      applyLangToDom(document.body, langPref);
-    } catch { }
+      } catch { }
+    }).catch(() => { });
     return;
   }
 
@@ -2446,10 +2444,13 @@ export function initHubController() {
   } else if (getToken()) {
     (async () => {
       await fetchState();
-      void goalCopilotUi.refreshConfig({ probeHealth: true });
       if (getToken() && !authClient.isAuthLockConfirmed()) {
         connectSSE();
       }
+      // Defer background copilot health probe until after first state & SSE settle
+      setTimeout(() => {
+        void goalCopilotUi.refreshConfig({ probeHealth: true });
+      }, 900);
     })();
   } else {
     // 首次未登录：立即展示锁屏输入框并用超轻 /api/auth/verify 探测是否开启无密模式，绝不发无意义 /api/state 与 SSE 401 轮询风暴

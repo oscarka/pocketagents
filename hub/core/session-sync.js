@@ -81,8 +81,8 @@ export const sessionSyncMethods = {
     return list
   },
 
-  getUsageStats() {
-    const summaries = this.getHostsSummary()
+  getUsageStats(precomputedSummaries = null) {
+    const summaries = Array.isArray(precomputedSummaries) ? precomputedSummaries : this.getHostsSummary()
     return {
       totalHosts: summaries.length,
       onlineHosts: summaries.filter(h => h.online).length,
@@ -234,7 +234,7 @@ export const sessionSyncMethods = {
       const oldestKey = this.sessionReadState.keys().next().value
       this.sessionReadState.delete(oldestKey)
     }
-    void this.persist()
+    this.schedulePersist()
     return { ok: true, sessionId: cleanId, readState: { unread: false, sig: nextSig, at: nextAt } }
   },
 
@@ -484,9 +484,11 @@ export const sessionSyncMethods = {
           record.recentResults.push(lightResForState)
         }
         if (res?.id) {
-          this.commandResultsById.set(res.id, { hostId, ...lightResForById })
-          if (this.commandResultsById.size > 300) {
+          // Strip oversized transcripts after 120 entries / store with timestamp for janitor TTL expiry
+          this.commandResultsById.set(res.id, { hostId, ...lightResForById, _cachedAt: now })
+          while (this.commandResultsById.size > 120) {
             const oldest = this.commandResultsById.keys().next().value
+            if (!oldest) break
             this.commandResultsById.delete(oldest)
           }
         }
@@ -660,6 +662,11 @@ export const sessionSyncMethods = {
             at: now,
             source: 'harness',
           })
+          while (this.sessionPinState.size > 600) {
+            const oldestPin = this.sessionPinState.keys().next().value
+            if (!oldestPin) break
+            this.sessionPinState.delete(oldestPin)
+          }
           pinStateChangedByHarness = true
         } else if (curPin && prevObs === undefined && curPin.pinned !== t.pinned) {
           // On initial host boot, if Hub already holds an explicit user pin decision that hasn't reached the host yet,
@@ -691,10 +698,9 @@ export const sessionSyncMethods = {
     const nextFingerprint = this.computeHostFingerprint(record)
     const urgentPersist =
       urgentStateTransition ||
-      hasCommandActivity ||
       pinStateChangedByHarness ||
       livenessChanged
-    const stateChanged = urgentPersist || nextFingerprint !== record._lastFingerprint
+    const stateChanged = urgentPersist || hasCommandActivity || nextFingerprint !== record._lastFingerprint
     if (stateChanged || now - (record._lastBroadcastAt || 0) >= 60_000) {
       record._lastFingerprint = nextFingerprint
       record._lastBroadcastAt = now

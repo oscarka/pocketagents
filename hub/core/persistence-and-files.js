@@ -489,6 +489,8 @@ export const persistenceAndFileMethods = {
   },
 
   schedulePersist(delayMs = this.persistDebounceMs) {
+    this._cachedFullStateFull = null
+    this._cachedFullStateLite = null
     if (!this.stateFile) return
     const waitMs = Math.max(0, Number(delayMs) || 0)
     if (waitMs === 0) {
@@ -516,6 +518,8 @@ export const persistenceAndFileMethods = {
   },
 
   async persist() {
+    this._cachedFullStateFull = null
+    this._cachedFullStateLite = null
     if (!this.stateFile) return
     if (this._persistTimer) {
       clearTimeout(this._persistTimer)

@@ -237,7 +237,15 @@ const DEFAULT_WORKBUDDY_MODELS = [
   { value: 'hunyuan-turbos', label: 'Hunyuan TurboS' },
 ]
 
+const workbuddyModelsCache = new Map()
+
 export function discoverWorkBuddyModels(workbuddyHome = getWorkBuddyHome()) {
+  const cacheKey = String(workbuddyHome || '')
+  const cached = workbuddyModelsCache.get(cacheKey)
+  const now = Date.now()
+  if (cached && now - cached.at < 30_000) {
+    return cached.result
+  }
   const models = []
   const seen = new Set()
   let defaultModel = ''
@@ -296,11 +304,18 @@ export function discoverWorkBuddyModels(workbuddyHome = getWorkBuddyHome()) {
     models[0].default = true
   }
   const matched = models.find(m => m.value === defaultModel) || models[0]
-  return {
+  const result = {
     defaultModel: defaultModel || 'auto',
     defaultLabel: matched ? `${matched.label} (默认)` : 'Auto (WorkBuddy 智能路由) (默认)',
     models,
   }
+  workbuddyModelsCache.set(cacheKey, { result, at: now })
+  while (workbuddyModelsCache.size > 8) {
+    const oldest = workbuddyModelsCache.keys().next().value
+    if (!oldest) break
+    workbuddyModelsCache.delete(oldest)
+  }
+  return result
 }
 
 export function isWorkBuddyAuthError(err) {
@@ -1908,6 +1923,32 @@ export class WorkBuddyAdapter {
       // ignore
     }
 
+    if (!this._dbRowsCache) this._dbRowsCache = new Map()
+    if (!this._sessionJsonCache) this._sessionJsonCache = new Map()
+    if (!this._projectJsonlCache) this._projectJsonlCache = new Map()
+
+    // Single pass index of `projects/*/*.jsonl` so DB rows don't run O(50*P) readdirSync calls
+    const projectJsonlIndex = new Map()
+    const projectsDir = path.join(this.workbuddyHome, 'projects')
+    try {
+      if (fs.existsSync(projectsDir)) {
+        const projectFolders = fs.readdirSync(projectsDir, { withFileTypes: true })
+        for (const folder of projectFolders) {
+          if (!folder.isDirectory()) continue
+          const folderPath = path.join(projectsDir, folder.name)
+          for (const f of fs.readdirSync(folderPath)) {
+            if (!f.endsWith('.jsonl')) continue
+            const rawId = path.basename(f, '.jsonl')
+            if (rawId && !projectJsonlIndex.has(rawId)) {
+              projectJsonlIndex.set(rawId, path.join(folderPath, f))
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
     const dbCandidates = [
       path.join(this.workbuddyHome, 'workbuddy.db'),
       path.join(this.workbuddyHome, 'data', 'workbuddy.db'),
@@ -1916,26 +1957,42 @@ export class WorkBuddyAdapter {
     for (const dbPath of dbCandidates) {
       if (!fs.existsSync(dbPath)) continue
       try {
-        const rows = await new Promise(resolve => {
-          execFile(
-            'sqlite3',
-            [
-              '-cmd',
-              '.timeout 5000',
-              '-json',
-              dbPath,
-              'SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 50;',
-            ],
-            { timeout: 6000 },
-            (err, stdout) => {
-              if (err || !stdout) {
-                resolve([])
-                return
-              }
-              resolve(safeJsonParse(stdout) || [])
-            },
-          )
-        })
+        let dbSig = ''
+        try {
+          const st = fs.statSync(dbPath)
+          let walSig = ''
+          try {
+            const wst = fs.statSync(`${dbPath}-wal`)
+            walSig = `:${Math.round(wst.mtimeMs)}:${wst.size}`
+          } catch {}
+          dbSig = `${Math.round(st.mtimeMs)}:${st.size}${walSig}`
+        } catch {}
+        const cachedDb = dbSig ? this._dbRowsCache.get(dbPath) : null
+        const rows = cachedDb && cachedDb.sig === dbSig
+          ? cachedDb.rows
+          : await new Promise(resolve => {
+            execFile(
+              'sqlite3',
+              [
+                '-cmd',
+                '.timeout 5000',
+                '-json',
+                dbPath,
+                'SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 50;',
+              ],
+              { timeout: 6000 },
+              (err, stdout) => {
+                if (err || !stdout) {
+                  resolve([])
+                  return
+                }
+                resolve(safeJsonParse(stdout) || [])
+              },
+            )
+          })
+        if (dbSig && (!cachedDb || cachedDb.sig !== dbSig)) {
+          this._dbRowsCache.set(dbPath, { sig: dbSig, rows })
+        }
         for (const row of rows) {
           const rowId = row?.id || row?.session_id
           const isDeleted = typeof row?.deleted_at === 'number'
@@ -1951,7 +2008,7 @@ export class WorkBuddyAdapter {
           const rawIdStr = String(rowId)
           const cwdVal = row.cwd || row.workspace_path || row.project_path || ''
           let updatedAtVal = row.updated_at
-          const jsonlPath = this._findProjectJsonlPath(rawIdStr, cwdVal)
+          const jsonlPath = projectJsonlIndex.get(rawIdStr) || this._findProjectJsonlPath(rawIdStr, cwdVal)
           if (jsonlPath) {
             try {
               const st = fs.statSync(jsonlPath)
@@ -1988,60 +2045,81 @@ export class WorkBuddyAdapter {
           if (!rawId || results.some(existing => existing.id === rawId)) continue
           const fullPath = path.join(sessionsDir, f)
           const st = fs.statSync(fullPath)
-          const parsed = safeJsonParse(fs.readFileSync(fullPath, 'utf8'))
-          // Skip WorkBuddy/CodeBuddy live process heartbeat lockfiles (`sessions/<pid>.json`)
-          // which overwrite `lastHeartbeat` / `mtimeMs` every ~30s and are NOT conversation transcripts.
-          if (isWorkBuddyProcessHeartbeatRecord(rawId, parsed)) continue
-          const events = Array.isArray(parsed) ? parsed : (parsed?.events || parsed?.data?.events || [])
-          results.push({
-            id: rawId,
-            title: parsed?.title || parsed?.custom_title || '',
-            cwd: parsed?.cwd || '',
-            model: parsed?.model || '',
-            status: parsed?.status || 'idle',
-            created_at: parsed?.created_at || st.birthtimeMs || st.mtimeMs,
-            updated_at: parsed?.updated_at || st.mtimeMs,
-            ...(Array.isArray(events) && events.length > 0 ? { events } : {}),
-          })
+          const sig = `${Math.round(st.mtimeMs)}:${st.size}`
+          let cachedJson = this._sessionJsonCache.get(fullPath)
+          if (!cachedJson || cachedJson.sig !== sig) {
+            const parsed = safeJsonParse(fs.readFileSync(fullPath, 'utf8'))
+            if (isWorkBuddyProcessHeartbeatRecord(rawId, parsed)) {
+              cachedJson = { sig, record: null }
+            } else {
+              const events = Array.isArray(parsed) ? parsed : (parsed?.events || parsed?.data?.events || [])
+              cachedJson = {
+                sig,
+                record: {
+                  id: rawId,
+                  title: parsed?.title || parsed?.custom_title || '',
+                  cwd: parsed?.cwd || '',
+                  model: parsed?.model || '',
+                  status: parsed?.status || 'idle',
+                  created_at: parsed?.created_at || st.birthtimeMs || st.mtimeMs,
+                  updated_at: parsed?.updated_at || st.mtimeMs,
+                  ...(Array.isArray(events) && events.length > 0 ? { events } : {}),
+                },
+              }
+            }
+            this._sessionJsonCache.set(fullPath, cachedJson)
+            while (this._sessionJsonCache.size > 120) {
+              const oldest = this._sessionJsonCache.keys().next().value
+              if (!oldest) break
+              this._sessionJsonCache.delete(oldest)
+            }
+          }
+          if (cachedJson.record) results.push(cachedJson.record)
         }
       }
     } catch {
       // ignore
     }
 
-    const projectsDir = path.join(this.workbuddyHome, 'projects')
     try {
-      if (fs.existsSync(projectsDir)) {
-        const projectFolders = fs.readdirSync(projectsDir, { withFileTypes: true })
-        for (const folder of projectFolders) {
-          if (!folder.isDirectory()) continue
-          const folderPath = path.join(projectsDir, folder.name)
-          const files = fs.readdirSync(folderPath).filter(f => f.endsWith('.jsonl'))
-          for (const f of files) {
-            const rawId = path.basename(f, '.jsonl')
-            if (!rawId || results.some(existing => existing.id === rawId)) continue
-            const fullPath = path.join(folderPath, f)
-            const st = fs.statSync(fullPath)
-            const lines = fs
-              .readFileSync(fullPath, 'utf8')
-              .split(/\r?\n/)
-              .map(l => safeJsonParse(l.trim()))
-              .filter(Boolean)
-            const parsed = parseWorkBuddyReplayEvents(lines)
-            if (parsed.transcript.length === 0) continue
+      for (const [rawId, fullPath] of projectJsonlIndex.entries()) {
+        if (!rawId || results.some(existing => existing.id === rawId)) continue
+        const st = fs.statSync(fullPath)
+        const sig = `${Math.round(st.mtimeMs)}:${st.size}`
+        let cachedJl = this._projectJsonlCache.get(fullPath)
+        if (!cachedJl || cachedJl.sig !== sig) {
+          const lines = fs
+            .readFileSync(fullPath, 'utf8')
+            .split(/\r?\n/)
+            .map(l => safeJsonParse(l.trim()))
+            .filter(Boolean)
+          const parsed = parseWorkBuddyReplayEvents(lines)
+          if (parsed.transcript.length === 0) {
+            cachedJl = { sig, record: null }
+          } else {
             const firstUserText = parsed.transcript.find(m => m.role === 'user')?.text || ''
-            results.push({
-              id: rawId,
-              title: parsed.aiTitle || truncateText(firstUserText, 60) || '',
-              cwd: parsed.cwd || '',
-              model: '',
-              status: 'idle',
-              created_at: st.birthtimeMs || st.mtimeMs,
-              updated_at: st.mtimeMs,
-              events: lines,
-            })
+            cachedJl = {
+              sig,
+              record: {
+                id: rawId,
+                title: parsed.aiTitle || truncateText(firstUserText, 60) || '',
+                cwd: parsed.cwd || '',
+                model: '',
+                status: 'idle',
+                created_at: st.birthtimeMs || st.mtimeMs,
+                updated_at: st.mtimeMs,
+                events: lines,
+              },
+            }
+          }
+          this._projectJsonlCache.set(fullPath, cachedJl)
+          while (this._projectJsonlCache.size > 120) {
+            const oldest = this._projectJsonlCache.keys().next().value
+            if (!oldest) break
+            this._projectJsonlCache.delete(oldest)
           }
         }
+        if (cachedJl.record) results.push(cachedJl.record)
       }
     } catch {
       // ignore

@@ -438,7 +438,7 @@ export class AntigravityAcpClient {
             clientCapabilities: {},
             clientInfo: {
               name: 'PocketAgents',
-              version: '1.0.3',
+              version: '1.0.4',
             },
           },
           12_000,
@@ -1284,6 +1284,8 @@ export class AntigravityAcpClient {
   }
 }
 
+const agyCliVersionCache = new Map()
+
 /**
  * Compute live Antigravity integration status for this host so the mobile UI can clearly distinguish
  * full Connect-RPC / ACP mode vs desktop-only fallback mode (and offer 1-tap `agy` CLI installation).
@@ -1307,11 +1309,20 @@ export async function detectAntigravityHostStatus({
   const hasDesktopApp = Boolean(desktopInfo.installed || hasAntigravitySessions)
   let cliVersion = ''
   if (hasCli && typeof execImpl === 'function') {
-    try {
-      const { stdout } = await execImpl(cliPath, ['--version'], { timeout: 3000, env: withCliEnv() })
-      cliVersion = String(stdout || '').trim().split(/\r?\n/)[0]?.slice(0, 60) || ''
-    } catch {
-      // version check optional
+    const isDefaultExec = execImpl === execFileAsync
+    const cachedVer = isDefaultExec ? agyCliVersionCache.get(cliPath) : null
+    if (cachedVer && Date.now() - cachedVer.at < 5 * 60_000) {
+      cliVersion = cachedVer.version
+    } else {
+      try {
+        const { stdout } = await execImpl(cliPath, ['--version'], { timeout: 3000, env: withCliEnv() })
+        cliVersion = String(stdout || '').trim().split(/\r?\n/)[0]?.slice(0, 60) || ''
+      } catch {
+        // version check optional
+      }
+      if (isDefaultExec) {
+        agyCliVersionCache.set(cliPath, { version: cliVersion, at: Date.now() })
+      }
     }
   }
 

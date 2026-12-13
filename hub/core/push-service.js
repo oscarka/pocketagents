@@ -173,7 +173,7 @@ export const pushServiceMethods = {
     }))
   },
 
-  async broadcastApnsPush(payloadObj = {}) {
+  async broadcastApnsPush(payloadObj = {}, { skipPersist = false } = {}) {
     const devices = [...this.apnsDevices.values()]
     const apnsStatus = getApnsPublicStatus(this.apnsConfig)
     if (devices.length === 0) {
@@ -185,37 +185,38 @@ export const pushServiceMethods = {
         results: [],
       }
     }
-    const results = []
     let sentCount = 0
-    for (const dev of devices) {
-      try {
-        const res = await this.apnsSender(dev, payloadObj, {
-          apnsConfig: this.apnsConfig,
-        })
-        if (res?.ok) {
-          dev.lastSentAt = this.now()
-          sentCount += 1
-        } else if (res?.expired) {
-          this.apnsDevices.delete(dev.deviceToken)
+    const results = await Promise.all(
+      devices.map(async dev => {
+        try {
+          const res = await this.apnsSender(dev, payloadObj, {
+            apnsConfig: this.apnsConfig,
+          })
+          if (res?.ok) {
+            dev.lastSentAt = this.now()
+            sentCount += 1
+          } else if (res?.expired) {
+            this.apnsDevices.delete(dev.deviceToken)
+          }
+          return {
+            id: dev.id,
+            channel: 'apns',
+            deviceName: dev.deviceName,
+            apnsEnv: dev.apnsEnv,
+            ...res,
+          }
+        } catch (error) {
+          return {
+            id: dev.id,
+            channel: 'apns',
+            deviceName: dev.deviceName,
+            ok: false,
+            error: error?.message || 'apns failed',
+          }
         }
-        results.push({
-          id: dev.id,
-          channel: 'apns',
-          deviceName: dev.deviceName,
-          apnsEnv: dev.apnsEnv,
-          ...res,
-        })
-      } catch (error) {
-        results.push({
-          id: dev.id,
-          channel: 'apns',
-          deviceName: dev.deviceName,
-          ok: false,
-          error: error?.message || 'apns failed',
-        })
-      }
-    }
-    void this.persist()
+      }),
+    )
+    if (!skipPersist) this.schedulePersist()
     return {
       ok: true,
       configured: apnsStatus.configured,
@@ -254,43 +255,43 @@ export const pushServiceMethods = {
       }
     }
 
-    // Channel 1: W3C Web Push (Safari PWA / Desktop Browser) — completely untouched & isolated
-    const results = []
+    // Channel 1 (W3C Web Push) + Channel 2 (Native iOS APNs) run concurrently so slow endpoints never stall other devices
     let webPushSent = 0
-    for (const sub of subs) {
-      try {
-        const res = await sendWebPushNotification(sub, payloadObj, this.vapidKeys, {
-          fetchImpl: this.pushFetch,
-        })
-        if (res.ok) {
-          sub.lastSentAt = this.now()
-          webPushSent += 1
-          record.sentCount += 1
-        } else if (res.expired) {
-          this.pushSubscriptions.delete(sub.endpoint)
-        }
-        results.push({ id: sub.id, channel: 'webpush', deviceName: sub.deviceName, ...res })
-      } catch (error) {
-        results.push({ id: sub.id, channel: 'webpush', deviceName: sub.deviceName, ok: false, error: error?.message || 'push failed' })
-      }
-    }
+    const [webPushResults, apnsOut] = await Promise.all([
+      Promise.all(
+        subs.map(async sub => {
+          try {
+            const res = await sendWebPushNotification(sub, payloadObj, this.vapidKeys, {
+              fetchImpl: this.pushFetch,
+            })
+            if (res.ok) {
+              sub.lastSentAt = this.now()
+              webPushSent += 1
+              record.sentCount += 1
+            } else if (res.expired) {
+              this.pushSubscriptions.delete(sub.endpoint)
+            }
+            return { id: sub.id, channel: 'webpush', deviceName: sub.deviceName, ...res }
+          } catch (error) {
+            return { id: sub.id, channel: 'webpush', deviceName: sub.deviceName, ok: false, error: error?.message || 'push failed' }
+          }
+        }),
+      ),
+      apnsCount > 0
+        ? this.broadcastApnsPush(payloadObj, { skipPersist: true }).catch(() => ({
+          sentCount: 0,
+          totalDevices: 0,
+          results: [],
+        }))
+        : Promise.resolve({ sentCount: 0, totalDevices: 0, results: [] }),
+    ])
 
-    // Channel 2: Native iOS APNs (PocketAgents iOS App) — fully isolated so any APNs error never affects Web Push
-    let apnsSent = 0
-    let apnsTotal = 0
-    if (apnsCount > 0) {
-      try {
-        const apnsOut = await this.broadcastApnsPush(payloadObj)
-        apnsSent = apnsOut.sentCount || 0
-        apnsTotal = apnsOut.totalDevices || 0
-        record.sentCount += apnsSent
-        for (const r of apnsOut.results || []) results.push(r)
-      } catch {
-        // never propagate APNs failures into Web Push flow
-      }
-    }
+    const apnsSent = apnsOut.sentCount || 0
+    const apnsTotal = apnsOut.totalDevices || 0
+    record.sentCount += apnsSent
+    const results = [...webPushResults, ...(apnsOut.results || [])]
 
-    void this.persist()
+    this.schedulePersist()
     return {
       ok: true,
       sentCount: record.sentCount,
@@ -309,7 +310,8 @@ export const pushServiceMethods = {
     const anyKnownTaskIds = new Set()
     for (const host of this.hosts.values()) {
       const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
-      const isOnline = now - Number(host?.lastSeenAt || 0) <= 60_000
+      // Fix: host liveness field is `host.lastSeen` (keep `lastSeenAt` fallback for backwards compatibility)
+      const isOnline = now - Number(host?.lastSeen || host?.lastSeenAt || 0) <= 60_000
       for (const t of tasks) {
         if (!t?.id) continue
         anyKnownTaskIds.add(String(t.id))
@@ -473,6 +475,11 @@ export const pushServiceMethods = {
           sig: '',
           at: conclusionAt,
         })
+        while (this.sessionReadState.size > 500) {
+          const oldest = this.sessionReadState.keys().next().value
+          if (!oldest) break
+          this.sessionReadState.delete(oldest)
+        }
       }
       const formatted = formatWebPushNotification({
         kind: 'completed',
@@ -514,6 +521,11 @@ export const pushServiceMethods = {
       const prevConclusionContentSig = this.lastObservedConclusionSigs.get(key)
       const { curStatus, effectiveStatus } = computeTaskEffectiveStatus(task, approvals)
       this.hostTaskStates.set(key, effectiveStatus)
+      while (this.hostTaskStates.size > 1200) {
+        const oldest = this.hostTaskStates.keys().next().value
+        if (!oldest) break
+        this.hostTaskStates.delete(oldest)
+      }
 
       if (effectiveStatus !== 'idle' || task.turnState === 'interrupted') {
         cancelPendingCompletion(key)

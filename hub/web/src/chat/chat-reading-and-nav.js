@@ -254,7 +254,10 @@ export function createChatReadingAndNavController(deps = {}) {
     const btn = documentRef?.getElementById('scrollBottomBtn');
     if (!btn) return;
     const chatOpen = isChatStageCurrentlyOpen();
-    btn.style.display = visible && chatOpen ? 'flex' : 'none';
+    const nextDisplay = visible && chatOpen ? 'flex' : 'none';
+    if (btn.style.display !== nextDisplay) {
+      btn.style.display = nextDisplay;
+    }
   }
 
   function pinChatToBottomImmediate(boxEl = null) {
@@ -628,6 +631,7 @@ export function createChatReadingAndNavController(deps = {}) {
     const box = documentRef?.getElementById('chatMessages');
     if (!box) return;
     let gestureStartY = 0;
+    let nearBottomCompletedKey = '';
     const distToBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight;
     const cancelProgrammaticScrollTargets = () => {
       anchorLatestReplySessionId = '';
@@ -715,6 +719,7 @@ export function createChatReadingAndNavController(deps = {}) {
         scheduleChatScrollIdleFlush();
       }
       if (userDriven && movedUp) {
+        nearBottomCompletedKey = '';
         lastUserUpwardGestureAt = t;
         cancelProgrammaticScrollTargets();
         if (dist >= 8) {
@@ -727,15 +732,20 @@ export function createChatReadingAndNavController(deps = {}) {
         }
         setScrollBottomVisible(false);
         if (t >= programmaticChatScrollUntil && activeSessionId) {
-          markSessionCompletedNow(activeSessionId);
-          if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-            persistReadingBookmarks();
-            const nextSessions = getNormalizedSessions();
-            renderProjectStrip(nextSessions);
-            renderSessionList(nextSessions);
+          const nextNearBottomKey = `${activeSessionId}:${box.scrollHeight}`;
+          if (nearBottomCompletedKey !== nextNearBottomKey) {
+            nearBottomCompletedKey = nextNearBottomKey;
+            markSessionCompletedNow(activeSessionId);
+            if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+              persistReadingBookmarks();
+              const nextSessions = getNormalizedSessions();
+              renderProjectStrip(nextSessions);
+              renderSessionList(nextSessions);
+            }
           }
         }
       } else if (userDriven && dist >= 96) {
+        nearBottomCompletedKey = '';
         setScrollBottomVisible(true);
       } else if (
         t >= programmaticChatScrollUntil &&
@@ -743,8 +753,11 @@ export function createChatReadingAndNavController(deps = {}) {
         movedUp &&
         dist >= 96
       ) {
+        nearBottomCompletedKey = '';
         chatPinnedToBottom = false;
         setScrollBottomVisible(true);
+      } else if (dist >= 48) {
+        nearBottomCompletedKey = '';
       }
       lastChatScrollTop = box.scrollTop;
       lastKnownScrollHeight = box.scrollHeight;

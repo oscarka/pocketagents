@@ -783,9 +783,10 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
       if (!configLoadedRef.current) {
         void bag.actions.refreshConfig(true);
       }
+      // Skip expensive summarizeHubState + localStorage parse + full Preact re-render when Walk Mode is closed
+      if (!walkOpenRef.current) return;
       const snap = summarizeHubState(ev?.detail || (window as any).__dshLastHubState);
       setHubSummary(snap);
-      if (!walkOpenRef.current) return;
 
       // Always reconcile live state first so manually approved items & manually read chats vanish instantly!
       reconcileBriefingInbox({ stateSnapshot: snap });

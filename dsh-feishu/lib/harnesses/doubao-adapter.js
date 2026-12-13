@@ -536,7 +536,9 @@ export class DoubaoAdapter {
       }
     }
 
-    const sessionDirs = [...sessionMap.values()].sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const sessionDirs = [...sessionMap.values()]
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, Math.max((this.maxSessions || 15) + 8, 24))
     const results = []
 
     for (const sess of sessionDirs) {

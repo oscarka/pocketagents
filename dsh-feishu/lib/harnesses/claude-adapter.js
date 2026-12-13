@@ -291,7 +291,7 @@ export class ClaudeAdapter {
   }
 
   listPendingApprovals({ now = Date.now(), maxAgeMs = 10 * 60_000 } = {}) {
-    if (now - this._lastWatcherHeartbeatAt >= 4000) {
+    if (now - this._lastWatcherHeartbeatAt >= 12_000) {
       this._lastWatcherHeartbeatAt = now
       touchClaudeWatcherHeartbeat({ claudeHome: this.claudeHome, now })
     }
@@ -391,8 +391,12 @@ export class ClaudeAdapter {
     }
   }
 
-  async hasExternalClaudeProcess() {
+  async hasExternalClaudeProcess(now = Date.now()) {
     const runExec = this.execImpl || execFileAsync
+    const isDefaultExec = !this.execImpl
+    if (isDefaultExec && this._extClaudeProcAt && now - this._extClaudeProcAt < 4000) {
+      return Boolean(this._extClaudeProcVal)
+    }
     try {
       const psArgs =
         typeof process.getuid === 'function'
@@ -400,7 +404,12 @@ export class ClaudeAdapter {
           : ['-ax', '-o', 'command=']
       const { stdout } = await runExec('ps', psArgs, { timeout: 1500 })
       const lines = String(stdout || '').split('\n')
-      return lines.some(line => /\bclaude\b/.test(line) && !line.includes('probe-harnesses'))
+      const running = lines.some(line => /\bclaude\b/.test(line) && !line.includes('probe-harnesses'))
+      if (isDefaultExec) {
+        this._extClaudeProcVal = running
+        this._extClaudeProcAt = now
+      }
+      return running
     } catch {
       return false
     }
@@ -425,7 +434,7 @@ export class ClaudeAdapter {
     if (files.length === 0 && pendingApprovals.length === 0) return []
     const hasBin = Boolean(this.binaryPath && existsSync(this.binaryPath))
     const anyRecentFile = files.some(f => now - f.mtimeMs < 45_000)
-    const externalRunning = anyRecentFile ? await this.hasExternalClaudeProcess() : false
+    const externalRunning = anyRecentFile ? await this.hasExternalClaudeProcess(now) : false
 
     const results = []
     const seenSessionIds = new Set()
@@ -442,10 +451,19 @@ export class ClaudeAdapter {
             size: file.size,
             data,
           }
+          this.fileCache.delete(file.path)
           this.fileCache.set(file.path, parsed)
+          while (this.fileCache.size > 64) {
+            const oldest = this.fileCache.keys().next().value
+            if (!oldest) break
+            this.fileCache.delete(oldest)
+          }
         } catch {
           continue
         }
+      } else {
+        this.fileCache.delete(file.path)
+        this.fileCache.set(file.path, parsed)
       }
 
       const { sessionId, cwd, model, customTitle, lastRole, lastStepIndex, transcript } = parsed.data

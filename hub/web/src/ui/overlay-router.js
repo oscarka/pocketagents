@@ -151,6 +151,7 @@ export function createOverlayRouter(deps = {}) {
     let startedAt = 0;
     let width = 0;
     let originTarget = null;
+    let windowMoveAttached = false;
     let lastHandledMoveEvt = null;
     let lastHandledEndEvt = null;
 
@@ -192,6 +193,10 @@ export function createOverlayRouter(deps = {}) {
     };
 
     const detachOriginListeners = () => {
+      if (windowMoveAttached) {
+        try { windowRef.removeEventListener('touchmove', onMove); } catch { }
+        windowMoveAttached = false;
+      }
       if (!originTarget || originTarget === windowRef || typeof originTarget.removeEventListener !== 'function') {
         originTarget = null;
         return;
@@ -317,6 +322,10 @@ export function createOverlayRouter(deps = {}) {
       lastX = startX;
       lastY = startY;
       originTarget = event.target;
+      if (!windowMoveAttached) {
+        windowRef.addEventListener('touchmove', onMove, { passive: false });
+        windowMoveAttached = true;
+      }
       if (
         originTarget &&
         originTarget !== windowRef &&
@@ -331,9 +340,8 @@ export function createOverlayRouter(deps = {}) {
       }
     }, { passive: true });
 
-    windowRef.addEventListener('touchmove', onMove, { passive: false });
-    windowRef.addEventListener('touchend', finishSwipe);
-    windowRef.addEventListener('touchcancel', finishSwipe);
+    windowRef.addEventListener('touchend', finishSwipe, { passive: true });
+    windowRef.addEventListener('touchcancel', finishSwipe, { passive: true });
   }
 
   function setupSettingsSubpageSwipeBack() {
@@ -350,6 +358,7 @@ export function createOverlayRouter(deps = {}) {
     let width = 0;
     let activePageEl = null;
     let originTarget = null;
+    let settingsMoveAttached = false;
     let lastHandledMoveEvt = null;
     let lastHandledEndEvt = null;
 
@@ -380,6 +389,10 @@ export function createOverlayRouter(deps = {}) {
     };
 
     const detachOriginListeners = () => {
+      if (settingsMoveAttached) {
+        try { windowRef.removeEventListener('touchmove', onMove); } catch { }
+        settingsMoveAttached = false;
+      }
       if (!originTarget || originTarget === windowRef || typeof originTarget.removeEventListener !== 'function') {
         originTarget = null;
         return;
@@ -509,6 +522,10 @@ export function createOverlayRouter(deps = {}) {
       lastX = startX;
       lastY = startY;
       originTarget = event.target;
+      if (!settingsMoveAttached) {
+        windowRef.addEventListener('touchmove', onMove, { passive: false });
+        settingsMoveAttached = true;
+      }
       if (
         originTarget &&
         originTarget !== windowRef &&
@@ -523,9 +540,8 @@ export function createOverlayRouter(deps = {}) {
       }
     }, { passive: true });
 
-    windowRef.addEventListener('touchmove', onMove, { passive: false });
-    windowRef.addEventListener('touchend', finishSwipe);
-    windowRef.addEventListener('touchcancel', finishSwipe);
+    windowRef.addEventListener('touchend', finishSwipe, { passive: true });
+    windowRef.addEventListener('touchcancel', finishSwipe, { passive: true });
   }
 
   function setupSheetSwipeDismiss() {
@@ -927,6 +943,7 @@ export function createOverlayRouter(deps = {}) {
     const STAGE2_DY = 285;
     let tracking = false;
     let pulling = false;
+    let pullMoveAttached = false;
     let startX = 0;
     let startY = 0;
     let currentDy = 0;
@@ -940,24 +957,20 @@ export function createOverlayRouter(deps = {}) {
       lastStage = 0;
     };
 
-    vp.addEventListener('touchstart', event => {
-      if (event.touches.length !== 1) return;
-      if (vp.scrollTop > 0.5) return;
-      if (documentRef.body.classList.contains('mobile-chat-open')) return;
-      if (documentRef.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return;
-      const t = event.touches[0];
-      tracking = true;
-      pulling = false;
-      startX = t.clientX;
-      startY = t.clientY;
-      currentDy = 0;
-      lastStage = 0;
-    }, { passive: true });
+    const detachPullMove = () => {
+      if (!pullMoveAttached) return;
+      pullMoveAttached = false;
+      try { vp.removeEventListener('touchmove', onPullMove); } catch { }
+    };
 
-    vp.addEventListener('touchmove', event => {
-      if (!tracking) return;
+    const onPullMove = event => {
+      if (!tracking) {
+        detachPullMove();
+        return;
+      }
       if (event.touches.length !== 1) {
         tracking = false;
+        detachPullMove();
         if (pulling) collapseSlot();
         return;
       }
@@ -968,6 +981,7 @@ export function createOverlayRouter(deps = {}) {
         if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
         if (dy <= 0 || vp.scrollTop > 0.5 || Math.abs(dy) < Math.abs(dx) * 1.35) {
           tracking = false;
+          detachPullMove();
           return;
         }
         if (dy < PULL_START_DY) {
@@ -1014,9 +1028,28 @@ export function createOverlayRouter(deps = {}) {
           ? '↓ Keep pulling to refresh…'
           : '↓ 继续向下拉刷新状态…';
       }
-    }, { passive: false });
+    };
+
+    vp.addEventListener('touchstart', event => {
+      if (event.touches.length !== 1) return;
+      if (vp.scrollTop > 0.5) return;
+      if (documentRef.body.classList.contains('mobile-chat-open')) return;
+      if (documentRef.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return;
+      const t = event.touches[0];
+      tracking = true;
+      pulling = false;
+      startX = t.clientX;
+      startY = t.clientY;
+      currentDy = 0;
+      lastStage = 0;
+      if (!pullMoveAttached) {
+        pullMoveAttached = true;
+        vp.addEventListener('touchmove', onPullMove, { passive: false });
+      }
+    }, { passive: true });
 
     const finishPull = () => {
+      detachPullMove();
       if (!tracking) return;
       tracking = false;
       if (!pulling) return;
@@ -1046,8 +1079,8 @@ export function createOverlayRouter(deps = {}) {
       collapseSlot();
     };
 
-    vp.addEventListener('touchend', finishPull);
-    vp.addEventListener('touchcancel', finishPull);
+    vp.addEventListener('touchend', finishPull, { passive: true });
+    vp.addEventListener('touchcancel', finishPull, { passive: true });
   }
 
   function setupOverlayGestures() {

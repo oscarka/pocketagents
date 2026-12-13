@@ -69,7 +69,15 @@ function listVersionedNodeBinDirs(baseDir, subPath = 'bin') {
   }
 }
 
+const codexBinaryLookupCache = new Map()
+
 export function findCodexBinary(customPath = '') {
+  const cacheKey = `${customPath || ''}|${process.env.CODEX_BIN || ''}|${process.env.CODEX_CLI_PATH || ''}`
+  const cached = codexBinaryLookupCache.get(cacheKey)
+  const now = Date.now()
+  if (cached && now - cached.at < 60_000) {
+    if (!cached.path || existsSync(cached.path)) return cached.path
+  }
   const home = homedir()
   const nvmBins = listVersionedNodeBinDirs(join(home, '.nvm/versions/node'), 'bin')
   const fnmBins = [
@@ -98,7 +106,10 @@ export function findCodexBinary(customPath = '') {
   ].filter(Boolean)
   for (const p of candidates) {
     try {
-      if (existsSync(p)) return p
+      if (existsSync(p)) {
+        codexBinaryLookupCache.set(cacheKey, { path: p, at: now })
+        return p
+      }
     } catch { }
   }
   try {
@@ -107,8 +118,12 @@ export function findCodexBinary(customPath = '') {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500,
     }).trim().split(/\r?\n/)[0]
-    if (resolved && existsSync(resolved)) return resolved
+    if (resolved && existsSync(resolved)) {
+      codexBinaryLookupCache.set(cacheKey, { path: resolved, at: now })
+      return resolved
+    }
   } catch { }
+  codexBinaryLookupCache.set(cacheKey, { path: '', at: now })
   return ''
 }
 
@@ -2142,12 +2157,16 @@ export class CodexAdapter {
     return null
   }
 
-  async hasExternalCodexProcess() {
+  async hasExternalCodexProcess(now = Date.now()) {
     const runExec = this.execImpl || execFileAsync
+    const isDefaultExec = !this.execImpl
+    if (isDefaultExec && this._extCodexProcAt && now - this._extCodexProcAt < 4000) {
+      return Boolean(this._extCodexProcVal)
+    }
     try {
       const { stdout } = await runExec('ps', ['-ax', '-o', 'command='], { timeout: 1500 })
       const lines = String(stdout || '').split('\n')
-      return lines.some(
+      const running = lines.some(
         line =>
           /\bcodex\b/.test(line) &&
           !line.includes('probe-harnesses') &&
@@ -2155,6 +2174,11 @@ export class CodexAdapter {
           !line.includes('Codex Helper') &&
           !line.includes('crashpad_handler'),
       )
+      if (isDefaultExec) {
+        this._extCodexProcVal = running
+        this._extCodexProcAt = now
+      }
+      return running
     } catch {
       return false
     }
@@ -2166,7 +2190,7 @@ export class CodexAdapter {
     const allFiles = existsSync(sessionsDir)
       ? walkJsonlFiles(sessionsDir, 4).sort((a, b) => b.mtimeMs - a.mtimeMs)
       : []
-    const pinnedThreadIds = allFiles.length > this.maxSessions ? this.readPinnedThreadSet() : new Set()
+    const pinnedThreadIds = this.readPinnedThreadSet()
     const files = capSessionsPreservingImportant(allFiles, this.maxSessions, {
       getId: f => f.path,
       getSortKey: f => f.mtimeMs,
@@ -2201,10 +2225,19 @@ export class CodexAdapter {
             maxMessages: Math.max(limit, 240),
             data,
           }
+          this.fileCache.delete(file.path)
           this.fileCache.set(file.path, parsed)
+          while (this.fileCache.size > 64) {
+            const oldest = this.fileCache.keys().next().value
+            if (!oldest) break
+            this.fileCache.delete(oldest)
+          }
         } catch {
           continue
         }
+      } else {
+        this.fileCache.delete(file.path)
+        this.fileCache.set(file.path, parsed)
       }
 
       const {
@@ -2305,7 +2338,7 @@ export class CodexAdapter {
         harness: 'codex',
         harnessLabel: 'Codex',
         title,
-        pinned: this.readPinnedThreadSet().has(sessionId),
+        pinned: pinnedThreadIds.has(sessionId),
         status,
         statusLabel,
         turnState: effectiveTurnState,
@@ -2347,7 +2380,7 @@ export class CodexAdapter {
           harness: 'codex',
           harnessLabel: 'Codex',
           title: liveThread.title || cleanTitle(firstUser?.text) || `Codex (${threadId.slice(0, 8)})`,
-          pinned: this.readPinnedThreadSet().has(threadId),
+          pinned: pinnedThreadIds.has(threadId),
           status,
           statusLabel:
             status === 'approval'

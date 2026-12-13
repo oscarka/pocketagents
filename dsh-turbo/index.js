@@ -100,8 +100,16 @@ export async function sendNativeKeystroke(
   }
 }
 
+const fastScanCache = new Map()
+const activeWatchedBrainDirs = new Map()
+
+export function invalidateFastScanCache() {
+  fastScanCache.clear()
+}
+
 /**
- * Sub-millisecond directory scan using the Rust native accelerator.
+ * Sub-millisecond directory scan using the Rust native accelerator (with short 2.5s cache
+ * strictly when every requested directory is actively FSEvents-watched by TurboController).
  */
 export async function fastScanBrainDirs(
   brainDirs = [],
@@ -110,6 +118,16 @@ export async function fastScanBrainDirs(
   const validDirs = (brainDirs || []).filter(Boolean).map(d => resolve(d))
   if (!nativeBin || validDirs.length === 0 || process.platform !== 'darwin') {
     return null
+  }
+  const canUseWatchedCache =
+    execImpl === execFileAsync
+    && validDirs.every(d => (activeWatchedBrainDirs.get(d) || 0) > 0)
+  const cacheKey = `${validDirs.join('|')}#${maxItems || ''}`
+  if (canUseWatchedCache) {
+    const cached = fastScanCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < 2500) {
+      return cached.result
+    }
   }
   try {
     const cliArgs = Number.isFinite(Number(maxItems)) && Number(maxItems) > 0
@@ -121,6 +139,14 @@ export async function fastScanBrainDirs(
     })
     const parsed = JSON.parse(String(stdout || '{}').trim())
     if (parsed?.ok && Array.isArray(parsed.items)) {
+      if (canUseWatchedCache) {
+        fastScanCache.set(cacheKey, { result: parsed, at: Date.now() })
+        while (fastScanCache.size > 8) {
+          const oldest = fastScanCache.keys().next().value
+          if (!oldest) break
+          fastScanCache.delete(oldest)
+        }
+      }
       return parsed
     }
   } catch {
@@ -165,6 +191,7 @@ export class TurboController {
 
     this.nativeBin = getTurboNativeBinaryPath()
     this.watchers = new Map()
+    this._watchedBrainDirSet = new Set()
     this.debounceTimer = null
     this.refreshWatchTimer = null
     this.sseAbort = null
@@ -216,11 +243,19 @@ export class TurboController {
       } catch {}
     }
     this.watchers.clear()
+    for (const dirPath of this._watchedBrainDirSet) {
+      const nextCount = (activeWatchedBrainDirs.get(dirPath) || 1) - 1
+      if (nextCount <= 0) activeWatchedBrainDirs.delete(dirPath)
+      else activeWatchedBrainDirs.set(dirPath, nextCount)
+    }
+    this._watchedBrainDirSet.clear()
+    invalidateFastScanCache()
   }
 
   async refreshAccessibilityState(prompt = false) {
     const now = Date.now()
-    if (!prompt && now - this.lastAxCheckAt < 10_000) {
+    const axTtlMs = this.axTrusted ? 5 * 60_000 : 30_000
+    if (!prompt && this.lastAxCheckAt > 0 && now - this.lastAxCheckAt < axTtlMs) {
       return this.axTrusted
     }
     this.lastAxCheckAt = now
@@ -235,6 +270,9 @@ export class TurboController {
 
   triggerSync(reason = 'event') {
     if (this.disposed) return
+    if (String(reason).startsWith('fs:agy')) {
+      invalidateFastScanCache()
+    }
     this.lastTriggerReason = reason
     this.lastTriggerAt = Date.now()
     if (this.debounceTimer) return
@@ -259,8 +297,17 @@ export class TurboController {
           watcher.close()
         } catch {}
         this.watchers.delete(dirPath)
+        if (this._watchedBrainDirSet.delete(dirPath)) {
+          const nextCount = (activeWatchedBrainDirs.get(dirPath) || 1) - 1
+          if (nextCount <= 0) activeWatchedBrainDirs.delete(dirPath)
+          else activeWatchedBrainDirs.set(dirPath, nextCount)
+        }
       })
       this.watchers.set(dirPath, watcher)
+      if (label === 'agy-brain' && !this._watchedBrainDirSet.has(dirPath)) {
+        this._watchedBrainDirSet.add(dirPath)
+        activeWatchedBrainDirs.set(dirPath, (activeWatchedBrainDirs.get(dirPath) || 0) + 1)
+      }
     } catch {
       // directory may not exist yet
     }
@@ -294,8 +341,21 @@ export class TurboController {
           } catch {}
         }
         subDirsWithMtime.sort((a, b) => b.mtimeMs - a.mtimeMs)
-        for (const item of subDirsWithMtime.slice(0, 6)) {
-          this.watchDirOnce(item.logsDir, `agy-logs:${item.logsDir.slice(-12)}`)
+        const desiredLogsDirs = new Set(subDirsWithMtime.slice(0, 6).map(item => item.logsDir))
+        // Evict & close stale `agy-logs` FSWatchers so long-running daemons never leak file descriptors
+        const brainPrefix = `${resolvedBrain}/`
+        for (const [watchedPath, watcher] of this.watchers.entries()) {
+          if (
+            watchedPath.startsWith(brainPrefix)
+            && watchedPath.endsWith('/.system_generated/logs')
+            && !desiredLogsDirs.has(watchedPath)
+          ) {
+            try { watcher.close() } catch {}
+            this.watchers.delete(watchedPath)
+          }
+        }
+        for (const logsDir of desiredLogsDirs) {
+          this.watchDirOnce(logsDir, `agy-logs:${logsDir.slice(-12)}`)
         }
       } catch {}
     }

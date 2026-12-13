@@ -152,12 +152,43 @@ export function createSessionStore(deps = {}) {
     try { storage.setItem('dsh_pinned_v4', JSON.stringify(pinnedMap)); } catch { }
   }
 
+  let seenPersistTimer = null;
+  let seenPersistPending = false;
+
   function persistSeenMaps() {
+    if (seenPersistTimer) {
+      clearTimeout(seenPersistTimer);
+      seenPersistTimer = null;
+    }
+    seenPersistPending = false;
     if (isDemoMode || !storage) return;
     try {
       storage.setItem('dsh_seen_v4', JSON.stringify(seenMap));
       storage.setItem('dsh_seen_sig_v1', JSON.stringify(seenSigMap));
     } catch { }
+  }
+
+  function schedulePersistSeenMaps() {
+    if (isDemoMode || !storage) return;
+    if (!windowRef || typeof windowRef.addEventListener !== 'function') {
+      persistSeenMaps();
+      return;
+    }
+    seenPersistPending = true;
+    if (seenPersistTimer) return;
+    seenPersistTimer = setTimeout(() => {
+      seenPersistTimer = null;
+      if (seenPersistPending) persistSeenMaps();
+    }, 200);
+    if (typeof seenPersistTimer?.unref === 'function') {
+      seenPersistTimer.unref();
+    }
+  }
+
+  if (windowRef && typeof windowRef.addEventListener === 'function') {
+    windowRef.addEventListener('pagehide', () => {
+      if (seenPersistPending) persistSeenMaps();
+    });
   }
 
   function ensureOptimisticMsgsMap() {
@@ -277,13 +308,53 @@ export function createSessionStore(deps = {}) {
     for (const h of hubState.hosts || []) {
       if (filterHostId && filterHostId !== 'ALL_HOSTS' && h.hostId !== filterHostId) continue;
       const tasks = h.bridgeState?.tasks || [];
+      const isHostOnlineNow = isHostLiveOnline(h);
       const localSettling = (windowRef && windowRef.__dshSettlingApprovals) || {};
-      const approvals = (h.bridgeState?.approvals || []).map(a => {
-        if (a?.code && localSettling[a.code] && nowMs - localSettling[a.code].at < 45000 && !a.lastError) {
-          return { ...a, settling: true, settlingDecision: localSettling[a.code].decision };
+      const approvalByAgent = new Map();
+      for (const a of h.bridgeState?.approvals || []) {
+        if (!a || !a.agentId || approvalByAgent.has(a.agentId)) continue;
+        if (a.code && localSettling[a.code] && nowMs - localSettling[a.code].at < 45000 && !a.lastError) {
+          approvalByAgent.set(a.agentId, { ...a, settling: true, settlingDecision: localSettling[a.code].decision });
+        } else {
+          approvalByAgent.set(a.agentId, a);
         }
-        return a;
-      });
+      }
+      const pendingPromptByAgent = new Map();
+      for (const c of h.pendingCommands || []) {
+        if (!c || !c.agentId || (c.type !== 'prompt' && c.type !== 'steer')) continue;
+        let arr = pendingPromptByAgent.get(c.agentId);
+        if (!arr) {
+          arr = [];
+          pendingPromptByAgent.set(c.agentId, arr);
+        }
+        arr.push(c);
+      }
+      const inflightPromptByAgent = new Map();
+      for (const c of h.inflightCommands || []) {
+        if (!c || !c.agentId || (c.type !== 'prompt' && c.type !== 'steer')) continue;
+        let arr = inflightPromptByAgent.get(c.agentId);
+        if (!arr) {
+          arr = [];
+          inflightPromptByAgent.set(c.agentId, arr);
+        }
+        arr.push(c);
+      }
+      const expiredByAgent = new Map();
+      const cancelledOrFailedIds = new Set();
+      for (const r of h.recentResults || []) {
+        if (!r) continue;
+        if (r.id && (r.cancelled || r.ok === false)) {
+          cancelledOrFailedIds.add(r.id);
+        }
+        if (r.expired && (r.type === 'prompt' || r.type === 'steer') && r.agentId && r.text) {
+          let arr = expiredByAgent.get(r.agentId);
+          if (!arr) {
+            arr = [];
+            expiredByAgent.set(r.agentId, arr);
+          }
+          arr.push(r);
+        }
+      }
       for (const t of tasks) {
         if (t?.isSubagent || t?.origin === 'subagent' || t?.parentConversationId) {
           continue;
@@ -307,7 +378,7 @@ export function createSessionStore(deps = {}) {
           continue;
         }
         const ts = t.updatedAt || t.lastActivity || 0;
-        const pendingApp = approvals.find(a => a.agentId === t.id);
+        const pendingApp = approvalByAgent.get(t.id);
         const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
         const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
         let wireTranscript = rawWireTranscript;
@@ -348,23 +419,11 @@ export function createSessionStore(deps = {}) {
             isRunning: isTaskRunningOrApproval,
           });
         }
-        const pendingPromptCmds = (h.pendingCommands || []).filter(
-          c => c && c.agentId === t.id && (c.type === 'prompt' || c.type === 'steer')
-        );
-        const inflightPromptCmds = (h.inflightCommands || []).filter(
-          c => c && c.agentId === t.id && (c.type === 'prompt' || c.type === 'steer')
-        );
-        const isHostOnlineNow = isHostLiveOnline(h);
+        const pendingPromptCmds = pendingPromptByAgent.get(t.id) || [];
+        const inflightPromptCmds = inflightPromptByAgent.get(t.id) || [];
         const queuedCmds = pendingPromptCmds.filter(c => c.queued || !isHostOnlineNow);
         const dispatchingCmds = pendingPromptCmds.filter(c => !c.queued && isHostOnlineNow);
-        const expiredCmds = (h.recentResults || []).filter(
-          r => r && r.expired && (r.type === 'prompt' || r.type === 'steer') && r.agentId === t.id && r.text
-        );
-        const cancelledOrFailedIds = new Set(
-          (h.recentResults || [])
-            .filter(r => r && r.id && (r.cancelled || r.ok === false))
-            .map(r => r.id)
-        );
+        const expiredCmds = expiredByAgent.get(t.id) || [];
         const optimisticList = optMap[t.id] || [];
         const serverConcludedAt = t.status === 'idle' && !t.isMidTurn
           ? Math.max(Number(t.lastConclusionAt) || 0, t.turnState === 'conclusion' ? (Number(t.updatedAt) || 0) : 0)
@@ -697,7 +756,7 @@ export function createSessionStore(deps = {}) {
     });
 
     if (seenDirty && !isDemoMode) {
-      persistSeenMaps();
+      schedulePersistSeenMaps();
     }
 
     return sortNormalizedSessions(list);

@@ -1,14 +1,23 @@
 import { h, Fragment } from 'preact';
 import { createPortal } from 'preact/compat';
+import { useEffect, useState } from 'preact/hooks';
 import { isNativeIosShell } from '../voice/walkAudio';
 import { diagnoseVoiceCombination } from '../voice/provider-routing.js';
-import { VoiceProviderSheet } from './VoiceProviderSheet';
 import {
   DEFAULT_CONFIG,
   apiCall,
   computeWalkStatusPresentation,
   toast,
 } from '../voice/walkHelpers';
+
+let cachedVoiceProviderSheet: any = null;
+function loadVoiceProviderSheet() {
+  if (cachedVoiceProviderSheet) return Promise.resolve(cachedVoiceProviderSheet);
+  return import('./VoiceProviderSheet').then(m => {
+    cachedVoiceProviderSheet = m.VoiceProviderSheet;
+    return cachedVoiceProviderSheet;
+  });
+}
 import { useWalkSessionState } from '../voice/useWalkSessionContext';
 import { useWalkBriefingAndQueue } from '../voice/useWalkBriefingAndQueue';
 import { useWalkAudioPipeline } from '../voice/useWalkAudioPipeline';
@@ -24,6 +33,8 @@ export function VoiceCopilotSheets() {
   useWalkStreamAndBench(bag);
   useWalkWindowBridge(bag);
 
+  const [ProviderSheetComp, setProviderSheetComp] = useState<any>(() => cachedVoiceProviderSheet);
+
   const {
     walkOpen, walkExpanded, aiTabActive, chatScreenOpen, labOpen, labInitialView, labEditCredId,
     config, loadingCfg, soundChecking, soundCheckMsg, walkPhase, micLevel, wakeLocked,
@@ -33,6 +44,12 @@ export function VoiceCopilotSheets() {
     walkTextInputOpen, walkTextDraft, walkPrefsOpen, hubSummary,
     benchDryRun, benchText, benchRunning, benchRecording, benchReport,
   } = bag.state;
+
+  useEffect(() => {
+    if (labOpen && !ProviderSheetComp) {
+      void loadVoiceProviderSheet().then(comp => setProviderSheetComp(() => comp)).catch(() => {});
+    }
+  }, [labOpen, ProviderSheetComp]);
   const {
     setWalkOpen, setWalkExpanded, setLabOpen, setLabEditCredId, setSoundCheckMsg,
     setWalkPhase, setQueueExpanded, setWalkTextInputOpen, setWalkTextDraft, setWalkPrefsOpen,
@@ -227,37 +244,39 @@ export function VoiceCopilotSheets() {
         />
       )}
 
-      {/* 2. 独立拆出的 DeepSeek-Harness 风格 Provider 列表与默认路由配置抽屉 */}
-      <VoiceProviderSheet
-        open={labOpen}
-        onClose={() => {
-          setLabOpen(false);
-          setLabEditCredId('');
-        }}
-        config={config}
-        loadingCfg={loadingCfg}
-        initialView={labInitialView}
-        initialEditCredId={labEditCredId}
-        onConfigChange={handleConfigChange}
-        onUpdatePrefs={updatePrefPatch}
-        onSoundCheck={handleQuickSoundCheck}
-        onUnlockAudio={() => playerRef.current?.unlockAudio()}
-        onPlayTestAudio={(b64, mime) => playerRef.current?.playAudioBase64(b64, mime) ?? Promise.resolve(false)}
-        soundChecking={soundChecking}
-        soundCheckMsg={soundCheckMsg}
-        onClearSoundCheckMsg={() => setSoundCheckMsg(null)}
-        onRunBenchTurn={() => runBenchTurn()}
-        onToggleBenchVoice={toggleBenchVoiceCapture}
-        benchDryRun={benchDryRun}
-        onSetBenchDryRun={setBenchDryRun}
-        benchText={benchText}
-        onSetBenchText={setBenchText}
-        benchRunning={benchRunning}
-        benchRecording={benchRecording}
-        benchReport={benchReport}
-        apiCall={apiCall}
-        toast={toast}
-      />
+      {/* 2. 独立拆出的 DeepSeek-Harness 风格 Provider 列表与默认路由配置抽屉 (打开时才懒加载挂载) */}
+      {labOpen && ProviderSheetComp && (
+        <ProviderSheetComp
+          open={labOpen}
+          onClose={() => {
+            setLabOpen(false);
+            setLabEditCredId('');
+          }}
+          config={config}
+          loadingCfg={loadingCfg}
+          initialView={labInitialView}
+          initialEditCredId={labEditCredId}
+          onConfigChange={handleConfigChange}
+          onUpdatePrefs={updatePrefPatch}
+          onSoundCheck={handleQuickSoundCheck}
+          onUnlockAudio={() => playerRef.current?.unlockAudio()}
+          onPlayTestAudio={(b64: string, mime: string) => playerRef.current?.playAudioBase64(b64, mime) ?? Promise.resolve(false)}
+          soundChecking={soundChecking}
+          soundCheckMsg={soundCheckMsg}
+          onClearSoundCheckMsg={() => setSoundCheckMsg(null)}
+          onRunBenchTurn={() => runBenchTurn()}
+          onToggleBenchVoice={toggleBenchVoiceCapture}
+          benchDryRun={benchDryRun}
+          onSetBenchDryRun={setBenchDryRun}
+          benchText={benchText}
+          onSetBenchText={setBenchText}
+          benchRunning={benchRunning}
+          benchRecording={benchRecording}
+          benchReport={benchReport}
+          apiCall={apiCall}
+          toast={toast}
+        />
+      )}
     </Fragment>
   );
 }

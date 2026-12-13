@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto'
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import {
   ACTIVE_HEARTBEAT_WINDOW_MS,
   APPROVAL_SETTLED_COOL_MS,
@@ -7,6 +9,32 @@ import {
   MAX_SHARES,
   MAX_SNAPSHOTS,
 } from './constants.js'
+
+function getBlobFilePath(stateFile, kind, id) {
+  if (!stateFile || !id) return ''
+  const safeId = String(id).replace(/[^a-zA-Z0-9._-]/g, '_')
+  return join(dirname(stateFile), 'blobs', kind, `${safeId}.bin`)
+}
+
+function writeExternalBlobSync(filePath, content) {
+  if (!filePath) return false
+  try {
+    mkdirSync(dirname(filePath), { recursive: true })
+    writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function unlinkExternalBlobSafe(filePath) {
+  if (!filePath) return
+  try {
+    unlinkSync(filePath)
+  } catch {
+    // ignore missing file
+  }
+}
 
 export const commandsAndSharesMethods = {
   createShare({
@@ -23,6 +51,10 @@ export const commandsAndSharesMethods = {
     }
     const id = `shr-${this.now().toString(36)}-${randomBytes(12).toString('hex')}`
     const sizeBytes = Buffer.from(ciphertextBase64, 'base64').length
+    const blobPath = getBlobFilePath(this.stateFile, 'shares', id)
+    const externalized = blobPath
+      ? writeExternalBlobSync(blobPath, JSON.stringify({ ivBase64, ciphertextBase64 }))
+      : false
     const entry = {
       id,
       title: String(title || '加密会话分享').slice(0, 120),
@@ -31,16 +63,17 @@ export const commandsAndSharesMethods = {
       agentId: String(agentId || ''),
       messageCount: Number(messageCount) || 0,
       sizeBytes,
-      ivBase64,
-      ciphertextBase64,
+      ...(externalized ? { blobPath } : { ivBase64, ciphertextBase64 }),
       createdAt: this.now(),
     }
     this.shares.set(id, entry)
     while (this.shares.size > MAX_SHARES) {
       const oldest = this.shares.keys().next().value
+      const evicted = this.shares.get(oldest)
+      if (evicted?.blobPath) unlinkExternalBlobSafe(evicted.blobPath)
       this.shares.delete(oldest)
     }
-    void this.persist()
+    this.schedulePersist()
     return {
       id: entry.id,
       title: entry.title,
@@ -70,10 +103,23 @@ export const commandsAndSharesMethods = {
   },
 
   getShare(shareId) {
-    return this.shares.get(shareId) || null
+    const entry = this.shares.get(shareId)
+    if (!entry) return null
+    if (entry.ciphertextBase64 && entry.ivBase64) return entry
+    if (entry.blobPath) {
+      try {
+        const blob = JSON.parse(readFileSync(entry.blobPath, 'utf8'))
+        return { ...entry, ivBase64: blob.ivBase64 || '', ciphertextBase64: blob.ciphertextBase64 || '' }
+      } catch {
+        return null
+      }
+    }
+    return entry
   },
 
   deleteShare(shareId) {
+    const existing = this.shares.get(shareId)
+    if (existing?.blobPath) unlinkExternalBlobSafe(existing.blobPath)
     const ok = this.shares.delete(shareId)
     for (const host of this.hosts.values()) {
       if (
@@ -411,6 +457,8 @@ export const commandsAndSharesMethods = {
     if (!dataBase64) throw new Error('Snapshot dataBase64 is empty')
     const id = `snap-${this.now().toString(36)}-${randomBytes(8).toString('hex')}`
     const safeMeta = authHostId ? { ...meta, hostId: authHostId } : { ...meta }
+    const blobPath = getBlobFilePath(this.stateFile, 'snapshots', id)
+    const externalized = blobPath ? writeExternalBlobSync(blobPath, dataBase64) : false
     const entry = {
       id,
       createdAt: this.now(),
@@ -418,11 +466,13 @@ export const commandsAndSharesMethods = {
         ...safeMeta,
         compressedBytes: Number(safeMeta.compressedBytes) || Buffer.from(dataBase64, 'base64').length,
       },
-      dataBase64,
+      ...(externalized ? { blobPath } : { dataBase64 }),
     }
     this.snapshots.set(id, entry)
     while (this.snapshots.size > MAX_SNAPSHOTS) {
       const oldestKey = this.snapshots.keys().next().value
+      const evicted = this.snapshots.get(oldestKey)
+      if (evicted?.blobPath) unlinkExternalBlobSafe(evicted.blobPath)
       this.snapshots.delete(oldestKey)
     }
 
@@ -471,12 +521,25 @@ export const commandsAndSharesMethods = {
   },
 
   getSnapshot(snapshotId) {
-    return this.snapshots.get(snapshotId) || null
+    const entry = this.snapshots.get(snapshotId)
+    if (!entry) return null
+    if (entry.dataBase64) return entry
+    if (entry.blobPath) {
+      try {
+        const dataBase64 = readFileSync(entry.blobPath, 'utf8')
+        return { ...entry, dataBase64 }
+      } catch {
+        return null
+      }
+    }
+    return entry
   },
 
   deleteSnapshot(snapshotId) {
+    const existing = this.snapshots.get(snapshotId)
+    if (existing?.blobPath) unlinkExternalBlobSafe(existing.blobPath)
     const ok = this.snapshots.delete(snapshotId)
-    void this.persist()
+    this.schedulePersist()
     return { ok }
   },
 
@@ -520,6 +583,11 @@ export const commandsAndSharesMethods = {
       updatedAt: this.now(),
     }
     this.migrations.set(migrationId, job)
+    while (this.migrations.size > 30) {
+      const oldestMig = this.migrations.keys().next().value
+      if (!oldestMig) break
+      this.migrations.delete(oldestMig)
+    }
 
     const queued = this.queueCommand(sourceHostId, {
       type: 'export_snapshot',
@@ -534,6 +602,8 @@ export const commandsAndSharesMethods = {
   },
 
   onCommandResult(hostId, res = {}) {
+    this._cachedFullStateFull = null
+    this._cachedFullStateLite = null
     const now = this.now()
     const host = this.hosts.get(hostId)
     if (res.type === 'revert_to_step' && res.ok && res.agentId) {

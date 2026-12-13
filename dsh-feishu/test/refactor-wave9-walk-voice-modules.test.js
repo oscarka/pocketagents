@@ -139,7 +139,8 @@ test('Wave 9 modular architecture: VoiceCopilotSheets slimmed under 300 lines an
   assert.match(sheetsSrc, /useWalkWindowBridge/)
   assert.match(sheetsSrc, /<WalkCanvas/)
   assert.match(sheetsSrc, /<WalkMiniBar/)
-  assert.match(sheetsSrc, /<VoiceProviderSheet/)
+  assert.match(sheetsSrc, /import\(['"]\.\/VoiceProviderSheet['"]\)/)
+  assert.match(sheetsSrc, /<ProviderSheetComp/)
 })
 
 test('LocalVoiceWakeDetector: rejects steady room noise & brief knocks, wakes reliably on sustained speech & respects cooldown', () => {

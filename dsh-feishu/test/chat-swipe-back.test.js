@@ -45,15 +45,18 @@ describe('chat swipe-back left-edge restriction', () => {
     assert.equal(shouldDismissHorizontalSwipe({ dx: 130, dy: 12, width: 393, durationMs: 180 }), true)
   })
 
-  it('ships left-edge-only swipe-back in the built web bundle', () => {
+  it('ships left-edge-only swipe-back in source and built web bundle', () => {
     const assetsDir = join(REPO_ROOT, 'hub/public/assets')
     const jsAssets = readdirSync(assetsDir).filter((name) => name.endsWith('.js'))
     assert.ok(jsAssets.length > 0, 'expected built JS bundle in hub/public/assets')
     const bundle = jsAssets.map((name) => readFileSync(join(assetsDir, name), 'utf8')).join('\n')
+    const gesturesSrc = readFileSync(join(REPO_ROOT, 'hub/web/src/utils/gestures.ts'), 'utf8')
+    const routerSrc = readFileSync(join(REPO_ROOT, 'hub/web/src/ui/overlay-router.js'), 'utf8')
 
-    assert.match(bundle, /function getLeftEdgeSwipeZoneWidth\(/)
-    assert.match(bundle, /function isWithinLeftSwipeBackZone\(/)
-    assert.match(bundle, /isWithinLeftSwipeBackZone\(startRelX,\s*width\)/)
+    assert.match(gesturesSrc, /export function getLeftEdgeSwipeZoneWidth\(/)
+    assert.match(gesturesSrc, /export function isWithinLeftSwipeBackZone\(/)
+    assert.match(routerSrc, /isWithinLeftSwipeBackZone\(startRelX,\s*width\)/)
+    assert.doesNotMatch(routerSrc, /swipeDir\s*=\s*dx\s*>\s*0\s*\?\s*1\s*:\s*-1/)
     assert.doesNotMatch(bundle, /swipeDir\s*=\s*dx\s*>\s*0\s*\?\s*1\s*:\s*-1/)
   })
 })

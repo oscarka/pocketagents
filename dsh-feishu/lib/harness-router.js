@@ -201,35 +201,38 @@ export class HarnessRouter {
   }
 
   async listExternalSessions(options = {}) {
-    const all = []
-    for (const adapter of this.adapters.values()) {
-      if (typeof adapter.listSessions !== 'function') continue
-      try {
-        const list = await adapter.listSessions(options)
-        const decorated = []
-        if (Array.isArray(list)) {
-          for (const item of list) {
-            decorated.push(decorateTaskMetadata(item, { now: options.now }))
+    const adapters = [...this.adapters.values()].filter(a => typeof a.listSessions === 'function')
+    const settled = await Promise.all(
+      adapters.map(async adapter => {
+        try {
+          const list = await adapter.listSessions(options)
+          const decorated = []
+          if (Array.isArray(list)) {
+            for (const item of list) {
+              decorated.push(decorateTaskMetadata(item, { now: options.now }))
+            }
           }
-        }
-        this.lastKnownGoodByAdapter.set(adapter.id, decorated)
-        this.lastAdapterErrors.delete(adapter.id)
-        all.push(...decorated)
-      } catch (err) {
-        // Isolate adapter errors and preserve last-known-good sessions so UI never flickers on transient read errors
-        const errMsg = err?.message || String(err)
-        this.lastAdapterErrors.set(adapter.id, errMsg)
-        const fallback = this.lastKnownGoodByAdapter.get(adapter.id) || []
-        for (const item of fallback) {
-          all.push({
+          this.lastKnownGoodByAdapter.set(adapter.id, decorated)
+          this.lastAdapterErrors.delete(adapter.id)
+          return decorated
+        } catch (err) {
+          // Isolate adapter errors and preserve last-known-good sessions so UI never flickers on transient read errors
+          const errMsg = err?.message || String(err)
+          this.lastAdapterErrors.set(adapter.id, errMsg)
+          const fallback = this.lastKnownGoodByAdapter.get(adapter.id) || []
+          return fallback.map(item => ({
             ...item,
             stateMeta: {
               ...(item.stateMeta || {}),
               lastScanError: errMsg,
             },
-          })
+          }))
         }
-      }
+      }),
+    )
+    const all = []
+    for (const chunk of settled) {
+      if (chunk.length > 0) all.push(...chunk)
     }
     return all
   }

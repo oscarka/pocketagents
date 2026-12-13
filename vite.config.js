@@ -33,7 +33,8 @@ export default defineConfig({
   build: {
     outDir: '../public',
     emptyOutDir: true,
-    minify: false,
+    minify: true,
+    cssMinify: true,
     rollupOptions: {
       output: {
         chunkFileNames: 'assets/vendor-[name]-[hash].js',

@@ -425,7 +425,13 @@ export async function discoverAntigravityPlugins({
     }
   }
 
-  return cachedAgyPlugins || []
+  const fallback = cachedAgyPlugins || []
+  // Cache empty/unavailable result for 30s so closed IDE / missing `agy` never spawns `ps` + `agy` every 1.5s
+  if (execImpl === execFileAsync && fetchImpl === globalThis.fetch) {
+    cachedAgyPlugins = fallback
+    cachedAgyPluginsAt = now
+  }
+  return fallback
 }
 
 /**

@@ -94,11 +94,11 @@ export class HubCore {
     this.fsHotCache = new Map()
     this.mediaStreamCache = new Map()
     this.mediaStreamCacheBytes = 0
-    this.mediaStreamCacheMaxBytes = 24 * 1024 * 1024
+    this.mediaStreamCacheMaxBytes = Math.max(4, Number(process.env.HUB_MEDIA_CACHE_MB || 12)) * 1024 * 1024
     this.mediaStreamCacheMaxEntries = 60
     this.hlsSegmentCache = new Map()
     this.hlsSegmentCacheBytes = 0
-    this.hlsSegmentCacheMaxBytes = 32 * 1024 * 1024
+    this.hlsSegmentCacheMaxBytes = Math.max(6, Number(process.env.HUB_HLS_CACHE_MB || 16)) * 1024 * 1024
     this.hlsSegmentCacheMaxEntries = 120
     this.hlsPlaylistCache = new Map()
     this.hlsPlaylistCacheMaxEntries = 80
@@ -106,6 +106,76 @@ export class HubCore {
     this.stateSeq = 1
     this._persistInFlight = null
     this._persistQueued = false
+    this._cachedFullStateFull = null
+    this._cachedFullStateLite = null
+    this._janitorTimer = setInterval(() => {
+      try {
+        this.runMemoryJanitor()
+      } catch {
+        // ignore janitor error
+      }
+    }, 60_000)
+    this._janitorTimer.unref?.()
+  }
+
+  runMemoryJanitor(now = this.now()) {
+    // 1. Expire old commandResultsById (>10 min; transcript-heavy results >2 min)
+    for (const [cmdId, entry] of this.commandResultsById.entries()) {
+      const age = now - Number(entry?._cachedAt || entry?.at || 0)
+      const ttl = Array.isArray(entry?.transcript) ? 2 * 60_000 : 10 * 60_000
+      if (age > ttl) this.commandResultsById.delete(cmdId)
+    }
+    // 2. Cap & expire fullTranscriptCache (>30 min or >30 entries)
+    for (const [k, entry] of this.fullTranscriptCache.entries()) {
+      if (!entry || now - Number(entry.cachedAt || entry.at || 0) > 30 * 60_000) {
+        this.fullTranscriptCache.delete(k)
+      }
+    }
+    while (this.fullTranscriptCache.size > 30) {
+      const oldest = this.fullTranscriptCache.keys().next().value
+      if (!oldest) break
+      this.fullTranscriptCache.delete(oldest)
+    }
+    // 3. Expire stale filePreviewHistory (>30 min) and cap to 40 entries
+    for (const [k, entry] of this.filePreviewHistory.entries()) {
+      if (!entry || now - Number(entry.at || 0) > 30 * 60_000) {
+        this.filePreviewHistory.delete(k)
+      }
+    }
+    while (this.filePreviewHistory.size > 40) {
+      const oldest = this.filePreviewHistory.keys().next().value
+      if (!oldest) break
+      this.filePreviewHistory.delete(oldest)
+    }
+    // 4. Expire stale fsHotCache / mediaStreamCache / hlsSegmentCache entries
+    for (const [k, entry] of this.fsHotCache.entries()) {
+      if (!entry || now - Number(entry.cachedAt || entry.at || 0) > 10 * 60_000) {
+        this.fsHotCache.delete(k)
+      }
+    }
+    for (const [k, entry] of this.mediaStreamCache.entries()) {
+      if (!entry || (entry.expiresAt && now > entry.expiresAt)) {
+        this.mediaStreamCacheBytes = Math.max(0, this.mediaStreamCacheBytes - (Number(entry?.bytes) || 0))
+        this.mediaStreamCache.delete(k)
+      }
+    }
+    for (const [k, entry] of this.hlsSegmentCache.entries()) {
+      if (!entry || (entry.expiresAt && now > entry.expiresAt)) {
+        this.hlsSegmentCacheBytes = Math.max(0, this.hlsSegmentCacheBytes - (Number(entry?.bytes) || 0))
+        this.hlsSegmentCache.delete(k)
+      }
+    }
+    // 5. Bound unsubscribedEndpoints & migrations
+    while (this.unsubscribedEndpoints.size > 500) {
+      const oldest = this.unsubscribedEndpoints.values().next().value
+      if (!oldest) break
+      this.unsubscribedEndpoints.delete(oldest)
+    }
+    while (this.migrations.size > 30) {
+      const oldest = this.migrations.keys().next().value
+      if (!oldest) break
+      this.migrations.delete(oldest)
+    }
   }
 
   onStateChange(listener) {
@@ -163,6 +233,8 @@ export class HubCore {
 
   emitStateChange(event = 'state') {
     this.stateSeq += 1
+    this._cachedFullStateFull = null
+    this._cachedFullStateLite = null
     if (this.sseListeners.size === 0) return
     const fullState = this.getFullState()
     for (const listener of this.sseListeners) {

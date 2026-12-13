@@ -14,9 +14,13 @@ import {
 } from './approval-and-tools.js'
 import { parseSummaryModifiedMs, resolveAntigravityModelLabel } from './hub-rpc.js'
 
+const truncatedStepContentCache = new Map()
+const MAX_TRUNCATED_STEP_CACHE = 32
+
 /**
  * When `transcript.jsonl` has `"truncated_fields": ["content"]` on `PLANNER_RESPONSE` steps,
  * hydrate the full untruncated `content` from `transcript_full.jsonl` in the same directory.
+ * Cached by `(fullPath, mtimeMs, size)` so active turns never re-allocate 8 MB unnecessarily.
  */
 export async function loadTruncatedStepContents(compactPath, rawCompactText) {
   if (!compactPath || !compactPath.endsWith('transcript.jsonl')) return null
@@ -26,6 +30,13 @@ export async function loadTruncatedStepContents(compactPath, rawCompactText) {
   try {
     const st = await stat(fullPath)
     if (!st.isFile() || st.size <= 0) return null
+    const cacheSig = `${Math.round(st.mtimeMs)}:${st.size}`
+    const cached = truncatedStepContentCache.get(fullPath)
+    if (cached && cached.sig === cacheSig) {
+      truncatedStepContentCache.delete(fullPath)
+      truncatedStepContentCache.set(fullPath, cached)
+      return cached.map
+    }
     const maxBytes = 8 * 1024 * 1024 // Read up to the last 8MB of transcript_full.jsonl
     const readLen = Math.min(st.size, maxBytes)
     const offset = Math.max(0, st.size - readLen)
@@ -56,7 +67,14 @@ export async function loadTruncatedStepContents(compactPath, rawCompactText) {
         // ignore partial/invalid line
       }
     }
-    return map.size > 0 ? map : null
+    const result = map.size > 0 ? map : null
+    truncatedStepContentCache.set(fullPath, { sig: cacheSig, map: result })
+    while (truncatedStepContentCache.size > MAX_TRUNCATED_STEP_CACHE) {
+      const oldest = truncatedStepContentCache.keys().next().value
+      if (!oldest) break
+      truncatedStepContentCache.delete(oldest)
+    }
+    return result
   } catch {
     if (fh) {
       try { await fh.close() } catch { }
@@ -96,7 +114,7 @@ function extractAntigravityErrorStepText(step) {
     || step.error_message
     || (typeof step.error === 'string' ? step.error : '')
     || (typeof step.message === 'string' ? step.message : '')
-  return cleanForChat(redactText(String(raw || '').trim()), 400)
+  return cleanForChat(String(raw || '').trim(), 400)
 }
 
 /**
@@ -439,8 +457,8 @@ export function parseAntigravityTranscript(jsonlText, {
         continue
       }
 
-      const asstText = cleanForChat(redactText(rawContent), 48000)
-      const thinkingText = cleanForChat(redactText(rawThinking), 8000)
+      const asstText = cleanForChat(rawContent, 48000)
+      const thinkingText = cleanForChat(rawThinking, 8000)
       if (asstText) {
         lastOutput = asstText.slice(0, 600)
         trailingError = null
@@ -687,7 +705,7 @@ export function parseAntigravityTranscript(jsonlText, {
     && liveError?.message
     && lastConclusionAt < lastUserInputAt
   ) {
-    const liveErrText = cleanForChat(redactText(String(liveError.message || '').trim()), 400)
+    const liveErrText = cleanForChat(String(liveError.message || '').trim(), 400)
     if (liveErrText) {
       trailingError = {
         text: liveErrText,
@@ -973,7 +991,8 @@ export function parseAntigravityTranscript(jsonlText, {
       mergedTranscript.push({ ...item })
     }
   }
-  for (const m of mergedTranscript) {
+  for (let mIdx = 0; mIdx < mergedTranscript.length; mIdx += 1) {
+    const m = mergedTranscript[mIdx]
     delete m._thoughtList
     delete m._textList
     delete m._toolList
@@ -991,7 +1010,7 @@ export function parseAntigravityTranscript(jsonlText, {
         m.isToolStepOnly = false
       }
     }
-    m.index = mergedTranscript.indexOf(m)
+    m.index = mIdx
   }
 
   const slicedTranscript = mergedTranscript.slice(-maxMessages)

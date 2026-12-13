@@ -16,33 +16,22 @@ function captureObjectKeyStrings(obj, omitKeys = null) {
   return map
 }
 
-function diffObjectAgainstDigest(prevMap, nextObj, omitKeys = null) {
+function diffDigestMaps(prevMap, nextMap, nextObj) {
   const changed = {}
   const deleted = []
   let hasChanged = false
-  const seen = new Set()
 
-  if (nextObj && typeof nextObj === 'object') {
-    for (const [k, v] of Object.entries(nextObj)) {
-      if (omitKeys && omitKeys.has(k)) continue
-      seen.add(k)
-      if (v === undefined) {
-        if (prevMap.has(k)) {
-          deleted.push(k)
-          hasChanged = true
-        }
-        continue
-      }
-      const nextStr = JSON.stringify(v)
+  if (nextMap) {
+    for (const [k, nextStr] of nextMap.entries()) {
       if (prevMap.get(k) !== nextStr) {
-        changed[k] = v
+        changed[k] = nextObj?.[k]
         hasChanged = true
       }
     }
   }
 
   for (const prevKey of prevMap.keys()) {
-    if (!seen.has(prevKey)) {
+    if (!nextMap || !nextMap.has(prevKey)) {
       deleted.push(prevKey)
       hasChanged = true
     }
@@ -58,10 +47,12 @@ function captureHostDigest(host) {
   const safeTasks = Array.isArray(tasks) ? tasks : []
   const taskOrder = []
   const taskStrings = new Map()
+  const taskObjs = new Map()
   for (const t of safeTasks) {
     if (!t || !t.id) continue
     taskOrder.push(t.id)
     taskStrings.set(t.id, JSON.stringify(t))
+    taskObjs.set(t.id, t)
   }
   return {
     hasBridgeState: Boolean(bridgeState && typeof bridgeState === 'object'),
@@ -70,6 +61,7 @@ function captureHostDigest(host) {
     taskOrder,
     taskOrderJson: JSON.stringify(taskOrder),
     taskStrings,
+    taskObjs,
   }
 }
 
@@ -291,8 +283,8 @@ function buildTaskPatch(prevTask, nextTask) {
   return out
 }
 
-export function buildStateDelta(prevDigest, nextState, { granularTasks = false } = {}) {
-  const nextDigest = captureStateDigest(nextState)
+export function buildStateDelta(prevDigest, nextState, { granularTasks = false, nextDigest: precomputedNextDigest = null } = {}) {
+  const nextDigest = precomputedNextDigest || captureStateDigest(nextState)
   if (!prevDigest) {
     return {
       hasChanges: true,
@@ -312,7 +304,7 @@ export function buildStateDelta(prevDigest, nextState, { granularTasks = false }
 
   let hasStructuralChanges = false
 
-  const topDiff = diffObjectAgainstDigest(prevDigest.topStrings, nextState, OMITTED_TOP_KEYS)
+  const topDiff = diffDigestMaps(prevDigest.topStrings, nextDigest.topStrings, nextState)
   if (topDiff.hasChanged) {
     if (Object.keys(topDiff.changed).length > 0) {
       delta.top = topDiff.changed
@@ -355,12 +347,12 @@ export function buildStateDelta(prevDigest, nextState, { granularTasks = false }
       }
     }
 
-    const hostMetaDiff = diffObjectAgainstDigest(prevHost.hostMetaStrings, hostMeta)
+    const nextHostDigest = nextDigest.hosts.get(host.hostId)
+    const hostMetaDiff = diffDigestMaps(prevHost.hostMetaStrings, nextHostDigest.hostMetaStrings, hostMeta)
     const { tasks = [], ...bridgeMeta } = hasBridge ? bridgeState : {}
-    const bridgeMetaDiff = diffObjectAgainstDigest(prevHost.bridgeMetaStrings, bridgeMeta)
+    const bridgeMetaDiff = diffDigestMaps(prevHost.bridgeMetaStrings, nextHostDigest.bridgeMetaStrings, bridgeMeta)
 
     const safeTasks = Array.isArray(tasks) ? tasks : []
-    const nextHostDigest = nextDigest.hosts.get(host.hostId)
     const nextTaskIds = new Set(nextHostDigest.taskOrder)
     const removedTaskIds = prevHost.taskOrder.filter(id => !nextTaskIds.has(id))
     const taskOrderChanged = prevHost.taskOrderJson !== nextHostDigest.taskOrderJson
@@ -374,7 +366,7 @@ export function buildStateDelta(prevDigest, nextState, { granularTasks = false }
       if (prevTaskStr !== nextTaskStr) {
         if (granularTasks && prevTaskStr) {
           try {
-            const prevTaskObj = JSON.parse(prevTaskStr)
+            const prevTaskObj = prevHost.taskObjs?.get(t.id) || JSON.parse(prevTaskStr)
             const tPatch = buildTaskPatch(prevTaskObj, t)
             if (tPatch && JSON.stringify(tPatch).length + 32 < nextTaskStr.length) {
               taskPatches.push(tPatch)
