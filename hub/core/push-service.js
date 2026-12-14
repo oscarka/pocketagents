@@ -297,9 +297,11 @@ export const pushServiceMethods = {
       const rawAgent = String(record.data?.agentId || '-')
       const agentShort = rawAgent.length > 22 ? rawAgent.slice(0, 22) : rawAgent
       const codePart = record.data?.code ? ` code=${String(record.data.code).slice(0, 32)}` : ''
+      const badgeVal = Number(payloadObj.badgeCount)
+      const badgePart = Number.isFinite(badgeVal) && badgeVal >= 0 ? ` badge=${Math.min(99, Math.floor(badgeVal))}` : ''
       const safeTitle = String(record.title || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 48)
       console.log(
-        `[push] type=${pushType} sent=${record.sentCount}/${record.totalSubscriptions} web=${webPushSent}/${subs.length} apns=${apnsSent}/${apnsTotal} host=${hostTag} agent=${agentShort}${codePart} title=${JSON.stringify(safeTitle)}`,
+        `[push] type=${pushType} sent=${record.sentCount}/${record.totalSubscriptions} web=${webPushSent}/${subs.length} apns=${apnsSent}/${apnsTotal}${badgePart} host=${hostTag} agent=${agentShort}${codePart} title=${JSON.stringify(safeTitle)}`,
       )
     }
 
@@ -318,31 +320,95 @@ export const pushServiceMethods = {
 
   computeActionableBadgeCount(currentApprovalsCount = 0) {
     const now = this.now()
-    const liveTaskIds = new Set()
+    const BADGE_UNREAD_MAX_AGE_MS = 24 * 3600_000
+    const onlineActionableIdleTaskMap = new Map()
+    const onlineApprovalSessionIds = new Set()
     const anyKnownTaskIds = new Set()
+    let onlineApprovalsTotal = 0
+
     for (const host of this.hosts.values()) {
       const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      const hostApprovals = Array.isArray(host?.bridgeState?.approvals) ? host.bridgeState.approvals : []
       // Fix: host liveness field is `host.lastSeen` (keep `lastSeenAt` fallback for backwards compatibility)
       const isOnline = now - Number(host?.lastSeen || host?.lastSeenAt || 0) <= 60_000
+      const taskById = new Map()
       for (const t of tasks) {
         if (!t?.id) continue
-        anyKnownTaskIds.add(String(t.id))
-        if (isOnline && !shouldSuppressTaskPush(t)) {
-          liveTaskIds.add(String(t.id))
+        const tid = String(t.id)
+        anyKnownTaskIds.add(tid)
+        taskById.set(tid, t)
+      }
+      if (!isOnline) continue
+
+      const hostApprovalAgentIds = new Set()
+      for (const app of hostApprovals) {
+        const code = String(app?.code || '').trim().toUpperCase()
+        if (code) {
+          const ledger = this.approvalLedger.get(`${host.hostId}:${code}`)
+          if (ledger && (ledger.status === 'settling' || ledger.status === 'settled')) continue
+        }
+        const matchedTask = app?.agentId ? taskById.get(String(app.agentId)) : null
+        if (matchedTask && shouldSuppressTaskPush(matchedTask)) continue
+        onlineApprovalsTotal += 1
+        if (app?.agentId) {
+          const aid = String(app.agentId)
+          onlineApprovalSessionIds.add(aid)
+          hostApprovalAgentIds.add(aid)
+        }
+      }
+
+      for (const t of tasks) {
+        if (!t?.id || shouldSuppressTaskPush(t)) continue
+        const tid = String(t.id)
+        const st = String(t.status || 'unknown')
+        const isActiveNow =
+          st === 'running'
+          || st === 'approval'
+          || Boolean(t.isMidTurn)
+          || Boolean(t.hasActiveBackgroundTask)
+          || hostApprovalAgentIds.has(tid)
+          || t.turnState === 'running'
+          || t.turnState === 'approval'
+        if (!isActiveNow) {
+          onlineActionableIdleTaskMap.set(tid, t)
         }
       }
     }
+
     let unreadCount = 0
+    let clearedStale = false
     for (const [sessionId, entry] of this.sessionReadState.entries()) {
       if (!entry?.unread) continue
-      if (liveTaskIds.has(String(sessionId))) {
-        unreadCount += 1
-      } else if (!anyKnownTaskIds.has(String(sessionId)) && now - Number(entry.at || 0) > 6 * 3600_000) {
-        // Clear stale ghost unread markers for deleted/gone sessions so badge never bloats forever
+      const sid = String(sessionId)
+      const unreadAt = Number(entry.at || 0)
+      const isExpired = unreadAt > 0 && now - unreadAt > BADGE_UNREAD_MAX_AGE_MS
+      if (isExpired || (!anyKnownTaskIds.has(sid) && now - unreadAt > 6 * 3600_000)) {
+        // Clear stale >24h or deleted-session ghost unread markers so Home Screen badge never bloats forever
         entry.unread = false
+        clearedStale = true
+        continue
       }
+      if (onlineApprovalSessionIds.has(sid)) continue
+      const idleTask = onlineActionableIdleTaskMap.get(sid)
+      if (!idleTask) continue
+      const userSpokeAfterUnread =
+        Number(idleTask.lastUserInputAt || 0) > unreadAt
+        && idleTask.turnState !== 'conclusion'
+        && idleTask.turnState !== 'interrupted'
+      if (userSpokeAfterUnread) {
+        entry.unread = false
+        entry.sig = ''
+        entry.at = Math.max(unreadAt, Number(idleTask.lastUserInputAt) || 0)
+        clearedStale = true
+        continue
+      }
+      unreadCount += 1
     }
-    return Math.max(1, Number(currentApprovalsCount || 0) + unreadCount)
+    if (clearedStale) {
+      this.schedulePersist()
+    }
+    const effectiveApprovals = Math.max(onlineApprovalsTotal, Number(currentApprovalsCount) || 0)
+    return Math.max(1, effectiveApprovals + unreadCount)
   },
 
   detectAndTriggerWebPush(hostId, hostName, bridgeState) {
@@ -629,6 +695,26 @@ export const pushServiceMethods = {
       }
       if (!isInterruptedIdle && !isExplicitErrorStatus) {
         cancelPendingFailure(key)
+      }
+
+      // If the user resumed this session on the computer (running / approval / newer user input)
+      // or if an unvisited unread marker is >24h old, auto-clear the superseded unread flag so
+      // Home Screen badge counts and server read state never stay stuck on stale items.
+      const existingReadForTask = this.sessionReadState.get(task.id)
+      if (existingReadForTask?.unread) {
+        const nowMs = this.now()
+        const unreadAt = Number(existingReadForTask.at || 0)
+        const userResumedTurn =
+          effectiveStatus === 'running'
+          || effectiveStatus === 'approval'
+          || (Number(task.lastUserInputAt || 0) > unreadAt && !isConcludedIdle && !isInterruptedIdle)
+        const expiredUnread = unreadAt > 0 && nowMs - unreadAt > 24 * 3600_000
+        if (userResumedTurn || expiredUnread) {
+          existingReadForTask.unread = false
+          existingReadForTask.sig = ''
+          existingReadForTask.at = Math.max(unreadAt, Number(task.lastUserInputAt) || 0)
+          this.schedulePersist()
+        }
       }
 
       const conclusionContentSig = isConcludedIdle
