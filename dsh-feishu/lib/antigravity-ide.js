@@ -12,6 +12,9 @@
  * - meta-and-plugins.js   : Pin/title sync & official agy plugin management
  * - revert.js             : Revert preview, code/chat rollback & ephemeral revert hub
  */
+import { knownSubagentConvIds } from './antigravity/shared-utils.js'
+import { isKnownLiveSubagentConvId } from './antigravity/hub-rpc.js'
+
 export {
   AGY_IDE_PREFIX,
   isAntigravityIdeSessionId,
@@ -19,6 +22,12 @@ export {
   inferWorkspaceFromPath,
   getDefaultAntigravityBrainDirs,
 } from './antigravity/shared-utils.js'
+
+export function isKnownAntigravitySubagentConvId(convId) {
+  const cid = String(convId || '').trim()
+  if (!cid) return false
+  return knownSubagentConvIds.has(cid) || isKnownLiveSubagentConvId(cid)
+}
 
 export {
   parseAntigravityUserInput,

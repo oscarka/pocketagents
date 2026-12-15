@@ -39,6 +39,7 @@ export function createSyncEngine(deps = {}) {
     hasActiveUserInputInProgress = () => false,
     clearHomeScreenAppBadge = () => {},
     onSseConnectGoalCopilotProbe = () => {},
+    onFastApprovalUpdate = null,
     EventSourceImpl = typeof EventSource !== 'undefined' ? EventSource : null,
     storage = typeof localStorage !== 'undefined' ? localStorage : null,
     sessionStoreRef = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
@@ -64,11 +65,13 @@ export function createSyncEngine(deps = {}) {
   let stateFetchInFlight = false;
   let inFlightStatePromise = null;
   let inFlightStateToken = '';
+  let inFlightPreferFull = false;
   let activeFetchController = null;
   let activeFetchStartedAt = 0;
   let inFlightNeedsFollowup = false;
   let inFlightFollowupMinSeq = 0;
   let lastStateFetchAt = 0;
+  let lastPushTapSyncAt = 0;
   let stateFetchSeq = 0;
   let consecutiveStateFetchFailures = 0;
 
@@ -449,26 +452,41 @@ export function createSyncEngine(deps = {}) {
         try { activeFetchController?.abort(); } catch { }
         activeFetchController = null;
         inFlightStatePromise = null;
+        inFlightPreferFull = false;
         stateFetchInFlight = false;
         inFlightNeedsFollowup = false;
         inFlightFollowupMinSeq = 0;
       } else {
         if (forceFresh) {
-          inFlightNeedsFollowup = true;
-          inFlightFollowupMinSeq = minSeq > 0 ? Math.max(inFlightFollowupMinSeq, minSeq) : 0;
+          const fetchJustStarted = activeFetchStartedAt > 0 && now() - activeFetchStartedAt < 800;
+          const satisfiesFull = inFlightPreferFull || !preferFull;
+          if (minSeq > 0) {
+            inFlightNeedsFollowup = true;
+            inFlightFollowupMinSeq = Math.max(inFlightFollowupMinSeq, minSeq);
+          } else if (!fetchJustStarted || !satisfiesFull) {
+            // Coalesce bursty wake triggers (e.g. native push tap + __dshOnAppForeground + visibilitychange
+            // firing within ~50ms) onto the single in-flight fetch instead of queuing a duplicate 160KB download!
+            inFlightNeedsFollowup = true;
+            inFlightFollowupMinSeq = 0;
+          }
+          if (preferFull) {
+            inFlightPreferFull = true;
+          }
         }
         return inFlightStatePromise;
       }
     }
     inFlightStateToken = reqToken;
+    inFlightPreferFull = Boolean(preferFull || hasLoadedInitialState);
     const currentPromise = (async () => {
       let res = await runSingleStateFetch({ silent, preferFull });
       const latestSeq = Number(getHubState()?.stateSeq || 0);
       const alreadyCaughtUp = inFlightFollowupMinSeq > 0 && latestSeq >= inFlightFollowupMinSeq;
       if (inFlightNeedsFollowup && !alreadyCaughtUp && res?.ok && getToken() === reqToken) {
+        const followupPreferFull = Boolean(preferFull || inFlightPreferFull);
         inFlightNeedsFollowup = false;
         inFlightFollowupMinSeq = 0;
-        res = await runSingleStateFetch({ silent: true, preferFull });
+        res = await runSingleStateFetch({ silent: true, preferFull: followupPreferFull });
       }
       inFlightNeedsFollowup = false;
       inFlightFollowupMinSeq = 0;
@@ -480,6 +498,7 @@ export function createSyncEngine(deps = {}) {
     } finally {
       if (inFlightStatePromise === currentPromise) {
         inFlightStatePromise = null;
+        inFlightPreferFull = false;
       }
     }
   }
@@ -636,6 +655,21 @@ export function createSyncEngine(deps = {}) {
         sseRotatingUntil = now() + 5000;
         connectSSE();
       });
+      thisSource.addEventListener('approval_fast', evt => {
+        if (sseSource !== thisSource) return;
+        try {
+          sseConnected = true;
+          sseRotatingUntil = 0;
+          sseErrorCount = 0;
+          lastSseEventAt = now();
+          consecutiveStateFetchFailures = 0;
+          setConnectionBanner(false);
+          const payload = evt?.data ? JSON.parse(evt.data) : null;
+          if (payload && payload.ok && typeof onFastApprovalUpdate === 'function') {
+            onFastApprovalUpdate(payload);
+          }
+        } catch { }
+      });
       thisSource.addEventListener('state_delta', evt => {
         if (sseSource !== thisSource) return;
         try {
@@ -720,6 +754,15 @@ export function createSyncEngine(deps = {}) {
     const resumedFromHidden = Boolean(fromBackground || wasHiddenSinceLastSync);
     wasHiddenSinceLastSync = false;
     if (!getToken() || isAuthLockConfirmed()) return;
+    // Deduplicate iOS native wake burst: WebShellView invokes flushPendingTapIfPossible()
+    // followed milliseconds later by __dshOnAppForeground() and WebKit visibilitychange.
+    if (
+      lastPushTapSyncAt > 0 &&
+      now() - lastPushTapSyncAt < 1000 &&
+      (stateFetchInFlight || (lastStateFetchAt >= lastPushTapSyncAt && sseConnected))
+    ) {
+      return;
+    }
     const idleMs = now() - lastSseEventAt;
     const needReconnect = !sseConnected || idleMs > 5000;
     const shouldReconnect = needReconnect || resumedFromHidden || (Boolean(force) && idleMs > 3000);
@@ -751,6 +794,9 @@ export function createSyncEngine(deps = {}) {
     preferFull = false,
   } = {}) {
     wasHiddenSinceLastSync = false;
+    if (forceReconnect) {
+      lastPushTapSyncAt = now();
+    }
     const needSse = Boolean(forceReconnect) || !sseConnected || now() - lastSseEventAt > 4000;
     if (needSse) closeSSE();
     const stalledFetch = Boolean(

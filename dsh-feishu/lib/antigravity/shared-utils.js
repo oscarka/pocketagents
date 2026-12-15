@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 export const execFileAsync = promisify(execFile)
 export const sessionParseCache = new Map()
 export const subagentDetectCache = new Map()
+export const knownSubagentConvIds = new Set()
 export const localRevertCeilingByConvId = new Map()
 export const EPHEMERAL_REVERT_HUB_IDLE_MS = 60_000
 export const ephemeralRevertState = { hub: null, starting: null }

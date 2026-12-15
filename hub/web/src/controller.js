@@ -296,6 +296,12 @@ export function initHubController() {
         void goalCopilotUi.refreshConfig({ probeHealth: true });
       }
     },
+    onFastApprovalUpdate: payload => {
+      if (sessionStore.applyFastApprovalSnapshot(payload)) {
+        renderAll();
+        flushPendingDeepLink();
+      }
+    },
   });
   const {
     setConnectionBanner,
@@ -606,7 +612,10 @@ export function initHubController() {
   });
   const {
     readingBookmarks,
+    completedReadingSigs,
     pendingRestoreScrollBySession,
+    reconcileReadingBookmarks,
+    clearPendingRestoreScroll,
     persistReadingBookmarks,
     markSessionCompletedNow,
     isDesktopSplitLayout,
@@ -652,7 +661,7 @@ export function initHubController() {
     markSessionCompletedNow,
     getReadingBookmarks: () => readingBookmarks,
     persistReadingBookmarks,
-    deletePendingRestoreScroll: sid => pendingRestoreScrollBySession.delete(sid),
+    deletePendingRestoreScroll: sid => clearPendingRestoreScroll(sid),
     setChatPinnedToBottom: v => chatNavCtrl.setChatPinnedToBottom(v),
     invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
     renderActiveChatStage: () => chatStageRenderer?.renderActiveChatStage(),
@@ -930,6 +939,8 @@ export function initHubController() {
     isAuthLockConfirmed: () => authClient.isAuthLockConfirmed(),
     hasLoadedInitialState: () => syncEngine.hasLoadedInitialState(),
     getReadingBookmarks: () => readingBookmarks,
+    getCompletedReadingSigs: () => completedReadingSigs,
+    reconcileReadingBookmarks,
     getNormalizedSessions,
     renderAddHostPanelHtml,
     clearSearch: () => clearSearch(),
@@ -987,9 +998,10 @@ export function initHubController() {
     setFileProjectCwd: cwd => filePreviewCtrl.setFileProjectCwd(cwd),
     getLangPref: () => langPref,
     getReadingBookmarks: () => readingBookmarks,
+    getCompletedReadingSigs: () => completedReadingSigs,
     persistReadingBookmarks,
     markSessionCompletedNow,
-    deletePendingRestoreScroll: sid => pendingRestoreScrollBySession.delete(sid),
+    deletePendingRestoreScroll: sid => clearPendingRestoreScroll(sid),
     isChatStageCurrentlyOpen,
     snapshotCurrentChatMetrics,
     findSessionGlobal,
@@ -1619,6 +1631,27 @@ export function initHubController() {
     const beforeApprovalCode = String(beforeSess?.approvalObj?.code || '');
     if (isApprovalPush && targetAgentId) {
       pendingApprovalPushSync = { agentId: targetAgentId, at: syncToken };
+      const pushCode = String(payload?.code || '').trim().toUpperCase();
+      const pushKind = String(payload?.kind || '').trim();
+      if (pushCode && pushKind !== 'question' && !beforeApprovalCode) {
+        sessionStore.setPushApprovalHint({
+          hostId: targetHostId,
+          agentId: targetAgentId,
+          approval: {
+            code: pushCode,
+            agentId: targetAgentId,
+            harness: String(payload?.harness || (targetAgentId.startsWith('agy-ide:') ? 'antigravity-ide' : '')).trim(),
+            ...(pushKind ? { kind: pushKind } : {}),
+            toolName: String(payload?.toolName || 'run_command').trim(),
+            promptTitle: String(payload?.title || '').trim(),
+            subtitle: String(payload?.subtitle || '').trim(),
+            commandLine: String(payload?.commandLine || '').trim(),
+            reason: String(payload?.commandLine || payload?.title || '请求执行权限').trim(),
+            ...(Array.isArray(payload?.options) && payload.options.length > 0 ? { options: payload.options } : {}),
+            createdAt: syncToken,
+          },
+        });
+      }
     }
     if (targetAgentId || targetHostId) {
       const openedNow = tryOpenDeepLinkTarget({
@@ -1637,6 +1670,9 @@ export function initHubController() {
       forceReconnect: true,
       preferFull: true,
       onAfterFetch: () => {
+        if (targetAgentId) {
+          sessionStore.clearPushApprovalHint(targetAgentId);
+        }
         if (pendingApprovalPushSync.at === syncToken) {
           pendingApprovalPushSync = { agentId: '', at: 0 };
         }
@@ -1661,7 +1697,7 @@ export function initHubController() {
             afterApprovalCode !== beforeApprovalCode;
           chatStageRenderer?.invalidateChatKey?.();
           if (isApprovalPush) {
-            pendingRestoreScrollBySession.delete(targetAgentId);
+            clearPendingRestoreScroll(targetAgentId);
             chatNavCtrl.setChatPinnedToBottom(true);
           } else if (contentChanged && !chatNavCtrl.isChatUserScrolling()) {
             chatNavCtrl.reanchorLatestTurn(targetAgentId);

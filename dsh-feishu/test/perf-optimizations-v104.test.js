@@ -57,6 +57,7 @@ test('v1.0.4 Host Perf: TurboController evicts stale agy-logs FSWatchers beyond 
   const turbo = new TurboController({
     hostId: 'test-host',
     brainDirs: [brainDir],
+    maxWatchedAgyLogs: 6,
     fetchImpl: async () => ({ ok: false }),
   })
   try {

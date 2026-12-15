@@ -1,7 +1,7 @@
 import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fastScanBrainDirs } from '../../../dsh-turbo/index.js'
+import { fastScanBrainDirs, isConversationLogsWatched } from '../../../dsh-turbo/index.js'
 import { capSessionsPreservingImportant } from '../../../hub/shared/session-policy.js'
 import {
   AGY_IDE_PREFIX,
@@ -11,6 +11,7 @@ import {
   getDefaultAntigravityBrainDirs,
   inferWorkspaceFromPath,
   isSafeAntigravityConvId,
+  knownSubagentConvIds,
   localRevertCeilingByConvId,
   protoMetaCacheState,
   sessionParseCache,
@@ -137,6 +138,20 @@ function rememberSubagentDetection(sig, isSub) {
     const oldestKey = subagentDetectCache.keys().next().value
     if (!oldestKey) break
     subagentDetectCache.delete(oldestKey)
+  }
+  const rawConvId = String(sig).split(':')[0]
+  if (rawConvId) {
+    if (isSub) {
+      knownSubagentConvIds.delete(rawConvId)
+      knownSubagentConvIds.add(rawConvId)
+      while (knownSubagentConvIds.size > MAX_SUBAGENT_DETECT_CACHE) {
+        const oldestId = knownSubagentConvIds.values().next().value
+        if (!oldestId) break
+        knownSubagentConvIds.delete(oldestId)
+      }
+    } else {
+      knownSubagentConvIds.delete(rawConvId)
+    }
   }
 }
 
@@ -518,8 +533,22 @@ export async function loadAntigravityIdeSessions({
       }
     }
   } else {
-    // Fast path: try Rust native sub-ms scanner first (returns up to 500 recent dirs)
-    const rustScan = typeof fastScanImpl === 'function' ? await fastScanImpl(brainDirs) : null
+    // Fast path: try Rust native sub-ms scanner first (returns up to 500 recent dirs).
+    // Bypass the 2.5s fast-scan cache ONLY if a previously-known active conversation is not yet
+    // covered by an active per-conversation FSWatcher (zero idle CPU impact).
+    let hasUnwatchedActiveConv = false
+    for (const [cid, entry] of sessionParseCache.entries()) {
+      const st = entry?.session?.status
+      if ((st === 'running' || st === 'approval' || entry?.session?.pendingApproval) && !isConversationLogsWatched(brainDirs, cid)) {
+        hasUnwatchedActiveConv = true
+        break
+      }
+    }
+    const rustScan = typeof fastScanImpl === 'function'
+      ? (hasUnwatchedActiveConv
+        ? await fastScanImpl(brainDirs, { bypassCache: true })
+        : await fastScanImpl(brainDirs))
+      : null
     if (rustScan && Array.isArray(rustScan.items) && rustScan.items.length > 0) {
       for (const item of rustScan.items) {
         if (!item.convId || candidateById.has(item.convId) || excludeConversationIds.has(item.convId)) continue

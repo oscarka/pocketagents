@@ -2,8 +2,7 @@ import { esc, escJsStr, escUriJsStr } from '../utils/format.ts';
 import { renderQrCodeSvg } from '../utils/qrcode.js';
 import { applyLangToDom } from '../utils/i18n.js';
 import {
-  getReadingBookmark,
-  getReadingBookmarkMode,
+  getEffectiveReadingBookmark,
   toggleManualReadingBookmark,
   clearReadingBookmark,
 } from '../utils/readingBookmarks.js';
@@ -17,6 +16,7 @@ export function createSessionActionsController(deps = {}) {
     setFileProjectCwd = () => {},
     getLangPref = () => 'zh',
     getReadingBookmarks = () => ({}),
+    getCompletedReadingSigs = () => ({}),
     persistReadingBookmarks = () => {},
     markSessionCompletedNow = () => {},
     deletePendingRestoreScroll = () => {},
@@ -67,8 +67,11 @@ export function createSessionActionsController(deps = {}) {
     const s = actionTargetSession;
     if (!s) return;
     const readingBookmarks = getReadingBookmarks();
-    const readingMode = getReadingBookmarkMode(readingBookmarks, s.id);
-    const readingBm = getReadingBookmark(readingBookmarks, s.id);
+    const readingBm = getEffectiveReadingBookmark(readingBookmarks, s, {
+      completedMap: getCompletedReadingSigs(),
+      sessionReadState: getHubState()?.sessionReadState || null,
+    });
+    const readingMode = readingBm?.mode || '';
     const readingToggleLabel = readingMode === 'manual'
       ? '✅ 取消「待读」标记'
       : '📖 标为待读（稍后继续看）';

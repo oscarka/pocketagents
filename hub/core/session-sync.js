@@ -695,9 +695,27 @@ export const sessionSyncMethods = {
     const nextLivenessSig = this.getHostLivenessSig(record, now)
     const livenessChanged = prevLivenessSig !== undefined && prevLivenessSig !== nextLivenessSig
     this.lastHostLivenessSig.set(hostId, nextLivenessSig)
+    const reconciledForApprovalSig = this.reconcileBridgeStateApprovals(hostId, record?.bridgeState ?? {}, now)
+    const nextApprovalCodesSig = Array.isArray(reconciledForApprovalSig?.approvals)
+      ? reconciledForApprovalSig.approvals
+        .map(a => `${String(a?.code || '').trim().toUpperCase()}:${a?.settling ? 1 : 0}:${a?.lastError ? 1 : 0}`)
+        .filter(Boolean)
+        .sort()
+        .join('|')
+      : ''
+    const prevApprovalCodesSig = record._lastApprovalCodesSig
+    const approvalsChanged = Boolean(
+      !isStaleSnapshot
+      && (
+        (prevApprovalCodesSig !== undefined && prevApprovalCodesSig !== nextApprovalCodesSig)
+        || (prevApprovalCodesSig === undefined && nextApprovalCodesSig !== '')
+      ),
+    )
+    record._lastApprovalCodesSig = nextApprovalCodesSig
     const nextFingerprint = this.computeHostFingerprint(record)
     const urgentPersist =
       urgentStateTransition ||
+      approvalsChanged ||
       pinStateChangedByHarness ||
       livenessChanged
     const stateChanged = urgentPersist || hasCommandActivity || nextFingerprint !== record._lastFingerprint
@@ -711,7 +729,12 @@ export const sessionSyncMethods = {
         // coalesces into one compact atomic write instead of thrashing e2-micro CPU.
         this.schedulePersist()
       }
-      this.emitStateChange(urgentStateTransition ? 'task_concluded' : 'heartbeat')
+      const sseEventType = approvalsChanged
+        ? 'approval_urgent'
+        : urgentStateTransition
+          ? 'task_concluded'
+          : 'heartbeat'
+      this.emitStateChange(sseEventType)
     }
 
     return {

@@ -8,8 +8,7 @@ import {
 } from '../utils/session-labels.js';
 import { isTriageEligibleSession } from '../triage-deck.js';
 import {
-  getReadingBookmark,
-  getReadingBookmarkMode,
+  getEffectiveReadingBookmark,
 } from '../utils/readingBookmarks.js';
 
 export function createSessionListRenderer(deps = {}) {
@@ -25,6 +24,8 @@ export function createSessionListRenderer(deps = {}) {
     isAuthLockConfirmed = () => false,
     hasLoadedInitialState = () => false,
     getReadingBookmarks = () => ({}),
+    getCompletedReadingSigs = () => ({}),
+    reconcileReadingBookmarks = null,
     getNormalizedSessions = () => [],
     renderAddHostPanelHtml = () => '',
     clearSearch = () => {},
@@ -48,12 +49,17 @@ export function createSessionListRenderer(deps = {}) {
       return;
     }
     const sessions = Array.isArray(sessionsArg) ? sessionsArg : getNormalizedSessions();
+    if (typeof reconcileReadingBookmarks === 'function') {
+      reconcileReadingBookmarks(sessions);
+    }
     const readingBookmarks = getReadingBookmarks();
+    const completedReadingSigs = getCompletedReadingSigs();
+    const sessionReadState = getHubState()?.sessionReadState || null;
     const currentProject = getCurrentProject();
     const triageCount = sessions.filter(isTriageEligibleSession).length;
     const activeCount = sessions.filter(s => s.hostOnline !== false && (s.status === 'running' || s.status === 'approval')).length;
     const unreadCount = sessions.filter(s => s.hasUnreadConclusion || s.isUnreadInterrupted).length;
-    const readingCount = sessions.filter(s => Boolean(getReadingBookmarkMode(readingBookmarks, s.id))).length;
+    const readingCount = sessions.filter(s => Boolean(getEffectiveReadingBookmark(readingBookmarks, s, { completedMap: completedReadingSigs, sessionReadState }))).length;
     const agyCount = sessions.filter(s => s.harness === 'antigravity-ide').length;
     const codexCount = sessions.filter(s => s.harness === 'codex').length;
     const workbuddyCount = sessions.filter(s => s.harness === 'workbuddy').length;
@@ -124,7 +130,13 @@ export function createSessionListRenderer(deps = {}) {
     const currentProject = getCurrentProject();
     const activeSessionId = getActiveSessionId();
     const readingBookmarks = getReadingBookmarks();
+    const completedReadingSigs = getCompletedReadingSigs();
+    const sessionReadState = hubState?.sessionReadState || null;
     const allSessions = Array.isArray(sessionsArg) ? sessionsArg : getNormalizedSessions();
+    if (typeof reconcileReadingBookmarks === 'function') {
+      reconcileReadingBookmarks(allSessions);
+    }
+    const effectiveBmOf = s => getEffectiveReadingBookmark(readingBookmarks, s, { completedMap: completedReadingSigs, sessionReadState });
     const nowMs = now();
     const nowDate = new Date(nowMs);
     const todayKey = `${nowDate.getFullYear()}-${nowDate.getMonth() + 1}-${nowDate.getDate()}`;
@@ -149,7 +161,7 @@ export function createSessionListRenderer(deps = {}) {
     const filtered = allSessions.filter(s => {
       if (currentProject === 'SMART_ACTIVE' && (s.hostOnline === false || (s.status !== 'running' && s.status !== 'approval'))) return false;
       if (currentProject === 'SMART_UNREAD' && !s.hasUnreadConclusion && !s.isUnreadInterrupted) return false;
-      if (currentProject === 'SMART_READING' && !getReadingBookmarkMode(readingBookmarks, s.id)) return false;
+      if (currentProject === 'SMART_READING' && !effectiveBmOf(s)) return false;
       if (currentProject === 'HARNESS_DSH' && s.harness !== 'dsh') return false;
       if (currentProject === 'HARNESS_AGY_IDE' && s.harness !== 'antigravity-ide') return false;
       if (currentProject === 'HARNESS_CODEX' && s.harness !== 'codex') return false;
@@ -179,7 +191,7 @@ export function createSessionListRenderer(deps = {}) {
     const hostsSig = (hubState.hosts || []).map(h => `${h.hostId}:${h.hostName || ''}:${isHostLiveOnline(h) ? 1 : 0}:${formatTime(h.lastSeen)}`).join(',');
     const rowsSig = filtered
       .map(s => {
-        const bm = getReadingBookmark(readingBookmarks, s.id);
+        const bm = effectiveBmOf(s);
         return `${s.id}:${s.harness}:${s.hostOnline !== false ? 1 : 0}:${s.status}:${s.approvalObj?.kind || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${s.queuedCount || 0}:${s.hasUnreadConclusion ? 1 : 0}:${s.isUnreadInterrupted ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.pinned ? 1 : 0}:${bm ? `${bm.mode}:${bm.percent}` : ''}:${s.id === activeSessionId ? 1 : 0}:${s.title}:${s.project}:${s.lastRole}:${s.lastPreview}:${s.timeLabel}`;
       })
       .join('|');
@@ -262,7 +274,7 @@ export function createSessionListRenderer(deps = {}) {
         }
       }
       const isRowOffline = s.hostOnline === false;
-      const readingBm = getReadingBookmark(readingBookmarks, s.id);
+      const readingBm = effectiveBmOf(s);
       let rowStateClass = isRowOffline ? 'row-host-offline' : '';
       let statusHtml = `<span class="session-time">${esc(s.timeLabel)}</span>`;
       let statusHasPrimaryBadge = false;
@@ -318,8 +330,10 @@ export function createSessionListRenderer(deps = {}) {
       }
 
       const pinHtml = s.pinned ? `<span class="pin-tag" title="已置顶">📌 置顶</span>` : '';
-      const readingInlineTagHtml = (readingBm && statusHasPrimaryBadge)
-        ? `<span class="reading-mini-tag ${readingBm.mode}" title="${readingBm.mode === 'manual' ? '已标为待读' : `上次读到 ${readingBm.percent}%`}">${readingBm.mode === 'manual' ? '📌 待读' : '📖 待续读'}</span>`
+      // Auto "待续读" NEVER competes with a higher-priority status badge (running / approval / new conclusion);
+      // only explicit user-pinned manual "📌 待读" may show alongside a primary badge.
+      const readingInlineTagHtml = (readingBm && readingBm.mode === 'manual' && statusHasPrimaryBadge)
+        ? `<span class="reading-mini-tag manual" title="已标为待读">📌 待读</span>`
         : '';
       const shortHostLabel = shortHostMap[s.hostId] || s.hostName;
       const hostBadgeHtml = showHostTag

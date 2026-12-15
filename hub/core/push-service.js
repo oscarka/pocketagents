@@ -445,6 +445,14 @@ export const pushServiceMethods = {
         task: matchedTask,
         approval: app,
       })
+      const isQuestionKind = app.kind === 'question' || Array.isArray(app.questions)
+      const compactPushOptions = !isQuestionKind && Array.isArray(app.options) && app.options.length > 0
+        ? app.options.slice(0, 4).map((opt, idx) => ({
+          index: Number(opt?.index) || (idx + 1),
+          label: String(typeof opt === 'string' ? opt : (opt?.label || '')).slice(0, 90),
+          ...(opt && typeof opt === 'object' && opt.isSyntheticAlways ? { isSyntheticAlways: true } : {}),
+        }))
+        : undefined
       void this.broadcastWebPush({
         title: formatted.title,
         body: formatted.body,
@@ -458,6 +466,12 @@ export const pushServiceMethods = {
           sessionTitle: String(matchedTask?.title || app.title || '').slice(0, 80),
           title: String(app.promptTitle || app.title || app.toolName || '').slice(0, 100),
           code: app.code,
+          harness: String(app.harness || '').slice(0, 40),
+          ...(app.kind ? { kind: String(app.kind).slice(0, 32) } : {}),
+          toolName: String(app.toolName || '').slice(0, 60),
+          subtitle: String(app.subtitle || '').slice(0, 140),
+          commandLine: String(app.commandLine || app.reason || '').slice(0, 260),
+          ...(compactPushOptions ? { options: compactPushOptions } : {}),
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(app.agentId || '')}`,
         },
       })

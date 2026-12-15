@@ -128,6 +128,10 @@ export function describeFileKindLabel(fileName: string, kind: string): string {
     return '源码文件';
   }
   if (kind === 'pdf' || /\.pdf$/.test(base)) return 'PDF 文档';
+  if (kind === 'docx' || /\.docx$/.test(base)) return 'Word 文档';
+  if (kind === 'pptx' || /\.pptx$/.test(base)) return 'PPT 演示文稿';
+  if (/\.doc$/.test(base)) return '旧版 Word (.doc)';
+  if (/\.ppt$/.test(base)) return '旧版 PPT (.ppt)';
   if (kind === 'image') return '图片文件';
   if (kind === 'video') return '视频文件';
   if (kind === 'audio') return '音频文件';

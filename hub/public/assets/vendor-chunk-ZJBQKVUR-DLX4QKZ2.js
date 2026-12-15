@@ -1,1 +1,0 @@
-import{t as e}from"./vendor-chunk-V3YWWTDH-l93lyjtL.js";var t=class{constructor(e){this.init=e,this.records=this.init()}static{e(this,`ImperativeState`)}reset(){this.records=this.init()}};export{t};

@@ -143,6 +143,10 @@ export function createSessionStore(deps = {}) {
   // Freeze each actively running session's sort timestamp to its latest user prompt (or first-seen running timestamp)
   // so concurrent running sessions don't leapfrog each other every few seconds as tool steps advance `updatedAt`.
   const runningSortAnchorBySession = new Map();
+  let fastApprovalOverlay = null;
+  const pushApprovalHintByAgent = new Map();
+  const FAST_APPROVAL_TTL_MS = 20_000;
+  const PUSH_APPROVAL_HINT_TTL_MS = 15_000;
   let legacyPinsMigratedThisSession = false;
   let fallbackOptimisticMsgs = {};
   const subscribers = new Set();
@@ -215,6 +219,47 @@ export function createSessionStore(deps = {}) {
     } catch { }
   }
 
+  function applyFastApprovalSnapshot(payload) {
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.hosts)) return false;
+    const incomingSeq = Number(payload.stateSeq || 0);
+    const currentSeq = Number(hubState?.stateSeq || 0);
+    if (incomingSeq > 0 && currentSeq > 0 && incomingSeq <= currentSeq) {
+      return false;
+    }
+    const hostsByHostId = new Map();
+    for (const h of payload.hosts) {
+      if (!h || !h.hostId) continue;
+      hostsByHostId.set(String(h.hostId), Array.isArray(h.approvals) ? h.approvals : []);
+    }
+    fastApprovalOverlay = {
+      stateSeq: incomingSeq,
+      receivedAt: now(),
+      hostsByHostId,
+    };
+    return true;
+  }
+
+  function setPushApprovalHint({ hostId = '', agentId = '', approval = null } = {}) {
+    const cleanAgentId = String(agentId || '').trim();
+    if (!cleanAgentId || !approval || !approval.code) return false;
+    pushApprovalHintByAgent.set(cleanAgentId, {
+      hostId: String(hostId || '').trim(),
+      agentId: cleanAgentId,
+      approval: { ...approval, agentId: cleanAgentId },
+      at: now(),
+    });
+    return true;
+  }
+
+  function clearPushApprovalHint(agentId = '') {
+    const cleanAgentId = String(agentId || '').trim();
+    if (cleanAgentId) {
+      pushApprovalHintByAgent.delete(cleanAgentId);
+    } else {
+      pushApprovalHintByAgent.clear();
+    }
+  }
+
   function setHubState(nextState, { reconcilePins = true } = {}) {
     hubState = nextState || {
       hosts: [],
@@ -225,6 +270,10 @@ export function createSessionStore(deps = {}) {
       apnsDevices: [],
       apnsConfig: null,
     };
+    const nextSeq = Number(hubState?.stateSeq || 0);
+    if (fastApprovalOverlay && (nextSeq >= Number(fastApprovalOverlay.stateSeq || 0) || now() - fastApprovalOverlay.receivedAt >= FAST_APPROVAL_TTL_MS)) {
+      fastApprovalOverlay = null;
+    }
     if (reconcilePins && !isDemoMode && reconcileLocalPinnedMapFromState(pinnedMap, hubState)) {
       persistPinnedMap();
     }
@@ -310,13 +359,40 @@ export function createSessionStore(deps = {}) {
       const tasks = h.bridgeState?.tasks || [];
       const isHostOnlineNow = isHostLiveOnline(h);
       const localSettling = (windowRef && windowRef.__dshSettlingApprovals) || {};
+      const activeFastOverlay =
+        fastApprovalOverlay &&
+        nowMs - fastApprovalOverlay.receivedAt < FAST_APPROVAL_TTL_MS &&
+        Number(fastApprovalOverlay.stateSeq || 0) > Number(hubState?.stateSeq || 0)
+          ? fastApprovalOverlay
+          : null;
+      const usedFastApprovals = Boolean(activeFastOverlay && activeFastOverlay.hostsByHostId.has(h.hostId));
+      const hostApprovalsSource = usedFastApprovals
+        ? activeFastOverlay.hostsByHostId.get(h.hostId)
+        : (h.bridgeState?.approvals || []);
       const approvalByAgent = new Map();
-      for (const a of h.bridgeState?.approvals || []) {
+      for (const a of hostApprovalsSource || []) {
         if (!a || !a.agentId || approvalByAgent.has(a.agentId)) continue;
         if (a.code && localSettling[a.code] && nowMs - localSettling[a.code].at < 45000 && !a.lastError) {
           approvalByAgent.set(a.agentId, { ...a, settling: true, settlingDecision: localSettling[a.code].decision });
         } else {
           approvalByAgent.set(a.agentId, a);
+        }
+      }
+      if (pushApprovalHintByAgent.size > 0) {
+        for (const [hintAgentId, entry] of pushApprovalHintByAgent.entries()) {
+          if (!entry || nowMs - entry.at >= PUSH_APPROVAL_HINT_TTL_MS) {
+            pushApprovalHintByAgent.delete(hintAgentId);
+            continue;
+          }
+          if (entry.hostId && entry.hostId !== h.hostId) continue;
+          if (approvalByAgent.has(hintAgentId)) continue;
+          const hintApp = entry.approval;
+          if (!hintApp || !hintApp.code) continue;
+          if (localSettling[hintApp.code] && nowMs - localSettling[hintApp.code].at < 45000) {
+            approvalByAgent.set(hintAgentId, { ...hintApp, settling: true, settlingDecision: localSettling[hintApp.code].decision });
+          } else {
+            approvalByAgent.set(hintAgentId, hintApp);
+          }
         }
       }
       const pendingPromptByAgent = new Map();
@@ -517,7 +593,9 @@ export function createSessionStore(deps = {}) {
         const hasActiveInflight = isHostOnlineNow && (dispatchingCmds.length > 0 || activeInflightCmds.length > 0 || renderedOptItems.length > 0);
         const status = pendingApp
           ? 'approval'
-          : (t.status === 'running' || hasActiveInflight ? 'running' : (t.status || 'idle'));
+          : (t.status === 'running' || hasActiveInflight
+            ? 'running'
+            : (t.status === 'approval' && usedFastApprovals ? 'running' : (t.status || 'idle')));
         const queuedCount = queuedCmds.length;
         const rawIdStr = String(t.id || '');
         const harness = t.harness || (
@@ -773,6 +851,9 @@ export function createSessionStore(deps = {}) {
   return {
     getHubState: () => hubState,
     setHubState,
+    applyFastApprovalSnapshot,
+    setPushApprovalHint,
+    clearPushApprovalHint,
     subscribe,
     pinnedMap,
     seenMap,

@@ -259,9 +259,15 @@ export function renderInlineMarkdown(rawLine: string): string {
               ? '🎬'
               : isImg
                 ? '🖼️'
-                : /\.blend$/i.test(cleanPath)
-                  ? '🧊'
-                  : '📄';
+                : /\.pdf$/i.test(cleanPath)
+                  ? '📕'
+                  : /\.docx?$/i.test(cleanPath)
+                    ? '📘'
+                    : /\.pptx?$/i.test(cleanPath)
+                      ? '📊'
+                      : /\.blend$/i.test(cleanPath)
+                        ? '🧊'
+                        : '📄';
       const extraClass = isWalkthrough || isPlan || isHtml ? ' md-artifact-chip' : '';
       return stash(
         `<button type="button" class="md-file-chip${extraClass}" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')" title="${esc(cleanPath)}"><span class="md-file-chip-icon">${icon}</span><span class="md-file-chip-label">${cleanLabel}${lineSuffix}</span></button>`

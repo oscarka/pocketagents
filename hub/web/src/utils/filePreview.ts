@@ -3,6 +3,15 @@ import { esc } from './format.ts';
 export const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i;
 export const AUDIO_FILE_EXT_RE = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|weba)$/i;
 export const PDF_FILE_EXT_RE = /\.pdf$/i;
+export const DOCX_FILE_EXT_RE = /\.docx$/i;
+export const PPTX_FILE_EXT_RE = /\.pptx$/i;
+export const LEGACY_DOC_FILE_EXT_RE = /\.doc$/i;
+export const LEGACY_PPT_FILE_EXT_RE = /\.ppt$/i;
+export const OFFICE_PREVIEW_EXT_RE = /\.(docx?|pptx?)$/i;
+
+function stripUrlQueryHash(nameOrPath: string): string {
+  return String(nameOrPath || '').trim().split('?')[0].split('#')[0];
+}
 
 export function isImageFileName(nameOrPath: string): boolean {
   return IMAGE_FILE_EXT_RE.test(String(nameOrPath || '').trim());
@@ -13,7 +22,32 @@ export function isAudioFileName(nameOrPath: string): boolean {
 }
 
 export function isPdfFileName(nameOrPath: string): boolean {
-  return PDF_FILE_EXT_RE.test(String(nameOrPath || '').trim().split('?')[0].split('#')[0]);
+  return PDF_FILE_EXT_RE.test(stripUrlQueryHash(nameOrPath));
+}
+
+export function isDocxFileName(nameOrPath: string): boolean {
+  return DOCX_FILE_EXT_RE.test(stripUrlQueryHash(nameOrPath));
+}
+
+export function isPptxFileName(nameOrPath: string): boolean {
+  return PPTX_FILE_EXT_RE.test(stripUrlQueryHash(nameOrPath));
+}
+
+export function isLegacyDocFileName(nameOrPath: string): boolean {
+  return LEGACY_DOC_FILE_EXT_RE.test(stripUrlQueryHash(nameOrPath));
+}
+
+export function isLegacyPptFileName(nameOrPath: string): boolean {
+  return LEGACY_PPT_FILE_EXT_RE.test(stripUrlQueryHash(nameOrPath));
+}
+
+export function isLegacyOfficeFileName(nameOrPath: string): boolean {
+  const clean = stripUrlQueryHash(nameOrPath);
+  return LEGACY_DOC_FILE_EXT_RE.test(clean) || LEGACY_PPT_FILE_EXT_RE.test(clean);
+}
+
+export function isOfficePreviewFileName(nameOrPath: string): boolean {
+  return OFFICE_PREVIEW_EXT_RE.test(stripUrlQueryHash(nameOrPath));
 }
 
 export interface FilePreviewRetryContext {
@@ -179,10 +213,10 @@ export function buildFastStreamUrl(
   return appendMediaAuth(raw, opts.mediaTicket || '');
 }
 
-// 文件预览统一按 kind 分流：错误给原位重试，图片走 <img>，视频走 <video>，音频走 <audio>，PDF 走多页 Canvas，文本才逐行编号，二进制给提示
+// 文件预览统一按 kind 分流：错误给原位重试，图片走 <img>，视频走 <video>，音频走 <audio>，PDF 走多页 Canvas，Word/PPT 走纯前端按需解析，文本才逐行编号，二进制给提示
 export function previewKind(
   preview: FilePreviewData | null | undefined
-): 'none' | 'error' | 'image' | 'video' | 'audio' | 'pdf' | 'binary' | 'text' {
+): 'none' | 'error' | 'image' | 'video' | 'audio' | 'pdf' | 'docx' | 'pptx' | 'office_legacy' | 'binary' | 'text' {
   if (!preview) return 'none';
   if (preview._loadError || preview.kind === 'error') return 'error';
   if (
@@ -203,6 +237,27 @@ export function previewKind(
     /^application\/pdf\b/i.test(String(preview.mime || ''))
   ) {
     return 'pdf';
+  }
+  if (
+    preview.kind === 'docx' ||
+    isDocxFileName(preview.name || preview.relPath || '') ||
+    /^application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document\b/i.test(String(preview.mime || ''))
+  ) {
+    return 'docx';
+  }
+  if (
+    preview.kind === 'pptx' ||
+    isPptxFileName(preview.name || preview.relPath || '') ||
+    /^application\/vnd\.openxmlformats-officedocument\.presentationml\.presentation\b/i.test(String(preview.mime || ''))
+  ) {
+    return 'pptx';
+  }
+  if (
+    preview.kind === 'office_legacy' ||
+    isLegacyOfficeFileName(preview.name || preview.relPath || '') ||
+    /^(?:application\/msword|application\/vnd\.ms-powerpoint)\b/i.test(String(preview.mime || ''))
+  ) {
+    return 'office_legacy';
   }
   if (
     preview.kind === 'image' &&
@@ -311,6 +366,14 @@ export function pdfPreviewSrc(preview: FilePreviewData, mediaTicket = ''): strin
 export function backupPdfPreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {
   if (!preview?.backupStreamUrl) return '';
   return appendMediaAuth(preview.backupStreamUrl, mediaTicket);
+}
+
+export function officePreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {
+  return pdfPreviewSrc(preview, mediaTicket);
+}
+
+export function backupOfficePreviewSrc(preview: FilePreviewData, mediaTicket = ''): string {
+  return backupPdfPreviewSrc(preview, mediaTicket);
 }
 
 // 把 "src/lib/a.ts" 拆成 [{name:'src',path:'src'},{name:'lib',path:'src/lib'},...]

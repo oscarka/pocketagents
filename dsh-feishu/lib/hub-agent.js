@@ -26,6 +26,7 @@ import {
   invalidateAntigravityModelCatalogCache,
   invalidateAntigravityPluginsCache,
   isAntigravityIdeSessionId,
+  isKnownAntigravitySubagentConvId,
   loadAntigravityIdeSessions,
   previewAntigravityRevert,
   resolveAntigravityModelLabel,
@@ -571,11 +572,23 @@ export class HubAgent {
       onFsAbort: payload => {
         this.abortFastFsRequest(payload?.reqId)
       },
+      getPriorityConvIds: () =>
+        (this.cachedAgySessions || [])
+          .filter(s => s && (s.status === 'running' || s.status === 'approval' || Boolean(s.pendingApproval)))
+          .map(s => s.rawId || toRawConversationId(s.id))
+          .filter(Boolean),
+      isExcludedConvId: convId => isKnownAntigravitySubagentConvId(convId),
     })
     void this.turbo.start()
     this.lastTickCompletedAt = 0
     this.hasActiveWork = false
     this.timer = setInterval(() => {
+      // Never stack a redundant `pendingRetick` from the routine periodic timer when a heartbeat
+      // (e.g. on a 900-1850ms RTT Mac mini) is still in-flight; event-driven triggers (FSEvents,
+      // Hub SSE commands, approvals) call `this.tick()` directly and DO queue `pendingRetick`.
+      if (this.polling) {
+        return
+      }
       // Adaptive idle backoff: when FSEvents + Hub SSE are live and no tasks are running/awaiting approval,
       // poll every 5s instead of 1.5s (events still trigger immediate <150ms ticks via TurboController).
       if (
@@ -861,6 +874,10 @@ export class HubAgent {
       }
       if (this.shouldLoadAntigravityIde()) {
         this.cachedAgySessions = agyRes.status === 'fulfilled' && Array.isArray(agyRes.value) ? agyRes.value : []
+        if (!this._didInitialAgyWatcherRefresh && this.turbo) {
+          this._didInitialAgyWatcherRefresh = true
+          void this.turbo.refreshFileWatchers?.()
+        }
         for (const sess of this.cachedAgySessions) {
           const pending = this.pendingUserPrompts.get(sess.id)
           if (!pending || pending.length === 0) continue
@@ -2049,6 +2066,13 @@ export class HubAgent {
           if (!existingIds.has(agySess.id)) {
             bridgeState.tasks.push(agySess)
             existingIds.add(agySess.id)
+          }
+          if (
+            this.turbo
+            && rawId
+            && (agySess.status === 'running' || agySess.status === 'approval' || Boolean(agySess.pendingApproval))
+          ) {
+            this.turbo.ensureConvLogsWatched?.(rawId)
           }
           if (agySess.cwd) wsSet.add(agySess.cwd)
           if (agySess.pendingApproval?.code) {

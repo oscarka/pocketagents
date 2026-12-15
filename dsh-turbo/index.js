@@ -102,25 +102,39 @@ export async function sendNativeKeystroke(
 
 const fastScanCache = new Map()
 const activeWatchedBrainDirs = new Map()
+const activeWatchedConvLogs = new Map()
 
 export function invalidateFastScanCache() {
   fastScanCache.clear()
 }
 
+export function isConversationLogsWatched(brainDirs = [], convId = '') {
+  const cleanId = String(convId || '').trim()
+  if (!cleanId) return false
+  for (const d of brainDirs || []) {
+    if (!d) continue
+    const logsPath = join(resolve(d), cleanId, '.system_generated', 'logs')
+    if ((activeWatchedConvLogs.get(logsPath) || 0) > 0) return true
+  }
+  return false
+}
+
 /**
  * Sub-millisecond directory scan using the Rust native accelerator (with short 2.5s cache
- * strictly when every requested directory is actively FSEvents-watched by TurboController).
+ * strictly when every requested directory is actively FSEvents-watched by TurboController
+ * and no active priority conversation is outside the watched logs set).
  */
 export async function fastScanBrainDirs(
   brainDirs = [],
-  { execImpl = execFileAsync, nativeBin = getTurboNativeBinaryPath(), maxItems } = {},
+  { execImpl = execFileAsync, nativeBin = getTurboNativeBinaryPath(), maxItems, bypassCache = false } = {},
 ) {
   const validDirs = (brainDirs || []).filter(Boolean).map(d => resolve(d))
   if (!nativeBin || validDirs.length === 0 || process.platform !== 'darwin') {
     return null
   }
   const canUseWatchedCache =
-    execImpl === execFileAsync
+    !bypassCache
+    && execImpl === execFileAsync
     && validDirs.every(d => (activeWatchedBrainDirs.get(d) || 0) > 0)
   const cacheKey = `${validDirs.join('|')}#${maxItems || ''}`
   if (canUseWatchedCache) {
@@ -172,6 +186,9 @@ export class TurboController {
     onTriggerSync = () => {},
     onFsRequest = null,
     onFsAbort = null,
+    getPriorityConvIds = null,
+    isExcludedConvId = null,
+    maxWatchedAgyLogs = 16,
     fetchImpl = globalThis.fetch,
     execImpl = execFileAsync,
     debounceMs = 120,
@@ -185,6 +202,9 @@ export class TurboController {
     this.onTriggerSync = onTriggerSync
     this.onFsRequest = onFsRequest
     this.onFsAbort = onFsAbort
+    this.getPriorityConvIds = typeof getPriorityConvIds === 'function' ? getPriorityConvIds : null
+    this.isExcludedConvId = typeof isExcludedConvId === 'function' ? isExcludedConvId : null
+    this.maxWatchedAgyLogs = Math.max(1, Number(maxWatchedAgyLogs) || 16)
     this.fetch = fetchImpl
     this.execImpl = execImpl
     this.debounceMs = debounceMs
@@ -192,6 +212,7 @@ export class TurboController {
     this.nativeBin = getTurboNativeBinaryPath()
     this.watchers = new Map()
     this._watchedBrainDirSet = new Set()
+    this._watchedConvLogsSet = new Set()
     this.debounceTimer = null
     this.refreshWatchTimer = null
     this.sseAbort = null
@@ -249,6 +270,12 @@ export class TurboController {
       else activeWatchedBrainDirs.set(dirPath, nextCount)
     }
     this._watchedBrainDirSet.clear()
+    for (const logsPath of this._watchedConvLogsSet) {
+      const nextCount = (activeWatchedConvLogs.get(logsPath) || 1) - 1
+      if (nextCount <= 0) activeWatchedConvLogs.delete(logsPath)
+      else activeWatchedConvLogs.set(logsPath, nextCount)
+    }
+    this._watchedConvLogsSet.clear()
     invalidateFastScanCache()
   }
 
@@ -302,15 +329,42 @@ export class TurboController {
           if (nextCount <= 0) activeWatchedBrainDirs.delete(dirPath)
           else activeWatchedBrainDirs.set(dirPath, nextCount)
         }
+        if (this._watchedConvLogsSet.delete(dirPath)) {
+          const nextCount = (activeWatchedConvLogs.get(dirPath) || 1) - 1
+          if (nextCount <= 0) activeWatchedConvLogs.delete(dirPath)
+          else activeWatchedConvLogs.set(dirPath, nextCount)
+        }
       })
       this.watchers.set(dirPath, watcher)
       if (label === 'agy-brain' && !this._watchedBrainDirSet.has(dirPath)) {
         this._watchedBrainDirSet.add(dirPath)
         activeWatchedBrainDirs.set(dirPath, (activeWatchedBrainDirs.get(dirPath) || 0) + 1)
       }
+      if (String(label).startsWith('agy-logs:') && !this._watchedConvLogsSet.has(dirPath)) {
+        this._watchedConvLogsSet.add(dirPath)
+        activeWatchedConvLogs.set(dirPath, (activeWatchedConvLogs.get(dirPath) || 0) + 1)
+      }
     } catch {
       // directory may not exist yet
     }
+  }
+
+  ensureConvLogsWatched(convId) {
+    const cleanId = String(convId || '').trim()
+    if (!cleanId || this.disposed) return false
+    let added = false
+    for (const brainDir of this.brainDirs || []) {
+      if (!brainDir) continue
+      const logsDir = join(resolve(brainDir), cleanId, '.system_generated', 'logs')
+      if (this.watchers.has(logsDir)) return true
+      try {
+        this.watchDirOnce(logsDir, `agy-logs:${cleanId.slice(0, 12)}`)
+        if (this.watchers.has(logsDir)) added = true
+      } catch {
+        // ignore missing dir
+      }
+    }
+    return added
   }
 
   async refreshFileWatchers() {
@@ -328,20 +382,46 @@ export class TurboController {
       this.watchDirOnce(resolvedBrain, 'agy-brain')
       this.watchDirOnce(join(dirname(resolvedBrain), 'annotations'), 'agy-annotations')
       try {
+        const priorityIds = new Set(
+          (this.getPriorityConvIds ? (this.getPriorityConvIds() || []) : [])
+            .map(id => String(id || '').trim())
+            .filter(Boolean),
+        )
         const entries = await readdir(resolvedBrain, { withFileTypes: true })
         const subDirsWithMtime = []
         for (const entry of entries) {
           if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'tempmediaStorage') continue
+          const isPriority = priorityIds.has(entry.name)
+          if (!isPriority && this.isExcludedConvId && this.isExcludedConvId(entry.name)) continue
           const logsDir = join(resolvedBrain, entry.name, '.system_generated', 'logs')
           try {
-            const st = await stat(logsDir)
-            if (st.isDirectory()) {
-              subDirsWithMtime.push({ logsDir, mtimeMs: st.mtimeMs })
+            // Rank by actual transcript file mtime (on macOS APFS, appending to an existing
+            // transcript.jsonl does NOT update its parent logs/ directory mtime, which previously
+            // evicted long-running active main conversations from FSEvents watching!).
+            let activityMtimeMs = 0
+            for (const fname of ['transcript.jsonl', 'transcript_full.jsonl']) {
+              try {
+                const fst = await stat(join(logsDir, fname))
+                if (fst.isFile() && fst.mtimeMs > activityMtimeMs) {
+                  activityMtimeMs = fst.mtimeMs
+                }
+              } catch {}
             }
+            if (activityMtimeMs <= 0) {
+              const st = await stat(logsDir)
+              if (!st.isDirectory()) continue
+              activityMtimeMs = st.mtimeMs
+            }
+            subDirsWithMtime.push({
+              convId: entry.name,
+              logsDir,
+              mtimeMs: activityMtimeMs,
+              priority: isPriority,
+            })
           } catch {}
         }
-        subDirsWithMtime.sort((a, b) => b.mtimeMs - a.mtimeMs)
-        const desiredLogsDirs = new Set(subDirsWithMtime.slice(0, 6).map(item => item.logsDir))
+        subDirsWithMtime.sort((a, b) => (Number(b.priority) - Number(a.priority)) || (b.mtimeMs - a.mtimeMs))
+        const desiredLogsDirs = new Set(subDirsWithMtime.slice(0, this.maxWatchedAgyLogs).map(item => item.logsDir))
         // Evict & close stale `agy-logs` FSWatchers so long-running daemons never leak file descriptors
         const brainPrefix = `${resolvedBrain}/`
         for (const [watchedPath, watcher] of this.watchers.entries()) {
@@ -352,6 +432,11 @@ export class TurboController {
           ) {
             try { watcher.close() } catch {}
             this.watchers.delete(watchedPath)
+            if (this._watchedConvLogsSet.delete(watchedPath)) {
+              const nextCount = (activeWatchedConvLogs.get(watchedPath) || 1) - 1
+              if (nextCount <= 0) activeWatchedConvLogs.delete(watchedPath)
+              else activeWatchedConvLogs.set(watchedPath, nextCount)
+            }
           }
         }
         for (const logsDir of desiredLogsDirs) {

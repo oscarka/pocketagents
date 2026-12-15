@@ -257,19 +257,33 @@ export function buildApnsPayload(payloadObj = {}) {
     ...(isApproval ? { 'mutable-content': 1, category: 'PA_APPROVAL' } : {}),
     'interruption-level': isUrgent ? 'time-sensitive' : 'active',
   }
+  const dsh = {
+    type: eventType,
+    hostId: String(payloadObj.data?.hostId || ''),
+    hostName: String(payloadObj.data?.hostName || ''),
+    agentId: String(payloadObj.data?.agentId || ''),
+    sessionTitle: String(payloadObj.data?.sessionTitle || ''),
+    title: String(payloadObj.data?.title || ''),
+    code: String(payloadObj.data?.code || ''),
+    url: String(payloadObj.data?.url || '/'),
+    tag: String(payloadObj.tag || 'dsh-notify'),
+  }
+  if (isApproval) {
+    if (payloadObj.data?.harness) dsh.harness = String(payloadObj.data.harness).slice(0, 40)
+    if (payloadObj.data?.kind) dsh.kind = String(payloadObj.data.kind).slice(0, 40)
+    if (payloadObj.data?.toolName) dsh.toolName = String(payloadObj.data.toolName).slice(0, 80)
+    if (payloadObj.data?.subtitle) dsh.subtitle = String(payloadObj.data.subtitle).slice(0, 160)
+    if (payloadObj.data?.commandLine) dsh.commandLine = String(payloadObj.data.commandLine).slice(0, 280)
+    if (Array.isArray(payloadObj.data?.options) && payloadObj.data.options.length > 0) {
+      dsh.options = payloadObj.data.options.slice(0, 4).map(opt => ({
+        index: Number(opt?.index || 0),
+        label: String(opt?.label || '').slice(0, 72),
+      })).filter(opt => opt.index > 0 && opt.label)
+    }
+  }
   return {
     aps,
-    dsh: {
-      type: eventType,
-      hostId: String(payloadObj.data?.hostId || ''),
-      hostName: String(payloadObj.data?.hostName || ''),
-      agentId: String(payloadObj.data?.agentId || ''),
-      sessionTitle: String(payloadObj.data?.sessionTitle || ''),
-      title: String(payloadObj.data?.title || ''),
-      code: String(payloadObj.data?.code || ''),
-      url: String(payloadObj.data?.url || '/'),
-      tag: String(payloadObj.tag || 'dsh-notify'),
-    },
+    dsh,
   }
 }
 

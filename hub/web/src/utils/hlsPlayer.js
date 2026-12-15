@@ -70,12 +70,25 @@ export function teardownMediaElementsIn(rootEl) {
     try { rootEl._dshPdfCleanup(); } catch {}
     delete rootEl._dshPdfCleanup;
   }
+  if (typeof rootEl._dshOfficeCleanup === 'function') {
+    try { rootEl._dshOfficeCleanup(); } catch {}
+    delete rootEl._dshOfficeCleanup;
+  }
   const pdfList = rootEl.querySelectorAll?.('[data-dsh-pdf-viewer="1"]');
   if (pdfList && pdfList.length) {
     pdfList.forEach(el => {
       if (typeof el._dshPdfCleanup === 'function') {
         try { el._dshPdfCleanup(); } catch {}
         delete el._dshPdfCleanup;
+      }
+    });
+  }
+  const officeList = rootEl.querySelectorAll?.('[data-dsh-office-viewer="1"]');
+  if (officeList && officeList.length) {
+    officeList.forEach(el => {
+      if (typeof el._dshOfficeCleanup === 'function') {
+        try { el._dshOfficeCleanup(); } catch {}
+        delete el._dshOfficeCleanup;
       }
     });
   }

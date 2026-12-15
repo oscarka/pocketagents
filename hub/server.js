@@ -2097,6 +2097,7 @@ export function createHubServer({
         const isImagePath = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif|heic|heif)$/i.test(reqPath)
         const isHtmlPath = /\.(html?|xhtml)$/i.test(reqPath)
         const isPdfPath = /\.pdf$/i.test(reqPath)
+        const isOfficeDocPath = /\.(docx?|pptx?)$/i.test(reqPath)
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const isScopedMt2 = mtParam.startsWith('mt2.')
         const hasValidScopedMt = Boolean(
@@ -2116,7 +2117,7 @@ export function createHubServer({
           .toLowerCase()
         const exposeHeaders =
           'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-sandbox-mt, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
-        const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath) && !rangeHeader && !download && !transcode && !fastPreview
+        const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath || isOfficeDocPath) && !rangeHeader && !download && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
           ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw })
@@ -2187,7 +2188,7 @@ export function createHubServer({
             download,
             raw,
           },
-          { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath || isPdfPath ? 60_000 : 30_000, signal },
+          { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath || isPdfPath || isOfficeDocPath ? 60_000 : 30_000, signal },
         )
         if (out.status === 304) {
           out.stream?.resume?.()
@@ -2234,6 +2235,17 @@ export function createHubServer({
         if (isPdfPath && (!rawStreamMime || rawStreamMime === 'application/octet-stream')) {
           rawStreamMime = 'application/pdf'
         }
+        if (isOfficeDocPath && (!rawStreamMime || rawStreamMime === 'application/octet-stream')) {
+          if (/\.docx$/i.test(reqPath)) {
+            rawStreamMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          } else if (/\.pptx$/i.test(reqPath)) {
+            rawStreamMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+          } else if (/\.doc$/i.test(reqPath)) {
+            rawStreamMime = 'application/msword'
+          } else if (/\.ppt$/i.test(reqPath)) {
+            rawStreamMime = 'application/vnd.ms-powerpoint'
+          }
+        }
         const isSvgMime = /^image\/svg\+xml\b/i.test(rawStreamMime)
         const isActiveHtmlMime = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(rawStreamMime)
         const serveSvgAsImage = !download && isSvgMime && secFetchDest === 'image'
@@ -2270,11 +2282,11 @@ export function createHubServer({
             ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(out.meta.name)}` }
             : {}),
         }
-        const itemCacheMaxBytes = isPdfPath ? HUB_PDF_CACHE_MAX_ITEM_BYTES : HUB_MEDIA_CACHE_MAX_ITEM_BYTES
+        const itemCacheMaxBytes = (isPdfPath || isOfficeDocPath) ? HUB_PDF_CACHE_MAX_ITEM_BYTES : HUB_MEDIA_CACHE_MAX_ITEM_BYTES
         const shouldCacheStreamResponse =
           Boolean(mediaCacheKey) &&
           (out.status || 200) === 200 &&
-          (String(out.meta?.mime || '').toLowerCase().startsWith('image/') || isHtmlPath || isPdfPath)
+          (String(out.meta?.mime || '').toLowerCase().startsWith('image/') || isHtmlPath || isPdfPath || isOfficeDocPath)
         if (out.stream) {
           const declaredByteLen = Number(out.meta?.byteLength)
           const canTeeCache =
@@ -3248,13 +3260,32 @@ export function createHubServer({
         const unsubscribe = hub.onStateChange((evt, stateData) => {
           if (closed || res.writableEnded || res.destroyed) return
           const evtName = typeof evt === 'string' ? evt : String(evt?.type || '')
-          const minGap =
-            evtName === 'command_queued' ||
-              evtName === 'command_cancelled' ||
-              evtName === 'task_concluded' ||
-              evtName === 'session_pinned'
+          const isApprovalUrgent = evtName === 'approval_urgent'
+          const minGap = isApprovalUrgent
+            ? 0
+            : evtName === 'command_queued' ||
+                evtName === 'command_cancelled' ||
+                evtName === 'task_concluded' ||
+                evtName === 'session_pinned'
               ? Math.min(30, sseMinIntervalMs)
               : sseMinIntervalMs
+          if (isApprovalUrgent) {
+            const targetState = useLite ? getEventState() : (stateData || getEventState())
+            const fastHosts = Array.isArray(targetState?.hosts)
+              ? targetState.hosts.map(h => ({
+                hostId: h?.hostId || '',
+                approvals: Array.isArray(h?.bridgeState?.approvals) ? h.bridgeState.approvals : [],
+              }))
+              : []
+            safeWrite(
+              `event: approval_fast\ndata: ${JSON.stringify({
+                ok: true,
+                stateSeq: Number(targetState?.stateSeq || hub.stateSeq || 0),
+                ts: Date.now(),
+                hosts: fastHosts,
+              })}\n\n`,
+            )
+          }
           const elapsed = Date.now() - lastSsePushAt
           if (minGap <= 0 || (elapsed >= minGap && !pendingSseTimer)) {
             if (pendingSseTimer) {

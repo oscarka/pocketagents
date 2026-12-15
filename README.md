@@ -265,6 +265,23 @@ As PocketAgents adds more AI-assisted workflows, model credentials and feature s
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-12 – 2026-12-15 · v1.0.2–v1.0.7</code> — Mobile Word/PPT Preview, Zero-Battery-Loss Approval Fast-Path, Reading Bookmark Hardening, 3-Layer Permission Presets &amp; Push/Badge Accuracy</strong></summary>
+
+- **Mobile-First Word (`.docx`) &amp; PowerPoint (`.pptx`) Inline Preview (`v1.0.7`)**:
+  - Added a lazy-loaded, zero-backend inline document viewer (`docx-preview` + `pptxtojson`) supporting pinch-zoom, mobile reflow reading mode, slide navigation, strict HTML/DOM sanitization, 0-RTT Hub RAM caching (up to 8 MB), and friendly download hints for legacy `.doc` / `.ppt` files — adding 0 KB to initial app load.
+- **Zero-Battery-Loss Approval Fast-Path &amp; Host Sync Optimization (`v1.0.7`)**:
+  - **Host Daemon**: Ranked Antigravity FSEvents watchers by live `transcript.jsonl` modification time (up to 16 main slots, automatically skipping completed subagents), eliminated slow-RTT periodic double-heartbeat storms while keeping 5s low-power idle backoff intact, and bounded Antigravity Connect-RPC model/error lookups to the trailing 6 steps (cutting heavy multi-tool step payloads from >10 MB to tens of KB).
+  - **Cloud Hub &amp; Mobile**: Added a zero-throttle `<1.5 KB` `event: approval_fast` SSE fast lane emitted ahead of `state_delta`, enriched APNs approval pushes with compact command/option previews for 0ms instant approval cards on tap, coalesced iOS push-tap + foreground wake bursts (`2–3` fetches → `1`), and deferred non-urgent earlier-history hydration when opening an active approval.
+- **Reading Bookmarks (`📖 To Read`) Cross-Feature Hardening (`v1.0.7`)**:
+  - Unified chat viewport positioning under a single-owner `scrollMode` state machine, anchored reading progress strictly to the latest AI reply (not entire 30-turn history), eliminated false-positive auto bookmarks during cold hydration / running / approval states, and auto-cleared stale mobile bookmarks upon desktop continuation or fresh conclusions while keeping manual `📌 To Read` pins immune.
+- **Push Accuracy, Cross-Host Badge Counts &amp; Subtask Silence (`v1.0.5–v1.0.6`)**:
+  - Fixed iOS app icon badge counts to aggregate cross-host approvals and fresh unread conclusions accurately (excluding running/approval tasks and >24h stale unread), guarded transcript parsers against regex pollution from tool outputs, pushed debounced alerts for terminal interrupted turns, isolated APNs `collapseId` per turn/approval, and suppressed noisy background subagent/subtask completion pushes.
+- **3-Layer Cross-Harness Permission Presets, Antigravity Quota Errors &amp; Performance (`v1.0.2–v1.0.4`)**:
+  - Shipped 3-layer permission policies (**Host Default → Harness → Per-Conversation**) with universal Always-Allow + destructive/network safety firewall across Antigravity, Codex, Claude Code, DSH, and WorkBuddy; surfaced structured Antigravity quota/model errors cleanly; and cut Host RSS/CPU, Cloud Hub memory (with Brotli wire compaction), and Web entry bundle size.
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-11 · v1.0.0</code> — Voice AI Hub, Adaptive Center Tab, PDF / Mermaid / HTML Previews, Reading Bookmarks, DSH Desktop Bridge &amp; Release Security Hardening</strong></summary>
 
 - **Real-Time Voice AI Hub &amp; Adaptive Navigation (`v1.0.0`)**:

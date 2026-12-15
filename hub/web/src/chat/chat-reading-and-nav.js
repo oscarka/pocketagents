@@ -12,6 +12,9 @@ import {
   isSessionReadingCompleted,
   markSessionReadingCompleted,
   getReadingBookmark,
+  getEffectiveReadingBookmark,
+  pruneStaleAutoReadingBookmarks,
+  resolveBookmarkRestoreScrollTop,
   captureReadingLeaveState,
   clearAutoReadingBookmark,
   createApprovalReturnContext,
@@ -56,14 +59,21 @@ export function createChatReadingAndNavController(deps = {}) {
     now = () => Date.now(),
   } = deps;
 
-  const readingBookmarks = isDemoMode ? {} : loadReadingBookmarks();
-  const completedReadingSigs = isDemoMode ? {} : loadCompletedReadingSigs();
+  const readingBookmarks = isDemoMode ? {} : loadReadingBookmarks(storage, now());
+  const completedReadingSigs = isDemoMode ? {} : loadCompletedReadingSigs(storage, now());
   let approvalReturnCtx = null;
   let lastClosedReadingSnapshot = null;
   const pendingRestoreScrollBySession = new Map();
+  const pendingRestoreMetaBySession = new Map();
 
   let chatPaintSyncTimer = null;
-  let chatPinnedToBottom = true;
+  // Single-owner scroll state machine — at most ONE mode controls #chatMessages scrollTop:
+  //   'follow_bottom'      — live running/approval output or user pinned at bottom
+  //   'anchor_latest_turn' — idle/finished chat anchored at latest .bubble.user start until user interacts
+  //   'restore_bookmark'   — restoring saved reading bookmark / approval-return position
+  //   'user_free'          — user took manual control via touch/wheel/keyboard
+  let scrollMode = 'follow_bottom';
+  let scrollModeSessionId = '';
   let programmaticChatScrollUntil = 0;
   let lastUserUpwardGestureAt = 0;
   let lastChatScrollTop = 0;
@@ -75,41 +85,78 @@ export function createChatReadingAndNavController(deps = {}) {
   let chatUserTouchActive = false;
   let lastUserScrollActivityAt = 0;
   let chatScrollIdleTimer = null;
-  // When opening an idle/finished session (no active approval or reading bookmark), keep the viewport
-  // anchored at the START of the latest user turn (`.bubble.user`, fallback latest AI reply) until user interacts.
-  let anchorLatestReplySessionId = '';
   const USER_SCROLL_SETTLE_MS = 360;
   const LATEST_REPLY_ANCHOR_OFFSET_PX = 16;
+
+  function clearPendingRestoreScroll(sessionId = getActiveSessionId()) {
+    const sid = String(sessionId || '').trim();
+    if (sid) {
+      pendingRestoreScrollBySession.delete(sid);
+      pendingRestoreMetaBySession.delete(sid);
+      if (scrollMode === 'restore_bookmark' && (!scrollModeSessionId || scrollModeSessionId === sid)) {
+        scrollMode = 'user_free';
+      }
+    }
+  }
+
+  function setScrollMode(nextMode, sessionId = getActiveSessionId(), restoreSpec = null) {
+    const sid = String(sessionId || '').trim();
+    scrollMode = nextMode;
+    scrollModeSessionId = sid;
+    if (nextMode === 'restore_bookmark' && sid && restoreSpec && typeof restoreSpec.scrollTop === 'number') {
+      pendingRestoreScrollBySession.set(sid, restoreSpec.scrollTop);
+      if (restoreSpec.meta && typeof restoreSpec.meta === 'object') {
+        pendingRestoreMetaBySession.set(sid, restoreSpec.meta);
+      } else {
+        pendingRestoreMetaBySession.delete(sid);
+      }
+    } else if (sid) {
+      pendingRestoreScrollBySession.delete(sid);
+      pendingRestoreMetaBySession.delete(sid);
+    }
+  }
 
   function isChatUserScrolling() {
     return chatUserTouchActive || now() - lastUserScrollActivityAt < USER_SCROLL_SETTLE_MS;
   }
 
   function isAnchorLatestReplyPending(sessionId = getActiveSessionId()) {
-    const sid = String(sessionId || '');
-    return Boolean(sid) && anchorLatestReplySessionId === sid;
+    const sid = String(sessionId || '').trim();
+    return Boolean(sid) && scrollMode === 'anchor_latest_turn' && scrollModeSessionId === sid;
   }
 
   function clearAnchorLatestReply() {
-    anchorLatestReplySessionId = '';
+    if (scrollMode === 'anchor_latest_turn') {
+      scrollMode = 'user_free';
+    }
   }
 
   function reanchorLatestTurn(sessionId = getActiveSessionId()) {
     const sid = String(sessionId || '').trim();
     if (!sid) return;
-    pendingRestoreScrollBySession.delete(sid);
-    anchorLatestReplySessionId = sid;
-    chatPinnedToBottom = false;
+    setScrollMode('anchor_latest_turn', sid);
   }
 
   function persistReadingBookmarks() {
     if (isDemoMode) return;
-    saveReadingBookmarks(readingBookmarks);
+    saveReadingBookmarks(readingBookmarks, storage, now());
   }
 
   function persistCompletedReadingSigs() {
     if (isDemoMode) return;
-    saveCompletedReadingSigs(completedReadingSigs);
+    saveCompletedReadingSigs(completedReadingSigs, storage, now());
+  }
+
+  function reconcileReadingBookmarks(sessions = []) {
+    const sessionReadState = getHubState()?.sessionReadState || null;
+    const changed = pruneStaleAutoReadingBookmarks(readingBookmarks, sessions, {
+      completedMap: completedReadingSigs,
+      sessionReadState,
+    });
+    if (changed) {
+      persistReadingBookmarks();
+    }
+    return changed;
   }
 
   function markSessionCompletedNow(sessionOrId) {
@@ -139,15 +186,42 @@ export function createChatReadingAndNavController(deps = {}) {
     return Boolean(chatEl?.classList?.contains('open') || isDesktopSplitLayout());
   }
 
+  function measureLatestReplyBounds(box) {
+    if (!box || typeof box.querySelectorAll !== 'function' || typeof box.getBoundingClientRect !== 'function') {
+      return null;
+    }
+    const boxRect = box.getBoundingClientRect();
+    if (!boxRect || !Number.isFinite(boxRect.top)) return null;
+    const bodies = box.querySelectorAll('.bubble.assistant .md-body');
+    let targetEl = bodies && bodies.length ? bodies[bodies.length - 1] : null;
+    if (!targetEl) {
+      const assistants = box.querySelectorAll('.bubble.assistant');
+      targetEl = assistants && assistants.length ? assistants[assistants.length - 1] : null;
+    }
+    if (!targetEl || typeof targetEl.getBoundingClientRect !== 'function') return null;
+    const rect = targetEl.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.top)) return null;
+    const bottomPx = Number.isFinite(rect.bottom)
+      ? rect.bottom
+      : (Number.isFinite(rect.height) ? rect.top + rect.height : NaN);
+    if (!Number.isFinite(bottomPx) || bottomPx <= rect.top + 16) return null;
+    const st = Number(box.scrollTop) || 0;
+    const replyTop = Math.max(0, Math.round(st + (rect.top - boxRect.top)));
+    const replyBottom = Math.max(replyTop, Math.round(st + (bottomPx - boxRect.top)));
+    return { replyTop, replyBottom };
+  }
+
   function snapshotCurrentChatMetrics() {
     const box = documentRef?.getElementById('chatMessages');
     if (!box || !isChatStageCurrentlyOpen()) {
       return { scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
     }
+    const bounds = measureLatestReplyBounds(box);
     return {
       scrollTop: Math.max(0, Math.round(box.scrollTop || 0)),
       scrollHeight: Math.max(0, Math.round(box.scrollHeight || 0)),
       clientHeight: Math.max(0, Math.round(box.clientHeight || 0)),
+      ...(bounds ? { replyTop: bounds.replyTop, replyBottom: bounds.replyBottom } : {}),
     };
   }
 
@@ -156,13 +230,27 @@ export function createChatReadingAndNavController(deps = {}) {
     if (!sid) return null;
     const metrics = metricsArg || snapshotCurrentChatMetrics();
     const found = findSessionGlobal(sid);
+    const sessionStatus = found?.session?.status || '';
+    const hydratingNow = Boolean(isHydratingSession(sid));
     const contentSig = found?.session ? buildSessionReadingSig(found.session) : '';
     const alreadyCompleted = Boolean(contentSig && isSessionReadingCompleted(completedReadingSigs, sid, contentSig));
-    const res = captureReadingLeaveState(readingBookmarks, sid, metrics, { alreadyCompleted });
+    const res = captureReadingLeaveState(readingBookmarks, sid, metrics, {
+      now: now(),
+      alreadyCompleted,
+      contentSig,
+      sessionStatus,
+      isHydrating: hydratingNow,
+    });
     if (res.changed) {
       persistReadingBookmarks();
     }
-    if (res.reachedBottom && found?.session) {
+    if (
+      res.reachedBottom &&
+      found?.session &&
+      !hydratingNow &&
+      sessionStatus !== 'running' &&
+      sessionStatus !== 'approval'
+    ) {
       markSessionCompletedNow(found.session);
     }
     const title = found?.session
@@ -175,6 +263,8 @@ export function createChatReadingAndNavController(deps = {}) {
         scrollTop: metrics.scrollTop,
         scrollHeight: metrics.scrollHeight,
         clientHeight: metrics.clientHeight,
+        ...(Number.isFinite(metrics.replyTop) ? { replyTop: metrics.replyTop } : {}),
+        ...(Number.isFinite(metrics.replyBottom) ? { replyBottom: metrics.replyBottom } : {}),
         at: now(),
       };
     }
@@ -184,7 +274,7 @@ export function createChatReadingAndNavController(deps = {}) {
   function renderChatReturnBanner(currentSessionId = getActiveSessionId()) {
     const banner = documentRef?.getElementById('chatReturnBanner');
     if (!banner) return;
-    const show = shouldShowApprovalReturnBanner(approvalReturnCtx, currentSessionId);
+    const show = shouldShowApprovalReturnBanner(approvalReturnCtx, currentSessionId, now());
     if (!show || !approvalReturnCtx) {
       banner.style.display = 'none';
       banner.dataset.returnSig = '';
@@ -239,9 +329,18 @@ export function createChatReadingAndNavController(deps = {}) {
     const targetId = ctx.fromSessionId;
     const targetTitle = ctx.fromTitle || '刚才的会话';
     const restoreTop = Math.max(0, Number(ctx.fromScrollTop) || 0);
+    const restoreMeta = ctx.fromScrollHeight > 0 && ctx.fromClientHeight > 0
+      ? {
+        scrollTop: restoreTop,
+        scrollHeight: ctx.fromScrollHeight,
+        clientHeight: ctx.fromClientHeight,
+        ...(Number.isFinite(ctx.fromReplyOffsetTop) ? { replyOffsetTop: ctx.fromReplyOffsetTop } : {}),
+        fromBottom: Math.max(0, Math.round(ctx.fromScrollHeight - restoreTop - ctx.fromClientHeight)),
+      }
+      : null;
     approvalReturnCtx = null;
     renderChatReturnBanner('');
-    openChat(targetId, { restoreScrollTop: restoreTop, fromReturnJump: true });
+    openChat(targetId, { restoreScrollTop: restoreTop, restoreMeta, fromReturnJump: true });
     showToast(`↩ 已回到「${targetTitle.slice(0, 18)}」上次阅读位置`);
   }
 
@@ -279,13 +378,22 @@ export function createChatReadingAndNavController(deps = {}) {
     setScrollBottomVisible(false);
   }
 
-  function restoreChatScrollImmediate(boxEl, targetTop) {
+  function restoreChatScrollImmediate(boxEl, targetTop, sessionIdArg = '') {
     const box = boxEl || documentRef?.getElementById('chatMessages');
     if (!box) return;
     programmaticChatScrollUntil = now() + 220;
-    const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
-    const clamped = Math.max(0, Math.min(maxTop, Math.round(Number(targetTop) || 0)));
-    box.scrollTop = clamped;
+    const sid = String(sessionIdArg || getActiveSessionId() || '').trim();
+    const savedMeta = sid ? pendingRestoreMetaBySession.get(sid) : null;
+    const bounds = measureLatestReplyBounds(box);
+    const targetInput = savedMeta && Number(savedMeta.scrollTop) === Number(targetTop)
+      ? savedMeta
+      : targetTop;
+    const resolvedTop = resolveBookmarkRestoreScrollTop(targetInput, {
+      scrollHeight: box.scrollHeight,
+      clientHeight: box.clientHeight,
+      ...(bounds ? { replyTop: bounds.replyTop } : {}),
+    });
+    box.scrollTop = resolvedTop;
     lastChatScrollTop = box.scrollTop;
     lastKnownScrollHeight = box.scrollHeight;
     const remaining = box.scrollHeight - box.scrollTop - box.clientHeight;
@@ -322,13 +430,25 @@ export function createChatReadingAndNavController(deps = {}) {
     const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
     if (rawTop >= maxTop - 2) {
       pinChatToBottomImmediate(box);
+      const activeId = getActiveSessionId();
+      if (activeId && !isHydratingSession(activeId)) {
+        const curSess = findSessionGlobal(activeId)?.session;
+        if (curSess && curSess.status !== 'running' && curSess.status !== 'approval') {
+          markSessionCompletedNow(curSess);
+          if (clearAutoReadingBookmark(readingBookmarks, activeId)) {
+            persistReadingBookmarks();
+          }
+        }
+      }
       return true;
     }
     programmaticChatScrollUntil = now() + 220;
     box.scrollTop = Math.max(0, Math.round(rawTop));
     lastChatScrollTop = box.scrollTop;
     lastKnownScrollHeight = box.scrollHeight;
-    chatPinnedToBottom = false;
+    if (scrollMode === 'follow_bottom') {
+      scrollMode = 'anchor_latest_turn';
+    }
     setScrollBottomVisible(true);
     return true;
   }
@@ -343,8 +463,14 @@ export function createChatReadingAndNavController(deps = {}) {
       const activeSessionId = getActiveSessionId();
       const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
       const scrollable = box.scrollHeight > box.clientHeight + 60;
-      if (scrollable && dist < 48 && !isAnchorLatestReplyPending(activeSessionId) && !isHydratingSession(activeSessionId)) {
-        chatPinnedToBottom = true;
+      if (
+        scrollable &&
+        dist < 48 &&
+        !isAnchorLatestReplyPending(activeSessionId) &&
+        !pendingRestoreScrollBySession.has(activeSessionId) &&
+        !isHydratingSession(activeSessionId)
+      ) {
+        setScrollMode('follow_bottom', activeSessionId);
         setScrollBottomVisible(false);
       }
       lastKnownScrollHeight = box.scrollHeight;
@@ -373,14 +499,14 @@ export function createChatReadingAndNavController(deps = {}) {
       if (!box) return;
       if (chatTouchDownAt > 0 || isChatUserScrolling()) return;
       if (pendingRestoreScrollBySession.has(targetSessionId)) {
-        restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(targetSessionId));
+        restoreChatScrollImmediate(box, pendingRestoreScrollBySession.get(targetSessionId), targetSessionId);
         return;
       }
       if (isAnchorLatestReplyPending(targetSessionId)) {
         anchorChatToLatestReplyImmediate(box);
         return;
       }
-      if (!chatPinnedToBottom) return;
+      if (scrollMode !== 'follow_bottom') return;
       pinChatToBottomImmediate(box);
     };
     const raf = windowRef?.requestAnimationFrame || (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
@@ -395,7 +521,7 @@ export function createChatReadingAndNavController(deps = {}) {
       chatPaintSyncTimer = null;
       flushOnce();
       if (!isHydratingSession(targetSessionId)) {
-        pendingRestoreScrollBySession.delete(targetSessionId);
+        clearPendingRestoreScroll(targetSessionId);
       }
     }, 265);
     if (typeof chatPaintSyncTimer?.unref === 'function') {
@@ -420,7 +546,10 @@ export function createChatReadingAndNavController(deps = {}) {
           fromScrollTop: left?.metrics?.scrollTop || 0,
           fromScrollHeight: left?.metrics?.scrollHeight || 0,
           fromClientHeight: left?.metrics?.clientHeight || 0,
+          fromReplyTop: left?.metrics?.replyTop,
+          fromReplyBottom: left?.metrics?.replyBottom,
           toSessionId: found.session.id,
+          now: now(),
         });
       }
     } else if (
@@ -439,7 +568,10 @@ export function createChatReadingAndNavController(deps = {}) {
           fromScrollTop: lastClosedReadingSnapshot.scrollTop,
           fromScrollHeight: lastClosedReadingSnapshot.scrollHeight,
           fromClientHeight: lastClosedReadingSnapshot.clientHeight,
+          fromReplyTop: lastClosedReadingSnapshot.replyTop,
+          fromReplyBottom: lastClosedReadingSnapshot.replyBottom,
           toSessionId: found.session.id,
+          now: now(),
         });
       }
     }
@@ -450,13 +582,26 @@ export function createChatReadingAndNavController(deps = {}) {
     setActiveSession(found.session.id, found.session.hostId);
     const activeSessionId = found.session.id;
     const isRunningOrApprovalOpen = found.session.status === 'running' || found.session.status === 'approval';
-    const srvReadForOpen = getHubState()?.sessionReadState?.[activeSessionId];
+    const sessionReadState = getHubState()?.sessionReadState || null;
+    const srvReadForOpen = sessionReadState?.[activeSessionId];
+    const rawSavedBm = getReadingBookmark(readingBookmarks, activeSessionId);
+    const effectiveBm = getEffectiveReadingBookmark(readingBookmarks, found.session, {
+      completedMap: completedReadingSigs,
+      sessionReadState,
+    });
+    // Single-source-of-truth purge: if an auto bookmark was superseded (running / approval / new conclusion / desktop reply),
+    // clear it right away instead of keeping stale local state around.
+    if (rawSavedBm?.mode === 'auto' && (!effectiveBm || opts.fromApprovalJump || isRunningOrApprovalOpen)) {
+      if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+        persistReadingBookmarks();
+      }
+    }
     const hadUnreadOrActiveBeforeOpen = Boolean(
       found.session.hasUnreadConclusion
       || found.session.isUnreadInterrupted
       || isRunningOrApprovalOpen
       || srvReadForOpen?.unread
-      || getReadingBookmark(readingBookmarks, activeSessionId)
+      || effectiveBm
     );
     if (!hadUnreadOrActiveBeforeOpen) {
       markSessionCompletedNow(found.session);
@@ -502,29 +647,35 @@ export function createChatReadingAndNavController(deps = {}) {
     artifactsExpandedSessionIds.delete(found.session.id);
     filesExpandedSessionIds.delete(found.session.id);
 
-    const hasFreshUnreadConclusion = Boolean(found.session.hasUnreadConclusion || srvReadForOpen?.unread);
     let restoreTop = null;
+    let restoreMeta = null;
     if (typeof opts.restoreScrollTop === 'number' && opts.restoreScrollTop >= 0) {
       restoreTop = opts.restoreScrollTop;
-    } else if (!opts.fromApprovalJump && !isRunningOrApprovalOpen) {
-      const savedBm = getReadingBookmark(readingBookmarks, found.session.id);
-      if (savedBm) {
-        if (savedBm.mode === 'auto' && hasFreshUnreadConclusion) {
-          // A fresh unread conclusion supersedes an older auto bookmark so opening lands cleanly on the new turn.
-          if (clearAutoReadingBookmark(readingBookmarks, found.session.id)) {
-            persistReadingBookmarks();
-          }
-        } else if (savedBm.scrollHeight > 0 && savedBm.scrollHeight - savedBm.scrollTop - savedBm.clientHeight >= 100) {
-          restoreTop = savedBm.scrollTop;
-        }
+      if (opts.restoreMeta && typeof opts.restoreMeta === 'object') {
+        restoreMeta = opts.restoreMeta;
+      }
+    } else if (!opts.fromApprovalJump && !isRunningOrApprovalOpen && effectiveBm) {
+      const hasSavedRelative =
+        effectiveBm.replyOffsetTop !== null &&
+        effectiveBm.replyOffsetTop !== undefined &&
+        Number.isFinite(Number(effectiveBm.replyOffsetTop));
+      const hasSavedUnreadBelow =
+        effectiveBm.scrollHeight > 0 &&
+        effectiveBm.scrollHeight - effectiveBm.scrollTop - effectiveBm.clientHeight >= 100;
+      if (hasSavedUnreadBelow || (effectiveBm.mode === 'auto' && hasSavedRelative)) {
+        restoreTop = effectiveBm.scrollTop;
+        restoreMeta = {
+          scrollTop: effectiveBm.scrollTop,
+          scrollHeight: effectiveBm.scrollHeight,
+          clientHeight: effectiveBm.clientHeight,
+          ...(hasSavedRelative ? { replyOffsetTop: Number(effectiveBm.replyOffsetTop) } : {}),
+          ...(Number.isFinite(Number(effectiveBm.fromBottom)) ? { fromBottom: Number(effectiveBm.fromBottom) } : {}),
+        };
       }
     }
     if (restoreTop !== null) {
-      pendingRestoreScrollBySession.set(found.session.id, restoreTop);
-      chatPinnedToBottom = false;
-      anchorLatestReplySessionId = '';
+      setScrollMode('restore_bookmark', found.session.id, { scrollTop: restoreTop, meta: restoreMeta });
     } else {
-      pendingRestoreScrollBySession.delete(found.session.id);
       // For idle/finished sessions (both fresh conclusions and already-read chats), anchor to the start
       // of the latest user turn (`.bubble.user`) instead of jumping blindly to the bottom.
       // Running sessions and pending approvals keep pinning to bottom for live output / action buttons.
@@ -532,8 +683,7 @@ export function createChatReadingAndNavController(deps = {}) {
         !opts.fromApprovalJump
         && !isRunningOrApprovalOpen
       );
-      anchorLatestReplySessionId = shouldAnchorLatestTurn ? found.session.id : '';
-      chatPinnedToBottom = !shouldAnchorLatestTurn;
+      setScrollMode(shouldAnchorLatestTurn ? 'anchor_latest_turn' : 'follow_bottom', found.session.id);
     }
 
     invalidateChatKey();
@@ -542,15 +692,37 @@ export function createChatReadingAndNavController(deps = {}) {
     if (!opts.fromPushSync) {
       try { maybeRefreshStateOnChatOpen(found.session); } catch { }
     }
+    const needsImmediateLatestHydration = Boolean(
+      found.session._wireTruncated ||
+      isLikelyTruncatedReplyText(found.session.transcript)
+    );
+    const needsHistoryOnlyHydration = Boolean(
+      !needsImmediateLatestHydration &&
+      found.session._historyTextTruncated
+    );
+    const isApprovalFocusOpen = Boolean(
+      opts.fromApprovalJump ||
+      found.session.status === 'approval' ||
+      found.session.approvalObj
+    );
     if (
-      (
-        found.session._wireTruncated ||
-        found.session._historyTextTruncated ||
-        isLikelyTruncatedReplyText(found.session.transcript)
-      ) &&
+      (needsImmediateLatestHydration || needsHistoryOnlyHydration) &&
       !expandedTranscriptBySession.has(found.session.id)
     ) {
-      void hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || '');
+      if (isApprovalFocusOpen && needsHistoryOnlyHydration) {
+        // When opening an approval whose latest reply is already intact, defer non-urgent
+        // earlier-turn history hydration by 900ms so approval state & action buttons get priority bandwidth.
+        const targetSid = found.session.id;
+        const targetHostId = found.session.hostId;
+        const targetRev = found.session.sessionRev || '';
+        setTimeout(() => {
+          if (getActiveSessionId() === targetSid && !expandedTranscriptBySession.has(targetSid)) {
+            void hydrateColdSessionTranscript(targetHostId, targetSid, targetRev);
+          }
+        }, 900);
+      } else {
+        void hydrateColdSessionTranscript(found.session.hostId, found.session.id, found.session.sessionRev || '');
+      }
     }
     const box = documentRef?.getElementById('chatMessages');
     if (box && box.scrollHeight - box.scrollTop - box.clientHeight >= 120) {
@@ -574,8 +746,9 @@ export function createChatReadingAndNavController(deps = {}) {
     const activeSessionId = getActiveSessionId();
     if (activeSessionId) {
       captureLeavingSessionReadingState(activeSessionId);
+      clearPendingRestoreScroll(activeSessionId);
     }
-    anchorLatestReplySessionId = '';
+    setScrollMode('user_free', '');
     stopVoiceInput();
     try { windowRef?.__dshVoiceByokStt?.releaseWarmMic?.(); } catch { }
     stopAssistantSpeech();
@@ -601,12 +774,13 @@ export function createChatReadingAndNavController(deps = {}) {
   }
 
   function scrollToChatBottom() {
-    chatPinnedToBottom = true;
-    anchorLatestReplySessionId = '';
     const activeSessionId = getActiveSessionId();
+    setScrollMode('follow_bottom', activeSessionId);
     if (activeSessionId) {
-      pendingRestoreScrollBySession.delete(activeSessionId);
-      markSessionCompletedNow(activeSessionId);
+      const curSess = findSessionGlobal(activeSessionId)?.session;
+      if (curSess && curSess.status !== 'running' && curSess.status !== 'approval') {
+        markSessionCompletedNow(curSess);
+      }
       if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
         persistReadingBookmarks();
         const nextSessions = getNormalizedSessions();
@@ -634,17 +808,20 @@ export function createChatReadingAndNavController(deps = {}) {
     let nearBottomCompletedKey = '';
     const distToBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight;
     const cancelProgrammaticScrollTargets = () => {
-      anchorLatestReplySessionId = '';
       const activeSessionId = getActiveSessionId();
+      if (scrollMode === 'anchor_latest_turn' || scrollMode === 'restore_bookmark') {
+        scrollMode = 'user_free';
+      }
       if (activeSessionId) {
         pendingRestoreScrollBySession.delete(activeSessionId);
+        pendingRestoreMetaBySession.delete(activeSessionId);
       }
     };
     const releaseAutoFollowForUser = () => {
       // The user grabbed the chat: stop auto-anchoring / bookmark-restore / bottom-following right away.
       cancelProgrammaticScrollTargets();
-      if (distToBottom() > 2) {
-        chatPinnedToBottom = false;
+      if (distToBottom() > 2 && scrollMode === 'follow_bottom') {
+        scrollMode = 'user_free';
       }
     };
 
@@ -663,7 +840,7 @@ export function createChatReadingAndNavController(deps = {}) {
         if (dy > 8) {
           lastUserUpwardGestureAt = now();
           releaseAutoFollowForUser();
-          if (dy > 24) chatPinnedToBottom = false;
+          if (dy > 24 && scrollMode === 'follow_bottom') scrollMode = 'user_free';
         }
       }
     }, { passive: true });
@@ -718,31 +895,58 @@ export function createChatReadingAndNavController(deps = {}) {
         lastUserScrollActivityAt = t;
         scheduleChatScrollIdleFlush();
       }
+      const markCompletedIfFinished = () => {
+        if (!activeSessionId) return;
+        if (t < programmaticChatScrollUntil) return;
+        if (isHydratingSession(activeSessionId)) return;
+        if (scrollMode === 'restore_bookmark' || pendingRestoreScrollBySession.has(activeSessionId)) return;
+        const curSess = findSessionGlobal(activeSessionId)?.session;
+        if (!curSess || curSess.status === 'running' || curSess.status === 'approval') return;
+        const nextNearBottomKey = `${activeSessionId}:${box.scrollHeight}`;
+        if (nearBottomCompletedKey !== nextNearBottomKey) {
+          nearBottomCompletedKey = nextNearBottomKey;
+          markSessionCompletedNow(curSess);
+          if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+            persistReadingBookmarks();
+            const nextSessions = getNormalizedSessions();
+            renderProjectStrip(nextSessions);
+            renderSessionList(nextSessions);
+          }
+        }
+      };
+
+      const replyBounds = measureLatestReplyBounds(box);
+      const reachedReplyTail = Boolean(
+        replyBounds &&
+        box.clientHeight > 0 &&
+        (box.scrollTop + box.clientHeight) >= (replyBounds.replyBottom - 80)
+      );
+
       if (userDriven && movedUp) {
         nearBottomCompletedKey = '';
         lastUserUpwardGestureAt = t;
         cancelProgrammaticScrollTargets();
         if (dist >= 8) {
-          chatPinnedToBottom = false;
+          if (scrollMode === 'follow_bottom') scrollMode = 'user_free';
           setScrollBottomVisible(dist >= 96);
         }
       } else if (dist < 48) {
-        if (scrollable && !isAnchorLatestReplyPending(activeSessionId) && !isHydratingSession(activeSessionId)) {
-          chatPinnedToBottom = true;
+        if (
+          scrollable &&
+          !isAnchorLatestReplyPending(activeSessionId) &&
+          !pendingRestoreScrollBySession.has(activeSessionId) &&
+          !isHydratingSession(activeSessionId)
+        ) {
+          setScrollMode('follow_bottom', activeSessionId);
         }
         setScrollBottomVisible(false);
-        if (t >= programmaticChatScrollUntil && activeSessionId) {
-          const nextNearBottomKey = `${activeSessionId}:${box.scrollHeight}`;
-          if (nearBottomCompletedKey !== nextNearBottomKey) {
-            nearBottomCompletedKey = nextNearBottomKey;
-            markSessionCompletedNow(activeSessionId);
-            if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-              persistReadingBookmarks();
-              const nextSessions = getNormalizedSessions();
-              renderProjectStrip(nextSessions);
-              renderSessionList(nextSessions);
-            }
-          }
+        if (scrollable || replyBounds) {
+          markCompletedIfFinished();
+        }
+      } else if (reachedReplyTail && userDriven) {
+        markCompletedIfFinished();
+        if (dist >= 96) {
+          setScrollBottomVisible(true);
         }
       } else if (userDriven && dist >= 96) {
         nearBottomCompletedKey = '';
@@ -754,7 +958,7 @@ export function createChatReadingAndNavController(deps = {}) {
         dist >= 96
       ) {
         nearBottomCompletedKey = '';
-        chatPinnedToBottom = false;
+        if (scrollMode === 'follow_bottom') scrollMode = 'user_free';
         setScrollBottomVisible(true);
       } else if (dist >= 48) {
         nearBottomCompletedKey = '';
@@ -780,7 +984,7 @@ export function createChatReadingAndNavController(deps = {}) {
         anchorChatToLatestReplyImmediate(box);
         return;
       }
-      if (chatPinnedToBottom) pinChatToBottomImmediate(box);
+      if (scrollMode === 'follow_bottom') pinChatToBottomImmediate(box);
     };
 
     box.addEventListener('load', evt => {
@@ -789,7 +993,7 @@ export function createChatReadingAndNavController(deps = {}) {
       const willAutoFollow =
         !(chatTouchDownAt > 0 || isChatUserScrolling()) &&
         !(activeSessionId && pendingRestoreScrollBySession.has(activeSessionId)) &&
-        (isAnchorLatestReplyPending(activeSessionId) || chatPinnedToBottom);
+        (isAnchorLatestReplyPending(activeSessionId) || scrollMode === 'follow_bottom');
       if (willAutoFollow) {
         autoFollowAfterLayoutChange();
         const raf = windowRef?.requestAnimationFrame || (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
@@ -837,14 +1041,17 @@ export function createChatReadingAndNavController(deps = {}) {
     readingBookmarks,
     completedReadingSigs,
     pendingRestoreScrollBySession,
+    getScrollMode: () => scrollMode,
+    reconcileReadingBookmarks,
+    clearPendingRestoreScroll,
     getApprovalReturnCtx: () => approvalReturnCtx,
-    getChatPinnedToBottom: () => chatPinnedToBottom,
+    getChatPinnedToBottom: () => scrollMode === 'follow_bottom',
     setChatPinnedToBottom: v => {
-      chatPinnedToBottom = Boolean(v);
-      if (chatPinnedToBottom) {
-        anchorLatestReplySessionId = '';
-        const sid = getActiveSessionId();
-        if (sid) pendingRestoreScrollBySession.delete(sid);
+      const sid = getActiveSessionId();
+      if (v) {
+        setScrollMode('follow_bottom', sid);
+      } else if (scrollMode === 'follow_bottom') {
+        scrollMode = 'user_free';
       }
     },
     isChatUserScrolling,

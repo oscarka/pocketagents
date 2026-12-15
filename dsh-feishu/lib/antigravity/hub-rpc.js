@@ -136,6 +136,15 @@ async function fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl) {
   const timer = setTimeout(() => controller.abort(), 800)
   timer.unref?.()
   try {
+    const lastUserOffset = Math.max(0, Number(sum.lastUserInputStepIndex) || 0)
+    const totalStepCount = Number(sum.stepCount) || 0
+    // Bound step fetch to the trailing 6 steps whenever stepCount is known so large multi-tool
+    // or image-generation turns (10-50+ MB from lastUserInputStepIndex) drop to ~20-100 KB / ~2 ms
+    // while still capturing terminal errors and metadata.generatorModel on tail PLANNER_RESPONSE steps.
+    const TAIL_STEP_WINDOW = 6
+    const stepOffset = totalStepCount > 0
+      ? Math.max(lastUserOffset, totalStepCount - TAIL_STEP_WINDOW)
+      : lastUserOffset
     const stepResp = await fetchImpl(
       `http://${hub.address}/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps`,
       {
@@ -146,7 +155,7 @@ async function fetchTrajectoryPlanModelAndError(hub, cid, sum, fetchImpl) {
         },
         body: JSON.stringify({
           cascadeId: cid,
-          stepOffset: Math.max(0, Number(sum.lastUserInputStepIndex) || 0),
+          stepOffset,
         }),
         signal: controller.signal,
       },
@@ -249,7 +258,15 @@ export async function loadLiveTrajectorySummaries({
       return false
     }),
   )
-  const ttlMs = hasWaitingInCache ? 350 : cachedLiveSummariesAt >= minFreshAt ? 2500 : 150
+  // Stay responsive (350ms TTL) whenever a conversation is running/waiting OR had a disk write
+  // within the last 15s (catching newly-started turns immediately), while keeping the full 2.5s
+  // low-power cache when all conversations are genuinely idle.
+  const recentlyModifiedOnDisk = minFreshAt > 0 && now - minFreshAt < 15_000
+  const ttlMs = (hasWaitingInCache || recentlyModifiedOnDisk)
+    ? 350
+    : cachedLiveSummariesAt >= minFreshAt
+      ? 2500
+      : 150
   if (isDefaultRuntime && now - cachedLiveSummariesAt < ttlMs) {
     return cachedLiveSummaries
   }
@@ -580,6 +597,24 @@ export async function discoverAntigravityHubInstances({
   return instances
 }
 
+
+export function isKnownLiveSubagentConvId(convId) {
+  const cid = String(convId || '').trim()
+  if (!cid || !(cachedLiveSummaries instanceof Map)) return false
+  const sum = cachedLiveSummaries.get(cid)
+  if (!sum || typeof sum !== 'object') return false
+  const meta = sum.trajectoryMetadata || null
+  const parentId = String(meta?.parentConversationId || sum.parentConversationId || '').trim()
+  const rootId = String(meta?.rootConversationId || sum.rootConversationId || '').trim()
+  return Boolean(
+    sum.isSubagent
+    || sum.annotations?.archived
+    || (parentId && parentId !== cid)
+    || (rootId && rootId !== cid)
+    || meta?.subagentSpec
+    || Number(meta?.nestingDepth) > 0,
+  )
+}
 
 export function invalidateLiveSummariesCache() {
   cachedLiveSummariesAt = 0
