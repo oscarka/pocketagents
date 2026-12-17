@@ -2,14 +2,14 @@ import { createServer } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { setDefaultResultOrder } from 'node:dns'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { isIP, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
 
 // Prevent Node 20 Happy Eyeballs 250ms IPv4->IPv6 fallback from dropping cross-region HTTPS
 // (e.g. US cloud VMs calling China Ark/Volcengine APIs whose IPv4 RTT is 260-400ms on IPv4-only VMs).
 try { setDefaultResultOrder?.('ipv4first') } catch { }
 try { setDefaultAutoSelectFamilyAttemptTimeout?.(3000) } catch { }
-import { homedir, networkInterfaces } from 'node:os'
+import { homedir, networkInterfaces, tmpdir } from 'node:os'
 import { dirname, join, posix as posixPath } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -146,6 +146,28 @@ const staticAssetMemCache = new Map()
 const staticAssetInflight = new Map()
 const STATIC_ASSET_MAX_BYTES = 16 * 1024 * 1024
 let staticAssetMemBytes = 0
+
+// Strictly allowlisted third-party runtime assets proxied & cached by Hub so
+// mobile clients without VPN/proxy (e.g. China 5G) can render Antigravity
+// Generative UI HTML widgets while keeping iframe CSP strictly locked to Hub origin.
+const SANDBOX_VENDOR_ALLOWLIST = Object.freeze({
+  'tailwindcss.min.js': Object.freeze({
+    upstreamUrl: 'https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js',
+    contentType: 'application/javascript; charset=utf-8',
+    maxBytes: 2 * 1024 * 1024,
+    ttlMs: 7 * 24 * 60 * 60 * 1000,
+  }),
+})
+
+async function buildPrecompressedBufferEntry(rawBuf, fetchedAt = Date.now()) {
+  const [gzBuf, brBuf] = rawBuf.length > 512
+    ? await Promise.all([
+      gzipAsync(rawBuf, { level: 6 }),
+      brotliAsync(rawBuf, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } }),
+    ])
+    : [null, null]
+  return { rawBuf, gzBuf, brBuf, fetchedAt }
+}
 
 async function readStaticTextPrecompressed(filePath, { needText = false, immutable = false } = {}) {
   const existing = staticAssetMemCache.get(filePath)
@@ -412,6 +434,8 @@ export function createHubServer({
   voiceVaultSecret = process.env.VOICE_VAULT_SECRET || '',
   voiceFetch = globalThis.fetch,
   voiceConnectWs = null,
+  sandboxVendorFetch = globalThis.fetch,
+  sandboxVendorCacheDir = join(tmpdir(), 'pocketagents-sandbox-vendor'),
   sseMaxLifetimeMs = Number(process.env.HUB_SSE_MAX_LIFETIME_MS) || 240_000,
   sseMinIntervalMs = Number.isFinite(Number(process.env.HUB_SSE_MIN_INTERVAL_MS))
     ? Number(process.env.HUB_SSE_MIN_INTERVAL_MS)
@@ -468,6 +492,82 @@ export function createHubServer({
     logger,
     now: hub.now,
   })
+
+  const sandboxVendorMemCache = new Map()
+  const sandboxVendorInflight = new Map()
+
+  async function resolveSandboxVendorAsset(vendorName) {
+    const spec = SANDBOX_VENDOR_ALLOWLIST[vendorName]
+    if (!spec) return null
+    const nowMs = Date.now()
+    const memHit = sandboxVendorMemCache.get(vendorName)
+    if (memHit && nowMs - memHit.fetchedAt < spec.ttlMs) {
+      return memHit
+    }
+    if (sandboxVendorInflight.has(vendorName)) {
+      return await sandboxVendorInflight.get(vendorName)
+    }
+    const loadPromise = (async () => {
+      const diskPath = sandboxVendorCacheDir ? join(sandboxVendorCacheDir, vendorName) : ''
+      let staleDiskBuf = null
+      if (diskPath) {
+        try {
+          const st = await stat(diskPath)
+          if (st.isFile() && st.size >= 16 && st.size <= spec.maxBytes) {
+            const diskBuf = await readFile(diskPath)
+            if (nowMs - st.mtimeMs < spec.ttlMs) {
+              const entry = await buildPrecompressedBufferEntry(diskBuf, st.mtimeMs)
+              sandboxVendorMemCache.set(vendorName, entry)
+              return entry
+            }
+            staleDiskBuf = diskBuf
+          }
+        } catch {
+          // cache miss on disk
+        }
+      }
+
+      try {
+        const res = await sandboxVendorFetch(spec.upstreamUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+        })
+        if (!res || !res.ok) {
+          throw new Error(`upstream status ${res?.status || 'unknown'}`)
+        }
+        const ab = await res.arrayBuffer()
+        const rawBuf = Buffer.from(ab)
+        if (rawBuf.length < 16 || rawBuf.length > spec.maxBytes) {
+          throw new Error(`unexpected vendor asset size ${rawBuf.length}`)
+        }
+        const entry = await buildPrecompressedBufferEntry(rawBuf, Date.now())
+        sandboxVendorMemCache.set(vendorName, entry)
+        if (diskPath) {
+          try {
+            await mkdir(sandboxVendorCacheDir, { recursive: true })
+            const tmpPath = `${diskPath}.${process.pid}.${Date.now()}.tmp`
+            await writeFile(tmpPath, rawBuf)
+            await rename(tmpPath, diskPath)
+          } catch {
+            // read-only / ephemeral filesystem: RAM cache still succeeds
+          }
+        }
+        return entry
+      } catch (err) {
+        if (staleDiskBuf) {
+          const fallbackEntry = await buildPrecompressedBufferEntry(staleDiskBuf, Date.now())
+          sandboxVendorMemCache.set(vendorName, fallbackEntry)
+          return fallbackEntry
+        }
+        throw err
+      }
+    })().finally(() => {
+      sandboxVendorInflight.delete(vendorName)
+    })
+    sandboxVendorInflight.set(vendorName, loadPromise)
+    return await loadPromise
+  }
   const prevOnTaskCompleted = hub.onTaskCompleted
   hub.onTaskCompleted = payload => {
     try { prevOnTaskCompleted?.(payload) } catch { }
@@ -744,6 +844,42 @@ export function createHubServer({
         },
         body: entry.text,
         precompressed: entry,
+      }
+    }
+
+    if (readMethod === 'GET' && pathname.startsWith('/sandbox-vendor/')) {
+      const vendorName = pathname.slice('/sandbox-vendor/'.length)
+      const spec =
+        vendorName && !vendorName.includes('/') && !vendorName.includes('..')
+          ? SANDBOX_VENDOR_ALLOWLIST[vendorName]
+          : null
+      if (!spec) {
+        return {
+          status: 404,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          body: 'Sandbox vendor asset not found',
+        }
+      }
+      try {
+        const entry = await resolveSandboxVendorAsset(vendorName)
+        return {
+          status: 200,
+          headers: {
+            'content-type': spec.contentType,
+            'cache-control': 'public, max-age=86400, stale-while-revalidate=604800',
+            'cross-origin-resource-policy': 'cross-origin',
+            vary: 'Accept-Encoding',
+          },
+          buffer: method === 'HEAD' ? Buffer.alloc(0) : entry.rawBuf,
+          precompressed: entry,
+        }
+      } catch (err) {
+        logger?.warn?.(`[hub] sandbox vendor fetch failed (${vendorName}): ${err?.message || err}`)
+        return {
+          status: 502,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          body: 'Sandbox vendor asset temporarily unavailable',
+        }
       }
     }
 
@@ -3949,6 +4085,7 @@ self.addEventListener('fetch', event => {
 
   const isStaticAsset =
     p.startsWith('/assets/') ||
+    p.startsWith('/sandbox-vendor/') ||
     p === '/apple-touch-icon.png' ||
     p === '/icon-192.png' ||
     p === '/icon-512.png' ||

@@ -1,4 +1,5 @@
-import { esc, escJsStr, formatTime } from '../utils/format.ts';
+import { esc, escJsStr, formatTime, formatBytes } from '../utils/format.ts';
+import { getAttachmentFileIcon } from './outbox-and-drafts.js';
 import { formatAssistantText } from '../utils/markdown.ts';
 import { isHtmlFileName } from '../utils/filePreview.ts';
 import { applyLangToDom } from '../utils/i18n.js';
@@ -104,57 +105,98 @@ export function parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId = nul
   }
 
   const mediaItems = [];
+  const fileItems = [];
   const seenPaths = new Set();
-  const pushDiskMedia = (primaryPath, backupPath = '', rawLabel = '') => {
+  const IMG_PATH_EXT_RE = /\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif)$/i;
+  const pushDiskAttachment = (primaryPath, backupPath = '', rawLabel = '', forceKind = '') => {
     const cleanPrimary = String(primaryPath || '').replace(/^file:\/\//i, '').trim();
     const cleanBackup = String(backupPath || '').replace(/^file:\/\//i, '').trim();
     const mainPath = cleanPrimary || cleanBackup;
     if (!mainPath || seenPaths.has(mainPath)) return;
     seenPaths.add(mainPath);
-    const fallbackName = mainPath.split('/').filter(Boolean).pop() || 'image.jpg';
-    mediaItems.push({
-      label: String(rawLabel || fallbackName).trim() || fallbackName,
+    const fallbackName = mainPath.split('/').filter(Boolean).pop() || 'file';
+    const label = String(rawLabel || fallbackName).trim() || fallbackName;
+    const isImage = forceKind === 'image'
+      ? true
+      : forceKind === 'file'
+        ? false
+        : (IMG_PATH_EXT_RE.test(mainPath) || IMG_PATH_EXT_RE.test(label));
+    const item = {
+      kind: isImage ? 'image' : 'file',
+      label,
       primaryPath: mainPath,
       backupPath: cleanPrimary && cleanBackup && cleanBackup !== cleanPrimary ? cleanBackup : '',
-    });
+    };
+    if (isImage) mediaItems.push(item);
+    else fileItems.push(item);
   };
 
   raw = raw.replace(
-    /\[手机端上传图片附件\s*\(\d+\s*张\)[^\]]*\]:?([\s\S]*)$/i,
+    /\[手机端上传(?:图片|文件)?附件\s*\(\d+\s*[张个]\)[^\]]*\]:?([\s\S]*)$/i,
     (_full, tail) => {
       const lines = String(tail || '').split('\n');
       for (const ln of lines) {
-        const labelMatch = /\(([^()]+\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))\)\s*:/i.exec(ln);
-        const primaryMatch = /:\s*(\/[^\s()]+?\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))/i.exec(ln);
-        const backupMatch = /备用路径:\s*(\/[^\s()]+?\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))/i.exec(ln);
+        const lineTrim = String(ln || '').trim();
+        if (!lineTrim) continue;
+        const isExplicitImg = /手机上传图片/i.test(lineTrim);
+        const isExplicitFile = /手机上传文件/i.test(lineTrim);
+        const labelMatch = /\(([^()]+)\)\s*:\s*\//.exec(lineTrim);
+        const primaryMatch = /:\s*(\/[^\s()]+)/.exec(lineTrim);
+        const backupMatch = /备用路径:\s*(\/[^\s()]+)/.exec(lineTrim);
         if (primaryMatch?.[1] || backupMatch?.[1]) {
-          pushDiskMedia(primaryMatch?.[1] || '', backupMatch?.[1] || '', labelMatch?.[1] || '');
+          pushDiskAttachment(
+            primaryMatch?.[1] || '',
+            backupMatch?.[1] || '',
+            labelMatch?.[1] || '',
+            isExplicitImg ? 'image' : (isExplicitFile ? 'file' : '')
+          );
         }
       }
       return '';
     }
   );
 
-  const optImgs = m?.optId && optimisticPreviewImagesByOptId
+  const rawOptItems = m?.optId && optimisticPreviewImagesByOptId
     ? optimisticPreviewImagesByOptId.get(m.optId)
     : null;
+  const optImgs = [];
+  const optFiles = [];
+  if (Array.isArray(rawOptItems)) {
+    rawOptItems.forEach((it, idx) => {
+      if (!it) return;
+      if (it.kind === 'file' || (!it.dataUrl && it.name)) {
+        optFiles.push({ ...it, origIdx: idx });
+      } else if (it.dataUrl) {
+        optImgs.push({ ...it, origIdx: idx });
+      }
+    });
+  }
   let pendingRemoteImgCount = 0;
+  let pendingRemoteFileCount = 0;
   raw = raw.replace(/\[🖼️\s*已附带\s*(\d+)\s*张截图\]/g, (_m, n) => {
     pendingRemoteImgCount += Number(n) || 1;
     return '';
   });
+  raw = raw.replace(/\[📎\s*已附带\s*(\d+)\s*个附件\]/g, (_m, n) => {
+    pendingRemoteFileCount += Number(n) || 1;
+    return '';
+  });
 
   for (const med of [...(Array.isArray(m?.media) ? m.media : []), ...(Array.isArray(m?.images) ? m.images : [])]) {
-    if (typeof med === 'string') pushDiskMedia(med);
-    else if (med?.uri || med?.path) pushDiskMedia(med.uri || med.path, '', med.name || '');
+    if (typeof med === 'string') pushDiskAttachment(med, '', '', 'image');
+    else if (med?.uri || med?.path) pushDiskAttachment(med.uri || med.path, '', med.name || '', 'image');
   }
 
   const cleanText = raw.replace(/\n{3,}/g, '\n\n').trim();
+  const hasAnyRendered = optImgs.length > 0 || optFiles.length > 0 || mediaItems.length > 0 || fileItems.length > 0;
   return {
     text: cleanText,
     mediaItems,
-    optImgs: Array.isArray(optImgs) && optImgs.length > 0 ? optImgs : null,
-    pendingRemoteImgCount: (!optImgs || optImgs.length === 0) && mediaItems.length === 0 ? pendingRemoteImgCount : 0,
+    fileItems,
+    optImgs: optImgs.length > 0 ? optImgs : null,
+    optFiles: optFiles.length > 0 ? optFiles : null,
+    pendingRemoteImgCount: !hasAnyRendered ? pendingRemoteImgCount : 0,
+    pendingRemoteFileCount: !hasAnyRendered ? pendingRemoteFileCount : 0,
   };
 }
 
@@ -192,6 +234,7 @@ export function createChatStageRenderer(deps = {}) {
     restoreChatScrollImmediate = () => { },
     scheduleChatPaintAndScrollSync = () => { },
     setScrollBottomVisible = () => { },
+    invalidateReplyBoundsCache = () => { },
     renderChatReturnBanner = () => { },
     reconcileDeliveredComposerDraft = () => { },
     switchComposerSession = () => { },
@@ -201,6 +244,7 @@ export function createChatStageRenderer(deps = {}) {
     syncWechatHoldBtnState = () => { },
     renderAssistantFooterHtml = () => '',
     getDshQuestionDraft = () => ({}),
+    getAgyApprovalDraft = () => ({ selectedIdx: 1, denyReason: '' }),
     resetSelectedAgyOptionIndex = () => { },
     hydrateInlineChatImages = async () => { },
     hydrateAntigravityPluginCards = () => { },
@@ -218,13 +262,61 @@ export function createChatStageRenderer(deps = {}) {
   let lastRenderedChatKey = '';
   let lastRenderedComposerKey = '';
   let lastRenderedChatSessionId = '';
-  let lastRenderedChromeSig = '';
-  let lastRenderedPrefixSig = '';
-  let lastRenderedBubbleCount = 0;
+  let lastRenderedTopHtml = '';
+  let lastRenderedBottomHtml = '';
+  let lastRenderedBubbles = [];
+  let lastHydratedPluginsSig = '';
+  let pendingDomReset = false;
   let lastCopilotSyncedSessionKey = '';
   const lastFirstMsgSigBySession = new Map();
   let lastRenderedAssistantTexts = {};
   let lastRenderedUserMessages = {};
+
+  function computeHostPluginsSig(host) {
+    const list = host?.bridgeState?.antigravityPlugins;
+    if (!Array.isArray(list) || list.length === 0) return '';
+    return list
+      .map(p => `${p?.dir || p?.name || ''}:${p?.enabled ? 1 : 0}:${p?.installed ? 1 : 0}`)
+      .join('|');
+  }
+
+  function createElementFromHtml(html) {
+    const trimmed = String(html || '').trim();
+    const tpl = documentRef.createElement('template');
+    if (tpl && tpl.content && 'firstElementChild' in tpl.content) {
+      tpl.innerHTML = trimmed;
+      if (tpl.content.firstElementChild) return tpl.content.firstElementChild;
+    }
+    const wrap = documentRef.createElement('div');
+    wrap.innerHTML = trimmed;
+    return wrap.firstElementChild || wrap;
+  }
+
+  function ensureChatSlots(boxEl) {
+    let topSlot = boxEl.querySelector('[data-chat-slot="top"]');
+    let bubblesSlot = boxEl.querySelector('[data-chat-slot="bubbles"]');
+    let bottomSlot = boxEl.querySelector('[data-chat-slot="bottom"]');
+    if (!topSlot || !bubblesSlot || !bottomSlot) {
+      teardownMediaElementsIn(boxEl);
+      boxEl.innerHTML = '';
+      topSlot = documentRef.createElement('div');
+      topSlot.className = 'chat-top-slot';
+      topSlot.setAttribute('data-chat-slot', 'top');
+      bubblesSlot = documentRef.createElement('div');
+      bubblesSlot.className = 'chat-bubbles-slot';
+      bubblesSlot.setAttribute('data-chat-slot', 'bubbles');
+      bottomSlot = documentRef.createElement('div');
+      bottomSlot.className = 'chat-bottom-slot';
+      bottomSlot.setAttribute('data-chat-slot', 'bottom');
+      boxEl.appendChild(topSlot);
+      boxEl.appendChild(bubblesSlot);
+      boxEl.appendChild(bottomSlot);
+      lastRenderedBubbles = [];
+      lastRenderedTopHtml = '';
+      lastRenderedBottomHtml = '';
+    }
+    return { topSlot, bubblesSlot, bottomSlot };
+  }
 
   async function copyAssistantReply(msgIdx, btnEl) {
     const text = String(lastRenderedAssistantTexts?.[msgIdx] || '').trim();
@@ -562,7 +654,7 @@ export function createChatStageRenderer(deps = {}) {
         void goalCopilotUi.syncSessionGoal(s);
       } else {
         goalCopilotUi.handleSessionUpdate(s);
-        goalCopilotUi.renderForActiveSession();
+        goalCopilotUi.renderForActiveSession(s);
       }
     }
     const chatTitleEl = documentRef?.getElementById('chatTitle');
@@ -901,9 +993,15 @@ export function createChatStageRenderer(deps = {}) {
     const syncingApproval = !s.approvalObj && Boolean(isApprovalPushSyncingForSession(s.id));
     const totalTrTextLen = getTotalTranscriptTextLen(s.transcript);
     const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+    const nextPluginsSig = `${s.hostId || ''}|${computeHostPluginsSig(found.host)}`;
     if (chatKey === lastRenderedChatKey) {
-      const existingBox = documentRef?.getElementById('chatMessages');
-      if (existingBox) hydrateAntigravityPluginCards(found.host, existingBox);
+      if (nextPluginsSig !== lastHydratedPluginsSig) {
+        const existingBox = documentRef?.getElementById('chatMessages');
+        if (existingBox) {
+          hydrateAntigravityPluginCards(found.host, existingBox);
+          lastHydratedPluginsSig = nextPluginsSig;
+        }
+      }
       return;
     }
     const box = documentRef?.getElementById('chatMessages');
@@ -926,7 +1024,6 @@ export function createChatStageRenderer(deps = {}) {
     }
     setPendingChatRenderAfterTouch(false);
     lastRenderedChatKey = chatKey;
-    resetSelectedAgyOptionIndex();
     const openDetailIds = new Set(
       Array.from(box.querySelectorAll('details[open][data-detail-id]')).map(el => el.dataset.detailId)
     );
@@ -1015,14 +1112,6 @@ export function createChatStageRenderer(deps = {}) {
       s.status !== 'running'
     );
     const msgAnchorKeys = buildStableMsgAnchorKeys(msgs);
-    const prefixSigParts = [];
-    for (let i = 0; i < msgs.length - 1; i += 1) {
-      const pm = msgs[i];
-      prefixSigParts.push(
-        `${pm.role}:${typeof pm.stepIndex === 'number' ? pm.stepIndex : ''}:${pm.isToolStepOnly ? 1 : 0}:${pm.waitingForInput ? 1 : 0}:${pm.queuedCmdId || ''}:${pm.expiredCmdId || ''}:${(pm.text || '').length}:${(pm.text || '').slice(-24)}:${(pm.thinking || '').length}:${(pm.tools || []).length}:${(pm.artifacts || []).length}`
-      );
-    }
-    const prefixSig = `${isAntigravityRevertEligibleSession ? 1 : 0}|${prefixSigParts.join('|')}`;
     const resolveArtifactBadgeTitle = (art, isHtmlArt) => {
       const rawT = String(art?.title || '').trim();
       const nameStem = String(art?.name || '')
@@ -1216,8 +1305,12 @@ export function createChatStageRenderer(deps = {}) {
           <div class="dsh-question-list">
             ${(Array.isArray(s.approvalObj.questions) ? s.approvalObj.questions : []).map((q, qIdx) => {
       const qId = String(q.id || `q_${qIdx + 1}`);
-      const draftItem = qDraft?.[qId] || { selected: [], customText: '' };
+      const draftItem = qDraft?.[qId] || { selected: [], customText: '', useCustom: false };
       const selectedSet = new Set(Array.isArray(draftItem.selected) ? draftItem.selected : []);
+      const customTrimmed = String(draftItem.customText || '').trim();
+      const isCustomActive = Boolean(
+        customTrimmed && (q.multiSelect || draftItem.useCustom !== false || selectedSet.size === 0)
+      );
       const opts = Array.isArray(q.options) ? q.options : [];
       const detailId = `q-detail-${esc(s.approvalObj.code)}-${qIdx}`;
       return `
@@ -1236,7 +1329,7 @@ export function createChatStageRenderer(deps = {}) {
                   <div class="dsh-question-options">
                     ${opts.map((opt, oIdx) => {
         const label = String(opt.label || `选项 ${oIdx + 1}`);
-        const isSel = selectedSet.has(label);
+        const isSel = (!q.multiSelect && isCustomActive) ? false : selectedSet.has(label);
         return `
                         <button
                           type="button"
@@ -1254,16 +1347,17 @@ export function createChatStageRenderer(deps = {}) {
                       `;
       }).join('')}
                   </div>
-                  <div class="dsh-question-custom-wrap">
+                  <label class="dsh-question-custom-wrap ${isCustomActive ? 'is-active' : ''}" data-q-id="${esc(qId)}">
+                    <span class="dsh-question-opt-check dsh-question-custom-check">${q.multiSelect ? (isCustomActive ? '☑' : '☐') : (isCustomActive ? '◉' : '○')}</span>
                     <input
                       type="text"
                       class="dsh-question-custom-input"
                       data-q-id="${esc(qId)}"
                       placeholder="或者直接输入自定义回答 / 补充说明..."
                       value="${esc(draftItem.customText || '')}"
-                      ${s.approvalObj.settling ? 'disabled' : `oninput="onDshQuestionCustomInput('${esc(s.approvalObj.code)}', '${esc(qId)}', this.value)"`}
+                      ${s.approvalObj.settling ? 'disabled' : `onfocus="onDshQuestionCustomInput('${escJsStr(s.approvalObj.code)}', '${escJsStr(qId)}', this.value, ${Boolean(q.multiSelect)}, true)" oninput="onDshQuestionCustomInput('${escJsStr(s.approvalObj.code)}', '${escJsStr(qId)}', this.value, ${Boolean(q.multiSelect)})"`}
                     />
-                  </div>
+                  </label>
                 </div>
               `;
     }).join('')}
@@ -1282,7 +1376,7 @@ export function createChatStageRenderer(deps = {}) {
           </div>
         </div>
       ` : isAgyApproval ? (() => {
-      const agyOpts = s.approvalObj.options && s.approvalObj.options.length > 0
+      const rawAgyOpts = s.approvalObj.options && s.approvalObj.options.length > 0
         ? s.approvalObj.options
         : [
           { index: 1, label: 'Yes, allow this time' },
@@ -1290,16 +1384,42 @@ export function createChatStageRenderer(deps = {}) {
           { index: 3, label: 'Yes, and always allow' },
           { index: 4, label: 'No (tell the agent what to do instead)' },
         ];
-      const isDenyOption = (opt, pos) => {
-        const lbl = String(typeof opt === 'string' ? opt : (opt?.label || '')).trim().toLowerCase();
-        if (/^(no\b|deny\b|reject\b|skip\b|拒绝|取消)/.test(lbl)) return true;
+      const isDenyOption = (opt, pos, list = rawAgyOpts) => {
+        const lbl = String(typeof opt === 'string' ? opt : (opt?.label || ''))
+          .trim()
+          .replace(/^\d+\s*[.)、]\s*/, '')
+          .toLowerCase();
+        if (/^(no\b|deny\b|reject\b|skip\b|拒绝|取消|不要|不同意)/.test(lbl)) return true;
         const idx = Number(opt?.index) || (pos + 1);
-        return agyOpts.length >= 4 && idx === 4;
+        return list.length >= 4 && idx === 4;
       };
-      const denyOpt = agyOpts.find((o, i) => isDenyOption(o, i));
+      const agyOpts = rawAgyOpts.some((o, i) => isDenyOption(o, i, rawAgyOpts))
+        ? rawAgyOpts
+        : [
+          ...rawAgyOpts,
+          {
+            index: 4,
+            label: langPref === 'en' ? 'No (tell the agent what to do instead)' : '拒绝（告诉 AI 改成怎么做）',
+            isDenySynthetic: true,
+          },
+        ];
+      const denyOpt = agyOpts.find((o, i) => isDenyOption(o, i, agyOpts));
       const denyIdx = Number(denyOpt?.index) || (agyOpts.length === 2 ? 2 : 4);
+      const agyDraft = getAgyApprovalDraft(s.approvalObj.code) || { selectedIdx: 1, denyReason: '' };
+      const activeAgyIdx = Number(agyDraft.selectedIdx) || 1;
+      const agyDenyReason = String(agyDraft.denyReason || '');
+      const isDenySelected = Boolean(
+        agyOpts.some((o, i) => (Number(o?.index) || (i + 1)) === activeAgyIdx && isDenyOption(o, i, agyOpts))
+      );
+      const agySubmitLabelHtml = s.approvalObj.settling
+        ? '⏳ 处理中...'
+        : isDenySelected
+          ? (agyDenyReason.trim()
+            ? (langPref === 'en' ? 'Deny &amp; Send <span>↵</span>' : '拒绝并发送 <span>↵</span>')
+            : (langPref === 'en' ? 'Deny <span>↵</span>' : '拒绝执行 <span>↵</span>'))
+          : 'Submit <span>↵</span>';
       return `
-        <div class="agy-approval-card">
+        <div class="agy-approval-card" data-approval-code="${esc(s.approvalObj.code)}">
           <div class="agy-approval-header">
             <span class="agy-approval-term-icon">&gt;_</span>
             <span>${esc(s.approvalObj.promptTitle || `Allow ${s.approvalObj.toolName}?`)}</span>
@@ -1311,10 +1431,13 @@ export function createChatStageRenderer(deps = {}) {
             ${agyOpts.map((opt, pos) => {
         const optIdx = Number(opt?.index) || (pos + 1);
         const optLabel = typeof opt === 'string' ? opt : String(opt?.label || '');
-        const optIsDeny = isDenyOption(opt, pos);
+        const optIsDeny = isDenyOption(opt, pos, agyOpts);
         const isSyntheticAlways = Boolean(opt && typeof opt === 'object' && opt.isSyntheticAlways);
+        const dblAttr = optIsDeny
+          ? ''
+          : ` ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', true, ${optIdx}, '${escJsStr(s.id)}')"`;
         return `
-              <button type="button" class="agy-approval-opt ${optIdx === 1 ? 'selected' : ''} ${isSyntheticAlways ? 'always-opt-highlight' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx})" ondblclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', ${!optIsDeny}, ${optIdx}, '${escJsStr(s.id)}')"`}>
+              <button type="button" class="agy-approval-opt ${optIdx === activeAgyIdx ? 'selected' : ''} ${isSyntheticAlways ? 'always-opt-highlight' : ''}" data-opt-idx="${optIdx}" data-is-deny="${optIsDeny ? '1' : '0'}" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="selectAgyApprovalOption(${optIdx}, '${escJsStr(s.approvalObj.code)}')"${dblAttr}`}>
                 <span class="agy-opt-num">${optIdx}</span>
                 <span style="min-width:0;flex:1;text-align:left;">${esc(optLabel)}</span>
                 ${isSyntheticAlways ? '<span class="always-pill">自动</span>' : ''}
@@ -1322,9 +1445,17 @@ export function createChatStageRenderer(deps = {}) {
             `;
       }).join('')}
           </div>
+          <div class="agy-deny-reason-wrap ${isDenySelected ? 'show' : ''}" data-approval-code="${esc(s.approvalObj.code)}">
+            <textarea
+              class="agy-deny-reason-input"
+              rows="2"
+              placeholder="${langPref === 'en' ? 'Tell the agent what to do instead (optional)...' : '告诉 AI 改成怎么做（可选，留空则仅拒绝）...'}"
+              ${s.approvalObj.settling ? 'disabled' : `oninput="onAgyApprovalReasonInput('${escJsStr(s.approvalObj.code)}', this.value)"`}
+            >${esc(agyDenyReason)}</textarea>
+          </div>
           <div class="agy-approval-footer">
             <button type="button" class="agy-btn-skip" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, ${denyIdx}, '${escJsStr(s.id)}')"`}>Skip</button>
-            <button type="button" class="agy-btn-submit" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitAgyApproval('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', '${escJsStr(s.id)}')"`}>${s.approvalObj.settling ? '⏳ 处理中...' : 'Submit <span>↵</span>'}</button>
+            <button type="button" class="agy-btn-submit" ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitAgyApproval('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', '${escJsStr(s.id)}')"`}>${agySubmitLabelHtml}</button>
           </div>
         </div>
       `;
@@ -1384,92 +1515,88 @@ export function createChatStageRenderer(deps = {}) {
         </div>
       `;
 
-    // Streaming fast-path: when only the tail assistant bubble changed and surrounding chrome is identical,
-    // patch ONLY that single DOM node in-place (preserving earlier bubbles, media elements, Mermaid SVGs, and selection).
-    const tailIdx = msgs.length - 1;
-    const tailMsg = msgs[tailIdx];
-    let usedTailFastPath = false;
-    if (
-      !sessionSwitched &&
-      sameSessionAlreadyRendered &&
-      msgs.length >= 1 &&
-      msgs.length === lastRenderedBubbleCount &&
-      prefixSig === lastRenderedPrefixSig &&
-      tailMsg?.role === 'assistant' &&
-      !tailMsg?.isToolStepOnly &&
-      typeof box.querySelectorAll === 'function'
-    ) {
-      const hadEarlierReply = Object.keys(lastRenderedAssistantTexts).some(k => Number(k) < tailIdx);
-      const nextHasAnyReply = hadEarlierReply || Boolean(String(tailMsg.text || '').trim());
-      const fastFollowupsHtml = buildFollowupsHtml(nextHasAnyReply);
-      const fastChromeSig = `${langPref}\0${loadEarlierHtml}\0${stalledNoticeHtml}\0${sessionArtifactsHtml}\0${filesChangedHtml}\0${approvalCardHtml}\0${fastFollowupsHtml}`;
-      if (fastChromeSig === lastRenderedChromeSig) {
-        const anchorNodes = Array.from(box.querySelectorAll('[data-msg-anchor]'));
-        const tailEl = anchorNodes.length === msgs.length ? anchorNodes[anchorNodes.length - 1] : null;
-        const tailKey = String(tailEl?.dataset?.msgAnchor || tailEl?.getAttribute?.('data-msg-anchor') || '');
-        if (tailEl && tailEl.classList?.contains?.('assistant') && tailKey === msgAnchorKeys[tailIdx]) {
-          const tailInnerHtml = buildAssistantBubbleInnerHtml(tailMsg, tailIdx, lastRenderedAssistantTexts);
-          teardownMediaElementsIn(tailEl);
-          tailEl.innerHTML = tailInnerHtml;
-          void hydrateInlineChatImages(s, tailEl);
-          void hydrateMermaidDiagramsIn(tailEl);
-          hydrateAntigravityPluginCards(found.host, tailEl);
-          if (langPref === 'en') {
-            applyLangToDom(tailEl, langPref);
-          }
-          usedTailFastPath = true;
-        }
-      }
-    }
-
-    if (!usedTailFastPath) {
-      lastRenderedAssistantTexts = {};
-      lastRenderedUserMessages = {};
-      const bubblesHtml = msgs.map((m, msgIdx) => {
-        const anchorAttr = ` data-msg-anchor="${esc(msgAnchorKeys[msgIdx] || '')}"`;
-        if (m.role === 'user') {
-          const queuedBadge = m.queuedCmdId
-            ? `<div class="queued-cmd-pill"><span>⏳ 排队中（电脑上线后执行）</span><button class="cancel-queued-btn" onclick="event.stopPropagation(); cancelQueuedCommand('${escJsStr(m.queuedCmdId)}')">✕ 取消</button></div>`
-            : m.expiredCmdId
-              ? `<div class="queued-cmd-pill" style="background:rgba(239,68,68,0.18);color:#fecaca;"><span>⚠️ 电脑超过 10 分钟未上线，该指令已超时未执行</span></div>`
-              : '';
-          const parsedUser = parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId);
-          const textHtml = parsedUser.text ? `<div class="user-bubble-text">${esc(parsedUser.text)}</div>` : '';
-          let mediaGridHtml = '';
-          if (parsedUser.optImgs && parsedUser.optImgs.length > 0) {
-            mediaGridHtml = `<div class="user-msg-media-grid">${parsedUser.optImgs.map((it, idx) => `
-              <div class="user-msg-img-card" onclick="openOptimisticImagePreview('${escJsStr(m.optId)}', ${idx})">
+    // Describe each bubble with a deterministic signature and lazy HTML builders so unchanged bubbles
+    // skip Markdown parsing, user media parsing, DOM replacement, and media/embed re-hydration completely.
+    const describeBubble = (m, msgIdx) => {
+      const anchorKey = msgAnchorKeys[msgIdx] || '';
+      const anchorAttr = ` data-msg-anchor="${esc(anchorKey)}"`;
+      if (m.role === 'user') {
+        const rawOptItems = m.optId && optimisticPreviewImagesByOptId?.has?.(m.optId)
+          ? optimisticPreviewImagesByOptId.get(m.optId)
+          : null;
+        const optSig = Array.isArray(rawOptItems)
+          ? rawOptItems.map(it => `${it?.kind || ''}:${it?.name || ''}:${it?.size || 0}:${(it?.dataUrl || '').length}`).join(',')
+          : '';
+        const mediaSig = [
+          ...(Array.isArray(m.media) ? m.media.map(x => (typeof x === 'string' ? x : `${x?.uri || x?.path || ''}:${x?.name || ''}`)) : []),
+          ...(Array.isArray(m.images) ? m.images.map(x => (typeof x === 'string' ? x : `${x?.uri || x?.path || ''}:${x?.name || ''}`)) : []),
+        ].join(',');
+        const canRevertThisMsg = Boolean(
+          isAntigravityRevertEligibleSession &&
+          typeof m.stepIndex === 'number' &&
+          Number.isFinite(m.stepIndex) &&
+          m.stepIndex >= 0 &&
+          !m.queuedCmdId &&
+          !m.expiredCmdId &&
+          !m.optimistic
+        );
+        const sig = `u\x00${s.id}\x00${langPref}\x00${msgIdx}\x00${anchorKey}\x00${String(m.text || '')}\x00${m.queuedCmdId || ''}\x00${m.expiredCmdId || ''}\x00${m.optId || ''}\x00${optSig}\x00${mediaSig}\x00${canRevertThisMsg ? `1:${m.stepIndex}:${s.hostId || found?.host?.hostId || ''}:${s.cwd || ''}` : '0'}`;
+        const desc = {
+          kind: 'user',
+          sig,
+          anchorKey,
+          assistantText: '',
+          userRevertInfo: null,
+          renderOuterHtml() {
+            const queuedBadge = m.queuedCmdId
+              ? `<div class="queued-cmd-pill"><span>⏳ 排队中（电脑上线后执行）</span><button class="cancel-queued-btn" onclick="event.stopPropagation(); cancelQueuedCommand('${escJsStr(m.queuedCmdId)}')">✕ 取消</button></div>`
+              : m.expiredCmdId
+                ? `<div class="queued-cmd-pill" style="background:rgba(239,68,68,0.18);color:#fecaca;"><span>⚠️ 电脑超过 10 分钟未上线，该指令已超时未执行</span></div>`
+                : '';
+            const parsedUser = parseUserMessageAndMedia(m, optimisticPreviewImagesByOptId);
+            const textHtml = parsedUser.text ? `<div class="user-bubble-text">${esc(parsedUser.text)}</div>` : '';
+            let mediaGridHtml = '';
+            if (parsedUser.optImgs && parsedUser.optImgs.length > 0) {
+              mediaGridHtml += `<div class="user-msg-media-grid">${parsedUser.optImgs.map((it, idx) => `
+              <div class="user-msg-img-card" onclick="openOptimisticImagePreview('${escJsStr(m.optId)}', ${typeof it.origIdx === 'number' ? it.origIdx : idx})">
                 <img class="user-msg-thumb saveable-preview-img" src="${it.dataUrl}" alt="${esc(it.name)}" />
                 <span class="user-msg-img-badge">🔍 ${esc(it.name)}</span>
               </div>
             `).join('')}</div>`;
-          } else if (parsedUser.mediaItems.length > 0) {
-            mediaGridHtml = `<div class="user-msg-media-grid">${parsedUser.mediaItems.map(it => {
-              const encPrimary = encodeURIComponent(it.primaryPath).replace(/'/g, '%27');
-              const encBackup = encodeURIComponent(it.backupPath || '').replace(/'/g, '%27');
-              return `<div class="user-msg-img-card md-user-img-pending" data-local-img-path="${esc(it.primaryPath)}" data-backup-img-path="${esc(it.backupPath || '')}" data-img-label="${esc(it.label)}" onclick="openUserBubbleImage(this, '${encPrimary}', '${encBackup}')"><span class="user-msg-img-placeholder">🖼️ ${esc(it.label)}</span></div>`;
-            }).join('')}</div>`;
-          } else if (parsedUser.pendingRemoteImgCount > 0) {
-            mediaGridHtml = `<div class="queued-cmd-pill"><span>🖼️ 已附带 ${parsedUser.pendingRemoteImgCount} 张截图</span></div>`;
-          }
-          const canRevertThisMsg = Boolean(
-            isAntigravityRevertEligibleSession &&
-            typeof m.stepIndex === 'number' &&
-            Number.isFinite(m.stepIndex) &&
-            m.stepIndex >= 0 &&
-            !m.queuedCmdId &&
-            !m.expiredCmdId &&
-            !m.optimistic
-          );
-          if (canRevertThisMsg) {
-            lastRenderedUserMessages[msgIdx] = {
-              stepIndex: m.stepIndex,
-              text: parsedUser.text || '',
-              sessionId: s.id,
-              hostId: s.hostId || found?.host?.hostId || '',
-              cwd: s.cwd || '',
-            };
-            return `
+            } else if (parsedUser.mediaItems.length > 0) {
+              mediaGridHtml += `<div class="user-msg-media-grid">${parsedUser.mediaItems.map(it => {
+                const encPrimary = encodeURIComponent(it.primaryPath).replace(/'/g, '%27');
+                const encBackup = encodeURIComponent(it.backupPath || '').replace(/'/g, '%27');
+                return `<div class="user-msg-img-card md-user-img-pending" data-local-img-path="${esc(it.primaryPath)}" data-backup-img-path="${esc(it.backupPath || '')}" data-img-label="${esc(it.label)}" onclick="openUserBubbleImage(this, '${encPrimary}', '${encBackup}')"><span class="user-msg-img-placeholder">🖼️ ${esc(it.label)}</span></div>`;
+              }).join('')}</div>`;
+            }
+            if (parsedUser.optFiles && parsedUser.optFiles.length > 0) {
+              mediaGridHtml += `<div class="user-msg-file-list">${parsedUser.optFiles.map(it => {
+                const icon = getAttachmentFileIcon(it.name, it.mime);
+                const sizeStr = it.size ? formatBytes(it.size) : '';
+                return `<div class="user-msg-file-chip is-optimistic" title="${esc(it.name)}"><span class="user-msg-file-chip-icon">${icon}</span><span class="user-msg-file-chip-name">${esc(it.name)}</span>${sizeStr ? `<span class="user-msg-file-chip-meta">${esc(sizeStr)}</span>` : ''}</div>`;
+              }).join('')}</div>`;
+            } else if (parsedUser.fileItems && parsedUser.fileItems.length > 0) {
+              mediaGridHtml += `<div class="user-msg-file-list">${parsedUser.fileItems.map(it => {
+                const encPrimary = encodeURIComponent(it.primaryPath).replace(/'/g, '%27');
+                const icon = getAttachmentFileIcon(it.label);
+                return `<button type="button" class="user-msg-file-chip" onclick="event.stopPropagation(); openChatFileLink('${encPrimary}')" title="${esc(it.label)}"><span class="user-msg-file-chip-icon">${icon}</span><span class="user-msg-file-chip-name">${esc(it.label)}</span><span class="user-msg-file-chip-open">›</span></button>`;
+              }).join('')}</div>`;
+            }
+            if (!mediaGridHtml && parsedUser.pendingRemoteImgCount > 0) {
+              mediaGridHtml = `<div class="queued-cmd-pill"><span>🖼️ 已附带 ${parsedUser.pendingRemoteImgCount} 张截图</span></div>`;
+            } else if (!mediaGridHtml && parsedUser.pendingRemoteFileCount > 0) {
+              mediaGridHtml = `<div class="queued-cmd-pill"><span>📎 已附带 ${parsedUser.pendingRemoteFileCount} 个附件</span></div>`;
+            }
+            if (canRevertThisMsg) {
+              desc.userRevertInfo = {
+                stepIndex: m.stepIndex,
+                text: parsedUser.text || '',
+                sessionId: s.id,
+                hostId: s.hostId || found?.host?.hostId || '',
+                cwd: s.cwd || '',
+              };
+              return `
               <div class="user-bubble-group">
                 <div class="bubble user"${anchorAttr}>${textHtml}${mediaGridHtml}${queuedBadge}</div>
                 <div class="user-bubble-actions">
@@ -1477,21 +1604,34 @@ export function createChatStageRenderer(deps = {}) {
                 </div>
               </div>
             `;
-          }
-          return `<div class="bubble user"${anchorAttr}>${textHtml}${mediaGridHtml}${queuedBadge}</div>`;
-        }
-        if (m.isToolStepOnly) {
-          const thinkId = `think-${msgIdx}`;
-          const stepCountLabel = m.thinkingStepCount > 1 ? ` · 共 ${m.thinkingStepCount} 步` : '';
-          const thought = m.thinking
-            ? `<details class="thought-box thinking-details" data-detail-id="${thinkId}" ${openDetailIds.has(thinkId) ? 'open' : ''}><summary>💭 思考过程${stepCountLabel} (点击展开)</summary><div style="margin-top:6px;white-space:pre-wrap;">${esc(m.thinking)}</div></details>`
-            : '';
-          const toolOut = (m.tools || []).map(t => t.commandLine || t.summary || '').filter(Boolean).join('\n');
-          const waitText = m.waitingForInput
-            ? `<div style="margin-top:6px;font-size:12.5px;color:var(--muted);">Waiting for user input.</div>`
-            : '';
-          const stepToolId = `tool-step-${msgIdx}`;
-          return `
+            }
+            desc.userRevertInfo = null;
+            return `<div class="bubble user"${anchorAttr}>${textHtml}${mediaGridHtml}${queuedBadge}</div>`;
+          },
+        };
+        return desc;
+      }
+
+      if (m.isToolStepOnly) {
+        const toolOut = (m.tools || []).map(t => t.commandLine || t.summary || '').filter(Boolean).join('\n');
+        const sig = `t\x00${s.id}\x00${langPref}\x00${msgIdx}\x00${anchorKey}\x00${String(m.text || '')}\x00${String(m.thinking || '')}\x00${Number(m.thinkingStepCount || 0)}\x00${m.waitingForInput ? 1 : 0}\x00${toolOut}`;
+        return {
+          kind: 'tool-step',
+          sig,
+          anchorKey,
+          assistantText: '',
+          userRevertInfo: null,
+          renderOuterHtml() {
+            const thinkId = `think-${msgIdx}`;
+            const stepCountLabel = m.thinkingStepCount > 1 ? ` · 共 ${m.thinkingStepCount} 步` : '';
+            const thought = m.thinking
+              ? `<details class="thought-box thinking-details" data-detail-id="${thinkId}" ${openDetailIds.has(thinkId) ? 'open' : ''}><summary>💭 思考过程${stepCountLabel} (点击展开)</summary><div style="margin-top:6px;white-space:pre-wrap;">${esc(m.thinking)}</div></details>`
+              : '';
+            const waitText = m.waitingForInput
+              ? `<div style="margin-top:6px;font-size:12.5px;color:var(--muted);">Waiting for user input.</div>`
+              : '';
+            const stepToolId = `tool-step-${msgIdx}`;
+            return `
               <div class="bubble assistant"${anchorAttr} style="padding:2px 0;">
                 ${thought}
                 <details class="tool-chip-details" data-detail-id="${stepToolId}" ${openDetailIds.has(stepToolId) ? 'open' : ''} style="border:none;background:transparent;">
@@ -1504,22 +1644,203 @@ export function createChatStageRenderer(deps = {}) {
                 ${waitText}
               </div>
             `;
+          },
+        };
+      }
+
+      const rawTools = Array.isArray(m.toolCalls) && m.toolCalls.length > 0 ? m.toolCalls : (m.tools || []);
+      const toolsSig = rawTools.length > 0
+        ? `${msgIdx < msgs.length - 6 ? 1 : 0}\x1f${rawTools.map(t => (typeof t === 'string' ? t : `${t.name || ''}\x1f${t.summary || t.argsSummary || ''}\x1f${t.commandLine || t.output || ''}`)).join('\x1e')}`
+        : '';
+      const msgArtifacts = Array.isArray(m.artifacts) ? m.artifacts.filter(a => a && a.path) : [];
+      const artifactsSig = msgArtifacts.length > 0
+        ? msgArtifacts.map(a => `${a.path || ''}\x1f${a.name || ''}\x1f${a.kind || ''}\x1f${a.title || ''}\x1f${a.summary || ''}`).join('\x1e')
+        : '';
+      const isColdTruncatedTail = Boolean(
+        msgIdx === msgs.length - 1 &&
+        latestReplyNeedsHydration &&
+        (
+          hydratingWireSessionIds.has(s.id) ||
+          (!hydratedEntryForTail && !hostHydratedSessionRevBySession.has(s.id))
+        )
+      );
+      const rawReplyText = m.text ? String(m.text).trim() : '';
+      const cleanReplyText = isColdTruncatedTail && rawReplyText.length >= 250
+        ? rawReplyText
+          .replace(/\[[^\]]*\]\([^)]*$/, '')
+          .replace(/\[[^\]]*$/, '')
+          .trimEnd() + '…'
+        : rawReplyText;
+      const copyFooterHtml = cleanReplyText
+        ? renderAssistantFooterHtml(s.id, msgIdx, cleanReplyText, {
+          isTruncatedPreview: isColdTruncatedTail && rawReplyText.length >= 250,
+        })
+        : '';
+      const sig = `a\x00${s.id}\x00${langPref}\x00${msgIdx}\x00${anchorKey}\x00${cleanReplyText}\x00${String(m.thinking || '')}\x00${Number(m.thinkingStepCount || 0)}\x00${isColdTruncatedTail ? 1 : 0}\x00${toolsSig}\x00${artifactsSig}\x00${copyFooterHtml}`;
+      return {
+        kind: 'assistant',
+        sig,
+        anchorKey,
+        assistantText: cleanReplyText,
+        userRevertInfo: null,
+        renderAssistantInnerHtml() {
+          return buildAssistantBubbleInnerHtml(m, msgIdx, lastRenderedAssistantTexts);
+        },
+        renderOuterHtml() {
+          const innerHtml = buildAssistantBubbleInnerHtml(m, msgIdx, lastRenderedAssistantTexts);
+          return `<div class="bubble assistant"${anchorAttr}>${innerHtml}</div>`;
+        },
+      };
+    };
+
+    const canUseIncrementalSlots = Boolean(
+      documentRef &&
+      typeof documentRef.createElement === 'function' &&
+      typeof box.querySelector === 'function' &&
+      typeof box.appendChild === 'function' &&
+      typeof box.removeChild === 'function'
+    );
+
+    let anyDomMutated = false;
+    if (canUseIncrementalSlots) {
+      const { topSlot, bubblesSlot, bottomSlot } = ensureChatSlots(box);
+      if (sessionSwitched || pendingDomReset) {
+        teardownMediaElementsIn(bubblesSlot);
+        teardownMediaElementsIn(bottomSlot);
+        topSlot.innerHTML = '';
+        bubblesSlot.innerHTML = '';
+        bottomSlot.innerHTML = '';
+        lastRenderedBubbles = [];
+        lastRenderedTopHtml = '';
+        lastRenderedBottomHtml = '';
+        pendingDomReset = false;
+        anyDomMutated = true;
+      }
+
+      const nextTopKey = `${langPref}\x00${loadEarlierHtml}`;
+      if (nextTopKey !== lastRenderedTopHtml) {
+        topSlot.innerHTML = loadEarlierHtml;
+        if (loadEarlierHtml && langPref === 'en') applyLangToDom(topSlot, langPref);
+        lastRenderedTopHtml = nextTopKey;
+        anyDomMutated = true;
+      }
+
+      const nextRenderedBubbles = new Array(msgs.length);
+      const nextAssistantTexts = {};
+      const nextUserMessages = {};
+      const mutatedNodes = [];
+
+      for (let msgIdx = 0; msgIdx < msgs.length; msgIdx += 1) {
+        const desc = describeBubble(msgs[msgIdx], msgIdx);
+        const prevDesc = lastRenderedBubbles[msgIdx];
+        const existingEl = bubblesSlot.children?.[msgIdx] || null;
+        if (existingEl && prevDesc && prevDesc.sig === desc.sig) {
+          nextRenderedBubbles[msgIdx] = prevDesc;
+          if (prevDesc.assistantText) nextAssistantTexts[msgIdx] = prevDesc.assistantText;
+          if (prevDesc.userRevertInfo) nextUserMessages[msgIdx] = prevDesc.userRevertInfo;
+          continue;
         }
-        const innerHtml = buildAssistantBubbleInnerHtml(m, msgIdx, lastRenderedAssistantTexts);
-        return `<div class="bubble assistant"${anchorAttr}>${innerHtml}</div>`;
-      }).join('');
+        if (
+          existingEl &&
+          prevDesc &&
+          prevDesc.kind === 'assistant' &&
+          desc.kind === 'assistant' &&
+          existingEl.classList?.contains?.('assistant')
+        ) {
+          teardownMediaElementsIn(existingEl);
+          existingEl.setAttribute?.('data-msg-anchor', desc.anchorKey);
+          existingEl.innerHTML = desc.renderAssistantInnerHtml();
+          nextRenderedBubbles[msgIdx] = desc;
+          if (desc.assistantText) nextAssistantTexts[msgIdx] = desc.assistantText;
+          mutatedNodes.push(existingEl);
+          anyDomMutated = true;
+        } else {
+          const nextEl = createElementFromHtml(desc.renderOuterHtml());
+          if (existingEl && typeof bubblesSlot.replaceChild === 'function') {
+            teardownMediaElementsIn(existingEl);
+            bubblesSlot.replaceChild(nextEl, existingEl);
+          } else if (existingEl) {
+            teardownMediaElementsIn(existingEl);
+            bubblesSlot.removeChild(existingEl);
+            bubblesSlot.appendChild(nextEl);
+          } else {
+            bubblesSlot.appendChild(nextEl);
+          }
+          nextRenderedBubbles[msgIdx] = desc;
+          if (desc.assistantText) nextAssistantTexts[msgIdx] = desc.assistantText;
+          if (desc.userRevertInfo) nextUserMessages[msgIdx] = desc.userRevertInfo;
+          mutatedNodes.push(nextEl);
+          anyDomMutated = true;
+        }
+      }
+      while (bubblesSlot.children && bubblesSlot.children.length > msgs.length) {
+        const extraEl = bubblesSlot.children[bubblesSlot.children.length - 1];
+        teardownMediaElementsIn(extraEl);
+        bubblesSlot.removeChild(extraEl);
+        anyDomMutated = true;
+      }
+
+      lastRenderedBubbles = nextRenderedBubbles;
+      lastRenderedAssistantTexts = nextAssistantTexts;
+      lastRenderedUserMessages = nextUserMessages;
 
       const hasAnyAssistantReply = Object.keys(lastRenderedAssistantTexts).length > 0;
       const followupsHtml = buildFollowupsHtml(hasAnyAssistantReply);
-      lastRenderedChromeSig = `${langPref}\0${loadEarlierHtml}\0${stalledNoticeHtml}\0${sessionArtifactsHtml}\0${filesChangedHtml}\0${approvalCardHtml}\0${followupsHtml}`;
-      lastRenderedPrefixSig = prefixSig;
-      lastRenderedBubbleCount = msgs.length;
+      const nextBottomHtml = stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
+      const nextBottomKey = `${langPref}\x00${nextBottomHtml}`;
+      if (nextBottomKey !== lastRenderedBottomHtml) {
+        teardownMediaElementsIn(bottomSlot);
+        bottomSlot.innerHTML = nextBottomHtml;
+        if (langPref === 'en') applyLangToDom(bottomSlot, langPref);
+        if (approvalCardHtml && isQuestionApproval) {
+          void hydrateInlineChatImages(s, bottomSlot);
+          void hydrateMermaidDiagramsIn(bottomSlot);
+        }
+        lastRenderedBottomHtml = nextBottomKey;
+        anyDomMutated = true;
+      }
 
+      for (const node of mutatedNodes) {
+        void hydrateInlineChatImages(s, node);
+        void hydrateMermaidDiagramsIn(node);
+        hydrateAntigravityPluginCards(found.host, node);
+        if (langPref === 'en') applyLangToDom(node, langPref);
+      }
+      if (nextPluginsSig !== lastHydratedPluginsSig) {
+        if (mutatedNodes.length < msgs.length) {
+          hydrateAntigravityPluginCards(found.host, bubblesSlot);
+        }
+        lastHydratedPluginsSig = nextPluginsSig;
+      }
+      if (anyDomMutated) {
+        invalidateReplyBoundsCache();
+      }
+      if (sessionSwitched && langPref === 'en') {
+        applyLangToDom(documentRef?.getElementById('chatFullscreen') || documentRef?.body, langPref);
+      }
+    } else {
+      lastRenderedAssistantTexts = {};
+      lastRenderedUserMessages = {};
+      const bubblesHtml = msgs.map((m, msgIdx) => {
+        const desc = describeBubble(m, msgIdx);
+        const html = desc.renderOuterHtml();
+        if (desc.assistantText) lastRenderedAssistantTexts[msgIdx] = desc.assistantText;
+        if (desc.userRevertInfo) lastRenderedUserMessages[msgIdx] = desc.userRevertInfo;
+        return html;
+      }).join('');
+      const hasAnyAssistantReply = Object.keys(lastRenderedAssistantTexts).length > 0;
+      const followupsHtml = buildFollowupsHtml(hasAnyAssistantReply);
       teardownMediaElementsIn(box);
       box.innerHTML = loadEarlierHtml + bubblesHtml + stalledNoticeHtml + sessionArtifactsHtml + filesChangedHtml + approvalCardHtml + followupsHtml;
       void hydrateInlineChatImages(s, box);
       void hydrateMermaidDiagramsIn(box);
       hydrateAntigravityPluginCards(found.host, box);
+      lastHydratedPluginsSig = nextPluginsSig;
+      anyDomMutated = true;
+      invalidateReplyBoundsCache();
+      if (langPref === 'en') {
+        applyLangToDom(documentRef?.getElementById('chatFullscreen') || documentRef?.body, langPref);
+      }
     }
 
     if (pendingRestoreScrollBySession.has(s.id)) {
@@ -1527,8 +1848,10 @@ export function createChatStageRenderer(deps = {}) {
     } else if (isAnchorLatestReplyPending(s.id)) {
       anchorChatToLatestReplyImmediate(box);
     } else if (sessionSwitched || getChatPinnedToBottom()) {
-      pinChatToBottomImmediate(box);
-    } else {
+      if (anyDomMutated || sessionSwitched) {
+        pinChatToBottomImmediate(box);
+      }
+    } else if (anyDomMutated) {
       setProgrammaticChatScrollUntil(now() + 150);
       const restoredByDomAnchor = restoreViewportMessageAnchor(box, savedViewportAnchor);
       if (!restoredByDomAnchor) {
@@ -1542,17 +1865,18 @@ export function createChatStageRenderer(deps = {}) {
       setScrollBottomVisible(box.scrollHeight - box.scrollTop - box.clientHeight >= 96);
     }
     lastRenderedChatSessionId = s.id;
-    if (!usedTailFastPath && langPref === 'en') {
-      applyLangToDom(documentRef?.getElementById('chatFullscreen') || documentRef?.body, langPref);
-    }
   }
 
   return {
-    invalidateChatKey: () => {
+    invalidateChatKey: opts => {
       lastRenderedChatKey = '';
-      lastRenderedChromeSig = '';
-      lastRenderedPrefixSig = '';
-      lastRenderedBubbleCount = 0;
+      lastHydratedPluginsSig = '';
+      if (opts && opts.resetDom) {
+        pendingDomReset = true;
+        lastRenderedBubbles = [];
+        lastRenderedTopHtml = '';
+        lastRenderedBottomHtml = '';
+      }
     },
     invalidateComposerKey: () => { lastRenderedComposerKey = ''; },
     getLastRenderedAssistantTexts: () => lastRenderedAssistantTexts,

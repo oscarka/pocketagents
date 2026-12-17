@@ -1,4 +1,4 @@
-import { esc, isIosDevice } from '../utils/format.ts';
+import { esc, escJsStr, isIosDevice } from '../utils/format.ts';
 import { getLangPref, applyLangToDom } from '../utils/i18n.js';
 import {
   prepareSpeechScript,
@@ -10,6 +10,7 @@ import {
 
 export const SPEECH_RATES = [1, 1.25, 1.5, 2, 3];
 export const TRIAGE_SPEECH_MSG_IDX = -101;
+export const PREVIEW_SPEECH_MSG_IDX = -102;
 
 export function createChatSpeechController(deps = {}) {
   const {
@@ -114,6 +115,23 @@ export function createChatSpeechController(deps = {}) {
     return `<div class="assistant-copy-footer" data-footer-session-id="${esc(sessionId)}" data-footer-msg-idx="${msgIdx}"><button type="button" class="assistant-copy-btn" onclick="copyAssistantReply(${msgIdx}, this)">📋 复制全文</button>${speakControlsHtml}<span class="assistant-char-meta">${charMetaText}</span></div>`;
   }
 
+  function renderDocPreviewSpeechControlsHtml(docKey, hostId, inDrawer = false) {
+    const cleanDocKey = String(docKey || '').trim();
+    const isSpeakingDoc =
+      Boolean(cleanDocKey) &&
+      activeSpeechState.playing &&
+      activeSpeechState.msgIdx === PREVIEW_SPEECH_MSG_IDX &&
+      activeSpeechState.sessionId === cleanDocKey;
+    const innerHtml = isSpeakingDoc
+      ? `<button type="button" class="icon-pill-btn md-preview-speak-btn speaking" onclick="stopAssistantSpeech()">⏹ 停止</button>` +
+      (activeSpeechState.hasDistinctSummary
+        ? `<button type="button" class="icon-pill-btn md-preview-speak-sub" onclick="switchAssistantSpeechMode(${PREVIEW_SPEECH_MSG_IDX})" title="切换重点摘要 / 完整去噪">${activeSpeechState.mode === 'concise' ? '⚡ 重点' : '📖 全文'}</button>`
+        : '') +
+      `<button type="button" class="icon-pill-btn md-preview-speak-sub" onclick="cycleAssistantSpeechRate(${PREVIEW_SPEECH_MSG_IDX})" title="切换播报倍速">${activeSpeechState.rate}x</button>`
+      : `<button type="button" class="icon-pill-btn md-preview-speak-btn" onclick="toggleSpeakFilePreview('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">🔊 播报</button>`;
+    return `<span class="md-preview-speak-group" data-md-speak-group="1" data-md-speak-key="${esc(cleanDocKey)}" data-md-speak-host="${esc(hostId)}" data-md-speak-drawer="${inDrawer ? '1' : '0'}">${innerHtml}</span>`;
+  }
+
   function syncSpeechFooterDom() {
     if (!documentRef) return;
     const textsMap = getLastRenderedAssistantTexts() || {};
@@ -124,6 +142,19 @@ export function createChatSpeechController(deps = {}) {
       if (!rawText) return;
       const tmp = documentRef.createElement('div');
       tmp.innerHTML = renderAssistantFooterHtml(sessId, mIdx, rawText);
+      const nextEl = tmp.firstElementChild;
+      if (!nextEl) return;
+      if (getLangPref() === 'en') {
+        applyLangToDom(nextEl, 'en');
+      }
+      el.replaceWith(nextEl);
+    });
+    documentRef.querySelectorAll('[data-md-speak-group="1"]').forEach(el => {
+      const dKey = el.getAttribute('data-md-speak-key') || '';
+      const hId = el.getAttribute('data-md-speak-host') || '';
+      const inDrawer = el.getAttribute('data-md-speak-drawer') === '1';
+      const tmp = documentRef.createElement('div');
+      tmp.innerHTML = renderDocPreviewSpeechControlsHtml(dKey, hId, inDrawer);
       const nextEl = tmp.firstElementChild;
       if (!nextEl) return;
       if (getLangPref() === 'en') {
@@ -171,12 +202,13 @@ export function createChatSpeechController(deps = {}) {
       return;
     }
     const textsMap = getLastRenderedAssistantTexts() || {};
+    const isSpecialSpeechIdx = msgIdx === TRIAGE_SPEECH_MSG_IDX || msgIdx === PREVIEW_SPEECH_MSG_IDX;
     const effectiveSessionId =
       sessionIdOverride ||
-      (msgIdx === TRIAGE_SPEECH_MSG_IDX ? activeSpeechState.sessionId : (getActiveSessionId() || ''));
+      (isSpecialSpeechIdx ? activeSpeechState.sessionId : (getActiveSessionId() || ''));
     const rawText = String(
       rawTextOverride ||
-      (msgIdx === TRIAGE_SPEECH_MSG_IDX ? activeSpeechState.rawSourceText : textsMap?.[msgIdx]) ||
+      (isSpecialSpeechIdx ? activeSpeechState.rawSourceText : textsMap?.[msgIdx]) ||
       '',
     ).trim();
     if (!rawText) {
@@ -519,12 +551,42 @@ export function createChatSpeechController(deps = {}) {
     }
   }
 
+  function toggleSpeakDocPreview(docKey, rawText) {
+    const cleanDocKey = String(docKey || '').trim();
+    if (
+      cleanDocKey &&
+      activeSpeechState.playing &&
+      activeSpeechState.msgIdx === PREVIEW_SPEECH_MSG_IDX &&
+      activeSpeechState.sessionId === cleanDocKey
+    ) {
+      stopAssistantSpeech();
+      return;
+    }
+    const cleanText = String(rawText || '').trim();
+    if (!cleanText) {
+      showToast('⚠️ 暂无可播报的文档内容');
+      return;
+    }
+    startAssistantSpeech(PREVIEW_SPEECH_MSG_IDX, {
+      startOffset: 0,
+      rawTextOverride: cleanText,
+      sessionIdOverride: cleanDocKey || 'doc:preview',
+    });
+  }
+
+  function stopDocPreviewSpeechIfActive() {
+    if (activeSpeechState.playing && activeSpeechState.msgIdx === PREVIEW_SPEECH_MSG_IDX) {
+      stopAssistantSpeech();
+    }
+  }
+
   function cycleAssistantSpeechRate(msgIdx) {
     const prevRate = activeSpeechState.rate;
+    const isSpecialSpeechIdx = msgIdx === TRIAGE_SPEECH_MSG_IDX || msgIdx === PREVIEW_SPEECH_MSG_IDX;
     const isCurrentlySpeakingThis =
       activeSpeechState.playing &&
-      activeSpeechState.sessionId === (getActiveSessionId() || '') &&
-      activeSpeechState.msgIdx === msgIdx;
+      activeSpeechState.msgIdx === msgIdx &&
+      (isSpecialSpeechIdx || activeSpeechState.sessionId === (getActiveSessionId() || ''));
     const resumeOffset = isCurrentlySpeakingThis
       ? computeSpeechResumeOffset({
         fullText: activeSpeechState.fullSpokenText,
@@ -566,10 +628,13 @@ export function createChatSpeechController(deps = {}) {
     releaseSpeechRuntimeHandles,
     acquireSpeechWakeLock,
     renderAssistantFooterHtml,
+    renderDocPreviewSpeechControlsHtml,
     syncSpeechFooterDom,
     stopAssistantSpeech,
     startAssistantSpeech,
     toggleSpeakAssistantReply,
+    toggleSpeakDocPreview,
+    stopDocPreviewSpeechIfActive,
     switchAssistantSpeechMode,
     cycleAssistantSpeechRate,
   };

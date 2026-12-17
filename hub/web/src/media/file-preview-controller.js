@@ -10,10 +10,12 @@ import {
   backupOfficePreviewSrc,
   backupPdfPreviewSrc,
   buildBreadcrumbSegments,
+  buildFastStreamUrl,
   buildSandboxedHtmlSrcdoc,
   escapeSrcdocAttr,
   fileLoadingSpinnerHtml,
   imagePreviewSrc,
+  isAntigravityGenerativeUiHtml,
   isAudioFileName,
   isDocxFileName,
   isHtmlFileName,
@@ -547,8 +549,10 @@ export function createFilePreviewController(deps = {}) {
     isDemoMode = false,
     getHubState = () => ({ hosts: [] }),
     getCurrentHostId = () => 'ALL_HOSTS',
+    getCurrentTab = () => 'chats',
     getActiveSessionId = () => '',
     getLangPref = () => 'zh',
+    getEffectiveTheme = () => 'light',
     getTriageCtrl = () => null,
     findSessionGlobal = () => null,
     apiFetch = async () => ({ ok: false }),
@@ -556,6 +560,9 @@ export function createFilePreviewController(deps = {}) {
     dispatchHostCommand = async () => ({ ok: false }),
     resolvePreviewDownloadUrl = () => '',
     buildHeaderExportBtnHtml = () => '',
+    renderDocPreviewSpeechControlsHtml = () => '',
+    toggleSpeakDocPreview = () => {},
+    stopDocPreviewSpeechIfActive = () => {},
     hydrateInlineChatImages = async () => {},
     mountSmartVideoElement = async () => {},
     attachInlineImageZoom = () => {},
@@ -585,7 +592,157 @@ export function createFilePreviewController(deps = {}) {
   let filePreviewLoadSeq = 0;
   const pinnedDrawerPreviewByHost = {};
   const pinnedMainPreviewByHost = {};
+  const drawerPreviewStackByHost = {};
+  const mainPreviewStackByHost = {};
+  let pendingDrawerScrollRestore = null;
+  let pendingMainScrollRestore = null;
   const previewTextCache = new Map();
+
+  function getPreviewStack(hostId, inDrawer = false) {
+    const map = inDrawer ? drawerPreviewStackByHost : mainPreviewStackByHost;
+    if (!map[hostId]) map[hostId] = [];
+    return map[hostId];
+  }
+
+  function peekPreviewParent(hostId, inDrawer = false) {
+    const stack = getPreviewStack(hostId, inDrawer);
+    return stack.length > 0 ? stack[stack.length - 1] : null;
+  }
+
+  function pushPreviewParent(hostId, inDrawer, prevPreview, scrollEl) {
+    if (!hostId || !prevPreview || !prevPreview.relPath) return;
+    const stack = getPreviewStack(hostId, inDrawer);
+    const top = stack[stack.length - 1];
+    if (top?.preview?.relPath === prevPreview.relPath) {
+      top.scrollTop = Number(scrollEl?.scrollTop || 0);
+      return;
+    }
+    stack.push({
+      preview: prevPreview,
+      scrollTop: Number(scrollEl?.scrollTop || 0),
+      title: prevPreview.name || String(prevPreview.relPath).split('/').filter(Boolean).pop() || '文档',
+    });
+    if (stack.length > 12) stack.shift();
+  }
+
+  function clearPreviewStack(hostId, inDrawer = false) {
+    const map = inDrawer ? drawerPreviewStackByHost : mainPreviewStackByHost;
+    if (hostId) {
+      delete map[hostId];
+    } else {
+      for (const k of Object.keys(map)) delete map[k];
+    }
+  }
+
+  function formatBackToParentLabel(parentEntry) {
+    const raw = String(parentEntry?.title || parentEntry?.preview?.name || '文档').trim() || '文档';
+    const shortName = raw.length > 14 ? `${raw.slice(0, 13)}…` : raw;
+    return `✕ 返回 ${shortName}`;
+  }
+
+  async function toggleSpeakFilePreview(hostId, inDrawer = false) {
+    const preview = getPinnedPreviewTarget(hostId, inDrawer);
+    if (!preview) return;
+    await ensureTextPreviewLoaded(hostId, preview);
+    const docKey = `doc:${hostId}:${preview.relPath || preview.name || ''}`;
+    toggleSpeakDocPreview(docKey, preview.content || '');
+  }
+
+  function extractMarkdownImageTargets(mdContent = '') {
+    const src = String(mdContent || '');
+    if (!src) return [];
+    const found = [];
+    const seen = new Set();
+    const pushTarget = raw => {
+      const clean = String(raw || '')
+        .trim()
+        .replace(/^<|>$/g, '')
+        .replace(/\s+(?:"[^"\n]*"|'[^'\n]*')$/, '')
+        .trim();
+      if (!clean || /^javascript:/i.test(clean) || seen.has(clean)) return;
+      if (/^https?:\/\//i.test(clean) || /^data:image\//i.test(clean) || isImageFileName(clean)) {
+        seen.add(clean);
+        found.push(clean);
+      }
+    };
+    const imgRe = /!\[(?:[^\[\]]|\[[^\]]*\])*\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g;
+    let m;
+    while ((m = imgRe.exec(src)) !== null) pushTarget(m[1]);
+    const linkRe = /(?<!!)\[(?:[^\[\]]|\[[^\]]*\])+\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g;
+    while ((m = linkRe.exec(src)) !== null) {
+      const cand = String(m[1] || '').trim().replace(/^<|>$/g, '').trim();
+      if (isImageFileName(cand)) pushTarget(cand);
+    }
+    return found;
+  }
+
+  function getPreviewImageGallery(hostId, inDrawer = false) {
+    const preview = getPinnedPreviewTarget(hostId, inDrawer);
+    if (!preview || !hostId) return null;
+    const mt = getHubState()?.mediaTicket || '';
+    const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
+    const found = findSessionGlobal(getActiveSessionId());
+    const cwd = fileProjectCwd || found?.session?.cwd || '';
+    const agentId = preview.agentId || found?.session?.id || '';
+    const curRel = String(preview.relPath || preview.name || '').trim();
+    const curBase = curRel.split('/').filter(Boolean).pop() || curRel;
+
+    const buildItemForRelPath = rel => {
+      const base = rel.split('/').filter(Boolean).pop() || 'image.png';
+      const isAnim = /\.(svg|gif)$/i.test(base);
+      const thumbSrc = buildFastStreamUrl(hostId, rel, { cwd, agentId, thumb: !isAnim, mediaTicket: mt });
+      const origSrc = isAnim
+        ? thumbSrc
+        : buildFastStreamUrl(hostId, rel, { cwd, agentId, thumb: false, mediaTicket: mt });
+      const dlUrl = buildFastStreamUrl(hostId, rel, { cwd, agentId, download: true, mediaTicket: mt });
+      return {
+        relPath: rel,
+        src: thumbSrc,
+        origSrc: isAnim ? '' : origSrc,
+        alreadyOriginal: isAnim,
+        title: base,
+        downloadUrl: dlUrl || origSrc,
+      };
+    };
+
+    const parentPreview = peekPreviewParent(hostId, inDrawer)?.preview;
+    if (parentPreview?.content && /\.(md|markdown|mdx)$/i.test(parentPreview.name || parentPreview.relPath || '')) {
+      const mdTargets = extractMarkdownImageTargets(parentPreview.content);
+      if (mdTargets.length > 1) {
+        const items = [];
+        let matchIdx = -1;
+        for (const rawTarget of mdTargets) {
+          if (/^(?:https?:\/\/|data:image\/)/i.test(rawTarget)) {
+            const title = rawTarget.split('/').pop()?.split('?')[0] || 'image';
+            items.push({ src: rawTarget, origSrc: '', alreadyOriginal: true, title, downloadUrl: rawTarget });
+            continue;
+          }
+          const resolved = resolveDocRelativePath(parentPreview.relPath || '', rawTarget);
+          const rel = toWorkspaceRelPath(cwd, resolved);
+          if (!rel) continue;
+          const item = buildItemForRelPath(rel);
+          if (rel === curRel || (curBase && item.title === curBase && matchIdx < 0)) {
+            matchIdx = items.length;
+          }
+          items.push(item);
+        }
+        if (items.length > 1 && matchIdx >= 0) {
+          return { items, index: matchIdx };
+        }
+      }
+    }
+
+    const entries = Array.isArray(host?.lastFsListing?.entries) ? host.lastFsListing.entries : [];
+    const imgEntries = entries.filter(e => !e?.isDirectory && isImageFileName(e?.name || e?.relPath || ''));
+    if (imgEntries.length > 1) {
+      const items = imgEntries.map(e => buildItemForRelPath(String(e.relPath || e.name || '')));
+      const matchIdx = items.findIndex(it => it.relPath === curRel || it.title === curBase);
+      if (matchIdx >= 0) {
+        return { items, index: matchIdx };
+      }
+    }
+    return null;
+  }
 
   const artifactsExpandedSessionIds = new Set();
   const filesExpandedSessionIds = new Set();
@@ -669,6 +826,7 @@ export function createFilePreviewController(deps = {}) {
     const found = findSessionGlobal(sid);
     if (!found) return;
     if (found.host) {
+      clearPreviewStack(found.host.hostId, true);
       delete pinnedDrawerPreviewByHost[found.host.hostId];
       if (found.host.lastFilePreview) {
         found.host.lastFilePreview._showInDrawer = false;
@@ -691,6 +849,7 @@ export function createFilePreviewController(deps = {}) {
     if (!found) return;
     drawerChangedFilesSessionId = null;
     if (found.host) {
+      clearPreviewStack(found.host.hostId, true);
       delete pinnedDrawerPreviewByHost[found.host.hostId];
       if (found.host.lastFilePreview) {
         found.host.lastFilePreview._showInDrawer = false;
@@ -719,13 +878,41 @@ export function createFilePreviewController(deps = {}) {
       }
     }
     if (!rawPath) return;
+    const drawerAlreadyOpen = Boolean(documentRef?.getElementById?.('inChatFileSheet')?.classList?.contains('open'));
+    const isMainFilesContext =
+      !drawerAlreadyOpen &&
+      (getCurrentTab() === 'files' || desktopStageMode === 'code');
     const triageCtrl = getTriageCtrl();
     const effectiveSid =
       (!documentRef?.getElementById?.('chatFullscreen')?.classList?.contains('open') &&
         triageCtrl?.isOpen() &&
         triageCtrl?.getTopSessionId?.()) ||
       getActiveSessionId();
-    const found = findSessionGlobal(effectiveSid);
+    let found = findSessionGlobal(effectiveSid);
+    if (isMainFilesContext) {
+      const hosts = getHubState()?.hosts || [];
+      const curHId = getCurrentHostId();
+      const mainHost = curHId === 'ALL_HOSTS'
+        ? (hosts.find(h => pinnedMainPreviewByHost[h.hostId]?._showInMain) || hosts[0])
+        : hosts.find(h => h.hostId === curHId);
+      const mainPrev = mainHost
+        ? (pinnedMainPreviewByHost[mainHost.hostId] || (mainHost.lastFilePreview?._showInMain ? mainHost.lastFilePreview : null))
+        : null;
+      if (mainHost && mainPrev?._showInMain) {
+        const hostTask = (mainHost.bridgeState?.tasks || []).find(t => t.cwd === fileProjectCwd) || (mainHost.bridgeState?.tasks || [])[0];
+        found = {
+          host: mainHost,
+          session: {
+            id: mainPrev.agentId || hostTask?.id || '',
+            cwd: fileProjectCwd || hostTask?.cwd || '',
+            hostId: mainHost.hostId,
+            hostName: mainHost.hostName || mainHost.hostId,
+            project: hostTask?.project || (fileProjectCwd.split('/').filter(Boolean).pop() || mainHost.hostName || ''),
+            artifacts: hostTask?.artifacts || [],
+          },
+        };
+      }
+    }
     if (!found) return;
     drawerChangedFilesSessionId = null;
     const sessionArts = Array.isArray(found.session.artifacts) ? found.session.artifacts : [];
@@ -738,15 +925,22 @@ export function createFilePreviewController(deps = {}) {
         rawPath = matchedArt.path;
       }
     }
-    fileProjectCwd = found.session.cwd || '';
-    const drawerAlreadyOpen = Boolean(documentRef?.getElementById?.('inChatFileSheet')?.classList?.contains('open'));
+    if (!isMainFilesContext || !fileProjectCwd) {
+      fileProjectCwd = found.session.cwd || '';
+    }
     const activeDrawerPreview = drawerAlreadyOpen
       ? (pinnedDrawerPreviewByHost[found.host.hostId] ||
           (found.host.lastFilePreview?._showInDrawer ? found.host.lastFilePreview : null))
       : null;
+    const activeMainPreview = isMainFilesContext
+      ? (pinnedMainPreviewByHost[found.host.hostId] ||
+          (found.host.lastFilePreview?._showInMain ? found.host.lastFilePreview : null))
+      : null;
+    const openInMainFiles = Boolean(isMainFilesContext && activeMainPreview?._showInMain);
+    const originPreview = openInMainFiles ? activeMainPreview : activeDrawerPreview;
     const effectiveRawPath =
-      activeDrawerPreview?.relPath && !rawPath.startsWith('/') && !/^file:\/\//i.test(rawPath)
-        ? resolveDocRelativePath(activeDrawerPreview.relPath, rawPath)
+      originPreview?.relPath && !rawPath.startsWith('/') && !/^file:\/\//i.test(rawPath)
+        ? resolveDocRelativePath(originPreview.relPath, rawPath)
         : rawPath;
     const relPath = toWorkspaceRelPath(fileProjectCwd, effectiveRawPath);
     const backupRelPath = opts?.backupRelPath
@@ -759,11 +953,23 @@ export function createFilePreviewController(deps = {}) {
       if (fb !== relPath && !fallbackRelPaths.includes(fb)) fallbackRelPaths.push(fb);
     }
     const baseName = relPath.split('/').filter(Boolean).pop() || relPath || 'file';
-    openSheet('inChatFileSheet');
-    documentRef?.body?.classList?.add('mobile-file-open');
-    const titleEl = documentRef?.getElementById?.('inChatFileTitle');
-    if (titleEl) {
-      titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
+
+    if (originPreview && originPreview.relPath && originPreview.relPath !== relPath) {
+      const originScrollEl = openInMainFiles
+        ? (desktopStageMode === 'code'
+          ? documentRef?.getElementById?.('desktopStageCodePane')
+          : documentRef?.getElementById?.('mainViewport'))
+        : documentRef?.getElementById?.('inChatFileBody');
+      pushPreviewParent(found.host.hostId, !openInMainFiles, originPreview, originScrollEl);
+    }
+
+    if (!openInMainFiles) {
+      openSheet('inChatFileSheet');
+      documentRef?.body?.classList?.add('mobile-file-open');
+      const titleEl = documentRef?.getElementById?.('inChatFileTitle');
+      if (titleEl) {
+        titleEl.textContent = `📂 ${found.session.project} (${found.session.hostName})`;
+      }
     }
     if (/\.(blend|blend1|fbx|obj|glb|gltf|dae|abc|usd|usdz|zip|tar|gz|dmg|pkg)$/i.test(baseName)) {
       const ext = '.' + (baseName.split('.').pop() || '').toLowerCase();
@@ -776,15 +982,24 @@ export function createFilePreviewController(deps = {}) {
         size: 0,
         kind: 'binary',
         mime: 'application/octet-stream',
-        _showInDrawer: true,
-        _showInMain: false,
+        _showInDrawer: !openInMainFiles,
+        _showInMain: openInMainFiles,
       };
-      pinnedDrawerPreviewByHost[found.host.hostId] = found.host.lastFilePreview;
+      if (openInMainFiles) {
+        pinnedMainPreviewByHost[found.host.hostId] = found.host.lastFilePreview;
+      } else {
+        pinnedDrawerPreviewByHost[found.host.hostId] = found.host.lastFilePreview;
+      }
       filePreviewLoading = null;
-      renderInChatFileDrawerBody();
+      if (openInMainFiles) {
+        renderAll();
+        renderFilePanes();
+      } else {
+        renderInChatFileDrawerBody();
+      }
       return;
     }
-    await clickRealFileEntry(found.session.hostId, found.session.id, fileProjectCwd, relPath, false, true, {
+    await clickRealFileEntry(found.session.hostId, found.session.id, fileProjectCwd, relPath, false, !openInMainFiles, {
       ...(backupRelPath ? { backupRelPath } : {}),
       ...(fallbackRelPaths.length > 0 ? { fallbackRelPaths } : {}),
     });
@@ -1034,9 +1249,12 @@ export function createFilePreviewController(deps = {}) {
       body.dataset.dshPreviewKey = '';
       body.dataset.dshDrawerListKey = '';
       const loadingName = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '文件';
+      const loadingParent = peekPreviewParent(host.hostId, true);
+      const loadingBackLabel = loadingParent ? formatBackToParentLabel(loadingParent) : '‹ 返回目录';
+      const loadingBackCls = loadingParent ? 'back-btn back-to-doc-pill' : 'back-btn';
       body.innerHTML = `
           <div class="breadcrumbs-bar" style="justify-content:space-between;">
-            <button class="back-btn" style="padding:0;font-size:13px;" onclick="cancelFilePreviewLoading()">‹ 返回目录</button>
+            <button class="${loadingBackCls}" style="font-size:13px;" onclick="cancelFilePreviewLoading()">${esc(loadingBackLabel)}</button>
             <span style="font-weight:700;color:var(--text);">${esc(loadingName)}</span>
             <span style="width:56px;"></span>
           </div>
@@ -1063,7 +1281,11 @@ export function createFilePreviewController(deps = {}) {
         ? `r${preview._reloadNonce || 0}`
         : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
       const activeVideoQ = kind === 'video' ? resolveEffectiveVideoQuality(preview) : '';
-      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
+      const effectiveTheme = getEffectiveTheme();
+      const isAgyHtml = isHtml && isAntigravityGenerativeUiHtml(preview.content || '');
+      const drawerParentEntry = peekPreviewParent(host.hostId, true);
+      const drawerParentSig = drawerParentEntry ? (drawerParentEntry.title || drawerParentEntry.preview?.relPath || '1') : '';
+      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${isAgyHtml ? effectiveTheme : ''}:${drawerParentSig}:${(preview.content || '').length}:${preview._loadError || ''}`;
       if (body.dataset.dshPreviewKey === previewKey && body.querySelector('.file-preview-body')) return;
       body.dataset.dshPreviewKey = previewKey;
       const needNumberedSource = kind === 'text' && !(isHtml && !rawHtmlMode) && !(isMarkdown && !rawMdMode);
@@ -1077,6 +1299,7 @@ export function createFilePreviewController(deps = {}) {
       const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
       const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
       const htmlFitMode = (windowRef && windowRef.__dshHtmlFitMode === 'actual') ? 'actual' : 'fit';
+      const htmlBg = isAgyHtml ? (effectiveTheme === 'dark' ? '#0f172a' : '#ffffff') : '#0f172a';
       const builtHtmlDoc = isHtml && !rawHtmlMode
         ? buildSandboxedHtmlSrcdoc(preview.content || '', {
           hostId: host.hostId,
@@ -1087,6 +1310,7 @@ export function createFilePreviewController(deps = {}) {
           origin: locationRef ? locationRef.origin : '',
           fitMode: htmlFitMode,
           lang: getLangPref(),
+          theme: effectiveTheme,
         })
         : '';
       const previewBodyHtml = kind === 'error'
@@ -1116,8 +1340,8 @@ export function createFilePreviewController(deps = {}) {
                    ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
                  </div>`
             : (isHtml && !rawHtmlMode)
-              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#0f172a;">
-                   <iframe class="drawer-preview-iframe" data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer"></iframe>
+              ? `<div class="file-preview-body html-sandbox-preview${isAgyHtml ? ' is-agy-ui' : ''}" style="padding:0;background:${htmlBg};">
+                   <iframe class="drawer-preview-iframe" data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="background:${htmlBg};"></iframe>
                  </div>`
               : (isMarkdown && !rawMdMode)
                 ? `<div class="file-preview-body walkthrough-md-preview md-body" style="flex:1;padding:16px 14px;background:var(--surface, #ffffff);color:var(--text, #0f172a);min-height:340px;overflow-x:auto;">
@@ -1127,13 +1351,18 @@ export function createFilePreviewController(deps = {}) {
                      ${numberedHtml}
                    </div>`;
       teardownMediaElementsIn(body);
+      const drawerBackLabel = drawerParentEntry ? formatBackToParentLabel(drawerParentEntry) : '‹ 返回目录';
+      const drawerBackCls = drawerParentEntry ? 'back-btn back-to-doc-pill' : 'back-btn';
+      const mdDocKey = isMarkdown ? `doc:${host.hostId}:${preview.relPath || preview.name || ''}` : '';
+      const mdSpeakControlsHtml = isMarkdown ? renderDocPreviewSpeechControlsHtml(mdDocKey, host.hostId, true) : '';
       body.innerHTML = `
           <div class="breadcrumbs-bar file-preview-header-bar">
-            <button class="back-btn" style="padding:0;font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">‹ 返回目录</button>
+            <button class="${drawerBackCls}" style="font-size:13px;flex-shrink:0;" onclick="backFromDrawerPreview()">${esc(drawerBackLabel)}</button>
             <span class="file-preview-header-name" title="${esc(preview.name)}">${esc(preview.name)}</span>
             <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
               ${isHtml && !rawHtmlMode ? `<button class="icon-pill-btn" data-html-fit-btn="1" title="切换适配屏幕或 1:1 拖动" onclick="toggleHtmlFitMode()">${htmlFitMode === 'actual' ? '📐 适配' : '🔍 1:1'}</button>` : ''}
               ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', true)">⛶ 全屏</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
+              ${mdSpeakControlsHtml}
               ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? '📖 渲染' : '</> 源码'}</button>` : ''}
               ${headerExportBtnHtml}
               <button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="quoteFileIntoChat('${escJsStr(preview.relPath || preview.name)}')">📎 引用</button>
@@ -1145,7 +1374,7 @@ export function createFilePreviewController(deps = {}) {
         const htmlFrame = body.querySelector?.('iframe[data-dsh-html-frame="1"]');
         if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
       } else if (isMarkdown && !rawMdMode) {
-        void hydrateInlineChatImages(found.session, body);
+        void hydrateInlineChatImages(found.session, body, { docBaseRelPath: preview.relPath || '' });
         void hydrateMermaidDiagramsIn(body);
       } else if (kind === 'video') {
         delete preview._resumeAtSec;
@@ -1158,6 +1387,11 @@ export function createFilePreviewController(deps = {}) {
         void mountPreviewPdfViewer(body);
       } else if (kind === 'docx' || kind === 'pptx') {
         void mountPreviewOfficeViewer(body);
+      }
+      if (pendingDrawerScrollRestore && pendingDrawerScrollRestore.relPath === preview.relPath) {
+        const targetTop = pendingDrawerScrollRestore.scrollTop;
+        pendingDrawerScrollRestore = null;
+        if (typeof body.scrollTop === 'number') body.scrollTop = targetTop;
       }
       return;
     }
@@ -1242,6 +1476,23 @@ export function createFilePreviewController(deps = {}) {
     teardownMediaElementsIn(body);
     const found = findSessionGlobal(getActiveSessionId());
     if (found?.host) {
+      const stack = getPreviewStack(found.host.hostId, true);
+      if (stack.length > 0) {
+        const parentEntry = stack.pop();
+        if (parentEntry?.preview) {
+          parentEntry.preview._showInDrawer = true;
+          pinnedDrawerPreviewByHost[found.host.hostId] = parentEntry.preview;
+          found.host.lastFilePreview = parentEntry.preview;
+          pendingDrawerScrollRestore = {
+            relPath: parentEntry.preview.relPath || '',
+            scrollTop: Number(parentEntry.scrollTop || 0),
+          };
+          if (body?.dataset) body.dataset.dshPreviewKey = '';
+          renderInChatFileDrawerBody();
+          return;
+        }
+      }
+      stopDocPreviewSpeechIfActive();
       delete pinnedDrawerPreviewByHost[found.host.hostId];
       if (found.host.lastFilePreview) {
         found.host.lastFilePreview._showInDrawer = false;
@@ -1252,6 +1503,9 @@ export function createFilePreviewController(deps = {}) {
 
   function teardownDrawerMedia() {
     filePreviewLoadSeq += 1;
+    stopDocPreviewSpeechIfActive();
+    clearPreviewStack('', true);
+    pendingDrawerScrollRestore = null;
     if (filePreviewLoading?.drawer) {
       filePreviewLoading = null;
     }
@@ -1288,8 +1542,10 @@ export function createFilePreviewController(deps = {}) {
     fileSubDir = subDir;
     const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
     if (inDrawer) {
+      clearPreviewStack(hostId, true);
       delete pinnedDrawerPreviewByHost[hostId];
     } else {
+      clearPreviewStack(hostId, false);
       delete pinnedMainPreviewByHost[hostId];
     }
     if (host?.lastFilePreview) {
@@ -1815,9 +2071,37 @@ export function createFilePreviewController(deps = {}) {
   }
 
   function cancelFilePreviewLoading() {
+    const prevLoading = filePreviewLoading;
     filePreviewLoadSeq += 1;
     filePreviewLoading = null;
+    if (prevLoading?.hostId) {
+      const inDrawer = Boolean(prevLoading.drawer);
+      const stack = getPreviewStack(prevLoading.hostId, inDrawer);
+      if (stack.length > 0) {
+        const parentEntry = stack.pop();
+        if (parentEntry?.preview) {
+          const host = (getHubState()?.hosts || []).find(h => h.hostId === prevLoading.hostId);
+          if (inDrawer) {
+            parentEntry.preview._showInDrawer = true;
+            pinnedDrawerPreviewByHost[prevLoading.hostId] = parentEntry.preview;
+            pendingDrawerScrollRestore = {
+              relPath: parentEntry.preview.relPath || '',
+              scrollTop: Number(parentEntry.scrollTop || 0),
+            };
+          } else {
+            parentEntry.preview._showInMain = true;
+            pinnedMainPreviewByHost[prevLoading.hostId] = parentEntry.preview;
+            pendingMainScrollRestore = {
+              relPath: parentEntry.preview.relPath || '',
+              scrollTop: Number(parentEntry.scrollTop || 0),
+            };
+          }
+          if (host) host.lastFilePreview = parentEntry.preview;
+        }
+      }
+    }
     renderAll();
+    renderFilePanes();
   }
 
   function renderFilesTab(container = documentRef?.getElementById?.('mainViewport')) {
@@ -1858,9 +2142,12 @@ export function createFilePreviewController(deps = {}) {
       teardownMediaElementsIn(container);
       container.dataset.dshPreviewKey = '';
       const loadingName = String(filePreviewLoading.relPath || '').split('/').filter(Boolean).pop() || '文件';
+      const loadingParent = peekPreviewParent(host.hostId, false);
+      const loadingBackLabel = loadingParent ? formatBackToParentLabel(loadingParent) : '‹ 返回文件列表';
+      const loadingBackCls = loadingParent ? 'back-btn back-to-doc-pill' : 'back-btn';
       container.innerHTML = `
           <div class="breadcrumbs-bar" style="justify-content:space-between;">
-            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;" onclick="cancelFilePreviewLoading()">‹ 返回文件列表</button>
+            <button class="${loadingBackCls}" style="font-size:13.5px;display:inline-flex !important;" onclick="cancelFilePreviewLoading()">${esc(loadingBackLabel)}</button>
             <span style="font-weight:700;color:var(--text);">${esc(loadingName)}</span>
             <span style="width:72px;"></span>
           </div>
@@ -1887,7 +2174,11 @@ export function createFilePreviewController(deps = {}) {
         ? `r${preview._reloadNonce || 0}`
         : `${preview.at || 0}:r${preview._reloadNonce || 0}`;
       const activeVideoQ = kind === 'video' ? resolveEffectiveVideoQuality(preview) : '';
-      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${(preview.content || '').length}:${preview._loadError || ''}`;
+      const effectiveTheme = getEffectiveTheme();
+      const isAgyHtml = isHtml && isAntigravityGenerativeUiHtml(preview.content || '');
+      const mainParentEntry = peekPreviewParent(host.hostId, false);
+      const mainParentSig = mainParentEntry ? (mainParentEntry.title || mainParentEntry.preview?.relPath || '1') : '';
+      const previewKey = `${stableStamp}:${preview.relPath || ''}:${kind}:${preview._origImage ? 1 : 0}:${preview._transcodeVideo ? 1 : 0}:${preview._rawVideo ? 1 : 0}:${activeVideoQ}:${isMarkdown ? (rawMdMode ? 'raw' : 'md') : ''}:${isHtml ? (rawHtmlMode ? 'raw-html' : 'html') : ''}:${isAgyHtml ? effectiveTheme : ''}:${mainParentSig}:${(preview.content || '').length}:${preview._loadError || ''}`;
       if (container.dataset.dshPreviewKey === previewKey && container.querySelector('.file-preview-body')) return;
       container.dataset.dshPreviewKey = previewKey;
       const needNumberedSource = kind === 'text' && !(isHtml && !rawHtmlMode) && !(isMarkdown && !rawMdMode);
@@ -1901,6 +2192,7 @@ export function createFilePreviewController(deps = {}) {
       const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
       const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
       const htmlFitMode = (windowRef && windowRef.__dshHtmlFitMode === 'actual') ? 'actual' : 'fit';
+      const htmlBg = isAgyHtml ? (effectiveTheme === 'dark' ? '#0f172a' : '#ffffff') : '#0f172a';
       const builtHtmlDoc = isHtml && !rawHtmlMode
         ? buildSandboxedHtmlSrcdoc(preview.content || '', {
           hostId: host.hostId,
@@ -1911,6 +2203,7 @@ export function createFilePreviewController(deps = {}) {
           origin: locationRef ? locationRef.origin : '',
           fitMode: htmlFitMode,
           lang: getLangPref(),
+          theme: effectiveTheme,
         })
         : '';
       const previewBodyHtml = kind === 'error'
@@ -1940,8 +2233,8 @@ export function createFilePreviewController(deps = {}) {
                    ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
                  </div>`
             : (isHtml && !rawHtmlMode)
-              ? `<div class="file-preview-body html-sandbox-preview" style="padding:0;background:#0f172a;min-height:calc(100% - 44px);">
-                   <iframe data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:calc(100dvh - 140px);min-height:460px;border:none;background:#0f172a;display:block;"></iframe>
+              ? `<div class="file-preview-body html-sandbox-preview${isAgyHtml ? ' is-agy-ui' : ''}" style="padding:0;background:${htmlBg};min-height:calc(100% - 44px);">
+                   <iframe data-dsh-html-frame="1" title="${esc(preview.name || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:calc(100dvh - 140px);min-height:460px;border:none;background:${htmlBg};display:block;"></iframe>
                  </div>`
               : (isMarkdown && !rawMdMode)
                 ? `<div class="file-preview-body walkthrough-md-preview md-body" style="padding:16px 14px;background:var(--surface, #ffffff);color:var(--text, #0f172a);min-height:calc(100% - 44px);overflow-x:auto;">
@@ -1951,13 +2244,18 @@ export function createFilePreviewController(deps = {}) {
                      ${numberedHtml}
                    </div>`;
       teardownMediaElementsIn(container);
+      const mainBackLabel = mainParentEntry ? formatBackToParentLabel(mainParentEntry) : '‹ 返回文件列表';
+      const mainBackCls = mainParentEntry ? 'back-btn back-to-doc-pill' : 'back-btn';
+      const mainMdDocKey = isMarkdown ? `doc:${host.hostId}:${preview.relPath || preview.name || ''}` : '';
+      const mainMdSpeakControlsHtml = isMarkdown ? renderDocPreviewSpeechControlsHtml(mainMdDocKey, host.hostId, false) : '';
       container.innerHTML = `
           <div class="breadcrumbs-bar file-preview-header-bar">
-            <button class="back-btn" style="padding:0;font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr(host.hostId)}')">‹ 返回文件列表</button>
+            <button class="${mainBackCls}" style="font-size:13.5px;display:inline-flex !important;flex-shrink:0;" onclick="closeMainFilePreview('${escJsStr(host.hostId)}')">${esc(mainBackLabel)}</button>
             <span class="file-preview-header-name" title="${esc(preview.name)}">${esc(preview.name)}</span>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
               ${isHtml && !rawHtmlMode ? `<button class="icon-pill-btn" data-html-fit-btn="1" title="切换适配屏幕或 1:1 拖动" onclick="toggleHtmlFitMode()">${htmlFitMode === 'actual' ? '📐 适配' : '🔍 1:1'}</button>` : ''}
               ${isHtml ? `<button class="icon-pill-btn" style="color:var(--primary);border-color:#bfdbfe;background:var(--primary-soft);" onclick="openFullscreenHtmlFromPreview('${escJsStr(host.hostId)}', false)">⛶ 全屏体验</button><button class="icon-pill-btn" onclick="toggleHtmlPreviewMode()">${rawHtmlMode ? '🌐 预览' : '</> 源码'}</button>` : ''}
+              ${mainMdSpeakControlsHtml}
               ${isMarkdown ? `<button class="icon-pill-btn" onclick="toggleMdPreviewMode()">${rawMdMode ? '📖 渲染' : '</> 源码'}</button>` : ''}
               ${headerExportBtnHtml}
               ${kind !== 'text' ? '' : `<button class="icon-pill-btn" onclick="copyMainFilePreviewContent('${escJsStr(host.hostId)}')">📋 复制</button>`}
@@ -1971,7 +2269,7 @@ export function createFilePreviewController(deps = {}) {
         if (htmlFrame) htmlFrame.srcdoc = builtHtmlDoc;
       } else if (isMarkdown && !rawMdMode) {
         if (firstSession) {
-          void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container);
+          void hydrateInlineChatImages({ ...firstSession, hostId: host.hostId }, container, { docBaseRelPath: preview.relPath || '' });
         }
         void hydrateMermaidDiagramsIn(container);
       } else if (kind === 'video') {
@@ -1985,6 +2283,11 @@ export function createFilePreviewController(deps = {}) {
         void mountPreviewPdfViewer(container);
       } else if (kind === 'docx' || kind === 'pptx') {
         void mountPreviewOfficeViewer(container);
+      }
+      if (pendingMainScrollRestore && pendingMainScrollRestore.relPath === preview.relPath) {
+        const targetTop = pendingMainScrollRestore.scrollTop;
+        pendingMainScrollRestore = null;
+        if (typeof container.scrollTop === 'number') container.scrollTop = targetTop;
       }
       return;
     }
@@ -2044,12 +2347,34 @@ export function createFilePreviewController(deps = {}) {
   }
 
   function closeMainFilePreview(hostId) {
-    teardownMediaElementsIn(documentRef?.getElementById?.('mainViewport'));
-    teardownMediaElementsIn(documentRef?.getElementById?.('desktopStageCodePane'));
-    delete pinnedMainPreviewByHost[hostId];
+    const mainVp = documentRef?.getElementById?.('mainViewport');
+    const codePane = documentRef?.getElementById?.('desktopStageCodePane');
+    teardownMediaElementsIn(mainVp);
+    teardownMediaElementsIn(codePane);
+    const stack = getPreviewStack(hostId, false);
     const host = (getHubState()?.hosts || []).find(h => h.hostId === hostId);
+    if (stack.length > 0) {
+      const parentEntry = stack.pop();
+      if (parentEntry?.preview) {
+        parentEntry.preview._showInMain = true;
+        pinnedMainPreviewByHost[hostId] = parentEntry.preview;
+        if (host) host.lastFilePreview = parentEntry.preview;
+        pendingMainScrollRestore = {
+          relPath: parentEntry.preview.relPath || '',
+          scrollTop: Number(parentEntry.scrollTop || 0),
+        };
+        if (mainVp?.dataset) mainVp.dataset.dshPreviewKey = '';
+        if (codePane?.dataset) codePane.dataset.dshPreviewKey = '';
+        renderAll();
+        renderFilePanes();
+        return;
+      }
+    }
+    stopDocPreviewSpeechIfActive();
+    delete pinnedMainPreviewByHost[hostId];
     if (host?.lastFilePreview) host.lastFilePreview._showInMain = false;
     renderAll();
+    renderFilePanes();
   }
 
   function askAiAboutFile(hostId, cwd, fileName) {
@@ -2172,7 +2497,9 @@ export function createFilePreviewController(deps = {}) {
     clearDrawerChangedFiles: () => { drawerChangedFilesSessionId = null; },
     teardownDrawerMedia,
     getPinnedPreviewTarget,
+    getPreviewImageGallery,
     pinDrawerOptimisticPreview,
+    toggleSpeakFilePreview,
     toggleSessionArtifactsCard,
     toggleFilesChangedCard,
     reviewFilesChangedCard,

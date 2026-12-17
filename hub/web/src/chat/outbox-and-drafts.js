@@ -8,6 +8,65 @@ import {
 
 export const INFLIGHT_OUTBOX_KEY = 'dsh_inflight_outbox_v1';
 export const MAX_COMPOSER_ATTACHMENTS = 4;
+export const MAX_SINGLE_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENTS_BYTES = 28 * 1024 * 1024;
+const SESSION_STORAGE_MAX_ATTACHMENT_B64_CHARS = 2_000_000;
+
+const BLOCKED_UPLOAD_EXT_RE = /\.(exe|msi|dmg|pkg|app|bat|cmd|com|scr|vbs|vbe|ps1|sh|zsh|bash|csh|dll|so|dylib|jar|apk|ipa)$/i;
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|svg|bmp|avif)$/i;
+
+export function isImageAttachmentFile(fileOrItem) {
+  if (!fileOrItem) return false;
+  if (fileOrItem.kind === 'image') return true;
+  if (fileOrItem.kind === 'file') return false;
+  const mime = String(fileOrItem.mimeType || fileOrItem.type || fileOrItem.mime || '').toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  const name = String(fileOrItem.name || '');
+  return IMAGE_FILE_EXT_RE.test(name);
+}
+
+export function getAttachmentFileIcon(name = '', mimeType = '') {
+  const n = String(name || '').toLowerCase();
+  const m = String(mimeType || '').toLowerCase();
+  if (n.endsWith('.pdf') || m.includes('pdf')) return '📕';
+  if (/\.docx?$/.test(n) || m.includes('wordprocessingml') || m.includes('msword') || n.endsWith('.pages')) return '📘';
+  if (/\.pptx?$/.test(n) || m.includes('presentationml') || m.includes('powerpoint') || n.endsWith('.key')) return '📊';
+  if (/\.(xlsx?|csv|tsv|numbers)$/.test(n) || m.includes('spreadsheetml') || m.includes('excel')) return '📗';
+  if (/\.(md|markdown|mdx|txt|rtf|log)$/.test(n) || m.startsWith('text/')) return '📝';
+  if (/\.(zip|gz|tar|7z|rar)$/.test(n) || m.includes('zip')) return '📦';
+  if (/\.(mp3|m4a|wav|aac|ogg|flac)$/.test(n) || m.startsWith('audio/')) return '🎵';
+  if (/\.(mp4|mov|webm|mkv)$/.test(n) || m.startsWith('video/')) return '🎬';
+  if (/\.(json|jsonl|ya?ml|xml|html?|css|js|ts|tsx|jsx|py|sql)$/.test(n)) return '💻';
+  return '📄';
+}
+
+function readRawFileAsBase64(file) {
+  if (typeof FileReader !== 'undefined' && file instanceof Blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const commaIdx = res.indexOf(',');
+        resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+  if (file && typeof file.arrayBuffer === 'function') {
+    return file.arrayBuffer().then(ab => {
+      const bytes = new Uint8Array(ab);
+      if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+      let bin = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(bin);
+    });
+  }
+  return Promise.reject(new Error('当前环境不支持读取该文件'));
+}
 
 export function createOutboxAndDraftsController(deps = {}) {
   const {
@@ -55,7 +114,15 @@ export function createOutboxAndDraftsController(deps = {}) {
     try {
       const raw = sessionStorageRef?.getItem(INFLIGHT_OUTBOX_KEY);
       const map = raw ? JSON.parse(raw) || {} : {};
-      map[entry.cmdId] = entry;
+      let totalB64 = 0;
+      if (Array.isArray(entry.attachments)) {
+        for (const a of entry.attachments) totalB64 += String(a?.dataBase64 || '').length;
+      }
+      // Guard iOS 5MB sessionStorage quota: keep text recovery safe even when uploading large PDF/PPT files
+      const safeEntry = totalB64 > SESSION_STORAGE_MAX_ATTACHMENT_B64_CHARS
+        ? { ...entry, attachments: [] }
+        : entry;
+      map[entry.cmdId] = safeEntry;
       sessionStorageRef?.setItem(INFLIGHT_OUTBOX_KEY, JSON.stringify(map));
     } catch { }
   }
@@ -80,10 +147,13 @@ export function createOutboxAndDraftsController(deps = {}) {
         : payload;
     const hasAttachments =
       Array.isArray(cmdPayload?.attachments) && cmdPayload.attachments.length > 0;
-    const timeoutMs = hasAttachments ? 45000 : 12000;
+    const reqBodyStr = JSON.stringify(cmdPayload);
+    const timeoutMs = hasAttachments
+      ? (reqBodyStr.length > 2_500_000 ? 90000 : 45000)
+      : 12000;
     const reqInit = {
       method: 'POST',
-      body: JSON.stringify(cmdPayload),
+      body: reqBodyStr,
     };
     const url = `/api/hosts/${encodeURIComponent(hostId)}/command`;
     inFlightCommandCount += 1;
@@ -382,12 +452,22 @@ export function createOutboxAndDraftsController(deps = {}) {
     const list = chatAttachmentsBySession.get(sid) || [];
     try {
       if (list.length > 0) {
-        const serializable = list.map(item => ({
-          name: item.name || 'screenshot.jpg',
-          mimeType: item.mimeType || 'image/jpeg',
-          dataBase64: item.dataBase64 || '',
-          sizeBytes: Number(item.sizeBytes || 0),
-        }));
+        let totalB64 = 0;
+        const serializable = list.map(item => {
+          const b64 = String(item.dataBase64 || '');
+          totalB64 += b64.length;
+          return {
+            kind: isImageAttachmentFile(item) ? 'image' : 'file',
+            name: item.name || 'attachment',
+            mimeType: item.mimeType || 'application/octet-stream',
+            dataBase64: b64,
+            sizeBytes: Number(item.sizeBytes || 0),
+          };
+        });
+        if (totalB64 > SESSION_STORAGE_MAX_ATTACHMENT_B64_CHARS) {
+          sessionStorageRef?.removeItem(composerAttachmentDraftKey(sid));
+          return;
+        }
         sessionStorageRef?.setItem(composerAttachmentDraftKey(sid), JSON.stringify(serializable));
       } else {
         sessionStorageRef?.removeItem(composerAttachmentDraftKey(sid));
@@ -409,13 +489,17 @@ export function createOutboxAndDraftsController(deps = {}) {
               .filter(item => item && item.dataBase64)
               .map(item => {
                 const b64 = String(item.dataBase64 || '');
-                const mime = String(item.mimeType || 'image/jpeg');
+                const mime = String(item.mimeType || 'application/octet-stream');
+                const isImg = isImageAttachmentFile(item);
                 return {
-                  name: item.name || 'screenshot.jpg',
+                  kind: isImg ? 'image' : 'file',
+                  name: item.name || (isImg ? 'screenshot.jpg' : 'file'),
                   mimeType: mime,
                   dataBase64: b64,
                   sizeBytes: Number(item.sizeBytes || 0),
-                  previewUrl: b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`,
+                  previewUrl: isImg
+                    ? (b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`)
+                    : '',
                 };
               });
           }
@@ -472,18 +556,40 @@ export function createOutboxAndDraftsController(deps = {}) {
       return;
     }
     strip.style.display = 'flex';
-    strip.innerHTML = list.map((item, idx) => `
+    const targetKey = target === 'newTask' ? 'newTask' : 'chat';
+    strip.innerHTML = list.map((item, idx) => {
+      const isImg = isImageAttachmentFile(item) && Boolean(item.previewUrl);
+      if (isImg) {
+        return `
         <div class="attachment-thumb-item">
           <img class="attachment-thumb-img" src="${esc(item.previewUrl)}" alt="${esc(item.name)}" />
           <span class="attachment-thumb-meta">${esc(formatBytes(item.sizeBytes || 0))}</span>
           <button
             type="button"
             class="attachment-thumb-remove"
-            title="移除截图"
-            onclick="removeComposerAttachment('${target === 'newTask' ? 'newTask' : 'chat'}', ${idx})"
+            title="移除附件"
+            onclick="removeComposerAttachment('${targetKey}', ${idx})"
           >✕</button>
         </div>
-      `).join('');
+      `;
+      }
+      const icon = getAttachmentFileIcon(item.name, item.mimeType);
+      return `
+        <div class="attachment-file-card" title="${esc(item.name || 'file')}">
+          <span class="attachment-file-icon">${icon}</span>
+          <div class="attachment-file-info">
+            <span class="attachment-file-name">${esc(item.name || 'file')}</span>
+            <span class="attachment-file-size">${esc(formatBytes(item.sizeBytes || 0))}</span>
+          </div>
+          <button
+            type="button"
+            class="attachment-thumb-remove"
+            title="移除附件"
+            onclick="removeComposerAttachment('${targetKey}', ${idx})"
+          >✕</button>
+        </div>
+      `;
+    }).join('');
   }
 
   function removeComposerAttachment(target = 'chat', index = 0) {
@@ -497,37 +603,97 @@ export function createOutboxAndDraftsController(deps = {}) {
 
   async function addFilesToComposer(files, target = 'chat') {
     const list = getAttachmentList(target);
-    const candidates = Array.from(files || []).filter(f =>
-      f && ((f.type && f.type.startsWith('image/')) || /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name || ''))
-    );
+    const candidates = Array.from(files || []).filter(Boolean);
     if (!candidates.length) {
-      showToast('⚠️ 请选择 PNG / JPG / WebP 截图或照片');
+      showToast('⚠️ 未选择任何文件');
       return;
     }
     const remaining = MAX_COMPOSER_ATTACHMENTS - list.length;
     if (remaining <= 0) {
-      showToast(`⚠️ 单次最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张截图`);
+      showToast(`⚠️ 单次最多附带 ${MAX_COMPOSER_ATTACHMENTS} 个附件`);
       return;
     }
     const selected = candidates.slice(0, remaining);
-    let addedCount = 0;
-    let totalSize = 0;
+    let existingTotalBytes = list.reduce((sum, it) => sum + Number(it?.sizeBytes || 0), 0);
+    let addedImgCount = 0;
+    let addedFileCount = 0;
+    let addedTotalSize = 0;
     for (const file of selected) {
-      try {
-        const compressed = await compressImage(file);
-        if (compressed && compressed.dataBase64) {
-          list.push(compressed);
-          addedCount += 1;
-          totalSize += compressed.sizeBytes || 0;
+      const fileName = String(file.name || 'attachment');
+      if (BLOCKED_UPLOAD_EXT_RE.test(fileName)) {
+        showToast(`⚠️ 出于安全策略，不支持上传可执行或脚本文件：${fileName}`);
+        continue;
+      }
+      const isImg = isImageAttachmentFile(file);
+      if (isImg) {
+        try {
+          const compressed = await compressImage(file);
+          if (compressed && compressed.dataBase64) {
+            const sz = Number(compressed.sizeBytes || 0);
+            if (existingTotalBytes + sz > MAX_TOTAL_ATTACHMENTS_BYTES) {
+              showToast('⚠️ 单次附件总大小超过 28MB 上限');
+              continue;
+            }
+            list.push({ ...compressed, kind: 'image' });
+            existingTotalBytes += sz;
+            addedImgCount += 1;
+            addedTotalSize += sz;
+          }
+        } catch (err) {
+          showToast('❌ 处理图片失败：' + (err?.message || err));
         }
-      } catch (err) {
-        showToast('❌ 处理图片失败：' + (err?.message || err));
+      } else {
+        const rawSize = Number(file.size || 0);
+        if (rawSize === 0) {
+          showToast(`⚠️ 文件为空，无法上传：${fileName}`);
+          continue;
+        }
+        if (rawSize > MAX_SINGLE_FILE_BYTES) {
+          showToast(`⚠️ 文件过大（${formatBytes(rawSize)}），单个附件上限 20MB：${fileName}`);
+          continue;
+        }
+        if (existingTotalBytes + rawSize > MAX_TOTAL_ATTACHMENTS_BYTES) {
+          showToast('⚠️ 单次附件总大小超过 28MB 上限');
+          continue;
+        }
+        try {
+          const dataBase64 = await readRawFileAsBase64(file);
+          if (!dataBase64) {
+            showToast(`⚠️ 文件读取为空：${fileName}`);
+            continue;
+          }
+          const effectiveSize = rawSize || Math.floor((dataBase64.length * 3) / 4);
+          if (effectiveSize > MAX_SINGLE_FILE_BYTES) {
+            showToast(`⚠️ 文件过大（${formatBytes(effectiveSize)}），单个附件上限 20MB：${fileName}`);
+            continue;
+          }
+          list.push({
+            kind: 'file',
+            name: fileName,
+            mimeType: file.type || 'application/octet-stream',
+            dataBase64,
+            sizeBytes: effectiveSize,
+            previewUrl: '',
+          });
+          existingTotalBytes += effectiveSize;
+          addedFileCount += 1;
+          addedTotalSize += effectiveSize;
+        } catch (err) {
+          showToast('❌ 读取文件失败：' + (err?.message || err));
+        }
       }
     }
     if (target === 'chat') persistChatAttachmentsDraft();
     renderAttachmentStrip(target);
-    if (addedCount > 0) {
-      showToast(`🖼️ 已添加 ${addedCount} 张截图（已自动优化至 ${formatBytes(totalSize)}）`);
+    const totalAdded = addedImgCount + addedFileCount;
+    if (totalAdded > 0) {
+      if (addedFileCount === 0) {
+        showToast(`🖼️ 已添加 ${addedImgCount} 张图片（已自动优化至 ${formatBytes(addedTotalSize)}）`);
+      } else if (addedImgCount === 0) {
+        showToast(`📎 已添加 ${addedFileCount} 个文件（${formatBytes(addedTotalSize)}）`);
+      } else {
+        showToast(`📎 已添加 ${totalAdded} 个附件（${formatBytes(addedTotalSize)}）`);
+      }
     }
   }
 
@@ -545,16 +711,16 @@ export function createOutboxAndDraftsController(deps = {}) {
   async function onComposerPaste(event, target = 'chat') {
     const items = event?.clipboardData?.items;
     if (!items) return;
-    const imageFiles = [];
+    const pastedFiles = [];
     for (const item of Array.from(items)) {
-      if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+      if (item.kind === 'file') {
         const file = item.getAsFile();
-        if (file) imageFiles.push(file);
+        if (file) pastedFiles.push(file);
       }
     }
-    if (imageFiles.length > 0) {
+    if (pastedFiles.length > 0) {
       event.preventDefault();
-      await addFilesToComposer(imageFiles, target);
+      await addFilesToComposer(pastedFiles, target);
     }
   }
 
@@ -632,14 +798,18 @@ export function createOutboxAndDraftsController(deps = {}) {
         if (curList.length === 0) {
           for (const a of entry.attachments) {
             if (!a?.dataBase64) continue;
-            const mime = String(a.mimeType || 'image/jpeg');
+            const mime = String(a.mimeType || 'application/octet-stream');
             const b64 = String(a.dataBase64);
+            const isImg = isImageAttachmentFile(a);
             curList.push({
-              name: a.name || 'screenshot.jpg',
+              kind: isImg ? 'image' : 'file',
+              name: a.name || (isImg ? 'screenshot.jpg' : 'file'),
               mimeType: mime,
               dataBase64: b64,
               sizeBytes: Number(a.sizeBytes || 0),
-              previewUrl: b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`,
+              previewUrl: isImg
+                ? (b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`)
+                : '',
             });
           }
           persistChatAttachmentsDraft(entry.sessionId);

@@ -677,62 +677,87 @@ export function createGoalCopilotUi(deps) {
     `
   }
 
-  function renderForActiveSession() {
+  let lastCopilotButtonsSig = ''
+  let lastCopilotCardsSig = ''
+
+  function renderForActiveSession(sessionArg = null) {
     const toggleBtn = document.getElementById('chatCopilotBtn')
     const extraBtnsEl = document.getElementById('chatCopilotExtraBtns')
     const cardEl = document.getElementById('copilotReviewCard')
     if (!toggleBtn && !cardEl) return
 
-    const session = deps.getActiveSession?.()
+    const session = sessionArg || deps.getActiveSession?.()
     const matching = getMatchingPluginsForSession(session)
     if (!session || matching.length === 0) {
-      if (toggleBtn) toggleBtn.style.display = 'none'
-      if (extraBtnsEl) {
-        extraBtnsEl.style.display = 'none'
-        extraBtnsEl.innerHTML = ''
+      if (lastCopilotButtonsSig !== 'hidden') {
+        lastCopilotButtonsSig = 'hidden'
+        if (toggleBtn && toggleBtn.style.display !== 'none') toggleBtn.style.display = 'none'
+        if (extraBtnsEl && (extraBtnsEl.style.display !== 'none' || extraBtnsEl.childElementCount > 0)) {
+          extraBtnsEl.style.display = 'none'
+          extraBtnsEl.innerHTML = ''
+        }
       }
-      if (cardEl) {
-        cardEl.style.display = 'none'
-        cardEl.innerHTML = ''
+      if (lastCopilotCardsSig !== 'hidden') {
+        lastCopilotCardsSig = 'hidden'
+        if (cardEl && (cardEl.style.display !== 'none' || cardEl.childElementCount > 0)) {
+          cardEl.style.display = 'none'
+          cardEl.innerHTML = ''
+        }
       }
       return
     }
 
     const first = matching[0]
-    if (toggleBtn) {
-      const firstKey = makePluginKey(first.id, session.hostId, session.id)
-      toggleBtn.style.display = 'inline-flex'
-      toggleBtn.dataset.pluginId = first.id
-      toggleBtn.textContent = getPluginLabel(first)
-      toggleBtn.classList.toggle('is-active', Boolean(panelByKey[firstKey] || streamingByKey[firstKey]?.active))
-    }
-
-    if (extraBtnsEl) {
-      const extras = matching.slice(1)
-      if (extras.length === 0) {
-        extraBtnsEl.style.display = 'none'
-        extraBtnsEl.innerHTML = ''
-      } else {
-        extraBtnsEl.style.display = 'inline-flex'
-        extraBtnsEl.innerHTML = extras
-          .map(p => {
-            const k = makePluginKey(p.id, session.hostId, session.id)
-            const active = Boolean(panelByKey[k] || streamingByKey[k]?.active)
-            return `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${active ? ' is-active' : ''}" title="${esc(p.name || p.id)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(p.id)}')">${esc(getPluginLabel(p))}</button>`
-          })
-          .join('')
+    const firstKey = makePluginKey(first.id, session.hostId, session.id)
+    const firstActive = Boolean(panelByKey[firstKey] || streamingByKey[firstKey]?.active)
+    const firstLabel = getPluginLabel(first)
+    const extras = matching.slice(1)
+    const extraMeta = extras.map(p => {
+      const k = makePluginKey(p.id, session.hostId, session.id)
+      const active = Boolean(panelByKey[k] || streamingByKey[k]?.active)
+      return `${p.id}:${active ? 1 : 0}:${getPluginLabel(p)}:${p.name || ''}`
+    }).join('|')
+    const nextButtonsSig = `${first.id}:${firstActive ? 1 : 0}:${firstLabel}#${extraMeta}`
+    if (nextButtonsSig !== lastCopilotButtonsSig) {
+      lastCopilotButtonsSig = nextButtonsSig
+      if (toggleBtn) {
+        toggleBtn.style.display = 'inline-flex'
+        toggleBtn.dataset.pluginId = first.id
+        toggleBtn.textContent = firstLabel
+        toggleBtn.classList.toggle('is-active', firstActive)
+      }
+      if (extraBtnsEl) {
+        if (extras.length === 0) {
+          extraBtnsEl.style.display = 'none'
+          extraBtnsEl.innerHTML = ''
+        } else {
+          extraBtnsEl.style.display = 'inline-flex'
+          extraBtnsEl.innerHTML = extras
+            .map(p => {
+              const k = makePluginKey(p.id, session.hostId, session.id)
+              const active = Boolean(panelByKey[k] || streamingByKey[k]?.active)
+              return `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${active ? ' is-active' : ''}" title="${esc(p.name || p.id)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(p.id)}')">${esc(getPluginLabel(p))}</button>`
+            })
+            .join('')
+        }
       }
     }
 
     if (!cardEl) return
     const cardsHtml = matching.map(p => renderSingleCardHtml(p, session)).filter(Boolean).join('')
     if (!cardsHtml) {
-      cardEl.style.display = 'none'
-      cardEl.innerHTML = ''
+      if (lastCopilotCardsSig !== 'hidden') {
+        lastCopilotCardsSig = 'hidden'
+        cardEl.style.display = 'none'
+        cardEl.innerHTML = ''
+      }
       return
     }
-    cardEl.style.display = 'block'
-    cardEl.innerHTML = cardsHtml
+    if (cardsHtml !== lastCopilotCardsSig) {
+      lastCopilotCardsSig = cardsHtml
+      cardEl.style.display = 'block'
+      cardEl.innerHTML = cardsHtml
+    }
   }
 
   function renderPluginEditorCardHtml(plugin, brainCreds, isNew) {

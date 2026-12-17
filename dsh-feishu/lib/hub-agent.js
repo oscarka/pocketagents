@@ -2259,6 +2259,7 @@ export class HubAgent {
           identity,
           syncMeta,
           supportsCommandAck: true,
+          supportsFileAttachments: true,
           ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
           ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
           liteHeartbeat: true,
@@ -2278,6 +2279,7 @@ export class HubAgent {
           identity,
           syncMeta,
           supportsCommandAck: true,
+          supportsFileAttachments: true,
           ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
           ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
           dshStats,
@@ -2296,7 +2298,7 @@ export class HubAgent {
       const effectiveTimeoutMs = isLiteHeartbeat
         ? this.heartbeatTimeoutMs
         : (this.heartbeatTimeoutMs >= 10_000 ? Math.max(this.heartbeatTimeoutMs, 22_000) : this.heartbeatTimeoutMs)
-      const hbTimeout = setTimeout(() => {
+      let hbTimeout = setTimeout(() => {
         hbAbort.abort(new Error(`heartbeat timeout after ${effectiveTimeoutMs}ms`))
       }, effectiveTimeoutMs)
       hbTimeout.unref?.()
@@ -2313,6 +2315,16 @@ export class HubAgent {
           this.lastHeartbeatFailed = true
           resultsCommitted = true
           return
+        }
+        // Extend read deadline once headers arrive so large mobile PDF/PPT/Word attachments (up to 20MB)
+        // never abort mid-download on higher-latency links.
+        if (this.heartbeatTimeoutMs >= 10_000) {
+          const bodyTimeoutMs = Math.max(effectiveTimeoutMs, 60_000)
+          clearTimeout(hbTimeout)
+          hbTimeout = setTimeout(() => {
+            hbAbort.abort(new Error(`heartbeat body timeout after ${bodyTimeoutMs}ms`))
+          }, bodyTimeoutMs)
+          hbTimeout.unref?.()
         }
         this.lastHeartbeatRttMs = Math.max(1, Date.now() - hbReqStart)
         this.lastTickCompletedAt = Date.now()
@@ -2414,6 +2426,7 @@ export class HubAgent {
                 arch: process.arch,
                 identity,
                 supportsCommandAck: true,
+                supportsFileAttachments: true,
                 skipCommandPull: true,
                 ackedCommandIds: fastAcks,
                 commandResults: fastResults,
@@ -3344,7 +3357,7 @@ export class HubAgent {
                 ok: false,
                 error:
                   persisted.error ||
-                  `共上传 ${cmd.attachments.length} 张图片，其中 ${persisted.rejectedCount} 张保存失败，指令未执行`,
+                  `共上传 ${cmd.attachments.length} 个附件，其中 ${persisted.rejectedCount} 个保存失败，指令未执行`,
               }
             }
             savedFiles = persisted.savedFiles
@@ -3541,7 +3554,7 @@ export class HubAgent {
                 ok: false,
                 error:
                   persisted.error ||
-                  `共上传 ${cmd.attachments.length} 张图片，其中 ${persisted.rejectedCount} 张保存失败，任务未创建`,
+                  `共上传 ${cmd.attachments.length} 个附件，其中 ${persisted.rejectedCount} 个保存失败，任务未创建`,
               }
             }
             savedFiles = persisted.savedFiles

@@ -495,10 +495,25 @@ export function createNewTaskController(deps = {}) {
       return;
     }
     if (!rawText && pendingAttachments.length === 0) {
-      showToast('请输入任务指令或上传截图');
+      showToast('请输入任务指令或上传文件/图片');
       return;
     }
-    const text = rawText || '请查看我上传的截图并帮我分析处理。';
+    const isImgAtt = a => {
+      if (!a) return false;
+      if (a.kind === 'image') return true;
+      if (a.kind === 'file') return false;
+      const m = String(a.mimeType || a.type || '').toLowerCase();
+      return m.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|svg|bmp|avif)$/i.test(String(a.name || ''));
+    };
+    const allImages = pendingAttachments.length > 0 && pendingAttachments.every(isImgAtt);
+    const allFiles = pendingAttachments.length > 0 && pendingAttachments.every(a => !isImgAtt(a));
+    const text = rawText || (
+      allImages
+        ? '请查看我上传的截图并帮我分析处理。'
+        : allFiles
+          ? '请查看我上传的文件并帮我分析处理。'
+          : '请查看我上传的附件并帮我分析处理。'
+    );
     if (inputEl) inputEl.value = '';
     composerAttachments.newTask = [];
     renderAttachmentStrip('newTask');

@@ -547,6 +547,10 @@ export const sessionSyncMethods = {
 
     const skipCommandPull = Boolean(payload.skipCommandPull)
     const supportsCommandAck = Boolean(payload.supportsCommandAck)
+    if (supportsCommandAck) record.supportsCommandAck = true
+    if (payload.supportsFileAttachments !== undefined) {
+      record.supportsFileAttachments = Boolean(payload.supportsFileAttachments)
+    }
     const afterHeartbeatError = Boolean(payload.afterHeartbeatError)
     const hasCommandActivity = (Array.isArray(payload.commandResults) && payload.commandResults.length > 0)
       || ackedAnyCommand
@@ -569,7 +573,9 @@ export const sessionSyncMethods = {
           if (!cmd) continue
           const neverDelivered = !cmd.deliveredAt
           const bootChanged = Boolean(curBootId && cmd.deliveredBootId && cmd.deliveredBootId !== curBootId)
-          const deliveryStale = Boolean(cmd.deliveredAt && now - cmd.deliveredAt >= 6_000)
+          const hasLargeAttachments = Array.isArray(cmd.attachments) && cmd.attachments.length > 0
+          const deliveryStaleMs = hasLargeAttachments ? 45_000 : 6_000
+          const deliveryStale = Boolean(cmd.deliveredAt && now - cmd.deliveredAt >= deliveryStaleMs)
           if (neverDelivered || afterHeartbeatError || bootChanged || deliveryStale) {
             cmd.deliveredAt = now
             cmd.deliveredBootId = curBootId

@@ -396,6 +396,7 @@ export function fileLoadingSpinnerHtml(text: string): string {
 
 export {
   isHtmlFileName,
+  isAntigravityGenerativeUiHtml,
   escapeSrcdocAttr,
   resolveRelativeAssetPath,
   buildSandboxedHtmlSrcdoc,

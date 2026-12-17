@@ -265,6 +265,22 @@ As PocketAgents adds more AI-assisted workflows, model credentials and feature s
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-16 – 2026-12-17 · v1.0.8</code> — Antigravity Generative UI Embeds, Mobile Document Upload (PDF/Word/PPT up to 20 MB), Markdown Audio &amp; Gallery UX, Zero-Reflow Chat Scroll &amp; Inline Custom Approval Input</strong></summary>
+
+- **Antigravity Generative UI Inline Widgets (`<agent-embed>`) (`v1.0.8`)**:
+  - Directly renders sandboxed interactive HTML embeds inline in chat &amp; Markdown previews with light/dark semantic theme tokens, auto-height postMessage sizing, strict CSP isolation, and a Hub-cached Tailwind proxy (`/sandbox-vendor/tailwindcss.min.js`) for reliable mobile loading.
+- **Mobile Multi-Format Document Upload (`v1.0.8`)**:
+  - Upload PDF, Word (`.docx`/`.doc`), PowerPoint (`.pptx`/`.ppt`), Excel (`.xlsx`/`.xls`/`.csv`), TXT, Markdown, and ZIP files up to **20 MB** straight from your phone; persisted cleanly with real extensions under `.dsh-uploads` on your Mac and guarded against corrupting legacy daemons.
+- **Markdown Preview Suite: TTS Playback, Swipeable Lightbox Gallery &amp; Return Back-Stack (`v1.0.8`)**:
+  - Listen to long Markdown reports with 1x–3x live speed controls, swipe horizontally across every image inside a document lightbox, and jump into nested images, videos, or sub-documents with a dedicated `✕ Return to <file>.md` back-stack restoring your exact scroll position.
+- **Zero-Reflow Long-Chat Scrolling &amp; Incremental Bubble DOM (`v1.0.8`)**:
+  - Eliminated per-frame `getBoundingClientRect()` forced layouts in the chat scroll hot path, rebuilt `#chatMessages` into 3 persistent slots with per-bubble incremental patching (keeping earlier inline images, videos, Mermaid diagrams, and embeds untouched across streaming and approval/file-card updates), upgraded `findSessionGlobal` to O(1), skipped hidden mobile list re-normalization during fullscreen chat, added `IntersectionObserver` lazy mounting for off-screen `<agent-embed>` cards, and locked all 5 invariants with automated regression tests.
+- **Approval &amp; Question Card Custom Input Fixes + Auto-Expanding Deny Reason Box (`v1.0.8`)**:
+  - Fixed single-select decision cards silently sending Option 1 instead of typed custom answers (now auto-deselects presets on input, highlights the custom row, and reads live DOM values for IME safety), hardened Triage Deck custom focus/input activation, and added an auto-expanding inline instruction box when selecting the deny option (`No (tell the agent what to do instead)`) to deny + steer in one tap.
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-12 – 2026-12-15 · v1.0.2–v1.0.7</code> — Mobile Word/PPT Preview, Zero-Battery-Loss Approval Fast-Path, Reading Bookmark Hardening, 3-Layer Permission Presets &amp; Push/Badge Accuracy</strong></summary>
 
 - **Mobile-First Word (`.docx`) &amp; PowerPoint (`.pptx`) Inline Preview (`v1.0.7`)**:

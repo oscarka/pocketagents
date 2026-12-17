@@ -393,3 +393,48 @@ test('html-sandbox preserves CSP/viewport/mt-rewrite and toggleHtmlFitMode updat
   assert.equal(fitBtnB.style.display, 'none')
   assert.match(overlayBody.innerHTML, /已折叠 \d+ KB 内嵌资源/)
 })
+
+test('html-sandbox preserves JS template literals and script/style bodies while still rewriting external script src and HTML relative assets', () => {
+  const sample = `<!doctype html>
+<html>
+<head>
+  <link rel="stylesheet" href="./theme.css">
+  <style>.demo::after { content: 'src="not-a-file.png"'; }</style>
+</head>
+<body>
+  <img src="./banner.png" alt="local">
+  <img src="{{vueAvatar}}" alt="template">
+  <iframe src="about:blank"></iframe>
+  <script src="./app.js"></script>
+  <script>
+    const A = { hero: "data:image/webp;base64,AAA", pill: "data:image/webp;base64,BBB" };
+    function render(item) {
+      return \`<img src="\${A.hero}" /><img src="\${item.img}" /><a href="\${item.url}">go</a>\`;
+    }
+    const concat = '<img src="' + A.pill + '">';
+  </script>
+</body>
+</html>`
+
+  const built = buildSandboxedHtmlSrcdoc(sample, {
+    hostId: 'mac-air',
+    relPath: 'demos/minihealth_plus2_sliced.html',
+    cwd: '/repo',
+    agentId: 'agy-ide:123',
+    mediaTicket: 'mt2.scoped123',
+    origin: 'https://harness.agentrun.vip',
+  })
+
+  // Real relative HTML assets and opening <script src> MUST still be rewritten via mediaTicket
+  assert.match(built, /href="https:\/\/harness\.agentrun\.vip\/api\/hosts\/mac-air\/fs\/stream\?path=demos%2Ftheme\.css&cwd=%2Frepo&agentId=agy-ide%3A123&mt=mt2\.scoped123"/)
+  assert.match(built, /src="https:\/\/harness\.agentrun\.vip\/api\/hosts\/mac-air\/fs\/stream\?path=demos%2Fbanner\.png&cwd=%2Frepo&agentId=agy-ide%3A123&mt=mt2\.scoped123"/)
+  assert.match(built, /<script src="https:\/\/harness\.agentrun\.vip\/api\/hosts\/mac-air\/fs\/stream\?path=demos%2Fapp\.js&cwd=%2Frepo&agentId=agy-ide%3A123&mt=mt2\.scoped123"><\/script>/)
+
+  // Script & style bodies + template placeholders + about:blank MUST stay 100% untouched
+  assert.ok(built.includes('`<img src="${A.hero}" /><img src="${item.img}" /><a href="${item.url}">go</a>`'), 'JS template literal img src inside <script> must stay verbatim')
+  assert.ok(built.includes(`const concat = '<img src="' + A.pill + '">';`), 'JS string concatenation inside <script> must stay verbatim')
+  assert.ok(built.includes(`content: 'src="not-a-file.png"'`), 'CSS body inside <style> must stay verbatim')
+  assert.ok(built.includes('<img src="{{vueAvatar}}" alt="template">'), 'HTML template placeholder must stay untouched')
+  assert.ok(built.includes('<iframe src="about:blank"></iframe>'), 'about:blank must stay untouched')
+  assert.doesNotMatch(built, /%24%7B/, 'must NEVER URL-encode JS template interpolations into /fs/stream paths')
+})

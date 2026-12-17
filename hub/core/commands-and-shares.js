@@ -338,13 +338,32 @@ export const commandsAndSharesMethods = {
 
     if (Array.isArray(commandPayload.attachments) && commandPayload.attachments.length > 0) {
       if (commandPayload.attachments.length > 4) {
-        return { ok: false, statusCode: 413, error: '单次最多上传 4 张图片附件' }
+        return { ok: false, statusCode: 413, error: '单次最多上传 4 个附件' }
       }
+      const isImageAtt = att => {
+        const mime = String(att?.mimeType || att?.mime || '').toLowerCase()
+        const name = String(att?.name || '').toLowerCase()
+        if (mime.startsWith('image/')) return true
+        return /\.(png|jpe?g|webp|gif|heic|heif|svg|bmp|avif)$/i.test(name)
+      }
+      const isLegacyDaemon = Boolean(host.supportsCommandAck === true && host.supportsFileAttachments !== true)
+      let totalB64Len = 0
       for (const att of commandPayload.attachments) {
         const b64 = String(att?.dataBase64 || att?.base64 || '').trim()
-        if (!b64 || b64.length > 11_500_000) {
-          return { ok: false, statusCode: 413, error: '图片附件为空或单张超过 8MB 上限' }
+        if (!b64 || b64.length > 28_000_000) {
+          return { ok: false, statusCode: 413, error: '附件为空或单个超过 20MB 上限' }
         }
+        if (isLegacyDaemon && (!isImageAtt(att) || b64.length > 11_500_000)) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: '该电脑端版本暂仅支持 8MB 内图片，请先升级电脑端 PocketAgents 后再上传文档或大文件',
+          }
+        }
+        totalB64Len += b64.length
+      }
+      if (totalB64Len > 38_000_000) {
+        return { ok: false, statusCode: 413, error: '单次附件总大小超过 28MB 上限' }
       }
     }
 

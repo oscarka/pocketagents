@@ -85,8 +85,30 @@ export function createChatReadingAndNavController(deps = {}) {
   let chatUserTouchActive = false;
   let lastUserScrollActivityAt = 0;
   let chatScrollIdleTimer = null;
+  let nearBottomCompletedKey = '';
+  let cachedReplyBounds = { sessionId: '', scrollHeight: -1, bounds: null };
   const USER_SCROLL_SETTLE_MS = 360;
   const LATEST_REPLY_ANCHOR_OFFSET_PX = 16;
+
+  function invalidateReplyBoundsCache() {
+    cachedReplyBounds = { sessionId: '', scrollHeight: -1, bounds: null };
+    nearBottomCompletedKey = '';
+  }
+
+  function getCachedLatestReplyBounds(box, sessionId = getActiveSessionId(), knownScrollHeight = -1) {
+    const sid = String(sessionId || '');
+    const sh = knownScrollHeight >= 0 ? knownScrollHeight : (Number(box?.scrollHeight) || 0);
+    if (
+      cachedReplyBounds.sessionId === sid &&
+      cachedReplyBounds.scrollHeight === sh &&
+      sh > 0
+    ) {
+      return cachedReplyBounds.bounds;
+    }
+    const bounds = measureLatestReplyBounds(box);
+    cachedReplyBounds = { sessionId: sid, scrollHeight: sh, bounds };
+    return bounds;
+  }
 
   function clearPendingRestoreScroll(sessionId = getActiveSessionId()) {
     const sid = String(sessionId || '').trim();
@@ -482,14 +504,27 @@ export function createChatReadingAndNavController(deps = {}) {
   }
 
   function scheduleChatScrollIdleFlush() {
-    if (chatScrollIdleTimer) clearTimeout(chatScrollIdleTimer);
-    chatScrollIdleTimer = setTimeout(() => {
-      chatScrollIdleTimer = null;
-      flushDeferredChatRenderIfIdle();
-    }, USER_SCROLL_SETTLE_MS + 40);
-    if (typeof chatScrollIdleTimer?.unref === 'function') {
-      chatScrollIdleTimer.unref();
-    }
+    if (chatScrollIdleTimer) return;
+    const armTimer = delayMs => {
+      chatScrollIdleTimer = setTimeout(() => {
+        chatScrollIdleTimer = null;
+        if (chatUserTouchActive) {
+          armTimer(USER_SCROLL_SETTLE_MS + 40);
+          return;
+        }
+        const elapsed = now() - lastUserScrollActivityAt;
+        const remaining = USER_SCROLL_SETTLE_MS + 40 - elapsed;
+        if (remaining > 20) {
+          armTimer(remaining);
+          return;
+        }
+        flushDeferredChatRenderIfIdle();
+      }, Math.max(40, delayMs));
+      if (typeof chatScrollIdleTimer?.unref === 'function') {
+        chatScrollIdleTimer.unref();
+      }
+    };
+    armTimer(USER_SCROLL_SETTLE_MS + 40);
   }
 
   function scheduleChatPaintAndScrollSync(targetSessionId) {
@@ -686,6 +721,7 @@ export function createChatReadingAndNavController(deps = {}) {
       setScrollMode(shouldAnchorLatestTurn ? 'anchor_latest_turn' : 'follow_bottom', found.session.id);
     }
 
+    invalidateReplyBoundsCache();
     invalidateChatKey();
     renderActiveChatStage(found);
     scheduleChatPaintAndScrollSync(found.session.id);
@@ -732,9 +768,15 @@ export function createChatReadingAndNavController(deps = {}) {
       trackOverlay('chat', rawCloseChat);
       maybeShowSwipeHint();
     }
-    const nextSessions = getNormalizedSessions();
-    renderProjectStrip(nextSessions);
-    renderSessionList(nextSessions);
+    if (isDesktopSplitLayout()) {
+      const nextSessions = getNormalizedSessions();
+      renderProjectStrip(nextSessions);
+      renderSessionList(nextSessions);
+    } else {
+      // Mobile fullscreen chat covers the list; let list renderer clear its keys without running O(N) normalization.
+      renderProjectStrip();
+      renderSessionList();
+    }
     try {
       if (windowRef?.__dshVoiceByokStt?.isStreaming?.()) {
         windowRef.__dshVoiceByokStt.prewarm?.();
@@ -748,6 +790,8 @@ export function createChatReadingAndNavController(deps = {}) {
       captureLeavingSessionReadingState(activeSessionId);
       clearPendingRestoreScroll(activeSessionId);
     }
+    invalidateReplyBoundsCache();
+    invalidateChatKey({ resetDom: true });
     setScrollMode('user_free', '');
     stopVoiceInput();
     try { windowRef?.__dshVoiceByokStt?.releaseWarmMic?.(); } catch { }
@@ -783,9 +827,14 @@ export function createChatReadingAndNavController(deps = {}) {
       }
       if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
         persistReadingBookmarks();
-        const nextSessions = getNormalizedSessions();
-        renderProjectStrip(nextSessions);
-        renderSessionList(nextSessions);
+        if (isDesktopSplitLayout() || !documentRef?.body?.classList?.contains?.('mobile-chat-open')) {
+          const nextSessions = getNormalizedSessions();
+          renderProjectStrip(nextSessions);
+          renderSessionList(nextSessions);
+        } else {
+          renderProjectStrip();
+          renderSessionList();
+        }
       }
     }
     const box = documentRef?.getElementById('chatMessages');
@@ -805,7 +854,6 @@ export function createChatReadingAndNavController(deps = {}) {
     const box = documentRef?.getElementById('chatMessages');
     if (!box) return;
     let gestureStartY = 0;
-    let nearBottomCompletedKey = '';
     const distToBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight;
     const cancelProgrammaticScrollTargets = () => {
       const activeSessionId = getActiveSessionId();
@@ -885,42 +933,61 @@ export function createChatReadingAndNavController(deps = {}) {
 
     box.addEventListener('scroll', () => {
       const t = now();
-      const dist = distToBottom();
+      const curScrollTop = box.scrollTop;
+      const curScrollHeight = box.scrollHeight;
+      const curClientHeight = box.clientHeight;
+      const dist = curScrollHeight - curScrollTop - curClientHeight;
       const activeSessionId = getActiveSessionId();
-      const movedUp = box.scrollTop < lastChatScrollTop - 1;
-      const scrollable = box.scrollHeight > box.clientHeight + 60;
+      const movedUp = curScrollTop < lastChatScrollTop - 1;
+      const scrollable = curScrollHeight > curClientHeight + 60;
       const userDriven = chatUserTouchActive || t - lastUserScrollActivityAt < USER_SCROLL_SETTLE_MS;
       if (userDriven) {
         // Chain iOS momentum scrolling so it still counts as the user's own scroll.
         lastUserScrollActivityAt = t;
         scheduleChatScrollIdleFlush();
       }
+      const nextNearBottomKey = `${activeSessionId}:${curScrollHeight}`;
       const markCompletedIfFinished = () => {
         if (!activeSessionId) return;
         if (t < programmaticChatScrollUntil) return;
         if (isHydratingSession(activeSessionId)) return;
         if (scrollMode === 'restore_bookmark' || pendingRestoreScrollBySession.has(activeSessionId)) return;
+        if (nearBottomCompletedKey === nextNearBottomKey) return;
         const curSess = findSessionGlobal(activeSessionId)?.session;
         if (!curSess || curSess.status === 'running' || curSess.status === 'approval') return;
-        const nextNearBottomKey = `${activeSessionId}:${box.scrollHeight}`;
-        if (nearBottomCompletedKey !== nextNearBottomKey) {
-          nearBottomCompletedKey = nextNearBottomKey;
-          markSessionCompletedNow(curSess);
-          if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
-            persistReadingBookmarks();
+        nearBottomCompletedKey = nextNearBottomKey;
+        markSessionCompletedNow(curSess);
+        if (clearAutoReadingBookmark(readingBookmarks, activeSessionId)) {
+          persistReadingBookmarks();
+          if (isDesktopSplitLayout()) {
             const nextSessions = getNormalizedSessions();
             renderProjectStrip(nextSessions);
             renderSessionList(nextSessions);
+          } else {
+            renderProjectStrip();
+            renderSessionList();
           }
         }
       };
 
-      const replyBounds = measureLatestReplyBounds(box);
-      const reachedReplyTail = Boolean(
-        replyBounds &&
-        box.clientHeight > 0 &&
-        (box.scrollTop + box.clientHeight) >= (replyBounds.replyBottom - 80)
-      );
+      // Avoid synchronous querySelectorAll + getBoundingClientRect() on every 60-120Hz scroll frame:
+      // only consult cached content-space replyBounds when scrolling down into the footer zone near the bottom.
+      let reachedReplyTail = false;
+      if (
+        !movedUp &&
+        userDriven &&
+        dist >= 48 &&
+        dist <= 1400 &&
+        curClientHeight > 0 &&
+        t >= programmaticChatScrollUntil &&
+        nearBottomCompletedKey !== nextNearBottomKey
+      ) {
+        const replyBounds = getCachedLatestReplyBounds(box, activeSessionId, curScrollHeight);
+        reachedReplyTail = Boolean(
+          replyBounds &&
+          (curScrollTop + curClientHeight) >= (replyBounds.replyBottom - 80)
+        );
+      }
 
       if (userDriven && movedUp) {
         nearBottomCompletedKey = '';
@@ -940,10 +1007,10 @@ export function createChatReadingAndNavController(deps = {}) {
           setScrollMode('follow_bottom', activeSessionId);
         }
         setScrollBottomVisible(false);
-        if (scrollable || replyBounds) {
+        if (scrollable || (activeSessionId && nearBottomCompletedKey !== nextNearBottomKey && getCachedLatestReplyBounds(box, activeSessionId, curScrollHeight))) {
           markCompletedIfFinished();
         }
-      } else if (reachedReplyTail && userDriven) {
+      } else if (reachedReplyTail) {
         markCompletedIfFinished();
         if (dist >= 96) {
           setScrollBottomVisible(true);
@@ -963,8 +1030,8 @@ export function createChatReadingAndNavController(deps = {}) {
       } else if (dist >= 48) {
         nearBottomCompletedKey = '';
       }
-      lastChatScrollTop = box.scrollTop;
-      lastKnownScrollHeight = box.scrollHeight;
+      lastChatScrollTop = curScrollTop;
+      lastKnownScrollHeight = curScrollHeight;
     }, { passive: true });
 
     if (documentRef) {
@@ -1023,6 +1090,7 @@ export function createChatReadingAndNavController(deps = {}) {
     }, true);
 
     box.addEventListener('dsh:chat-layout-settled', () => {
+      invalidateReplyBoundsCache();
       autoFollowAfterLayoutChange();
       lastKnownScrollHeight = box.scrollHeight;
     });
@@ -1044,6 +1112,7 @@ export function createChatReadingAndNavController(deps = {}) {
     getScrollMode: () => scrollMode,
     reconcileReadingBookmarks,
     clearPendingRestoreScroll,
+    invalidateReplyBoundsCache,
     getApprovalReturnCtx: () => approvalReturnCtx,
     getChatPinnedToBottom: () => scrollMode === 'follow_bottom',
     setChatPinnedToBottom: v => {

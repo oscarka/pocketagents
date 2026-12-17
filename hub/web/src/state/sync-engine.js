@@ -458,14 +458,14 @@ export function createSyncEngine(deps = {}) {
         inFlightFollowupMinSeq = 0;
       } else {
         if (forceFresh) {
-          const fetchJustStarted = activeFetchStartedAt > 0 && now() - activeFetchStartedAt < 800;
+          const fetchJustStarted = activeFetchStartedAt > 0 && now() - activeFetchStartedAt < 2500;
           const satisfiesFull = inFlightPreferFull || !preferFull;
           if (minSeq > 0) {
             inFlightNeedsFollowup = true;
             inFlightFollowupMinSeq = Math.max(inFlightFollowupMinSeq, minSeq);
           } else if (!fetchJustStarted || !satisfiesFull) {
             // Coalesce bursty wake triggers (e.g. native push tap + __dshOnAppForeground + visibilitychange
-            // firing within ~50ms) onto the single in-flight fetch instead of queuing a duplicate 160KB download!
+            // firing across 1-2s cross-ocean RTT) onto the single in-flight fetch instead of duplicating 175KB!
             inFlightNeedsFollowup = true;
             inFlightFollowupMinSeq = 0;
           }

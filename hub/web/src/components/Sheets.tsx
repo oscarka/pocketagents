@@ -106,7 +106,7 @@ export function Sheets() {
             <textarea
               class="new-task-textarea"
               id="newTaskInput"
-              placeholder="输入你想让电脑执行的任务，或点击下方传截图/语音输入..."
+              placeholder="输入你想让电脑执行的任务，或点击下方传文件/图片/语音输入..."
               autocorrect="on"
               autocapitalize="sentences"
               spellcheck={true}
@@ -123,7 +123,6 @@ export function Sheets() {
               <input
                 type="file"
                 id="newTaskImageInput"
-                accept="image/*"
                 multiple
                 style="display:none;"
                 onChange={e => (window as any).onChatImageSelected?.(e, 'newTask')}
@@ -153,7 +152,7 @@ export function Sheets() {
                     (window as any).triggerImagePicker?.('newTask');
                   }}
                 >
-                  🖼️ 截图
+                  📎 文件/图
                 </button>
                 <button
                   type="button"
@@ -674,6 +673,7 @@ export function Sheets() {
             ✕ 关闭
           </button>
           <span id="imageLightboxTitle" class="image-lightbox-title">图片预览</span>
+          <span id="imageLightboxCounter" class="image-lightbox-counter" style="display:none;"></span>
           <div class="image-lightbox-actions">
             <button
               type="button"
@@ -704,7 +704,29 @@ export function Sheets() {
             </button>
           </div>
         </div>
-        <div id="imageLightboxStage" class="image-lightbox-stage"></div>
+        <div class="image-lightbox-stage-wrap">
+          <button
+            type="button"
+            id="imageLightboxPrevBtn"
+            class="image-lightbox-nav-btn prev"
+            style="display:none;"
+            aria-label="上一张"
+            onClick={() => (window as any).stepImageLightbox?.(-1)}
+          >
+            ‹
+          </button>
+          <div id="imageLightboxStage" class="image-lightbox-stage"></div>
+          <button
+            type="button"
+            id="imageLightboxNextBtn"
+            class="image-lightbox-nav-btn next"
+            style="display:none;"
+            aria-label="下一张"
+            onClick={() => (window as any).stepImageLightbox?.(1)}
+          >
+            ›
+          </button>
+        </div>
         <div id="imageLightboxHint" class="image-lightbox-hint">
           双指捏合放大 · 双击 2.5× · 下滑关闭 · 长按保存
         </div>

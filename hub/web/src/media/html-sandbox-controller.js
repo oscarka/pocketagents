@@ -2,13 +2,18 @@
 // Extracted from controller.js (Wave 3) with explicit dependency injection.
 
 import { esc } from '../utils/format.ts';
-import { buildSandboxedHtmlSrcdoc, escapeSrcdocAttr } from '../utils/filePreview.ts';
+import {
+  buildSandboxedHtmlSrcdoc,
+  escapeSrcdocAttr,
+  isAntigravityGenerativeUiHtml,
+} from '../utils/filePreview.ts';
 import { applyLangToDom } from '../utils/i18n.js';
 
 export function createHtmlSandboxController(deps = {}) {
   const {
     getHubState = () => ({}),
     getLangPref = () => 'zh',
+    getEffectiveTheme = () => 'light',
     getActiveSessionId = () => '',
     getFileProjectCwd = () => '',
     findSessionGlobal = () => null,
@@ -105,6 +110,9 @@ export function createHtmlSandboxController(deps = {}) {
       body.style.background = '#0f172a';
       body.innerHTML = `<div style="padding:14px 12px;color:#f8fafc;min-height:100%;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;">${numbered}</div>`;
     } else {
+      const effectiveTheme = getEffectiveTheme();
+      const isAgyHtml = isAntigravityGenerativeUiHtml(activeHtmlOverlay.rawHtml || '');
+      const htmlBg = isAgyHtml ? (effectiveTheme === 'dark' ? '#0f172a' : '#ffffff') : '#0f172a';
       const builtDoc = buildSandboxedHtmlSrcdoc(activeHtmlOverlay.rawHtml || '', {
         hostId: activeHtmlOverlay.isInlineSnippet ? '' : (activeHtmlOverlay.hostId || ''),
         relPath: activeHtmlOverlay.relPath || '',
@@ -114,15 +122,16 @@ export function createHtmlSandboxController(deps = {}) {
         origin: locationRef ? locationRef.origin : '',
         fitMode: htmlFitMode,
         lang: getLangPref(),
+        theme: effectiveTheme,
       });
-      body.style.background = '#0f172a';
+      body.style.background = htmlBg;
       if (typeof body.querySelector === 'function') {
-        body.innerHTML = `<iframe data-dsh-html-frame="1" title="${esc(activeHtmlOverlay.title || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:100%;min-height:100%;border:none;background:#0f172a;display:block;"></iframe>`;
+        body.innerHTML = `<iframe data-dsh-html-frame="1" title="${esc(activeHtmlOverlay.title || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" style="width:100%;height:100%;min-height:100%;border:none;background:${htmlBg};display:block;"></iframe>`;
         const frame = body.querySelector('iframe[data-dsh-html-frame="1"]');
         if (frame) frame.srcdoc = builtDoc;
       } else {
         const srcdocAttr = escapeSrcdocAttr(builtDoc);
-        body.innerHTML = `<iframe data-dsh-html-frame="1" title="${esc(activeHtmlOverlay.title || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${srcdocAttr}" style="width:100%;height:100%;min-height:100%;border:none;background:#0f172a;display:block;"></iframe>`;
+        body.innerHTML = `<iframe data-dsh-html-frame="1" title="${esc(activeHtmlOverlay.title || 'HTML Preview')}" sandbox="allow-scripts allow-forms allow-modals allow-popups" referrerpolicy="no-referrer" srcdoc="${srcdocAttr}" style="width:100%;height:100%;min-height:100%;border:none;background:${htmlBg};display:block;"></iframe>`;
       }
     }
     overlay.style.display = 'flex';

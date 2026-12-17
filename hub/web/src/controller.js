@@ -82,6 +82,7 @@ import { hydrateMermaidDiagramsIn, openMermaidLightbox, toggleMermaidSource } fr
 import {
   computeChangedFilesMeta,
   createFilePreviewController,
+  resolveDocRelativePath,
   setPreviewAudioRate,
   sleepMs,
   toWorkspaceRelPath,
@@ -324,8 +325,10 @@ export function initHubController() {
     isDemoMode,
     getHubState: () => sessionStore.getHubState(),
     getCurrentHostId: () => currentHostId,
+    getCurrentTab: () => currentTab,
     getActiveSessionId: () => activeSessionId,
     getLangPref: () => langPref,
+    getEffectiveTheme: () => getEffectiveTheme(),
     getTriageCtrl: () => triageCtrl,
     findSessionGlobal,
     apiFetch,
@@ -333,6 +336,9 @@ export function initHubController() {
     dispatchHostCommand: (hId, payload) => dispatchHostCommand(hId, payload),
     resolvePreviewDownloadUrl: (...args) => fileExportCtrl.resolvePreviewDownloadUrl(...args),
     buildHeaderExportBtnHtml: (...args) => fileExportCtrl.buildHeaderExportBtnHtml(...args),
+    renderDocPreviewSpeechControlsHtml: (...args) => chatSpeechCtrl?.renderDocPreviewSpeechControlsHtml?.(...args) || '',
+    toggleSpeakDocPreview: (...args) => chatSpeechCtrl?.toggleSpeakDocPreview?.(...args),
+    stopDocPreviewSpeechIfActive: () => chatSpeechCtrl?.stopDocPreviewSpeechIfActive?.(),
     hydrateInlineChatImages: (...args) => inlineMediaCtrl.hydrateInlineChatImages(...args),
     mountSmartVideoElement: (...args) => videoPlaybackCtrl.mountSmartVideoElement(...args),
     attachInlineImageZoom: (...args) => imageLightboxCtrl?.attachInlineImageZoom?.(...args),
@@ -357,6 +363,8 @@ export function initHubController() {
     pinnedDrawerPreviewByHost,
     pinnedMainPreviewByHost,
     getPinnedPreviewTarget,
+    getPreviewImageGallery,
+    toggleSpeakFilePreview,
     toggleSessionArtifactsCard,
     toggleFilesChangedCard,
     reviewFilesChangedCard,
@@ -386,6 +394,7 @@ export function initHubController() {
   htmlSandboxCtrl = createHtmlSandboxController({
     getHubState: () => sessionStore.getHubState(),
     getLangPref: () => langPref,
+    getEffectiveTheme: () => getEffectiveTheme(),
     getActiveSessionId: () => activeSessionId,
     getFileProjectCwd: () => filePreviewCtrl.getFileProjectCwd(),
     findSessionGlobal,
@@ -435,6 +444,7 @@ export function initHubController() {
   imageLightboxCtrl = createImageLightboxController({
     getLangPref: () => langPref,
     getPinnedPreviewTarget,
+    getPreviewImageGallery,
     downloadPreviewMedia: (...args) => downloadPreviewMedia(...args),
     trackOverlay: (k, fn) => trackOverlay(k, fn),
     dismissOverlay: (k, fn) => dismissOverlay(k, fn),
@@ -444,6 +454,7 @@ export function initHubController() {
     openImageLightbox,
     openImageLightboxFromEl,
     openImageLightboxFromPreview,
+    stepImageLightbox,
     closeImageLightbox,
     resetImageLightboxZoom,
     upgradeLightboxToOriginal,
@@ -476,9 +487,14 @@ export function initHubController() {
   inlineMediaCtrl = createInlineMediaController({
     getHubState: () => sessionStore.getHubState(),
     getActiveSessionId: () => activeSessionId,
+    getLangPref: () => langPref,
+    getEffectiveTheme: () => getEffectiveTheme(),
     findSessionGlobal,
+    apiFetch,
     toWorkspaceRelPath,
+    resolveDocRelativePath,
     openChatFileLink,
+    openImageLightboxFromEl,
     getOptimisticPreviewImages: optId => chatActionsCtrl?.getOptimisticPreviewImages(optId),
     pinDrawerOptimisticPreview: (hId, box) => filePreviewCtrl.pinDrawerOptimisticPreview(hId, box),
     openSheet: id => openSheet(id),
@@ -486,7 +502,9 @@ export function initHubController() {
   });
   const {
     retryInlineMediaImage,
+    retryAgentEmbedCard,
     hydrateInlineChatImages,
+    openInlineImageCard,
     openOptimisticImagePreview,
     openUserBubbleImage,
   } = inlineMediaCtrl;
@@ -597,7 +615,7 @@ export function initHubController() {
     getNormalizedSessions,
     syncSessionReadToServer,
     clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
-    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
+    invalidateChatKey: opts => chatStageRenderer?.invalidateChatKey(opts),
     renderActiveChatStage: found => chatStageRenderer?.renderActiveChatStage(found),
     hydrateColdSessionTranscript: (...args) => chatStageRenderer?.hydrateColdSessionTranscript(...args),
     renderProjectStrip: sessions => renderProjectStrip(sessions),
@@ -632,14 +650,72 @@ export function initHubController() {
     closeMobileFile,
     scrollToChatBottom,
     setScrollBottomVisible,
+    invalidateReplyBoundsCache,
     setupChatScrollWatcher,
   } = chatNavCtrl;
+
+  async function sendPromptToSession(session, rawPromptText) {
+    const text = String(rawPromptText || '').trim();
+    if (!session || !text) return;
+    const clientCmdId = `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const optMap = ensureOptimisticMsgsMap();
+    const wireTr = Array.isArray(session._wireTranscript) ? session._wireTranscript : [];
+    const probeOpt = { text, rawText: text };
+    const baselineSameUserCount = wireTr.filter(
+      m => m && m.role === 'user' && matchesOptimisticUserText(m.text, probeOpt)
+    ).length;
+    const baselineTotalCount = Number(session._wireTotalCount) || wireTr.length;
+    const optEntry = {
+      id: `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      cmdId: clientCmdId,
+      text,
+      rawText: text,
+      time: Date.now(),
+      baselineSameUserCount,
+      baselineTotalCount,
+    };
+    const optList = optMap[session.id] || [];
+    optList.push(optEntry);
+    optMap[session.id] = optList.slice(-8);
+    persistOptimisticMsgsMap();
+    chatStageRenderer?.invalidateChatKey?.();
+    if (activeSessionId === session.id) chatStageRenderer?.renderActiveChatStage?.();
+
+    const chosenChatModel = selectedSessionModels[session.id] || '';
+    try {
+      const res = await dispatchHostCommand(session.hostId, {
+        id: clientCmdId,
+        type: session.status === 'running' ? 'steer' : 'prompt',
+        agentId: session.id,
+        cwd: session.cwd || '',
+        text,
+        prompt: text,
+        ...(chosenChatModel ? { model: chosenChatModel } : {}),
+      });
+      if (!res || res.ok === false) {
+        optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
+        persistOptimisticMsgsMap();
+        showToast('❌ ' + (res?.error || '发送指令失败'));
+        renderAll();
+        return;
+      }
+      showToast('📨 已发送新方案指令');
+    } catch (err) {
+      optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
+      persistOptimisticMsgsMap();
+      showToast('❌ 发送失败：' + (err?.message || err));
+      renderAll();
+      return;
+    }
+    scheduleFallbackStateSync();
+  }
 
   chatActionsCtrl = createChatActionsController({
     getActiveSessionId: () => activeSessionId,
     getComposerSessionId: () => outboxCtrl.getComposerSessionId(),
     getSelectedSessionModels: () => selectedSessionModels,
     findSessionGlobal,
+    sendPromptToSession,
     getAttachmentList,
     clearChatAttachmentList,
     clearComposerDraft,
@@ -663,7 +739,7 @@ export function initHubController() {
     persistReadingBookmarks,
     deletePendingRestoreScroll: sid => clearPendingRestoreScroll(sid),
     setChatPinnedToBottom: v => chatNavCtrl.setChatPinnedToBottom(v),
-    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
+    invalidateChatKey: opts => chatStageRenderer?.invalidateChatKey(opts),
     renderActiveChatStage: () => chatStageRenderer?.renderActiveChatStage(),
     renderAll: () => renderAll(),
     markApprovalReturnSettledAndRender: sid => chatNavCtrl.markApprovalReturnSettledAndRender(sid),
@@ -676,7 +752,9 @@ export function initHubController() {
   });
   const {
     optimisticPreviewImagesByOptId,
+    getAgyApprovalDraft,
     selectAgyApprovalOption,
+    onAgyApprovalReasonInput,
     submitAgyApproval,
     sendPromptToActiveSession,
     sendQuickFollowup,
@@ -706,7 +784,7 @@ export function initHubController() {
     openChat,
     writeComposerDraftValue,
     autoGrowComposer,
-    invalidateChatKey: () => chatStageRenderer?.invalidateChatKey(),
+    invalidateChatKey: opts => chatStageRenderer?.invalidateChatKey(opts),
     renderAll: () => renderAll(),
     showToast: msg => showToast(msg),
   });
@@ -756,6 +834,7 @@ export function initHubController() {
     restoreChatScrollImmediate: (box, top) => chatNavCtrl.restoreChatScrollImmediate(box, top),
     scheduleChatPaintAndScrollSync: sid => chatNavCtrl.scheduleChatPaintAndScrollSync(sid),
     setScrollBottomVisible,
+    invalidateReplyBoundsCache,
     renderChatReturnBanner,
     reconcileDeliveredComposerDraft,
     switchComposerSession,
@@ -765,6 +844,7 @@ export function initHubController() {
     syncWechatHoldBtnState,
     renderAssistantFooterHtml,
     getDshQuestionDraft,
+    getAgyApprovalDraft,
     resetSelectedAgyOptionIndex: () => chatActionsCtrl.resetSelectedAgyOptionIndex(),
     hydrateInlineChatImages,
     hydrateAntigravityPluginCards,
@@ -1069,6 +1149,32 @@ export function initHubController() {
 
   // 外观主题偏好 (#14)：system | light | dark
   let themePref = localStorage.getItem('dsh_theme_pref') || 'system';
+  function getEffectiveTheme() {
+    const domAttr = typeof document !== 'undefined' ? document.documentElement?.getAttribute?.('data-theme') : '';
+    if (domAttr === 'dark') return 'dark';
+    if (domAttr === 'light') return 'light';
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
+    )
+      ? 'dark'
+      : 'light';
+  }
+  function broadcastSandboxTheme(effective) {
+    const nextTheme = effective === 'dark' ? 'dark' : 'light';
+    const agyBg = nextTheme === 'dark' ? '#0f172a' : '#ffffff';
+    document.querySelectorAll('.html-sandbox-preview.is-agy-ui').forEach(el => {
+      el.style.background = agyBg;
+      const f = el.querySelector('iframe');
+      if (f) f.style.background = agyBg;
+    });
+    document.querySelectorAll('iframe[data-dsh-html-frame="1"], iframe[data-dsh-embed-id]').forEach(frame => {
+      try {
+        frame.contentWindow?.postMessage({ type: 'dsh:theme-change', theme: nextTheme }, '*');
+      } catch { }
+    });
+  }
   function applyTheme(pref = themePref) {
     themePref = pref || 'system';
     const root = document.documentElement;
@@ -1079,15 +1185,12 @@ export function initHubController() {
     } else {
       root.removeAttribute('data-theme');
     }
-    const isDarkEffective =
-      themePref === 'dark' ||
-      (themePref === 'system' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches);
+    const isDarkEffective = getEffectiveTheme() === 'dark';
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.setAttribute('content', isDarkEffective ? '#0f172a' : '#ffffff');
     }
+    broadcastSandboxTheme(isDarkEffective ? 'dark' : 'light');
   }
   function setThemePreference(nextPref) {
     try { localStorage.setItem('dsh_theme_pref', nextPref); } catch { }
@@ -1097,6 +1200,11 @@ export function initHubController() {
     void hydrateMermaidDiagramsIn(document.body);
   }
   applyTheme(themePref);
+  try {
+    window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', () => {
+      if (themePref === 'system') applyTheme('system');
+    });
+  } catch { }
 
   // Instant OTA safe-area fallback for v1.0.0 native iOS shell builds whose SwiftUI wrapper
   // ignored safe areas before v1.0.1 (`safeAreaManaged: true`), preventing Dynamic Island overlap.
@@ -1283,11 +1391,21 @@ export function initHubController() {
     document.body.classList.toggle('tab-ai-active', currentTab === 'ai');
     if (mainVp) mainVp.style.display = currentTab === 'ai' ? 'none' : '';
     if (aiMount) aiMount.style.display = currentTab === 'ai' ? 'flex' : 'none';
-    const normalizedSessions = getNormalizedSessions();
+    const isMobileChatFullscreen = Boolean(
+      document.body.classList.contains('mobile-chat-open') && !isDesktopSplitLayout()
+    );
+    let normalizedSessions = null;
     if (currentTab === 'chats') {
       searchBox.style.display = hosts.length === 0 ? 'none' : 'block';
-      renderProjectStrip(normalizedSessions);
-      renderSessionList(normalizedSessions);
+      if (isMobileChatFullscreen) {
+        // Mobile fullscreen chat hides the session list behind a fixed overlay; skip O(N) 3-Mac
+        // normalization while chatting/scrolling, and invalidate so closing chat paints fresh immediately.
+        sessionListRenderer.invalidate();
+      } else {
+        normalizedSessions = getNormalizedSessions();
+        renderProjectStrip(normalizedSessions);
+        renderSessionList(normalizedSessions);
+      }
     } else if (currentTab === 'ai') {
       searchBox.style.display = 'none';
     } else if (currentTab === 'files') {
@@ -1304,6 +1422,7 @@ export function initHubController() {
     if (activeSessionId) {
       renderActiveChatStage();
     } else if (window.innerWidth >= 769 && document.body.classList.contains('DesktopSplitMode')) {
+      if (!normalizedSessions) normalizedSessions = getNormalizedSessions();
       const first = normalizedSessions[0];
       if (first) {
         activeSessionId = first.id;
@@ -1808,6 +1927,7 @@ export function initHubController() {
     copyAssistantReply,
     copyLatestAssistantReply,
     toggleSpeakAssistantReply,
+    toggleSpeakFilePreview,
     stopAssistantSpeech,
     switchAssistantSpeechMode,
     cycleAssistantSpeechRate,
@@ -1968,6 +2088,7 @@ export function initHubController() {
     toggleDshQuestionOption,
     onDshQuestionCustomInput,
     submitDshQuestionAnswers,
+    onAgyApprovalReasonInput,
     openHostSheet,
     selectHost,
     selectProject,
@@ -2025,6 +2146,8 @@ export function initHubController() {
     openImageLightbox,
     openImageLightboxFromEl,
     openImageLightboxFromPreview,
+    stepImageLightbox,
+    openInlineImageCard,
     closeImageLightbox,
     resetImageLightboxZoom,
     upgradeLightboxToOriginal,
@@ -2034,6 +2157,7 @@ export function initHubController() {
     onPreviewImageLoad,
     onPreviewImageError,
     retryInlineMediaImage,
+    retryAgentEmbedCard,
     retryFilePreview,
     setVideoQualityMode,
     switchVideoTranscodeMode,
@@ -2286,61 +2410,7 @@ export function initHubController() {
       }
       scheduleFallbackStateSync();
     },
-    sendPromptToSession: async (session, rawPromptText) => {
-      const text = String(rawPromptText || '').trim();
-      if (!session || !text) return;
-      const clientCmdId = `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      const optMap = ensureOptimisticMsgsMap();
-      const wireTr = Array.isArray(session._wireTranscript) ? session._wireTranscript : [];
-      const probeOpt = { text, rawText: text };
-      const baselineSameUserCount = wireTr.filter(
-        m => m && m.role === 'user' && matchesOptimisticUserText(m.text, probeOpt)
-      ).length;
-      const baselineTotalCount = Number(session._wireTotalCount) || wireTr.length;
-      const optEntry = {
-        id: `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        cmdId: clientCmdId,
-        text,
-        rawText: text,
-        time: Date.now(),
-        baselineSameUserCount,
-        baselineTotalCount,
-      };
-      const optList = optMap[session.id] || [];
-      optList.push(optEntry);
-      optMap[session.id] = optList.slice(-8);
-      persistOptimisticMsgsMap();
-      chatStageRenderer.invalidateChatKey();
-      if (activeSessionId === session.id) renderActiveChatStage();
-
-      const chosenChatModel = selectedSessionModels[session.id] || '';
-      try {
-        const res = await dispatchHostCommand(session.hostId, {
-          id: clientCmdId,
-          type: session.status === 'running' ? 'steer' : 'prompt',
-          agentId: session.id,
-          cwd: session.cwd || '',
-          text,
-          prompt: text,
-          ...(chosenChatModel ? { model: chosenChatModel } : {}),
-        });
-        if (!res || res.ok === false) {
-          optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
-          persistOptimisticMsgsMap();
-          showToast('❌ ' + (res?.error || '发送指令失败'));
-          renderAll();
-          return;
-        }
-        showToast('📨 已发送新方案指令');
-      } catch (err) {
-        optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
-        persistOptimisticMsgsMap();
-        showToast('❌ 发送失败：' + (err?.message || err));
-        renderAll();
-        return;
-      }
-      scheduleFallbackStateSync();
-    },
+    sendPromptToSession,
     markSessionRead: session => {
       if (!session?.id) return null;
       const prevSnapshot = {

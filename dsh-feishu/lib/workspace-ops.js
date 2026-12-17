@@ -2913,9 +2913,14 @@ async function resolveWorkspaceOrArtifactFile(
           }
         }
       }
-      // Also allow reading mobile-uploaded images inside any `<workspace>/.dsh-uploads/` under user home
+      // Also allow reading mobile-uploaded images and safe documents inside any `<workspace>/.dsh-uploads/` under user home
       // even if a historical message belongs to a session whose workspace root moved or wasn't bound yet.
-      if (!matchedRoot && IMAGE_MIME[extCand] && candidateReal.includes(`${sep}.dsh-uploads${sep}`)) {
+      if (
+        !matchedRoot &&
+        !isHiddenDotfile &&
+        (IMAGE_MIME[extCand] || SAFE_EXTERNAL_MEDIA_OR_DOC_EXT.has(extCand) || DOCUMENT_MIME[extCand]) &&
+        candidateReal.includes(`${sep}.dsh-uploads${sep}`)
+      ) {
         if (homeRoot && candidateReal.startsWith(homeRoot + sep)) {
           matchedRoot = dirname(candidateReal)
         }
@@ -4509,52 +4514,175 @@ async function resolveSafeTarget(realRoot, candidatePath) {
 }
 
 const MAX_ATTACHMENTS_PER_CMD = 4
-const MAX_SINGLE_ATTACHMENT_BYTES = 8 * 1024 * 1024
+export const MAX_SINGLE_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
-function detectImageFormatFromBuffer(buf, mimeType = '', name = '') {
-  if (Buffer.isBuffer(buf) && buf.length >= 12) {
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
+const BLOCKED_UPLOAD_EXTS = new Set([
+  '.exe', '.msi', '.dmg', '.pkg', '.app', '.bat', '.cmd', '.com',
+  '.scr', '.vbs', '.vbe', '.ps1', '.sh', '.zsh', '.bash', '.csh',
+  '.dll', '.so', '.dylib', '.jar', '.apk', '.ipa',
+])
+
+const EXTRA_UPLOAD_DOC_MIME = {
+  '.rtf': 'application/rtf',
+  '.pages': 'application/vnd.apple.pages',
+  '.key': 'application/vnd.apple.keynote',
+  '.numbers': 'application/vnd.apple.numbers',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
+  '.ts': 'text/typescript',
+  '.tsx': 'text/typescript',
+  '.jsx': 'text/javascript',
+  '.py': 'text/x-python',
+  '.sql': 'text/sql',
+  '.ini': 'text/plain',
+  '.toml': 'text/plain',
+  '.7z': 'application/x-7z-compressed',
+  '.aac': 'audio/aac',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+}
+
+function isLikelyUtf8TextBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false
+  const sampleLen = Math.min(buf.length, 4096)
+  let ctrlCount = 0
+  for (let i = 0; i < sampleLen; i += 1) {
+    const b = buf[i]
+    if (b === 0x00) return false
+    if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) ctrlCount += 1
+  }
+  return ctrlCount / sampleLen < 0.05
+}
+
+export function detectAttachmentFormat(buf, mimeType = '', name = '') {
+  const m = String(mimeType || '').toLowerCase().trim()
+  const ext = extname(String(name || '')).toLowerCase()
+
+  if (ext && BLOCKED_UPLOAD_EXTS.has(ext)) {
+    return { blocked: true, ext, mime: m || 'application/octet-stream', isImage: false }
+  }
+
+  // 1. Magic-byte detection (highest confidence)
+  if (Buffer.isBuffer(buf) && buf.length >= 4) {
+    // PNG: 89 50 4E 47
     if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-      return { ext: '.png', mime: 'image/png' }
+      return { ext: '.png', mime: 'image/png', isImage: true }
     }
     // JPEG: FF D8 FF
     if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-      return { ext: '.jpg', mime: 'image/jpeg' }
+      return { ext: '.jpg', mime: 'image/jpeg', isImage: true }
     }
     // GIF: GIF87a / GIF89a
     if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
-      return { ext: '.gif', mime: 'image/gif' }
+      return { ext: '.gif', mime: 'image/gif', isImage: true }
     }
     // WebP: RIFF....WEBP
     if (
+      buf.length >= 12 &&
       buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
       buf.subarray(8, 12).toString('ascii') === 'WEBP'
     ) {
-      return { ext: '.webp', mime: 'image/webp' }
+      return { ext: '.webp', mime: 'image/webp', isImage: true }
     }
-    // ISO Base Media File Format (HEIC / HEIF / AVIF): ....ftypheic / ftypheix / ftypmif1 / ftypmsf1
-    if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    // ISO Base Media (HEIC / HEIF / AVIF)
+    if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
       const brand = buf.subarray(8, 12).toString('ascii').toLowerCase()
       if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
-        return { ext: '.heic', mime: 'image/heic' }
+        return { ext: '.heic', mime: 'image/heic', isImage: true }
+      }
+      if (['avif', 'avis'].includes(brand)) {
+        return { ext: '.avif', mime: 'image/avif', isImage: true }
       }
     }
+    // PDF: %PDF-
+    if (buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+      return { ext: '.pdf', mime: 'application/pdf', isImage: false }
+    }
+    // RTF: {\rtf
+    if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '{\\rtf') {
+      return { ext: '.rtf', mime: 'application/rtf', isImage: false }
+    }
+    // ZIP / OOXML (DOCX, PPTX, XLSX, iWork, OpenDocument)
+    if (buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)) {
+      if (ext === '.docx' || m.includes('wordprocessingml')) {
+        return { ext: '.docx', mime: DOCUMENT_MIME['.docx'], isImage: false }
+      }
+      if (ext === '.pptx' || m.includes('presentationml')) {
+        return { ext: '.pptx', mime: DOCUMENT_MIME['.pptx'], isImage: false }
+      }
+      if (ext === '.xlsx' || m.includes('spreadsheetml')) {
+        return { ext: '.xlsx', mime: DOCUMENT_MIME['.xlsx'], isImage: false }
+      }
+      if (['.pages', '.key', '.numbers', '.odt', '.ods', '.odp'].includes(ext)) {
+        return { ext, mime: EXTRA_UPLOAD_DOC_MIME[ext] || 'application/octet-stream', isImage: false }
+      }
+      return { ext: '.zip', mime: 'application/zip', isImage: false }
+    }
+    // Legacy Microsoft Office OLE2 Compound Document (.doc / .ppt / .xls)
+    if (
+      buf.length >= 8 &&
+      buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0 &&
+      buf[4] === 0xa1 && buf[5] === 0xb1 && buf[6] === 0x1a && buf[7] === 0xe1
+    ) {
+      if (ext === '.ppt' || m.includes('powerpoint')) return { ext: '.ppt', mime: DOCUMENT_MIME['.ppt'], isImage: false }
+      if (ext === '.xls' || m.includes('excel')) return { ext: '.xls', mime: DOCUMENT_MIME['.xls'], isImage: false }
+      return { ext: '.doc', mime: DOCUMENT_MIME['.doc'], isImage: false }
+    }
   }
-  const m = String(mimeType || '').toLowerCase()
-  const ext = extname(String(name || '')).toLowerCase()
+
+  // 2. Explicit image MIME or extension
   if (m.includes('heic') || m.includes('heif') || ext === '.heic' || ext === '.heif') {
-    return { ext: '.heic', mime: 'image/heic' }
+    return { ext: '.heic', mime: 'image/heic', isImage: true }
   }
-  if (m.includes('png') || ext === '.png') return { ext: '.png', mime: 'image/png' }
-  if (m.includes('webp') || ext === '.webp') return { ext: '.webp', mime: 'image/webp' }
-  if (m.includes('gif') || ext === '.gif') return { ext: '.gif', mime: 'image/gif' }
-  return { ext: '.jpg', mime: 'image/jpeg' }
+  if (m === 'image/png' || ext === '.png') return { ext: '.png', mime: 'image/png', isImage: true }
+  if (m === 'image/webp' || ext === '.webp') return { ext: '.webp', mime: 'image/webp', isImage: true }
+  if (m === 'image/gif' || ext === '.gif') return { ext: '.gif', mime: 'image/gif', isImage: true }
+  if (m === 'image/svg+xml' || ext === '.svg') return { ext: '.svg', mime: 'image/svg+xml', isImage: true }
+  if (m === 'image/bmp' || ext === '.bmp') return { ext: '.bmp', mime: 'image/bmp', isImage: true }
+  if (m === 'image/avif' || ext === '.avif') return { ext: '.avif', mime: 'image/avif', isImage: true }
+  if (m === 'image/jpeg' || m === 'image/jpg' || ext === '.jpg' || ext === '.jpeg' || m.startsWith('image/')) {
+    return { ext: '.jpg', mime: 'image/jpeg', isImage: true }
+  }
+
+  // 3. Explicit safe document / text / media extension
+  if (ext && (DOCUMENT_MIME[ext] || EXTRA_UPLOAD_DOC_MIME[ext] || AUDIO_MIME[ext] || VIDEO_MIME[ext])) {
+    return {
+      ext,
+      mime: DOCUMENT_MIME[ext] || EXTRA_UPLOAD_DOC_MIME[ext] || AUDIO_MIME[ext] || VIDEO_MIME[ext],
+      isImage: false,
+    }
+  }
+
+  // 4. MIME-based document fallback (e.g. extensionless iOS Files items like "文本")
+  if (m.includes('pdf')) return { ext: '.pdf', mime: 'application/pdf', isImage: false }
+  if (m.includes('wordprocessingml')) return { ext: '.docx', mime: DOCUMENT_MIME['.docx'], isImage: false }
+  if (m.includes('msword')) return { ext: '.doc', mime: DOCUMENT_MIME['.doc'], isImage: false }
+  if (m.includes('presentationml')) return { ext: '.pptx', mime: DOCUMENT_MIME['.pptx'], isImage: false }
+  if (m.includes('ms-powerpoint')) return { ext: '.ppt', mime: DOCUMENT_MIME['.ppt'], isImage: false }
+  if (m.includes('spreadsheetml')) return { ext: '.xlsx', mime: DOCUMENT_MIME['.xlsx'], isImage: false }
+  if (m.includes('ms-excel')) return { ext: '.xls', mime: DOCUMENT_MIME['.xls'], isImage: false }
+  if (m.includes('markdown')) return { ext: '.md', mime: 'text/markdown', isImage: false }
+  if (m.includes('csv')) return { ext: '.csv', mime: 'text/csv', isImage: false }
+  if (m.includes('json')) return { ext: '.json', mime: 'application/json', isImage: false }
+  if (m.includes('html')) return { ext: '.html', mime: 'text/html', isImage: false }
+  if (m.includes('xml')) return { ext: '.xml', mime: 'application/xml', isImage: false }
+  if (m.includes('rtf')) return { ext: '.rtf', mime: 'application/rtf', isImage: false }
+  if (m.startsWith('text/')) return { ext: '.txt', mime: m, isImage: false }
+  if (m.includes('zip')) return { ext: '.zip', mime: 'application/zip', isImage: false }
+
+  // 5. Extensionless UTF-8 text sniff vs safe generic binary
+  if (isLikelyUtf8TextBuffer(buf)) {
+    return { ext: '.txt', mime: 'text/plain', isImage: false }
+  }
+  return { ext: '.bin', mime: m || 'application/octet-stream', isImage: false }
 }
 
 /**
- * Persist mobile-uploaded screenshot/photo attachments to the target workspace (`.dsh-uploads`)
- * and (when targeting Antigravity IDE) to the conversation's `.user_uploaded` brain directory
- * so all 4 harnesses (DSH, Antigravity IDE, Codex, Claude Code) can inspect the image directly.
+ * Persist mobile-uploaded image and document attachments (PDF, Word, PPT, Excel, TXT, MD, etc.)
+ * to the target workspace (`.dsh-uploads`) and (when targeting Antigravity IDE) to the conversation's
+ * `.user_uploaded` brain directory so all harnesses can inspect them directly.
  */
 export async function persistCommandAttachments(
   attachments,
@@ -4595,16 +4723,23 @@ export async function persistCommandAttachments(
     }
     if (buf.length > MAX_SINGLE_ATTACHMENT_BYTES) {
       rejectedCount += 1
-      errors.push(`附件 ${item.name || `#${i + 1}`} 超过 8MB 上限`)
+      errors.push(`附件 ${item.name || `#${i + 1}`} 超过 20MB 上限`)
       continue
     }
 
-    const detected = detectImageFormatFromBuffer(buf, item.mimeType || item.mime, item.name)
+    const detected = detectAttachmentFormat(buf, item.mimeType || item.mime, item.name)
+    if (detected.blocked) {
+      rejectedCount += 1
+      errors.push(`安全策略拒绝上传可执行或脚本文件 (${detected.ext})`)
+      continue
+    }
     let ext = detected.ext
     let effectiveMime = detected.mime
-    const rawBase = basename(String(item.name || `screenshot-${i + 1}`), extname(String(item.name || '')))
+    const isImage = Boolean(detected.isImage)
+    const fallbackStem = isImage ? `screenshot_${i + 1}` : `file_${i + 1}`
+    const rawBase = basename(String(item.name || fallbackStem), extname(String(item.name || '')))
       .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_')
-      .slice(0, 32) || `screenshot_${i + 1}`
+      .slice(0, 48) || fallbackStem
     const shortHex = randomBytes(3).toString('hex')
     let fileName = `mobile-${now}-${i + 1}-${rawBase}${ext}`
 
@@ -4639,8 +4774,8 @@ export async function persistCommandAttachments(
       }
     }
 
-    // If raw HEIC was uploaded on macOS, convert it to JPEG via /usr/bin/sips so Codex (-i) & Claude can read it
-    if (ext === '.heic' && process.platform === 'darwin' && primaryPath) {
+    // If raw HEIC image was uploaded on macOS, convert it to JPEG via /usr/bin/sips so Codex (-i) & Claude can read it
+    if (isImage && ext === '.heic' && process.platform === 'darwin' && primaryPath) {
       const convertedPath = primaryPath.replace(/\.heic$/i, '.jpg')
       try {
         await execFileAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', primaryPath, '--out', convertedPath])
@@ -4679,9 +4814,12 @@ export async function persistCommandAttachments(
       }
     }
 
+    const displayName = String(item.name || fileName).trim() || fileName
     savedFiles.push({
-      name: item.name || fileName,
+      name: displayName,
       fileName,
+      ext,
+      isImage,
       mimeType: effectiveMime,
       size: buf.length,
       path: primaryPath,
@@ -4690,21 +4828,37 @@ export async function persistCommandAttachments(
     })
   }
 
-  const imagePaths = savedFiles.map(f => f.preferredPath)
+  // Only pass real images to vision/image-only harness APIs (e.g. Codex -i, Antigravity image blocks)
+  const imagePaths = savedFiles.filter(f => f.isImage).map(f => f.preferredPath)
+  const filePaths = savedFiles.map(f => f.preferredPath)
   const enrichPrompt = (baseText = '') => {
-    const cleanBase = String(baseText ?? '').trim() || '请查看我从手机上传的图片并帮我分析处理：'
+    const allImages = savedFiles.length > 0 && savedFiles.every(f => f.isImage)
+    const allDocs = savedFiles.length > 0 && savedFiles.every(f => !f.isImage)
+    const defaultPrompt = allImages
+      ? '请查看我从手机上传的图片并帮我分析处理：'
+      : allDocs
+        ? '请查看我从手机上传的文件并帮我分析处理：'
+        : '请查看我从手机上传的附件并帮我分析处理：'
+    const cleanBase = String(baseText ?? '').trim() || defaultPrompt
     if (savedFiles.length === 0) return cleanBase
     const lines = savedFiles.map((f, idx) => {
       const extraBrain = f.brainPath && f.brainPath !== f.path ? ` (备用路径: ${f.brainPath})` : ''
-      return `- 📎 手机上传图片 ${idx + 1} (${f.name}): ${f.path}${extraBrain}`
+      const labelKind = f.isImage ? '手机上传图片' : '手机上传文件'
+      return `- 📎 ${labelKind} ${idx + 1} (${f.name}): ${f.path}${extraBrain}`
     })
-    return `${cleanBase}\n\n[手机端上传图片附件 (${savedFiles.length} 张) — 已保存至本机，请直接读取查看]:\n${lines.join('\n')}`
+    const header = allImages
+      ? `[手机端上传图片附件 (${savedFiles.length} 张) — 已保存至本机，请直接读取查看]:`
+      : allDocs
+        ? `[手机端上传文件附件 (${savedFiles.length} 个) — 已保存至本机，请直接读取查看]:`
+        : `[手机端上传附件 (${savedFiles.length} 个) — 已保存至本机，请直接读取查看]:`
+    return `${cleanBase}\n\n${header}\n${lines.join('\n')}`
   }
 
   return {
     ok: rawList.length === 0 || savedFiles.length > 0,
     savedFiles,
     imagePaths,
+    filePaths,
     rejectedCount,
     errors,
     error: errors[0] || '',

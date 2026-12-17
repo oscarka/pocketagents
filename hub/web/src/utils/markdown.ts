@@ -142,6 +142,39 @@ export function renderPluginCardHtml(rawCatalogId: string, inline = false): stri
     `</${tag}>`;
 }
 
+export function renderAgentEmbedHtml(rawSrc: string, inline = false): string {
+  const parsedDest = parseEscapedMarkdownDest(String(rawSrc || ''));
+  const unwrappedDest = parsedDest.dest;
+  if (!isLocalFileMarkdownDest(unwrappedDest, parsedDest.angleBracketed)) {
+    return '';
+  }
+  const cleanPath = normalizeMarkdownLocalPath(unwrappedDest);
+  if (!cleanPath || !/\.(html?|xhtml)$/i.test(cleanPath.split('?')[0] || cleanPath)) {
+    return '';
+  }
+  const baseName = cleanPath.split(/[/\\]/).filter(Boolean).pop() || 'widget.html';
+  const encodedPath = encodeURIComponent(cleanPath).replace(/'/g, '%27');
+  const cachedHeightRaw =
+    typeof window !== 'undefined' && (window as any).__dshAgentEmbedHeightCache
+      ? Number((window as any).__dshAgentEmbedHeightCache[cleanPath] || 0)
+      : 0;
+  const initialHeight =
+    Number.isFinite(cachedHeightRaw) && cachedHeightRaw >= 80 && cachedHeightRaw <= 860
+      ? Math.round(cachedHeightRaw)
+      : 200;
+  const tag = inline ? 'span' : 'div';
+  const stageTag = inline ? 'span' : 'div';
+  return `<${tag} class="md-agent-embed-card md-agent-embed-pending${inline ? ' inline' : ''}" data-agent-embed-path="${esc(cleanPath)}">` +
+    `<${stageTag} class="md-agent-embed-header">` +
+      `<span class="md-agent-embed-title" title="${esc(cleanPath)}">✨ ${esc(baseName)}</span>` +
+      `<button type="button" class="md-agent-embed-open-btn" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')">⛶ 大屏查看</button>` +
+    `</${stageTag}>` +
+    `<${stageTag} class="md-agent-embed-stage is-loading" style="min-height:${initialHeight}px;">` +
+      `<span class="md-agent-embed-loader"><span class="md-agent-embed-dot"></span><span>正在载入交互视图…</span></span>` +
+    `</${stageTag}>` +
+  `</${tag}>`;
+}
+
 // ---- 轻量 Markdown 渲染：标题 / 列表 / 引用 / 代码 / 链接 / 本地文件胶囊 / 本地图片 ----
 export function renderInlineMarkdown(rawLine: string): string {
   let safe = esc(rawLine);
@@ -202,7 +235,7 @@ export function renderInlineMarkdown(rawLine: string): string {
       if (rawCachedSrc) {
         const cachedSrc = refreshMediaUrlAuth(String(rawCachedSrc));
         return stash(
-          `<span class="md-inline-img-card" onclick="event.stopPropagation(); openChatFileLink('${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc(baseName)}" onerror="window.retryInlineMediaImage && window.retryInlineMediaImage(this)" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ''
+          `<span class="md-inline-img-card" onclick="event.stopPropagation(); openInlineImageCard(this, '${encodedPath}')"><img class="md-inline-img" src="${cachedSrc}" alt="${cleanAlt || esc(baseName)}" data-file-name="${esc(baseName)}" onerror="window.retryInlineMediaImage && window.retryInlineMediaImage(this)" />${cleanAlt ? `<span class="md-inline-img-cap">🖼️ ${cleanAlt}</span>` : ''
           }</span>`
         );
       }
@@ -307,6 +340,13 @@ export function renderInlineMarkdown(rawLine: string): string {
     (_m, rawCatalogId) => stash(renderPluginCardHtml(rawCatalogId, true))
   );
   safe = safe.replace(
+    /&lt;agent-embed\s+[^>]*?\bsrc=(?:&quot;((?:(?!&quot;)[^"\n])+)&quot;|&#39;((?:(?!&#39;)[^'\n])+)&#39;)[^>]*?(?:\/&gt;|&gt;\s*&lt;\/agent-embed&gt;)/gi,
+    (fullMatch, dqSrc, sqSrc) => {
+      const embedHtml = renderAgentEmbedHtml(unescapeHtmlEntities(dqSrc || sqSrc || ''), true);
+      return embedHtml ? stash(embedHtml) : fullMatch;
+    }
+  );
+  safe = safe.replace(
     /\[((?:[^\[\]]|\[[^\]]*\])+)\]\((?:&lt;)?customization:\/\/([^&\s)]+(?:&(?!gt;|lt;)[^&\s)]*)*)(?:&gt;)?\)/gi,
     (_m, rawLabel, rawDir) => {
       const cleanLabel = String(rawLabel || '').replace(/^`+|`+$/g, '').trim() || rawDir;
@@ -349,7 +389,13 @@ export function renderInlineMarkdown(rawLine: string): string {
 }
 
 export function renderMarkdownBlocks(rawBlock: string): string {
-  const lines = String(rawBlock || '').replace(/\r\n?/g, '\n').split('\n');
+  const normalizedBlock = String(rawBlock || '')
+    .replace(/\r\n?/g, '\n')
+    // 折叠跨行的独立 <agent-embed ...></agent-embed> 标签（避免含反引号的代码示例被误处理）
+    .replace(/<agent-embed\b[^`\n]*\n[^`]*?(?:\/>|>\s*<\/agent-embed>)/gi, m =>
+      m.replace(/\s*\n\s*/g, ' ').trim()
+    );
+  const lines = normalizedBlock.split('\n');
   const out: string[] = [];
   let paragraph: string[] = [];
   let list: { type: 'ul' | 'ol'; start?: number; items: string[] } | null = null;
@@ -401,6 +447,17 @@ export function renderMarkdownBlocks(rawBlock: string): string {
       flushAll();
       out.push(renderPluginCardHtml(standalonePluginCard[1], false));
       continue;
+    }
+
+    // 独立整行的 Antigravity Generative UI 嵌入式交互视图：<agent-embed src="file:///...html"></agent-embed>
+    const standaloneAgentEmbed = /^\s*<agent-embed\s+[^>]*?\bsrc=(?:"([^"\n]+)"|'([^'\n]+)')[^>]*?(?:\/>|>\s*<\/agent-embed>)\s*$/i.exec(line);
+    if (standaloneAgentEmbed) {
+      const embedHtml = renderAgentEmbedHtml(standaloneAgentEmbed[1] || standaloneAgentEmbed[2] || '', false);
+      if (embedHtml) {
+        flushAll();
+        out.push(embedHtml);
+        continue;
+      }
     }
 
     // 表格：表头 + |---|---| 分隔行
@@ -603,9 +660,9 @@ export function formatAssistantText(
 ): string {
   const text = String(rawText || '');
   if (!text) return '';
-  // Bypass cache when inline markdown media `![` is present because local image/video URLs
-  // dynamically transition from pending placeholders to hydrated `__dshInlineImgCache` URLs.
-  const canCache = !text.includes('![');
+  // Bypass cache when inline markdown media `![` or `<agent-embed` is present because
+  // local media URLs and embed heights dynamically hydrate into cached runtime values.
+  const canCache = !text.includes('![') && !text.includes('<agent-embed');
   let cacheKey = '';
   if (canCache) {
     const artifactsSig =

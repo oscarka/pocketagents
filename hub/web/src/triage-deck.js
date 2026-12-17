@@ -84,23 +84,32 @@ export function extractLastUserPromptAndMedia(transcript = [], lang = 'zh') {
       if (clean && !mediaPaths.includes(clean)) mediaPaths.push(clean);
     };
 
-    // 1. Parse DSH mobile uploaded image block
+    // 1. Parse DSH mobile uploaded image / file attachment block
+    let uploadedFileCount = 0;
     raw = raw.replace(
-      /\[手机端上传图片附件\s*\(\d+\s*张\)[^\]]*\]:?([\s\S]*)$/i,
+      /\[手机端上传(?:图片|文件)?附件\s*\(\d+\s*[张个]\)[^\]]*\]:?([\s\S]*)$/i,
       (_full, tail) => {
         const lines = String(tail || '').split('\n');
         for (const ln of lines) {
-          const pathMatch = /:\s*(\/[^\s()]+?\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))/i.exec(ln);
-          if (pathMatch?.[1]) addPath(pathMatch[1]);
+          const imgMatch = /:\s*(\/[^\s()]+?\.(?:jpe?g|png|webp|gif|heic|heif|svg|bmp|avif))/i.exec(ln);
+          if (imgMatch?.[1]) {
+            addPath(imgMatch[1]);
+          } else if (/:\s*(\/[^\s()]+)/.test(ln)) {
+            uploadedFileCount += 1;
+          }
         }
         return '';
       }
     );
 
-    // 2. Parse inline [🖼️ 已附带 N 张截图] optimistic suffix
+    // 2. Parse inline optimistic attachment suffixes
     let optimisticImgCount = 0;
     raw = raw.replace(/\[🖼️\s*已附带\s*(\d+)\s*张截图\]/g, (_m, n) => {
       optimisticImgCount += Number(n) || 1;
+      return '';
+    });
+    raw = raw.replace(/\[📎\s*已附带\s*(\d+)\s*个附件\]/g, (_m, n) => {
+      uploadedFileCount += Number(n) || 1;
       return '';
     });
 
@@ -112,11 +121,16 @@ export function extractLastUserPromptAndMedia(transcript = [], lang = 'zh') {
 
     const cleanText = raw.replace(/\n{3,}/g, '\n\n').trim();
     const imageCount = Math.max(mediaPaths.length, optimisticImgCount);
-    if (cleanText || imageCount > 0) {
+    if (cleanText || imageCount > 0 || uploadedFileCount > 0) {
       return {
-        text: cleanText || (en ? '(Image attached)' : '（发送了图片附件）'),
+        text: cleanText || (
+          imageCount > 0
+            ? (en ? '(Image attached)' : '（发送了图片附件）')
+            : (en ? '(File attached)' : '（发送了文件附件）')
+        ),
         mediaPaths,
         imageCount,
+        fileCount: uploadedFileCount,
       };
     }
   }
@@ -941,6 +955,7 @@ export function createTriageDeckController(deps) {
               ${draft.customOpen ? `
                 <textarea class="dsh-triage-ta" id="triageCustomTextarea" rows="2" placeholder="${en ? 'Type your instructions, or hold above to append voice…' : '输入你的方案，或继续长按上方追加语音…'}"
                   onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()"
+                  onfocus="triageUpdateCustomText(this.value, true)"
                   oninput="triageUpdateCustomText(this.value)">${esc(draft.customText)}</textarea>` : ''}
             </div>` : ''}
         </div>
@@ -1179,6 +1194,14 @@ export function createTriageDeckController(deps) {
   }
 
   function buildCommitAction(session, vm, draft) {
+    const liveTa = typeof document !== 'undefined' ? document.getElementById('triageCustomTextarea') : null;
+    if (liveTa && typeof liveTa.value === 'string' && liveTa.value !== draft.customText) {
+      draft.customText = liveTa.value;
+      if (vm.canCustom && liveTa.value.trim()) {
+        if (vm.multi) draft.useCustom = true;
+        else draft.sel = vm.options.length;
+      }
+    }
     const customActive = vm.canCustom && (vm.multi ? draft.useCustom : draft.sel === vm.options.length);
     const customText = String(draft.customText || '').trim();
 
@@ -1941,11 +1964,32 @@ export function createTriageDeckController(deps) {
         }
         render({ force: true });
       },
-      triageUpdateCustomText(val) {
+      triageUpdateCustomText(val, fromFocus = false) {
         const top = getOrderedActiveCards()[0];
         if (!top) return;
         const draft = ensureDraft(top.vm);
-        draft.customText = String(val ?? '');
+        const nextVal = String(val ?? '');
+        draft.customText = nextVal;
+        const wasCustomActive = top.vm.multi ? draft.useCustom : draft.sel === top.vm.options.length;
+        const shouldActivate = Boolean(top.vm.canCustom && (nextVal.trim().length > 0 || fromFocus));
+        if (shouldActivate && !wasCustomActive) {
+          if (top.vm.multi) draft.useCustom = true;
+          else draft.sel = top.vm.options.length;
+          const fgCard = typeof document !== 'undefined' ? document.getElementById('triageFgCard') : null;
+          if (fgCard) {
+            fgCard.querySelectorAll('.dsh-triage-opt').forEach(el => {
+              el.classList.remove('sel-blue', 'sel-green');
+              const dot = el.querySelector('.dsh-triage-dot');
+              if (dot) dot.textContent = '';
+            });
+            const cBox = document.getElementById('triageCustomBox');
+            if (cBox) {
+              cBox.classList.add('sel');
+              const cDot = cBox.querySelector('.dsh-triage-dot');
+              if (cDot) cDot.textContent = '✓';
+            }
+          }
+        }
         syncConfirmBtnOnly();
       },
       triageCustomDown(e) {

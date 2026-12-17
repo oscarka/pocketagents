@@ -8,6 +8,7 @@ export function createChatActionsController(deps = {}) {
     getComposerSessionId = () => '',
     getSelectedSessionModels = () => ({}),
     findSessionGlobal = () => null,
+    sendPromptToSession = null,
     getAttachmentList = () => [],
     clearChatAttachmentList = () => {},
     clearComposerDraft = () => {},
@@ -49,19 +50,128 @@ export function createChatActionsController(deps = {}) {
   let selectedAgyOptionIndex = 1;
   const optimisticPreviewImagesByOptId = new Map();
 
-  function selectAgyApprovalOption(idx) {
-    selectedAgyOptionIndex = Number(idx) || 1;
-    documentRef?.querySelectorAll('.agy-approval-opt').forEach(el => {
-      el.classList.toggle('selected', Number(el.dataset.optIdx) === selectedAgyOptionIndex);
-    });
+  function getAgyApprovalDraft(code) {
+    const storeTarget = windowRef || globalThis;
+    storeTarget.__dshAgyApprovalDrafts = storeTarget.__dshAgyApprovalDrafts || {};
+    const key = String(code || 'default');
+    if (!storeTarget.__dshAgyApprovalDrafts[key]) {
+      storeTarget.__dshAgyApprovalDrafts[key] = {
+        selectedIdx: 1,
+        denyReason: '',
+      };
+    }
+    return storeTarget.__dshAgyApprovalDrafts[key];
   }
 
-  function submitAgyApproval(hostId, code, explicitAgentId = '') {
-    const domSelEl = documentRef?.querySelector('.agy-approval-opt.selected');
-    const idx = Number(domSelEl?.dataset?.optIdx) || selectedAgyOptionIndex || 1;
-    const selEl = domSelEl || documentRef?.querySelector(`.agy-approval-opt[data-opt-idx="${idx}"]`);
-    const isDeny = selEl ? selEl.dataset.isDeny === '1' : idx === 4;
-    sendApprovalDecision(hostId, code, !isDeny, idx, explicitAgentId);
+  function syncAgyApprovalCardDom(code, opts = {}) {
+    const { focusDenyInput = false } = opts;
+    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
+    const card = code
+      ? documentRef?.querySelector?.(`.agy-approval-card[data-approval-code="${cssEscape(String(code))}"]`)
+      : documentRef?.querySelector?.('.agy-approval-card');
+    if (!card) return;
+    const draft = getAgyApprovalDraft(code || card.getAttribute?.('data-approval-code') || '');
+    const activeIdx = Number(draft.selectedIdx) || selectedAgyOptionIndex || 1;
+    let isDenySelected = false;
+    card.querySelectorAll?.('.agy-approval-opt')?.forEach(el => {
+      const match = Number(el.dataset?.optIdx) === activeIdx;
+      el.classList?.toggle?.('selected', match);
+      if (match && el.dataset?.isDeny === '1') {
+        isDenySelected = true;
+      }
+    });
+    const reasonWrap = card.querySelector?.('.agy-deny-reason-wrap');
+    if (reasonWrap) {
+      reasonWrap.classList?.toggle?.('show', isDenySelected);
+    }
+    const submitBtn = card.querySelector?.('.agy-btn-submit');
+    if (submitBtn && !submitBtn.disabled) {
+      const hasReason = Boolean(String(draft.denyReason || '').trim());
+      const isEn = documentRef?.documentElement?.getAttribute?.('lang') === 'en';
+      if (isDenySelected) {
+        submitBtn.innerHTML = hasReason
+          ? (isEn ? 'Deny &amp; Send <span>↵</span>' : '拒绝并发送 <span>↵</span>')
+          : (isEn ? 'Deny <span>↵</span>' : '拒绝执行 <span>↵</span>');
+      } else {
+        submitBtn.innerHTML = 'Submit <span>↵</span>';
+      }
+    }
+    if (focusDenyInput && isDenySelected && reasonWrap) {
+      const ta = reasonWrap.querySelector?.('.agy-deny-reason-input');
+      if (ta && typeof ta.focus === 'function') {
+        setTimeout(() => {
+          try { ta.focus(); } catch { }
+        }, 30);
+      }
+    }
+  }
+
+  function selectAgyApprovalOption(idx, code = '', opts = {}) {
+    const numIdx = Number(idx) || 1;
+    selectedAgyOptionIndex = numIdx;
+    const resolvedCode = String(code || '').trim() ||
+      String(documentRef?.querySelector?.('.agy-approval-card')?.getAttribute?.('data-approval-code') || '').trim();
+    if (resolvedCode) {
+      const draft = getAgyApprovalDraft(resolvedCode);
+      draft.selectedIdx = numIdx;
+    }
+    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
+    const card = resolvedCode
+      ? documentRef?.querySelector?.(`.agy-approval-card[data-approval-code="${cssEscape(resolvedCode)}"]`)
+      : documentRef?.querySelector?.('.agy-approval-card');
+    if (card) {
+      syncAgyApprovalCardDom(resolvedCode, { focusDenyInput: opts?.focusDenyInput !== false });
+    } else {
+      documentRef?.querySelectorAll?.('.agy-approval-opt')?.forEach(el => {
+        el.classList?.toggle?.('selected', Number(el.dataset?.optIdx) === numIdx);
+      });
+    }
+  }
+
+  function onAgyApprovalReasonInput(code, val) {
+    const resolvedCode = String(code || '').trim();
+    const draft = getAgyApprovalDraft(resolvedCode);
+    draft.denyReason = String(val ?? '');
+    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
+    const card = resolvedCode
+      ? documentRef?.querySelector?.(`.agy-approval-card[data-approval-code="${cssEscape(resolvedCode)}"]`)
+      : documentRef?.querySelector?.('.agy-approval-card');
+    if (card && draft.denyReason.trim()) {
+      const denyBtn = card.querySelector?.('.agy-approval-opt[data-is-deny="1"]');
+      const denyIdx = Number(denyBtn?.dataset?.optIdx) || 4;
+      draft.selectedIdx = denyIdx;
+      selectedAgyOptionIndex = denyIdx;
+    }
+    syncAgyApprovalCardDom(resolvedCode, { focusDenyInput: false });
+  }
+
+  async function submitAgyApproval(hostId, code, explicitAgentId = '') {
+    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
+    const card = code
+      ? documentRef?.querySelector?.(`.agy-approval-card[data-approval-code="${cssEscape(String(code))}"]`)
+      : null;
+    const scope = card || documentRef;
+    const draft = getAgyApprovalDraft(code);
+    const domSelEl = scope?.querySelector?.('.agy-approval-opt.selected');
+    const idx = Number(domSelEl?.dataset?.optIdx) || Number(draft.selectedIdx) || selectedAgyOptionIndex || 1;
+    const selEl = domSelEl || scope?.querySelector?.(`.agy-approval-opt[data-opt-idx="${idx}"]`);
+    const isDeny = selEl ? selEl.dataset?.isDeny === '1' : idx === 4;
+    let denyReason = '';
+    if (isDeny) {
+      const ta = scope?.querySelector?.('.agy-deny-reason-input');
+      const liveVal = ta && typeof ta.value === 'string' ? ta.value : String(draft.denyReason || '');
+      draft.denyReason = liveVal;
+      denyReason = liveVal.trim();
+    }
+    const ok = await sendApprovalDecision(hostId, code, !isDeny, idx, explicitAgentId);
+    if (ok && isDeny && denyReason && typeof sendPromptToSession === 'function') {
+      const targetSid = String(explicitAgentId || getActiveSessionId() || '').trim();
+      const found = targetSid ? findSessionGlobal(targetSid) : null;
+      if (found?.session) {
+        draft.denyReason = '';
+        await sendPromptToSession(found.session, denyReason);
+      }
+    }
   }
 
   async function sendPromptToActiveSession() {
@@ -98,9 +208,23 @@ export function createChatActionsController(deps = {}) {
       showToast('⏳ 当前会话正在运行且不支持中途插话，请等待完成或先点击停止');
       return;
     }
-    const text = rawText || '请查看我上传的截图并帮我分析处理。';
+    const isImgAtt = a => {
+      if (!a) return false;
+      if (a.kind === 'image') return true;
+      if (a.kind === 'file') return false;
+      const m = String(a.mimeType || a.type || '').toLowerCase();
+      return m.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|svg|bmp|avif)$/i.test(String(a.name || ''));
+    };
+    const allImages = pendingAttachments.length > 0 && pendingAttachments.every(isImgAtt);
+    const allFiles = pendingAttachments.length > 0 && pendingAttachments.every(a => !isImgAtt(a));
+    const defaultAttachmentPrompt = allImages
+      ? '请查看我上传的截图并帮我分析处理。'
+      : allFiles
+        ? '请查看我上传的文件并帮我分析处理。'
+        : '请查看我上传的附件并帮我分析处理。';
+    const text = rawText || defaultAttachmentPrompt;
     const optimisticText = pendingAttachments.length > 0
-      ? `${text}\n[🖼️ 已附带 ${pendingAttachments.length} 张截图]`
+      ? `${text}\n${allImages ? `[🖼️ 已附带 ${pendingAttachments.length} 张截图]` : `[📎 已附带 ${pendingAttachments.length} 个附件]`}`
       : text;
     const curComposerSessionId = getComposerSessionId();
     setLastSentComposerGuard({
@@ -146,17 +270,25 @@ export function createChatActionsController(deps = {}) {
       baselineTotalCount,
     };
     if (pendingAttachments.length > 0) {
-      const localThumbs = pendingAttachments
-        .map((a, idx) => ({
-          name: a.name || `screenshot-${idx + 1}.jpg`,
-          mime: a.mimeType || 'image/jpeg',
-          size: Number(a.sizeBytes || 0),
-          dataBase64: String(a.dataBase64 || '').replace(/^data:[^;]+;base64,/, ''),
-          dataUrl: a.previewUrl || (a.dataBase64 ? (String(a.dataBase64).startsWith('data:') ? a.dataBase64 : `data:${a.mimeType || 'image/jpeg'};base64,${a.dataBase64}`) : ''),
-        }))
-        .filter(x => x.dataUrl);
-      if (localThumbs.length > 0) {
-        optimisticPreviewImagesByOptId.set(optEntry.id, localThumbs);
+      const localItems = pendingAttachments
+        .map((a, idx) => {
+          const isImg = isImgAtt(a);
+          const mime = a.mimeType || (isImg ? 'image/jpeg' : 'application/octet-stream');
+          const cleanB64 = String(a.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+          return {
+            kind: isImg ? 'image' : 'file',
+            name: a.name || (isImg ? `screenshot-${idx + 1}.jpg` : `file-${idx + 1}`),
+            mime,
+            size: Number(a.sizeBytes || 0),
+            dataBase64: isImg ? cleanB64 : '',
+            dataUrl: isImg
+              ? (a.previewUrl || (a.dataBase64 ? (String(a.dataBase64).startsWith('data:') ? a.dataBase64 : `data:${mime};base64,${a.dataBase64}`) : ''))
+              : '',
+          };
+        })
+        .filter(x => (x.kind === 'image' ? Boolean(x.dataUrl) : Boolean(x.name)));
+      if (localItems.length > 0) {
+        optimisticPreviewImagesByOptId.set(optEntry.id, localItems);
         if (optimisticPreviewImagesByOptId.size > 24) {
           const oldestKey = optimisticPreviewImagesByOptId.keys().next().value;
           if (oldestKey) optimisticPreviewImagesByOptId.delete(oldestKey);
@@ -192,7 +324,9 @@ export function createChatActionsController(deps = {}) {
     if (isHostActivelyOnline) {
       showToast(
         pendingAttachments.length > 0
-          ? `⏳ 正在上传截图并发送 (${pendingAttachments.length} 张)…`
+          ? (allImages
+            ? `⏳ 正在上传截图并发送 (${pendingAttachments.length} 张)…`
+            : `⏳ 正在上传附件并发送 (${pendingAttachments.length} 个)…`)
           : cmdType === 'steer'
             ? '⚡ 已发送实时插话'
             : '📨 已发送指令'
@@ -280,7 +414,11 @@ export function createChatActionsController(deps = {}) {
     if (dispatchRes.queued) {
       showToast('⏳ 电脑当前休眠/离线，指令已排队（10分钟内上线自动执行，可随时取消）');
     } else if (pendingAttachments.length > 0) {
-      showToast(`🖼️ 已发送截图与指令 (${pendingAttachments.length} 张)`);
+      showToast(
+        allImages
+          ? `🖼️ 已发送截图与指令 (${pendingAttachments.length} 张)`
+          : `📎 已发送附件与指令 (${pendingAttachments.length} 个)`
+      );
     }
 
     const cmdId = dispatchRes?.command?.id || clientCmdId;
@@ -398,7 +536,7 @@ export function createChatActionsController(deps = {}) {
           invalidateChatKey();
           renderAll();
           showToast('⚠️ ' + (res.error || '当前审批正在同步另一项决定'));
-          return;
+          return false;
         }
         if (code && windowRef?.__dshSettlingApprovals) {
           delete windowRef.__dshSettlingApprovals[code];
@@ -406,7 +544,7 @@ export function createChatActionsController(deps = {}) {
         invalidateChatKey();
         renderAll();
         showToast('❌ 审批发送失败：' + (res?.error || '请重试'));
-        return;
+        return false;
       }
     } catch (err) {
       if (code && windowRef?.__dshSettlingApprovals) {
@@ -415,11 +553,12 @@ export function createChatActionsController(deps = {}) {
       invalidateChatKey();
       renderAll();
       showToast('❌ 审批发送异常：' + (err?.message || err));
-      return;
+      return false;
     }
     const settledTargetId = explicitAgentId || getActiveSessionId() || '';
     markApprovalReturnSettledAndRender(settledTargetId);
     scheduleFallbackStateSync();
+    return true;
   }
 
   function getDshQuestionDraft(code, questions = []) {
@@ -435,11 +574,43 @@ export function createChatActionsController(deps = {}) {
         init[qId] = {
           selected: q.multiSelect ? [] : firstOpt,
           customText: '',
+          useCustom: false,
         };
       });
       storeTarget.__dshQuestionDrafts[key] = init;
     }
     return storeTarget.__dshQuestionDrafts[key];
+  }
+
+  function syncDshQuestionBlockDom(code, qId, multiSelect, draftItem) {
+    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
+    const card = documentRef?.querySelector?.(`.dsh-question-card[data-question-code="${cssEscape(String(code))}"]`);
+    if (!card) return false;
+    const key = String(qId || 'q_1');
+    const selectedArr = Array.isArray(draftItem?.selected) ? draftItem.selected : [];
+    const customTrimmed = String(draftItem?.customText || '').trim();
+    const isCustomActive = Boolean(
+      customTrimmed && (multiSelect || draftItem?.useCustom !== false || selectedArr.length === 0)
+    );
+    const btns = card.querySelectorAll?.(`.dsh-question-opt[data-q-id="${cssEscape(key)}"]`) || [];
+    btns.forEach(btn => {
+      const optLabel = btn.getAttribute?.('data-opt-label') || '';
+      const isSel = (!multiSelect && isCustomActive) ? false : selectedArr.includes(optLabel);
+      btn.classList?.toggle?.('selected', isSel);
+      const checkEl = btn.querySelector?.('.dsh-question-opt-check');
+      if (checkEl) {
+        checkEl.textContent = multiSelect ? (isSel ? '☑' : '☐') : (isSel ? '◉' : '○');
+      }
+    });
+    const customWrap = card.querySelector?.(`.dsh-question-custom-wrap[data-q-id="${cssEscape(key)}"]`);
+    if (customWrap) {
+      customWrap.classList?.toggle?.('is-active', isCustomActive);
+      const cCheck = customWrap.querySelector?.('.dsh-question-custom-check');
+      if (cCheck) {
+        cCheck.textContent = multiSelect ? (isCustomActive ? '☑' : '☐') : (isCustomActive ? '◉' : '○');
+      }
+    }
+    return true;
   }
 
   function toggleDshQuestionOption(code, qId, label, multiSelect = false) {
@@ -448,7 +619,7 @@ export function createChatActionsController(deps = {}) {
     const draft = getDshQuestionDraft(code, questions);
     const key = String(qId || 'q_1');
     if (!draft[key]) {
-      draft[key] = { selected: [], customText: '' };
+      draft[key] = { selected: [], customText: '', useCustom: false };
     }
     const cur = Array.isArray(draft[key].selected) ? [...draft[key].selected] : [];
     if (multiSelect) {
@@ -460,36 +631,43 @@ export function createChatActionsController(deps = {}) {
       }
       draft[key].selected = cur;
     } else {
+      draft[key].useCustom = false;
       draft[key].selected = [label];
     }
-    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
-    const card = documentRef?.querySelector(`.dsh-question-card[data-question-code="${cssEscape(String(code))}"]`);
-    if (card) {
-      const btns = card.querySelectorAll(`.dsh-question-opt[data-q-id="${cssEscape(key)}"]`);
-      btns.forEach(btn => {
-        const optLabel = btn.getAttribute('data-opt-label') || '';
-        const isSel = draft[key].selected.includes(optLabel);
-        btn.classList.toggle('selected', isSel);
-        const checkEl = btn.querySelector('.dsh-question-opt-check');
-        if (checkEl) {
-          checkEl.textContent = multiSelect ? (isSel ? '☑' : '☐') : (isSel ? '◉' : '○');
-        }
-      });
-    } else {
+    if (!syncDshQuestionBlockDom(code, key, multiSelect, draft[key])) {
       invalidateChatKey();
       renderActiveChatStage();
     }
   }
 
-  function onDshQuestionCustomInput(code, qId, val) {
+  function onDshQuestionCustomInput(code, qId, val, multiSelectArg = null, fromFocus = false) {
+    const nextVal = String(val ?? '');
+    if (fromFocus && !nextVal.trim()) return;
     const found = findSessionGlobal(getActiveSessionId());
     const questions = found?.session?.approvalObj?.questions || [];
     const draft = getDshQuestionDraft(code, questions);
     const key = String(qId || 'q_1');
     if (!draft[key]) {
-      draft[key] = { selected: [], customText: '' };
+      draft[key] = { selected: [], customText: '', useCustom: false };
     }
-    draft[key].customText = String(val ?? '');
+    const qObj = questions.find((q, idx) => String(q?.id || `q_${idx + 1}`) === key);
+    const isMulti = typeof multiSelectArg === 'boolean' ? multiSelectArg : Boolean(qObj?.multiSelect);
+    draft[key].customText = nextVal;
+    const hasCustom = nextVal.trim().length > 0;
+    if (!isMulti) {
+      if (hasCustom) {
+        draft[key].useCustom = true;
+        draft[key].selected = [];
+      } else {
+        draft[key].useCustom = false;
+        if ((!Array.isArray(draft[key].selected) || draft[key].selected.length === 0) && Array.isArray(qObj?.options) && qObj.options[0]?.label) {
+          draft[key].selected = [String(qObj.options[0].label)];
+        }
+      }
+    } else {
+      draft[key].useCustom = hasCustom;
+    }
+    syncDshQuestionBlockDom(code, key, isMulti, draft[key]);
   }
 
   async function submitDshQuestionAnswers(hostId, code, explicitAgentId = '') {
@@ -498,18 +676,46 @@ export function createChatActionsController(deps = {}) {
     const appObj = found?.session?.approvalObj;
     const questions = Array.isArray(appObj?.questions) ? appObj.questions : [];
     const draft = getDshQuestionDraft(code, questions);
+    const cssEscape = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape : s => s;
+    const card = documentRef?.querySelector?.(`.dsh-question-card[data-question-code="${cssEscape(String(code))}"]`);
     const answers = {};
     questions.forEach((q, idx) => {
       const qId = String(q.id || `q_${idx + 1}`);
-      const item = draft[qId] || { selected: [], customText: '' };
+      const item = draft[qId] || { selected: [], customText: '', useCustom: false };
+      // Read live DOM input value as IME fallback in case composition text wasn't flushed via oninput yet.
+      if (card) {
+        const inputEl = card.querySelector?.(`.dsh-question-custom-input[data-q-id="${cssEscape(qId)}"]`);
+        if (inputEl && typeof inputEl.value === 'string' && inputEl.value !== item.customText) {
+          item.customText = inputEl.value;
+          if (!q.multiSelect && inputEl.value.trim()) {
+            item.useCustom = true;
+            item.selected = [];
+          }
+        }
+      }
       const picked = Array.isArray(item.selected) ? item.selected.filter(Boolean) : [];
       const custom = String(item.customText || '').trim();
-      const combined = [...picked];
-      if (custom) combined.push(custom);
-      if (combined.length === 0 && Array.isArray(q.options) && q.options[0]?.label) {
-        combined.push(String(q.options[0].label));
+      if (q.multiSelect) {
+        const combined = [...picked];
+        if (custom) combined.push(custom);
+        if (combined.length === 0 && Array.isArray(q.options) && q.options[0]?.label) {
+          combined.push(String(q.options[0].label));
+        }
+        answers[qId] = combined;
+      } else {
+        const preferCustom = Boolean(custom && (item.useCustom !== false || picked.length === 0));
+        if (preferCustom) {
+          answers[qId] = custom;
+        } else if (picked.length > 0) {
+          answers[qId] = picked[0];
+        } else if (custom) {
+          answers[qId] = custom;
+        } else if (Array.isArray(q.options) && q.options[0]?.label) {
+          answers[qId] = String(q.options[0].label);
+        } else {
+          answers[qId] = '';
+        }
       }
-      answers[qId] = q.multiSelect ? combined : (combined[0] || '');
     });
 
     if (windowRef) {
@@ -560,7 +766,9 @@ export function createChatActionsController(deps = {}) {
     optimisticPreviewImagesByOptId,
     getOptimisticPreviewImages: optId => optimisticPreviewImagesByOptId.get(optId),
     resetSelectedAgyOptionIndex: () => { selectedAgyOptionIndex = 1; },
+    getAgyApprovalDraft,
     selectAgyApprovalOption,
+    onAgyApprovalReasonInput,
     submitAgyApproval,
     sendPromptToActiveSession,
     sendQuickFollowup,

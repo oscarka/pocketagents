@@ -1,5 +1,211 @@
 // Isolated HTML sandbox helpers shared by Vite frontend and Node unit tests
 
+export const ANTIGRAVITY_TAILWIND_CDN_RE =
+  /^https?:\/\/www\.gstatic\.com\/antigravity\/web\/dev\/tailwindcss\.min\.js(?:[?#][^"']*)?$/i;
+
+const ANTIGRAVITY_SEMANTIC_TOKEN_RE =
+  /var\(\s*--(?:foreground|muted-foreground|card-border|code-foreground|primary-foreground|secondary-foreground|chart-[1-6])\b/i;
+
+export function hasAntigravityTailwindUrl(rawHtml = '') {
+  return /https?:\/\/www\.gstatic\.com\/antigravity\/web\/dev\/tailwindcss\.min\.js\b/i.test(String(rawHtml || ''));
+}
+
+export function isAntigravityGenerativeUiHtml(rawHtml = '') {
+  const src = String(rawHtml || '');
+  if (!src) return false;
+  return hasAntigravityTailwindUrl(src) || ANTIGRAVITY_SEMANTIC_TOKEN_RE.test(src);
+}
+
+function buildAntigravityThemeStyleBlock(opts = {}) {
+  const inlineEmbed = Boolean(opts.inlineEmbed);
+  return `<style data-dsh-agy-theme="1">
+:root, :root.light {
+  color-scheme: light;
+  --background: #ffffff;
+  --content: #f8fafc;
+  --card: #f8fafc;
+  --sidebar: #f1f5f9;
+  --card-border: #e2e8f0;
+  --border: #cbd5e1;
+  --foreground: #0f172a;
+  --muted-foreground: #475569;
+  --placeholder: #94a3b8;
+  --code-foreground: #1e293b;
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --secondary: #f1f5f9;
+  --secondary-foreground: #0f172a;
+  --accent: #eef2ff;
+  --link: #2563eb;
+  --success: #16a34a;
+  --warning: #d97706;
+  --error: #dc2626;
+  --chart-1: #2563eb;
+  --chart-2: #7c3aed;
+  --chart-3: #0891b2;
+  --chart-4: #16a34a;
+  --chart-5: #ea580c;
+  --chart-6: #db2777;
+}
+:root.dark {
+  color-scheme: dark;
+  --background: #0f172a;
+  --content: #0b1120;
+  --card: #1e293b;
+  --sidebar: #111827;
+  --card-border: #334155;
+  --border: #475569;
+  --foreground: #f1f5f9;
+  --muted-foreground: #94a3b8;
+  --placeholder: #64748b;
+  --code-foreground: #e2e8f0;
+  --primary: #60a5fa;
+  --primary-foreground: #0f172a;
+  --secondary: #1e293b;
+  --secondary-foreground: #f1f5f9;
+  --accent: #1e3a5f;
+  --link: #60a5fa;
+  --success: #34d399;
+  --warning: #fbbf24;
+  --error: #f87171;
+  --chart-1: #60a5fa;
+  --chart-2: #a78bfa;
+  --chart-3: #22d3ee;
+  --chart-4: #34d399;
+  --chart-5: #fb923c;
+  --chart-6: #f472b6;
+}
+html {
+  margin: 0;
+  padding: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+body {
+  margin: 0;
+  padding: 0;
+  color: var(--foreground);
+}
+html.dsh-agy-standalone-flush {
+  padding: 12px 14px;
+  box-sizing: border-box;
+}
+html.dsh-agy-inline, html.dsh-agy-inline body {
+  height: auto !important;
+  min-height: 0 !important;
+}
+</style>`;
+}
+
+function buildAntigravityThemeSyncScript(initialTheme = 'light') {
+  const safeTheme = initialTheme === 'dark' ? 'dark' : 'light';
+  return `<script data-dsh-agy-theme-sync="1">(function(){
+function applyThemeClass(t){
+  var dark=t==='dark';
+  var root=document.documentElement;
+  if(!root)return;
+  root.classList.toggle('dark',dark);
+  root.classList.toggle('light',!dark);
+}
+applyThemeClass('${safeTheme}');
+window.addEventListener('message',function(e){
+  if(e.source!==window.parent||!e.data||e.data.type!=='dsh:theme-change')return;
+  applyThemeClass(e.data.theme==='dark'?'dark':'light');
+  try{window.dispatchEvent(new Event('themechange'));}catch(_){}
+});
+})();</script>`;
+}
+
+function buildInlineEmbedHeightReporterScript(embedId) {
+  const safeId = String(embedId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeId) return '';
+  return `<script data-dsh-embed-sizer="1">(function(){
+var embedId='${safeId}';
+var lastSent=0;
+var timer=0;
+function measure(){
+  var body=document.body;
+  if(!body)return 0;
+  var rect=body.getBoundingClientRect?body.getBoundingClientRect():null;
+  var h=rect&&rect.height>0?Math.ceil(rect.height):0;
+  var kids=body.children||[];
+  var maxBottom=0;
+  for(var i=0;i<kids.length;i++){
+    var kr=kids[i].getBoundingClientRect?kids[i].getBoundingClientRect():null;
+    if(kr&&kr.bottom>maxBottom)maxBottom=kr.bottom;
+  }
+  if(maxBottom>h)h=Math.ceil(maxBottom);
+  if(body.scrollHeight&&body.scrollHeight>h&&body.scrollHeight<h+48)h=body.scrollHeight;
+  return h;
+}
+function postHeight(force){
+  var h=measure();
+  if(!h||h<24)return;
+  if(!force&&Math.abs(h-lastSent)<2)return;
+  lastSent=h;
+  try{window.parent.postMessage({type:'dsh:embed-height',embedId:embedId,height:h},'*');}catch(_){}
+}
+function schedule(delay){
+  if(timer)window.clearTimeout(timer);
+  timer=window.setTimeout(function(){timer=0;postHeight(false);},delay||24);
+}
+if(typeof ResizeObserver==='function'){
+  try{
+    var ro=new ResizeObserver(function(){schedule(20);});
+    if(document.body)ro.observe(document.body);
+    if(document.documentElement)ro.observe(document.documentElement);
+  }catch(_){}
+}
+if(typeof MutationObserver==='function'&&document.head){
+  try{
+    var mo=new MutationObserver(function(){
+      if(typeof requestAnimationFrame==='function'){requestAnimationFrame(function(){postHeight(false);});}
+      schedule(30);
+    });
+    mo.observe(document.head,{childList:true,subtree:true,characterData:true});
+  }catch(_){}
+}
+if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',function(){
+    postHeight(true);
+    if(typeof requestAnimationFrame==='function'){requestAnimationFrame(function(){postHeight(true);});}
+    schedule(120);
+  });
+}else{
+  postHeight(true);
+  if(typeof requestAnimationFrame==='function'){requestAnimationFrame(function(){postHeight(true);});}
+}
+window.addEventListener('load',function(){
+  postHeight(true);
+  if(typeof requestAnimationFrame==='function'){requestAnimationFrame(function(){postHeight(true);});}
+  window.setTimeout(function(){postHeight(true);},200);
+  window.setTimeout(function(){postHeight(true);},600);
+});
+window.addEventListener('resize',function(){schedule(30);});
+window.setTimeout(function(){postHeight(true);},120);
+window.setTimeout(function(){postHeight(true);},450);
+})();</script>`;
+}
+
+function addHtmlRootClasses(html, classesToAdd = []) {
+  const valid = classesToAdd.filter(Boolean);
+  if (!valid.length) return html;
+  return html.replace(/<html([^>]*)>/i, (full, attrs = '') => {
+    if (/\bclass\s*=\s*(["'])([^"']*)\1/i.test(attrs)) {
+      const updated = attrs.replace(/\bclass\s*=\s*(["'])([^"']*)\1/i, (_m, q, existing) => {
+        const merged = Array.from(new Set([...String(existing || '').split(/\s+/).filter(Boolean), ...valid])).join(' ');
+        return `class=${q}${merged}${q}`;
+      });
+      return `<html${updated}>`;
+    }
+    return `<html${attrs} class="${valid.join(' ')}">`;
+  });
+}
+
 export function isHtmlFileName(nameOrPath = '') {
   const clean = String(nameOrPath || '').split('?')[0].split('#')[0].trim();
   return /\.(html?|xhtml)$/i.test(clean);
@@ -212,6 +418,9 @@ function applyLayout(){
 
   document.documentElement.style.zoom='';
   st.textContent='@media print{#__dshSlideNav{display:none!important;}}';
+  if(document.documentElement&&document.documentElement.classList&&document.documentElement.classList.contains('dsh-agy-ui')){
+    return;
+  }
   var naturalW=Math.max(
     document.documentElement?document.documentElement.scrollWidth:0,
     document.body?document.body.scrollWidth:0
@@ -270,9 +479,15 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
   let html = String(rawHtml || '');
   if (!html.trim()) return '<!doctype html><html><body></body></html>';
 
+  const isInlineEmbed = opts.inlineEmbed === true;
+  const effectiveTheme = opts.theme === 'dark' ? 'dark' : 'light';
+  const isAgyUi = opts.antigravityEmbed === true || isAntigravityGenerativeUiHtml(html);
+  const cleanOrigin = String(opts.origin || '').replace(/\/+$/, '').replace(/[^a-zA-Z0-9:/.%-]/g, '');
+  const hasAllowlistedTailwind = Boolean(cleanOrigin && hasAntigravityTailwindUrl(html));
+
   // Ensure mobile responsive viewport and strict exfiltration-blocking CSP
-  const originPrefixForCsp = opts.hostId && opts.mediaTicket
-    ? String(opts.origin || '').replace(/\/+$/, '').replace(/[^a-zA-Z0-9:/.%-]/g, '')
+  const originPrefixForCsp = ((opts.hostId && opts.mediaTicket) || hasAllowlistedTailwind)
+    ? cleanOrigin
     : '';
   const cspOriginSrc = originPrefixForCsp ? ` ${originPrefixForCsp}` : '';
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'${cspOriginSrc} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src 'self'${cspOriginSrc} data: blob:; font-src 'self'${cspOriginSrc} data: blob:; connect-src 'none'; form-action 'none';">`;
@@ -280,7 +495,10 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
   const historyGuardScript = opts.disableMobileAdapter === true
     ? ''
     : '<script data-dsh-sandbox-shim="1">(function(){try{var h=window.history;if(!h)return;["replaceState","pushState"].forEach(function(k){var fn=h[k];if(typeof fn!=="function")return;h[k]=function(){try{return fn.apply(h,arguments);}catch(e){return undefined;}};});}catch(e){}})();</script>';
-  const injectedHead = `${cspMeta}${/<meta[^>]+name=["']viewport["']/i.test(html) ? '' : viewportMeta}${historyGuardScript}`;
+  const agyThemeHead = isAgyUi
+    ? `${buildAntigravityThemeStyleBlock({ inlineEmbed: isInlineEmbed })}${buildAntigravityThemeSyncScript(effectiveTheme)}`
+    : '';
+  const injectedHead = `${cspMeta}${/<meta[^>]+name=["']viewport["']/i.test(html) ? '' : viewportMeta}${agyThemeHead}${historyGuardScript}`;
   if (/<head[^>]*>/i.test(html)) {
     html = html.replace(/<head([^>]*)>/i, `<head$1>${injectedHead}`);
   } else if (/<html[^>]*>/i.test(html)) {
@@ -289,35 +507,83 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
     html = `<!doctype html><html><head><meta charset="utf-8">${injectedHead}</head><body>${html}</body></html>`;
   }
 
-  // Rewrite relative local assets (./style.css, ./app.js, images) ONLY via read-only mediaTicket (never HUB_TOKEN!)
-  if (opts.hostId && opts.mediaTicket) {
-    const originPrefix = String(opts.origin || '').replace(/\/+$/, '');
-    html = html.replace(
-      /\b(src|href)\s*=\s*(["'])([^"']+)\2/gi,
-      (fullMatch, attrName, quote, rawVal) => {
-        const trimmed = String(rawVal || '').trim();
-        if (
-          !trimmed ||
-          /^(?:https?:|\/\/|data:|blob:|mailto:|tel:|javascript:|#|\/)/i.test(trimmed)
-        ) {
-          return fullMatch;
+  if (isAgyUi) {
+    const isFlushBody = /<body\b[^>]*\b(?:bg-transparent|p-0)\b/i.test(html);
+    html = addHtmlRootClasses(html, [
+      'dsh-agy-ui',
+      effectiveTheme,
+      isInlineEmbed ? 'dsh-agy-inline' : '',
+      !isInlineEmbed && isFlushBody ? 'dsh-agy-standalone-flush' : '',
+    ]);
+  }
+
+  // Rewrite relative local assets (./style.css, ./app.js, images) via read-only mediaTicket (never HUB_TOKEN!),
+  // and rewrite Antigravity's single allowlisted Tailwind runtime URL to PocketAgents' same-origin Hub vendor proxy.
+  // Preserve <script> and <style> inner bodies verbatim so JS template literals like `<img src="${A.hero}">`
+  // or string concatenations are NEVER corrupted into bogus `/fs/stream?path=.../%24%7BA.hero%7D` requests,
+  // while still rewriting external `<script src="./app.js">` attributes on the opening tag itself.
+  const needsLocalRewrite = Boolean(opts.hostId && opts.mediaTicket);
+  if (needsLocalRewrite || hasAllowlistedTailwind) {
+    const originPrefix = cleanOrigin || String(opts.origin || '').replace(/\/+$/, '');
+    const rewriteAttrsInHtml = segment =>
+      segment.replace(
+        /\b(src|href)\s*=\s*(["'])([^"']+)\2/gi,
+        (fullMatch, attrName, quote, rawVal) => {
+          const trimmed = String(rawVal || '').trim();
+          if (
+            hasAllowlistedTailwind &&
+            /^src$/i.test(attrName) &&
+            ANTIGRAVITY_TAILWIND_CDN_RE.test(trimmed)
+          ) {
+            return `${attrName}=${quote}${originPrefix}/sandbox-vendor/tailwindcss.min.js${quote}`;
+          }
+          if (!needsLocalRewrite) return fullMatch;
+          if (
+            !trimmed ||
+            /^(?:https?:|\/\/|data:|blob:|mailto:|tel:|javascript:|about:|#|\/)/i.test(trimmed) ||
+            /\$\{|\{\{|<%/.test(trimmed)
+          ) {
+            return fullMatch;
+          }
+          const resolvedPath = resolveRelativeAssetPath(opts.relPath || '', trimmed);
+          if (!resolvedPath) return fullMatch;
+          const qp = new URLSearchParams({ path: resolvedPath });
+          if (opts.cwd) qp.set('cwd', opts.cwd);
+          if (opts.agentId) qp.set('agentId', opts.agentId);
+          qp.set('mt', opts.mediaTicket);
+          const streamHref = `${originPrefix}/api/hosts/${encodeURIComponent(opts.hostId)}/fs/stream?${qp.toString()}`;
+          return `${attrName}=${quote}${streamHref}${quote}`;
         }
-        const resolvedPath = resolveRelativeAssetPath(opts.relPath || '', trimmed);
-        if (!resolvedPath) return fullMatch;
-        const qp = new URLSearchParams({ path: resolvedPath });
-        if (opts.cwd) qp.set('cwd', opts.cwd);
-        if (opts.agentId) qp.set('agentId', opts.agentId);
-        qp.set('mt', opts.mediaTicket);
-        const streamHref = `${originPrefix}/api/hosts/${encodeURIComponent(opts.hostId)}/fs/stream?${qp.toString()}`;
-        return `${attrName}=${quote}${streamHref}${quote}`;
+      );
+
+    const rawBlockRe = /(<(?:script|style)\b[^>]*>)([\s\S]*?)(<\/(?:script|style)\s*>)/gi;
+    let rebuilt = '';
+    let lastIdx = 0;
+    for (const match of html.matchAll(rawBlockRe)) {
+      const idx = match.index ?? 0;
+      if (idx > lastIdx) {
+        rebuilt += rewriteAttrsInHtml(html.slice(lastIdx, idx));
       }
-    );
+      rebuilt += rewriteAttrsInHtml(match[1]) + match[2] + match[3];
+      lastIdx = idx + match[0].length;
+    }
+    if (lastIdx < html.length) {
+      rebuilt += rewriteAttrsInHtml(html.slice(lastIdx));
+    }
+    html = rebuilt;
   }
 
   // Inject zero-dependency mobile auto-fit scaling + touch slide navigation adapter
   // (runs after asset rewriting so adapter code is untouched and keeps full sandbox/CSP isolation).
-  if (opts.disableMobileAdapter !== true) {
-    const adapterScript = buildMobileFitAndSlideAdapterScript(opts.fitMode || 'fit', opts.lang || 'zh');
+  const tailScripts = [];
+  if (isInlineEmbed && opts.embedId) {
+    tailScripts.push(buildInlineEmbedHeightReporterScript(opts.embedId));
+  }
+  if (opts.disableMobileAdapter !== true && !isInlineEmbed) {
+    tailScripts.push(buildMobileFitAndSlideAdapterScript(opts.fitMode || 'fit', opts.lang || 'zh'));
+  }
+  if (tailScripts.length > 0) {
+    const adapterScript = tailScripts.join('');
     if (/<\/body>/i.test(html)) {
       html = html.replace(/<\/body>/i, `${adapterScript}</body>`);
     } else if (/<\/html>/i.test(html)) {

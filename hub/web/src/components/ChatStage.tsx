@@ -105,7 +105,6 @@ export function ChatStage() {
         <input
           type="file"
           id="chatImageInput"
-          accept="image/*"
           multiple
           style="display:none;"
           onChange={e => (window as any).onChatImageSelected?.(e, 'chat')}
@@ -179,15 +178,15 @@ export function ChatStage() {
                 type="button"
                 class="voice-btn composer-mini-btn image-upload-btn"
                 id="chatImageBtn"
-                title="从手机相册上传截图或照片"
-                aria-label="上传截图或照片"
+                title="上传图片或文档（PDF / Word / PPT 等）"
+                aria-label="上传图片或文件"
                 onClick={e => {
                   e.preventDefault();
                   e.stopPropagation();
                   (window as any).triggerImagePicker?.('chat');
                 }}
               >
-                🖼️
+                📎
               </button>
               <button
                 type="button"
