@@ -400,6 +400,7 @@ export const sessionSyncMethods = {
       }
     }
 
+    let deltaApplied = false
     if (!record) {
       const trust = incomingIdentity?.publicKey
         ? {
@@ -434,10 +435,29 @@ export const sessionSyncMethods = {
           : {}),
         dshStats: payload.dshStats ?? {},
         bridgeState: payload.bridgeState ?? { tasks: [], approvals: [], workspaces: [] },
+        ...(payload.bridgeState && payload.bridgeStateSig
+          ? { _lastBridgeStateSig: String(payload.bridgeStateSig) }
+          : {}),
         commands: [],
         recentResults: [],
       }
       this.hosts.set(hostId, record)
+      if (this.transcriptStore && Array.isArray(payload.bridgeState?.tasks)) {
+        for (const task of payload.bridgeState.tasks) {
+          if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) continue
+          if (task.wireTruncated || task.historyTextTruncated) continue
+          this.transcriptStore.put(hostId, task.id, {
+            transcript: task.transcript,
+            sessionRev: task.sessionRev || '',
+            totalCount: Math.max(
+              Number(task.totalTranscriptCount) || 0,
+              Number(task.messageCount) || 0,
+              task.transcript.length,
+            ),
+            at: now,
+          })
+        }
+      }
     } else {
       record.hostName = hostName
       record.platform = payload.platform || record.platform
@@ -494,6 +514,82 @@ export const sessionSyncMethods = {
               })
             }
           }
+        } else if (payload.deltaHeartbeat && payload.bridgeStateDelta && record.bridgeState) {
+          const delta = payload.bridgeStateDelta
+          const baseSigMatches = Boolean(
+            record._lastBridgeStateSig
+            && delta.baseSig
+            && record._lastBridgeStateSig === String(delta.baseSig)
+            && Array.isArray(delta.taskOrder),
+          )
+          if (baseSigMatches) {
+            const existingById = new Map()
+            for (const t of record.bridgeState.tasks || []) {
+              if (t?.id) existingById.set(t.id, t)
+            }
+            if (Array.isArray(delta.removedTaskIds)) {
+              for (const rid of delta.removedTaskIds) {
+                existingById.delete(String(rid || ''))
+              }
+            }
+            const upsertedList = Array.isArray(delta.upsertedTasks) ? delta.upsertedTasks : []
+            for (const ut of upsertedList) {
+              if (ut?.id) existingById.set(ut.id, ut)
+            }
+            const nextTasks = []
+            let missingOrderId = false
+            for (const tid of delta.taskOrder) {
+              const found = existingById.get(tid)
+              if (!found) {
+                missingOrderId = true
+                break
+              }
+              nextTasks.push(found)
+            }
+            if (!missingOrderId) {
+              const nextBridgeState = {
+                ...record.bridgeState,
+                tasks: nextTasks,
+                taskCount: Number(delta.taskCount) || nextTasks.length,
+              }
+              if (Array.isArray(delta.approvals)) nextBridgeState.approvals = delta.approvals
+              if (delta.turbo !== undefined) nextBridgeState.turbo = delta.turbo
+              if (delta.systemTelemetry !== undefined) nextBridgeState.systemTelemetry = delta.systemTelemetry
+              if (delta.meta && typeof delta.meta === 'object') {
+                const prevPolicy = record.bridgeState?.permissionPolicy
+                const nextPolicy = delta.meta.permissionPolicy
+                Object.assign(nextBridgeState, delta.meta)
+                if (
+                  prevPolicy
+                  && typeof prevPolicy === 'object'
+                  && nextPolicy !== undefined
+                  && Number(prevPolicy.updatedAt || 0) > Number(nextPolicy?.updatedAt || 0)
+                ) {
+                  nextBridgeState.permissionPolicy = prevPolicy
+                }
+              }
+              record.bridgeState = nextBridgeState
+              const nextSig = String(delta.nextSig || payload.bridgeStateSig || '')
+              if (nextSig) record._lastBridgeStateSig = nextSig
+              deltaApplied = true
+              if (this.transcriptStore && upsertedList.length > 0) {
+                for (const task of upsertedList) {
+                  if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) continue
+                  if (task.wireTruncated || task.historyTextTruncated) continue
+                  this.transcriptStore.put(hostId, task.id, {
+                    transcript: task.transcript,
+                    sessionRev: task.sessionRev || '',
+                    totalCount: Math.max(
+                      Number(task.totalTranscriptCount) || 0,
+                      Number(task.messageCount) || 0,
+                      task.transcript.length,
+                    ),
+                    at: now,
+                  })
+                }
+              }
+            }
+          }
         } else if (payload.liteHeartbeat && record.bridgeState && payload.systemTelemetry) {
           record.bridgeState.systemTelemetry = payload.systemTelemetry
         }
@@ -503,12 +599,15 @@ export const sessionSyncMethods = {
     const existingTasksCount = Array.isArray(record?.bridgeState?.tasks) ? record.bridgeState.tasks.length : 0
     const expectedTasksCount = Number(payload.expectedTaskCount) || 0
     const needFullSync = Boolean(
-      payload.liteHeartbeat
-      && (
-        !record?._lastBridgeStateSig
-        || (payload.bridgeStateSig && record._lastBridgeStateSig !== String(payload.bridgeStateSig))
-        || (expectedTasksCount > 0 && existingTasksCount === 0)
-      ),
+      (
+        payload.liteHeartbeat
+        && (
+          !record?._lastBridgeStateSig
+          || (payload.bridgeStateSig && record._lastBridgeStateSig !== String(payload.bridgeStateSig))
+          || (expectedTasksCount > 0 && existingTasksCount === 0)
+        )
+      )
+      || (payload.deltaHeartbeat && !deltaApplied && !isStaleSnapshot),
     )
 
     if (!this.activeHostId) {
@@ -575,9 +674,10 @@ export const sessionSyncMethods = {
     }
 
     let urgentStateTransition = false
-    if ((payload.bridgeState || Array.isArray(payload.liveApprovalCodes)) && !isStaleSnapshot) {
-      const rawCodes = payload.bridgeState
-        ? (Array.isArray(payload.bridgeState.approvals) ? payload.bridgeState.approvals.map(a => a?.code) : [])
+    const effectiveBridgeState = payload.bridgeState || (deltaApplied ? record.bridgeState : null)
+    if ((effectiveBridgeState || Array.isArray(payload.liveApprovalCodes)) && !isStaleSnapshot) {
+      const rawCodes = effectiveBridgeState
+        ? (Array.isArray(effectiveBridgeState.approvals) ? effectiveBridgeState.approvals.map(a => a?.code) : [])
         : payload.liveApprovalCodes
       const liveCodes = new Set(
         (rawCodes || []).map(c => String(c || '').trim().toUpperCase()).filter(Boolean),
@@ -591,8 +691,8 @@ export const sessionSyncMethods = {
           entry.expiresAt = now + APPROVAL_SETTLED_COOL_MS
         }
       }
-      if (payload.bridgeState) {
-        urgentStateTransition = Boolean(this.detectAndTriggerWebPush(hostId, hostName, payload.bridgeState))
+      if (effectiveBridgeState) {
+        urgentStateTransition = Boolean(this.detectAndTriggerWebPush(hostId, hostName, effectiveBridgeState))
       }
     }
 
@@ -815,6 +915,7 @@ export const sessionSyncMethods = {
 
     return {
       ok: true,
+      supportsDeltaHeartbeat: true,
       staleSnapshotIgnored: isStaleSnapshot,
       ...(needFullSync ? { needFullSync: true } : {}),
       activeHostId: this.activeHostId,

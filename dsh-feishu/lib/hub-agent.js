@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { createCipheriv, randomBytes } from 'node:crypto'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -74,58 +74,229 @@ import {
 } from './permission-policy.js'
 import { redactText, safeError } from './redact.js'
 
-function redactOutboundBridgeState(state) {
-  if (!state || typeof state !== 'object') return state
+function redactOutboundTask(t) {
+  if (!t || typeof t !== 'object') return t
   const redactStr = v => (typeof v === 'string' && v ? redactText(v) : v)
-  if (Array.isArray(state.tasks)) {
-    for (const t of state.tasks) {
-      if (!t || typeof t !== 'object') continue
-      if (t.lastOutput) t.lastOutput = redactStr(t.lastOutput)
-      if (t.runningSummary) t.runningSummary = redactStr(t.runningSummary)
-      if (t.preview) t.preview = redactStr(t.preview)
-      if (Array.isArray(t.transcript)) {
-        for (const m of t.transcript) {
-          if (!m || typeof m !== 'object') continue
-          if (m.text) m.text = redactStr(m.text)
-          if (m.thinking) m.thinking = redactStr(m.thinking)
-          if (Array.isArray(m.tools)) {
-            for (const tl of m.tools) {
-              if (!tl || typeof tl !== 'object') continue
-              if (tl.commandLine) tl.commandLine = redactStr(tl.commandLine)
-              if (tl.summary) tl.summary = redactStr(tl.summary)
-            }
-          }
-          if (Array.isArray(m.toolCalls)) {
-            for (const tc of m.toolCalls) {
-              if (!tc || typeof tc !== 'object') continue
-              if (tc.argsSummary) tc.argsSummary = redactStr(tc.argsSummary)
-            }
-          }
+  if (t.lastOutput) t.lastOutput = redactStr(t.lastOutput)
+  if (t.runningSummary) t.runningSummary = redactStr(t.runningSummary)
+  if (t.preview) t.preview = redactStr(t.preview)
+  if (Array.isArray(t.transcript)) {
+    for (const m of t.transcript) {
+      if (!m || typeof m !== 'object') continue
+      if (m.text) m.text = redactStr(m.text)
+      if (m.thinking) m.thinking = redactStr(m.thinking)
+      if (Array.isArray(m.tools)) {
+        for (const tl of m.tools) {
+          if (!tl || typeof tl !== 'object') continue
+          if (tl.commandLine) tl.commandLine = redactStr(tl.commandLine)
+          if (tl.summary) tl.summary = redactStr(tl.summary)
         }
       }
-      if (t.pendingApproval && typeof t.pendingApproval === 'object') {
-        const pa = t.pendingApproval
-        if (pa.commandLine) pa.commandLine = redactStr(pa.commandLine)
-        if (pa.command) pa.command = redactStr(pa.command)
-        if (pa.reason) pa.reason = redactStr(pa.reason)
-        if (pa.subtitle) pa.subtitle = redactStr(pa.subtitle)
-        if (pa.summary) pa.summary = redactStr(pa.summary)
-        if (pa.toolInput) delete pa.toolInput
+      if (Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) {
+          if (!tc || typeof tc !== 'object') continue
+          if (tc.argsSummary) tc.argsSummary = redactStr(tc.argsSummary)
+        }
       }
+    }
+  }
+  if (t.pendingApproval && typeof t.pendingApproval === 'object') {
+    const pa = t.pendingApproval
+    if (pa.commandLine) pa.commandLine = redactStr(pa.commandLine)
+    if (pa.command) pa.command = redactStr(pa.command)
+    if (pa.reason) pa.reason = redactStr(pa.reason)
+    if (pa.subtitle) pa.subtitle = redactStr(pa.subtitle)
+    if (pa.summary) pa.summary = redactStr(pa.summary)
+    if (pa.toolInput) delete pa.toolInput
+  }
+  return t
+}
+
+function redactOutboundApprovals(approvals) {
+  if (!Array.isArray(approvals)) return approvals
+  const redactStr = v => (typeof v === 'string' && v ? redactText(v) : v)
+  return approvals.map(a => {
+    if (!a || typeof a !== 'object') return a
+    const copy = { ...a }
+    if (copy.commandLine) copy.commandLine = redactStr(copy.commandLine)
+    if (copy.command) copy.command = redactStr(copy.command)
+    if (copy.reason) copy.reason = redactStr(copy.reason)
+    if (copy.subtitle) copy.subtitle = redactStr(copy.subtitle)
+    if (copy.summary) copy.summary = redactStr(copy.summary)
+    if (copy.toolInput) delete copy.toolInput
+    return copy
+  })
+}
+
+function redactOutboundBridgeState(state) {
+  if (!state || typeof state !== 'object') return state
+  if (Array.isArray(state.tasks)) {
+    for (const t of state.tasks) {
+      redactOutboundTask(t)
     }
   }
   if (Array.isArray(state.approvals)) {
-    for (const a of state.approvals) {
-      if (!a || typeof a !== 'object') continue
-      if (a.commandLine) a.commandLine = redactStr(a.commandLine)
-      if (a.command) a.command = redactStr(a.command)
-      if (a.reason) a.reason = redactStr(a.reason)
-      if (a.subtitle) a.subtitle = redactStr(a.subtitle)
-      if (a.summary) a.summary = redactStr(a.summary)
-      if (a.toolInput) delete a.toolInput
-    }
+    state.approvals = redactOutboundApprovals(state.approvals)
   }
   return state
+}
+
+export function computeSingleTaskSig(t) {
+  if (!t || typeof t !== 'object') return ''
+  const tr = Array.isArray(t.transcript) ? t.transcript : []
+  const last = tr.at(-1)
+  return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${t.model || ''}:${t.pendingApproval?.code || ''}`
+}
+
+export function computeBridgeMetaSig(bridgeState = {}) {
+  const wsSig = Array.isArray(bridgeState.workspaces)
+    ? bridgeState.workspaces.map(w => (typeof w === 'string' ? w : `${w?.name || ''}:${w?.cwd || ''}`)).join('|')
+    : ''
+  const pluginsSig = Array.isArray(bridgeState.antigravityPlugins)
+    ? bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
+    : ''
+  const agySt = bridgeState.antigravityStatus
+  const agyStatusSig = agySt
+    ? `${agySt.mode || ''}:${agySt.hasCli ? 1 : 0}:${agySt.cliAuthenticated === true ? 1 : agySt.cliAuthenticated === false ? 0 : -1}:${agySt.installing ? 1 : 0}:${agySt.installError || ''}`
+    : ''
+  const permPol = bridgeState.permissionPolicy
+  const permPolSig = permPol
+    ? `${permPol.updatedAt || 0}:${permPol.defaultMode || ''}:${Object.keys(permPol.harnesses || {}).length}:${Object.keys(permPol.conversations || {}).length}`
+    : ''
+  const mcKeys = bridgeState.modelCatalog && typeof bridgeState.modelCatalog === 'object'
+    ? Object.entries(bridgeState.modelCatalog).map(([k, v]) => `${k}:${Array.isArray(v?.models) ? v.models.length : (Array.isArray(v) ? v.length : 0)}:${v?.defaultLabel || ''}`).join('|')
+    : ''
+  return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsSig}#${pluginsSig}#${agyStatusSig}#${permPolSig}#${mcKeys}`
+}
+
+function compactSingleTaskForHeartbeat(task, { isHotSession }) {
+  if (!task || typeof task !== 'object') return task
+  const maxMsgs = isHotSession ? 16 : 4
+  const rawTr = Array.isArray(task.transcript) ? task.transcript : []
+  const totalTranscriptCount = Math.max(
+    Number(task.totalTranscriptCount) || 0,
+    Number(task.messageCount) || 0,
+    rawTr.length,
+  )
+
+  let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
+  // For hot sessions (16 recent messages kept intact), omitting older history >16 is normal pagination
+  // tracked by totalTranscriptCount/hasMoreTranscript — do NOT mark wireTruncated unless actual message text is truncated.
+  let outboundTruncated = !isHotSession && slicedTr.length < rawTr.length
+  if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
+    const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
+    if (lastUser) {
+      slicedTr = [
+        {
+          role: 'user',
+          text: typeof lastUser.text === 'string' ? lastUser.text.slice(0, 600) : '',
+          ...(lastUser.time ? { time: lastUser.time } : {}),
+          ...(typeof lastUser.stepIndex === 'number' && Number.isFinite(lastUser.stepIndex)
+            ? { stepIndex: lastUser.stepIndex }
+            : {}),
+        },
+        ...slicedTr.slice(-Math.max(1, maxMsgs - 1)),
+      ]
+    }
+  }
+
+  const recentCutoff = Math.max(0, slicedTr.length - 4)
+  let lastAssistantIdx = -1
+  for (let i = slicedTr.length - 1; i >= 0; i -= 1) {
+    if (slicedTr[i]?.role === 'assistant') {
+      lastAssistantIdx = i
+      break
+    }
+  }
+
+  const compactTranscript = slicedTr.map((m, mIdx) => {
+    if (!m || typeof m !== 'object') return m
+    const { toolCalls: rawToolCalls, tools: rawToolsField, thinking: rawThinking, ...mRest } = m
+    const rawTools = Array.isArray(rawToolsField) && rawToolsField.length > 0
+      ? rawToolsField
+      : Array.isArray(rawToolCalls)
+        ? rawToolCalls
+        : []
+    if (m.role !== 'assistant') {
+      const maxUserText = isHotSession ? 12000 : 2400
+      const userTrunc = typeof mRest.text === 'string' && mRest.text.length > maxUserText
+      if (userTrunc) outboundTruncated = true
+      const text = userTrunc ? mRest.text.slice(0, maxUserText) : mRest.text
+      return { ...mRest, text }
+    }
+    const isLatestAsst = mIdx === lastAssistantIdx
+    const isHotRecent = isHotSession && (mIdx >= recentCutoff || isLatestAsst)
+    const maxText = isLatestAsst && isHotSession
+      ? 48000
+      : isHotRecent
+        ? 8000
+        : isHotSession
+          ? 2400
+          : isLatestAsst
+            ? 2400
+            : 600
+    const maxThink = isLatestAsst && isHotSession
+      ? 4000
+      : isHotRecent
+        ? 500
+        : 0
+    const maxTools = isLatestAsst && isHotSession
+      ? 16
+      : isHotRecent
+        ? 8
+        : isHotSession
+          ? 4
+          : isLatestAsst
+            ? 2
+            : 0
+    const maxCmd = isLatestAsst && isHotSession ? 500 : isHotRecent ? 160 : 100
+    const textTrunc = typeof mRest.text === 'string' && mRest.text.length > maxText
+    if (textTrunc) outboundTruncated = true
+    const text = textTrunc ? mRest.text.slice(0, maxText) : mRest.text
+    const thinking = maxThink === 0
+      ? ''
+      : typeof rawThinking === 'string' && rawThinking.length > maxThink
+        ? `${rawThinking.slice(0, maxThink)}\n...(历史思考已折叠)...`
+        : (rawThinking || '')
+    const tools = rawTools.slice(0, maxTools).map(tl =>
+      typeof tl === 'string'
+        ? { name: tl, id: '', summary: '', commandLine: '' }
+        : {
+          name: tl?.name || 'tool',
+          ...(tl?.id ? { id: tl.id } : {}),
+          ...(tl?.summary ? { summary: String(tl.summary).slice(0, 160) } : {}),
+          ...(tl?.commandLine ? { commandLine: String(tl.commandLine).slice(0, maxCmd) } : {}),
+          ...(tl?.status ? { status: tl.status } : {}),
+        },
+    )
+    return {
+      ...mRest,
+      text,
+      ...(thinking ? { thinking } : {}),
+      tools,
+    }
+  })
+
+  const changedFiles = Array.isArray(task.changedFiles)
+    ? (isHotSession ? task.changedFiles.slice(-20) : task.changedFiles.slice(-8))
+    : task.changedFiles
+  const artifacts = Array.isArray(task.artifacts)
+    ? (isHotSession ? task.artifacts.slice(0, 12) : task.artifacts.slice(0, 6))
+    : task.artifacts
+
+  const { recentActivity: _omitRecentActivity, ...taskRest } = task
+  return {
+    ...taskRest,
+    ...(typeof taskRest.lastOutput === 'string' && taskRest.lastOutput.length > (isHotSession ? 1600 : 400)
+      ? { lastOutput: taskRest.lastOutput.slice(0, isHotSession ? 1600 : 400) }
+      : {}),
+    changedFiles,
+    artifacts,
+    messageCount: totalTranscriptCount,
+    totalTranscriptCount,
+    ...(outboundTruncated ? { wireTruncated: true } : {}),
+    transcript: compactTranscript,
+  }
 }
 
 /**
@@ -150,132 +321,7 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
       topRecentTaskIds.has(task.id) ||
       taskIdx < 6 ||
       taskRecentTs >= recentActiveCutoffMs
-    const maxMsgs = isHotSession ? 16 : 4
-    const rawTr = Array.isArray(task.transcript) ? task.transcript : []
-    const totalTranscriptCount = Math.max(
-      Number(task.totalTranscriptCount) || 0,
-      Number(task.messageCount) || 0,
-      rawTr.length,
-    )
-
-    let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
-    // For hot sessions (16 recent messages kept intact), omitting older history >16 is normal pagination
-    // tracked by totalTranscriptCount/hasMoreTranscript — do NOT mark wireTruncated unless actual message text is truncated.
-    let outboundTruncated = !isHotSession && slicedTr.length < rawTr.length
-    if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
-      const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
-      if (lastUser) {
-        slicedTr = [
-          {
-            role: 'user',
-            text: typeof lastUser.text === 'string' ? lastUser.text.slice(0, 600) : '',
-            ...(lastUser.time ? { time: lastUser.time } : {}),
-            ...(typeof lastUser.stepIndex === 'number' && Number.isFinite(lastUser.stepIndex)
-              ? { stepIndex: lastUser.stepIndex }
-              : {}),
-          },
-          ...slicedTr.slice(-Math.max(1, maxMsgs - 1)),
-        ]
-      }
-    }
-
-    const recentCutoff = Math.max(0, slicedTr.length - 4)
-    let lastAssistantIdx = -1
-    for (let i = slicedTr.length - 1; i >= 0; i -= 1) {
-      if (slicedTr[i]?.role === 'assistant') {
-        lastAssistantIdx = i
-        break
-      }
-    }
-
-    const compactTranscript = slicedTr.map((m, mIdx) => {
-      if (!m || typeof m !== 'object') return m
-      const { toolCalls: rawToolCalls, tools: rawToolsField, thinking: rawThinking, ...mRest } = m
-      const rawTools = Array.isArray(rawToolsField) && rawToolsField.length > 0
-        ? rawToolsField
-        : Array.isArray(rawToolCalls)
-          ? rawToolCalls
-          : []
-      if (m.role !== 'assistant') {
-        const maxUserText = isHotSession ? 12000 : 2400
-        const userTrunc = typeof mRest.text === 'string' && mRest.text.length > maxUserText
-        if (userTrunc) outboundTruncated = true
-        const text = userTrunc ? mRest.text.slice(0, maxUserText) : mRest.text
-        return { ...mRest, text }
-      }
-      const isLatestAsst = mIdx === lastAssistantIdx
-      const isHotRecent = isHotSession && (mIdx >= recentCutoff || isLatestAsst)
-      const maxText = isLatestAsst && isHotSession
-        ? 48000
-        : isHotRecent
-          ? 8000
-          : isHotSession
-            ? 2400
-            : isLatestAsst
-              ? 2400
-              : 600
-      const maxThink = isLatestAsst && isHotSession
-        ? 4000
-        : isHotRecent
-          ? 500
-          : 0
-      const maxTools = isLatestAsst && isHotSession
-        ? 16
-        : isHotRecent
-          ? 8
-          : isHotSession
-            ? 4
-            : isLatestAsst
-              ? 2
-              : 0
-      const maxCmd = isLatestAsst && isHotSession ? 500 : isHotRecent ? 160 : 100
-      const textTrunc = typeof mRest.text === 'string' && mRest.text.length > maxText
-      if (textTrunc) outboundTruncated = true
-      const text = textTrunc ? mRest.text.slice(0, maxText) : mRest.text
-      const thinking = maxThink === 0
-        ? ''
-        : typeof rawThinking === 'string' && rawThinking.length > maxThink
-          ? `${rawThinking.slice(0, maxThink)}\n...(历史思考已折叠)...`
-          : (rawThinking || '')
-      const tools = rawTools.slice(0, maxTools).map(tl =>
-        typeof tl === 'string'
-          ? { name: tl, id: '', summary: '', commandLine: '' }
-          : {
-            name: tl?.name || 'tool',
-            ...(tl?.id ? { id: tl.id } : {}),
-            ...(tl?.summary ? { summary: String(tl.summary).slice(0, 160) } : {}),
-            ...(tl?.commandLine ? { commandLine: String(tl.commandLine).slice(0, maxCmd) } : {}),
-            ...(tl?.status ? { status: tl.status } : {}),
-          },
-      )
-      return {
-        ...mRest,
-        text,
-        ...(thinking ? { thinking } : {}),
-        tools,
-      }
-    })
-
-    const changedFiles = Array.isArray(task.changedFiles)
-      ? (isHotSession ? task.changedFiles.slice(-20) : task.changedFiles.slice(-8))
-      : task.changedFiles
-    const artifacts = Array.isArray(task.artifacts)
-      ? (isHotSession ? task.artifacts.slice(0, 12) : task.artifacts.slice(0, 6))
-      : task.artifacts
-
-    const { recentActivity: _omitRecentActivity, ...taskRest } = task
-    return {
-      ...taskRest,
-      ...(typeof taskRest.lastOutput === 'string' && taskRest.lastOutput.length > (isHotSession ? 1600 : 400)
-        ? { lastOutput: taskRest.lastOutput.slice(0, isHotSession ? 1600 : 400) }
-        : {}),
-      changedFiles,
-      artifacts,
-      messageCount: totalTranscriptCount,
-      totalTranscriptCount,
-      ...(outboundTruncated ? { wireTruncated: true } : {}),
-      transcript: compactTranscript,
-    }
+    return compactSingleTaskForHeartbeat(task, { isHotSession })
   })
 
   return {
@@ -476,6 +522,12 @@ export class HubAgent {
     this.sessionRefPathCache = new Map()
     this.lastStatsAt = 0
     this.lastAckedBridgeStateSig = ''
+    this.lastRawBridgeStateSig = ''
+    this.lastAckedTaskSigs = new Map()
+    this.lastAckedTaskOrder = []
+    this.lastAckedMetaSig = ''
+    this.outboundTaskCache = new Map()
+    this.hubSupportsDeltaHeartbeat = false
     this.lastFullHeartbeatAt = 0
     this.cachedAdaptersHealth = []
     this.lastAdaptersHealthAt = 0
@@ -839,6 +891,7 @@ export class HubAgent {
             brainDirs: this.config.antigravityBrainDirs || undefined,
             dshHome: this.config.dshHome,
             maxSessions: agyLimit,
+            maxMessages: 16,
             importantExempt: Boolean(syncPol.pinnedExemptFromLimit),
             maxInactiveDays: Number(syncPol.hideInactiveDays || 0),
             settledApprovals: this.settledAgyApprovals,
@@ -1743,15 +1796,61 @@ export class HubAgent {
     return this.identity
   }
 
+  resetHeartbeatSyncAnchor() {
+    this.lastAckedBridgeStateSig = ''
+    this.lastRawBridgeStateSig = ''
+    this.lastAckedTaskSigs.clear()
+    this.lastAckedTaskOrder = []
+    this.lastAckedMetaSig = ''
+  }
+
+  buildCompactedRedactedBridgeStateCached(bridgeState, now = Date.now()) {
+    if (!bridgeState || typeof bridgeState !== 'object') return bridgeState
+    const rawTasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+    const recentActiveCutoffMs = now - 60 * 60 * 1000
+    const topRecentTaskIds = pickTopRecentTaskIds(rawTasks, 8)
+    const seenIds = new Set()
+    const tasks = rawTasks.map((task, taskIdx) => {
+      if (!task || typeof task !== 'object') return task
+      const isRunningOrApproval = task.status === 'running' || task.status === 'approval'
+      const taskRecentTs = getTaskRecentTimestamp(task)
+      const isHotSession =
+        isRunningOrApproval ||
+        Boolean(task.pinned) ||
+        topRecentTaskIds.has(task.id) ||
+        taskIdx < 6 ||
+        taskRecentTs >= recentActiveCutoffMs
+      const tid = String(task.id || '')
+      if (tid) seenIds.add(tid)
+      const rawKey = tid ? `${computeSingleTaskSig(task)}|h=${isHotSession ? 1 : 0}` : ''
+      const cached = tid ? this.outboundTaskCache.get(tid) : null
+      if (cached && cached.rawKey === rawKey) {
+        return cached.task
+      }
+      const nextTask = redactOutboundTask(compactSingleTaskForHeartbeat(task, { isHotSession }))
+      if (tid) {
+        this.outboundTaskCache.set(tid, { rawKey, task: nextTask })
+      }
+      return nextTask
+    })
+    for (const k of this.outboundTaskCache.keys()) {
+      if (!seenIds.has(k)) this.outboundTaskCache.delete(k)
+    }
+    while (this.outboundTaskCache.size > 200) {
+      const oldest = this.outboundTaskCache.keys().next().value
+      if (!oldest) break
+      this.outboundTaskCache.delete(oldest)
+    }
+    return {
+      ...bridgeState,
+      tasks,
+      approvals: redactOutboundApprovals(bridgeState.approvals),
+    }
+  }
+
   computeBridgeStateSig(bridgeState = {}) {
     const tasksSig = Array.isArray(bridgeState.tasks)
-      ? bridgeState.tasks
-        .map(t => {
-          const tr = Array.isArray(t.transcript) ? t.transcript : []
-          const last = tr.at(-1)
-          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${t.model || ''}:${t.pendingApproval?.code || ''}`
-        })
-        .join('|')
+      ? bridgeState.tasks.map(computeSingleTaskSig).join('|')
       : ''
     const appSig = Array.isArray(bridgeState.approvals)
       ? bridgeState.approvals.map(a => `${a.code}:${a.promptTitle || ''}:${a.reason || ''}`).join('|')
@@ -1768,7 +1867,8 @@ export class HubAgent {
     const permPolSig = permPol
       ? `${permPol.updatedAt || 0}:${permPol.defaultMode || ''}:${Object.keys(permPol.harnesses || {}).length}:${Object.keys(permPol.conversations || {}).length}`
       : ''
-    return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${agyStatusSig}#${permPolSig}`
+    const rawSig = `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${agyStatusSig}#${permPolSig}`
+    return createHash('sha1').update(rawSig).digest('hex')
   }
 
   applyAgyAcpErrorOverlay(rawAgySess, acpErr, now = Date.now()) {
@@ -2303,25 +2403,108 @@ export class HubAgent {
           execImpl: this.execImpl,
         })
       } catch { }
-      // Compact BEFORE redacting so 19 regex passes only scan the retained outbound slice (~90% less work)
-      const outboundBridgeState = redactOutboundBridgeState(
-        compactOutboundBridgeStateForHeartbeat(bridgeState, capturedAt),
-      )
-      this.hasActiveWork = Boolean(
-        (outboundBridgeState.approvals && outboundBridgeState.approvals.length > 0)
-        || (outboundBridgeState.tasks || []).some(t => t?.status === 'running' || t?.status === 'approval'),
-      )
-      const bridgeStateSig = this.computeBridgeStateSig(outboundBridgeState)
-      const isLiteHeartbeat = Boolean(
+      // Fast pre-check BEFORE compacting + 19-regex redaction: if nothing in raw bridgeState changed
+      // within the 5-min safety resync window, skip compaction & redaction completely (saves ~90% idle CPU).
+      const rawBridgeSig = this.computeBridgeStateSig(bridgeState)
+      const withinFullResyncWindow = capturedAt - this.lastFullHeartbeatAt < 5 * 60_000
+      const fastUnchangedLite = Boolean(
         this.lastAckedBridgeStateSig
-        && this.lastAckedBridgeStateSig === bridgeStateSig
-        && capturedAt - this.lastFullHeartbeatAt < 60_000,
+        && this.lastRawBridgeStateSig
+        && this.lastRawBridgeStateSig === rawBridgeSig
+        && withinFullResyncWindow,
       )
+      let outboundBridgeState = null
+      let bridgeStateSig = this.lastAckedBridgeStateSig
+      let nextTaskSigs = null
+      let nextTaskOrder = null
+      let nextMetaSig = ''
+      let isLiteHeartbeat = fastUnchangedLite
+      let isDeltaHeartbeat = false
+      let bridgeStateDelta = null
+
+      if (fastUnchangedLite) {
+        this.hasActiveWork = Boolean(
+          (bridgeState.approvals && bridgeState.approvals.length > 0)
+          || (bridgeState.tasks || []).some(t => t?.status === 'running' || t?.status === 'approval'),
+        )
+      } else {
+        // Per-task memoized compact + redact: unchanged tasks reuse cached redacted objects in O(1)
+        outboundBridgeState = this.buildCompactedRedactedBridgeStateCached(bridgeState, capturedAt)
+        this.hasActiveWork = Boolean(
+          (outboundBridgeState.approvals && outboundBridgeState.approvals.length > 0)
+          || (outboundBridgeState.tasks || []).some(t => t?.status === 'running' || t?.status === 'approval'),
+        )
+        bridgeStateSig = this.computeBridgeStateSig(outboundBridgeState)
+        nextTaskSigs = new Map()
+        nextTaskOrder = []
+        for (const t of outboundBridgeState.tasks || []) {
+          if (!t?.id) continue
+          nextTaskOrder.push(t.id)
+          nextTaskSigs.set(t.id, computeSingleTaskSig(t))
+        }
+        nextMetaSig = computeBridgeMetaSig(outboundBridgeState)
+        isLiteHeartbeat = Boolean(
+          this.lastAckedBridgeStateSig
+          && this.lastAckedBridgeStateSig === bridgeStateSig
+          && withinFullResyncWindow,
+        )
+        if (
+          !isLiteHeartbeat
+          && this.hubSupportsDeltaHeartbeat
+          && this.lastAckedBridgeStateSig
+          && this.lastAckedTaskSigs.size > 0
+          && withinFullResyncWindow
+        ) {
+          const upsertedTasks = []
+          for (const t of outboundBridgeState.tasks || []) {
+            if (!t?.id) continue
+            if (this.lastAckedTaskSigs.get(t.id) !== nextTaskSigs.get(t.id)) {
+              upsertedTasks.push(t)
+            }
+          }
+          const removedTaskIds = []
+          for (const prevId of this.lastAckedTaskSigs.keys()) {
+            if (!nextTaskSigs.has(prevId)) removedTaskIds.push(prevId)
+          }
+          const totalTasks = outboundBridgeState.tasks?.length || 0
+          if (totalTasks >= 2 && upsertedTasks.length <= Math.max(1, Math.floor(totalTasks * 0.6))) {
+            const metaChanged = nextMetaSig !== this.lastAckedMetaSig
+            isDeltaHeartbeat = true
+            bridgeStateDelta = {
+              baseSig: this.lastAckedBridgeStateSig,
+              nextSig: bridgeStateSig,
+              taskCount: outboundBridgeState.taskCount,
+              taskOrder: nextTaskOrder,
+              upsertedTasks,
+              removedTaskIds,
+              approvals: outboundBridgeState.approvals,
+              turbo: outboundBridgeState.turbo,
+              systemTelemetry: outboundBridgeState.systemTelemetry,
+              ...(metaChanged
+                ? {
+                  meta: {
+                    agentVersion: outboundBridgeState.agentVersion,
+                    remoteActive: outboundBridgeState.remoteActive,
+                    feishuConnected: outboundBridgeState.feishuConnected,
+                    workspaces: outboundBridgeState.workspaces,
+                    modelCatalog: outboundBridgeState.modelCatalog,
+                    antigravityPlugins: outboundBridgeState.antigravityPlugins,
+                    antigravityStatus: outboundBridgeState.antigravityStatus,
+                    permissionPolicy: outboundBridgeState.permissionPolicy,
+                  },
+                }
+                : {}),
+            }
+          }
+        }
+      }
       resultsToSend = this.pendingResults.splice(0)
       const acksToSend = [...this.pendingCommandAcks]
       const prewarmedFiles = isLiteHeartbeat
         ? []
-        : await this.collectPrewarmedWalkthroughs(outboundBridgeState.tasks)
+        : await this.collectPrewarmedWalkthroughs(
+          isDeltaHeartbeat ? bridgeStateDelta.upsertedTasks : outboundBridgeState.tasks,
+        )
       const hbPayload = isLiteHeartbeat
         ? {
           hostId: this.config.hostId,
@@ -2336,31 +2519,49 @@ export class HubAgent {
           ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
           liteHeartbeat: true,
           bridgeStateSig,
-          expectedTaskCount: outboundBridgeState.taskCount,
-          liveApprovalCodes: (outboundBridgeState.approvals || [])
+          expectedTaskCount: outboundBridgeState ? outboundBridgeState.taskCount : bridgeState.taskCount,
+          liveApprovalCodes: ((outboundBridgeState ? outboundBridgeState.approvals : bridgeState.approvals) || [])
             .map(a => String(a?.code || '').trim().toUpperCase())
             .filter(Boolean),
-          systemTelemetry: outboundBridgeState.systemTelemetry,
+          systemTelemetry: outboundBridgeState ? outboundBridgeState.systemTelemetry : bridgeState.systemTelemetry,
           commandResults: resultsToSend,
         }
-        : {
-          hostId: this.config.hostId,
-          hostName: this.config.hostName,
-          platform: process.platform,
-          arch: process.arch,
-          identity,
-          syncMeta,
-          supportsCommandAck: true,
-          supportsFileAttachments: true,
-          ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
-          ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
-          dshStats,
-          bridgeState: outboundBridgeState,
-          bridgeStateSig,
-          commandResults: resultsToSend,
-          pushSubscriptionsBackup: this.cachedPushSubscriptions,
-          ...(prewarmedFiles.length > 0 ? { prewarmedFiles } : {}),
-        }
+        : isDeltaHeartbeat
+          ? {
+            hostId: this.config.hostId,
+            hostName: this.config.hostName,
+            platform: process.platform,
+            arch: process.arch,
+            identity,
+            syncMeta,
+            supportsCommandAck: true,
+            supportsFileAttachments: true,
+            ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
+            ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
+            deltaHeartbeat: true,
+            bridgeStateDelta,
+            bridgeStateSig,
+            commandResults: resultsToSend,
+            ...(prewarmedFiles.length > 0 ? { prewarmedFiles } : {}),
+          }
+          : {
+            hostId: this.config.hostId,
+            hostName: this.config.hostName,
+            platform: process.platform,
+            arch: process.arch,
+            identity,
+            syncMeta,
+            supportsCommandAck: true,
+            supportsFileAttachments: true,
+            ...(acksToSend.length > 0 ? { ackedCommandIds: acksToSend } : {}),
+            ...(this.lastHeartbeatFailed ? { afterHeartbeatError: true } : {}),
+            dshStats,
+            bridgeState: outboundBridgeState,
+            bridgeStateSig,
+            commandResults: resultsToSend,
+            pushSubscriptionsBackup: this.cachedPushSubscriptions,
+            ...(prewarmedFiles.length > 0 ? { prewarmedFiles } : {}),
+          }
       const rawBody = JSON.stringify(hbPayload)
       const shouldGzip = this.fetch === globalThis.fetch && rawBody.length > 2048
       const reqBody = shouldGzip ? await gzipAsync(Buffer.from(rawBody, 'utf8'), { level: 3 }) : rawBody
@@ -2419,12 +2620,21 @@ export class HubAgent {
           await Promise.all(data.fsRequests.map(r => this.handleFastFsRequest(r)))
         }
       }
+      if (data.supportsDeltaHeartbeat === true) {
+        this.hubSupportsDeltaHeartbeat = true
+      }
       if (data.needFullSync) {
-        this.lastAckedBridgeStateSig = ''
+        this.resetHeartbeatSyncAnchor()
         this.pendingRetick = true
       } else {
         this.lastAckedBridgeStateSig = bridgeStateSig
-        if (!isLiteHeartbeat) {
+        this.lastRawBridgeStateSig = rawBridgeSig
+        if (!isLiteHeartbeat && nextTaskSigs) {
+          this.lastAckedTaskSigs = nextTaskSigs
+          this.lastAckedTaskOrder = nextTaskOrder || []
+          this.lastAckedMetaSig = nextMetaSig
+        }
+        if (!isLiteHeartbeat && !isDeltaHeartbeat) {
           this.lastFullHeartbeatAt = capturedAt
         }
       }
@@ -2437,7 +2647,7 @@ export class HubAgent {
         if (incomingUpdatedAt > currentUpdatedAt) {
           const applied = this.applySessionSyncPolicy(data.sessionSyncPolicy)
           if (applied.changed) {
-            this.lastAckedBridgeStateSig = ''
+            this.resetHeartbeatSyncAnchor()
             this.scheduleFollowUpTick?.(120)
           }
         }
@@ -2979,7 +3189,7 @@ export class HubAgent {
             }
             this.pendingUserPrompts.delete(targetId)
             this.lastFullHeartbeatAt = 0
-            this.lastAckedBridgeStateSig = ''
+            this.resetHeartbeatSyncAnchor()
             this.pendingRetick = true
             this.scheduleFollowUpTick?.(450)
           }
@@ -3092,7 +3302,7 @@ export class HubAgent {
               }
             }
             if (rememberedConnectRpcFamily || res?.permissionPolicy) {
-              this.lastAckedBridgeStateSig = ''
+              this.resetHeartbeatSyncAnchor()
             }
             this.logger?.log?.(
               `[dsh-feishu] Antigravity ${effectiveType} (${code}, option=${cmd.optionIndex ?? 1}) -> ok=${res?.ok} engine=${res?.engine || 'fallback'} msg=${res?.message || res?.error || ''}`,
@@ -3137,7 +3347,7 @@ export class HubAgent {
               questions: cmd.questions,
             })
             if (extRes?.permissionPolicy) {
-              this.lastAckedBridgeStateSig = ''
+              this.resetHeartbeatSyncAnchor()
             }
             return extRes
           }
@@ -3243,7 +3453,7 @@ export class HubAgent {
               callId: targetCallId,
             })
             if (acpRes?.ok) {
-              if (acpRes.permissionPolicy) this.lastAckedBridgeStateSig = ''
+              if (acpRes.permissionPolicy) this.resetHeartbeatSyncAnchor()
               await markDshInteractionSettled([acpRes.code])
               return acpRes
             }
@@ -3842,7 +4052,7 @@ export class HubAgent {
           if (!policyRes?.ok) {
             return { ok: false, error: policyRes?.error || '更新审批档位失败' }
           }
-          this.lastAckedBridgeStateSig = ''
+          this.resetHeartbeatSyncAnchor()
           this.scheduleFollowUpTick?.(120)
           return {
             ok: true,
@@ -3857,7 +4067,7 @@ export class HubAgent {
         case 'set_session_sync_policy': {
           const applied = this.applySessionSyncPolicy(cmd.sessionSyncPolicy || cmd)
           await this.refreshDshStats(true)
-          this.lastAckedBridgeStateSig = ''
+          this.resetHeartbeatSyncAnchor()
           this.scheduleFollowUpTick?.(80)
           return {
             ok: true,

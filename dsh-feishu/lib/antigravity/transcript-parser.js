@@ -15,24 +15,56 @@ import {
 import { parseSummaryModifiedMs, resolveAntigravityModelLabel } from './hub-rpc.js'
 
 const truncatedStepContentCache = new Map()
-const MAX_TRUNCATED_STEP_CACHE = 32
+const MAX_TRUNCATED_STEP_CACHE = 8
+const TRUNCATED_STEP_CACHE_TTL_MS = 3 * 60_000
+
+function extractTruncatedStepIndices(rawCompactText) {
+  if (typeof rawCompactText !== 'string' || !rawCompactText.includes('"truncated_fields"')) {
+    return null
+  }
+  const needed = new Set()
+  const lines = rawCompactText.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (!line || !line.includes('"truncated_fields"')) continue
+    const m = /"step_index"\s*:\s*(\d+)/.exec(line)
+    if (m && m[1]) {
+      needed.add(Number(m[1]))
+    }
+  }
+  return needed
+}
 
 /**
  * When `transcript.jsonl` has `"truncated_fields": ["content"]` on `PLANNER_RESPONSE` steps,
  * hydrate the full untruncated `content` from `transcript_full.jsonl` in the same directory.
- * Cached by `(fullPath, mtimeMs, size)` so active turns never re-allocate 8 MB unnecessarily.
+ * Filters strictly to the exact `step_index` set marked truncated in `rawCompactText` and caps
+ * the cache to 8 active entries (3-min idle TTL) so idle conversations never pin hundreds of MB
+ * in V8 heap.
  */
 export async function loadTruncatedStepContents(compactPath, rawCompactText) {
   if (!compactPath || !compactPath.endsWith('transcript.jsonl')) return null
   if (!rawCompactText || !rawCompactText.includes('"truncated_fields"')) return null
+  const neededStepIndices = extractTruncatedStepIndices(rawCompactText)
+  if (neededStepIndices && neededStepIndices.size === 0) return null
   const fullPath = join(dirname(compactPath), 'transcript_full.jsonl')
   let fh = null
   try {
+    const nowMs = Date.now()
+    for (const [k, entry] of truncatedStepContentCache.entries()) {
+      if (!entry || nowMs - (entry.at || 0) > TRUNCATED_STEP_CACHE_TTL_MS) {
+        truncatedStepContentCache.delete(k)
+      }
+    }
     const st = await stat(fullPath)
     if (!st.isFile() || st.size <= 0) return null
-    const cacheSig = `${Math.round(st.mtimeMs)}:${st.size}`
+    const neededSig = neededStepIndices
+      ? [...neededStepIndices].sort((a, b) => a - b).join(',')
+      : '*'
+    const cacheSig = `${Math.round(st.mtimeMs)}:${st.size}:${neededSig}`
     const cached = truncatedStepContentCache.get(fullPath)
     if (cached && cached.sig === cacheSig) {
+      cached.at = nowMs
       truncatedStepContentCache.delete(fullPath)
       truncatedStepContentCache.set(fullPath, cached)
       return cached.map
@@ -53,9 +85,14 @@ export async function loadTruncatedStepContents(compactPath, rawCompactText) {
     for (let i = startIdx; i < rawLines.length; i += 1) {
       const line = rawLines[i].trim()
       if (!line || !line.includes('"PLANNER_RESPONSE"')) continue
+      if (neededStepIndices) {
+        const idxMatch = /"step_index"\s*:\s*(\d+)/.exec(line)
+        if (!idxMatch || !neededStepIndices.has(Number(idxMatch[1]))) continue
+      }
       try {
         const obj = JSON.parse(line)
         if (obj && obj.type === 'PLANNER_RESPONSE' && typeof obj.step_index === 'number') {
+          if (neededStepIndices && !neededStepIndices.has(obj.step_index)) continue
           const entry = {}
           if (typeof obj.content === 'string' && obj.content) entry.content = obj.content
           if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) entry.tool_calls = obj.tool_calls
@@ -68,7 +105,7 @@ export async function loadTruncatedStepContents(compactPath, rawCompactText) {
       }
     }
     const result = map.size > 0 ? map : null
-    truncatedStepContentCache.set(fullPath, { sig: cacheSig, map: result })
+    truncatedStepContentCache.set(fullPath, { sig: cacheSig, map: result, at: nowMs })
     while (truncatedStepContentCache.size > MAX_TRUNCATED_STEP_CACHE) {
       const oldest = truncatedStepContentCache.keys().next().value
       if (!oldest) break

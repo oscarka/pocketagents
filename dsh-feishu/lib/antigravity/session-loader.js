@@ -36,18 +36,23 @@ const MAX_SUBAGENT_DETECT_CACHE = 600
 const TRANSCRIPT_TAIL_READ_THRESHOLD_BYTES = 6 * 1024 * 1024
 const TRANSCRIPT_HEAD_BYTES = 32 * 1024
 const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
+const COLD_TRANSCRIPT_TAIL_BYTES = 512 * 1024
 
 const protoFileStatCache = new Map()
 const pbtxtFileCache = new Map()
 const missingRescueNegCache = new Map()
 
 /**
- * Bounded reader for huge `transcript.jsonl` files (>6 MB): preserves the first 32 KB (header/title)
- * and the last 4 MB (recent turns, approvals, errors, changedFiles) so 64 MB conversations never
- * pin hundreds of MB in V8 heap on active steps.
+ * Bounded reader for huge `transcript.jsonl` files: preserves the first 32 KB (header/title)
+ * and the trailing `tailBytes` (4 MB for active/recent/targeted, 512 KB for cold >24h directory scans)
+ * so 64 MB conversations never pin hundreds of MB in V8 heap.
  */
-async function readBoundedTranscriptText(filePath, fileSize = 0) {
-  if (!fileSize || fileSize <= TRANSCRIPT_TAIL_READ_THRESHOLD_BYTES) {
+async function readBoundedTranscriptText(
+  filePath,
+  fileSize = 0,
+  { thresholdBytes = TRANSCRIPT_TAIL_READ_THRESHOLD_BYTES, tailBytes = TRANSCRIPT_TAIL_BYTES } = {},
+) {
+  if (!fileSize || fileSize <= thresholdBytes) {
     return await readFile(filePath, 'utf8')
   }
   let fh = null
@@ -60,7 +65,7 @@ async function readBoundedTranscriptText(filePath, fileSize = 0) {
     const headCut = headRaw.lastIndexOf('\n')
     const headPart = headCut > 0 ? headRaw.slice(0, headCut) : headRaw
 
-    const tailLen = Math.min(TRANSCRIPT_TAIL_BYTES, Math.max(0, fileSize - headRead))
+    const tailLen = Math.min(tailBytes, Math.max(0, fileSize - headRead))
     const tailOffset = Math.max(headRead, fileSize - tailLen)
     const tailBuf = Buffer.allocUnsafe(tailLen)
     const { bytesRead: tailRead } = await fh.read(tailBuf, 0, tailLen, tailOffset)
@@ -872,11 +877,21 @@ export async function loadAntigravityIdeSessions({
       const liveErrorKey = liveError?.message ? `${liveError.at || 0}:${String(liveError.message).slice(0, 60)}` : ''
       const wsCacheKey = `${effectiveNativeWorkspace?.project || ''}:${effectiveNativeWorkspace?.noWorkspace ? 1 : 0}`
       const cacheKey = `${item.convId}:${item.mtimeMs}:${item.size || 0}:${customTitle}:${effectiveNativeTitle}:${effectivePinned ? 1 : 0}:${wsCacheKey}:${settledKey}:${liveStepCount ?? ''}:${liveLastUserInputStepIndex ?? ''}:${liveStatus}:${liveModel}:${liveLastModifiedMs}:${hasLiveSummary ? 1 : 0}:${localRevertStepCount ?? ''}:${waitingKey}:${blockedSubKey}:${runningSubKey}:${liveErrorKey}`
+      const isColdDirectoryScan = Boolean(
+        !cleanTargetConvId
+        && !item._isPriority
+        && !effectivePinned
+        && collectedNormalSessions >= 10
+        && now - (Number(item._sortMs) || 0) > 24 * 60 * 60_000,
+      )
+      const sessionMaxMessages = isColdDirectoryScan ? Math.min(maxMessages, 6) : maxMessages
+      const needFullHydration = !isColdDirectoryScan
       const cached = sessionParseCache.get(item.convId)
       const cachedCoversMax = Boolean(
         cached
+        && (!needFullHydration || cached.hydratedFull !== false)
         && (
-          (cached.maxMessages || 40) >= maxMessages
+          (cached.maxMessages || 40) >= sessionMaxMessages
           || (cached.session?.messageCount || 0) <= (cached.session?.transcript?.length || 0)
         ),
       )
@@ -938,12 +953,19 @@ export async function loadAntigravityIdeSessions({
       }
 
       const [rawText, diskArtifacts] = await Promise.all([
-        maxMessages > 120
+        sessionMaxMessages > 120
           ? readFile(item.path, 'utf8')
-          : readBoundedTranscriptText(item.path, item.size || 0),
+          : isColdDirectoryScan
+            ? readBoundedTranscriptText(item.path, item.size || 0, {
+              thresholdBytes: 768 * 1024,
+              tailBytes: COLD_TRANSCRIPT_TAIL_BYTES,
+            })
+            : readBoundedTranscriptText(item.path, item.size || 0),
         loadDiskArtifactsForConversation(item.path),
       ])
-      const fullContentByStepIndex = await loadTruncatedStepContents(item.path, rawText)
+      const fullContentByStepIndex = needFullHydration
+        ? await loadTruncatedStepContents(item.path, rawText)
+        : null
       const parsed = parseAntigravityTranscript(rawText, {
         conversationId: item.convId,
         mtimeMs: item.mtimeMs,
@@ -951,7 +973,7 @@ export async function loadAntigravityIdeSessions({
         nativeTitle: effectiveNativeTitle,
         nativeWorkspace: effectiveNativeWorkspace,
         settledApprovals,
-        maxMessages,
+        maxMessages: sessionMaxMessages,
         now,
         liveStepCount,
         liveLastUserInputStepIndex,
@@ -977,8 +999,16 @@ export async function loadAntigravityIdeSessions({
         }
         rememberSubagentDetection(item._subSig, false)
         parsed.pinned = effectivePinned
+        if (isColdDirectoryScan) {
+          parsed.wireTruncated = true
+        }
         if (sessionParseCache.has(item.convId)) sessionParseCache.delete(item.convId)
-        sessionParseCache.set(item.convId, { cacheKey, maxMessages, session: parsed })
+        sessionParseCache.set(item.convId, {
+          cacheKey,
+          maxMessages: sessionMaxMessages,
+          hydratedFull: needFullHydration,
+          session: parsed,
+        })
         while (sessionParseCache.size > effectiveParseCacheCap) {
           const oldestKey = sessionParseCache.keys().next().value
           if (!oldestKey) break

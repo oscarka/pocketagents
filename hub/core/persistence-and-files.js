@@ -400,24 +400,29 @@ export const persistenceAndFileMethods = {
       return { tasks: [], approvals: [], workspaces: [] }
     }
     const rawTasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
-    const tasks = rawTasks.map(task => {
+    const tasks = rawTasks.map((task, taskIdx) => {
       if (!task || typeof task !== 'object') return task
+      // Full transcripts now persist separately as gzipped `.json.gz` files in PersistentTranscriptStore.
+      // Keep full 4-msg snapshot for active/top-4 tasks; keep lightweight directory preview for cold idle tasks (~80% smaller state.json).
+      const isActiveOrTopDisk =
+        task.status === 'running' || task.status === 'approval' || taskIdx < 4
+      const maxDiskMsgs = isActiveOrTopDisk ? 4 : 2
       const rawTr = Array.isArray(task.transcript) ? task.transcript : []
       const totalCount = Math.max(Number(task.totalTranscriptCount) || 0, Number(task.messageCount) || 0, rawTr.length)
-      let slicedTr = rawTr.length > 4 ? rawTr.slice(-4) : rawTr
+      let slicedTr = rawTr.length > maxDiskMsgs ? rawTr.slice(-maxDiskMsgs) : rawTr
       if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
         const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
         if (lastUser) {
           slicedTr = [
             {
               role: 'user',
-              text: typeof lastUser.text === 'string' ? lastUser.text.slice(0, 600) : '',
+              text: typeof lastUser.text === 'string' ? lastUser.text.slice(0, isActiveOrTopDisk ? 600 : 160) : '',
               ...(lastUser.time ? { time: lastUser.time } : {}),
               ...(typeof lastUser.stepIndex === 'number' && Number.isFinite(lastUser.stepIndex)
                 ? { stepIndex: lastUser.stepIndex }
                 : {}),
             },
-            ...slicedTr.slice(-3),
+            ...slicedTr.slice(-Math.max(1, maxDiskMsgs - 1)),
           ]
         }
       }
@@ -433,7 +438,9 @@ export const persistenceAndFileMethods = {
         if (!m || typeof m !== 'object') return m
         const { toolCalls: _omitTc, ...mRest } = m
         const isLatestAsst = idx === lastAsstIdx
-        const maxText = isLatestAsst ? 2000 : 600
+        const maxText = isActiveOrTopDisk
+          ? (isLatestAsst ? 2000 : 600)
+          : (isLatestAsst ? 320 : 160)
         let text = mRest.text
         if (typeof text === 'string' && text.length > maxText) {
           text = text.slice(0, maxText)
@@ -444,7 +451,7 @@ export const persistenceAndFileMethods = {
         }
         let thinking = mRest.thinking
         if (typeof thinking === 'string') {
-          if (!isLatestAsst) {
+          if (!isActiveOrTopDisk || !isLatestAsst) {
             if (thinking.length > 0) diskTrimmed = true
             thinking = ''
           } else if (thinking.length > 400) {
@@ -453,17 +460,20 @@ export const persistenceAndFileMethods = {
           }
         }
         const rawTools = Array.isArray(m.tools) ? m.tools : Array.isArray(m.toolCalls) ? m.toolCalls : []
-        const tools = rawTools.slice(0, 6).map(tl =>
-          typeof tl === 'string'
-            ? { name: tl, id: '', summary: '', commandLine: '' }
-            : {
-              name: tl?.name || 'tool',
-              id: tl?.id || '',
-              summary: tl?.summary ? String(tl.summary).slice(0, 140) : '',
-              commandLine: tl?.commandLine ? String(tl.commandLine).slice(0, 160) : '',
-            },
-        )
-        if (rawTools.length > 6) diskTrimmed = true
+        const maxTools = isActiveOrTopDisk ? 6 : 0
+        const tools = maxTools === 0
+          ? []
+          : rawTools.slice(0, maxTools).map(tl =>
+            typeof tl === 'string'
+              ? { name: tl, id: '', summary: '', commandLine: '' }
+              : {
+                name: tl?.name || 'tool',
+                id: tl?.id || '',
+                summary: tl?.summary ? String(tl.summary).slice(0, 140) : '',
+                commandLine: tl?.commandLine ? String(tl.commandLine).slice(0, 160) : '',
+              },
+          )
+        if (rawTools.length > maxTools) diskTrimmed = true
         return {
           ...mRest,
           text,
@@ -471,12 +481,17 @@ export const persistenceAndFileMethods = {
           tools,
         }
       })
-      const changedFiles = Array.isArray(task.changedFiles) ? task.changedFiles.slice(0, 20) : task.changedFiles
-      const artifacts = Array.isArray(task.artifacts) ? task.artifacts.slice(0, 10) : task.artifacts
+      const changedFiles = Array.isArray(task.changedFiles)
+        ? task.changedFiles.slice(isActiveOrTopDisk ? 0 : -4, isActiveOrTopDisk ? 20 : undefined)
+        : task.changedFiles
+      const artifacts = Array.isArray(task.artifacts)
+        ? task.artifacts.slice(0, isActiveOrTopDisk ? 10 : 3)
+        : task.artifacts
+      const maxLastOutput = isActiveOrTopDisk ? 1200 : 240
       return {
         ...task,
-        lastOutput: typeof task.lastOutput === 'string' && task.lastOutput.length > 1200
-          ? task.lastOutput.slice(0, 1200)
+        lastOutput: typeof task.lastOutput === 'string' && task.lastOutput.length > maxLastOutput
+          ? task.lastOutput.slice(0, maxLastOutput)
           : task.lastOutput,
         runningSummary: typeof task.runningSummary === 'string' && task.runningSummary.length > 300
           ? task.runningSummary.slice(0, 300)

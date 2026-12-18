@@ -183,6 +183,9 @@ export const wireCompactorMethods = {
         const isRecentlyHydrated = Boolean(
           !lite && cachedFullEntry && now - (Number(cachedFullEntry.at) || 0) <= 10 * 60 * 1000,
         )
+        const isRichLiveHot = isRunningOrApproval || isActiveSelected
+        const isStaleIdlePinned =
+          !isRichLiveHot && !isRecentlyHydrated && isPinnedHot && taskRecentTs < recentDayCutoffMs && !isMinimalSingleHostFallback
         const isHotSession =
           isRunningOrApproval ||
           isActiveSelected ||
@@ -193,9 +196,6 @@ export const wireCompactorMethods = {
             isRecentHour ||
             isMinimalSingleHostFallback
           ))
-        const isRichLiveHot = isRunningOrApproval || isActiveSelected
-        const isStaleIdlePinned =
-          !isRichLiveHot && !isRecentlyHydrated && isPinnedHot && taskRecentTs < recentDayCutoffMs && !isMinimalSingleHostFallback
         const maxMsgs = lite
           ? (isRichLiveHot ? 2 : 2)
           : isHotSession
@@ -279,7 +279,7 @@ export const wireCompactorMethods = {
                 : isRichLiveHot
                   ? 2000
                   : isHotSession
-                    ? 1400
+                    ? (isStaleIdlePinned ? 600 : 1400)
                     : isLatestAsst
                       ? 600
                       : 120
@@ -440,7 +440,7 @@ export const wireCompactorMethods = {
                 : compactTaskMeta
                   ? rawChangedFiles.slice(-3).map(slimChangedFile)
                   : isIdleHotMeta
-                    ? rawChangedFiles.slice(-12).map(slimChangedFile)
+                    ? rawChangedFiles.slice(isStaleIdlePinned ? -4 : -12).map(slimChangedFile)
                     : rawChangedFiles.slice(-24).map(slimChangedFile),
             }
             : {}),
@@ -451,7 +451,7 @@ export const wireCompactorMethods = {
                 : compactTaskMeta
                   ? rawTaskArtifacts.slice(0, 2).map(slimArtifact)
                   : isIdleHotMeta
-                    ? buildCappedArtifacts(rawTaskArtifacts, 6)
+                    ? buildCappedArtifacts(rawTaskArtifacts, isStaleIdlePinned ? 2 : 6)
                     : buildCappedArtifacts(rawTaskArtifacts, 12),
             }
             : {}),
