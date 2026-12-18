@@ -29,12 +29,14 @@ import {
   discoverAntigravityPlugins,
   executeAntigravityIdeAction,
   getDefaultAntigravityBrainDirs,
+  installGitHubAntigravityPlugin,
   invalidateAntigravityModelCatalogCache,
   invalidateAntigravityPluginsCache,
   isAntigravityIdeSessionId,
   isKnownAntigravitySubagentConvId,
   loadAntigravityIdeSessions,
   previewAntigravityRevert,
+  previewGitHubAntigravityPlugin,
   resolveAntigravityModelLabel,
   resolveAntigravityModelSlug,
   revertAntigravityToStep,
@@ -43,6 +45,7 @@ import {
   shutdownEphemeralRevertHub,
   toggleAntigravityPlugin,
   toRawConversationId,
+  uninstallUserAntigravityPlugin,
 } from './antigravity-ide.js'
 
 const execFileAsync = promisify(execFile)
@@ -2472,6 +2475,9 @@ export class HubAgent {
             || cmd?.type === 'list_files'
             || cmd?.type === 'load_full_transcript'
             || cmd?.type === 'toggle_plugin'
+            || cmd?.type === 'preview_github_plugin'
+            || cmd?.type === 'install_github_plugin'
+            || cmd?.type === 'uninstall_plugin'
             || cmd?.type === 'revert_preview'
             || cmd?.type === 'revert_to_step'
             || cmd?.type === 'set_permission_policy'
@@ -2933,6 +2939,39 @@ export class HubAgent {
           const res = await toggleAntigravityPlugin(pluginName, enabled, {
             execImpl: this.execImpl,
           })
+          invalidateAntigravityPluginsCache()
+          return res
+        }
+        case 'preview_github_plugin': {
+          return await previewGitHubAntigravityPlugin(
+            {
+              repoUrl: String(cmd.repoUrl || '').trim(),
+              branch: String(cmd.branch || '').trim(),
+            },
+            {
+              execImpl: this.execImpl,
+            },
+          )
+        }
+        case 'install_github_plugin': {
+          const res = await installGitHubAntigravityPlugin(
+            {
+              previewToken: String(cmd.previewToken || '').trim(),
+              expectedCommitSha: String(cmd.expectedCommitSha || '').trim(),
+              confirmCode: String(cmd.confirmCode || '').trim(),
+              overwrite: Boolean(cmd.overwrite),
+              startDisabled: Boolean(cmd.startDisabled),
+            },
+            {
+              execImpl: this.execImpl,
+            },
+          )
+          invalidateAntigravityPluginsCache()
+          return res
+        }
+        case 'uninstall_plugin': {
+          const pluginDir = String(cmd.pluginDir || cmd.dir || cmd.pluginName || '').trim()
+          const res = await uninstallUserAntigravityPlugin(pluginDir)
           invalidateAntigravityPluginsCache()
           return res
         }

@@ -10,6 +10,25 @@ import {
   MAX_SNAPSHOTS,
 } from './constants.js'
 
+const PLUGIN_REMOTE_CMD_TYPES = new Set([
+  'preview_github_plugin',
+  'install_github_plugin',
+  'uninstall_plugin',
+])
+const PLUGIN_RATE_WINDOW_MS = 10 * 60_000
+const PLUGIN_RATE_MAX_PER_WINDOW = 8
+const PLUGIN_CMD_TTL_MS = 60_000
+const HUB_GITHUB_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,38})\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})(?:\.git)?\/?$/
+const HUB_GITHUB_SHORT_RE = /^([A-Za-z0-9][A-Za-z0-9._-]{0,38})\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})$/
+const HUB_SHA40_RE = /^[0-9a-f]{40}$/i
+const HUB_SAFE_PLUGIN_DIR_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
+
+function isSafeHubGitHubRepoInput(raw = '') {
+  const s = String(raw || '').trim()
+  if (!s || s.length > 260 || /[\s@?#\\]/.test(s) || s.includes('..')) return false
+  return HUB_GITHUB_URL_RE.test(s) || HUB_GITHUB_SHORT_RE.test(s)
+}
+
 function getBlobFilePath(stateFile, kind, id) {
   if (!stateFile || !id) return ''
   const safeId = String(id).replace(/[^a-zA-Z0-9._-]/g, '_')
@@ -232,6 +251,62 @@ export const commandsAndSharesMethods = {
     const cmdType = String(commandPayload.type ?? '').trim()
     const isInteractivePrompt = cmdType === 'prompt' || cmdType === 'steer'
     const isApprovalCmd = cmdType === 'approve' || cmdType === 'deny' || cmdType === 'approval'
+    const isRemotePluginCmd = PLUGIN_REMOTE_CMD_TYPES.has(cmdType)
+
+    if (isRemotePluginCmd) {
+      if (!isActivelyOnline) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'HOST_OFFLINE',
+          error: '远程插件操作仅允许在电脑实时在线时执行，禁止离线排队',
+        }
+      }
+      if (!this.pluginCmdRateBuckets) this.pluginCmdRateBuckets = new Map()
+      const bucket = (this.pluginCmdRateBuckets.get(cleanHostId) || []).filter(ts => now - ts < PLUGIN_RATE_WINDOW_MS)
+      if (bucket.length >= PLUGIN_RATE_MAX_PER_WINDOW) {
+        this.pluginCmdRateBuckets.set(cleanHostId, bucket)
+        return {
+          ok: false,
+          statusCode: 429,
+          code: 'PLUGIN_RATE_LIMITED',
+          error: '远程插件安装/卸载操作过于频繁（每 10 分钟最多 8 次），请稍后再试',
+        }
+      }
+      if (cmdType === 'preview_github_plugin' && !isSafeHubGitHubRepoInput(commandPayload.repoUrl)) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INVALID_REPO_URL',
+          error: '仅支持标准 GitHub HTTPS 仓库地址（https://github.com/owner/repo）',
+        }
+      }
+      if (cmdType === 'install_github_plugin') {
+        const pTok = String(commandPayload.previewToken || '').trim()
+        const sha = String(commandPayload.expectedCommitSha || '').trim()
+        if (!pTok.startsWith('prev_') || !HUB_SHA40_RE.test(sha)) {
+          return {
+            ok: false,
+            statusCode: 400,
+            code: 'PREVIEW_REQUIRED',
+            error: '禁止跳过安全预检直接安装插件，请先执行安全预检并核对提交哈希',
+          }
+        }
+      }
+      if (cmdType === 'uninstall_plugin') {
+        const dir = String(commandPayload.pluginDir || commandPayload.dir || commandPayload.pluginName || '').trim().toLowerCase()
+        if (!HUB_SAFE_PLUGIN_DIR_RE.test(dir)) {
+          return {
+            ok: false,
+            statusCode: 400,
+            code: 'INVALID_PLUGIN_DIR',
+            error: '无效的用户插件目录名称',
+          }
+        }
+      }
+      bucket.push(now)
+      this.pluginCmdRateBuckets.set(cleanHostId, bucket)
+    }
 
     let resolvedApprovalCode = ''
     let resolvedApprovalAgentId = ''
@@ -367,19 +442,23 @@ export const commandsAndSharesMethods = {
       }
     }
 
-    // Approval commands ALWAYS enforce server-authoritative 45s TTL; client ttlMs/expiresAt cannot bypass it
+    // Approval and remote plugin commands ALWAYS enforce server-authoritative TTL; client ttlMs/expiresAt cannot bypass it
     const ttlMs = isApprovalCmd
       ? APPROVAL_SETTLING_TTL_MS
-      : Number(commandPayload.ttlMs) > 0
-        ? Number(commandPayload.ttlMs)
-        : DEFAULT_COMMAND_TTL_MS
+      : isRemotePluginCmd
+        ? PLUGIN_CMD_TTL_MS
+        : Number(commandPayload.ttlMs) > 0
+          ? Number(commandPayload.ttlMs)
+          : DEFAULT_COMMAND_TTL_MS
     const expiresAt = isApprovalCmd
       ? now + APPROVAL_SETTLING_TTL_MS
-      : commandPayload.expiresAt !== undefined
-        ? Number(commandPayload.expiresAt)
-        : isInteractivePrompt
-          ? now + ttlMs
-          : 0
+      : isRemotePluginCmd
+        ? now + PLUGIN_CMD_TTL_MS
+        : commandPayload.expiresAt !== undefined
+          ? Number(commandPayload.expiresAt)
+          : isInteractivePrompt
+            ? now + ttlMs
+            : 0
 
     const { expiresAt: _clientExpiresAt, ttlMs: _clientTtlMs, ...cleanPayload } = commandPayload
     const cmd = {

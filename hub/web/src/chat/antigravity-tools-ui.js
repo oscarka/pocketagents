@@ -56,6 +56,8 @@ export function createAntigravityToolsController(deps = {}) {
 
   let activePluginDetailSpec = null;
   let togglingPluginKey = '';
+  let uninstallingPluginKey = '';
+  let activeGithubInstallState = null;
   let activeRevertState = null;
 
   function hydrateAntigravityPluginCards(host, containerEl) {
@@ -134,6 +136,7 @@ export function createAntigravityToolsController(deps = {}) {
 
     const busyKey = matched ? `${hostId}:${matched.dir}` : '';
     const isToggling = Boolean(busyKey && togglingPluginKey === busyKey);
+    const isUninstalling = Boolean(busyKey && uninstallingPluginKey === busyKey);
     const hasPluginInventory = Array.isArray(host?.bridgeState?.antigravityPlugins);
 
     if (matched) {
@@ -172,8 +175,11 @@ export function createAntigravityToolsController(deps = {}) {
         : !hostOnline
           ? `<div class="plugin-detail-notice">⚪ 电脑 <strong>${esc(hostName)}</strong> 当前离线，恢复在线后可在此远程启停该插件。</div>`
           : `<div class="plugin-detail-actions">
-               <button type="button" class="pill-action-btn ${matched.enabled ? '' : 'primary'}" ${isToggling ? 'disabled style="opacity:0.6;"' : ''} onclick="toggleRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}', ${matched.enabled ? 'false' : 'true'})">
+               <button type="button" class="pill-action-btn ${matched.enabled ? '' : 'primary'}" ${isToggling || isUninstalling ? 'disabled style="opacity:0.6;"' : ''} onclick="toggleRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}', ${matched.enabled ? 'false' : 'true'})">
                  ${isToggling ? '⏳ 正在同步到电脑端…' : (matched.enabled ? '⏸ 停用此插件' : '▶️ 启用此插件')}
+               </button>
+               <button type="button" class="pill-action-btn" style="color:var(--red);${isToggling || isUninstalling ? 'opacity:0.6;' : ''}" ${isToggling || isUninstalling ? 'disabled' : ''} onclick="uninstallRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}')">
+                 ${isUninstalling ? '⏳ 卸载中…' : '🗑️ 卸载插件'}
                </button>
                ${safeHomepage ? `<a class="pill-action-btn" href="${esc(safeHomepage)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">🌐 文档主页</a>` : ''}
                ${safeRepository ? `<a class="pill-action-btn" href="${esc(safeRepository)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📦 源码仓库</a>` : ''}
@@ -239,8 +245,8 @@ export function createAntigravityToolsController(deps = {}) {
       dir: String(spec.dir || '').trim(),
       sidecarId: String(spec.sidecarId || '').trim(),
       label: String(spec.label || '').trim(),
-      sessionId: activeSessionId || '',
-      hostId: found?.host?.hostId || '',
+      sessionId: spec.hostId ? '' : (activeSessionId || ''),
+      hostId: String(spec.hostId || found?.host?.hostId || '').trim(),
     };
     renderAntigravityPluginSheetBody();
     openSheet('pluginDetailSheet');
@@ -585,6 +591,364 @@ export function createAntigravityToolsController(deps = {}) {
     }
   }
 
+  async function uninstallRemoteAntigravityPlugin(hostId, pluginDir) {
+    const cleanHostId = String(hostId || '').trim();
+    const cleanDir = String(pluginDir || '').trim();
+    if (!cleanHostId || !cleanDir) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const ok = window.confirm(`确认从电脑端卸载用户插件「${cleanDir}」？卸载后可随时重新从 GitHub 安装。`);
+      if (!ok) return;
+    }
+    const busyKey = `${cleanHostId}:${cleanDir}`;
+    if (uninstallingPluginKey === busyKey) return;
+    uninstallingPluginKey = busyKey;
+    renderAntigravityPluginSheetBody();
+    showToast(`⏳ 正在从电脑端卸载 ${cleanDir}…`);
+    try {
+      const queued = await dispatchHostCommand(cleanHostId, {
+        type: 'uninstall_plugin',
+        pluginDir: cleanDir,
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        showToast('❌ 卸载失败：' + (queued?.error || '电脑未响应'));
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 15000);
+      if (!res?.ok) {
+        showToast('❌ 卸载失败：' + (res?.error || '操作未成功'));
+        return;
+      }
+      showToast(res.message || `🗑️ 已卸载插件 ${cleanDir}`);
+      closeSheet('pluginDetailSheet');
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
+    } catch (err) {
+      showToast('❌ 卸载失败：' + ((err && err.message) || err));
+    } finally {
+      uninstallingPluginKey = '';
+      renderAll();
+    }
+  }
+
+  function formatPluginBytes(bytes = 0) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function renderGitHubPluginInstallSheetBody() {
+    const bodyEl = documentRef?.getElementById('githubPluginInstallBody');
+    const titleEl = documentRef?.getElementById('githubPluginInstallTitle');
+    if (!bodyEl || !activeGithubInstallState) return;
+    const st = activeGithubInstallState;
+    const host = (getHubState().hosts || []).find(h => h.hostId === st.hostId) || null;
+    const hostName = host?.hostName || st.hostName || st.hostId || '电脑端';
+    const hostOnline = Boolean(host && isHostLiveOnline(host));
+
+    if (titleEl) {
+      titleEl.textContent = `🛡️ 安装插件到 ${hostName}`;
+    }
+
+    if (st.step === 'done' && st.installResult) {
+      const r = st.installResult;
+      const oauthHintHtml = r.hasRemoteMcp
+        ? `<div class="plugin-detail-notice" style="margin-top:8px;">🔐 <strong>下一步（如有 OAuth 远程 MCP）</strong>：请在电脑端 Antigravity 的 <strong>Plugins → Installed</strong> 中对新插件完成一次浏览器 OAuth 登录授权即可使用。</div>`
+        : '';
+      const disabledHintHtml = r.startDisabled
+        ? `<div class="plugin-detail-notice" style="margin-top:8px;">⏸ 插件当前已按你的选择处于<strong>停用状态</strong>，随时可点下方按钮或去电脑端启用。</div>`
+        : '';
+      bodyEl.innerHTML = `
+        <div class="plugin-detail-card">
+          <div style="font-size:15px;font-weight:750;color:var(--green,#16a34a);">✅ 插件已安全安装</div>
+          <div style="font-size:13px;color:var(--text);margin-top:6px;line-height:1.55;">
+            已安装 <strong>${esc(r.displayName || r.pluginDir)}</strong>（目录 <code>${esc(r.pluginDir)}</code> · 锁定提交 <code>${esc(r.shortSha || '')}</code>）到 <strong>${esc(hostName)}</strong>。
+          </div>
+          ${disabledHintHtml}
+          ${oauthHintHtml}
+          <div class="plugin-detail-actions" style="margin-top:12px;">
+            ${r.startDisabled && hostOnline ? `
+              <button type="button" class="pill-action-btn primary" onclick="toggleRemoteAntigravityPlugin('${escJsStr(st.hostId)}', '${escJsStr(r.pluginDir)}', true); closeSheet('githubPluginInstallSheet');">▶️ 立即启用插件</button>
+            ` : ''}
+            <button type="button" class="pill-action-btn" onclick="closeSheet('githubPluginInstallSheet')">完成</button>
+          </div>
+        </div>
+      `;
+      applyLangToDom(bodyEl, getLangPref());
+      return;
+    }
+
+    if (st.step === 'review' && st.preview) {
+      const p = st.preview;
+      const isL2 = p.riskLevel === 'L2';
+      const stdioList = p.components?.stdioMcpServers || [];
+      const remoteList = p.components?.remoteMcpServers || [];
+      const hookList = p.components?.hookCommands || [];
+      const skills = p.components?.skills || [];
+      const codeMatched = !isL2 || String(st.confirmCodeInput || '').trim().toUpperCase() === String(p.confirmCode || '').trim().toUpperCase();
+      const overwriteReady = !p.alreadyInstalled || Boolean(st.overwrite);
+      const canInstall = hostOnline && !st.installing && codeMatched && overwriteReady;
+
+      const riskBoxStyle = isL2
+        ? 'background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.45);color:var(--text);padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;'
+        : 'background:rgba(34,197,94,0.10);border:1px solid rgba(34,197,94,0.35);color:var(--text);padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;';
+
+      const stdioHtml = stdioList.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--red,#dc2626);">⚠️ 本机命令行 MCP（将在电脑本机运行以下进程）</div>
+             ${stdioList.map(s => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(s.name)}</strong>: <code>${esc(s.commandPreview)}</code></div>`).join('')}
+           </div>`
+        : '';
+      const hooksHtml = hookList.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--red,#dc2626);">🪝 生命周期钩子（hooks.json）</div>
+             ${hookList.map(h => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(h.event)}</strong>: <code>${esc(h.command)}</code></div>`).join('')}
+           </div>`
+        : '';
+      const remoteHtml = remoteList.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--text);">🌐 远程 MCP 地址 (${remoteList.length})</div>
+             ${remoteList.map(r => `<div style="margin-top:4px;padding:6px 8px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.10));font-size:11.5px;word-break:break-all;"><strong>${esc(r.name)}</strong>: <code>${esc(r.url)}</code></div>`).join('')}
+           </div>`
+        : '';
+      const skillsHtml = skills.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--text);">⚡ 包含技能 (${skills.length})</div>
+             <div class="plugin-detail-pills" style="margin-top:4px;">${skills.map(sk => `<span class="plugin-detail-pill">${esc(sk)}</span>`).join('')}</div>
+           </div>`
+        : '';
+      const l2ChallengeHtml = isL2
+        ? `<div style="margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.06);">
+             <div style="font-size:12.5px;font-weight:700;color:var(--red,#dc2626);">🔐 高风险二次确认（L2 护栏）</div>
+             <div style="font-size:12px;color:var(--text-secondary);margin-top:4px;">请核对上方本机命令与提交哈希 <code>${esc(p.repo?.shortSha || '')}</code>，确认信任后输入确认码 <strong style="letter-spacing:2px;font-size:14px;color:var(--text);">${esc(p.confirmCode)}</strong>：</div>
+             <input type="text" maxlength="8" autocomplete="off" spellcheck="false" value="${esc(st.confirmCodeInput || '')}" placeholder="输入 4 位确认码 ${esc(p.confirmCode)}" oninput="onGitHubPluginInstallFieldChange('confirmCodeInput', this.value)" style="margin-top:8px;width:100%;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:14px;font-weight:700;letter-spacing:2px;text-transform:uppercase;" />
+           </div>`
+        : '';
+
+      bodyEl.innerHTML = `
+        <div class="plugin-detail-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div style="font-size:15px;font-weight:750;color:var(--text);">🧩 ${esc(p.manifest?.displayName || p.installDir)} ${p.manifest?.version ? `<span style="font-size:11.5px;color:var(--muted);">v${esc(p.manifest.version)}</span>` : ''}</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">📦 ${esc(p.repo?.slug || '')} · 锁定提交 <code>${esc(p.repo?.shortSha || '')}</code> · ${p.treeStats?.fileCount || 0} 文件 (${formatPluginBytes(p.treeStats?.totalBytes || 0)})</div>
+            </div>
+            <span class="settings-mini-tag ${isL2 ? 'tone-red' : 'tone-green'}">${isL2 ? 'L2 高风险' : 'L1 低风险'}</span>
+          </div>
+
+          <div style="${riskBoxStyle}margin-top:10px;">
+            <div style="font-weight:700;">${isL2 ? '⚠️ 检测到本机可执行组件（安装不会自动运行 npm/setup 脚本）' : '🛡️ 静态预检通过：无本机命令行 MCP、无生命周期钩子、无符号链接'}</div>
+            ${(p.riskReasons || []).length > 0 ? `<ul style="margin:6px 0 0 16px;padding:0;">${p.riskReasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
+            ${p.validation?.checked ? `<div style="margin-top:6px;font-size:11.5px;color:var(--muted);">✅ 已通过官方 <code>agy plugin validate</code> 校验</div>` : ''}
+          </div>
+
+          ${stdioHtml}
+          ${hooksHtml}
+          ${remoteHtml}
+          ${skillsHtml}
+
+          ${p.alreadyInstalled ? `
+            <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--amber,#d97706);cursor:pointer;">
+              <input type="checkbox" ${st.overwrite ? 'checked' : ''} onchange="onGitHubPluginInstallFieldChange('overwrite', this.checked)" />
+              <span>覆盖更新电脑上已存在的同名插件目录（<code>${esc(p.installDir)}</code>）</span>
+            </label>
+          ` : ''}
+
+          <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
+            <input type="checkbox" ${st.startDisabled ? 'checked' : ''} onchange="onGitHubPluginInstallFieldChange('startDisabled', this.checked)" />
+            <span>安装后先保持停用（推荐高风险插件先审查再启用）</span>
+          </label>
+
+          ${l2ChallengeHtml}
+
+          ${st.error ? `<div style="margin-top:10px;color:var(--red,#dc2626);font-size:12.5px;">❌ ${esc(st.error)}</div>` : ''}
+
+          <div class="plugin-detail-actions" style="margin-top:14px;">
+            <button type="button" class="pill-action-btn" ${st.installing ? 'disabled' : ''} onclick="resetGitHubPluginPreview()">← 返回修改</button>
+            <button type="button" class="pill-action-btn primary" ${canInstall ? '' : 'disabled style="opacity:0.5;"'} onclick="confirmGitHubPluginInstall()">
+              ${st.installing ? '⏳ 校验哈希并安装中…' : '✅ 确认安全安装'}
+            </button>
+          </div>
+        </div>
+      `;
+      applyLangToDom(bodyEl, getLangPref());
+      return;
+    }
+
+    // Step 1: Input GitHub repo URL
+    const canPreview = hostOnline && !st.loadingPreview && Boolean(String(st.repoUrl || '').trim());
+    bodyEl.innerHTML = `
+      <div class="plugin-detail-card">
+        <div class="plugin-detail-notice" style="margin-bottom:10px;">
+          🛡️ <strong>两步零信任安装</strong>：仅接受标准 <code>https://github.com/owner/repo</code> 地址。第一步先由电脑端在隔离临时目录静默做静态安全审查（禁 Git Hook、禁符号链接、不执行任何脚本），列出全部 MCP 与本机命令经你确认后才锁定提交哈希安装。
+        </div>
+        ${!hostOnline ? `<div style="margin-bottom:10px;color:var(--red,#dc2626);font-size:12.5px;">⚪ 电脑 <strong>${esc(hostName)}</strong> 当前离线，仅在线电脑支持远程安全安装插件。</div>` : ''}
+        <div style="font-size:12px;font-weight:650;color:var(--text);margin-bottom:5px;">GitHub 仓库地址</div>
+        <input type="url" autocomplete="off" spellcheck="false" value="${esc(st.repoUrl || '')}" placeholder="https://github.com/owner/repo" oninput="onGitHubPluginInstallFieldChange('repoUrl', this.value)" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13.5px;" />
+
+        <div style="font-size:12px;font-weight:650;color:var(--muted);margin-top:10px;margin-bottom:5px;">分支（可选，留空为默认分支）</div>
+        <input type="text" autocomplete="off" spellcheck="false" value="${esc(st.branch || '')}" placeholder="main" oninput="onGitHubPluginInstallFieldChange('branch', this.value)" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;" />
+
+        ${st.error ? `<div style="margin-top:10px;color:var(--red,#dc2626);font-size:12.5px;">❌ ${esc(st.error)}</div>` : ''}
+
+        <div class="plugin-detail-actions" style="margin-top:14px;">
+          <button type="button" class="pill-action-btn primary" ${canPreview ? '' : 'disabled style="opacity:0.55;"'} onclick="submitGitHubPluginPreview()">
+            ${st.loadingPreview ? '⏳ 电脑端正在安全预检…' : '🔍 第一步：安全预检（不安装）'}
+          </button>
+        </div>
+      </div>
+    `;
+    applyLangToDom(bodyEl, getLangPref());
+  }
+
+  function openGitHubPluginInstallSheet(hostId) {
+    const cleanHostId = String(hostId || '').trim();
+    const host = (getHubState().hosts || []).find(h => h.hostId === cleanHostId) || (getHubState().hosts || [])[0] || null;
+    activeGithubInstallState = {
+      hostId: host?.hostId || cleanHostId,
+      hostName: host?.hostName || cleanHostId,
+      step: 'input',
+      repoUrl: '',
+      branch: '',
+      loadingPreview: false,
+      installing: false,
+      preview: null,
+      confirmCodeInput: '',
+      overwrite: false,
+      startDisabled: false,
+      installResult: null,
+      error: '',
+    };
+    renderGitHubPluginInstallSheetBody();
+    openSheet('githubPluginInstallSheet');
+  }
+
+  function onGitHubPluginInstallFieldChange(field, value) {
+    if (!activeGithubInstallState) return;
+    if (field === 'repoUrl' || field === 'branch' || field === 'confirmCodeInput') {
+      activeGithubInstallState[field] = String(value ?? '');
+      activeGithubInstallState.error = '';
+      // Only re-render button disabled states without losing input focus: update buttons directly where needed
+      const sheet = documentRef?.getElementById('githubPluginInstallBody');
+      const host = (getHubState().hosts || []).find(h => h.hostId === activeGithubInstallState.hostId) || null;
+      const hostOnline = Boolean(host && isHostLiveOnline(host));
+      if (field === 'repoUrl' && sheet) {
+        const btn = sheet.querySelector('button.pill-action-btn.primary');
+        if (btn) {
+          const ok = hostOnline && Boolean(activeGithubInstallState.repoUrl.trim()) && !activeGithubInstallState.loadingPreview;
+          btn.disabled = !ok;
+          btn.style.opacity = ok ? '' : '0.55';
+        }
+        return;
+      }
+      if (field === 'confirmCodeInput' && sheet && activeGithubInstallState.preview) {
+        const p = activeGithubInstallState.preview;
+        const btn = sheet.querySelector('button.pill-action-btn.primary');
+        if (btn) {
+          const codeOk = String(value || '').trim().toUpperCase() === String(p.confirmCode || '').trim().toUpperCase();
+          const overwriteOk = !p.alreadyInstalled || Boolean(activeGithubInstallState.overwrite);
+          const ok = hostOnline && codeOk && overwriteOk && !activeGithubInstallState.installing;
+          btn.disabled = !ok;
+          btn.style.opacity = ok ? '' : '0.5';
+        }
+        return;
+      }
+      return;
+    }
+    if (field === 'overwrite' || field === 'startDisabled') {
+      activeGithubInstallState[field] = Boolean(value);
+      activeGithubInstallState.error = '';
+      renderGitHubPluginInstallSheetBody();
+    }
+  }
+
+  function resetGitHubPluginPreview() {
+    if (!activeGithubInstallState) return;
+    activeGithubInstallState.step = 'input';
+    activeGithubInstallState.preview = null;
+    activeGithubInstallState.confirmCodeInput = '';
+    activeGithubInstallState.error = '';
+    renderGitHubPluginInstallSheetBody();
+  }
+
+  async function submitGitHubPluginPreview() {
+    const st = activeGithubInstallState;
+    if (!st || st.loadingPreview) return;
+    const repoUrl = String(st.repoUrl || '').trim();
+    if (!repoUrl) {
+      st.error = '请填写 GitHub 仓库地址';
+      renderGitHubPluginInstallSheetBody();
+      return;
+    }
+    st.loadingPreview = true;
+    st.error = '';
+    renderGitHubPluginInstallSheetBody();
+    try {
+      const queued = await dispatchHostCommand(st.hostId, {
+        type: 'preview_github_plugin',
+        repoUrl,
+        branch: String(st.branch || '').trim(),
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        st.error = queued?.error || '下发安全预检指令失败';
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 35000);
+      if (!res?.ok) {
+        st.error = res?.error || '安全预检未通过';
+        return;
+      }
+      st.preview = res;
+      st.step = 'review';
+      st.confirmCodeInput = '';
+      st.overwrite = false;
+      st.startDisabled = res.riskLevel === 'L2';
+      st.error = '';
+    } catch (err) {
+      st.error = (err && err.message) || String(err);
+    } finally {
+      st.loadingPreview = false;
+      renderGitHubPluginInstallSheetBody();
+    }
+  }
+
+  async function confirmGitHubPluginInstall() {
+    const st = activeGithubInstallState;
+    if (!st || !st.preview || st.installing) return;
+    const p = st.preview;
+    st.installing = true;
+    st.error = '';
+    renderGitHubPluginInstallSheetBody();
+    try {
+      const queued = await dispatchHostCommand(st.hostId, {
+        type: 'install_github_plugin',
+        previewToken: p.previewToken,
+        expectedCommitSha: p.repo?.commitSha || '',
+        confirmCode: String(st.confirmCodeInput || '').trim().toUpperCase(),
+        overwrite: Boolean(st.overwrite),
+        startDisabled: Boolean(st.startDisabled),
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        st.error = queued?.error || '下发安装指令失败';
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 35000);
+      if (!res?.ok) {
+        st.error = res?.error || '插件安装失败';
+        return;
+      }
+      st.installResult = res;
+      st.step = 'done';
+      showToast(res.message || '✅ 插件已安全安装');
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 1000);
+    } catch (err) {
+      st.error = (err && err.message) || String(err);
+    } finally {
+      st.installing = false;
+      renderGitHubPluginInstallSheetBody();
+    }
+  }
+
   function openConversationDeepLink(rawConvId) {
     const cleanId = String(rawConvId || '').trim();
     if (!cleanId) return;
@@ -608,6 +972,13 @@ export function createAntigravityToolsController(deps = {}) {
     renderAntigravityPluginSheetBody,
     openAntigravityPluginSheet,
     toggleRemoteAntigravityPlugin,
+    uninstallRemoteAntigravityPlugin,
+    openGitHubPluginInstallSheet,
+    renderGitHubPluginInstallSheetBody,
+    onGitHubPluginInstallFieldChange,
+    resetGitHubPluginPreview,
+    submitGitHubPluginPreview,
+    confirmGitHubPluginInstall,
     waitForHostCommandResult,
     renderAntigravityRevertSheetBody,
     cancelAntigravityRevertSheet,

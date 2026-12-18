@@ -73,6 +73,20 @@ export {
 } from './antigravity/meta-and-plugins.js'
 
 export {
+  getDefaultAntigravityPluginsDir,
+  isRemotePluginInstallDisabled,
+  parseSafeGitHubRepoUrl,
+  sanitizeBranchName,
+  sanitizePluginDirName,
+  walkAndAuditPluginTree,
+  inspectPluginDirectory,
+  clearPendingPluginPreviews,
+  previewGitHubAntigravityPlugin,
+  installGitHubAntigravityPlugin,
+  uninstallUserAntigravityPlugin,
+} from './antigravity/plugin-installer.js'
+
+export {
   clearLocalAntigravityRevertCeilings,
   shutdownEphemeralRevertHub,
   previewAntigravityRevert,

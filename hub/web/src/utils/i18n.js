@@ -1,6 +1,26 @@
 // Bilingual (zh / en) auto-detection, manual switcher, and DOM/string translator for DSH Remote Control Hub
 
 const EXACT_ZH_TO_EN = {
+  // Remote GitHub Plugin Install (Zero-Trust Two-Step Review)
+  '🧩 Antigravity 插件管理': '🧩 Antigravity Plugins',
+  '+ 从 GitHub 安装': '+ Install from GitHub',
+  '🛡️ 从 GitHub 安全安装插件': '🛡️ Secure GitHub Plugin Install',
+  'GitHub 仓库地址': 'GitHub Repository URL',
+  '分支（可选，留空为默认分支）': 'Branch (optional, defaults to repo default)',
+  '🔍 第一步：安全预检（不安装）': '🔍 Step 1: Security Preview (Read-Only)',
+  '⏳ 电脑端正在安全预检…': '⏳ Running security preview on host…',
+  'L2 高风险': 'L2 High Risk',
+  'L1 低风险': 'L1 Low Risk',
+  '← 返回修改': '← Back',
+  '✅ 确认安全安装': '✅ Confirm Secure Install',
+  '⏳ 校验哈希并安装中…': '⏳ Verifying commit & installing…',
+  '✅ 插件已安全安装': '✅ Plugin Installed Safely',
+  '▶️ 立即启用插件': '▶️ Enable Plugin Now',
+  '🗑️ 卸载插件': '🗑️ Uninstall',
+  '⏳ 卸载中…': '⏳ Uninstalling…',
+  '管理': 'Manage',
+  '安装后先保持停用（推荐高风险插件先审查再启用）': 'Keep disabled after install (recommended for L2 plugins)',
+  '当前电脑尚未安装第三方用户插件，可点击右上角从 GitHub 安全预检并安装。': 'No third-party user plugins installed yet. Tap top-right to security-preview and install from GitHub.',
   // Auth & Preview Toolbar
   '🔒 DSH 远控总控台': '🔒 DSH Remote Control Hub',
   'DSH 远控控制台登录': 'DSH Remote Control Hub',
