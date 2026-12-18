@@ -41,14 +41,21 @@ export function createSessionListRenderer(deps = {}) {
   let lastRenderedListKey = '';
   let lastRenderedFilterKey = '';
   let lastRenderedStructureKey = '';
+  let lastRenderedBannersKey = '';
   let lastRenderedRowSigById = new Map();
   let listScrollWatcherAttachedEl = null;
   let listTouchActive = false;
   let listTouchStartedAt = 0;
   let lastListScrollAt = 0;
+  let exitTransitionFreezeUntil = 0;
   let pendingListRenderAfterScroll = false;
   let pendingDeferredFlushFn = null;
   let pendingListFlushTimer = null;
+  const LIST_SCROLL_SETTLE_MS = 600;
+
+  function freezeForExitTransition(durationMs = 300) {
+    exitTransitionFreezeUntil = Math.max(exitTransitionFreezeUntil, now() + Math.max(0, Number(durationMs) || 0));
+  }
 
   function clearPendingListFlush() {
     if (pendingListFlushTimer) {
@@ -62,7 +69,11 @@ export function createSessionListRenderer(deps = {}) {
     if (listTouchActive && listTouchStartedAt > 0 && nowMs - listTouchStartedAt > 4000) {
       listTouchActive = false;
     }
-    return Boolean(listTouchActive || (lastListScrollAt > 0 && nowMs - lastListScrollAt < 260));
+    return Boolean(
+      listTouchActive ||
+      (lastListScrollAt > 0 && nowMs - lastListScrollAt < LIST_SCROLL_SETTLE_MS) ||
+      (exitTransitionFreezeUntil > 0 && nowMs < exitTransitionFreezeUntil)
+    );
   }
 
   function scheduleListScrollFlush() {
@@ -83,7 +94,7 @@ export function createSessionListRenderer(deps = {}) {
       } else {
         renderSessionList();
       }
-    }, 280);
+    }, LIST_SCROLL_SETTLE_MS + 40);
     if (typeof pendingListFlushTimer?.unref === 'function') {
       pendingListFlushTimer.unref();
     }
@@ -131,6 +142,7 @@ export function createSessionListRenderer(deps = {}) {
     lastRenderedListKey = '';
     lastRenderedFilterKey = '';
     lastRenderedStructureKey = '';
+    lastRenderedBannersKey = '';
     lastRenderedRowSigById = new Map();
   }
 
@@ -309,7 +321,8 @@ export function createSessionListRenderer(deps = {}) {
     pendingDeferredFlushFn = null;
     clearPendingListFlush();
     const pinnedCount = filtered.reduce((acc, item) => acc + (item.pinned ? 1 : 0), 0);
-    const structureKey = `${todayKey}:${hostsSig}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}:${pinnedCount}#${filtered.map(s => `${s.id}:${s.pinned ? 1 : 0}`).join(',')}`;
+    const bannersKey = `${hostsSig}:${showStep6Banner ? 1 : 0}:${bannerKey}`;
+    const structureKey = `${todayKey}:${bannersKey}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${enrollSig}:${pinnedCount}#${filtered.map(s => `${s.id}:${s.pinned ? 1 : 0}`).join(',')}`;
     const renderSingleRowHtml = (s, idx, { includeGroupHeader = true } = {}) => {
       let groupHeaderHtml = '';
       if (includeGroupHeader && pinnedCount > 0) {
@@ -428,9 +441,69 @@ export function createSessionListRenderer(deps = {}) {
         `;
     };
 
-    // Fast incremental per-row DOM patch: when banners & row order are unchanged (e.g. 1 streaming
-    // preview or clearing 1 unread badge after exiting a chat), patch ONLY the mutated `.session-row`
-    // element(s) in place without wiping `viewport.innerHTML` or touching `viewport.scrollTop`!
+    const buildBannersHtml = () => {
+      const allHostsList = hubState.hosts || [];
+      const selectedSingleHost = currentHostId && currentHostId !== 'ALL_HOSTS'
+        ? allHostsList.find(h => h.hostId === currentHostId)
+        : (allHostsList.length === 1 ? allHostsList[0] : null);
+      const allHostsOffline = allHostsList.length > 0 && allHostsList.every(h => !isHostLiveOnline(h));
+      let hostOfflineBannerHtml = '';
+      if (selectedSingleHost && !isHostLiveOnline(selectedSingleHost)) {
+        hostOfflineBannerHtml = `
+        <div class="host-offline-list-banner">
+          <span>⚪ <strong>${esc(selectedSingleHost.hostName)}</strong> 已离线${selectedSingleHost.lastSeen ? `（${esc(formatTime(selectedSingleHost.lastSeen))}）` : ''} · 可查看历史对话，发消息将排队 10 分钟等待上线</span>
+        </div>
+      `;
+      } else if (allHostsOffline && allHostsList.length > 1) {
+        hostOfflineBannerHtml = `
+        <div class="host-offline-list-banner">
+          <span>⚪ 当前 ${allHostsList.length} 台电脑均已离线 · 可查看历史对话，发消息将在上线后自动排队执行</span>
+        </div>
+      `;
+      }
+
+      const step6BannerHtml = showStep6Banner ? `
+        <div class="step6-onboarding-banner" style="margin:10px 12px 4px;padding:10px 12px;border-radius:12px;background:var(--primary-soft);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="min-width:0;flex:1;font-size:12.5px;color:var(--text);line-height:1.45;">
+            🎉 <strong>电脑已接入！第 ⑥ 步</strong>：点右侧生成二维码，用<strong>手机相机扫一扫</strong>即可免输密码直接遥控
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button class="pill-action-btn primary" style="padding:5px 10px;font-size:12px;" onclick="openPairingCodeSheet()">📱 手机扫码登录</button>
+            <button class="pill-action-btn" style="padding:4px 8px;font-size:12px;color:var(--muted);" title="关闭提示" onclick="dismissStep6QrBanner()">✕</button>
+          </div>
+        </div>
+      ` : '';
+
+      const liveBannerHtml = pendingAppInfo ? `
+        <div class="live-activity-bar">
+          <div class="live-activity-left" onclick="openChat('${escJsStr(pendingAppInfo.app.agentId)}')">
+            <div class="live-activity-title">${isPendingQuestion ? '💬' : '⏳'} [${esc(pendingAppInfo.host.hostName)}] ${esc(pendingAppInfo.app.project ? `${formatCompactProjectLabel(pendingAppInfo.app.project, nowDate)} / ` : '')}${esc(pendingAppInfo.app.settling ? (isPendingQuestion ? '正在同步你的选择到电脑端...' : '正在同步审批到电脑端...') : (pendingAppInfo.app.title || (isPendingQuestion ? '等待你做出选择' : '等待你批准工具执行')))}</div>
+            <div class="live-activity-desc" ${pendingAppInfo.app.lastError ? 'style="color:#ef4444;font-weight:600;"' : ''}>${esc(pendingAppInfo.app.lastError ? `⚠️ ${pendingAppInfo.app.lastError}` : (pendingAppInfo.app.promptTitle || pendingAppInfo.app.reason || ''))}</div>
+          </div>
+          <div class="live-activity-actions">
+            ${pendingAppInfo.app.settling ? `
+              <button class="mini-approve-btn" disabled style="opacity:0.65;cursor:not-allowed;">⏳ 处理中...</button>
+            ` : isPendingQuestion ? `
+              <button class="mini-approve-btn" onclick="openChat('${escJsStr(pendingAppInfo.app.agentId)}')">去选择 ›</button>
+              <button class="mini-approve-btn ghost" onclick="sendApprovalDecision('${escJsStr(pendingAppInfo.host.hostId)}', '${escJsStr(pendingAppInfo.app.code)}', false, 4, '${escJsStr(pendingAppInfo.app.agentId || '')}')">跳过</button>
+            ` : `
+              <button class="mini-approve-btn" onclick="sendApprovalDecision('${escJsStr(pendingAppInfo.host.hostId)}', '${escJsStr(pendingAppInfo.app.code)}', true, 1, '${escJsStr(pendingAppInfo.app.agentId || '')}')">✓ 允许</button>
+              <button class="mini-approve-btn ghost" onclick="sendApprovalDecision('${escJsStr(pendingAppInfo.host.hostId)}', '${escJsStr(pendingAppInfo.app.code)}', false, 4, '${escJsStr(pendingAppInfo.app.agentId || '')}')">拒绝</button>
+            `}
+          </div>
+        </div>
+      ` : '';
+
+      return `${liveBannerHtml}${hostOfflineBannerHtml}${step6BannerHtml}`;
+    };
+
+    const createElementFromHtml = html => {
+      const tpl = documentRef.createElement('template');
+      tpl.innerHTML = String(html || '').trim();
+      return tpl.content?.firstElementChild || null;
+    };
+
+    // Fast Path 1: identical order & banners — patch ONLY mutated `.session-row` element(s) in place.
     if (
       existingListEl &&
       filtered.length > 0 &&
@@ -451,9 +524,7 @@ export function createSessionListRenderer(deps = {}) {
             patchedAllOk = false;
             break;
           }
-          const tpl = documentRef.createElement('template');
-          tpl.innerHTML = renderSingleRowHtml(s, i, { includeGroupHeader: false }).trim();
-          const nextEl = tpl.content?.firstElementChild;
+          const nextEl = createElementFromHtml(renderSingleRowHtml(s, i, { includeGroupHeader: false }));
           if (!nextEl) {
             patchedAllOk = false;
             break;
@@ -470,63 +541,123 @@ export function createSessionListRenderer(deps = {}) {
       }
     }
 
+    // Fast Path 2: True Keyed DOM reconciliation when order, membership, or banners change.
+    // Reuses every unchanged `.session-row` DOM element by `data-session-id` (ZERO full innerHTML wipes,
+    // ZERO `viewport.scrollTop` resets, and ZERO mass SVG re-creation on 90-row reorders!).
+    const existingBannersSlot = viewport.querySelector?.('.list-banners-slot') || null;
+    if (
+      existingListEl &&
+      filtered.length > 0 &&
+      typeof existingListEl.querySelectorAll === 'function' &&
+      typeof existingListEl.insertBefore === 'function' &&
+      typeof existingListEl.removeChild === 'function' &&
+      typeof documentRef?.createElement === 'function'
+    ) {
+      const langEn = getLangPref() === 'en' && typeof applyLangToDom === 'function';
+      if (existingBannersSlot && bannersKey !== lastRenderedBannersKey) {
+        existingBannersSlot.innerHTML = buildBannersHtml();
+        if (langEn) applyLangToDom(existingBannersSlot, 'en');
+        lastRenderedBannersKey = bannersKey;
+      }
+      const existingRowMap = new Map();
+      for (const rowNode of existingListEl.querySelectorAll('.session-row')) {
+        const sid = rowNode.getAttribute?.('data-session-id') || rowNode.dataset?.sessionId || '';
+        if (sid && !existingRowMap.has(sid)) {
+          existingRowMap.set(sid, rowNode);
+        }
+      }
+      let existingPinnedHeader = existingListEl.querySelector?.('.session-group-header.pinned-group-header') || null;
+      let existingAllHeader = null;
+      for (const hdr of existingListEl.querySelectorAll('.session-group-header')) {
+        if (hdr !== existingPinnedHeader) {
+          existingAllHeader = hdr;
+          break;
+        }
+      }
+
+      const desiredNodes = [];
+      let keyedOk = true;
+      for (let i = 0; i < filtered.length; i += 1) {
+        const s = filtered[i];
+        if (pinnedCount > 0) {
+          if (i === 0 && s.pinned) {
+            if (existingPinnedHeader) {
+              const cntEl = existingPinnedHeader.querySelector?.('.session-group-count');
+              const cntStr = String(pinnedCount);
+              if (cntEl && cntEl.textContent !== cntStr) cntEl.textContent = cntStr;
+              desiredNodes.push(existingPinnedHeader);
+            } else {
+              const hdrEl = createElementFromHtml(`
+                <div class="session-group-header pinned-group-header">
+                  <span>📌 置顶对话</span>
+                  <span class="session-group-count">${pinnedCount}</span>
+                </div>
+              `);
+              if (!hdrEl) { keyedOk = false; break; }
+              if (langEn) applyLangToDom(hdrEl, 'en');
+              existingPinnedHeader = hdrEl;
+              desiredNodes.push(hdrEl);
+            }
+          } else if (!s.pinned && i > 0 && filtered[i - 1]?.pinned) {
+            if (existingAllHeader) {
+              desiredNodes.push(existingAllHeader);
+            } else {
+              const hdrEl = createElementFromHtml(`
+                <div class="session-group-header">
+                  <span>全部对话</span>
+                </div>
+              `);
+              if (!hdrEl) { keyedOk = false; break; }
+              if (langEn) applyLangToDom(hdrEl, 'en');
+              existingAllHeader = hdrEl;
+              desiredNodes.push(hdrEl);
+            }
+          }
+        }
+
+        const nextRowSig = rowSigsByIndex[i];
+        const prevNode = existingRowMap.get(s.id);
+        if (prevNode && lastRenderedRowSigById.get(s.id) === nextRowSig) {
+          desiredNodes.push(prevNode);
+        } else {
+          const nextEl = createElementFromHtml(renderSingleRowHtml(s, i, { includeGroupHeader: false }));
+          if (!nextEl) { keyedOk = false; break; }
+          if (langEn) applyLangToDom(nextEl, 'en');
+          desiredNodes.push(nextEl);
+        }
+      }
+
+      if (keyedOk) {
+        const desiredSet = new Set(desiredNodes);
+        const curChildren = Array.from(existingListEl.children || []);
+        for (const child of curChildren) {
+          if (!desiredSet.has(child)) {
+            existingListEl.removeChild(child);
+          }
+        }
+        for (let pos = 0; pos < desiredNodes.length; pos += 1) {
+          const wantNode = desiredNodes[pos];
+          const curAtPos = existingListEl.children[pos] || null;
+          if (curAtPos !== wantNode) {
+            existingListEl.insertBefore(wantNode, curAtPos);
+          }
+        }
+        lastRenderedListKey = listKey;
+        lastRenderedFilterKey = filterKey;
+        lastRenderedStructureKey = structureKey;
+        lastRenderedBannersKey = bannersKey;
+        lastRenderedRowSigById = new Map(filtered.map((s, i) => [s.id, rowSigsByIndex[i]]));
+        return;
+      }
+    }
+
     lastRenderedListKey = listKey;
     lastRenderedFilterKey = filterKey;
     lastRenderedStructureKey = structureKey;
+    lastRenderedBannersKey = bannersKey;
     lastRenderedRowSigById = new Map(filtered.map((s, i) => [s.id, rowSigsByIndex[i]]));
     const prevScrollTop = viewport.scrollTop || 0;
-
-    const allHostsList = hubState.hosts || [];
-    const selectedSingleHost = currentHostId && currentHostId !== 'ALL_HOSTS'
-      ? allHostsList.find(h => h.hostId === currentHostId)
-      : (allHostsList.length === 1 ? allHostsList[0] : null);
-    const allHostsOffline = allHostsList.length > 0 && allHostsList.every(h => !isHostLiveOnline(h));
-    let hostOfflineBannerHtml = '';
-    if (selectedSingleHost && !isHostLiveOnline(selectedSingleHost)) {
-      hostOfflineBannerHtml = `
-        <div class="host-offline-list-banner">
-          <span>⚪ <strong>${esc(selectedSingleHost.hostName)}</strong> 已离线${selectedSingleHost.lastSeen ? `（${esc(formatTime(selectedSingleHost.lastSeen))}）` : ''} · 可查看历史对话，发消息将排队 10 分钟等待上线</span>
-        </div>
-      `;
-    } else if (allHostsOffline && allHostsList.length > 1) {
-      hostOfflineBannerHtml = `
-        <div class="host-offline-list-banner">
-          <span>⚪ 当前 ${allHostsList.length} 台电脑均已离线 · 可查看历史对话，发消息将在上线后自动排队执行</span>
-        </div>
-      `;
-    }
-
-    const step6BannerHtml = showStep6Banner ? `
-        <div class="step6-onboarding-banner" style="margin:10px 12px 4px;padding:10px 12px;border-radius:12px;background:var(--primary-soft);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-          <div style="min-width:0;flex:1;font-size:12.5px;color:var(--text);line-height:1.45;">
-            🎉 <strong>电脑已接入！第 ⑥ 步</strong>：点右侧生成二维码，用<strong>手机相机扫一扫</strong>即可免输密码直接遥控
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-            <button class="pill-action-btn primary" style="padding:5px 10px;font-size:12px;" onclick="openPairingCodeSheet()">📱 手机扫码登录</button>
-            <button class="pill-action-btn" style="padding:4px 8px;font-size:12px;color:var(--muted);" title="关闭提示" onclick="dismissStep6QrBanner()">✕</button>
-          </div>
-        </div>
-      ` : '';
-
-    const liveBannerHtml = pendingAppInfo ? `
-        <div class="live-activity-bar">
-          <div class="live-activity-left" onclick="openChat('${escJsStr(pendingAppInfo.app.agentId)}')">
-            <div class="live-activity-title">${isPendingQuestion ? '💬' : '⏳'} [${esc(pendingAppInfo.host.hostName)}] ${esc(pendingAppInfo.app.project ? `${formatCompactProjectLabel(pendingAppInfo.app.project, nowDate)} / ` : '')}${esc(pendingAppInfo.app.settling ? (isPendingQuestion ? '正在同步你的选择到电脑端...' : '正在同步审批到电脑端...') : (pendingAppInfo.app.title || (isPendingQuestion ? '等待你做出选择' : '等待你批准工具执行')))}</div>
-            <div class="live-activity-desc" ${pendingAppInfo.app.lastError ? 'style="color:#ef4444;font-weight:600;"' : ''}>${esc(pendingAppInfo.app.lastError ? `⚠️ ${pendingAppInfo.app.lastError}` : (pendingAppInfo.app.promptTitle || pendingAppInfo.app.reason || ''))}</div>
-          </div>
-          <div class="live-activity-actions">
-            ${pendingAppInfo.app.settling ? `
-              <button class="mini-approve-btn" disabled style="opacity:0.65;cursor:not-allowed;">⏳ 处理中...</button>
-            ` : isPendingQuestion ? `
-              <button class="mini-approve-btn" onclick="openChat('${escJsStr(pendingAppInfo.app.agentId)}')">去选择 ›</button>
-              <button class="mini-approve-btn ghost" onclick="sendApprovalDecision('${escJsStr(pendingAppInfo.host.hostId)}', '${escJsStr(pendingAppInfo.app.code)}', false, 4, '${escJsStr(pendingAppInfo.app.agentId || '')}')">跳过</button>
-            ` : `
-              <button class="mini-approve-btn" onclick="sendApprovalDecision('${escJsStr(pendingAppInfo.host.hostId)}', '${escJsStr(pendingAppInfo.app.code)}', true, 1, '${escJsStr(pendingAppInfo.app.agentId || '')}')">✓ 允许</button>
-              <button class="mini-approve-btn ghost" onclick="sendApprovalDecision('${escJsStr(pendingAppInfo.host.hostId)}', '${escJsStr(pendingAppInfo.app.code)}', false, 4, '${escJsStr(pendingAppInfo.app.agentId || '')}')">拒绝</button>
-            `}
-          </div>
-        </div>
-      ` : '';
+    const bannersHtml = buildBannersHtml();
 
     const rowsHtml = filtered.map((s, idx) => renderSingleRowHtml(s, idx, { includeGroupHeader: true })).join('');
 
@@ -566,9 +697,7 @@ export function createSessionListRenderer(deps = {}) {
     }
 
     viewport.innerHTML = `
-        ${liveBannerHtml}
-        ${hostOfflineBannerHtml}
-        ${step6BannerHtml}
+        <div class="list-banners-slot">${bannersHtml}</div>
         <div class="session-list">
           ${rowsHtml || emptyStateHtml}
         </div>
@@ -599,9 +728,11 @@ export function createSessionListRenderer(deps = {}) {
     invalidateList: () => {
       lastRenderedListKey = '';
       lastRenderedStructureKey = '';
+      lastRenderedBannersKey = '';
       lastRenderedRowSigById = new Map();
     },
     isListUserScrolling,
+    freezeForExitTransition,
     deferRenderWhileScrolling,
     renderProjectStrip,
     renderSessionList,

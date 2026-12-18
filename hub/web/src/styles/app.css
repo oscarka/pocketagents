@@ -172,7 +172,7 @@
     }
 
     body.native-ios-shell,
-    html:has(body.native-ios-shell) {
+    html.native-ios-shell {
       background: var(--surface);
     }
 
@@ -240,8 +240,13 @@
       pointer-events: auto;
     }
 
+    body:not(.DesktopSplitMode) .chat-fullscreen.chat-dormant:not(.open) {
+      display: none;
+    }
+
     @media (min-width: 769px) {
       body.DesktopSplitMode .chat-fullscreen {
+        display: flex !important;
         position: relative;
         inset: auto;
         flex: 1;
@@ -664,6 +669,7 @@
 
     .main-viewport {
       flex: 1;
+      min-height: 0;
       overflow-y: auto;
       overflow-x: hidden;
       background: var(--surface);
@@ -915,8 +921,7 @@
     }
 
     .session-row.row-host-offline .harness-icon-badge {
-      filter: grayscale(0.65);
-      opacity: 0.8;
+      opacity: 0.45;
     }
 
     .badge-offline {
@@ -1011,6 +1016,8 @@
       justify-content: center;
       flex-shrink: 0;
       line-height: 1;
+      border-radius: 4px;
+      overflow: hidden;
     }
 
     .harness-icon-badge svg {

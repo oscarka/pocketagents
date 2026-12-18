@@ -46,6 +46,9 @@ export function createChatReadingAndNavController(deps = {}) {
     hydrateColdSessionTranscript = async () => { },
     renderProjectStrip = () => { },
     renderSessionList = () => { },
+    isListUserScrolling = () => false,
+    freezeListForExitTransition = () => { },
+    deferListRenderWhileScrolling = fn => { if (typeof fn === 'function') fn(); },
     trackOverlay = () => { },
     dismissOverlay = (_k, fn) => fn?.(),
     onBeforeCloseChat = () => { },
@@ -69,6 +72,10 @@ export function createChatReadingAndNavController(deps = {}) {
 
   let chatPaintSyncTimer = null;
   let chatDomReleaseTimer = null;
+  let postExitListSyncTimer = null;
+  let readingPersistTimer = null;
+  let readingBookmarksDirty = false;
+  let completedReadingDirty = false;
   // Single-owner scroll state machine — at most ONE mode controls #chatMessages scrollTop:
   //   'follow_bottom'      — live running/approval output or user pinned at bottom
   //   'anchor_latest_turn' — idle/finished chat anchored at latest .bubble.user start until user interacts
@@ -161,13 +168,72 @@ export function createChatReadingAndNavController(deps = {}) {
     setScrollMode('anchor_latest_turn', sid);
   }
 
-  function persistReadingBookmarks() {
+  function flushDeferredReadingPersist() {
+    if (readingPersistTimer) {
+      clearTimeout(readingPersistTimer);
+      readingPersistTimer = null;
+    }
+    if (isDemoMode) {
+      readingBookmarksDirty = false;
+      completedReadingDirty = false;
+      return;
+    }
+    if (readingBookmarksDirty) {
+      readingBookmarksDirty = false;
+      saveReadingBookmarks(readingBookmarks, storage, now());
+    }
+    if (completedReadingDirty) {
+      completedReadingDirty = false;
+      saveCompletedReadingSigs(completedReadingSigs, storage, now());
+    }
+  }
+
+  function scheduleDeferredReadingPersist(delayMs = 750) {
     if (isDemoMode) return;
+    if (!windowRef || typeof windowRef.requestAnimationFrame !== 'function') {
+      flushDeferredReadingPersist();
+      return;
+    }
+    if (readingPersistTimer) return;
+    const setT = windowRef.setTimeout || setTimeout;
+    readingPersistTimer = setT(() => {
+      readingPersistTimer = null;
+      if (isListUserScrolling()) {
+        scheduleDeferredReadingPersist(700);
+        return;
+      }
+      flushDeferredReadingPersist();
+    }, delayMs);
+    if (typeof readingPersistTimer?.unref === 'function') {
+      readingPersistTimer.unref();
+    }
+  }
+
+  if (windowRef && typeof windowRef.addEventListener === 'function') {
+    windowRef.addEventListener('pagehide', () => {
+      if (readingBookmarksDirty || completedReadingDirty) flushDeferredReadingPersist();
+    });
+  }
+
+  function persistReadingBookmarks({ deferred = false } = {}) {
+    if (isDemoMode) return;
+    if (deferred) {
+      readingBookmarksDirty = true;
+      scheduleDeferredReadingPersist();
+      return;
+    }
+    readingBookmarksDirty = false;
     saveReadingBookmarks(readingBookmarks, storage, now());
   }
 
-  function persistCompletedReadingSigs() {
+  function persistCompletedReadingSigs({ deferred = false } = {}) {
     if (isDemoMode) return;
+    if (deferred) {
+      completedReadingDirty = true;
+      scheduleDeferredReadingPersist();
+      return;
+    }
+    completedReadingDirty = false;
     saveCompletedReadingSigs(completedReadingSigs, storage, now());
   }
 
@@ -178,12 +244,12 @@ export function createChatReadingAndNavController(deps = {}) {
       sessionReadState,
     });
     if (changed) {
-      persistReadingBookmarks();
+      persistReadingBookmarks({ deferred: true });
     }
     return changed;
   }
 
-  function markSessionCompletedNow(sessionOrId) {
+  function markSessionCompletedNow(sessionOrId, { deferred = false } = {}) {
     const sess = typeof sessionOrId === 'string'
       ? findSessionGlobal(sessionOrId)?.session
       : sessionOrId;
@@ -191,7 +257,7 @@ export function createChatReadingAndNavController(deps = {}) {
     const sig = buildSessionReadingSig(sess);
     if (!sig) return false;
     if (markSessionReadingCompleted(completedReadingSigs, sess.id, sig)) {
-      persistCompletedReadingSigs();
+      persistCompletedReadingSigs({ deferred });
       return true;
     }
     return false;
@@ -266,7 +332,7 @@ export function createChatReadingAndNavController(deps = {}) {
       isHydrating: hydratingNow,
     });
     if (res.changed) {
-      persistReadingBookmarks();
+      persistReadingBookmarks({ deferred: true });
     }
     if (
       res.reachedBottom &&
@@ -275,7 +341,7 @@ export function createChatReadingAndNavController(deps = {}) {
       sessionStatus !== 'running' &&
       sessionStatus !== 'approval'
     ) {
-      markSessionCompletedNow(found.session);
+      markSessionCompletedNow(found.session, { deferred: true });
     }
     const title = found?.session
       ? stripRedundantProjectPrefix(found.session.title, found.session.project)
@@ -571,6 +637,10 @@ export function createChatReadingAndNavController(deps = {}) {
       clearTimeout(chatDomReleaseTimer);
       chatDomReleaseTimer = null;
     }
+    if (postExitListSyncTimer) {
+      clearTimeout(postExitListSyncTimer);
+      postExitListSyncTimer = null;
+    }
     const found = findSessionGlobal(sessionId);
     if (!found) return;
     const prevSessionId = getActiveSessionId();
@@ -674,6 +744,11 @@ export function createChatReadingAndNavController(deps = {}) {
     clearHomeScreenAppBadge();
     const chatEl = documentRef?.getElementById('chatFullscreen');
     if (chatEl) {
+      if (chatEl.classList?.contains?.('chat-dormant')) {
+        chatEl.classList.remove('chat-dormant');
+        // Force a single targeted frame on chatEl so slide-in transition still animates from translateX(100%)
+        void chatEl.offsetWidth;
+      }
       chatEl.style.transition = '';
       chatEl.style.transform = '';
       chatEl.style.willChange = '';
@@ -821,27 +896,77 @@ export function createChatReadingAndNavController(deps = {}) {
     documentRef?.getElementById('chatFullscreen')?.classList.remove('open');
     documentRef?.body?.classList?.remove('mobile-chat-open');
     setScrollBottomVisible(false);
-    const nextSessions = getNormalizedSessions();
-    renderProjectStrip(nextSessions);
-    renderSessionList(nextSessions);
-    getTriageCtrl()?.onStateUpdated?.();
-    // Release heavy chat DOM nodes (markdown, code blocks, SVGs) once the 240ms slide-out ends
-    // so closed chats never linger in memory or inside the iOS WebShell MutationObserver tree.
+    const hasExistingMobileList = Boolean(
+      !isDesktopSplitLayout() &&
+      windowRef &&
+      typeof windowRef.requestAnimationFrame === 'function' &&
+      documentRef?.getElementById?.('mainViewport')?.querySelector?.('.session-list')
+    );
+    const syncListAfterExit = () => {
+      if (isChatStageCurrentlyOpen()) return;
+      if (!isDesktopSplitLayout() && isListUserScrolling()) {
+        deferListRenderWhileScrolling(() => {
+          if (isChatStageCurrentlyOpen()) return;
+          const settled = getNormalizedSessions();
+          renderProjectStrip(settled);
+          renderSessionList(settled);
+          getTriageCtrl()?.onStateUpdated?.();
+        });
+        return;
+      }
+      const nextSessions = getNormalizedSessions();
+      renderProjectStrip(nextSessions);
+      renderSessionList(nextSessions);
+      getTriageCtrl()?.onStateUpdated?.();
+    };
+    if (postExitListSyncTimer) {
+      clearTimeout(postExitListSyncTimer);
+      postExitListSyncTimer = null;
+    }
+    if (hasExistingMobileList) {
+      // Keep the entire 240ms slide-out animation 100% immune to incoming SSE list/chrome DOM mutations;
+      // reconcile cleanly once the slide-out completes (or wait until scrolling stops if thumb already landed).
+      freezeListForExitTransition(290);
+      const setT = windowRef.setTimeout || setTimeout;
+      postExitListSyncTimer = setT(() => {
+        postExitListSyncTimer = null;
+        syncListAfterExit();
+      }, 300);
+      if (typeof postExitListSyncTimer?.unref === 'function') {
+        postExitListSyncTimer.unref();
+      }
+    } else {
+      syncListAfterExit();
+    }
+    // Release heavy chat DOM nodes and put `#chatFullscreen` into `display: none` (`chat-dormant`)
+    // ONLY once the 240ms slide-out finishes AND the user is NOT actively scrolling the session list,
+    // so clearing hundreds of nodes NEVER triggers iOS WebShell MutationObserver or GC mid-scroll.
     if (chatDomReleaseTimer) clearTimeout(chatDomReleaseTimer);
     if (!isDesktopSplitLayout()) {
       const setT = windowRef?.setTimeout || setTimeout;
-      chatDomReleaseTimer = setT(() => {
-        chatDomReleaseTimer = null;
-        if (isChatStageCurrentlyOpen()) return;
-        const box = documentRef?.getElementById?.('chatMessages');
-        if (box && box.innerHTML) {
-          teardownMediaElementsIn(box);
-          box.innerHTML = '';
+      const scheduleChatDomRelease = delayMs => {
+        chatDomReleaseTimer = setT(() => {
+          chatDomReleaseTimer = null;
+          if (isChatStageCurrentlyOpen()) return;
+          if (isListUserScrolling()) {
+            scheduleChatDomRelease(450);
+            return;
+          }
+          const chatEl = documentRef?.getElementById?.('chatFullscreen');
+          if (chatEl && !chatEl.classList?.contains?.('open')) {
+            chatEl.classList?.add?.('chat-dormant');
+          }
+          const box = documentRef?.getElementById?.('chatMessages');
+          if (box && box.innerHTML) {
+            teardownMediaElementsIn(box);
+            box.innerHTML = '';
+          }
+        }, delayMs);
+        if (typeof chatDomReleaseTimer?.unref === 'function') {
+          chatDomReleaseTimer.unref();
         }
-      }, 280);
-      if (typeof chatDomReleaseTimer?.unref === 'function') {
-        chatDomReleaseTimer.unref();
-      }
+      };
+      scheduleChatDomRelease(320);
     }
   }
 

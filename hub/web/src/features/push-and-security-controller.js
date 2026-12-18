@@ -437,6 +437,8 @@ export function createPushAndSecurityController(deps = {}) {
     }
   }
 
+  let lastAccessApprovalSig = '';
+
   function renderAccessApprovalBanner() {
     const slot = documentRef?.getElementById('accessApprovalBannerSlot');
     if (!slot) return;
@@ -444,9 +446,15 @@ export function createPushAndSecurityController(deps = {}) {
     const pendingLogins = Array.isArray(ac.pendingDeviceLogins) ? ac.pendingDeviceLogins : [];
     const pendingHosts = Array.isArray(ac.pendingHosts) ? ac.pendingHosts : [];
     if (pendingLogins.length === 0 && pendingHosts.length === 0) {
-      if (slot.innerHTML) slot.innerHTML = '';
+      if (lastAccessApprovalSig !== '' || slot.innerHTML) {
+        lastAccessApprovalSig = '';
+        if (slot.innerHTML) slot.innerHTML = '';
+      }
       return;
     }
+    const nextSig = `${pendingLogins.map(r => `${r.id}:${r.verifyCode}`).join(',')}|${pendingHosts.map(h => `${h.hostId}:${h.verifyCode || ''}`).join(',')}`;
+    if (nextSig === lastAccessApprovalSig && slot.innerHTML) return;
+    lastAccessApprovalSig = nextSig;
     slot.innerHTML = `
       <div style="padding:8px 12px 4px;display:flex;flex-direction:column;gap:8px;">
         ${pendingLogins.map(req => `

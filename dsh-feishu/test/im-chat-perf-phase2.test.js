@@ -10,7 +10,7 @@ import { HubAgent } from '../lib/hub-agent.js'
 import { loadTruncatedStepContents } from '../lib/antigravity/transcript-parser.js'
 import { loadAntigravityIdeSessions } from '../lib/antigravity/session-loader.js'
 import { createSessionListRenderer } from '../../hub/web/src/features/session-list-renderer.js'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 function makeUniqueText(len, tag) {
@@ -495,12 +495,129 @@ test('List Scroll & Exit-Chat Smoothness: preserves DOM across mobile-chat-open,
   assert.equal(rowReplaceCalls, 1, 'must defer DOM mutation while user is touching/scrolling list')
   assert.equal(innerHtmlWrites, 1)
   listeners.touchend.forEach(fn => fn())
+  clock += 350
+  assert.equal(renderer.isListUserScrolling(), true, 'must stay protected across 350ms gap between consecutive thumb flicks')
   clock += 300
   assert.equal(renderer.isListUserScrolling(), false)
   assert.ok(typeof deferredCb === 'function')
   deferredCb()
   assert.equal(rowReplaceCalls, 2, 'deferred update flushes via 1-row patch once scroll settles')
   assert.equal(innerHtmlWrites, 1)
+
+  // 5b. True keyed DOM reorder: swapping session order reuses existing DOM nodes with ZERO viewport.innerHTML rebuild!
+  let keyedRebuilds = 0
+  let keyedInserts = 0
+  let keyedListEl = null
+  const makeKeyedNode = (tag, attrs = {}) => {
+    const node = {
+      tagName: tag,
+      _attrs: { ...attrs },
+      children: [],
+      parentNode: null,
+      textContent: '',
+      getAttribute(k) { return this._attrs[k] || '' },
+      setAttribute(k, v) { this._attrs[k] = String(v) },
+      replaceWith(next) {
+        const idx = this.parentNode ? this.parentNode.children.indexOf(this) : -1
+        if (idx >= 0) {
+          next.parentNode = this.parentNode
+          this.parentNode.children[idx] = next
+          this.parentNode = null
+        }
+      },
+      querySelector(sel) {
+        if (sel === '.session-group-count') return this.children.find(c => c._cls?.includes('session-group-count')) || null
+        if (sel === '.session-group-header.pinned-group-header') return this.children.find(c => c._cls?.includes('pinned-group-header')) || null
+        return null
+      },
+      querySelectorAll(sel) {
+        if (sel === '.session-row') return this.children.filter(c => c._cls?.includes('session-row'))
+        if (sel === '.session-group-header') return this.children.filter(c => c._cls?.includes('session-group-header'))
+        return []
+      },
+      insertBefore(newNode, refNode) {
+        keyedInserts += 1
+        if (newNode.parentNode === this) {
+          const oldIdx = this.children.indexOf(newNode)
+          if (oldIdx >= 0) this.children.splice(oldIdx, 1)
+        }
+        newNode.parentNode = this
+        if (!refNode) {
+          this.children.push(newNode)
+        } else {
+          const refIdx = this.children.indexOf(refNode)
+          if (refIdx >= 0) this.children.splice(refIdx, 0, newNode)
+          else this.children.push(newNode)
+        }
+        return newNode
+      },
+      removeChild(oldNode) {
+        const idx = this.children.indexOf(oldNode)
+        if (idx >= 0) this.children.splice(idx, 1)
+        oldNode.parentNode = null
+        return oldNode
+      },
+    }
+    return node
+  }
+  const parseRowStub = html => {
+    const mId = /data-session-id="([^"]+)"/.exec(html)
+    const isRow = html.includes('class="session-row')
+    const n = makeKeyedNode('DIV', mId ? { 'data-session-id': mId[1] } : {})
+    n._cls = isRow ? 'session-row' : (html.includes('pinned-group-header') ? 'session-group-header pinned-group-header' : 'session-group-header')
+    return n
+  }
+  const keyedBannersEl = { innerHTML: '' }
+  const keyedVp = {
+    scrollTop: 120,
+    set innerHTML(v) {
+      keyedRebuilds += 1
+      keyedListEl = makeKeyedNode('DIV')
+      const matches = [...String(v).matchAll(/<div class="session-row[\s\S]*?data-session-id="([^"]+)"/g)]
+      for (const m of matches) {
+        const n = makeKeyedNode('DIV', { 'data-session-id': m[1] })
+        n._cls = 'session-row'
+        n.parentNode = keyedListEl
+        keyedListEl.children.push(n)
+      }
+    },
+    get innerHTML() { return '' },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === '.session-list') return keyedListEl
+      if (sel === '.list-banners-slot') return keyedBannersEl
+      return null
+    },
+  }
+  const keyedDoc = {
+    body: { classList: { contains: () => false } },
+    getElementById: id => (id === 'mainViewport' ? keyedVp : null),
+    createElement: () => ({
+      set innerHTML(v) { this.content = { firstElementChild: parseRowStub(String(v)) } },
+    }),
+  }
+  const keyedSessions = [
+    { ...sessions[0], id: 'k-1', pinned: false },
+    { ...sessions[1], id: 'k-2', pinned: false },
+  ]
+  const keyedRenderer = createSessionListRenderer({
+    getHubState: () => ({ hosts: [hostObj], sessionReadState: {} }),
+    getNormalizedSessions: () => keyedSessions,
+    documentRef: keyedDoc,
+    windowRef: { setTimeout: fn => { fn(); return 1 } },
+    now: () => clock,
+  })
+  keyedRenderer.renderSessionList(keyedSessions)
+  assert.equal(keyedRebuilds, 1)
+  const firstNodeRef = keyedListEl.children[0]
+  const secondNodeRef = keyedListEl.children[1]
+  // Swap order of unchanged rows -> MUST reuse exact DOM nodes with 0 viewport.innerHTML rebuilds!
+  const swapped = [keyedSessions[1], keyedSessions[0]]
+  keyedRenderer.renderSessionList(swapped)
+  assert.equal(keyedRebuilds, 1, 'keyed reorder must NEVER wipe viewport.innerHTML')
+  assert.equal(keyedListEl.children[0], secondNodeRef, 'moved row must reuse exact existing DOM element')
+  assert.equal(keyedListEl.children[1], firstNodeRef, 'shifted row must reuse exact existing DOM element')
+  assert.ok(keyedInserts >= 1, 'keyed reorder must reposition via insertBefore')
 
   // 6. Source contracts: controller skips hidden mobile chat & defers list normalization during scroll,
   // overlay-router cancels swipe-back on chat exit and keeps #mainViewport pull-refresh strictly passive,
@@ -510,6 +627,7 @@ test('List Scroll & Exit-Chat Smoothness: preserves DOM across mobile-chat-open,
   assert.match(controllerSrc, /if \(activeSessionId && isChatStageVisible\)/)
   assert.match(controllerSrc, /sessionListRenderer\.deferRenderWhileScrolling/)
   assert.match(controllerSrc, /onBeforeCloseChat:\s*\(\)\s*=>\s*overlayRouter\?\.cancelActiveSwipes\?\.\(\)/)
+  assert.match(controllerSrc, /nextTurboSig !== lastTurboSig/)
 
   const overlaySrc = readFileSync(resolve(process.cwd(), 'hub/web/src/ui/overlay-router.js'), 'utf8')
   assert.match(overlaySrc, /if \(dy < -2 \|\| vp\.scrollTop > 0\.5\)/)
@@ -524,10 +642,25 @@ test('List Scroll & Exit-Chat Smoothness: preserves DOM across mobile-chat-open,
 
   const navSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/chat/chat-reading-and-nav.js'), 'utf8')
   assert.match(navSrc, /chatDomReleaseTimer/)
+  assert.match(navSrc, /if \(isListUserScrolling\(\)\)/)
+  assert.match(navSrc, /chat-dormant/)
   assert.match(navSrc, /onBeforeCloseChat\?\.\(\)/)
+
+  const appTsxSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/App.tsx'), 'utf8')
+  assert.doesNotMatch(appTsxSrc, /<mask\b/i, 'harness SVG sprite must NOT use <mask> (causes iOS WKWebView offscreen alpha-mask jank)')
+  assert.doesNotMatch(appTsxSrc, /<radialGradient\b/i, 'harness SVG sprite must NOT use <radialGradient>')
+
+  const swiftPath = resolve(process.cwd(), 'ios-local-shell/PocketAgentsShell/WebShellView.swift')
+  if (existsSync(swiftPath)) {
+    const swiftSrc = readFileSync(swiftPath, 'utf8')
+    assert.doesNotMatch(swiftSrc, /mo\.observe\(document\.body\b/, 'iOS WebShellView must NEVER observe entire document.body subtree')
+    assert.doesNotMatch(swiftSrc, /getComputedStyle\(htmlOverlay\)/, 'iOS WebShellView must NOT call getComputedStyle inside MutationObserver')
+  }
 
   const cssSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/styles/app.css'), 'utf8')
   const sessionRowCss = cssSrc.slice(cssSrc.indexOf('.session-row {'), cssSrc.indexOf('.session-row.pinned-row'))
   assert.doesNotMatch(sessionRowCss, /content-visibility:\s*auto/, '.session-row must NOT use content-visibility: auto (causes 25+ scrollHeight jumps on iOS)')
   assert.match(cssSrc, /\.session-list\s*\{[\s\S]*?touch-action:\s*pan-y;/)
+  assert.doesNotMatch(cssSrc, /html:has\(body\.native-ios-shell\)/, 'must use html.native-ios-shell instead of root :has()')
+  assert.match(cssSrc, /\.chat-fullscreen\.chat-dormant:not\(\.open\)\s*\{\s*display:\s*none;/)
 })

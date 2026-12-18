@@ -636,6 +636,9 @@ export function initHubController() {
     hydrateColdSessionTranscript: (...args) => chatStageRenderer?.hydrateColdSessionTranscript(...args),
     renderProjectStrip: sessions => renderProjectStrip(sessions),
     renderSessionList: sessions => renderSessionList(sessions),
+    isListUserScrolling: () => Boolean(sessionListRenderer?.isListUserScrolling?.()),
+    freezeListForExitTransition: ms => sessionListRenderer?.freezeForExitTransition?.(ms),
+    deferListRenderWhileScrolling: fn => sessionListRenderer?.deferRenderWhileScrolling?.(fn),
     trackOverlay: (k, fn) => trackOverlay(k, fn),
     dismissOverlay: (k, fn) => dismissOverlay(k, fn),
     onBeforeCloseChat: () => overlayRouter?.cancelActiveSwipes?.(),
@@ -1267,6 +1270,8 @@ export function initHubController() {
     chatStageRenderer.invalidateComposerKey();
     sessionListRenderer.invalidate();
     lastRenderedSettingsKey = '';
+    lastTopHostLabel = '';
+    lastTurboSig = '';
     triageCtrl?.onLangChanged?.();
     renderAll();
     applyLangToDom(document.body, langPref);
@@ -1288,11 +1293,20 @@ export function initHubController() {
 
   // 标记 iOS 原生壳环境，确保 iPad / 横屏真机永远不套用桌面模拟边框
   const isNativeIosApp = Boolean(
-    window.webkit?.messageHandlers?.pocketAgentsAudio
+    window.webkit?.messageHandlers?.dshAudio
+    || window.webkit?.messageHandlers?.dshPush
+    || window.webkit?.messageHandlers?.dshTheme
+    || window.webkit?.messageHandlers?.pocketAgentsAudio
     || window.webkit?.messageHandlers?.pocketAgentsPush
     || /PocketAgentsShell/i.test(navigator.userAgent || '')
   );
-  document.body.classList.toggle('native-ios-shell', isNativeIosApp);
+  if (isNativeIosApp) {
+    document.body.classList.add('native-ios-shell');
+    document.documentElement?.classList?.add('native-ios-shell');
+  } else {
+    document.body.classList.remove('native-ios-shell');
+    document.documentElement?.classList?.remove('native-ios-shell');
+  }
 
   // 恢复桌面端视图模式偏好（默认 PhoneFrameMode，与原型图 100% 一致）
   const savedPreviewMode = localStorage.getItem('dsh_preview_mode') || 'phone';
@@ -1302,6 +1316,11 @@ export function initHubController() {
     document.body.classList.remove('mobile-chat-open');
     document.getElementById('btnPhoneMode')?.classList.remove('active');
     document.getElementById('btnDesktopMode')?.classList.add('active');
+  } else {
+    const initChatEl = document.getElementById('chatFullscreen');
+    if (initChatEl && !initChatEl.classList.contains('open')) {
+      initChatEl.classList.add('chat-dormant');
+    }
   }
 
   function setPreviewMode(mode) {
@@ -1311,6 +1330,12 @@ export function initHubController() {
     document.body.classList.toggle('DesktopSplitMode', !isPhone);
     if (!isPhone) {
       document.body.classList.remove('mobile-chat-open');
+      document.getElementById('chatFullscreen')?.classList.remove('chat-dormant');
+    } else {
+      const chatEl = document.getElementById('chatFullscreen');
+      if (chatEl && !chatEl.classList.contains('open')) {
+        chatEl.classList.add('chat-dormant');
+      }
     }
     document.getElementById('btnPhoneMode')?.classList.toggle('active', isPhone);
     document.getElementById('btnDesktopMode')?.classList.toggle('active', !isPhone);
@@ -1347,6 +1372,13 @@ export function initHubController() {
   // ==================== 3. 数据聚合与扁平化 (已抽离至 state/session-store.js) ====================
 
   // ==================== 4. 界面主渲染流程 ====================
+  let lastTopDotClass = '';
+  let lastTopHostLabel = '';
+  let lastTurboSig = '';
+  let lastSearchBoxDisplay = '';
+  let lastMainVpDisplay = '';
+  let lastAiMountDisplay = '';
+
   function renderAll() {
     const hosts = hubState.hosts || [];
     if (!currentHostId || (currentHostId !== 'ALL_HOSTS' && !hosts.some(h => h.hostId === currentHostId))) {
@@ -1355,97 +1387,149 @@ export function initHubController() {
         : (hosts[0]?.hostId || 'ALL_HOSTS');
     }
 
+    const mainVp = document.getElementById('mainViewport');
+    const isMobileChatFullscreen = Boolean(
+      document.body.classList.contains('mobile-chat-open') && !isDesktopSplitLayout()
+    );
+    const hasOpenOverlaySheet = Boolean(
+      document.getElementById('inChatFileSheet')?.classList?.contains('open') ||
+      document.getElementById('hostSheet')?.classList?.contains('open') ||
+      document.getElementById('pluginDetailSheet')?.classList?.contains('open') ||
+      triageCtrl?.isOpen?.()
+    );
+    // While user's finger or iOS momentum scroll is actively gliding on the mobile session list,
+    // defer the ENTIRE renderAll() pass (including top-bar style/class writes!) so zero DOM/style
+    // mutations can trigger iOS WebShell's document.body MutationObserver mid-scroll.
+    if (
+      currentTab === 'chats' &&
+      !isDesktopSplitLayout() &&
+      !isMobileChatFullscreen &&
+      !hasOpenOverlaySheet &&
+      sessionListRenderer.isListUserScrolling() &&
+      mainVp?.querySelector?.('.session-list')
+    ) {
+      sessionListRenderer.deferRenderWhileScrolling(() => {
+        if (currentTab !== 'chats' || document.body.classList.contains('mobile-chat-open')) return;
+        renderAll();
+      });
+      return;
+    }
+
     const totalSessions = hosts.reduce((acc, h) => acc + ((h.bridgeState?.tasks || []).length), 0);
     const currentHostObj = hosts.find(h => h.hostId === currentHostId);
 
     const dotEl = document.getElementById('topHostDot');
+    const topHostNameEl = document.getElementById('topHostName');
     const isInitialSyncPending = Boolean(getToken()) && !authClient.isAuthLockConfirmed() && !syncEngine.hasLoadedInitialState() && hosts.length === 0;
+    let nextDotClass = 'status-dot';
+    let nextHostLabel = '';
     if (isInitialSyncPending) {
-      dotEl.className = 'status-dot';
-      document.getElementById('topHostName').textContent = '正在同步设备…';
+      nextDotClass = 'status-dot';
+      nextHostLabel = '正在同步设备…';
     } else if (hosts.length === 0) {
-      dotEl.className = 'status-dot offline';
-      document.getElementById('topHostName').textContent = '未接入电脑 (0)';
+      nextDotClass = 'status-dot offline';
+      nextHostLabel = '未接入电脑 (0)';
     } else if (currentHostId === 'ALL_HOSTS') {
       const anyOnline = hosts.some(h => isHostLiveOnline(h));
-      dotEl.className = 'status-dot' + (anyOnline ? '' : ' offline');
-      document.getElementById('topHostName').textContent = hosts.length <= 1 && hosts[0]
+      nextDotClass = 'status-dot' + (anyOnline ? '' : ' offline');
+      nextHostLabel = hosts.length <= 1 && hosts[0]
         ? `${hosts[0].hostName} (${totalSessions})`
         : `全部电脑 (${totalSessions})`;
     } else if (currentHostObj) {
-      dotEl.className = 'status-dot' + (isHostLiveOnline(currentHostObj) ? '' : ' offline');
-      document.getElementById('topHostName').textContent = `${currentHostObj.hostName} (${(currentHostObj.bridgeState?.tasks || []).length})`;
+      nextDotClass = 'status-dot' + (isHostLiveOnline(currentHostObj) ? '' : ' offline');
+      nextHostLabel = `${currentHostObj.hostName} (${(currentHostObj.bridgeState?.tasks || []).length})`;
+    }
+    if (dotEl && nextDotClass !== lastTopDotClass) {
+      dotEl.className = nextDotClass;
+      lastTopDotClass = nextDotClass;
+    }
+    const hostLabelChanged = Boolean(topHostNameEl && nextHostLabel && nextHostLabel !== lastTopHostLabel);
+    if (hostLabelChanged) {
+      topHostNameEl.textContent = nextHostLabel;
+      lastTopHostLabel = nextHostLabel;
     }
 
     const turboBtn = document.getElementById('turboBadgeBtn');
+    let turboChanged = false;
     if (turboBtn) {
       const refHost = currentHostObj || hosts.find(h => isHostLiveOnline(h)) || hosts[0];
       const refOnline = Boolean(refHost && isHostLiveOnline(refHost));
       const turbo = refHost?.bridgeState?.turbo;
+      let tText = '🚀 点此提速';
+      let tBg = '#eff6ff';
+      let tColor = '#2563eb';
+      let tBorder = '#bfdbfe';
       if (refHost && !refOnline) {
-        turboBtn.textContent = '⚪ 电脑离线';
-        turboBtn.style.background = '#f1f5f9';
-        turboBtn.style.color = '#64748b';
-        turboBtn.style.borderColor = '#cbd5e1';
+        tText = '⚪ 电脑离线';
+        tBg = '#f1f5f9';
+        tColor = '#64748b';
+        tBorder = '#cbd5e1';
       } else if (turbo?.enabled && turbo?.accessibilityGranted !== false) {
-        turboBtn.textContent = turbo.engine === 'rust-native' ? '🦀 极速实时' : '⚡ 极速实时';
-        turboBtn.style.background = '#ecfdf5';
-        turboBtn.style.color = '#059669';
-        turboBtn.style.borderColor = '#a7f3d0';
+        tText = turbo.engine === 'rust-native' ? '🦀 极速实时' : '⚡ 极速实时';
+        tBg = '#ecfdf5';
+        tColor = '#059669';
+        tBorder = '#a7f3d0';
       } else if (turbo?.enabled && turbo?.accessibilityGranted === false) {
-        turboBtn.textContent = '⚠️ 需开权限';
-        turboBtn.style.background = '#fffbeb';
-        turboBtn.style.color = '#d97706';
-        turboBtn.style.borderColor = '#fde68a';
-      } else {
-        turboBtn.textContent = '🚀 点此提速';
-        turboBtn.style.background = '#eff6ff';
-        turboBtn.style.color = '#2563eb';
-        turboBtn.style.borderColor = '#bfdbfe';
+        tText = '⚠️ 需开权限';
+        tBg = '#fffbeb';
+        tColor = '#d97706';
+        tBorder = '#fde68a';
+      }
+      const nextTurboSig = `${tText}|${tBg}|${tColor}|${tBorder}`;
+      if (nextTurboSig !== lastTurboSig) {
+        turboBtn.textContent = tText;
+        turboBtn.style.background = tBg;
+        turboBtn.style.color = tColor;
+        turboBtn.style.borderColor = tBorder;
+        lastTurboSig = nextTurboSig;
+        turboChanged = true;
       }
     }
 
     const searchBox = document.getElementById('searchAndFilterBox');
-    const mainVp = document.getElementById('mainViewport');
     const aiMount = document.getElementById('aiTabMount');
-    document.body.classList.toggle('tab-settings-active', currentTab === 'settings');
-    document.body.classList.toggle('tab-ai-active', currentTab === 'ai');
-    if (mainVp) mainVp.style.display = currentTab === 'ai' ? 'none' : '';
-    if (aiMount) aiMount.style.display = currentTab === 'ai' ? 'flex' : 'none';
-    const isMobileChatFullscreen = Boolean(
-      document.body.classList.contains('mobile-chat-open') && !isDesktopSplitLayout()
-    );
+    const wantSettingsTab = currentTab === 'settings';
+    const wantAiTab = currentTab === 'ai';
+    if (document.body.classList.contains('tab-settings-active') !== wantSettingsTab) {
+      document.body.classList.toggle('tab-settings-active', wantSettingsTab);
+    }
+    if (document.body.classList.contains('tab-ai-active') !== wantAiTab) {
+      document.body.classList.toggle('tab-ai-active', wantAiTab);
+    }
+    const nextMainDisplay = wantAiTab ? 'none' : '';
+    if (mainVp && nextMainDisplay !== lastMainVpDisplay) {
+      mainVp.style.display = nextMainDisplay;
+      lastMainVpDisplay = nextMainDisplay;
+    }
+    const nextAiDisplay = wantAiTab ? 'flex' : 'none';
+    if (aiMount && nextAiDisplay !== lastAiMountDisplay) {
+      aiMount.style.display = nextAiDisplay;
+      lastAiMountDisplay = nextAiDisplay;
+    }
+    const setSearchDisplay = val => {
+      if (searchBox && val !== lastSearchBoxDisplay) {
+        searchBox.style.display = val;
+        lastSearchBoxDisplay = val;
+      }
+    };
     let normalizedSessions = null;
     if (currentTab === 'chats') {
-      searchBox.style.display = hosts.length === 0 ? 'none' : 'block';
+      setSearchDisplay(hosts.length === 0 ? 'none' : 'block');
       if (isMobileChatFullscreen) {
         // Mobile fullscreen chat covers the session list; skip O(N) normalization without wiping
-        // `lastRenderedListKey` so exiting chat back to the list avoids a synchronous 89-row innerHTML rebuild.
-      } else if (
-        !isDesktopSplitLayout() &&
-        sessionListRenderer.isListUserScrolling() &&
-        mainVp?.querySelector?.('.session-list')
-      ) {
-        // Skip O(N) normalization + filter strip + list diff entirely while user's finger or iOS
-        // momentum scroll is active; flush cleanly once the scroll settles.
-        sessionListRenderer.deferRenderWhileScrolling(() => {
-          if (currentTab !== 'chats' || document.body.classList.contains('mobile-chat-open')) return;
-          const settledSessions = getNormalizedSessions();
-          renderProjectStrip(settledSessions);
-          renderSessionList(settledSessions);
-        });
+        // `lastRenderedListKey` so exiting chat back to the list avoids a synchronous 90-row innerHTML rebuild.
       } else {
         normalizedSessions = getNormalizedSessions();
         renderProjectStrip(normalizedSessions);
         renderSessionList(normalizedSessions);
       }
     } else if (currentTab === 'ai') {
-      searchBox.style.display = 'none';
+      setSearchDisplay('none');
     } else if (currentTab === 'files') {
-      searchBox.style.display = 'none';
+      setSearchDisplay('none');
       renderFilesTab(document.getElementById('mainViewport'));
     } else {
-      searchBox.style.display = 'none';
+      setSearchDisplay('none');
       renderSettingsTab();
     }
     // 桌面双栏的「代码」页是独立容器，也要跟着刷新
@@ -1479,9 +1563,8 @@ export function initHubController() {
     }
     triageCtrl?.onStateUpdated();
     if (langPref === 'en') {
-      const topHostNameEl = document.getElementById('topHostName');
-      if (topHostNameEl) applyLangToDom(topHostNameEl, langPref);
-      if (turboBtn) applyLangToDom(turboBtn, langPref);
+      if (hostLabelChanged && topHostNameEl) applyLangToDom(topHostNameEl, langPref);
+      if (turboChanged && turboBtn) applyLangToDom(turboBtn, langPref);
       if (currentTab === 'files' && mainVp) applyLangToDom(mainVp, langPref);
       if (filePreviewCtrl.getDesktopStageMode() === 'code') {
         const codePane = document.getElementById('desktopStageCodePane');

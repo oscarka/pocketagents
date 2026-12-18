@@ -94,13 +94,23 @@ export function createSyncEngine(deps = {}) {
   let watchdogTimer = null;
   const STALE_SSE_TIMEOUT_MS = 18000;
 
+  let lastConnBannerVisible = null;
+  let lastConnBannerMsg = '';
+
   function setConnectionBanner(disconnected, message = '') {
+    const wantVisible = Boolean(disconnected);
+    const wantMsg = wantVisible ? (message || '⚠️ 网络连接中断，正在自动重连… 点此立即重试') : '';
+    if (lastConnBannerVisible === wantVisible && (!wantVisible || lastConnBannerMsg === wantMsg)) {
+      return;
+    }
     const banner = documentRef?.getElementById?.('connectionStatusBanner');
     if (!banner) return;
-    if (disconnected) {
-      banner.textContent = message || '⚠️ 网络连接中断，正在自动重连… 点此立即重试';
-      banner.style.display = 'flex';
-    } else {
+    lastConnBannerVisible = wantVisible;
+    lastConnBannerMsg = wantMsg;
+    if (wantVisible) {
+      if (banner.textContent !== wantMsg) banner.textContent = wantMsg;
+      if (banner.style.display !== 'flex') banner.style.display = 'flex';
+    } else if (banner.style.display !== 'none') {
       banner.style.display = 'none';
     }
   }
