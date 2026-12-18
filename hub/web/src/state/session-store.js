@@ -749,6 +749,7 @@ export function createSessionStore(deps = {}) {
       rawLastPreview: rawPreview,
       runningSummary: String(t.runningSummary || ''),
       activeSubagents: Array.isArray(t.activeSubagents) ? t.activeSubagents : [],
+      pluginToolEvents: Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : [],
       transcript,
       _wireTranscript: wireTranscript,
       _wireTotalCount: serverWireTotalCount,

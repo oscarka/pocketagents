@@ -674,13 +674,17 @@ export function initHubController() {
     setupChatScrollWatcher,
   } = chatNavCtrl;
 
-  async function sendPromptToSession(session, rawPromptText) {
+  async function sendPromptToSession(session, rawPromptText, opts = {}) {
     const text = String(rawPromptText || '').trim();
-    if (!session || !text) return;
+    const attachments = Array.isArray(opts?.attachments) ? opts.attachments.filter(Boolean) : [];
+    if (!session || (!text && attachments.length === 0)) return false;
+    const optimisticText = attachments.length > 0
+      ? `${text}\n[📎 已附带 ${attachments.length} 个附件]`
+      : text;
     const clientCmdId = `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const optMap = ensureOptimisticMsgsMap();
     const wireTr = Array.isArray(session._wireTranscript) ? session._wireTranscript : [];
-    const probeOpt = { text, rawText: text };
+    const probeOpt = { text: optimisticText, rawText: text };
     const baselineSameUserCount = wireTr.filter(
       m => m && m.role === 'user' && matchesOptimisticUserText(m.text, probeOpt)
     ).length;
@@ -688,7 +692,7 @@ export function initHubController() {
     const optEntry = {
       id: `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       cmdId: clientCmdId,
-      text,
+      text: optimisticText,
       rawText: text,
       time: Date.now(),
       baselineSameUserCount,
@@ -711,23 +715,27 @@ export function initHubController() {
         text,
         prompt: text,
         ...(chosenChatModel ? { model: chosenChatModel } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       });
       if (!res || res.ok === false) {
         optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
         persistOptimisticMsgsMap();
         showToast('❌ ' + (res?.error || '发送指令失败'));
         renderAll();
-        return;
+        return false;
       }
-      showToast('📨 已发送新方案指令');
+      if (!opts?.silentToast) {
+        showToast(opts?.toastMessage || '📨 已发送新方案指令');
+      }
     } catch (err) {
       optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
       persistOptimisticMsgsMap();
       showToast('❌ 发送失败：' + (err?.message || err));
       renderAll();
-      return;
+      return false;
     }
     scheduleFallbackStateSync();
+    return true;
   }
 
   chatActionsCtrl = createChatActionsController({
@@ -814,6 +822,7 @@ export function initHubController() {
     renderAntigravityPluginSheetBody,
     openAntigravityPluginSheet,
     toggleRemoteAntigravityPlugin,
+    uninstallRemoteAntigravityPlugin,
     waitForHostCommandResult,
     renderAntigravityRevertSheetBody,
     cancelAntigravityRevertSheet,
@@ -821,6 +830,49 @@ export function initHubController() {
     confirmAntigravityRevert,
     openConversationDeepLink,
   } = antigravityToolsCtrl;
+
+  // Lazy-loaded PocketAgents Plugin Studio & GitHub Installer (separate async chunk)
+  let pluginStudioInstance = null;
+  let pluginStudioLoadPromise = null;
+  function ensurePluginStudio() {
+    if (pluginStudioInstance) return Promise.resolve(pluginStudioInstance);
+    if (!pluginStudioLoadPromise) {
+      pluginStudioLoadPromise = import('./plugins/pocketagents-plugin-studio.js')
+        .then(mod => {
+          pluginStudioInstance = mod.createPocketAgentsPluginStudio({
+            getHubState: () => sessionStore.getHubState(),
+            getActiveSessionId: () => activeSessionId,
+            getLangPref: () => langPref,
+            findSessionGlobal,
+            dispatchHostCommand,
+            waitForHostCommandResult,
+            sendPromptToSession,
+            compressImageFile,
+            scheduleFallbackStateSync,
+            fetchState,
+            openSheet: id => openSheet(id),
+            closeSheet: id => closeSheet(id),
+            renderAll: () => renderAll(),
+            showToast: msg => showToast(msg),
+            onUpdateStatusChange: (hId, pId, st) => goalCopilotUi?.setPocketAgentsUpdateStatus?.(hId, pId, st),
+          });
+          return pluginStudioInstance;
+        })
+        .catch(err => {
+          pluginStudioLoadPromise = null;
+          showToast('❌ 加载插件工作台失败：' + (err?.message || err));
+          throw err;
+        });
+    }
+    return pluginStudioLoadPromise;
+  }
+  const lazyStudio = fn => (...args) =>
+    pluginStudioInstance ? pluginStudioInstance[fn](...args) : void ensurePluginStudio().then(s => s[fn](...args));
+  const openGitHubPluginInstallSheet = lazyStudio('openGitHubPluginInstallSheet');
+  const checkPocketAgentsPluginUpdate = lazyStudio('checkPocketAgentsPluginUpdate');
+  const togglePocketAgentsPluginRemote = lazyStudio('togglePocketAgentsPluginRemote');
+  const uninstallPocketAgentsPluginRemote = lazyStudio('uninstallPocketAgentsPluginRemote');
+  const openPluginStudioSheet = lazyStudio('openPluginStudioSheet');
 
   chatStageRenderer = createChatStageRenderer({
     getHubState: () => sessionStore.getHubState(),
@@ -1395,6 +1447,8 @@ export function initHubController() {
       document.getElementById('inChatFileSheet')?.classList?.contains('open') ||
       document.getElementById('hostSheet')?.classList?.contains('open') ||
       document.getElementById('pluginDetailSheet')?.classList?.contains('open') ||
+      document.getElementById('githubPluginInstallSheet')?.classList?.contains('open') ||
+      document.getElementById('pluginStudioSheet')?.classList?.contains('open') ||
       triageCtrl?.isOpen?.()
     );
     // While user's finger or iOS momentum scroll is actively gliding on the mobile session list,
@@ -1561,6 +1615,7 @@ export function initHubController() {
     if (document.getElementById('pluginDetailSheet')?.classList.contains('open')) {
       renderAntigravityPluginSheetBody();
     }
+    pluginStudioInstance?.onStateUpdated?.();
     triageCtrl?.onStateUpdated();
     if (langPref === 'en') {
       if (hostLabelChanged && topHostNameEl) applyLangToDom(topHostNameEl, langPref);
@@ -1583,6 +1638,17 @@ export function initHubController() {
 
   goalCopilotUi = createGoalCopilotUi({
     getToken,
+    getHubState: () => sessionStore.getHubState(),
+    isHostLiveOnline,
+    getPluginStudioSync: () => pluginStudioInstance,
+    preloadPluginStudio: () => {
+      void ensurePluginStudio().then(() => {
+        goalCopilotUi?.renderForActiveSession?.();
+        lastRenderedSettingsKey = '';
+        settingsPanel?.invalidate?.();
+        if (currentTab === 'settings') renderSettingsTab();
+      }).catch(() => {});
+    },
     getActiveSession: () => {
       const f = findSessionGlobal(activeSessionId);
       return f ? f.session : null;
@@ -1592,6 +1658,7 @@ export function initHubController() {
     copyText,
     autoGrowComposer,
     sendPromptToActiveSession,
+    sendPromptToSession,
     onPluginConfigChanged: () => {
       lastRenderedSettingsKey = '';
       settingsPanel.invalidate();
@@ -1628,6 +1695,7 @@ export function initHubController() {
     }),
     getViewport: () => document.getElementById('mainViewport'),
     getCopilotSummaryText: () => goalCopilotUi.getPluginSummaryText(),
+    getPluginStateSig: () => goalCopilotUi.getPluginStateSig(),
     renderCopilotSettingsSubpageHtml: () => goalCopilotUi.renderSettingsSubpageHtml(),
     isHostLiveOnline,
     formatHostTelemetry,
@@ -2411,6 +2479,12 @@ export function initHubController() {
     openChatFileLink,
     openAntigravityPluginSheet,
     toggleRemoteAntigravityPlugin,
+    uninstallRemoteAntigravityPlugin,
+    openGitHubPluginInstallSheet,
+    checkPocketAgentsPluginUpdate,
+    togglePocketAgentsPluginRemote,
+    uninstallPocketAgentsPluginRemote,
+    openPluginStudioSheet,
     openConversationDeepLink,
     toggleMdPreviewMode,
     toggleHtmlPreviewMode,

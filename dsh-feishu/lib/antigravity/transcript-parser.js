@@ -17,6 +17,7 @@ import { parseSummaryModifiedMs, resolveAntigravityModelLabel } from './hub-rpc.
 const truncatedStepContentCache = new Map()
 const MAX_TRUNCATED_STEP_CACHE = 8
 const TRUNCATED_STEP_CACHE_TTL_MS = 3 * 60_000
+const MAX_PLUGIN_TOOL_EVENTS = 12
 
 function extractTruncatedStepIndices(rawCompactText) {
   if (typeof rawCompactText !== 'string' || !rawCompactText.includes('"truncated_fields"')) {
@@ -33,6 +34,204 @@ function extractTruncatedStepIndices(rawCompactText) {
     }
   }
   return needed
+}
+
+function parseLooseStringOrJson(val) {
+  if (val === null || val === undefined) return ''
+  if (typeof val === 'string') {
+    const t = val.trim()
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+      try {
+        return JSON.parse(t)
+      } catch {
+        return t
+      }
+    }
+    return t
+  }
+  return val
+}
+
+function compactMcpArgs(rawArgs) {
+  const parsed = parseLooseStringOrJson(rawArgs)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  // Unwrap estimate_generation_cost({ tool, arguments: {...} }) so studio panel sees actual params directly
+  const inner = parsed.arguments && typeof parsed.arguments === 'object' && !Array.isArray(parsed.arguments)
+    ? parsed.arguments
+    : parsed
+  const out = {}
+  if (typeof parsed.tool === 'string' && parsed.tool) out.tool = parsed.tool.slice(0, 64)
+  for (const key of ['model', 'mode', 'resolution', 'aspect_ratio', 'quality', 'title', 'project_id', 'draft_id', 'query', 'folder_id', 'folder_name']) {
+    if (typeof inner[key] === 'string' && inner[key].trim()) {
+      out[key] = redactText(inner[key].trim()).slice(0, 120)
+    }
+  }
+  if (typeof inner.duration === 'number' && Number.isFinite(inner.duration)) out.duration = inner.duration
+  if (typeof inner.generate_audio === 'boolean') out.generate_audio = inner.generate_audio
+  if (typeof inner.prompt === 'string' && inner.prompt.trim()) {
+    out.prompt = redactText(inner.prompt.trim()).slice(0, 600)
+  }
+  for (const arrKey of ['image_ids', 'video_ids', 'audio_ids', 'node_ids']) {
+    if (Array.isArray(inner[arrKey]) && inner[arrKey].length > 0) {
+      out[arrKey] = inner[arrKey].map(v => redactText(String(v || '').trim()).slice(0, 120)).filter(Boolean).slice(0, 12)
+    }
+  }
+  return out
+}
+
+function redactSafeUrl(raw = '') {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  // Redact credentials/secrets (user:pass@, api_key=, access_token=, JWT, sk-...) while preserving normal signed CDN links
+  return redactText(s).slice(0, 420)
+}
+
+function unwrapMcpJsonPayload(rawText, depth = 0) {
+  if (depth > 2 || typeof rawText !== 'string' || !rawText.trim()) return null
+  const stripped = rawText
+    .replace(/^(?:(?:Created At|Completed At|Duration):[^\r\n]*\r?\n)+/i, '')
+    .trim()
+  if (!stripped.startsWith('{') && !stripped.startsWith('[')) return null
+  let parsed
+  try {
+    parsed = JSON.parse(stripped)
+  } catch {
+    return null
+  }
+  if (Array.isArray(parsed)) {
+    // Unwrap MCP content-block wrapper: [{ type: "text", text: "{...}" }]
+    const textBlocks = parsed
+      .filter(b => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
+      .map(b => b.text.trim())
+    if (textBlocks.length > 0) {
+      for (const tb of textBlocks) {
+        const inner = unwrapMcpJsonPayload(tb, depth + 1)
+        if (inner) return inner
+      }
+      return null
+    }
+    // Wrap top-level array of asset/media objects cleanly
+    if (parsed.length > 0 && parsed.every(x => x && typeof x === 'object' && !Array.isArray(x))) {
+      return { items: parsed }
+    }
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  // Also unwrap { content: [{ type: "text", text: "{...}" }] } MCP envelope
+  if (Array.isArray(parsed.content) && parsed.content.some(b => b?.type === 'text' && typeof b?.text === 'string')) {
+    const inner = unwrapMcpJsonPayload(JSON.stringify(parsed.content), depth + 1)
+    if (inner) return inner
+  }
+  return parsed
+}
+
+function compactMcpResultPayload(rawText) {
+  const obj = unwrapMcpJsonPayload(rawText)
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  const out = {}
+  for (const k of ['status', 'tool', 'unit', 'project_id', 'project_url', 'image_id', 'top_up_url', 'task_id', 'next_action']) {
+    if (typeof obj[k] === 'string' && obj[k].trim()) {
+      out[k] = k.endsWith('_url') ? redactSafeUrl(obj[k]) : redactText(obj[k].trim()).slice(0, 260)
+    }
+  }
+  let numCount = 0
+  for (const [k, v] of Object.entries(obj)) {
+    if (numCount >= 8) break
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue
+    if (/^(?:estimated_[a-z0-9_]+|spendable_[a-z0-9_]+|cost|available|balance|credits|points|tokens)$/i.test(k)) {
+      out[k] = v
+      numCount += 1
+    }
+  }
+  for (const k of ['balance_covers', 'would_submit', 'has_more']) {
+    if (typeof obj[k] === 'boolean') out[k] = obj[k]
+  }
+  if (obj.wallet && typeof obj.wallet === 'object') {
+    out.wallet = {
+      ...(typeof obj.wallet.available === 'number' ? { available: obj.wallet.available } : {}),
+      ...(typeof obj.wallet.on_hold === 'number' ? { on_hold: obj.wallet.on_hold } : {}),
+      ...(typeof obj.wallet.total === 'number' ? { total: obj.wallet.total } : {}),
+    }
+  }
+  if (obj.plan && typeof obj.plan === 'object' && typeof obj.plan.name === 'string') {
+    out.planName = redactText(obj.plan.name).slice(0, 48)
+  }
+  if (obj.applied_params && typeof obj.applied_params === 'object') {
+    out.applied_params = compactMcpArgs(obj.applied_params)
+  }
+  if (Array.isArray(obj.node_ids) && obj.node_ids.length > 0) {
+    out.node_ids = obj.node_ids.map(v => redactText(String(v || '')).slice(0, 80)).filter(Boolean).slice(0, 8)
+  }
+  if (Array.isArray(obj.items) && obj.items.length > 0) {
+    const compactedItems = obj.items
+      .filter(it => it && typeof it === 'object')
+      .slice(0, 12)
+      .map(it => {
+        const pluralUrls = Array.isArray(it.media_urls)
+          ? it.media_urls.map(u => redactSafeUrl(u)).filter(Boolean).slice(0, 6)
+          : []
+        const singleMediaUrl = it.media_url ? redactSafeUrl(it.media_url) : (pluralUrls[0] || '')
+        const rawThumb = it.thumbnail_url || it.thumb_url || it.cover_url || it.poster_url || it.preview_url || it.first_frame_url || ''
+        const safeThumbUrl = rawThumb ? redactSafeUrl(rawThumb) : ''
+        return {
+          ...(it.node_id ? { node_id: redactText(String(it.node_id)).slice(0, 80) } : {}),
+          ...(it.asset_id ? { asset_id: redactText(String(it.asset_id)).slice(0, 80) } : {}),
+          ...(it.folder_id ? { folder_id: redactText(String(it.folder_id)).slice(0, 80) } : {}),
+          ...(it.name ? { name: redactText(String(it.name)).slice(0, 100) } : {}),
+          ...(it.title ? { title: redactText(String(it.title)).slice(0, 100) } : {}),
+          ...(it.type ? { type: String(it.type).slice(0, 32) } : {}),
+          ...(it.media_type ? { media_type: String(it.media_type).slice(0, 32) } : {}),
+          ...(it.status ? { status: String(it.status).slice(0, 32) } : {}),
+          ...(it.path ? { path: redactText(String(it.path)).slice(0, 140) } : {}),
+          ...(typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0 ? { width: Math.round(it.width) } : {}),
+          ...(typeof it.height === 'number' && Number.isFinite(it.height) && it.height > 0 ? { height: Math.round(it.height) } : {}),
+          ...(singleMediaUrl ? { media_url: singleMediaUrl } : {}),
+          ...(pluralUrls.length > 0 ? { media_urls: pluralUrls } : {}),
+          ...(it.image_url ? { image_url: redactSafeUrl(it.image_url) } : {}),
+          ...(safeThumbUrl ? { thumbnail_url: safeThumbUrl } : {}),
+        }
+      })
+      .filter(it => Object.keys(it).length > 0)
+    if (compactedItems.length > 0) out.items = compactedItems
+  }
+  if (Array.isArray(obj.folders) && obj.folders.length > 0) {
+    const compactedFolders = obj.folders
+      .filter(fl => fl && typeof fl === 'object')
+      .slice(0, 12)
+      .map(fl => ({
+        ...(fl.folder_id ? { folder_id: redactText(String(fl.folder_id)).slice(0, 80) } : {}),
+        ...(fl.name ? { name: redactText(String(fl.name)).slice(0, 80) } : {}),
+        ...(fl.path ? { path: redactText(String(fl.path)).slice(0, 140) } : {}),
+      }))
+      .filter(fl => Object.keys(fl).length > 0)
+    if (compactedFolders.length > 0) out.folders = compactedFolders
+  }
+  if (Object.keys(out).length === 0) return null
+  return out
+}
+
+function extractPendingMcpCall(tc) {
+  if (!tc || typeof tc !== 'object') return null
+  const name = String(tc.name || '').trim()
+  if (name === 'call_mcp_tool') {
+    const rawArgs = parseLooseStringOrJson(tc.args)
+    if (!rawArgs || typeof rawArgs !== 'object') return null
+    const server = String(parseLooseStringOrJson(rawArgs.ServerName || rawArgs.serverName || '') || '').trim().toLowerCase()
+    const tool = String(parseLooseStringOrJson(rawArgs.ToolName || rawArgs.toolName || '') || '').trim()
+    if (!server && !tool) return null
+    return { server, tool, args: compactMcpArgs(rawArgs.Arguments ?? rawArgs.arguments) }
+  }
+  if (name.startsWith('mcp_')) {
+    const rest = name.slice(4)
+    const parts = rest.split('_').filter(Boolean)
+    if (parts.length >= 2) {
+      // Preserve both first-segment split and full rest so servers with underscores still match wildcard/exact subscriptions
+      const server = parts[0].toLowerCase()
+      const tool = parts.slice(1).join('_')
+      return { server, tool, rawMcpName: rest.toLowerCase(), args: compactMcpArgs(tc.args) }
+    }
+  }
+  return null
 }
 
 /**
@@ -82,22 +281,39 @@ export async function loadTruncatedStepContents(compactPath, rawCompactText) {
     const rawLines = text.split('\n')
     // If we started mid-file, skip the first potentially partial line
     const startIdx = offset > 0 ? 1 : 0
+    const genericStepIndices = []
     for (let i = startIdx; i < rawLines.length; i += 1) {
       const line = rawLines[i].trim()
-      if (!line || !line.includes('"PLANNER_RESPONSE"')) continue
+      if (!line) continue
+      const maybePlanner = line.includes('"PLANNER_RESPONSE"')
+      const maybeGeneric = line.includes('"GENERIC"')
+      if (!maybePlanner && !maybeGeneric) continue
       if (neededStepIndices) {
         const idxMatch = /"step_index"\s*:\s*(\d+)/.exec(line)
         if (!idxMatch || !neededStepIndices.has(Number(idxMatch[1]))) continue
       }
+      if (!maybePlanner && line.length > 320 * 1024) continue
       try {
         const obj = JSON.parse(line)
-        if (obj && obj.type === 'PLANNER_RESPONSE' && typeof obj.step_index === 'number') {
-          if (neededStepIndices && !neededStepIndices.has(obj.step_index)) continue
+        if (!obj || typeof obj.step_index !== 'number') continue
+        if (neededStepIndices && !neededStepIndices.has(obj.step_index)) continue
+        if (obj.type === 'PLANNER_RESPONSE') {
           const entry = {}
           if (typeof obj.content === 'string' && obj.content) entry.content = obj.content
           if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) entry.tool_calls = obj.tool_calls
           if (entry.content || entry.tool_calls) {
             map.set(obj.step_index, entry)
+          }
+        } else if (obj.type === 'GENERIC' && typeof obj.content === 'string' && obj.content.length <= 256 * 1024) {
+          // Only hydrate JSON/MCP-shaped GENERIC steps (skip plain file reads / terminal logs)
+          const stripped = obj.content.replace(/^(?:(?:Created At|Completed At|Duration):[^\r\n]*\r?\n)+/i, '').trim()
+          if (stripped.startsWith('{') || stripped.startsWith('[')) {
+            map.set(obj.step_index, { type: 'GENERIC', content: obj.content })
+            genericStepIndices.push(obj.step_index)
+            while (genericStepIndices.length > 24) {
+              const oldIdx = genericStepIndices.shift()
+              if (oldIdx !== undefined && map.get(oldIdx)?.type === 'GENERIC') map.delete(oldIdx)
+            }
           }
         }
       } catch {
@@ -297,6 +513,8 @@ export function parseAntigravityTranscript(jsonlText, {
     pendingBackgroundTaskAddedAt.clear()
   }
   const unassignedSubagentTools = []
+  const pendingMcpCalls = []
+  const pluginToolEvents = []
   const subagentToolByConvId = new Map()
   const subagentCreatedAtByConvId = new Map()
   const changedFilesMap = new Map()
@@ -408,6 +626,7 @@ export function parseAntigravityTranscript(jsonlText, {
       }
       if (!userText) continue
       pendingApproval = null // Previous approval is resolved once user inputs
+      pendingMcpCalls.length = 0 // P0-3: Reset pending MCP call queue on each new user turn
       clearPendingBackgroundTasks()
       unassignedSubagentTools.length = 0
       lastConclusionAt = 0
@@ -479,6 +698,15 @@ export function parseAntigravityTranscript(jsonlText, {
       const rawContent = fullStepContent.trim()
       const rawThinking = String(step.thinking ?? '').trim()
       const { tools, inferredWs, approvalRequest, fileChanges, artifacts } = parseAntigravityToolCalls(fullStepToolCalls)
+      // Reset any unconsumed MCP calls from an earlier planner step (e.g. errored or non-JSON tool result)
+      // so they can never shift or misattribute tool results in this new planner step.
+      pendingMcpCalls.length = 0
+      if (Array.isArray(fullStepToolCalls)) {
+        for (const tc of fullStepToolCalls) {
+          const mcpCall = extractPendingMcpCall(tc)
+          if (mcpCall) pendingMcpCalls.push(mcpCall)
+        }
+      }
       for (const t of tools) {
         if (t && t.name === 'invoke_subagent') {
           unassignedSubagentTools.push(t)
@@ -703,6 +931,42 @@ export function parseAntigravityTranscript(jsonlText, {
       pendingApproval = null
       lastConclusionAt = 0
       lastResponseWasInterimWaiting = false
+      if (stepType === 'GENERIC' && pendingMcpCalls.length > 0) {
+        let genericContent = typeof step.content === 'string' ? step.content : ''
+        if (
+          fullContentByStepIndex instanceof Map
+          && typeof step.step_index === 'number'
+          && fullContentByStepIndex.has(step.step_index)
+        ) {
+          const hydrated = fullContentByStepIndex.get(step.step_index)
+          const cand = typeof hydrated === 'string' ? hydrated : String(hydrated?.content || '')
+          if (cand.length > genericContent.length) genericContent = cand
+        }
+        // P0-3: Parse first BEFORE shifting pendingMcpCalls so parallel non-MCP GENERIC steps (read_file/run_command) never steal the queue!
+        const compactedResult = compactMcpResultPayload(genericContent)
+        if (compactedResult) {
+          let matchIdx = 0
+          if (compactedResult.tool) {
+            const want = String(compactedResult.tool).toLowerCase()
+            const exact = pendingMcpCalls.findIndex(c => c && (c.tool?.toLowerCase() === want || c.args?.tool?.toLowerCase() === want))
+            if (exact >= 0) matchIdx = exact
+          }
+          const [mcpCall] = pendingMcpCalls.splice(matchIdx, 1)
+          if (mcpCall) {
+            pluginToolEvents.push({
+              server: mcpCall.server,
+              tool: mcpCall.tool,
+              ...(mcpCall.rawMcpName ? { rawMcpName: mcpCall.rawMcpName } : {}),
+              at: stepTime || lastActivity,
+              ...(mcpCall.args && Object.keys(mcpCall.args).length > 0 ? { args: mcpCall.args } : {}),
+              result: compactedResult,
+            })
+            if (pluginToolEvents.length > MAX_PLUGIN_TOOL_EVENTS) {
+              pluginToolEvents.shift()
+            }
+          }
+        }
+      }
       if (step.status !== 'ERROR' && step.status !== 'CORTEX_STEP_STATUS_ERROR') {
         trailingError = null
       }
@@ -1328,6 +1592,7 @@ export function parseAntigravityTranscript(jsonlText, {
     queuedSteers: [],
     changedFiles,
     artifacts,
+    ...(pluginToolEvents.length > 0 ? { pluginToolEvents } : {}),
     messageCount: mergedTranscript.length,
     hasLiveSummary: Boolean(hasLiveSummary),
     transcript: slicedTranscript,

@@ -786,6 +786,7 @@ export function createChatStageRenderer(deps = {}) {
       if (copilotSessKey !== lastCopilotSyncedSessionKey) {
         lastCopilotSyncedSessionKey = copilotSessKey;
         void goalCopilotUi.syncSessionGoal(s);
+        goalCopilotUi.renderForActiveSession(s);
       } else {
         goalCopilotUi.handleSessionUpdate(s);
         goalCopilotUi.renderForActiveSession(s);

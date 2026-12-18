@@ -574,23 +574,26 @@ export const persistenceAndFileMethods = {
             pushSubscriptions: [...this.pushSubscriptions.values()],
             apnsDevices: [...this.apnsDevices.values()],
             hosts: [...this.hosts.values()].map(h => {
-              const { lastFsListing: _omitFsListing, ...hostRest } = h
+              const { lastFsListing: _omitFsListing, _lastFingerprint: _omitFp, ...hostRest } = h
               return {
                 ...hostRest,
                 bridgeState: this.compactBridgeStateForDisk(h.bridgeState),
                 lastFilePreview: h.lastFilePreview ? this.sanitizeFilePreviewForState(h.hostId, h.lastFilePreview) : null,
-                commands: (h.commands ?? []).filter(c => c && (!c.expiresAt || now <= c.expiresAt)),
+                commands: (h.commands ?? []).filter(
+                  c => c && c.type !== 'install_github_plugin' && (!c.expiresAt || now <= c.expiresAt),
+                ),
                 recentResults: (h.recentResults ?? []).slice(-15).map(r => {
+                  if (!r || typeof r !== 'object') return r
+                  const { previewToken: _pt, confirmCode: _cc, ...safeR } = r
                   if (
-                    r &&
-                    (r.dataBase64 ||
-                      Array.isArray(r.transcript) ||
-                      (typeof r.content === 'string' && r.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS))
+                    safeR.dataBase64 ||
+                    Array.isArray(safeR.transcript) ||
+                    (typeof safeR.content === 'string' && safeR.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS)
                   ) {
-                    const { dataBase64, content, transcript, ...rest } = r
+                    const { dataBase64, content, transcript, ...rest } = safeR
                     return { ...rest, hasBlob: true }
                   }
-                  return r
+                  return safeR
                 }),
               }
             }),

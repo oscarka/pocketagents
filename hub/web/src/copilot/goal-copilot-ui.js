@@ -7,7 +7,14 @@
  * 3. 完全向后兼容 v1 单插件接口；所有展示内容与按钮 100% 由外部插件服务数据驱动。
  */
 
-import { getLangPref, translateZhStringToEn } from '../utils/i18n.js'
+import { applyLangToDom, getLangPref, translateZhStringToEn } from '../utils/i18n.js'
+import { escJsStr } from '../utils/format.ts'
+
+function applyLangSafe(el) {
+  if (el && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    applyLangToDom(el, getLangPref())
+  }
+}
 
 function matchesWorkspaceRuleClient(rule = '', { cwd = '', project = '' } = {}) {
   const cleanRule = String(rule || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -61,6 +68,43 @@ export function createGoalCopilotUi(deps) {
   let editingPluginId = ''
   let isAddingNewPlugin = false
   let justGeneratedToken = null // { pluginId, token }
+  const paUpdateStatusByKey = {}
+  const dismissedPaCardSigByKey = {}
+
+  function getInstalledPocketAgentsPlugins() {
+    const hosts = deps.getHubState?.()?.hosts || []
+    const isLive = typeof deps.isHostLiveOnline === 'function' ? deps.isHostLiveOnline : h => Boolean(h && h.online !== false)
+    const out = []
+    for (const h of hosts) {
+      const online = isLive(h)
+      for (const p of h?.bridgeState?.pocketagentsPlugins || []) {
+        if (p?.id) out.push({ ...p, hostId: h.hostId, hostName: h.hostName || h.hostId, hostOnline: online })
+      }
+    }
+    return out
+  }
+
+  function getEnabledPocketAgentsStudioPluginsForSession(session) {
+    if (!session) return []
+    const host = (deps.getHubState?.()?.hosts || []).find(h => h.hostId === session.hostId)
+    return (host?.bridgeState?.pocketagentsPlugins || []).filter(p => p && p.enabled && p.studioPanel)
+  }
+
+  function setPocketAgentsUpdateStatus(hostId, pluginId, status) {
+    const key = `${String(hostId || '').trim()}:${String(pluginId || '').trim()}`
+    if (!status) delete paUpdateStatusByKey[key]
+    else paUpdateStatusByKey[key] = status
+    deps.rerenderSettings?.()
+  }
+
+  function getPluginStateSig() {
+    const updSig = Object.keys(paUpdateStatusByKey).sort().map(k => {
+      const v = paUpdateStatusByKey[k] || {}
+      return `${k}:${v.checking ? 1 : 0}:${v.hasUpdate ? 1 : 0}:${v.remoteShortSha || ''}:${v.error || ''}`
+    }).join('|')
+    const studioLoaded = deps.getPluginStudioSync?.() ? 1 : 0
+    return `${editingPluginId}:${isAddingNewPlugin ? 1 : 0}:${justGeneratedToken?.pluginId || ''}:${studioLoaded}:${updSig}`
+  }
 
   function makeSessionKey(hostId, agentId) {
     return `${String(hostId || 'local')}::${String(agentId || '')}`
@@ -83,7 +127,7 @@ export function createGoalCopilotUi(deps) {
   }
 
   function escJsArg(s) {
-    return String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    return escJsStr(s)
   }
 
   function getEnabledPlugins() {
@@ -207,19 +251,28 @@ export function createGoalCopilotUi(deps) {
   }
 
   function getPluginSummaryText() {
-    const enabled = getEnabledPlugins()
-    if (enabled.length === 0) return '未启用'
-    if (enabled.length === 1) {
-      const p = enabled[0]
-      const h = healthByPluginId[p.id]
-      if (h?.connected) {
-        const label = h.detail?.name || p.name || p.id
-        return label ? `已连接 · ${label}` : '已连接'
+    const enabledHttp = getEnabledPlugins()
+    const enabledPa = getInstalledPocketAgentsPlugins().filter(p => p.enabled)
+    if (enabledPa.length === 0) {
+      if (enabledHttp.length === 0) return '未启用'
+      if (enabledHttp.length === 1) {
+        const p = enabledHttp[0]
+        const h = healthByPluginId[p.id]
+        if (h?.connected) {
+          const label = h.detail?.name || p.name || p.id
+          return label ? `已连接 · ${label}` : '已连接'
+        }
+        return p.name || '未连接'
       }
-      return p.name || '未连接'
+      const connectedCount = enabledHttp.filter(p => healthByPluginId[p.id]?.connected).length
+      return `已启用 ${enabledHttp.length} 个（${connectedCount} 已连通）`
     }
-    const connectedCount = enabled.filter(p => healthByPluginId[p.id]?.connected).length
-    return `已启用 ${enabled.length} 个（${connectedCount} 已连通）`
+    if (enabledHttp.length === 0) {
+      return enabledPa.length === 1
+        ? `已启用 · ${enabledPa[0].name || enabledPa[0].id}`
+        : `已启用 ${enabledPa.length} 个插件包`
+    }
+    return `已启用 ${enabledPa.length + enabledHttp.length} 个`
   }
 
   function getPluginConfig() {
@@ -677,6 +730,17 @@ export function createGoalCopilotUi(deps) {
     `
   }
 
+  function renderPaStudioSummaryCardHtml(plugin, session) {
+    if (!Array.isArray(session?.pluginToolEvents) || !session.pluginToolEvents.length) return ''
+    const studio = deps.getPluginStudioSync?.()
+    if (!studio) {
+      deps.preloadPluginStudio?.()
+      return ''
+    }
+    const dismissKey = `${session.hostId || ''}:${session.id || ''}:${plugin.id}`
+    return studio.renderPaChatSummaryCardHtml(plugin, session, dismissedPaCardSigByKey[dismissKey] || '')
+  }
+
   let lastCopilotButtonsSig = ''
   let lastCopilotCardsSig = ''
 
@@ -687,8 +751,28 @@ export function createGoalCopilotUi(deps) {
     if (!toggleBtn && !cardEl) return
 
     const session = sessionArg || deps.getActiveSession?.()
-    const matching = getMatchingPluginsForSession(session)
-    if (!session || matching.length === 0) {
+    const matchingHttp = getMatchingPluginsForSession(session)
+    const matchingPa = getEnabledPocketAgentsStudioPluginsForSession(session)
+    const allTriggers = [
+      ...matchingHttp.map(p => ({
+        kind: 'http',
+        id: p.id,
+        label: getPluginLabel(p),
+        name: p.name || p.id,
+        active: Boolean(panelByKey[makePluginKey(p.id, session.hostId, session.id)] || streamingByKey[makePluginKey(p.id, session.hostId, session.id)]?.active),
+      })),
+      ...matchingPa.map(p => ({
+        kind: 'pa',
+        id: `pa:${session.hostId || ''}:${p.id}`,
+        pluginId: p.id,
+        hostId: session.hostId || '',
+        label: p.shortLabel || `${p.icon || '🧩'} ${p.name || p.id}`,
+        name: p.name || p.id,
+        active: Boolean(session.pluginToolEvents?.length),
+      })),
+    ]
+
+    if (!session || allTriggers.length === 0) {
       if (lastCopilotButtonsSig !== 'hidden') {
         lastCopilotButtonsSig = 'hidden'
         if (toggleBtn && toggleBtn.style.display !== 'none') toggleBtn.style.display = 'none'
@@ -707,24 +791,18 @@ export function createGoalCopilotUi(deps) {
       return
     }
 
-    const first = matching[0]
-    const firstKey = makePluginKey(first.id, session.hostId, session.id)
-    const firstActive = Boolean(panelByKey[firstKey] || streamingByKey[firstKey]?.active)
-    const firstLabel = getPluginLabel(first)
-    const extras = matching.slice(1)
-    const extraMeta = extras.map(p => {
-      const k = makePluginKey(p.id, session.hostId, session.id)
-      const active = Boolean(panelByKey[k] || streamingByKey[k]?.active)
-      return `${p.id}:${active ? 1 : 0}:${getPluginLabel(p)}:${p.name || ''}`
-    }).join('|')
-    const nextButtonsSig = `${first.id}:${firstActive ? 1 : 0}:${firstLabel}#${extraMeta}`
+    const first = allTriggers[0]
+    const extras = allTriggers.slice(1)
+    const extraMeta = extras.map(t => `${t.id}:${t.active ? 1 : 0}:${t.label}:${t.name}`).join('|')
+    const nextButtonsSig = `${first.id}:${first.active ? 1 : 0}:${first.label}#${extraMeta}`
     if (nextButtonsSig !== lastCopilotButtonsSig) {
       lastCopilotButtonsSig = nextButtonsSig
       if (toggleBtn) {
         toggleBtn.style.display = 'inline-flex'
         toggleBtn.dataset.pluginId = first.id
-        toggleBtn.textContent = firstLabel
-        toggleBtn.classList.toggle('is-active', firstActive)
+        toggleBtn.textContent = first.label
+        toggleBtn.classList.toggle('is-active', first.active)
+        applyLangSafe(toggleBtn)
       }
       if (extraBtnsEl) {
         if (extras.length === 0) {
@@ -733,18 +811,17 @@ export function createGoalCopilotUi(deps) {
         } else {
           extraBtnsEl.style.display = 'inline-flex'
           extraBtnsEl.innerHTML = extras
-            .map(p => {
-              const k = makePluginKey(p.id, session.hostId, session.id)
-              const active = Boolean(panelByKey[k] || streamingByKey[k]?.active)
-              return `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${active ? ' is-active' : ''}" title="${esc(p.name || p.id)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(p.id)}')">${esc(getPluginLabel(p))}</button>`
-            })
+            .map(t => `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${t.active ? ' is-active' : ''}" title="${esc(t.name)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(t.id)}')">${esc(t.label)}</button>`)
             .join('')
+          applyLangSafe(extraBtnsEl)
         }
       }
     }
 
     if (!cardEl) return
-    const cardsHtml = matching.map(p => renderSingleCardHtml(p, session)).filter(Boolean).join('')
+    const httpCardsHtml = matchingHttp.map(p => renderSingleCardHtml(p, session)).filter(Boolean).join('')
+    const paCardsHtml = matchingPa.map(p => renderPaStudioSummaryCardHtml(p, session)).filter(Boolean).join('')
+    const cardsHtml = `${paCardsHtml}${httpCardsHtml}`
     if (!cardsHtml) {
       if (lastCopilotCardsSig !== 'hidden') {
         lastCopilotCardsSig = 'hidden'
@@ -757,6 +834,7 @@ export function createGoalCopilotUi(deps) {
       lastCopilotCardsSig = cardsHtml
       cardEl.style.display = 'block'
       cardEl.innerHTML = cardsHtml
+      applyLangSafe(cardEl)
     }
   }
 
@@ -935,11 +1013,28 @@ export function createGoalCopilotUi(deps) {
           })
           .join('')
 
+    const paPlugins = getInstalledPocketAgentsPlugins()
+    const hasOnlineHost = (deps.getHubState?.()?.hosts || []).some(h => (typeof deps.isHostLiveOnline === 'function' ? deps.isHostLiveOnline(h) : h?.online !== false))
+    const studio = deps.getPluginStudioSync?.()
+    if (paPlugins.length > 0 && !studio) {
+      deps.preloadPluginStudio?.()
+    }
+    const paCardsHtml = studio
+      ? studio.renderPaInstalledPluginsCardsHtml(paPlugins, paUpdateStatusByKey)
+      : paPlugins.length === 0
+        ? `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:6px;"><div class="settings-item-title">尚未安装 GitHub 插件包</div><div class="settings-item-desc">点右上角从 GitHub 安全安装，自动同步手机交互面板与电脑端辅助组件。</div></div></div>`
+        : `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item"><div class="settings-item-desc">⏳ 正在加载 ${paPlugins.length} 个已安装插件…</div></div></div>`
+
     return `
       ${tokenBannerHtml}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div style="font-size:13px;color:var(--muted);">扩展插件槽位（协议 v1.1 · 支持多插件隔离）</div>
-        <button type="button" class="pill-action-btn primary" onclick="copilotStartAddPlugin()">➕ 新增插件</button>
+        <div style="font-size:13px;color:var(--muted);">📦 GitHub 插件包（手机界面 + 电脑组件同步）</div>
+        <button type="button" class="pill-action-btn primary" ${!hasOnlineHost ? 'disabled style="opacity:0.55;"' : ''} onclick="openGitHubPluginInstallSheet('')">➕ 从 GitHub 安装</button>
+      </div>
+      ${paCardsHtml}
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 8px;">
+        <div style="font-size:13px;color:var(--muted);">🔌 外部 HTTP 扩展服务（协议 v1.1 · 多插件隔离）</div>
+        <button type="button" class="pill-action-btn" onclick="copilotStartAddPlugin()">➕ 新增插件</button>
       </div>
       ${listCardsHtml}
       ${showEditor ? renderPluginEditorCardHtml(editingTarget, brainCreds, isAddingNewPlugin) : ''}
@@ -950,7 +1045,40 @@ export function createGoalCopilotUi(deps) {
     window.copilotOpenOrReview = (pluginId = '') => {
       const s = deps.getActiveSession?.()
       if (!s) return
-      void requestPanel(s, 'manual_trigger', pluginId)
+      const rawId = String(pluginId || '').trim()
+      if (rawId.startsWith('pa:')) {
+        const rest = rawId.slice(3)
+        // Use lastIndexOf(':') so hostIds containing colons never corrupt pluginId
+        const sep = rest.lastIndexOf(':')
+        const targetHostId = sep >= 0 ? rest.slice(0, sep) : (s.hostId || '')
+        const targetPid = sep >= 0 ? rest.slice(sep + 1) : rest
+        window.openPluginStudioSheet?.(targetHostId, targetPid, s.id)
+        return
+      }
+      void requestPanel(s, 'manual_trigger', rawId)
+    }
+    window.dismissPluginChatCard = (pluginId = '') => {
+      const s = deps.getActiveSession?.()
+      const studio = deps.getPluginStudioSync?.()
+      if (!s || !studio) return
+      const plugin = getEnabledPocketAgentsStudioPluginsForSession(s).find(p => p.id === pluginId)
+      if (!plugin) return
+      const sig = studio.computePaTelemetrySig(plugin, s)
+      if (sig) {
+        dismissedPaCardSigByKey[`${s.hostId || ''}:${s.id || ''}:${plugin.id}`] = sig
+      }
+      renderForActiveSession(s)
+    }
+    window.runPluginChatQuickAction = (hostId = '', pluginId = '', actionIdx = 0) => {
+      const s = deps.getActiveSession?.()
+      if (!s) return
+      const paList = getEnabledPocketAgentsStudioPluginsForSession(s)
+      const plugin = paList.find(p => p.id === pluginId)
+      const qa = (plugin?.studioPanel?.quickActions || [])[Number(actionIdx)]
+      if (!qa?.prompt) return
+      if (typeof deps.sendPromptToSession === 'function') {
+        void deps.sendPromptToSession(s, qa.prompt, { toastMessage: `📨 已发送「${qa.label}」` })
+      }
     }
     window.copilotRefreshPanel = (pluginId = '') => {
       const s = deps.getActiveSession?.()
@@ -1127,5 +1255,7 @@ export function createGoalCopilotUi(deps) {
     handleSessionUpdate,
     renderForActiveSession,
     renderSettingsSubpageHtml,
+    setPocketAgentsUpdateStatus,
+    getPluginStateSig,
   }
 }

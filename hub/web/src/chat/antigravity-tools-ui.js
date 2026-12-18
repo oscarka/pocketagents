@@ -57,6 +57,7 @@ export function createAntigravityToolsController(deps = {}) {
 
   let activePluginDetailSpec = null;
   let togglingPluginKey = '';
+  let uninstallingPluginKey = '';
   let activeRevertState = null;
 
   function hydrateAntigravityPluginCards(host, containerEl) {
@@ -119,8 +120,9 @@ export function createAntigravityToolsController(deps = {}) {
 
     const hubState = getHubState();
     const spec = activePluginDetailSpec;
+    const explicitHost = spec.hostId ? (hubState.hosts || []).find(h => h.hostId === spec.hostId) || null : null;
     const found = findSessionGlobal(spec.sessionId || getActiveSessionId());
-    const host = found?.host || (hubState.hosts || []).find(h => h.hostId === spec.hostId) || (hubState.hosts || [])[0] || null;
+    const host = explicitHost || found?.host || (hubState.hosts || [])[0] || null;
     const hostId = host?.hostId || spec.hostId || '';
     const hostName = host?.hostName || hostId || '电脑端';
     const hostOnline = Boolean(host && isHostLiveOnline(host));
@@ -135,6 +137,7 @@ export function createAntigravityToolsController(deps = {}) {
 
     const busyKey = matched ? `${hostId}:${matched.dir}` : '';
     const isToggling = Boolean(busyKey && togglingPluginKey === busyKey);
+    const isUninstalling = Boolean(busyKey && uninstallingPluginKey === busyKey);
     const hasPluginInventory = Array.isArray(host?.bridgeState?.antigravityPlugins);
 
     if (matched) {
@@ -173,8 +176,11 @@ export function createAntigravityToolsController(deps = {}) {
         : !hostOnline
           ? `<div class="plugin-detail-notice">⚪ 电脑 <strong>${esc(hostName)}</strong> 当前离线，恢复在线后可在此远程启停该插件。</div>`
           : `<div class="plugin-detail-actions">
-               <button type="button" class="pill-action-btn ${matched.enabled ? '' : 'primary'}" ${isToggling ? 'disabled style="opacity:0.6;"' : ''} onclick="toggleRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}', ${matched.enabled ? 'false' : 'true'})">
+               <button type="button" class="pill-action-btn ${matched.enabled ? '' : 'primary'}" ${isToggling || isUninstalling ? 'disabled style="opacity:0.6;"' : ''} onclick="toggleRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}', ${matched.enabled ? 'false' : 'true'})">
                  ${isToggling ? '⏳ 正在同步到电脑端…' : (matched.enabled ? '⏸ 停用此插件' : '▶️ 启用此插件')}
+               </button>
+               <button type="button" class="pill-action-btn" style="color:var(--red);${isToggling || isUninstalling ? 'opacity:0.6;' : ''}" ${isToggling || isUninstalling ? 'disabled' : ''} onclick="uninstallRemoteAntigravityPlugin('${escJsStr(hostId)}', '${escJsStr(matched.dir || matched.name)}')">
+                 ${isUninstalling ? '⏳ 卸载中…' : '🗑️ 卸载插件'}
                </button>
                ${safeHomepage ? `<a class="pill-action-btn" href="${esc(safeHomepage)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">🌐 文档主页</a>` : ''}
                ${safeRepository ? `<a class="pill-action-btn" href="${esc(safeRepository)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📦 源码仓库</a>` : ''}
@@ -240,8 +246,8 @@ export function createAntigravityToolsController(deps = {}) {
       dir: String(spec.dir || '').trim(),
       sidecarId: String(spec.sidecarId || '').trim(),
       label: String(spec.label || '').trim(),
-      sessionId: activeSessionId || '',
-      hostId: found?.host?.hostId || '',
+      sessionId: spec.hostId ? '' : (activeSessionId || ''),
+      hostId: String(spec.hostId || found?.host?.hostId || '').trim(),
     };
     renderAntigravityPluginSheetBody();
     openSheet('pluginDetailSheet');
@@ -592,6 +598,45 @@ export function createAntigravityToolsController(deps = {}) {
     }
   }
 
+  async function uninstallRemoteAntigravityPlugin(hostId, pluginDir) {
+    const cleanHostId = String(hostId || '').trim();
+    const cleanDir = String(pluginDir || '').trim();
+    if (!cleanHostId || !cleanDir) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const ok = window.confirm(`确认从电脑端卸载用户插件「${cleanDir}」？卸载后可随时重新从 GitHub 安装。`);
+      if (!ok) return;
+    }
+    const busyKey = `${cleanHostId}:${cleanDir}`;
+    if (uninstallingPluginKey === busyKey) return;
+    uninstallingPluginKey = busyKey;
+    renderAntigravityPluginSheetBody();
+    showToast(`⏳ 正在从电脑端卸载 ${cleanDir}…`);
+    try {
+      const queued = await dispatchHostCommand(cleanHostId, {
+        type: 'uninstall_plugin',
+        pluginDir: cleanDir,
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        showToast('❌ 卸载失败：' + (queued?.error || '电脑未响应'));
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 15000);
+      if (!res?.ok) {
+        showToast('❌ 卸载失败：' + (res?.error || '操作未成功'));
+        return;
+      }
+      showToast(res.message || `🗑️ 已卸载插件 ${cleanDir}`);
+      closeSheet('pluginDetailSheet');
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
+    } catch (err) {
+      showToast('❌ 卸载失败：' + ((err && err.message) || err));
+    } finally {
+      uninstallingPluginKey = '';
+      renderAll();
+    }
+  }
+
   function openConversationDeepLink(rawConvId) {
     const cleanId = String(rawConvId || '').trim();
     if (!cleanId) return;
@@ -615,6 +660,7 @@ export function createAntigravityToolsController(deps = {}) {
     renderAntigravityPluginSheetBody,
     openAntigravityPluginSheet,
     toggleRemoteAntigravityPlugin,
+    uninstallRemoteAntigravityPlugin,
     waitForHostCommandResult,
     renderAntigravityRevertSheetBody,
     cancelAntigravityRevertSheet,

@@ -225,6 +225,7 @@ export function createSettingsPanel(deps) {
       langPref,
       voiceSummaries,
       copilotSummary: typeof deps.getCopilotSummaryText === 'function' ? deps.getCopilotSummaryText() : '',
+      pluginStateSig: typeof deps.getPluginStateSig === 'function' ? deps.getPluginStateSig() : '',
       pushBadge: computePushBadgeMeta(cachedPushStatusText).text,
       sessionSyncSig: JSON.stringify(normalizeSessionSyncPolicy(state.sessionSyncPolicyOverride || hubState.sessionSyncPolicy)),
       sessionSyncStatusText: state.sessionSyncStatusText || '',
@@ -268,6 +269,12 @@ export function createSettingsPanel(deps) {
           : (h.bridgeState?.systemTelemetry?.power?.shortLabel || ''),
         net: h.bridgeState?.systemTelemetry?.network?.kindLabel || '',
         shareUrl: h.lastShareResult?.shareUrl || '',
+        paPluginsSig: Array.isArray(h.bridgeState?.pocketagentsPlugins)
+          ? h.bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
+          : '',
+        agyPluginsSig: Array.isArray(h.bridgeState?.antigravityPlugins)
+          ? h.bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
+          : '',
       })),
       shares: shares.map(s => ({ id: s.id || s.shareId, at: s.createdAt })),
     });

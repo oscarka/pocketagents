@@ -1751,6 +1751,22 @@ export function createHubServer({
       if (method === 'POST' && hostCommandMatch) {
         const hostId = decodeURIComponent(hostCommandMatch[1])
         const outcome = hub.queueCommand(hostId, body)
+        if (outcome.ok && (body?.type === 'install_github_plugin' || body?.type === 'uninstall_pa_plugin' || body?.type === 'uninstall_plugin' || body?.type === 'toggle_pa_plugin')) {
+          const actionLabel = body.type === 'install_github_plugin'
+            ? `远程安装 GitHub 插件（commit ${String(body.expectedCommitSha || '').slice(0, 7)}）`
+            : body.type === 'toggle_pa_plugin'
+              ? `${body.enabled !== false ? '启用' : '停用'} PocketAgents 插件（${String(body.pluginId || body.id || '').slice(0, 48)}）`
+              : `远程卸载插件（${String(body.pluginId || body.id || body.pluginDir || body.dir || body.pluginName || '').slice(0, 48)}）`
+          hub.recordSecurityEvent?.({
+            kind: body.type,
+            severity: 'medium',
+            ip: reqClientIp,
+            method,
+            path: pathname,
+            status: 200,
+            detail: `管理员向主机 ${hostId} 下发：${actionLabel}`,
+          })
+        }
         if (outcome.ok && (body?.type === 'prompt' || body?.type === 'steer') && !body?.fromCopilot && body?.agentId) {
           void goalCopilot.notifyUserSpoke({ hostId, agentId: body.agentId })
         }

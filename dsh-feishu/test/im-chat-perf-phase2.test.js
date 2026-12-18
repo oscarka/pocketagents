@@ -664,3 +664,93 @@ test('List Scroll & Exit-Chat Smoothness: preserves DOM across mobile-chat-open,
   assert.doesNotMatch(cssSrc, /html:has\(body\.native-ios-shell\)/, 'must use html.native-ios-shell instead of root :has()')
   assert.match(cssSrc, /\.chat-fullscreen\.chat-dormant:not\(\.open\)\s*\{\s*display:\s*none;/)
 })
+
+test('Phase 2 Delta Heartbeat + Plugin Merge Alignment: pocketagentsPlugins, pluginToolEvents, underscored MCP patterns & video playback guard', async () => {
+  const { computeBridgeMetaSig, computeSingleTaskSig } = await import('../lib/hub-agent.js')
+  const { matchesSubscribedTool } = await import('../lib/pocketagents-plugins.js')
+  const { matchesPluginToolSubscription } = await import('../../hub/web/src/plugins/pocketagents-plugin-studio.js')
+
+  // 1. computeBridgeMetaSig reacts to plugin install/toggle/uninstall (including empty [])
+  const metaEmpty = computeBridgeMetaSig({ pocketagentsPlugins: [] })
+  const metaInstalled = computeBridgeMetaSig({
+    pocketagentsPlugins: [{ id: 'tapnow-studio', enabled: true, installedSha: 'abc123', version: '1.0.0' }],
+  })
+  const metaDisabled = computeBridgeMetaSig({
+    pocketagentsPlugins: [{ id: 'tapnow-studio', enabled: false, installedSha: 'abc123', version: '1.0.0' }],
+  })
+  assert.notEqual(metaEmpty, metaInstalled, 'installing plugin must change meta sig')
+  assert.notEqual(metaInstalled, metaDisabled, 'toggling plugin must change meta sig')
+
+  // 2. computeSingleTaskSig reacts to pluginToolEvents arrival & same-second item updates
+  const baseTask = { id: 'agy-ide:t1', title: 'TapNow', status: 'done', transcript: [] }
+  const sig0 = computeSingleTaskSig(baseTask)
+  const sig1 = computeSingleTaskSig({
+    ...baseTask,
+    pluginToolEvents: [{ at: 1700000000000, server: 'tapnow', tool: 'get_production_result', result: { status: 'running', items: [] } }],
+  })
+  const sig2 = computeSingleTaskSig({
+    ...baseTask,
+    pluginToolEvents: [{ at: 1700000000000, server: 'tapnow', tool: 'get_production_result', result: { status: 'succeeded', items: [{ media_url: 'https://cdn.example/v.mp4' }] } }],
+  })
+  assert.notEqual(sig0, sig1, 'pluginToolEvents arrival must trigger task delta')
+  assert.notEqual(sig1, sig2, 'same-second status/items update must trigger task delta')
+
+  // 3. HubCore delta heartbeat propagates pocketagentsPlugins install AND [] uninstall clear
+  const hub = new HubCore({ tokenSecret: 'pa-delta-test' })
+  const t1 = { id: 'agy-ide:1', title: 'One', status: 'done', transcript: [{ role: 'assistant', text: 'hi' }] }
+  const t2 = { id: 'agy-ide:2', title: 'Two', status: 'done', transcript: [{ role: 'assistant', text: 'yo' }] }
+  hub.handleHeartbeat({
+    hostId: 'mac-a',
+    hostName: 'Mac A',
+    bridgeStateSig: 'sig-1',
+    bridgeState: {
+      tasks: [t1, t2],
+      approvals: [],
+      pocketagentsPlugins: [{ id: 'tapnow-studio', enabled: true }],
+    },
+  })
+  assert.equal(hub.getFullState().hosts[0].bridgeState.pocketagentsPlugins.length, 1)
+  hub.handleHeartbeat({
+    hostId: 'mac-a',
+    hostName: 'Mac A',
+    deltaHeartbeat: true,
+    bridgeStateSig: 'sig-2',
+    bridgeStateDelta: {
+      baseSig: 'sig-1',
+      nextSig: 'sig-2',
+      taskCount: 2,
+      taskOrder: ['agy-ide:1', 'agy-ide:2'],
+      upsertedTasks: [],
+      removedTaskIds: [],
+      approvals: [],
+      meta: { pocketagentsPlugins: [] },
+    },
+  })
+  assert.deepEqual(
+    hub.getFullState().hosts[0].bridgeState.pocketagentsPlugins,
+    [],
+    'uninstalling last plugin over deltaHeartbeat must clear pocketagentsPlugins to []',
+  )
+
+  // 4. Underscored MCP server patterns normalize : and / consistently on backend & frontend
+  for (const pat of ['supabase_mcp', 'supabase_mcp:*', 'supabase_mcp/*', 'supabase_mcp:execute_sql', 'supabase_mcp/execute_sql']) {
+    assert.equal(
+      matchesSubscribedTool([pat], 'supabase', 'mcp_execute_sql', 'supabase_mcp_execute_sql'),
+      true,
+      `backend matchesSubscribedTool must match ${pat}`,
+    )
+    assert.equal(
+      matchesPluginToolSubscription([pat], 'supabase', 'mcp_execute_sql', 'supabase_mcp_execute_sql'),
+      true,
+      `frontend matchesPluginToolSubscription must match ${pat}`,
+    )
+  }
+
+  // 5. Studio guards active inline video playback & controller suppresses list renders behind Studio/Installer sheets
+  const studioSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/plugins/pocketagents-plugin-studio.js'), 'utf8')
+  assert.match(studioSrc, /querySelectorAll\('video'\)/)
+  assert.match(studioSrc, /addEventListener\('pause',\s*scheduleFlush,\s*true\)/)
+  const controllerSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  assert.match(controllerSrc, /pluginStudioSheet.*classList\?\.contains\('open'\)/)
+  assert.match(controllerSrc, /githubPluginInstallSheet.*classList\?\.contains\('open'\)/)
+})

@@ -471,15 +471,35 @@ export const wireCompactorMethods = {
       })
 
     if (lite) {
-      const { modelCatalog: _omitMc, antigravityPlugins: _omitAp, ...restBridge } = bridgeState
+      const { modelCatalog: _omitMc, antigravityPlugins: _omitAp, pocketagentsPlugins: _omitPa, ...restBridge } = bridgeState
       return {
         ...restBridge,
-        tasks,
+        tasks: tasks.map(t => {
+          if (!t || !t.pluginToolEvents) return t
+          const { pluginToolEvents: _omitEv, ...tRest } = t
+          return tRest
+        }),
       }
     }
+    const nowMs = Number(now) || Date.now()
+    const trimmedTasks = tasks.map((t, idx) => {
+      if (!t || !Array.isArray(t.pluginToolEvents) || t.pluginToolEvents.length === 0) return t
+      const ts = Number(t.updatedAt || t.lastUserInputAt || 0)
+      const isActiveSelected = Boolean(cleanActiveSessionId && t.id === cleanActiveSessionId)
+      const isHotOrFresh = isActiveSelected || idx < 6 || Boolean(t.pinned) || t.status === 'running' || t.status === 'approval' || (ts > 0 && nowMs - ts < 24 * 60 * 60 * 1000)
+      if (isHotOrFresh) return t
+      return {
+        ...t,
+        pluginToolEvents: t.pluginToolEvents.slice(-2).map(ev => {
+          if (!ev?.result || typeof ev.result !== 'object') return ev
+          const { items: _i, folders: _f, ...lightRes } = ev.result
+          return { ...ev, result: lightRes }
+        }),
+      }
+    })
     return {
       ...bridgeState,
-      tasks,
+      tasks: trimmedTasks,
     }
   },
 

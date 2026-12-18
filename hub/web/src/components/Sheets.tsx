@@ -547,6 +547,42 @@ export function Sheets() {
         </div>
       </div>
 
+      {/* 抽屉：从 GitHub 安全预检并远程安装 PocketAgents 插件包 */}
+      <div class="sheet-backdrop" id="githubPluginInstallSheet" onClick={closeIfBackdrop('githubPluginInstallSheet')}>
+        <div class="sheet-panel">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title" style="margin-bottom:10px;">
+            <span id="githubPluginInstallTitle">🛡️ 从 GitHub 安全安装插件</span>
+            <button
+              type="button"
+              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;"
+              onClick={() => (window as any).closeSheet?.('githubPluginInstallSheet')}
+            >
+              ✕
+            </button>
+          </div>
+          <div id="githubPluginInstallBody"></div>
+        </div>
+      </div>
+
+      {/* 抽屉：插件声明式交互参数与素材工作台（按需懒加载） */}
+      <div class="sheet-backdrop" id="pluginStudioSheet" onClick={closeIfBackdrop('pluginStudioSheet')}>
+        <div class="sheet-panel">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title" style="margin-bottom:10px;">
+            <span id="pluginStudioTitle">🎛️ 插件交互面板</span>
+            <button
+              type="button"
+              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;"
+              onClick={() => (window as any).closeSheet?.('pluginStudioSheet')}
+            >
+              ✕
+            </button>
+          </div>
+          <div id="pluginStudioBody"></div>
+        </div>
+      </div>
+
       {/* 抽屉：统一文件导出 / 保存 / 分享动作表（叠加在文件预览抽屉上方） */}
       <div class="sheet-backdrop" id="fileExportSheet" onClick={closeIfBackdrop('fileExportSheet')}>
         <div class="sheet-panel file-export-sheet-panel">

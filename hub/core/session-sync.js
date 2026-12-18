@@ -638,10 +638,17 @@ export const sessionSyncMethods = {
           res && (res.dataBase64 || (typeof res.content === 'string' && res.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS))
             ? (({ dataBase64, content, ...rest }) => ({ ...rest, hasBlob: true }))(res)
             : res
-        const lightResForState =
+        const stripTransientPluginSecrets = obj => {
+          if (!obj || typeof obj !== 'object') return obj
+          if (!('previewToken' in obj) && !('confirmCode' in obj)) return obj
+          const { previewToken: _pt, confirmCode: _cc, ...clean } = obj
+          return clean
+        }
+        const lightResForState = stripTransientPluginSecrets(
           lightResForById && Array.isArray(lightResForById.transcript)
             ? (({ transcript, ...rest }) => ({ ...rest, transcriptCount: transcript.length }))(lightResForById)
-            : lightResForById
+            : lightResForById,
+        )
         const existingIdx = res?.id
           ? record.recentResults.findIndex(item => item && item.id === res.id)
           : -1
