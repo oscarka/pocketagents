@@ -225,6 +225,7 @@ export function createSettingsPanel(deps) {
       langPref,
       voiceSummaries,
       copilotSummary: typeof deps.getCopilotSummaryText === 'function' ? deps.getCopilotSummaryText() : '',
+      pluginStateSig: typeof deps.getPluginStateSig === 'function' ? deps.getPluginStateSig() : '',
       pushBadge: computePushBadgeMeta(cachedPushStatusText).text,
       sessionSyncSig: JSON.stringify(normalizeSessionSyncPolicy(state.sessionSyncPolicyOverride || hubState.sessionSyncPolicy)),
       sessionSyncStatusText: state.sessionSyncStatusText || '',
@@ -268,6 +269,12 @@ export function createSettingsPanel(deps) {
           : (h.bridgeState?.systemTelemetry?.power?.shortLabel || ''),
         net: h.bridgeState?.systemTelemetry?.network?.kindLabel || '',
         shareUrl: h.lastShareResult?.shareUrl || '',
+        paPluginsSig: Array.isArray(h.bridgeState?.pocketagentsPlugins)
+          ? h.bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
+          : '',
+        agyPluginsSig: Array.isArray(h.bridgeState?.antigravityPlugins)
+          ? h.bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
+          : '',
       })),
       shares: shares.map(s => ({ id: s.id || s.shareId, at: s.createdAt })),
     });
@@ -1078,43 +1085,6 @@ export function createSettingsPanel(deps) {
                 <div class="perm-audit-hint">⚡ 本机近期已按策略自动放行 ${autoApprovedCount} 次安全操作 · 优先级：单条对话 &gt; 按工具设置 &gt; 本机默认</div>
               ` : `
                 <div class="perm-audit-hint">💡 优先级：单条对话 &gt; 按工具设置 &gt; 本机默认（聊天页右上角还可对单条对话临时拧紧或放开）</div>
-              `}
-            </div>
-          `;
-        })()}
-
-        ${(() => {
-          const allPlugins = Array.isArray(h.bridgeState?.antigravityPlugins) ? h.bridgeState.antigravityPlugins : [];
-          const userPlugins = allPlugins.filter(p => p && !p.isBuiltin);
-          const disabledInstall = !isHostLive || isRevoked;
-          return `
-            <div class="ios-card" style="padding:14px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                <div>
-                  <div class="settings-item-title">🧩 Antigravity 插件管理</div>
-                  <div class="settings-item-desc">已同步 ${userPlugins.length} 个用户插件 · 远程安装强制执行两步安全预检与提交锁</div>
-                </div>
-                <button type="button" class="pill-action-btn primary" ${disabledInstall ? 'disabled style="opacity:0.5;"' : ''} onclick="openGitHubPluginInstallSheet('${deps.escJsStr(h.hostId)}')">
-                  + 从 GitHub 安装
-                </button>
-              </div>
-              ${userPlugins.length > 0 ? `
-                <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
-                  ${userPlugins.map(p => `
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));">
-                      <div style="min-width:0;flex:1;">
-                        <div style="font-size:13px;font-weight:650;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                          <span>${deps.esc(p.displayName || p.name || p.dir)}</span>
-                          <span class="settings-mini-tag ${p.enabled ? 'tone-green' : 'tone-muted'}">${p.enabled ? '已启用' : '已停用'}</span>
-                        </div>
-                        <div style="font-size:11.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><code>${deps.esc(p.dir || p.name)}</code>${p.version ? ` · v${deps.esc(p.version)}` : ''}</div>
-                      </div>
-                      <button type="button" class="pill-action-btn" onclick="openAntigravityPluginSheet({ dir: '${deps.escJsStr(p.dir || p.name)}', hostId: '${deps.escJsStr(h.hostId)}', label: '${deps.escJsStr(p.displayName || p.name || p.dir)}' })">管理</button>
-                    </div>
-                  `).join('')}
-                </div>
-              ` : `
-                <div style="margin-top:10px;font-size:12px;color:var(--muted);">当前电脑尚未安装第三方用户插件，可点击右上角从 GitHub 安全预检并安装。</div>
               `}
             </div>
           `;

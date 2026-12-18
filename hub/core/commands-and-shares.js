@@ -13,6 +13,9 @@ import {
 const PLUGIN_REMOTE_CMD_TYPES = new Set([
   'preview_github_plugin',
   'install_github_plugin',
+  'check_plugin_update',
+  'toggle_pa_plugin',
+  'uninstall_pa_plugin',
   'uninstall_plugin',
 ])
 const PLUGIN_RATE_WINDOW_MS = 10 * 60_000
@@ -293,14 +296,14 @@ export const commandsAndSharesMethods = {
           }
         }
       }
-      if (cmdType === 'uninstall_plugin') {
-        const dir = String(commandPayload.pluginDir || commandPayload.dir || commandPayload.pluginName || '').trim().toLowerCase()
+      if (cmdType === 'uninstall_plugin' || cmdType === 'check_plugin_update' || cmdType === 'toggle_pa_plugin' || cmdType === 'uninstall_pa_plugin') {
+        const dir = String(commandPayload.pluginId || commandPayload.id || commandPayload.pluginDir || commandPayload.dir || commandPayload.pluginName || '').trim().toLowerCase()
         if (!HUB_SAFE_PLUGIN_DIR_RE.test(dir)) {
           return {
             ok: false,
             statusCode: 400,
             code: 'INVALID_PLUGIN_DIR',
-            error: '无效的用户插件目录名称',
+            error: '无效的插件标识名称',
           }
         }
       }

@@ -1,0 +1,1253 @@
+// Lazy-loaded PocketAgents Plugin Studio & Zero-Trust GitHub Plugin Installer.
+// Dynamically imported on demand so the main chat bundle stays well under budget.
+// 100% schema-driven and business-agnostic: all UI fields, upload targets, and actions
+// come declaratively from each installed plugin's `pocketagents-plugin.json`.
+
+import { esc, escJsStr, safeExternalHref } from '../utils/format.ts';
+import { applyLangToDom } from '../utils/i18n.js';
+import { isHostLiveOnline } from '../utils/session-labels.js';
+
+const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+function formatPluginBytes(bytes = 0) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function matchesPluginToolSubscription(subscriptions, server = '', tool = '') {
+  const subs = Array.isArray(subscriptions) ? subscriptions : [];
+  if (subs.length === 0) return false;
+  const s = String(server || '').trim().toLowerCase();
+  const t = String(tool || '').trim().toLowerCase();
+  for (const rawRule of subs) {
+    const rule = String(rawRule || '').trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === '*' || rule === s || rule === t || rule === `${s}:${t}` || rule === `${s}/${t}`) return true;
+    if (rule.endsWith('*')) {
+      const prefix = rule.slice(0, -1);
+      if (prefix && (s.startsWith(prefix) || t.startsWith(prefix) || `${s}:${t}`.startsWith(prefix))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function renderStudioTemplate(template = '', vars = {}) {
+  return String(template || '').replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_, key) => {
+    const val = vars[key];
+    if (val === undefined || val === null) return '';
+    if (typeof val === 'boolean') return val ? 'true' : 'false';
+    return String(val);
+  });
+}
+
+function pickNumericMetric(obj, exactKeys, prefixRe) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const k of exactKeys) {
+    if (typeof obj[k] === 'number' && Number.isFinite(obj[k])) {
+      return { key: k, value: obj[k], inferredUnit: '' };
+    }
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'number' && Number.isFinite(v) && prefixRe.test(k)) {
+      const m = k.match(prefixRe);
+      const suffix = m?.[1] || '';
+      const inferredUnit = suffix && !/^(cost|amount|balance|price|fee)$/i.test(suffix)
+        ? suffix.charAt(0).toUpperCase() + suffix.slice(1)
+        : '';
+      return { key: k, value: v, inferredUnit };
+    }
+  }
+  return null;
+}
+
+export function extractStudioTelemetry(plugin, session) {
+  const events = Array.isArray(session?.pluginToolEvents) ? session.pluginToolEvents : [];
+  const subs = Array.isArray(plugin?.toolSubscriptions) ? plugin.toolSubscriptions : [];
+  const matched = subs.length > 0
+    ? events.filter(ev => ev && matchesPluginToolSubscription(subs, ev.server, ev.tool))
+    : [];
+
+  let balance = null;
+  let quote = null;
+  let latestArgs = null;
+  const assetMap = new Map();
+  const mediaList = [];
+  let latestProjectUrl = '';
+  let latestStatus = '';
+
+  for (const ev of matched) {
+    const r = ev.result && typeof ev.result === 'object' ? ev.result : {};
+    const a = ev.args && typeof ev.args === 'object' ? ev.args : {};
+
+    // Generic wallet / balance detection across any vendor metric key
+    const walletAvail = typeof r.wallet?.available === 'number'
+      ? { key: 'available', value: r.wallet.available, inferredUnit: '' }
+      : pickNumericMetric(r, ['available', 'balance', 'credits', 'points'], /^spendable_([a-z0-9]+)$/i);
+    if (walletAvail) {
+      balance = {
+        available: walletAvail.value,
+        onHold: typeof r.wallet?.on_hold === 'number' ? r.wallet.on_hold : null,
+        unit: r.unit || walletAvail.inferredUnit || balance?.unit || 'credits',
+        planName: r.planName || '',
+        topUpUrl: r.top_up_url || '',
+        at: ev.at || 0,
+      };
+    }
+
+    // Generic cost quote detection across any vendor metric key
+    const estMetric = pickNumericMetric(r, ['estimated_cost', 'cost'], /^estimated_([a-z0-9]+)$/i);
+    if (estMetric) {
+      quote = {
+        estimatedCost: estMetric.value,
+        unit: r.unit || estMetric.inferredUnit || balance?.unit || 'credits',
+        balanceCovers: typeof r.balance_covers === 'boolean' ? r.balance_covers : (balance ? balance.available >= estMetric.value : null),
+        spendable: walletAvail ? walletAvail.value : (balance?.available ?? null),
+        params: { ...(a || {}), ...(r.applied_params || {}) },
+        tool: r.tool || a.tool || ev.tool || '',
+        at: ev.at || 0,
+      };
+    }
+
+    if (a && (a.model || a.prompt || a.resolution || a.aspect_ratio || a.duration !== undefined)) {
+      latestArgs = { ...(latestArgs || {}), ...a };
+    }
+
+    if (r.image_id) {
+      assetMap.set(r.image_id, {
+        id: r.image_id,
+        name: a.title || r.image_id,
+        type: 'image',
+        thumb: '',
+      });
+    }
+
+    if (r.project_url) latestProjectUrl = r.project_url;
+    if (r.status) latestStatus = r.status;
+
+    if (Array.isArray(r.items)) {
+      for (const it of r.items) {
+        if (!it || typeof it !== 'object') continue;
+        const url = it.media_url || it.image_url || '';
+        const thumb = it.thumbnail_url || it.image_url || '';
+        if (url && (it.node_id || it.status === 'succeeded' || it.status === 'completed' || /get_production|create_/i.test(ev.tool || ''))) {
+          mediaList.push({
+            nodeId: it.node_id || it.asset_id || '',
+            name: it.name || it.title || it.node_id || '生成产物',
+            type: it.type || it.media_type || (/\.(mp4|mov|webm)(\?|$)/i.test(url) ? 'video' : 'image'),
+            status: it.status || r.status || 'done',
+            mediaUrl: url,
+            thumbUrl: thumb,
+            projectId: r.project_id || a.project_id || '',
+            at: ev.at || 0,
+          });
+        } else {
+          const aid = it.asset_id || it.node_id || '';
+          if (aid) {
+            assetMap.set(aid, {
+              id: aid,
+              name: it.name || it.title || aid,
+              type: it.type || it.media_type || 'asset',
+              thumb,
+              path: it.path || '',
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Deduplicate mediaList by mediaUrl keeping most recent
+  const mediaByUrl = new Map();
+  for (const m of mediaList) {
+    mediaByUrl.set(m.mediaUrl, m);
+  }
+
+  return {
+    matchedCount: matched.length,
+    balance,
+    quote,
+    latestArgs: quote?.params && Object.keys(quote.params).length > 0 ? quote.params : latestArgs,
+    assets: [...assetMap.values()].slice(-16).reverse(),
+    media: [...mediaByUrl.values()].slice(-8).reverse(),
+    latestProjectUrl,
+    latestStatus,
+  };
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('读取本地文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusByKey = {}) {
+  if (!Array.isArray(paPlugins) || paPlugins.length === 0) {
+    return `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:6px;"><div class="settings-item-title">尚未安装 GitHub 插件包</div><div class="settings-item-desc">点右上角「从 GitHub 安装」，填写插件仓库地址并通过零信任静态审查后，自动解锁手机交互面板并同步电脑端辅助小组件。</div></div></div>`;
+  }
+  return paPlugins.map(p => {
+    const sh = escJsStr(p.hostId);
+    const si = escJsStr(p.id);
+    const sn = escJsStr(p.name || p.id);
+    const u = updateStatusByKey[`${p.hostId}:${p.id}`] || null;
+    const tags = [
+      p.studioPanel ? '🎛️ 交互面板' : '',
+      Array.isArray(p.hostComponents) && p.hostComponents.length ? `🧰 本机组件 (${p.hostComponents.length})` : '',
+      p.companionAntigravityPlugin?.dir ? `🧩 伴生技能 (${p.companionAntigravityPlugin.dir})` : '',
+    ].filter(Boolean);
+    const updHtml = u?.hasUpdate
+      ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:8px;background:rgba(59,130,246,0.12);font-size:12px;"><span>🆕 发现新提交 <code>${esc(u.remoteShortSha)}</code>（当前 <code>${esc(p.shortSha || u.installedShortSha || '')}</code>）</span><button type="button" class="pill-action-btn primary" ${!p.hostOnline ? 'disabled' : ''} onclick="openGitHubPluginInstallSheet('${sh}','${escJsStr(u.repoUrl || p.repoUrl || '')}','${escJsStr(u.branch || p.branch || '')}',true)">⬆️ 预检并升级</button></div>`
+      : u?.checkedAt && !u.checking && !u.error
+        ? `<div class="settings-item-desc" style="color:var(--green,#16a34a);">✅ 已是最新版本（<code>${esc(p.shortSha || u.installedShortSha || '')}</code>）</div>`
+        : u?.error
+          ? `<div class="settings-item-desc" style="color:var(--red,#dc2626);">⚠️ ${esc(u.error)}</div>`
+          : '';
+    const dis = !p.hostOnline ? 'disabled style="opacity:0.55;"' : '';
+    return `<div class="ios-card" style="margin-bottom:10px;" data-pa-installed-plugin="${esc(p.id)}"><div class="settings-item" style="flex-direction:column;align-items:stretch;gap:7px;"><div class="settings-item-title">${esc(p.icon || '🧩')} ${esc(p.name || p.id)} ${p.version ? `<span style="font-size:11px;opacity:0.65;">v${esc(p.version)}</span>` : ''} <span class="settings-mini-tag ${p.enabled ? 'tone-green' : 'tone-muted'}">${p.enabled ? '已启用' : '已停用'}</span></div><div class="settings-item-desc">💻 ${esc(p.hostName)} · 📦 ${esc(p.repoSlug || p.id)}${p.shortSha ? ` · <code>${esc(p.shortSha)}</code>` : ''}</div>${p.description ? `<div class="settings-item-desc">${esc(p.description)}</div>` : ''}${tags.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;">${tags.map(t => `<span class="settings-mini-tag tone-blue">${esc(t)}</span>`).join('')}</div>` : ''}${updHtml}<div style="display:flex;gap:6px;flex-wrap:wrap;"><button type="button" class="pill-action-btn" ${!p.hostOnline || u?.checking ? 'disabled style="opacity:0.55;"' : ''} onclick="checkPocketAgentsPluginUpdate('${sh}','${si}')">${u?.checking ? '⏳ 检查中…' : '↻ 检查更新'}</button><button type="button" class="pill-action-btn" ${dis} onclick="togglePocketAgentsPluginRemote('${sh}','${si}',${!p.enabled})">${p.enabled ? '停用' : '启用'}</button><button type="button" class="pill-action-btn" style="color:#f87171;" ${dis} onclick="uninstallPocketAgentsPluginRemote('${sh}','${si}','${sn}')">卸载</button></div></div></div>`;
+  }).join('');
+}
+
+export function computePaTelemetrySig(plugin, session) {
+  const t = extractStudioTelemetry(plugin, session);
+  if (!t || t.matchedCount === 0) return '';
+  return `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media[0]?.mediaUrl || ''}`;
+}
+
+export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') {
+  const t = extractStudioTelemetry(plugin, session);
+  if (!t || t.matchedCount === 0) return '';
+  const sig = `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media[0]?.mediaUrl || ''}`;
+  if (dismissedSig && dismissedSig === sig) return '';
+  const sh = escJsStr(session.hostId || '');
+  const sp = escJsStr(plugin.id);
+  const ss = escJsStr(session.id || '');
+  const { balance: bal, quote: q } = t;
+  const mediaUrl = t.media[0]?.mediaUrl || '';
+  const unit = q?.unit || bal?.unit || 'credits';
+  const tone = q?.balanceCovers === false ? 'danger' : q?.balanceCovers === true || mediaUrl ? 'success' : 'info';
+  const badgeTxt = q?.balanceCovers === false ? '⚠️ 余额不足' : q?.balanceCovers === true ? '✅ 余额充足' : mediaUrl ? '🎬 已出片' : '📡 实时状态';
+  const metrics = [
+    bal ? `💰 余额 <strong>${esc(bal.available.toLocaleString())}</strong> ${esc(unit)}` : '',
+    q ? `🧾 预估 <strong>${esc(q.estimatedCost.toLocaleString())}</strong> ${esc(unit)}${bal ? `（扣后约剩 ${esc(Math.max(0, bal.available - q.estimatedCost).toLocaleString())}）` : ''}` : '',
+  ].filter(Boolean);
+  const pills = q?.params
+    ? ['model', 'resolution', 'aspect_ratio', 'duration']
+        .filter(k => q.params[k] !== undefined && q.params[k] !== '')
+        .map(k => (k === 'duration' ? `${q.params[k]}s` : String(q.params[k])))
+    : [];
+  if (typeof q?.params?.generate_audio === 'boolean') pills.push(q.params.generate_audio ? '🔊 含音效' : '🔇 静音');
+  const qas = (plugin.studioPanel?.quickActions || []).slice(0, 2);
+  const safeHref = safeExternalHref(mediaUrl);
+  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${badgeTxt}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length ? `<div class="copilot-brief-line">${metrics.join(' · ')}</div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">🎛️ 参数与选图面板</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
+}
+
+export function createPocketAgentsPluginStudio(deps = {}) {
+  const {
+    getHubState = () => ({ hosts: [] }),
+    getActiveSessionId = () => '',
+    getLangPref = () => 'zh',
+    findSessionGlobal = () => null,
+    dispatchHostCommand = async () => ({ ok: false }),
+    waitForHostCommandResult = async () => ({ ok: false }),
+    sendPromptToSession = async () => {},
+    fetchState = async () => ({ ok: true }),
+    openSheet = () => {},
+    closeSheet = () => {},
+    renderAll = () => {},
+    showToast = () => {},
+    onUpdateStatusChange = () => {},
+    documentRef = typeof document !== 'undefined' ? document : null,
+  } = deps;
+
+  let activeGithubInstallState = null;
+  let activeStudioState = null;
+  const busyPluginKeys = new Set();
+
+  function pickDefaultHost(preferredHostId = '') {
+    const hosts = getHubState().hosts || [];
+    const cleanId = String(preferredHostId || '').trim();
+    if (cleanId) {
+      const exact = hosts.find(h => h.hostId === cleanId);
+      if (exact) return exact;
+    }
+    return hosts.find(h => isHostLiveOnline(h)) || hosts[0] || null;
+  }
+
+  // ==================== A. Zero-Trust GitHub Plugin Installer & Updater ====================
+
+  function renderGitHubPluginInstallSheetBody() {
+    const bodyEl = documentRef?.getElementById('githubPluginInstallBody');
+    const titleEl = documentRef?.getElementById('githubPluginInstallTitle');
+    if (!bodyEl || !activeGithubInstallState) return;
+    const st = activeGithubInstallState;
+    const hosts = getHubState().hosts || [];
+    const host = hosts.find(h => h.hostId === st.hostId) || pickDefaultHost(st.hostId);
+    if (host && host.hostId !== st.hostId) {
+      st.hostId = host.hostId;
+      st.hostName = host.hostName || host.hostId;
+    }
+    const hostName = host?.hostName || st.hostName || st.hostId || '电脑端';
+    const hostOnline = Boolean(host && isHostLiveOnline(host));
+
+    if (titleEl) {
+      titleEl.textContent = st.isUpdateFlow ? `⬆️ 升级插件到 ${hostName}` : `🛡️ 安装插件到 ${hostName}`;
+    }
+
+    if (st.step === 'done' && st.installResult) {
+      const r = st.installResult;
+      const companionHtml = r.companionInstalled && r.companionDir
+        ? `<div class="plugin-detail-notice" style="margin-top:8px;">🧩 已自动同步安装伴生电脑技能/MCP 组件（<code>${esc(r.companionDir)}</code>）${r.hostComponentsCount > 0 ? ` 及 ${r.hostComponentsCount} 个本机辅助小组件` : ''}。</div>`
+        : r.hostComponentsCount > 0
+          ? `<div class="plugin-detail-notice" style="margin-top:8px;">🧰 已同步安装 ${r.hostComponentsCount} 个电脑端辅助小组件，电脑端无需额外手动配置。</div>`
+          : '';
+      const oauthHintHtml = r.hasRemoteMcp
+        ? `<div class="plugin-detail-notice" style="margin-top:8px;">🔐 <strong>首次授权提示</strong>：如果该插件包含 OAuth 远程 MCP，且电脑尚未登录过一次，请回到电脑完成一次浏览器登录授权；已登录过的电脑无需重复操作。</div>`
+        : '';
+      const disabledHintHtml = r.startDisabled
+        ? `<div class="plugin-detail-notice" style="margin-top:8px;">⏸ 插件当前处于<strong>停用状态</strong>，随时可点击下方按钮启用。</div>`
+        : '';
+      bodyEl.innerHTML = `
+        <div class="plugin-detail-card">
+          <div style="font-size:15px;font-weight:750;color:var(--green,#16a34a);">✅ PocketAgents 插件已安全${st.isUpdateFlow ? '升级' : '安装'}</div>
+          <div style="font-size:13px;color:var(--text);margin-top:6px;line-height:1.55;">
+            已完成 <strong>${esc(r.displayName || r.pluginId)}</strong>（<code>${esc(r.pluginId)}</code> · 锁定提交 <code>${esc(r.shortSha || '')}</code>）到 <strong>${esc(hostName)}</strong>。
+          </div>
+          ${companionHtml}
+          ${disabledHintHtml}
+          ${oauthHintHtml}
+          <div class="plugin-detail-actions" style="margin-top:12px;">
+            ${r.startDisabled && hostOnline ? `
+              <button type="button" class="pill-action-btn primary" onclick="togglePocketAgentsPluginRemote('${escJsStr(st.hostId)}', '${escJsStr(r.pluginId)}', true); closeSheet('githubPluginInstallSheet');">▶️ 立即启用插件</button>
+            ` : ''}
+            <button type="button" class="pill-action-btn" onclick="closeSheet('githubPluginInstallSheet')">完成</button>
+          </div>
+        </div>
+      `;
+      applyLangToDom(bodyEl, getLangPref());
+      return;
+    }
+
+    if (st.step === 'review' && st.preview) {
+      const p = st.preview;
+      const isL2 = p.riskLevel === 'L2';
+      const hostComponents = p.components?.hostComponents || [];
+      const stdioList = p.components?.stdioMcpServers || [];
+      const remoteList = p.components?.remoteMcpServers || [];
+      const hookList = p.components?.hookCommands || [];
+      const skills = p.components?.skills || [];
+      const companion = p.components?.companionAntigravityPlugin || null;
+      const codeMatched = !isL2 || String(st.confirmCodeInput || '').trim().toUpperCase() === String(p.confirmCode || '').trim().toUpperCase();
+      const overwriteReady = !p.alreadyInstalled || Boolean(st.overwrite);
+      const canInstall = hostOnline && !st.installing && codeMatched && overwriteReady;
+
+      const riskBoxStyle = isL2
+        ? 'background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.45);color:var(--text);padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;'
+        : 'background:rgba(34,197,94,0.10);border:1px solid rgba(34,197,94,0.35);color:var(--text);padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;';
+
+      const hostCompHtml = hostComponents.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--amber,#d97706);">🧰 同步安装的电脑端辅助小组件 (${hostComponents.length})</div>
+             ${hostComponents.map(hc => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(hc.name)}</strong> (<code>${esc(hc.entry)}</code>)${hc.purpose ? `<div style="color:var(--muted);margin-top:2px;">${esc(hc.purpose)}</div>` : ''}</div>`).join('')}
+           </div>`
+        : '';
+      const stdioHtml = stdioList.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--red,#dc2626);">⚠️ 本机命令行 MCP（将在电脑本机运行以下进程）</div>
+             ${stdioList.map(s => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(s.name)}</strong>: <code>${esc(s.commandPreview)}</code></div>`).join('')}
+           </div>`
+        : '';
+      const hooksHtml = hookList.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--red,#dc2626);">🪝 生命周期钩子（hooks.json）</div>
+             ${hookList.map(h => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(h.event)}</strong>: <code>${esc(h.command)}</code></div>`).join('')}
+           </div>`
+        : '';
+      const remoteHtml = remoteList.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--text);">🌐 远程 MCP 地址 (${remoteList.length})</div>
+             ${remoteList.map(r => `<div style="margin-top:4px;padding:6px 8px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.10));font-size:11.5px;word-break:break-all;"><strong>${esc(r.name)}</strong>: <code>${esc(r.url)}</code></div>`).join('')}
+           </div>`
+        : '';
+      const skillsHtml = skills.length > 0
+        ? `<div style="margin-top:10px;">
+             <div style="font-size:12px;font-weight:700;color:var(--text);">⚡ 包含技能 (${skills.length})</div>
+             <div class="plugin-detail-pills" style="margin-top:4px;">${skills.map(sk => `<span class="plugin-detail-pill">${esc(sk)}</span>`).join('')}</div>
+           </div>`
+        : '';
+      const featuresPills = [
+        p.components?.hasStudioPanel ? '🎛️ 手机可视化交互面板' : '',
+        companion?.dir ? `🧩 伴生组件 (${companion.dir})` : '',
+        (p.components?.toolSubscriptions || []).length > 0 ? `📡 订阅 ${p.components.toolSubscriptions.length} 项工具结果` : '',
+      ].filter(Boolean);
+      const l2ChallengeHtml = isL2
+        ? `<div style="margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.06);">
+             <div style="font-size:12.5px;font-weight:700;color:var(--red,#dc2626);">🔐 高风险二次确认（L2 护栏）</div>
+             <div style="font-size:12px;color:var(--text-secondary);margin-top:4px;">请核对上方本机组件与提交哈希 <code>${esc(p.repo?.shortSha || '')}</code>，确认信任后输入确认码 <strong style="letter-spacing:2px;font-size:14px;color:var(--text);">${esc(p.confirmCode)}</strong>：</div>
+             <input type="text" maxlength="8" autocomplete="off" spellcheck="false" value="${esc(st.confirmCodeInput || '')}" placeholder="输入 4 位确认码 ${esc(p.confirmCode)}" oninput="onGitHubPluginInstallFieldChange('confirmCodeInput', this.value)" style="margin-top:8px;width:100%;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:14px;font-weight:700;letter-spacing:2px;text-transform:uppercase;" />
+           </div>`
+        : '';
+
+      bodyEl.innerHTML = `
+        <div class="plugin-detail-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div style="font-size:15px;font-weight:750;color:var(--text);">${esc(p.manifest?.icon || '🧩')} ${esc(p.manifest?.name || p.pluginId)} ${p.manifest?.version ? `<span style="font-size:11.5px;color:var(--muted);">v${esc(p.manifest.version)}</span>` : ''}</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">📦 ${esc(p.repo?.slug || '')} · 锁定提交 <code>${esc(p.repo?.shortSha || '')}</code> · ${p.treeStats?.fileCount || 0} 文件 (${formatPluginBytes(p.treeStats?.totalBytes || 0)})</div>
+            </div>
+            <span class="settings-mini-tag ${isL2 ? 'tone-red' : 'tone-green'}">${isL2 ? 'L2 含本机组件' : 'L1 低风险'}</span>
+          </div>
+
+          ${featuresPills.length > 0 ? `<div class="plugin-detail-pills" style="margin-top:8px;">${featuresPills.map(f => `<span class="plugin-detail-pill">${esc(f)}</span>`).join('')}</div>` : ''}
+
+          <div style="${riskBoxStyle}margin-top:10px;">
+            <div style="font-weight:700;">${isL2 ? '⚠️ 检测到本机可执行组件（安装过程绝不自动运行 npm/setup 脚本）' : '🛡️ 静态预检通过：无本机可执行命令、无钩子、无符号链接'}</div>
+            ${(p.riskReasons || []).length > 0 ? `<ul style="margin:6px 0 0 16px;padding:0;">${p.riskReasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
+            ${p.validation?.checked ? `<div style="margin-top:6px;font-size:11.5px;color:var(--muted);">✅ 伴生插件已通过官方 <code>agy plugin validate</code> 校验</div>` : ''}
+          </div>
+
+          ${hostCompHtml}
+          ${stdioHtml}
+          ${hooksHtml}
+          ${remoteHtml}
+          ${skillsHtml}
+
+          ${p.alreadyInstalled ? `
+            <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--amber,#d97706);cursor:pointer;">
+              <input type="checkbox" ${st.overwrite ? 'checked' : ''} onchange="onGitHubPluginInstallFieldChange('overwrite', this.checked)" />
+              <span>覆盖升级电脑上已安装的插件（<code>${esc(p.pluginId)}</code>${p.existingInstalledSha ? ` · 当前 ${esc(p.existingInstalledSha.slice(0, 7))}` : ''}）</span>
+            </label>
+          ` : ''}
+
+          <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
+            <input type="checkbox" ${st.startDisabled ? 'checked' : ''} onchange="onGitHubPluginInstallFieldChange('startDisabled', this.checked)" />
+            <span>安装后先保持停用（可审查后再一键启用）</span>
+          </label>
+
+          ${l2ChallengeHtml}
+
+          ${st.error ? `<div style="margin-top:10px;color:var(--red,#dc2626);font-size:12.5px;">❌ ${esc(st.error)}</div>` : ''}
+
+          <div class="plugin-detail-actions" style="margin-top:14px;">
+            <button type="button" class="pill-action-btn" ${st.installing ? 'disabled' : ''} onclick="resetGitHubPluginPreview()">← 返回修改</button>
+            <button type="button" class="pill-action-btn primary" ${canInstall ? '' : 'disabled style="opacity:0.5;"'} onclick="confirmGitHubPluginInstall()">
+              ${st.installing ? '⏳ 校验哈希并同步安装中…' : (st.isUpdateFlow ? '✅ 确认安全升级' : '✅ 确认安全安装')}
+            </button>
+          </div>
+        </div>
+      `;
+      applyLangToDom(bodyEl, getLangPref());
+      return;
+    }
+
+    // Step 1: Host picker + GitHub URL
+    const canPreview = hostOnline && !st.loadingPreview && Boolean(String(st.repoUrl || '').trim());
+    const hostPickerHtml = hosts.length > 1
+      ? `<div style="font-size:12px;font-weight:650;color:var(--text);margin-bottom:5px;">目标电脑</div>
+         <select onchange="onGitHubPluginInstallFieldChange('hostId', this.value)" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;margin-bottom:10px;">
+           ${hosts.map(h => `<option value="${esc(h.hostId)}" ${h.hostId === st.hostId ? 'selected' : ''}>${esc(h.hostName || h.hostId)} ${isHostLiveOnline(h) ? '🟢 在线' : '⚪ 离线'}</option>`).join('')}
+         </select>`
+      : '';
+
+    bodyEl.innerHTML = `
+      <div class="plugin-detail-card">
+        <div class="plugin-detail-notice" style="margin-bottom:10px;">
+          🛡️ <strong>两步零信任安装</strong>：填写标准 <code>https://github.com/owner/repo</code> 地址。电脑端先在隔离临时目录静默审查（禁 Git Hook、禁符号链接、不执行任何脚本），展示手机交互面板与全部电脑端小组件，确认后再锁定提交哈希同步安装。
+        </div>
+        ${hostPickerHtml}
+        ${!hostOnline ? `<div style="margin-bottom:10px;color:var(--red,#dc2626);font-size:12.5px;">⚪ 电脑 <strong>${esc(hostName)}</strong> 当前离线，仅在线电脑支持远程安全安装插件。</div>` : ''}
+        <div style="font-size:12px;font-weight:650;color:var(--text);margin-bottom:5px;">GitHub 插件仓库地址</div>
+        <input type="url" autocomplete="off" spellcheck="false" value="${esc(st.repoUrl || '')}" placeholder="https://github.com/owner/repo" oninput="onGitHubPluginInstallFieldChange('repoUrl', this.value)" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13.5px;" />
+
+        <div style="font-size:12px;font-weight:650;color:var(--muted);margin-top:10px;margin-bottom:5px;">分支（可选，留空为默认分支）</div>
+        <input type="text" autocomplete="off" spellcheck="false" value="${esc(st.branch || '')}" placeholder="main" oninput="onGitHubPluginInstallFieldChange('branch', this.value)" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;" />
+
+        ${st.error ? `<div style="margin-top:10px;color:var(--red,#dc2626);font-size:12.5px;">❌ ${esc(st.error)}</div>` : ''}
+
+        <div class="plugin-detail-actions" style="margin-top:14px;">
+          <button type="button" class="pill-action-btn primary" ${canPreview ? '' : 'disabled style="opacity:0.55;"'} onclick="submitGitHubPluginPreview()">
+            ${st.loadingPreview ? '⏳ 电脑端正在安全预检…' : '🔍 第一步：安全预检（不安装）'}
+          </button>
+        </div>
+      </div>
+    `;
+    applyLangToDom(bodyEl, getLangPref());
+  }
+
+  function openGitHubPluginInstallSheet(hostId = '', presetRepoUrl = '', presetBranch = '', autoPreview = false) {
+    const host = pickDefaultHost(hostId);
+    const cleanUrl = String(presetRepoUrl || '').trim();
+    const cleanBranch = String(presetBranch || '').trim();
+    activeGithubInstallState = {
+      hostId: host?.hostId || String(hostId || '').trim(),
+      hostName: host?.hostName || String(hostId || '').trim(),
+      isUpdateFlow: Boolean(cleanUrl && autoPreview),
+      step: 'input',
+      repoUrl: cleanUrl,
+      branch: cleanBranch,
+      loadingPreview: false,
+      installing: false,
+      preview: null,
+      confirmCodeInput: '',
+      overwrite: Boolean(autoPreview),
+      startDisabled: false,
+      installResult: null,
+      error: '',
+    };
+    renderGitHubPluginInstallSheetBody();
+    openSheet('githubPluginInstallSheet');
+    if (autoPreview && cleanUrl && host && isHostLiveOnline(host)) {
+      void submitGitHubPluginPreview();
+    }
+  }
+
+  function onGitHubPluginInstallFieldChange(field, value) {
+    if (!activeGithubInstallState) return;
+    if (field === 'hostId') {
+      const host = pickDefaultHost(value);
+      activeGithubInstallState.hostId = host?.hostId || String(value || '');
+      activeGithubInstallState.hostName = host?.hostName || activeGithubInstallState.hostId;
+      activeGithubInstallState.error = '';
+      renderGitHubPluginInstallSheetBody();
+      return;
+    }
+    if (field === 'repoUrl' || field === 'branch' || field === 'confirmCodeInput') {
+      activeGithubInstallState[field] = String(value ?? '');
+      activeGithubInstallState.error = '';
+      const sheet = documentRef?.getElementById('githubPluginInstallBody');
+      const host = (getHubState().hosts || []).find(h => h.hostId === activeGithubInstallState.hostId) || null;
+      const hostOnline = Boolean(host && isHostLiveOnline(host));
+      if (field === 'repoUrl' && sheet) {
+        const btn = sheet.querySelector('button.pill-action-btn.primary');
+        if (btn) {
+          const ok = hostOnline && Boolean(activeGithubInstallState.repoUrl.trim()) && !activeGithubInstallState.loadingPreview;
+          btn.disabled = !ok;
+          btn.style.opacity = ok ? '' : '0.55';
+        }
+        return;
+      }
+      if (field === 'confirmCodeInput' && sheet && activeGithubInstallState.preview) {
+        const p = activeGithubInstallState.preview;
+        const btn = sheet.querySelector('button.pill-action-btn.primary');
+        if (btn) {
+          const codeOk = String(value || '').trim().toUpperCase() === String(p.confirmCode || '').trim().toUpperCase();
+          const overwriteOk = !p.alreadyInstalled || Boolean(activeGithubInstallState.overwrite);
+          const ok = hostOnline && codeOk && overwriteOk && !activeGithubInstallState.installing;
+          btn.disabled = !ok;
+          btn.style.opacity = ok ? '' : '0.5';
+        }
+        return;
+      }
+      return;
+    }
+    if (field === 'overwrite' || field === 'startDisabled') {
+      activeGithubInstallState[field] = Boolean(value);
+      activeGithubInstallState.error = '';
+      renderGitHubPluginInstallSheetBody();
+    }
+  }
+
+  function resetGitHubPluginPreview() {
+    if (!activeGithubInstallState) return;
+    activeGithubInstallState.step = 'input';
+    activeGithubInstallState.preview = null;
+    activeGithubInstallState.confirmCodeInput = '';
+    activeGithubInstallState.error = '';
+    renderGitHubPluginInstallSheetBody();
+  }
+
+  async function submitGitHubPluginPreview() {
+    const st = activeGithubInstallState;
+    if (!st || st.loadingPreview) return;
+    const repoUrl = String(st.repoUrl || '').trim();
+    if (!repoUrl) {
+      st.error = '请填写 GitHub 仓库地址';
+      renderGitHubPluginInstallSheetBody();
+      return;
+    }
+    st.loadingPreview = true;
+    st.error = '';
+    renderGitHubPluginInstallSheetBody();
+    try {
+      const queued = await dispatchHostCommand(st.hostId, {
+        type: 'preview_github_plugin',
+        repoUrl,
+        branch: String(st.branch || '').trim(),
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        st.error = queued?.error || '下发安全预检指令失败';
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 35000);
+      if (!res?.ok) {
+        st.error = res?.error || '安全预检未通过';
+        return;
+      }
+      st.preview = res;
+      st.step = 'review';
+      st.confirmCodeInput = '';
+      st.overwrite = Boolean(st.isUpdateFlow && res.alreadyInstalled);
+      st.startDisabled = !st.isUpdateFlow && res.riskLevel === 'L2';
+      st.error = '';
+    } catch (err) {
+      st.error = (err && err.message) || String(err);
+    } finally {
+      st.loadingPreview = false;
+      renderGitHubPluginInstallSheetBody();
+    }
+  }
+
+  async function confirmGitHubPluginInstall() {
+    const st = activeGithubInstallState;
+    if (!st || !st.preview || st.installing) return;
+    const p = st.preview;
+    st.installing = true;
+    st.error = '';
+    renderGitHubPluginInstallSheetBody();
+    try {
+      const queued = await dispatchHostCommand(st.hostId, {
+        type: 'install_github_plugin',
+        previewToken: p.previewToken,
+        expectedCommitSha: p.repo?.commitSha || '',
+        confirmCode: String(st.confirmCodeInput || '').trim().toUpperCase(),
+        overwrite: Boolean(st.overwrite),
+        startDisabled: Boolean(st.startDisabled),
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        st.error = queued?.error || '下发安装指令失败';
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 35000);
+      if (!res?.ok) {
+        st.error = res?.error || '插件安装失败';
+        return;
+      }
+      st.installResult = res;
+      st.step = 'done';
+      onUpdateStatusChange(st.hostId, res.pluginId, null);
+      showToast(res.message || '✅ 插件已安全安装');
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 1000);
+    } catch (err) {
+      st.error = (err && err.message) || String(err);
+    } finally {
+      st.installing = false;
+      renderGitHubPluginInstallSheetBody();
+    }
+  }
+
+  async function checkPocketAgentsPluginUpdate(hostId, pluginId) {
+    const cleanHost = String(hostId || '').trim();
+    const cleanId = String(pluginId || '').trim();
+    if (!cleanHost || !cleanId) return;
+    const key = `upd:${cleanHost}:${cleanId}`;
+    if (busyPluginKeys.has(key)) return;
+    busyPluginKeys.add(key);
+    onUpdateStatusChange(cleanHost, cleanId, { checking: true });
+    try {
+      const queued = await dispatchHostCommand(cleanHost, {
+        type: 'check_plugin_update',
+        pluginId: cleanId,
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        onUpdateStatusChange(cleanHost, cleanId, { checking: false, error: queued?.error || '下发检查更新失败' });
+        showToast('❌ 检查更新失败：' + (queued?.error || '电脑未响应'));
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 25000);
+      if (!res?.ok) {
+        onUpdateStatusChange(cleanHost, cleanId, { checking: false, error: res?.error || '检查更新失败' });
+        showToast('❌ ' + (res?.error || '检查更新失败'));
+        return;
+      }
+      const hasUpdate = Boolean(res.hasUpdate ?? res.updateAvailable);
+      onUpdateStatusChange(cleanHost, cleanId, {
+        checking: false,
+        checkedAt: Date.now(),
+        hasUpdate,
+        remoteShortSha: res.remoteShortSha || '',
+        installedShortSha: res.installedShortSha || '',
+        repoUrl: res.repoUrl || '',
+        branch: res.branch || '',
+      });
+      showToast(res.message || (hasUpdate ? `🆕 发现新版本 ${res.remoteShortSha}` : '✅ 已是最新版本'));
+    } catch (err) {
+      onUpdateStatusChange(cleanHost, cleanId, { checking: false, error: err?.message || '检查更新异常' });
+      showToast('❌ 检查更新失败：' + (err?.message || err));
+    } finally {
+      busyPluginKeys.delete(key);
+      renderAll();
+    }
+  }
+
+  async function togglePocketAgentsPluginRemote(hostId, pluginId, enabled) {
+    const cleanHost = String(hostId || '').trim();
+    const cleanId = String(pluginId || '').trim();
+    if (!cleanHost || !cleanId) return;
+    const key = `tog:${cleanHost}:${cleanId}`;
+    if (busyPluginKeys.has(key)) return;
+    busyPluginKeys.add(key);
+    try {
+      const queued = await dispatchHostCommand(cleanHost, {
+        type: 'toggle_pa_plugin',
+        pluginId: cleanId,
+        enabled: Boolean(enabled),
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        showToast('❌ 切换失败：' + (queued?.error || '电脑未响应'));
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 15000);
+      if (!res?.ok) {
+        showToast('❌ ' + (res?.error || '操作失败'));
+        return;
+      }
+      showToast(res.message || (enabled ? '✅ 插件已启用' : '⏸ 插件已停用'));
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
+    } catch (err) {
+      showToast('❌ 切换失败：' + (err?.message || err));
+    } finally {
+      busyPluginKeys.delete(key);
+      renderAll();
+    }
+  }
+
+  async function uninstallPocketAgentsPluginRemote(hostId, pluginId, displayName = '') {
+    const cleanHost = String(hostId || '').trim();
+    const cleanId = String(pluginId || '').trim();
+    if (!cleanHost || !cleanId) return;
+    if (typeof confirm === 'function') {
+      const ok = confirm(`确定彻底卸载插件「${displayName || cleanId}」吗？\n将同步移除电脑端插件包及其伴生技能/辅助组件，不影响你已登录的账号凭证。`);
+      if (!ok) return;
+    }
+    const key = `rm:${cleanHost}:${cleanId}`;
+    if (busyPluginKeys.has(key)) return;
+    busyPluginKeys.add(key);
+    try {
+      const queued = await dispatchHostCommand(cleanHost, {
+        type: 'uninstall_pa_plugin',
+        pluginId: cleanId,
+      });
+      if (!queued?.ok || !queued?.command?.id) {
+        showToast('❌ 卸载失败：' + (queued?.error || '电脑未响应'));
+        return;
+      }
+      const res = await waitForHostCommandResult(queued.command.id, 15000);
+      if (!res?.ok) {
+        showToast('❌ ' + (res?.error || '卸载失败'));
+        return;
+      }
+      onUpdateStatusChange(cleanHost, cleanId, null);
+      showToast(res.message || `🗑️ 已卸载插件 ${displayName || cleanId}`);
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
+    } catch (err) {
+      showToast('❌ 卸载失败：' + (err?.message || err));
+    } finally {
+      busyPluginKeys.delete(key);
+      renderAll();
+    }
+  }
+
+  // ==================== B. Declarative Interactive Plugin Studio Drawer ====================
+
+  function getActiveStudioContext() {
+    if (!activeStudioState) return null;
+    const host = (getHubState().hosts || []).find(h => h.hostId === activeStudioState.hostId) || null;
+    const plugin = (host?.bridgeState?.pocketagentsPlugins || []).find(p => p && p.id === activeStudioState.pluginId) || null;
+    const found = findSessionGlobal(activeStudioState.sessionId || getActiveSessionId());
+    const session = found?.session || null;
+    return { host, plugin, session };
+  }
+
+  function initModeValues(mode, latestArgs = null) {
+    const values = {};
+    for (const f of mode?.fields || []) {
+      const fromArgs = latestArgs && latestArgs[f.key] !== undefined ? latestArgs[f.key] : undefined;
+      if (f.type === 'toggle') {
+        values[f.key] = fromArgs !== undefined ? Boolean(fromArgs) : Boolean(f.default);
+      } else {
+        values[f.key] = fromArgs !== undefined ? String(fromArgs) : String(f.default ?? '');
+      }
+    }
+    return values;
+  }
+
+  function openPluginStudioSheet(hostId, pluginId, sessionId = '') {
+    const cleanHost = String(hostId || '').trim();
+    const cleanPid = String(pluginId || '').trim();
+    const sid = String(sessionId || getActiveSessionId() || '').trim();
+    const host = (getHubState().hosts || []).find(h => h.hostId === cleanHost) || pickDefaultHost(cleanHost);
+    const plugin = (host?.bridgeState?.pocketagentsPlugins || []).find(p => p && p.id === cleanPid) || null;
+    if (!plugin || !plugin.studioPanel) {
+      showToast('未找到该插件的交互面板配置');
+      return;
+    }
+    const found = findSessionGlobal(sid);
+    const session = found?.session || null;
+    const telemetry = extractStudioTelemetry(plugin, session);
+    const modes = Array.isArray(plugin.studioPanel.modes) ? plugin.studioPanel.modes : [];
+    const firstMode = modes[0] || null;
+    const uploadTargets = Array.isArray(plugin.studioPanel.uploadTargets) ? plugin.studioPanel.uploadTargets : [];
+
+    // Preserve previous form edits if reopening same plugin & session, otherwise pre-fill from latest telemetry
+    const sameOpen = activeStudioState && activeStudioState.pluginId === cleanPid && activeStudioState.sessionId === sid;
+    const activeModeId = sameOpen && modes.some(m => m.id === activeStudioState.modeId)
+      ? activeStudioState.modeId
+      : (firstMode?.id || '');
+    const activeMode = modes.find(m => m.id === activeModeId) || firstMode;
+
+    const preselectedAssets = new Set(sameOpen ? [...activeStudioState.selectedAssetIds] : []);
+    if (!sameOpen && Array.isArray(telemetry.latestArgs?.image_ids)) {
+      for (const id of telemetry.latestArgs.image_ids) preselectedAssets.add(String(id));
+    }
+    if (!sameOpen && Array.isArray(telemetry.latestArgs?.video_ids)) {
+      for (const id of telemetry.latestArgs.video_ids) preselectedAssets.add(String(id));
+    }
+
+    activeStudioState = {
+      hostId: host?.hostId || cleanHost,
+      pluginId: cleanPid,
+      sessionId: sid,
+      modeId: activeModeId,
+      valuesByMode: sameOpen
+        ? { ...activeStudioState.valuesByMode }
+        : { [activeModeId]: initModeValues(activeMode, telemetry.latestArgs) },
+      prompt: sameOpen ? activeStudioState.prompt : String(telemetry.latestArgs?.prompt || ''),
+      selectedAssetIds: preselectedAssets,
+      uploadTargetId: uploadTargets[0]?.id || '',
+      uploadFolder: uploadTargets[0]?.defaultFolder || '',
+      uploading: false,
+      submitting: false,
+    };
+
+    renderPluginStudioSheetBody();
+    openSheet('pluginStudioSheet');
+  }
+
+  function renderPluginStudioSheetBody() {
+    const bodyEl = documentRef?.getElementById('pluginStudioBody');
+    const titleEl = documentRef?.getElementById('pluginStudioTitle');
+    if (!bodyEl || !activeStudioState) return;
+    const ctx = getActiveStudioContext();
+    if (!ctx?.plugin || !ctx.plugin.studioPanel) {
+      bodyEl.innerHTML = `<div class="plugin-detail-card"><div class="plugin-detail-notice">插件已停用或未同步配置。</div></div>`;
+      return;
+    }
+    const { host, plugin, session } = ctx;
+    const panel = plugin.studioPanel;
+    const st = activeStudioState;
+    const hostOnline = Boolean(host && isHostLiveOnline(host));
+    const telemetry = extractStudioTelemetry(plugin, session);
+    const modes = Array.isArray(panel.modes) ? panel.modes : [];
+    const activeMode = modes.find(m => m.id === st.modeId) || modes[0] || null;
+    if (activeMode && !st.valuesByMode[activeMode.id]) {
+      st.valuesByMode[activeMode.id] = initModeValues(activeMode, telemetry.latestArgs);
+    }
+    const fieldValues = activeMode ? (st.valuesByMode[activeMode.id] || {}) : {};
+    const uploadTargets = Array.isArray(panel.uploadTargets) ? panel.uploadTargets : [];
+    const activeUploadTarget = uploadTargets.find(t => t.id === st.uploadTargetId) || uploadTargets[0] || null;
+    const quickActions = Array.isArray(panel.quickActions) ? panel.quickActions : [];
+    const galleryActions = Array.isArray(panel.galleryActions) ? panel.galleryActions : [];
+
+    if (titleEl) {
+      titleEl.textContent = `${plugin.icon || '🎛️'} ${panel.title || plugin.name}`;
+    }
+
+    // 1. Live Balance & Cost Comparison Banner
+    const bal = telemetry.balance;
+    const q = telemetry.quote;
+    const unit = q?.unit || bal?.unit || 'credits';
+    const postBalance = bal && q ? Math.max(0, bal.available - q.estimatedCost) : null;
+    const covers = q?.balanceCovers;
+    const balanceBannerHtml = `
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px;">
+        <div style="padding:9px 11px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.10));">
+          <div style="font-size:11px;color:var(--muted);">💰 当前可用余额${bal?.planName ? ` · ${esc(bal.planName)}` : ''}</div>
+          <div style="font-size:15px;font-weight:750;color:var(--text);margin-top:2px;">${bal ? `${esc(bal.available.toLocaleString())} <span style="font-size:11px;font-weight:500;color:var(--muted);">${esc(unit)}</span>` : '<span style="font-size:12px;color:var(--muted);">尚未查询</span>'}</div>
+        </div>
+        <div style="padding:9px 11px;border-radius:10px;background:${covers === false ? 'rgba(239,68,68,0.12)' : covers === true ? 'rgba(34,197,94,0.10)' : 'var(--surface-2,rgba(128,128,128,0.10))'};">
+          <div style="font-size:11px;color:var(--muted);">🧾 本次预估消耗</div>
+          <div style="font-size:15px;font-weight:750;color:${covers === false ? 'var(--red,#dc2626)' : 'var(--text)'};margin-top:2px;">${q ? `${esc(q.estimatedCost.toLocaleString())} <span style="font-size:11px;font-weight:500;color:var(--muted);">${esc(unit)}</span>` : '<span style="font-size:12px;color:var(--muted);">点下方核价</span>'}</div>
+          ${postBalance !== null ? `<div style="font-size:10.5px;color:${covers === false ? 'var(--red,#dc2626)' : 'var(--green,#16a34a)'};margin-top:1px;">${covers === false ? '⚠️ 余额不足' : `✅ 扣费后约剩 ${esc(postBalance.toLocaleString())}`}</div>` : ''}
+        </div>
+      </div>
+    `;
+
+    // 2. Mode Tabs
+    const modeTabsHtml = modes.length > 1
+      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+           ${modes.map(m => `<button type="button" class="pill-action-btn ${m.id === activeMode?.id ? 'primary' : ''}" onclick="onPluginStudioModeChange('${escJsStr(m.id)}')">${esc(m.label)}</button>`).join('')}
+         </div>`
+      : '';
+
+    // 3. Dynamic Parameter Controls
+    const fieldsHtml = activeMode && activeMode.fields.length > 0
+      ? `<div style="display:flex;flex-direction:column;gap:9px;margin-bottom:10px;">
+           ${activeMode.fields.map(f => {
+             const curVal = fieldValues[f.key];
+             if (f.type === 'toggle') {
+               const checked = Boolean(curVal);
+               return `
+                 <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));font-size:12.5px;cursor:pointer;">
+                   <span style="font-weight:600;color:var(--text);">${esc(f.label)}</span>
+                   <input type="checkbox" ${checked ? 'checked' : ''} onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.checked)" style="width:18px;height:18px;" />
+                 </label>
+               `;
+             }
+             if (f.type === 'select' && Array.isArray(f.options) && f.options.length > 0) {
+               if (f.options.length <= 5) {
+                 return `
+                   <div>
+                     <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
+                     <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                       ${f.options.map(opt => {
+                         const active = String(curVal ?? '') === String(opt.value);
+                         return `<button type="button" class="pill-action-btn ${active ? 'primary' : ''}" style="padding:5px 10px;font-size:12px;" onclick="onPluginStudioFieldChange('${escJsStr(f.key)}', '${escJsStr(opt.value)}')">${esc(opt.label)}</button>`;
+                       }).join('')}
+                     </div>
+                   </div>
+                 `;
+               }
+               return `
+                 <div>
+                   <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
+                   <select onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;">
+                     ${f.options.map(opt => `<option value="${esc(opt.value)}" ${String(curVal ?? '') === String(opt.value) ? 'selected' : ''}>${esc(opt.label)}</option>`).join('')}
+                   </select>
+                 </div>
+               `;
+             }
+             return `
+               <div>
+                 <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
+                 <input type="${f.type === 'number' ? 'number' : 'text'}" value="${esc(curVal ?? '')}" oninput="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;" />
+               </div>
+             `;
+           }).join('')}
+         </div>`
+      : '';
+
+    // 4. Reference Assets + Mobile File Upload to Library
+    const assetsHtml = telemetry.assets.length > 0
+      ? `<div style="margin-bottom:10px;">
+           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:5px;">🖼️ 本会话已同步素材（点选附加为参考，已选 ${st.selectedAssetIds.size}）</div>
+           <div style="display:flex;flex-wrap:wrap;gap:6px;">
+             ${telemetry.assets.map(a => {
+               const picked = st.selectedAssetIds.has(a.id);
+               return `<button type="button" class="pill-action-btn ${picked ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')">${picked ? '✓ ' : ''}${a.type === 'video' ? '🎞️ ' : '🖼️ '}${esc(a.name)}</button>`;
+             }).join('')}
+           </div>
+         </div>`
+      : '';
+
+    const uploadHtml = uploadTargets.length > 0
+      ? `<div style="padding:10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));margin-bottom:10px;">
+           <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px;">📤 手机直传素材（自动同步到电脑并调用对应上传组件）</div>
+           ${uploadTargets.length > 1 ? `
+             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px;">
+               ${uploadTargets.map(t => `<button type="button" class="pill-action-btn ${t.id === activeUploadTarget?.id ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;" onclick="selectPluginStudioUploadTarget('${escJsStr(t.id)}')">${esc(t.label)}</button>`).join('')}
+             </div>
+           ` : ''}
+           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+             <input type="text" value="${esc(st.uploadFolder || '')}" placeholder="目标文件夹（如 Others）" oninput="onPluginStudioUploadFolderChange(this.value)" style="flex:1;min-width:120px;padding:7px 9px;border-radius:8px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:12px;" />
+             <input type="file" id="pluginStudioFileInput" accept="${esc(activeUploadTarget?.accept || 'image/*')}" style="display:none;" onchange="onPluginStudioFileSelected(this)" />
+             <button type="button" class="pill-action-btn primary" ${!hostOnline || !session || st.uploading ? 'disabled style="opacity:0.5;"' : ''} onclick="triggerPluginStudioFilePicker()">
+               ${st.uploading ? '⏳ 上传中…' : `📎 选择文件上传`}
+             </button>
+           </div>
+         </div>`
+      : '';
+
+    // 5. Prompt Editor
+    const promptHtml = `
+      <div style="margin-bottom:10px;">
+        <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">✍️ 提示词 / 任务说明（可微调）</div>
+        <textarea rows="3" placeholder="输入画面描述、运镜或任务要求…" oninput="onPluginStudioPromptChange(this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;resize:vertical;">${esc(st.prompt || '')}</textarea>
+      </div>
+    `;
+
+    // 6. Recent Generated Media Gallery
+    const galleryHtml = telemetry.media.length > 0
+      ? `<div style="margin-bottom:10px;">
+           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:5px;">🎬 最近生成结果 (${telemetry.media.length})</div>
+           <div style="display:flex;flex-direction:column;gap:8px;">
+             ${telemetry.media.slice(0, 4).map((m, idx) => {
+               const safeUrl = safeExternalHref(m.mediaUrl);
+               return `
+                 <div style="padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));">
+                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                     <span style="font-size:12px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.type === 'video' ? '🎞️' : '🖼️'} ${esc(m.name)}</span>
+                     ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="pill-action-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;">查看原片 ↗</a>` : ''}
+                   </div>
+                   ${galleryActions.length > 0 ? `
+                     <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
+                       ${galleryActions.map((act, aIdx) => `<button type="button" class="pill-action-btn" style="padding:3px 8px;font-size:11px;" onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(act.label)}</button>`).join('')}
+                     </div>
+                   ` : ''}
+                 </div>
+               `;
+             }).join('')}
+           </div>
+         </div>`
+      : '';
+
+    // 7. Quick Actions & Main Footer
+    const quickHtml = quickActions.length > 0
+      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+           ${quickActions.map(qa => `<button type="button" class="pill-action-btn" style="padding:5px 10px;font-size:12px;" ${!hostOnline || !session ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuickAction('${escJsStr(qa.prompt)}')">${esc(qa.label)}</button>`).join('')}
+         </div>`
+      : '';
+
+    const disabledExec = !hostOnline || !session || st.submitting;
+    bodyEl.innerHTML = `
+      <div class="plugin-detail-card">
+        ${!session ? `<div class="plugin-detail-notice" style="margin-bottom:10px;">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
+        ${balanceBannerHtml}
+        ${modeTabsHtml}
+        ${fieldsHtml}
+        ${assetsHtml}
+        ${uploadHtml}
+        ${promptHtml}
+        ${galleryHtml}
+        ${quickHtml}
+        <div class="plugin-detail-actions" style="margin-top:6px;">
+          ${activeMode?.quotePromptTemplate ? `
+            <button type="button" class="pill-action-btn" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuote()">💰 先算费用与查余额</button>
+          ` : ''}
+          ${activeMode?.executePromptTemplate ? `
+            <button type="button" class="pill-action-btn primary" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioExecute()">✅ 确认参数并执行</button>
+          ` : ''}
+        </div>
+      </div>
+    `;
+    applyLangToDom(bodyEl, getLangPref());
+  }
+
+  function buildStudioVars(activeMode) {
+    const st = activeStudioState;
+    const vals = (activeMode && st?.valuesByMode?.[activeMode.id]) || {};
+    const assetsList = [...(st?.selectedAssetIds || [])];
+    return {
+      ...vals,
+      mode: activeMode?.id || '',
+      mode_label: activeMode?.label || '',
+      prompt: String(st?.prompt || '').trim(),
+      assets: assetsList.length > 0 ? assetsList.join(', ') : '（无）',
+      folder: String(st?.uploadFolder || '').trim() || 'Others',
+    };
+  }
+
+  function onPluginStudioModeChange(modeId) {
+    if (!activeStudioState) return;
+    const ctx = getActiveStudioContext();
+    const modes = ctx?.plugin?.studioPanel?.modes || [];
+    const target = modes.find(m => m.id === modeId);
+    if (!target) return;
+    activeStudioState.modeId = target.id;
+    if (!activeStudioState.valuesByMode[target.id]) {
+      const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
+      activeStudioState.valuesByMode[target.id] = initModeValues(target, telemetry.latestArgs);
+    }
+    renderPluginStudioSheetBody();
+  }
+
+  function onPluginStudioFieldChange(key, value) {
+    if (!activeStudioState) return;
+    const mid = activeStudioState.modeId;
+    if (!activeStudioState.valuesByMode[mid]) activeStudioState.valuesByMode[mid] = {};
+    activeStudioState.valuesByMode[mid][key] = value;
+    // Re-render for toggle/select chips; avoid re-render on text input to preserve cursor
+    const ctx = getActiveStudioContext();
+    const activeMode = (ctx?.plugin?.studioPanel?.modes || []).find(m => m.id === mid);
+    const field = (activeMode?.fields || []).find(f => f.key === key);
+    if (!field || field.type === 'select' || field.type === 'toggle') {
+      renderPluginStudioSheetBody();
+    }
+  }
+
+  function onPluginStudioPromptChange(value) {
+    if (!activeStudioState) return;
+    activeStudioState.prompt = String(value ?? '');
+  }
+
+  function togglePluginStudioAsset(assetId) {
+    if (!activeStudioState || !assetId) return;
+    if (activeStudioState.selectedAssetIds.has(assetId)) {
+      activeStudioState.selectedAssetIds.delete(assetId);
+    } else {
+      activeStudioState.selectedAssetIds.add(assetId);
+    }
+    renderPluginStudioSheetBody();
+  }
+
+  function selectPluginStudioUploadTarget(targetId) {
+    if (!activeStudioState) return;
+    const ctx = getActiveStudioContext();
+    const targets = ctx?.plugin?.studioPanel?.uploadTargets || [];
+    const t = targets.find(x => x.id === targetId);
+    if (!t) return;
+    activeStudioState.uploadTargetId = t.id;
+    activeStudioState.uploadFolder = t.defaultFolder || '';
+    renderPluginStudioSheetBody();
+  }
+
+  function onPluginStudioUploadFolderChange(value) {
+    if (!activeStudioState) return;
+    activeStudioState.uploadFolder = String(value ?? '');
+  }
+
+  function triggerPluginStudioFilePicker() {
+    const input = documentRef?.getElementById('pluginStudioFileInput');
+    if (input) {
+      input.value = '';
+      input.click();
+    }
+  }
+
+  async function onPluginStudioFileSelected(inputEl) {
+    const st = activeStudioState;
+    const ctx = getActiveStudioContext();
+    const file = inputEl?.files?.[0];
+    if (!st || !ctx?.session || !file) return;
+    if (file.size > MAX_STUDIO_UPLOAD_BYTES) {
+      showToast('❌ 单个上传文件超过 20 MB 上限，请压缩后再传');
+      return;
+    }
+    const targets = ctx.plugin?.studioPanel?.uploadTargets || [];
+    const target = targets.find(t => t.id === st.uploadTargetId) || targets[0];
+    if (!target) return;
+
+    st.uploading = true;
+    renderPluginStudioSheetBody();
+    try {
+      const dataBase64 = await readFileAsBase64(file);
+      const text = renderStudioTemplate(target.promptTemplate, {
+        filename: file.name,
+        folder: String(st.uploadFolder || target.defaultFolder || 'Others').trim(),
+      });
+      const res = await dispatchHostCommand(ctx.session.hostId, {
+        type: ctx.session.status === 'running' ? 'steer' : 'prompt',
+        agentId: ctx.session.id,
+        cwd: ctx.session.cwd || '',
+        text,
+        prompt: text,
+        attachments: [
+          {
+            name: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            dataBase64,
+          },
+        ],
+      });
+      if (!res?.ok) {
+        showToast('❌ 上传指令发送失败：' + (res?.error || '电脑未响应'));
+        return;
+      }
+      showToast(`📤 已将「${file.name}」发往电脑执行上传入库`);
+      closeSheet('pluginStudioSheet');
+    } catch (err) {
+      showToast('❌ 上传失败：' + (err?.message || err));
+    } finally {
+      st.uploading = false;
+      renderPluginStudioSheetBody();
+    }
+  }
+
+  async function sendStudioPrompt(text, toastMsg = '📨 已发送指令') {
+    const ctx = getActiveStudioContext();
+    const clean = String(text || '').trim();
+    if (!ctx?.session || !clean) {
+      showToast('请先进入一个有效对话');
+      return;
+    }
+    await sendPromptToSession(ctx.session, clean);
+    showToast(toastMsg);
+    closeSheet('pluginStudioSheet');
+  }
+
+  async function runPluginStudioQuote() {
+    const ctx = getActiveStudioContext();
+    const activeMode = (ctx?.plugin?.studioPanel?.modes || []).find(m => m.id === activeStudioState?.modeId);
+    if (!activeMode?.quotePromptTemplate) return;
+    const text = renderStudioTemplate(activeMode.quotePromptTemplate, buildStudioVars(activeMode));
+    await sendStudioPrompt(text, '💰 已发送核价与查余额指令');
+  }
+
+  async function runPluginStudioExecute() {
+    const ctx = getActiveStudioContext();
+    const activeMode = (ctx?.plugin?.studioPanel?.modes || []).find(m => m.id === activeStudioState?.modeId);
+    if (!activeMode?.executePromptTemplate) return;
+    const text = renderStudioTemplate(activeMode.executePromptTemplate, buildStudioVars(activeMode));
+    await sendStudioPrompt(text, '🚀 已确认参数并下发执行');
+  }
+
+  async function runPluginStudioQuickAction(promptText) {
+    await sendStudioPrompt(promptText, '📨 已发送快捷操作');
+  }
+
+  async function runPluginStudioGalleryAction(actionIdx, itemIdx) {
+    const ctx = getActiveStudioContext();
+    if (!ctx?.plugin || !ctx?.session) return;
+    const act = (ctx.plugin.studioPanel?.galleryActions || [])[Number(actionIdx)];
+    const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
+    const item = telemetry.media[Number(itemIdx)];
+    if (!act || !item) return;
+    const text = renderStudioTemplate(act.promptTemplate, {
+      node_id: item.nodeId || '',
+      media_url: item.mediaUrl || '',
+      project_id: item.projectId || '',
+      name: item.name || '',
+    });
+    await sendStudioPrompt(text, `📨 已发送「${act.label}」指令`);
+  }
+
+  function onStateUpdated() {
+    if (documentRef?.getElementById('githubPluginInstallSheet')?.classList.contains('open')) {
+      renderGitHubPluginInstallSheetBody();
+    }
+    if (documentRef?.getElementById('pluginStudioSheet')?.classList.contains('open')) {
+      renderPluginStudioSheetBody();
+    }
+  }
+
+  return {
+    openGitHubPluginInstallSheet,
+    renderGitHubPluginInstallSheetBody,
+    onGitHubPluginInstallFieldChange,
+    resetGitHubPluginPreview,
+    submitGitHubPluginPreview,
+    confirmGitHubPluginInstall,
+    checkPocketAgentsPluginUpdate,
+    togglePocketAgentsPluginRemote,
+    uninstallPocketAgentsPluginRemote,
+    openPluginStudioSheet,
+    renderPluginStudioSheetBody,
+    onPluginStudioModeChange,
+    onPluginStudioFieldChange,
+    onPluginStudioPromptChange,
+    togglePluginStudioAsset,
+    selectPluginStudioUploadTarget,
+    onPluginStudioUploadFolderChange,
+    triggerPluginStudioFilePicker,
+    onPluginStudioFileSelected,
+    runPluginStudioQuote,
+    runPluginStudioExecute,
+    runPluginStudioQuickAction,
+    runPluginStudioGalleryAction,
+    renderPaInstalledPluginsCardsHtml,
+    renderPaChatSummaryCardHtml,
+    computePaTelemetrySig,
+    onStateUpdated,
+  };
+}

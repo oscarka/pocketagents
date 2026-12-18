@@ -799,12 +799,6 @@ export function initHubController() {
     openAntigravityPluginSheet,
     toggleRemoteAntigravityPlugin,
     uninstallRemoteAntigravityPlugin,
-    openGitHubPluginInstallSheet,
-    renderGitHubPluginInstallSheetBody,
-    onGitHubPluginInstallFieldChange,
-    resetGitHubPluginPreview,
-    submitGitHubPluginPreview,
-    confirmGitHubPluginInstall,
     waitForHostCommandResult,
     renderAntigravityRevertSheetBody,
     cancelAntigravityRevertSheet,
@@ -812,6 +806,62 @@ export function initHubController() {
     confirmAntigravityRevert,
     openConversationDeepLink,
   } = antigravityToolsCtrl;
+
+  // Lazy-loaded PocketAgents Plugin Studio & GitHub Installer (separate async chunk)
+  let pluginStudioInstance = null;
+  let pluginStudioLoadPromise = null;
+  function ensurePluginStudio() {
+    if (pluginStudioInstance) return Promise.resolve(pluginStudioInstance);
+    if (!pluginStudioLoadPromise) {
+      pluginStudioLoadPromise = import('./plugins/pocketagents-plugin-studio.js')
+        .then(mod => {
+          pluginStudioInstance = mod.createPocketAgentsPluginStudio({
+            getHubState: () => sessionStore.getHubState(),
+            getActiveSessionId: () => activeSessionId,
+            getLangPref: () => langPref,
+            findSessionGlobal,
+            dispatchHostCommand,
+            waitForHostCommandResult,
+            sendPromptToSession,
+            fetchState,
+            openSheet: id => openSheet(id),
+            closeSheet: id => closeSheet(id),
+            renderAll: () => renderAll(),
+            showToast: msg => showToast(msg),
+            onUpdateStatusChange: (hId, pId, st) => goalCopilotUi?.setPocketAgentsUpdateStatus?.(hId, pId, st),
+          });
+          return pluginStudioInstance;
+        })
+        .catch(err => {
+          pluginStudioLoadPromise = null;
+          showToast('❌ 加载插件工作台失败：' + (err?.message || err));
+          throw err;
+        });
+    }
+    return pluginStudioLoadPromise;
+  }
+  const lazyStudio = fn => (...args) => void ensurePluginStudio().then(s => s[fn](...args));
+  const openGitHubPluginInstallSheet = lazyStudio('openGitHubPluginInstallSheet');
+  const onGitHubPluginInstallFieldChange = lazyStudio('onGitHubPluginInstallFieldChange');
+  const resetGitHubPluginPreview = lazyStudio('resetGitHubPluginPreview');
+  const submitGitHubPluginPreview = lazyStudio('submitGitHubPluginPreview');
+  const confirmGitHubPluginInstall = lazyStudio('confirmGitHubPluginInstall');
+  const checkPocketAgentsPluginUpdate = lazyStudio('checkPocketAgentsPluginUpdate');
+  const togglePocketAgentsPluginRemote = lazyStudio('togglePocketAgentsPluginRemote');
+  const uninstallPocketAgentsPluginRemote = lazyStudio('uninstallPocketAgentsPluginRemote');
+  const openPluginStudioSheet = lazyStudio('openPluginStudioSheet');
+  const onPluginStudioModeChange = lazyStudio('onPluginStudioModeChange');
+  const onPluginStudioFieldChange = lazyStudio('onPluginStudioFieldChange');
+  const onPluginStudioPromptChange = lazyStudio('onPluginStudioPromptChange');
+  const togglePluginStudioAsset = lazyStudio('togglePluginStudioAsset');
+  const selectPluginStudioUploadTarget = lazyStudio('selectPluginStudioUploadTarget');
+  const onPluginStudioUploadFolderChange = lazyStudio('onPluginStudioUploadFolderChange');
+  const triggerPluginStudioFilePicker = lazyStudio('triggerPluginStudioFilePicker');
+  const onPluginStudioFileSelected = lazyStudio('onPluginStudioFileSelected');
+  const runPluginStudioQuote = lazyStudio('runPluginStudioQuote');
+  const runPluginStudioExecute = lazyStudio('runPluginStudioExecute');
+  const runPluginStudioQuickAction = lazyStudio('runPluginStudioQuickAction');
+  const runPluginStudioGalleryAction = lazyStudio('runPluginStudioGalleryAction');
 
   chatStageRenderer = createChatStageRenderer({
     getHubState: () => sessionStore.getHubState(),
@@ -1453,6 +1503,7 @@ export function initHubController() {
     if (document.getElementById('pluginDetailSheet')?.classList.contains('open')) {
       renderAntigravityPluginSheetBody();
     }
+    pluginStudioInstance?.onStateUpdated?.();
     triageCtrl?.onStateUpdated();
     applyLangToDom(document.body, langPref);
   }
@@ -1461,6 +1512,17 @@ export function initHubController() {
 
   goalCopilotUi = createGoalCopilotUi({
     getToken,
+    getHubState: () => sessionStore.getHubState(),
+    isHostLiveOnline,
+    getPluginStudioSync: () => pluginStudioInstance,
+    preloadPluginStudio: () => {
+      void ensurePluginStudio().then(() => {
+        goalCopilotUi?.renderForActiveSession?.();
+        lastRenderedSettingsKey = '';
+        settingsPanel?.invalidate?.();
+        if (currentTab === 'settings') renderSettingsTab();
+      }).catch(() => {});
+    },
     getActiveSession: () => {
       const f = findSessionGlobal(activeSessionId);
       return f ? f.session : null;
@@ -1470,6 +1532,7 @@ export function initHubController() {
     copyText,
     autoGrowComposer,
     sendPromptToActiveSession,
+    sendPromptToSession,
     onPluginConfigChanged: () => {
       lastRenderedSettingsKey = '';
       settingsPanel.invalidate();
@@ -1506,6 +1569,7 @@ export function initHubController() {
     }),
     getViewport: () => document.getElementById('mainViewport'),
     getCopilotSummaryText: () => goalCopilotUi.getPluginSummaryText(),
+    getPluginStateSig: () => goalCopilotUi.getPluginStateSig(),
     renderCopilotSettingsSubpageHtml: () => goalCopilotUi.renderSettingsSubpageHtml(),
     isHostLiveOnline,
     formatHostTelemetry,
@@ -2295,6 +2359,22 @@ export function initHubController() {
     resetGitHubPluginPreview,
     submitGitHubPluginPreview,
     confirmGitHubPluginInstall,
+    checkPocketAgentsPluginUpdate,
+    togglePocketAgentsPluginRemote,
+    uninstallPocketAgentsPluginRemote,
+    openPluginStudioSheet,
+    onPluginStudioModeChange,
+    onPluginStudioFieldChange,
+    onPluginStudioPromptChange,
+    togglePluginStudioAsset,
+    selectPluginStudioUploadTarget,
+    onPluginStudioUploadFolderChange,
+    triggerPluginStudioFilePicker,
+    onPluginStudioFileSelected,
+    runPluginStudioQuote,
+    runPluginStudioExecute,
+    runPluginStudioQuickAction,
+    runPluginStudioGalleryAction,
     openConversationDeepLink,
     toggleMdPreviewMode,
     toggleHtmlPreviewMode,

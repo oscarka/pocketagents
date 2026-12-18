@@ -13,7 +13,9 @@ export const hostEnrollmentMethods = {
         .map(t => {
           const tr = Array.isArray(t.transcript) ? t.transcript : []
           const last = tr.at(-1)
-          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}`
+          const pte = Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : []
+          const lastPte = pte.at(-1)
+          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pte.length}:${lastPte?.at || lastPte?.tool || ''}`
         })
         .join('|')
       : ''
@@ -23,6 +25,9 @@ export const hostEnrollmentMethods = {
     const fsSig = `${record?.lastFsListing?.at || 0}:${record?.lastFilePreview?.at || 0}:${record?.lastShareResult?.at || 0}`
     const pluginsSig = Array.isArray(b.antigravityPlugins)
       ? b.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
+      : ''
+    const paPluginsSig = Array.isArray(b.pocketagentsPlugins)
+      ? b.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
       : ''
     const agySt = b.antigravityStatus
     const agyStatusSig = agySt
@@ -34,7 +39,7 @@ export const hostEnrollmentMethods = {
     const powerSig = pwr
       ? `${pwr.hasBattery ? 1 : 0}:${pwr.acPower ? 1 : 0}:${pwr.percent ?? ''}`
       : ''
-    return `${record?.hostName || ''}:${record?.trust?.status || ''}:${b.agentVersion || ''}:${Boolean(b.remoteActive)}:${Boolean(b.feishuConnected)}:${tasksSig}#${appSig}#${fsSig}#${pluginsSig}#${agyStatusSig}#${powerSig}`
+    return `${record?.hostName || ''}:${record?.trust?.status || ''}:${b.agentVersion || ''}:${Boolean(b.remoteActive)}:${Boolean(b.feishuConnected)}:${tasksSig}#${appSig}#${fsSig}#${pluginsSig}#${paPluginsSig}#${agyStatusSig}#${powerSig}`
   },
 
   manageHostTrust(hostId, { action = 'pin' } = {}) {

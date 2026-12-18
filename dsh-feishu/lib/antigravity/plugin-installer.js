@@ -149,7 +149,7 @@ function stripJsoncComments(raw = '') {
   return out.replace(/,\s*([}\]])/g, '$1')
 }
 
-async function readBoundedJson(filePath) {
+export async function readBoundedJson(filePath) {
   const st = await lstat(filePath)
   if (!st.isFile()) throw new Error(`非普通文件：${basename(filePath)}`)
   if (st.size > MAX_JSON_FILE_BYTES) {
@@ -220,7 +220,7 @@ export async function walkAndAuditPluginTree(
   return { ok: true, fileCount, totalBytes }
 }
 
-function buildHardenedGitCloneArgs(canonicalUrl, destDir, branch = '') {
+export function buildHardenedGitCloneArgs(canonicalUrl, destDir, branch = '') {
   const args = [
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.symlinks=false',
@@ -245,7 +245,24 @@ function buildHardenedGitCloneArgs(canonicalUrl, destDir, branch = '') {
   return args
 }
 
-function extractHookCommands(hooksJson) {
+export function buildHardenedGitLsRemoteArgs(canonicalUrl, branch = '') {
+  const args = [
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.symlinks=false',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.sshCommand=false',
+    '-c', 'protocol.allow=never',
+    '-c', 'protocol.https.allow=always',
+    '-c', 'protocol.file.allow=never',
+    'ls-remote',
+    '--',
+    canonicalUrl,
+    branch ? `refs/heads/${branch}` : 'HEAD',
+  ]
+  return args
+}
+
+export function extractHookCommands(hooksJson) {
   const found = []
   const visit = (node, eventHint = '') => {
     if (!node || found.length >= 24) return
@@ -352,19 +369,25 @@ export async function inspectPluginDirectory(
     }
   }
 
-  // Inspect hooks.json
+  // Inspect hooks.json AND hooks/hooks.json (both root and standard nested hooks dir)
   let hookCommands = []
   let hasHooksFile = false
-  try {
-    const hooksCfg = await readBoundedJson(join(pluginDirPath, 'hooks.json'))
-    hasHooksFile = true
-    hookCommands = extractHookCommands(hooksCfg)
-  } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      return {
-        ok: false,
-        code: 'INVALID_HOOKS_JSON',
-        error: `hooks.json 解析失败：${redactText(err?.message || '')}`,
+  for (const relHooksPath of ['hooks.json', join('hooks', 'hooks.json')]) {
+    try {
+      const hooksCfg = await readBoundedJson(join(pluginDirPath, relHooksPath))
+      hasHooksFile = true
+      const extracted = extractHookCommands(hooksCfg).map(h => ({
+        ...h,
+        source: relHooksPath.replace(/\\/g, '/'),
+      }))
+      hookCommands = [...hookCommands, ...extracted].slice(0, 24)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        return {
+          ok: false,
+          code: 'INVALID_HOOKS_JSON',
+          error: `${relHooksPath} 解析失败：${redactText(err?.message || '')}`,
+        }
       }
     }
   }
@@ -434,7 +457,7 @@ export async function inspectPluginDirectory(
     riskReasons.push(`包含 ${stdioMcpServers.length} 个本机命令行 MCP 服务（会直接在本机执行命令）`)
   }
   if (hasHooksFile || hookCommands.length > 0) {
-    riskReasons.push(`包含生命周期钩子 hooks.json（会在 AI 工具调用前后执行本机脚本）`)
+    riskReasons.push(`包含生命周期钩子 hooks.json / hooks/hooks.json（会在 AI 工具调用前后执行本机脚本）`)
   }
   if (sidecars.length > 0) {
     riskReasons.push(`包含 ${sidecars.length} 个 Sidecar 进程组件`)

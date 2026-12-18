@@ -16,6 +16,150 @@ import { parseSummaryModifiedMs, resolveAntigravityModelLabel } from './hub-rpc.
 
 const truncatedStepContentCache = new Map()
 const MAX_TRUNCATED_STEP_CACHE = 32
+const MAX_PLUGIN_TOOL_EVENTS = 12
+
+function parseLooseStringOrJson(val) {
+  if (val === null || val === undefined) return ''
+  if (typeof val === 'string') {
+    const t = val.trim()
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+      try {
+        return JSON.parse(t)
+      } catch {
+        return t
+      }
+    }
+    return t
+  }
+  return val
+}
+
+function compactMcpArgs(rawArgs) {
+  const parsed = parseLooseStringOrJson(rawArgs)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  // Unwrap estimate_generation_cost({ tool, arguments: {...} }) so studio panel sees actual params directly
+  const inner = parsed.arguments && typeof parsed.arguments === 'object' && !Array.isArray(parsed.arguments)
+    ? parsed.arguments
+    : parsed
+  const out = {}
+  if (typeof parsed.tool === 'string' && parsed.tool) out.tool = parsed.tool.slice(0, 64)
+  for (const key of ['model', 'mode', 'resolution', 'aspect_ratio', 'quality', 'title', 'project_id', 'draft_id', 'query', 'folder_id', 'folder_name']) {
+    if (typeof inner[key] === 'string' && inner[key].trim()) {
+      out[key] = redactText(inner[key].trim()).slice(0, 120)
+    }
+  }
+  if (typeof inner.duration === 'number' && Number.isFinite(inner.duration)) out.duration = inner.duration
+  if (typeof inner.generate_audio === 'boolean') out.generate_audio = inner.generate_audio
+  if (typeof inner.prompt === 'string' && inner.prompt.trim()) {
+    out.prompt = redactText(inner.prompt.trim()).slice(0, 600)
+  }
+  for (const arrKey of ['image_ids', 'video_ids', 'audio_ids', 'node_ids']) {
+    if (Array.isArray(inner[arrKey]) && inner[arrKey].length > 0) {
+      out[arrKey] = inner[arrKey].map(v => String(v || '').trim().slice(0, 120)).filter(Boolean).slice(0, 12)
+    }
+  }
+  return out
+}
+
+function compactMcpResultPayload(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null
+  const stripped = rawText
+    .replace(/^(?:(?:Created At|Completed At|Duration):[^\r\n]*\r?\n)+/i, '')
+    .trim()
+  if (!stripped.startsWith('{') && !stripped.startsWith('[')) return null
+  let obj
+  try {
+    obj = JSON.parse(stripped)
+  } catch {
+    return null
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  const out = {}
+  for (const k of ['status', 'tool', 'unit', 'project_id', 'project_url', 'image_id', 'top_up_url']) {
+    if (typeof obj[k] === 'string' && obj[k].trim()) out[k] = redactText(obj[k].trim()).slice(0, 260)
+  }
+  let numCount = 0
+  for (const [k, v] of Object.entries(obj)) {
+    if (numCount >= 8) break
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue
+    if (/^(?:estimated_[a-z0-9_]+|spendable_[a-z0-9_]+|cost|available|balance|credits|points|tokens)$/i.test(k)) {
+      out[k] = v
+      numCount += 1
+    }
+  }
+  for (const k of ['balance_covers', 'would_submit', 'has_more']) {
+    if (typeof obj[k] === 'boolean') out[k] = obj[k]
+  }
+  if (obj.wallet && typeof obj.wallet === 'object') {
+    out.wallet = {
+      ...(typeof obj.wallet.available === 'number' ? { available: obj.wallet.available } : {}),
+      ...(typeof obj.wallet.on_hold === 'number' ? { on_hold: obj.wallet.on_hold } : {}),
+      ...(typeof obj.wallet.total === 'number' ? { total: obj.wallet.total } : {}),
+    }
+  }
+  if (obj.plan && typeof obj.plan === 'object' && typeof obj.plan.name === 'string') {
+    out.planName = obj.plan.name.slice(0, 48)
+  }
+  if (obj.applied_params && typeof obj.applied_params === 'object') {
+    out.applied_params = compactMcpArgs(obj.applied_params)
+  }
+  if (Array.isArray(obj.node_ids) && obj.node_ids.length > 0) {
+    out.node_ids = obj.node_ids.map(v => String(v || '').slice(0, 80)).filter(Boolean).slice(0, 8)
+  }
+  if (Array.isArray(obj.items) && obj.items.length > 0) {
+    out.items = obj.items
+      .filter(it => it && typeof it === 'object')
+      .slice(0, 12)
+      .map(it => ({
+        ...(it.node_id ? { node_id: String(it.node_id).slice(0, 80) } : {}),
+        ...(it.asset_id ? { asset_id: String(it.asset_id).slice(0, 80) } : {}),
+        ...(it.folder_id ? { folder_id: String(it.folder_id).slice(0, 80) } : {}),
+        ...(it.name ? { name: redactText(String(it.name)).slice(0, 100) } : {}),
+        ...(it.title ? { title: redactText(String(it.title)).slice(0, 100) } : {}),
+        ...(it.type ? { type: String(it.type).slice(0, 32) } : {}),
+        ...(it.media_type ? { media_type: String(it.media_type).slice(0, 32) } : {}),
+        ...(it.status ? { status: String(it.status).slice(0, 32) } : {}),
+        ...(it.path ? { path: redactText(String(it.path)).slice(0, 140) } : {}),
+        ...(it.media_url ? { media_url: String(it.media_url).slice(0, 320) } : {}),
+        ...(it.image_url ? { image_url: String(it.image_url).slice(0, 320) } : {}),
+        ...(it.thumbnail_url ? { thumbnail_url: String(it.thumbnail_url).slice(0, 320) } : {}),
+      }))
+  }
+  if (Array.isArray(obj.folders) && obj.folders.length > 0) {
+    out.folders = obj.folders
+      .filter(fl => fl && typeof fl === 'object')
+      .slice(0, 12)
+      .map(fl => ({
+        ...(fl.folder_id ? { folder_id: String(fl.folder_id).slice(0, 80) } : {}),
+        ...(fl.name ? { name: redactText(String(fl.name)).slice(0, 80) } : {}),
+        ...(fl.path ? { path: redactText(String(fl.path)).slice(0, 140) } : {}),
+      }))
+  }
+  if (Object.keys(out).length === 0) return null
+  return out
+}
+
+function extractPendingMcpCall(tc) {
+  if (!tc || typeof tc !== 'object') return null
+  const name = String(tc.name || '').trim()
+  if (name === 'call_mcp_tool') {
+    const rawArgs = parseLooseStringOrJson(tc.args)
+    if (!rawArgs || typeof rawArgs !== 'object') return null
+    const server = String(parseLooseStringOrJson(rawArgs.ServerName || rawArgs.serverName || '') || '').trim().toLowerCase()
+    const tool = String(parseLooseStringOrJson(rawArgs.ToolName || rawArgs.toolName || '') || '').trim()
+    if (!server && !tool) return null
+    return { server, tool, args: compactMcpArgs(rawArgs.Arguments ?? rawArgs.arguments) }
+  }
+  if (name.startsWith('mcp_')) {
+    const parts = name.slice(4).split('_')
+    if (parts.length >= 2) {
+      const server = parts[0].toLowerCase()
+      const tool = parts.slice(1).join('_')
+      return { server, tool, args: compactMcpArgs(tc.args) }
+    }
+  }
+  return null
+}
 
 /**
  * When `transcript.jsonl` has `"truncated_fields": ["content"]` on `PLANNER_RESPONSE` steps,
@@ -260,6 +404,8 @@ export function parseAntigravityTranscript(jsonlText, {
     pendingBackgroundTaskAddedAt.clear()
   }
   const unassignedSubagentTools = []
+  const pendingMcpCalls = []
+  const pluginToolEvents = []
   const subagentToolByConvId = new Map()
   const subagentCreatedAtByConvId = new Map()
   const changedFilesMap = new Map()
@@ -442,6 +588,12 @@ export function parseAntigravityTranscript(jsonlText, {
       const rawContent = fullStepContent.trim()
       const rawThinking = String(step.thinking ?? '').trim()
       const { tools, inferredWs, approvalRequest, fileChanges, artifacts } = parseAntigravityToolCalls(fullStepToolCalls)
+      if (Array.isArray(fullStepToolCalls)) {
+        for (const tc of fullStepToolCalls) {
+          const mcpCall = extractPendingMcpCall(tc)
+          if (mcpCall) pendingMcpCalls.push(mcpCall)
+        }
+      }
       for (const t of tools) {
         if (t && t.name === 'invoke_subagent') {
           unassignedSubagentTools.push(t)
@@ -666,6 +818,22 @@ export function parseAntigravityTranscript(jsonlText, {
       pendingApproval = null
       lastConclusionAt = 0
       lastResponseWasInterimWaiting = false
+      if (stepType === 'GENERIC' && pendingMcpCalls.length > 0 && typeof step.content === 'string') {
+        const mcpCall = pendingMcpCalls.shift()
+        const compactedResult = compactMcpResultPayload(step.content)
+        if (mcpCall && compactedResult) {
+          pluginToolEvents.push({
+            server: mcpCall.server,
+            tool: mcpCall.tool,
+            at: stepTime || lastActivity,
+            ...(mcpCall.args && Object.keys(mcpCall.args).length > 0 ? { args: mcpCall.args } : {}),
+            result: compactedResult,
+          })
+          if (pluginToolEvents.length > MAX_PLUGIN_TOOL_EVENTS) {
+            pluginToolEvents.shift()
+          }
+        }
+      }
       if (step.status !== 'ERROR' && step.status !== 'CORTEX_STEP_STATUS_ERROR') {
         trailingError = null
       }
@@ -1291,6 +1459,7 @@ export function parseAntigravityTranscript(jsonlText, {
     queuedSteers: [],
     changedFiles,
     artifacts,
+    ...(pluginToolEvents.length > 0 ? { pluginToolEvents } : {}),
     messageCount: mergedTranscript.length,
     hasLiveSummary: Boolean(hasLiveSummary),
     transcript: slicedTranscript,

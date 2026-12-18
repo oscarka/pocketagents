@@ -471,10 +471,14 @@ export const wireCompactorMethods = {
       })
 
     if (lite) {
-      const { modelCatalog: _omitMc, antigravityPlugins: _omitAp, ...restBridge } = bridgeState
+      const { modelCatalog: _omitMc, antigravityPlugins: _omitAp, pocketagentsPlugins: _omitPa, ...restBridge } = bridgeState
       return {
         ...restBridge,
-        tasks,
+        tasks: tasks.map(t => {
+          if (!t || !t.pluginToolEvents) return t
+          const { pluginToolEvents: _omitEv, ...tRest } = t
+          return tRest
+        }),
       }
     }
     return {

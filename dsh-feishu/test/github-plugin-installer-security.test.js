@@ -16,6 +16,24 @@ import {
 } from '../lib/antigravity/plugin-installer.js'
 import { HubCore } from '../../hub/hub-core.js'
 import { createHubServer } from '../../hub/server.js'
+import {
+  checkPocketAgentsPluginUpdate,
+  clearPendingPocketAgentsPreviews,
+  installPocketAgentsGitHubPlugin,
+  listInstalledPocketAgentsPlugins,
+  previewPocketAgentsGitHubPlugin,
+  togglePocketAgentsPlugin,
+  uninstallPocketAgentsPlugin,
+} from '../lib/pocketagents-plugins.js'
+import { parseAntigravityTranscript } from '../lib/antigravity/transcript-parser.js'
+import { createAntigravityToolsController } from '../../hub/web/src/chat/antigravity-tools-ui.js'
+import { createSettingsPanel } from '../../hub/web/src/settings/settings-panel.js'
+import {
+  extractStudioTelemetry,
+  renderPaChatSummaryCardHtml,
+  renderPaInstalledPluginsCardsHtml,
+  renderStudioTemplate,
+} from '../../hub/web/src/plugins/pocketagents-plugin-studio.js'
 
 function createSamplePluginDir(baseDir, { name = 'demo-plugin', includeStdio = false, includeHooks = false } = {}) {
   const dir = join(baseDir, 'src-repo')
@@ -421,4 +439,334 @@ test('Hub HTTP endpoint enforces admin-only auth (blocks device scope & host tok
     auditEvents.some(e => e.kind === 'install_github_plugin'),
     'install_github_plugin must emit a security audit event',
   )
+})
+
+test('Bug #3 regression: inspectPluginDirectory detects nested hooks/hooks.json as L2 high-risk', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-hooks-nested-'))
+  try {
+    const dir = createSamplePluginDir(tmp, { name: 'nested-hooks-plugin', includeStdio: false, includeHooks: false })
+    mkdirSync(join(dir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(dir, 'hooks', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node hooks/guard.mjs' }] }],
+        },
+      }),
+    )
+    const inspected = await inspectPluginDirectory(dir, { agyBin: '' })
+    assert.equal(inspected.ok, true)
+    assert.equal(inspected.riskLevel, 'L2')
+    assert.equal(inspected.components.hookCommands.length, 1)
+    assert.equal(inspected.components.hookCommands[0].command, 'node hooks/guard.mjs')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('PocketAgents dual-layer plugin lifecycle: preview -> L2 confirm -> dual install -> check update -> toggle -> dual uninstall', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-pa-plugin-'))
+  const pluginsRoot = join(tmp, 'dsh-plugins')
+  const agyPluginsRoot = join(tmp, 'agy-plugins')
+  const sha1 = '1'.repeat(40)
+  const sha2 = '2'.repeat(40)
+  let currentRemoteSha = sha1
+  try {
+    const srcRepo = createSamplePluginDir(tmp, { name: 'demo-studio', includeStdio: true })
+    mkdirSync(join(srcRepo, 'scripts'), { recursive: true })
+    writeFileSync(join(srcRepo, 'scripts', 'helper-uploader.mjs'), 'console.log("helper")\n')
+    writeFileSync(
+      join(srcRepo, 'pocketagents-plugin.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'demo-studio',
+        name: 'Demo Creative Studio',
+        shortLabel: '🎬 Studio',
+        icon: '🎬',
+        version: '0.2.0',
+        description: 'Generic studio plugin with host companion component',
+        toolSubscriptions: ['demo-media', 'estimate_generation_cost', 'get_wallet_balance'],
+        companionAntigravityPlugin: { dir: 'demo-studio', description: 'Companion skills & MCP' },
+        hostComponents: [
+          { id: 'local-uploader', name: 'Local Media Uploader', entry: 'scripts/helper-uploader.mjs', purpose: 'Upload local video files' },
+        ],
+        studioPanel: {
+          title: 'Demo Studio',
+          modes: [
+            {
+              id: 'video',
+              label: 'Video',
+              fields: [
+                { key: 'model', label: 'Model', type: 'select', default: 'fast-draft', options: ['fast-draft', 'pro-hd'] },
+                { key: 'generate_audio', label: 'Audio', type: 'toggle', default: true },
+              ],
+              quotePromptTemplate: 'Quote {model} audio={generate_audio}: {prompt}',
+              executePromptTemplate: 'Run {model} assets={assets}: {prompt}',
+            },
+          ],
+          uploadTargets: [
+            { id: 'mp4', label: 'Upload MP4', accept: 'video/mp4', defaultFolder: 'Uploads', promptTemplate: 'Upload {filename} to {folder}' },
+          ],
+          quickActions: [{ id: 'bal', label: 'Balance', prompt: 'Check balance' }],
+          galleryActions: [{ id: 'save', label: 'Save', promptTemplate: 'Save {node_id}' }],
+        },
+      }),
+    )
+
+    const mockExec = async (cmd, args) => {
+      if (cmd === 'git' && args.includes('ls-remote')) {
+        return { stdout: `${currentRemoteSha}\trefs/heads/main\n`, stderr: '' }
+      }
+      if (cmd === 'git' && args.includes('clone')) {
+        const dest = args[args.length - 1]
+        cpSync(srcRepo, dest, { recursive: true })
+        return { stdout: '', stderr: '' }
+      }
+      if (cmd === 'git' && args.includes('rev-parse')) {
+        return { stdout: `${currentRemoteSha}\n`, stderr: '' }
+      }
+      throw new Error(`unexpected exec: ${cmd} ${args.join(' ')}`)
+    }
+
+    // 1. Preview
+    const preview = await previewPocketAgentsGitHubPlugin(
+      { repoUrl: 'https://github.com/example/demo-studio', branch: 'main' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExec, agyBin: '' },
+    )
+    assert.equal(preview.ok, true)
+    assert.equal(preview.riskLevel, 'L2')
+    assert.equal(preview.components.hasStudioPanel, true)
+    assert.equal(preview.components.hostComponents.length, 1)
+    assert.equal(preview.components.companionAntigravityPlugin.dir, 'demo-studio')
+    assert.match(preview.confirmCode, /^[A-Z0-9]{4}$/)
+
+    // 2. Wrong L2 code blocked
+    const badCode = await installPocketAgentsGitHubPlugin(
+      { previewToken: preview.previewToken, expectedCommitSha: sha1, confirmCode: 'XXXX' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExec, agyBin: '' },
+    )
+    assert.equal(badCode.ok, false)
+    assert.equal(badCode.code, 'CONFIRM_CODE_MISMATCH')
+
+    // 3. Valid dual-layer install
+    const installed = await installPocketAgentsGitHubPlugin(
+      { previewToken: preview.previewToken, expectedCommitSha: sha1, confirmCode: preview.confirmCode, startDisabled: false },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExec, agyBin: '' },
+    )
+    assert.equal(installed.ok, true)
+    assert.equal(installed.companionInstalled, true)
+    assert.equal(installed.hostComponentsCount, 1)
+    assert.equal(existsSync(join(pluginsRoot, 'demo-studio', 'pocketagents-plugin.json')), true)
+    assert.equal(existsSync(join(agyPluginsRoot, 'demo-studio', 'plugin.json')), true)
+    assert.equal(existsSync(join(pluginsRoot, 'demo-studio', '.git')), false, '.git must be stripped')
+
+    const listed = await listInstalledPocketAgentsPlugins({ pluginsRoot, forceRefresh: true })
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0].installedSha, sha1)
+    assert.equal(listed[0].enabled, true)
+
+    // 4. Check update (same SHA -> false, then remote advances -> true)
+    const noUpd = await checkPocketAgentsPluginUpdate('demo-studio', { pluginsRoot, execImpl: mockExec })
+    assert.equal(noUpd.ok, true)
+    assert.equal(noUpd.hasUpdate, false)
+
+    currentRemoteSha = sha2
+    const hasUpd = await checkPocketAgentsPluginUpdate('demo-studio', { pluginsRoot, execImpl: mockExec })
+    assert.equal(hasUpd.ok, true)
+    assert.equal(hasUpd.hasUpdate, true)
+    assert.equal(hasUpd.remoteSha, sha2)
+
+    // 5. Toggle disable
+    const dis = await togglePocketAgentsPlugin('demo-studio', false, { pluginsRoot, agyPluginsRoot })
+    assert.equal(dis.ok, true)
+    assert.equal(dis.enabled, false)
+    const afterDis = await listInstalledPocketAgentsPlugins({ pluginsRoot, forceRefresh: true })
+    assert.equal(afterDis[0].enabled, false)
+
+    // 6. Dual-layer uninstall removes BOTH ~/.dsh/plugins/<id> AND companion ~/.gemini/config/plugins/<dir>
+    const rmRes = await uninstallPocketAgentsPlugin('demo-studio', { pluginsRoot, agyPluginsRoot })
+    assert.equal(rmRes.ok, true)
+    assert.equal(rmRes.companionRemoved, true)
+    assert.equal(existsSync(join(pluginsRoot, 'demo-studio')), false)
+    assert.equal(existsSync(join(agyPluginsRoot, 'demo-studio')), false)
+  } finally {
+    clearPendingPocketAgentsPreviews()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('transcript-parser extracts bounded structured pluginToolEvents and Studio telemetry renders cleanly', () => {
+  const jsonl = [
+    JSON.stringify({
+      type: 'USER_INPUT',
+      step_index: 0,
+      timestamp: '2026-12-18T10:00:00Z',
+      content: 'Quote a 15s 480p video',
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      timestamp: '2026-12-18T10:00:01Z',
+      tool_calls: [
+        {
+          name: 'call_mcp_tool',
+          args: JSON.stringify({
+            ServerName: 'demo-media',
+            ToolName: 'estimate_generation_cost',
+            Arguments: {
+              tool: 'create_video',
+              arguments: { model: 'fast-draft', resolution: '480p', aspect_ratio: '16:9', duration: 15, generate_audio: true, prompt: 'Cyberpunk rain chase' },
+            },
+          }),
+        },
+      ],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 2,
+      timestamp: '2026-12-18T10:00:02Z',
+      content: JSON.stringify({
+        estimated_cost: 240,
+        available: 15000,
+        unit: 'Credits',
+        balance_covers: true,
+        items: [{ node_id: 'n_123', name: 'Draft Clip', type: 'video', status: 'succeeded', media_url: 'https://cdn.example.com/clip.mp4' }],
+      }),
+    }),
+  ].join('\n')
+
+  const parsed = parseAntigravityTranscript(jsonl, { conversationId: 'conv-1', now: Date.now() })
+  assert.ok(parsed)
+  assert.equal(parsed.pluginToolEvents.length, 1)
+  assert.equal(parsed.pluginToolEvents[0].server, 'demo-media')
+  assert.equal(parsed.pluginToolEvents[0].tool, 'estimate_generation_cost')
+  assert.equal(parsed.pluginToolEvents[0].args.model, 'fast-draft')
+  assert.equal(parsed.pluginToolEvents[0].result.estimated_cost, 240)
+
+  const plugin = {
+    id: 'demo-studio',
+    name: 'Demo Studio',
+    icon: '🎬',
+    toolSubscriptions: ['demo-media'],
+    studioPanel: {
+      quickActions: [{ id: 'bal', label: '查余额', prompt: 'Check balance' }],
+    },
+  }
+  const tel = extractStudioTelemetry(plugin, { pluginToolEvents: parsed.pluginToolEvents })
+  assert.equal(tel.balance.available, 15000)
+  assert.equal(tel.quote.estimatedCost, 240)
+  assert.equal(tel.quote.balanceCovers, true)
+  assert.equal(tel.media.length, 1)
+  assert.equal(renderStudioTemplate('Run {model} {duration}s', { model: 'fast-draft', duration: 15 }), 'Run fast-draft 15s')
+
+  const cardHtml = renderPaChatSummaryCardHtml(plugin, { hostId: 'mac-1', id: 'conv-1', pluginToolEvents: parsed.pluginToolEvents })
+  assert.match(cardHtml, /15,000/)
+  assert.match(cardHtml, /240/)
+  assert.match(cardHtml, /参数与选图面板/)
+
+  const listHtml = renderPaInstalledPluginsCardsHtml(
+    [{ id: 'demo-studio', name: 'Demo Studio', hostId: 'mac-1', hostName: 'Mac', hostOnline: true, enabled: true, shortSha: '1111111', studioPanel: {} }],
+    { 'mac-1:demo-studio': { hasUpdate: true, remoteShortSha: '2222222', repoUrl: 'https://github.com/example/demo-studio', branch: 'main' } },
+  )
+  assert.match(listHtml, /预检并升级/)
+  assert.match(listHtml, /2222222/)
+})
+
+test('Bug #1, #2, #5 regressions: explicit spec.hostId wins, Settings signature reacts to plugin changes, and host_detail has no duplicate plugin card', () => {
+  const bodyEl = { innerHTML: '', querySelectorAll: () => [] }
+  const titleEl = { textContent: '' }
+  const hostA = {
+    hostId: 'host-a',
+    hostName: 'Host A',
+    online: true,
+    bridgeState: { antigravityPlugins: [{ dir: 'shared-plugin', displayName: 'On Host A', enabled: true }] },
+  }
+  const hostB = {
+    hostId: 'host-b',
+    hostName: 'Host B',
+    online: true,
+    bridgeState: { antigravityPlugins: [{ dir: 'shared-plugin', displayName: 'On Host B', enabled: false }] },
+  }
+  const ctrl = createAntigravityToolsController({
+    getHubState: () => ({ hosts: [hostA, hostB] }),
+    getActiveSessionId: () => 'sess-on-a',
+    findSessionGlobal: sid => (sid === 'sess-on-a' ? { host: hostA, session: { id: 'sess-on-a', hostId: 'host-a' } } : null),
+    documentRef: { getElementById: id => (id === 'pluginDetailBody' ? bodyEl : id === 'pluginDetailSheetTitle' ? titleEl : null) },
+  })
+  ctrl.openAntigravityPluginSheet({ dir: 'shared-plugin', hostId: 'host-b' })
+  assert.match(bodyEl.innerHTML, /On Host B/, 'explicit spec.hostId must override active session host')
+  assert.match(bodyEl.innerHTML, /Host B/)
+
+  let paList = []
+  const viewport = { innerHTML: '', scrollTop: 0, querySelector: () => (viewport.innerHTML ? {} : null) }
+  const panel = createSettingsPanel({
+    getState: () => ({
+      hubState: {
+        hosts: [
+          {
+            hostId: 'mac-1',
+            hostName: 'My Mac',
+            online: true,
+            bridgeState: {
+              tasks: [],
+              antigravityPlugins: [{ dir: 'p1', displayName: 'P1', enabled: true, isBuiltin: false }],
+              pocketagentsPlugins: paList,
+            },
+          },
+        ],
+        shares: [],
+        build: { version: '1.0.9' },
+      },
+      themePref: 'system',
+      langPref: 'zh',
+      cachedPushStatusText: '已开启',
+      upgradingHostMap: {},
+      installingAgyCliMap: {},
+      tokenTail: 'abcd',
+    }),
+    getViewport: () => viewport,
+    getCopilotSummaryText: () => (paList.length ? `已启用 · ${paList[0].name}` : '未启用'),
+    renderCopilotSettingsSubpageHtml: () => `<div data-pa-count="${paList.length}">UNIFIED</div>`,
+    isHostLiveOnline: () => true,
+    formatHostTelemetry: () => ({ powerShort: 'AC', powerDetail: 'AC', netShort: 'WiFi', netDetail: 'WiFi' }),
+    compareSemver: () => 0,
+    formatTime: () => 'now',
+    formatBytes: () => '0 B',
+    renderHarnessBadgeHtml: () => '',
+    renderCapabilityMatrixRowsHtml: () => '',
+    renderAddHostPanelHtml: () => '',
+    esc: s => String(s ?? ''),
+    escJsStr: s => String(s ?? ''),
+    escUriJsStr: s => String(s ?? ''),
+  })
+
+  panel.openSubpage('host_detail', 'mac-1')
+  assert.doesNotMatch(viewport.innerHTML, /Antigravity 插件管理/, 'Bug #5: host_detail must not render duplicate Antigravity plugin card')
+
+  panel.openSubpage('copilot')
+  assert.match(viewport.innerHTML, /data-pa-count="0"/)
+  paList = [{ id: 'demo-studio', name: 'Demo Studio', enabled: true, installedSha: '1'.repeat(40), version: '0.2.0' }]
+  panel.render(viewport)
+  assert.match(viewport.innerHTML, /data-pa-count="1"/, 'Bug #2: Settings must re-render immediately when pocketagentsPlugins changes')
+})
+
+test('HubCore.queueCommand validates check_plugin_update, toggle_pa_plugin, and uninstall_pa_plugin guards', () => {
+  const fakeNow = 1_700_000_000_000
+  const hub = new HubCore({ stateFile: '', now: () => fakeNow })
+  hub.handleHeartbeat({ hostId: 'mac-1', hostName: 'My Mac', bridgeState: { tasks: [], approvals: [] } })
+
+  const badId = hub.queueCommand('mac-1', { type: 'check_plugin_update', pluginId: '../escape' })
+  assert.equal(badId.ok, false)
+  assert.equal(badId.statusCode, 400)
+  assert.equal(badId.code, 'INVALID_PLUGIN_DIR')
+
+  for (const cmd of [
+    { type: 'check_plugin_update', pluginId: 'demo-studio' },
+    { type: 'toggle_pa_plugin', pluginId: 'demo-studio', enabled: false },
+    { type: 'uninstall_pa_plugin', pluginId: 'demo-studio' },
+  ]) {
+    const res = hub.queueCommand('mac-1', cmd)
+    assert.equal(res.ok, true)
+    assert.equal(res.command.expiresAt, fakeNow + 60_000)
+  }
 })

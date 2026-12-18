@@ -29,14 +29,12 @@ import {
   discoverAntigravityPlugins,
   executeAntigravityIdeAction,
   getDefaultAntigravityBrainDirs,
-  installGitHubAntigravityPlugin,
   invalidateAntigravityModelCatalogCache,
   invalidateAntigravityPluginsCache,
   isAntigravityIdeSessionId,
   isKnownAntigravitySubagentConvId,
   loadAntigravityIdeSessions,
   previewAntigravityRevert,
-  previewGitHubAntigravityPlugin,
   resolveAntigravityModelLabel,
   resolveAntigravityModelSlug,
   revertAntigravityToStep,
@@ -47,6 +45,16 @@ import {
   toRawConversationId,
   uninstallUserAntigravityPlugin,
 } from './antigravity-ide.js'
+import {
+  checkPocketAgentsPluginUpdate,
+  installPocketAgentsGitHubPlugin,
+  invalidatePocketAgentsPluginsCache,
+  listInstalledPocketAgentsPlugins,
+  matchesSubscribedTool,
+  previewPocketAgentsGitHubPlugin,
+  togglePocketAgentsPlugin,
+  uninstallPocketAgentsPlugin,
+} from './pocketagents-plugins.js'
 
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -1763,6 +1771,9 @@ export class HubAgent {
     const pluginsSig = Array.isArray(bridgeState.antigravityPlugins)
       ? bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
       : ''
+    const paPluginsSig = Array.isArray(bridgeState.pocketagentsPlugins)
+      ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}`).join('|')
+      : ''
     const agySt = bridgeState.antigravityStatus
     const agyStatusSig = agySt
       ? `${agySt.mode || ''}:${agySt.hasCli ? 1 : 0}:${agySt.cliAuthenticated === true ? 1 : agySt.cliAuthenticated === false ? 0 : -1}:${agySt.installing ? 1 : 0}:${agySt.installError || ''}`
@@ -1771,7 +1782,7 @@ export class HubAgent {
     const permPolSig = permPol
       ? `${permPol.updatedAt || 0}:${permPol.defaultMode || ''}:${Object.keys(permPol.harnesses || {}).length}:${Object.keys(permPol.conversations || {}).length}`
       : ''
-    return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${agyStatusSig}#${permPolSig}`
+    return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsCount}:${tasksSig}#${appSig}#${pluginsSig}#${paPluginsSig}#${agyStatusSig}#${permPolSig}`
   }
 
   applyAgyAcpErrorOverlay(rawAgySess, acpErr, now = Date.now()) {
@@ -2291,6 +2302,29 @@ export class HubAgent {
           bridgeState.antigravityStatus = this.cachedAgyHostStatus
         }
       } catch { }
+      try {
+        const paPlugins = await listInstalledPocketAgentsPlugins({ dshHome: this.config?.dshHome })
+        if (paPlugins.length > 0) {
+          bridgeState.pocketagentsPlugins = paPlugins
+        }
+        // Whitelisted tool-detail passthrough: only transmit structured MCP tool results subscribed by enabled PocketAgents plugins
+        const enabledSubs = paPlugins
+          .filter(p => p && p.enabled && Array.isArray(p.toolSubscriptions))
+          .flatMap(p => p.toolSubscriptions)
+        for (const t of bridgeState.tasks || []) {
+          if (!t || !Array.isArray(t.pluginToolEvents)) continue
+          if (enabledSubs.length === 0) {
+            delete t.pluginToolEvents
+          } else {
+            const filtered = t.pluginToolEvents.filter(ev => matchesSubscribedTool(enabledSubs, ev?.server, ev?.tool))
+            if (filtered.length > 0) {
+              t.pluginToolEvents = filtered
+            } else {
+              delete t.pluginToolEvents
+            }
+          }
+        }
+      } catch { }
       bridgeState.turbo = this.turbo
         ? this.turbo.getTelemetry()
         : {
@@ -2477,6 +2511,9 @@ export class HubAgent {
             || cmd?.type === 'toggle_plugin'
             || cmd?.type === 'preview_github_plugin'
             || cmd?.type === 'install_github_plugin'
+            || cmd?.type === 'check_plugin_update'
+            || cmd?.type === 'toggle_pa_plugin'
+            || cmd?.type === 'uninstall_pa_plugin'
             || cmd?.type === 'uninstall_plugin'
             || cmd?.type === 'revert_preview'
             || cmd?.type === 'revert_to_step'
@@ -2940,21 +2977,24 @@ export class HubAgent {
             execImpl: this.execImpl,
           })
           invalidateAntigravityPluginsCache()
+          this.pendingRetick = true
+          this.scheduleFollowUpTick?.(200)
           return res
         }
         case 'preview_github_plugin': {
-          return await previewGitHubAntigravityPlugin(
+          return await previewPocketAgentsGitHubPlugin(
             {
               repoUrl: String(cmd.repoUrl || '').trim(),
               branch: String(cmd.branch || '').trim(),
             },
             {
+              dshHome: this.config?.dshHome,
               execImpl: this.execImpl,
             },
           )
         }
         case 'install_github_plugin': {
-          const res = await installGitHubAntigravityPlugin(
+          const res = await installPocketAgentsGitHubPlugin(
             {
               previewToken: String(cmd.previewToken || '').trim(),
               expectedCommitSha: String(cmd.expectedCommitSha || '').trim(),
@@ -2963,16 +3003,53 @@ export class HubAgent {
               startDisabled: Boolean(cmd.startDisabled),
             },
             {
+              dshHome: this.config?.dshHome,
               execImpl: this.execImpl,
             },
           )
+          invalidatePocketAgentsPluginsCache()
           invalidateAntigravityPluginsCache()
+          this.pendingRetick = true
+          this.scheduleFollowUpTick?.(200)
+          return res
+        }
+        case 'check_plugin_update': {
+          const pluginId = String(cmd.pluginId || cmd.id || '').trim()
+          return await checkPocketAgentsPluginUpdate(pluginId, {
+            dshHome: this.config?.dshHome,
+            execImpl: this.execImpl,
+          })
+        }
+        case 'toggle_pa_plugin': {
+          const pluginId = String(cmd.pluginId || cmd.id || '').trim()
+          const enabled = cmd.enabled !== false
+          const res = await togglePocketAgentsPlugin(pluginId, enabled, {
+            dshHome: this.config?.dshHome,
+            execImpl: this.execImpl,
+          })
+          invalidatePocketAgentsPluginsCache()
+          invalidateAntigravityPluginsCache()
+          this.pendingRetick = true
+          this.scheduleFollowUpTick?.(200)
+          return res
+        }
+        case 'uninstall_pa_plugin': {
+          const pluginId = String(cmd.pluginId || cmd.id || '').trim()
+          const res = await uninstallPocketAgentsPlugin(pluginId, {
+            dshHome: this.config?.dshHome,
+          })
+          invalidatePocketAgentsPluginsCache()
+          invalidateAntigravityPluginsCache()
+          this.pendingRetick = true
+          this.scheduleFollowUpTick?.(200)
           return res
         }
         case 'uninstall_plugin': {
           const pluginDir = String(cmd.pluginDir || cmd.dir || cmd.pluginName || '').trim()
           const res = await uninstallUserAntigravityPlugin(pluginDir)
           invalidateAntigravityPluginsCache()
+          this.pendingRetick = true
+          this.scheduleFollowUpTick?.(200)
           return res
         }
         case 'revert_preview': {
