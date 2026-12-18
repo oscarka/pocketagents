@@ -44,8 +44,10 @@ export function createSessionListRenderer(deps = {}) {
   let lastRenderedRowSigById = new Map();
   let listScrollWatcherAttachedEl = null;
   let listTouchActive = false;
+  let listTouchStartedAt = 0;
   let lastListScrollAt = 0;
   let pendingListRenderAfterScroll = false;
+  let pendingDeferredFlushFn = null;
   let pendingListFlushTimer = null;
 
   function clearPendingListFlush() {
@@ -56,7 +58,11 @@ export function createSessionListRenderer(deps = {}) {
   }
 
   function isListUserScrolling() {
-    return Boolean(listTouchActive || (lastListScrollAt > 0 && now() - lastListScrollAt < 260));
+    const nowMs = now();
+    if (listTouchActive && listTouchStartedAt > 0 && nowMs - listTouchStartedAt > 4000) {
+      listTouchActive = false;
+    }
+    return Boolean(listTouchActive || (lastListScrollAt > 0 && nowMs - lastListScrollAt < 260));
   }
 
   function scheduleListScrollFlush() {
@@ -70,11 +76,25 @@ export function createSessionListRenderer(deps = {}) {
         return;
       }
       pendingListRenderAfterScroll = false;
-      renderSessionList();
+      const customFlush = pendingDeferredFlushFn;
+      pendingDeferredFlushFn = null;
+      if (typeof customFlush === 'function') {
+        customFlush();
+      } else {
+        renderSessionList();
+      }
     }, 280);
     if (typeof pendingListFlushTimer?.unref === 'function') {
       pendingListFlushTimer.unref();
     }
+  }
+
+  function deferRenderWhileScrolling(flushFn = null) {
+    pendingListRenderAfterScroll = true;
+    if (typeof flushFn === 'function') {
+      pendingDeferredFlushFn = flushFn;
+    }
+    scheduleListScrollFlush();
   }
 
   function ensureListScrollWatcher(viewport) {
@@ -84,15 +104,22 @@ export function createSessionListRenderer(deps = {}) {
     listScrollWatcherAttachedEl = viewport;
     viewport.addEventListener('touchstart', () => {
       listTouchActive = true;
-      lastListScrollAt = now();
+      listTouchStartedAt = now();
+      lastListScrollAt = listTouchStartedAt;
     }, { passive: true });
     const onTouchRelease = () => {
+      if (!listTouchActive) return;
       listTouchActive = false;
+      listTouchStartedAt = 0;
       lastListScrollAt = now();
       if (pendingListRenderAfterScroll) scheduleListScrollFlush();
     };
     viewport.addEventListener('touchend', onTouchRelease, { passive: true });
     viewport.addEventListener('touchcancel', onTouchRelease, { passive: true });
+    if (windowRef && typeof windowRef.addEventListener === 'function') {
+      windowRef.addEventListener('touchend', onTouchRelease, { passive: true });
+      windowRef.addEventListener('touchcancel', onTouchRelease, { passive: true });
+    }
     viewport.addEventListener('scroll', () => {
       lastListScrollAt = now();
       if (pendingListRenderAfterScroll) scheduleListScrollFlush();
@@ -279,6 +306,7 @@ export function createSessionListRenderer(deps = {}) {
       return;
     }
     pendingListRenderAfterScroll = false;
+    pendingDeferredFlushFn = null;
     clearPendingListFlush();
     const pinnedCount = filtered.reduce((acc, item) => acc + (item.pinned ? 1 : 0), 0);
     const structureKey = `${todayKey}:${hostsSig}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}:${pinnedCount}#${filtered.map(s => `${s.id}:${s.pinned ? 1 : 0}`).join(',')}`;
@@ -574,6 +602,7 @@ export function createSessionListRenderer(deps = {}) {
       lastRenderedRowSigById = new Map();
     },
     isListUserScrolling,
+    deferRenderWhileScrolling,
     renderProjectStrip,
     renderSessionList,
     dismissStep6QrBanner,

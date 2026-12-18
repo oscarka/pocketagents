@@ -44,8 +44,15 @@ export function createOverlayRouter(deps = {}) {
   } = deps;
 
   const overlayStack = [];
+  const activeSwipeCleanups = new Set();
   let suppressPopstateCount = 0;
   let lastSheetDragEndAt = 0;
+
+  function cancelActiveSwipes() {
+    for (const fn of activeSwipeCleanups) {
+      try { fn(); } catch { }
+    }
+  }
 
   function setFileSheetExpanded(expanded) {
     const panel = documentRef?.querySelector('#inChatFileSheet .sheet-panel');
@@ -97,6 +104,7 @@ export function createOverlayRouter(deps = {}) {
   }
 
   function dismissOverlay(kind, fallbackClose) {
+    cancelActiveSwipes();
     const index = overlayStack.map(item => item.kind).lastIndexOf(kind);
     const entry = index >= 0 ? overlayStack.splice(index, 1)[0] : null;
     if (entry) entry.closeFn();
@@ -114,6 +122,7 @@ export function createOverlayRouter(deps = {}) {
   function attachHistoryListeners() {
     if (windowRef) {
       windowRef.addEventListener('popstate', () => {
+        cancelActiveSwipes();
         if (suppressPopstateCount > 0) {
           suppressPopstateCount -= 1;
           return;
@@ -174,7 +183,7 @@ export function createOverlayRouter(deps = {}) {
       if (!target || typeof target.closest !== 'function') return false;
       return Boolean(
         target.closest(
-          'textarea, input, select, video, audio, #wechatHoldTalkBtn, #wechatHoldBtn, #wechatVoiceOverlay, [data-no-back-swipe]'
+          '.back-btn, .chat-navbar button, textarea, input, select, video, audio, #wechatHoldTalkBtn, #wechatHoldBtn, #wechatVoiceOverlay, [data-no-back-swipe]'
         )
       );
     };
@@ -209,8 +218,19 @@ export function createOverlayRouter(deps = {}) {
       originTarget = null;
     };
 
+    const cancelChatSwipe = () => {
+      tracking = false;
+      decided = null;
+      detachOriginListeners();
+      resetChatStyle();
+    };
+    activeSwipeCleanups.add(cancelChatSwipe);
+
     const onMove = event => {
-      if (!tracking) return;
+      if (!tracking || !documentRef.body.classList.contains('mobile-chat-open')) {
+        cancelChatSwipe();
+        return;
+      }
       if (event === lastHandledMoveEvt) return;
       lastHandledMoveEvt = event;
       if (!event.touches || event.touches.length !== 1) {
@@ -289,8 +309,11 @@ export function createOverlayRouter(deps = {}) {
       if (dismiss) {
         setChatTouchDownAt(0);
         setPendingChatRenderAfterTouch(false);
-        resetChatStyle();
+        chat.style.transition = '';
+        chat.style.willChange = '';
+        chat.style.boxShadow = '';
         closeMobileChat();
+        chat.style.transform = '';
       } else {
         chat.style.transition = 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)';
         chat.style.transform = 'translate3d(0px, 0, 0)';
@@ -405,8 +428,25 @@ export function createOverlayRouter(deps = {}) {
       originTarget = null;
     };
 
+    const cancelSettingsSwipe = () => {
+      tracking = false;
+      decided = null;
+      detachOriginListeners();
+      resetPageStyle();
+      activePageEl = null;
+    };
+    activeSwipeCleanups.add(cancelSettingsSwipe);
+
     const onMove = event => {
-      if (!tracking || !activePageEl) return;
+      if (
+        !tracking ||
+        !activePageEl ||
+        getCurrentTab() !== 'settings' ||
+        getSettingsActiveSubpage() === 'home'
+      ) {
+        cancelSettingsSwipe();
+        return;
+      }
       if (event === lastHandledMoveEvt) return;
       lastHandledMoveEvt = event;
       if (!event.touches || event.touches.length !== 1) {
@@ -580,48 +620,19 @@ export function createOverlayRouter(deps = {}) {
       };
 
       let decided = false;
+      let panelMoveAttached = false;
 
-      panel.addEventListener('touchstart', event => {
-        if (event.touches.length !== 1) return;
-        const onChromeHandle = Boolean(
-          expandable &&
-          event.target &&
-          typeof event.target.closest === 'function' &&
-          event.target.closest('.sheet-drag-zone, .sheet-handle, .sheet-title, .breadcrumbs-bar')
-        );
-        if (
-          !onChromeHandle &&
-          event.target &&
-          typeof event.target.closest === 'function' &&
-          event.target.closest('img, video, iframe, pre, code, .file-preview-body')
-        ) {
-          tracking = false;
-          decided = false;
-          dragMode = null;
+      const detachPanelMove = () => {
+        if (!panelMoveAttached) return;
+        panelMoveAttached = false;
+        try { panel.removeEventListener('touchmove', onPanelMove); } catch { }
+      };
+
+      const onPanelMove = event => {
+        if (!tracking) {
+          detachPanelMove();
           return;
         }
-        if (!onChromeHandle && (panel.scrollTop > 0 || hasScrolledInner(event.target))) return;
-        const touch = event.touches[0];
-        tracking = true;
-        decided = false;
-        dragMode = null;
-        startX = touch.clientX;
-        startY = touch.clientY;
-        lastX = startX;
-        lastY = startY;
-        startedAt = now();
-        if (expandable) {
-          const vh = windowRef.innerHeight || documentRef.documentElement.clientHeight || 800;
-          const safeTop = parseFloat(windowRef.getComputedStyle(documentRef.documentElement).getPropertyValue('--safe-top')) || 0;
-          defaultH = Math.round(vh * 0.80);
-          expandedH = Math.max(defaultH + 40, Math.round(vh * 0.97 - safeTop));
-          startExpanded = panel.classList.contains('sheet-expanded');
-          startH = Math.round(panel.getBoundingClientRect().height) || (startExpanded ? expandedH : defaultH);
-        }
-      }, { passive: true });
-
-      panel.addEventListener('touchmove', event => {
-        if (!tracking) return;
         const touch = event.touches[0];
         const dy = touch.clientY - startY;
         const dx = touch.clientX - startX;
@@ -632,11 +643,13 @@ export function createOverlayRouter(deps = {}) {
           if (Math.abs(dy) < threshold && Math.abs(dx) < threshold) return;
           if (Math.abs(dx) > Math.abs(dy) * 1.15) {
             tracking = false;
+            detachPanelMove();
             return;
           }
           if (dy < 0) {
             if (!expandable) {
               tracking = false;
+              detachPanelMove();
               return;
             }
             dragMode = 'expand';
@@ -667,9 +680,61 @@ export function createOverlayRouter(deps = {}) {
         if (dy <= 0) return;
         if (event.cancelable) event.preventDefault();
         panel.style.transform = `translateY(${dy}px)`;
-      }, { passive: false });
+      };
+
+      activeSwipeCleanups.add(() => {
+        tracking = false;
+        decided = false;
+        dragMode = null;
+        detachPanelMove();
+      });
+
+      panel.addEventListener('touchstart', event => {
+        if (event.touches.length !== 1) return;
+        const onChromeHandle = Boolean(
+          expandable &&
+          event.target &&
+          typeof event.target.closest === 'function' &&
+          event.target.closest('.sheet-drag-zone, .sheet-handle, .sheet-title, .breadcrumbs-bar')
+        );
+        if (
+          !onChromeHandle &&
+          event.target &&
+          typeof event.target.closest === 'function' &&
+          event.target.closest('img, video, iframe, pre, code, .file-preview-body')
+        ) {
+          tracking = false;
+          decided = false;
+          dragMode = null;
+          detachPanelMove();
+          return;
+        }
+        if (!onChromeHandle && (panel.scrollTop > 0 || hasScrolledInner(event.target))) return;
+        const touch = event.touches[0];
+        tracking = true;
+        decided = false;
+        dragMode = null;
+        startX = touch.clientX;
+        startY = touch.clientY;
+        lastX = startX;
+        lastY = startY;
+        startedAt = now();
+        if (expandable) {
+          const vh = windowRef.innerHeight || documentRef.documentElement.clientHeight || 800;
+          const safeTop = parseFloat(windowRef.getComputedStyle(documentRef.documentElement).getPropertyValue('--safe-top')) || 0;
+          defaultH = Math.round(vh * 0.80);
+          expandedH = Math.max(defaultH + 40, Math.round(vh * 0.97 - safeTop));
+          startExpanded = panel.classList.contains('sheet-expanded');
+          startH = Math.round(panel.getBoundingClientRect().height) || (startExpanded ? expandedH : defaultH);
+        }
+        if (!panelMoveAttached) {
+          panelMoveAttached = true;
+          panel.addEventListener('touchmove', onPanelMove, { passive: false });
+        }
+      }, { passive: true });
 
       const finishSwipe = () => {
+        detachPanelMove();
         if (!tracking) return;
         const wasDecided = decided;
         const mode = dragMode;
@@ -804,7 +869,15 @@ export function createOverlayRouter(deps = {}) {
       return buildCanvasFallbackFile(imgEl, safeName);
     };
 
+    let holdEndAttached = false;
+    const detachHoldEnd = () => {
+      if (!holdEndAttached) return;
+      holdEndAttached = false;
+      try { documentRef.removeEventListener('touchend', onDocTouchEnd); } catch { }
+    };
+
     const cleanupHold = () => {
+      detachHoldEnd();
       if (holdTimer) {
         clearTimeout(holdTimer);
         holdTimer = null;
@@ -818,6 +891,34 @@ export function createOverlayRouter(deps = {}) {
       holdImg = null;
       holdReady = false;
       readyFile = null;
+    };
+
+    const onDocTouchEnd = event => {
+      if (!holdImg) {
+        detachHoldEnd();
+        return;
+      }
+      const wasReady = holdReady;
+      const fileToShare = readyFile;
+      const nameToShare = holdFileName;
+      const targetImg = holdImg;
+      cleanupHold();
+      if (!wasReady) return;
+      if (event.cancelable) {
+        try { event.preventDefault(); } catch { }
+      }
+      const openShare = async f => {
+        if (!f) return;
+        if (typeof navigatorRef.canShare === 'function' && !navigatorRef.canShare({ files: [f] })) return;
+        try {
+          await navigatorRef.share({ files: [f], title: nameToShare });
+        } catch { }
+      };
+      if (fileToShare) {
+        void openShare(fileToShare);
+      } else {
+        void buildCanvasFallbackFile(targetImg, nameToShare).then(openShare);
+      }
     };
 
     documentRef.addEventListener('touchstart', event => {
@@ -835,6 +936,10 @@ export function createOverlayRouter(deps = {}) {
       holdImg = img;
       holdStartX = t.clientX;
       holdStartY = t.clientY;
+      if (!holdEndAttached) {
+        holdEndAttached = true;
+        documentRef.addEventListener('touchend', onDocTouchEnd, { passive: false });
+      }
       const rawName =
         img.getAttribute('data-file-name') ||
         img.getAttribute('alt') ||
@@ -871,31 +976,6 @@ export function createOverlayRouter(deps = {}) {
         cleanupHold();
       }
     }, { passive: true });
-
-    documentRef.addEventListener('touchend', event => {
-      if (!holdImg) return;
-      const wasReady = holdReady;
-      const fileToShare = readyFile;
-      const nameToShare = holdFileName;
-      const targetImg = holdImg;
-      cleanupHold();
-      if (!wasReady) return;
-      if (event.cancelable) {
-        try { event.preventDefault(); } catch { }
-      }
-      const openShare = async f => {
-        if (!f) return;
-        if (typeof navigatorRef.canShare === 'function' && !navigatorRef.canShare({ files: [f] })) return;
-        try {
-          await navigatorRef.share({ files: [f], title: nameToShare });
-        } catch { }
-      };
-      if (fileToShare) {
-        void openShare(fileToShare);
-      } else {
-        void buildCanvasFallbackFile(targetImg, nameToShare).then(openShare);
-      }
-    }, { passive: false });
 
     documentRef.addEventListener('touchcancel', cleanupHold, { passive: true });
   }
@@ -997,9 +1077,6 @@ export function createOverlayRouter(deps = {}) {
         slot.classList.add('active');
       }
       currentDy = Math.max(0, dy);
-      if (currentDy > PULL_START_DY && event.cancelable) {
-        event.preventDefault();
-      }
       const effDy = Math.max(0, currentDy - PULL_START_DY);
       const visualH = Math.min(96, Math.round(Math.pow(effDy, 0.72) * 1.8));
       slot.style.height = `${visualH}px`;
@@ -1047,9 +1124,11 @@ export function createOverlayRouter(deps = {}) {
       startY = t.clientY;
       currentDy = 0;
       lastStage = 0;
+      // Keep touchmove strictly passive on #mainViewport so iOS WKWebView never leaves its
+      // fast native compositor scroll thread when swiping up from scrollTop === 0.
       if (!pullMoveAttached) {
         pullMoveAttached = true;
-        vp.addEventListener('touchmove', onPullMove, { passive: false });
+        vp.addEventListener('touchmove', onPullMove, { passive: true });
       }
     }, { passive: true });
 
@@ -1125,6 +1204,7 @@ export function createOverlayRouter(deps = {}) {
 
   return {
     overlayStack,
+    cancelActiveSwipes,
     attachHistoryListeners,
     setFileSheetExpanded,
     toggleFileSheetExpanded,

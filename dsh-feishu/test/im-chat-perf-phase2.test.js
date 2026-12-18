@@ -502,12 +502,32 @@ test('List Scroll & Exit-Chat Smoothness: preserves DOM across mobile-chat-open,
   assert.equal(rowReplaceCalls, 2, 'deferred update flushes via 1-row patch once scroll settles')
   assert.equal(innerHtmlWrites, 1)
 
-  // 6. Source contracts: controller skips hidden mobile chat renders, overlay-router releases pull-refresh on upward swipe
+  // 6. Source contracts: controller skips hidden mobile chat & defers list normalization during scroll,
+  // overlay-router cancels swipe-back on chat exit and keeps #mainViewport pull-refresh strictly passive,
+  // triage-deck detaches window touchmove on idle, and .session-row avoids iOS content-visibility jumps.
   const controllerSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
   assert.match(controllerSrc, /const isChatStageVisible = Boolean/)
   assert.match(controllerSrc, /if \(activeSessionId && isChatStageVisible\)/)
+  assert.match(controllerSrc, /sessionListRenderer\.deferRenderWhileScrolling/)
+  assert.match(controllerSrc, /onBeforeCloseChat:\s*\(\)\s*=>\s*overlayRouter\?\.cancelActiveSwipes\?\.\(\)/)
+
   const overlaySrc = readFileSync(resolve(process.cwd(), 'hub/web/src/ui/overlay-router.js'), 'utf8')
   assert.match(overlaySrc, /if \(dy < -2 \|\| vp\.scrollTop > 0\.5\)/)
+  assert.match(overlaySrc, /vp\.addEventListener\('touchmove', onPullMove, \{ passive: true \}\)/)
+  assert.match(overlaySrc, /function cancelActiveSwipes\(\)/)
+  assert.match(overlaySrc, /!tracking \|\| !documentRef\.body\.classList\.contains\('mobile-chat-open'\)/)
+  assert.match(overlaySrc, /\.back-btn, \.chat-navbar button/)
+
+  const triageSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/triage-deck.js'), 'utf8')
+  assert.match(triageSrc, /detachHdrTouchMove\(\)/)
+  assert.match(triageSrc, /detachCardTouchMove\(\)/)
+
+  const navSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/chat/chat-reading-and-nav.js'), 'utf8')
+  assert.match(navSrc, /chatDomReleaseTimer/)
+  assert.match(navSrc, /onBeforeCloseChat\?\.\(\)/)
+
   const cssSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/styles/app.css'), 'utf8')
-  assert.match(cssSrc, /content-visibility:\s*auto;/)
+  const sessionRowCss = cssSrc.slice(cssSrc.indexOf('.session-row {'), cssSrc.indexOf('.session-row.pinned-row'))
+  assert.doesNotMatch(sessionRowCss, /content-visibility:\s*auto/, '.session-row must NOT use content-visibility: auto (causes 25+ scrollHeight jumps on iOS)')
+  assert.match(cssSrc, /\.session-list\s*\{[\s\S]*?touch-action:\s*pan-y;/)
 })

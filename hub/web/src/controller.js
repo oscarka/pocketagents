@@ -638,6 +638,7 @@ export function initHubController() {
     renderSessionList: sessions => renderSessionList(sessions),
     trackOverlay: (k, fn) => trackOverlay(k, fn),
     dismissOverlay: (k, fn) => dismissOverlay(k, fn),
+    onBeforeCloseChat: () => overlayRouter?.cancelActiveSwipes?.(),
     closeSheet: id => closeSheet(id),
     maybeShowSwipeHint: () => maybeShowSwipeHint(),
     stopVoiceInput,
@@ -1420,6 +1421,19 @@ export function initHubController() {
       if (isMobileChatFullscreen) {
         // Mobile fullscreen chat covers the session list; skip O(N) normalization without wiping
         // `lastRenderedListKey` so exiting chat back to the list avoids a synchronous 89-row innerHTML rebuild.
+      } else if (
+        !isDesktopSplitLayout() &&
+        sessionListRenderer.isListUserScrolling() &&
+        mainVp?.querySelector?.('.session-list')
+      ) {
+        // Skip O(N) normalization + filter strip + list diff entirely while user's finger or iOS
+        // momentum scroll is active; flush cleanly once the scroll settles.
+        sessionListRenderer.deferRenderWhileScrolling(() => {
+          if (currentTab !== 'chats' || document.body.classList.contains('mobile-chat-open')) return;
+          const settledSessions = getNormalizedSessions();
+          renderProjectStrip(settledSessions);
+          renderSessionList(settledSessions);
+        });
       } else {
         normalizedSessions = getNormalizedSessions();
         renderProjectStrip(normalizedSessions);

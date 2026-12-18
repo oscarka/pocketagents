@@ -1484,8 +1484,18 @@ export function createTriageDeckController(deps) {
     let hStartAt = 0;
     let hStartHeight = 0;
     let hOverlayHeight = 0;
+    let hTouchMoveAttached = false;
 
-    function onHdrStart(clientY, target) {
+    const onWindowHdrTouchMove = e => {
+      if (hDragging && e.touches?.[0]) onHdrMove(e.touches[0].clientY, e);
+    };
+    const detachHdrTouchMove = () => {
+      if (!hTouchMoveAttached) return;
+      hTouchMoveAttached = false;
+      try { window.removeEventListener('touchmove', onWindowHdrTouchMove); } catch { }
+    };
+
+    function onHdrStart(clientY, target, isTouch = false) {
       if (target?.closest?.('button')) return;
       hDragging = true;
       hStartY = clientY;
@@ -1494,6 +1504,10 @@ export function createTriageDeckController(deps) {
       hOverlayHeight = modal.getBoundingClientRect().height || window.innerHeight || 700;
       hStartHeight = sheet.getBoundingClientRect().height || hOverlayHeight * 0.68;
       sheet.classList.add('sheet-dragging');
+      if (isTouch && !hTouchMoveAttached) {
+        hTouchMoveAttached = true;
+        window.addEventListener('touchmove', onWindowHdrTouchMove, { passive: false });
+      }
     }
 
     function onHdrMove(clientY, ev) {
@@ -1514,6 +1528,7 @@ export function createTriageDeckController(deps) {
     }
 
     function onHdrEnd() {
+      detachHdrTouchMove();
       if (!hDragging) return;
       hDragging = false;
       const deltaY = hLastY - hStartY;
@@ -1542,16 +1557,13 @@ export function createTriageDeckController(deps) {
     }
 
     hdr.addEventListener('touchstart', e => {
-      if (e.touches?.[0]) onHdrStart(e.touches[0].clientY, e.target);
+      if (e.touches?.[0]) onHdrStart(e.touches[0].clientY, e.target, true);
     }, { passive: true });
-    window.addEventListener('touchmove', e => {
-      if (hDragging && e.touches?.[0]) onHdrMove(e.touches[0].clientY, e);
-    }, { passive: false });
-    window.addEventListener('touchend', onHdrEnd);
-    window.addEventListener('touchcancel', onHdrEnd);
+    window.addEventListener('touchend', onHdrEnd, { passive: true });
+    window.addEventListener('touchcancel', onHdrEnd, { passive: true });
 
     hdr.addEventListener('mousedown', e => {
-      if (e.button === 0) onHdrStart(e.clientY, e.target);
+      if (e.button === 0) onHdrStart(e.clientY, e.target, false);
     });
     window.addEventListener('mousemove', e => {
       if (hDragging) onHdrMove(e.clientY, null);
@@ -1566,20 +1578,19 @@ export function createTriageDeckController(deps) {
     let bLastY = 0;
     let bStartTop = 0;
     let bStartAt = 0;
+    let bTouchMoveAttached = false;
 
-    scrollBody.addEventListener('touchstart', e => {
-      if (!e.touches?.[0]) return;
-      bTracking = true;
-      bPullingDown = false;
-      bStartX = e.touches[0].clientX;
-      bStartY = e.touches[0].clientY;
-      bLastY = bStartY;
-      bStartTop = scrollBody.scrollTop;
-      bStartAt = Date.now();
-    }, { passive: true });
+    const detachBodyTouchMove = () => {
+      if (!bTouchMoveAttached) return;
+      bTouchMoveAttached = false;
+      try { scrollBody.removeEventListener('touchmove', onBodyTouchMove); } catch { }
+    };
 
-    scrollBody.addEventListener('touchmove', e => {
-      if (!bTracking || !e.touches?.[0]) return;
+    const onBodyTouchMove = e => {
+      if (!bTracking || !e.touches?.[0]) {
+        detachBodyTouchMove();
+        return;
+      }
       const cx = e.touches[0].clientX;
       const cy = e.touches[0].clientY;
       const bDx = cx - bStartX;
@@ -1601,9 +1612,25 @@ export function createTriageDeckController(deps) {
         sheet.classList.add('sheet-dragging');
         sheet.style.transform = `translateY(${Math.max(0, bDy * 0.78)}px)`;
       }
-    }, { passive: false });
+    };
+
+    scrollBody.addEventListener('touchstart', e => {
+      if (!e.touches?.[0]) return;
+      bTracking = true;
+      bPullingDown = false;
+      bStartX = e.touches[0].clientX;
+      bStartY = e.touches[0].clientY;
+      bLastY = bStartY;
+      bStartTop = scrollBody.scrollTop;
+      bStartAt = Date.now();
+      if (!bTouchMoveAttached) {
+        bTouchMoveAttached = true;
+        scrollBody.addEventListener('touchmove', onBodyTouchMove, { passive: false });
+      }
+    }, { passive: true });
 
     const finishBodyTouch = () => {
+      detachBodyTouchMove();
       if (!bTracking) return;
       bTracking = false;
       if (!bPullingDown) return;
@@ -1620,8 +1647,15 @@ export function createTriageDeckController(deps) {
         }
       }
     };
-    scrollBody.addEventListener('touchend', finishBodyTouch);
-    scrollBody.addEventListener('touchcancel', finishBodyTouch);
+    scrollBody.addEventListener('touchend', finishBodyTouch, { passive: true });
+    scrollBody.addEventListener('touchcancel', finishBodyTouch, { passive: true });
+    detachModalGestures = () => {
+      hDragging = false;
+      bTracking = false;
+      bPullingDown = false;
+      detachHdrTouchMove();
+      detachBodyTouchMove();
+    };
   }
 
   function openModalView({ title, bodyHtml, kind = '', sessionId = '', sigLen = 0, defaultExpanded = false }) {
@@ -1641,7 +1675,11 @@ export function createTriageDeckController(deps) {
     void hydrateMermaidDiagramsIn(scrollBody);
   }
 
+  let detachModalGestures = null;
+  let detachCardGestures = null;
+
   function closeDetailModal() {
+    try { detachModalGestures?.(); } catch { }
     activeModalKind = '';
     activeModalSessionId = '';
     lastModalRenderedLen = -1;
@@ -1670,7 +1708,21 @@ export function createTriageDeckController(deps) {
       }
     }
 
-    function onPointerStart(clientX, clientY, target) {
+    let cardTouchMoveAttached = false;
+    const onWindowCardTouchMove = e => {
+      if (isOpen && dragging && e.touches?.[0]) {
+        onPointerMove(e.touches[0].clientX, e.touches[0].clientY, e);
+      } else {
+        detachCardTouchMove();
+      }
+    };
+    const detachCardTouchMove = () => {
+      if (!cardTouchMoveAttached) return;
+      cardTouchMoveAttached = false;
+      try { window.removeEventListener('touchmove', onWindowCardTouchMove); } catch { }
+    };
+
+    function onPointerStart(clientX, clientY, target, isTouch = false) {
       if (!isOpen) return;
       if (document.getElementById('triageDetailModal')?.classList.contains('open')) return;
       if (target?.closest?.('.dsh-triage-custom, textarea, .dsh-triage-speak-controls')) return;
@@ -1688,6 +1740,10 @@ export function createTriageDeckController(deps) {
       rightDragUnlocked = false;
       clearInterval(rightDragHoldTimer);
       rightDragHoldTimer = null;
+      if (isTouch && !cardTouchMoveAttached) {
+        cardTouchMoveAttached = true;
+        window.addEventListener('touchmove', onWindowCardTouchMove, { passive: false });
+      }
     }
 
     function onPointerMove(clientX, clientY, ev) {
@@ -1796,6 +1852,7 @@ export function createTriageDeckController(deps) {
 
     function cleanupDragVisuals() {
       dragging = false;
+      detachCardTouchMove();
       clearInterval(rightDragHoldTimer);
       rightDragHoldTimer = null;
       document.getElementById('triageCardStack')?.classList.remove('dragging-right', 'dragging-left');
@@ -1871,16 +1928,17 @@ export function createTriageDeckController(deps) {
     }
 
     stackEl.addEventListener('touchstart', e => {
-      if (e.touches?.[0]) onPointerStart(e.touches[0].clientX, e.touches[0].clientY, e.target);
+      if (e.touches?.[0]) onPointerStart(e.touches[0].clientX, e.touches[0].clientY, e.target, true);
     }, { passive: true });
-    window.addEventListener('touchmove', e => {
-      if (isOpen && dragging && e.touches?.[0]) onPointerMove(e.touches[0].clientX, e.touches[0].clientY, e);
-    }, { passive: false });
-    window.addEventListener('touchend', onPointerEnd);
-    window.addEventListener('touchcancel', onPointerCancel);
+    window.addEventListener('touchend', onPointerEnd, { passive: true });
+    window.addEventListener('touchcancel', onPointerCancel, { passive: true });
+    detachCardGestures = () => {
+      dragging = false;
+      detachCardTouchMove();
+    };
 
     stackEl.addEventListener('mousedown', e => {
-      if (e.button === 0) onPointerStart(e.clientX, e.clientY, e.target);
+      if (e.button === 0) onPointerStart(e.clientX, e.clientY, e.target, false);
     });
     window.addEventListener('mousemove', e => {
       if (isOpen && dragging) onPointerMove(e.clientX, e.clientY, null);
@@ -1901,6 +1959,8 @@ export function createTriageDeckController(deps) {
         render({ force: true });
       },
       closeTriageDeckMode() {
+        try { detachCardGestures?.(); } catch { }
+        try { detachModalGestures?.(); } catch { }
         flushAllGraceCommits();
         stopLiveSpeechDictation(true);
         stopTriageSpeechIfActive();

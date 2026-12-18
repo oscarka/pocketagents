@@ -48,6 +48,7 @@ export function createChatReadingAndNavController(deps = {}) {
     renderSessionList = () => { },
     trackOverlay = () => { },
     dismissOverlay = (_k, fn) => fn?.(),
+    onBeforeCloseChat = () => { },
     closeSheet = () => { },
     maybeShowSwipeHint = () => { },
     stopVoiceInput = () => { },
@@ -67,6 +68,7 @@ export function createChatReadingAndNavController(deps = {}) {
   const pendingRestoreMetaBySession = new Map();
 
   let chatPaintSyncTimer = null;
+  let chatDomReleaseTimer = null;
   // Single-owner scroll state machine — at most ONE mode controls #chatMessages scrollTop:
   //   'follow_bottom'      — live running/approval output or user pinned at bottom
   //   'anchor_latest_turn' — idle/finished chat anchored at latest .bubble.user start until user interacts
@@ -565,6 +567,10 @@ export function createChatReadingAndNavController(deps = {}) {
   }
 
   function openChat(sessionId, opts = {}) {
+    if (chatDomReleaseTimer) {
+      clearTimeout(chatDomReleaseTimer);
+      chatDomReleaseTimer = null;
+    }
     const found = findSessionGlobal(sessionId);
     if (!found) return;
     const prevSessionId = getActiveSessionId();
@@ -785,6 +791,19 @@ export function createChatReadingAndNavController(deps = {}) {
   }
 
   function rawCloseChat() {
+    try { onBeforeCloseChat?.(); } catch { }
+    if (chatPaintSyncTimer) {
+      clearTimeout(chatPaintSyncTimer);
+      chatPaintSyncTimer = null;
+    }
+    if (chatScrollIdleTimer) {
+      clearTimeout(chatScrollIdleTimer);
+      chatScrollIdleTimer = null;
+    }
+    chatUserTouchActive = false;
+    lastUserScrollActivityAt = 0;
+    chatTouchDownAt = 0;
+    pendingChatRenderAfterTouch = false;
     const activeSessionId = getActiveSessionId();
     if (activeSessionId) {
       captureLeavingSessionReadingState(activeSessionId);
@@ -806,6 +825,24 @@ export function createChatReadingAndNavController(deps = {}) {
     renderProjectStrip(nextSessions);
     renderSessionList(nextSessions);
     getTriageCtrl()?.onStateUpdated?.();
+    // Release heavy chat DOM nodes (markdown, code blocks, SVGs) once the 240ms slide-out ends
+    // so closed chats never linger in memory or inside the iOS WebShell MutationObserver tree.
+    if (chatDomReleaseTimer) clearTimeout(chatDomReleaseTimer);
+    if (!isDesktopSplitLayout()) {
+      const setT = windowRef?.setTimeout || setTimeout;
+      chatDomReleaseTimer = setT(() => {
+        chatDomReleaseTimer = null;
+        if (isChatStageCurrentlyOpen()) return;
+        const box = documentRef?.getElementById?.('chatMessages');
+        if (box && box.innerHTML) {
+          teardownMediaElementsIn(box);
+          box.innerHTML = '';
+        }
+      }, 280);
+      if (typeof chatDomReleaseTimer?.unref === 'function') {
+        chatDomReleaseTimer.unref();
+      }
+    }
   }
 
   function closeMobileChat() {

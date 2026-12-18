@@ -378,7 +378,11 @@ export function createChatStageRenderer(deps = {}) {
       if (getActiveSessionId() !== sessionId) return false;
       const cls = documentRef?.body?.classList;
       if (!cls || typeof cls.contains !== 'function') return true;
-      return Boolean(cls.contains('mobile-chat-open') || cls.contains('DesktopSplitMode'));
+      if (cls.contains('mobile-chat-open') || cls.contains('DesktopSplitMode')) return true;
+      if (cls.contains('PhoneFrameMode') || cls.contains('native-ios-shell')) return false;
+      const chatEl = documentRef?.getElementById?.('chatFullscreen');
+      if (chatEl?.classList?.contains?.('open')) return true;
+      return true;
     };
     const isFreshEnoughToSkip = entry => {
       if (!entry || !Array.isArray(entry.transcript) || entry.transcript.length === 0) return false;
