@@ -459,7 +459,9 @@ export const commandsAndSharesMethods = {
         }
         host.recentResults = host.recentResults ?? []
         host.recentResults.push(cancelledRes)
-        this.commandResultsById.set(targetId, { hostId: host.hostId, ...cancelledRes })
+        const storedCancelled = { hostId: host.hostId, ...cancelledRes }
+        this.commandResultsById.set(targetId, storedCancelled)
+        this.notifyCommandResultWaiters?.(targetId, storedCancelled)
         void this.persist()
         this.emitStateChange('command_cancelled')
         return { ok: true, cancelled: true, commandId: targetId, hostId: host.hostId }
@@ -627,6 +629,7 @@ export const commandsAndSharesMethods = {
     const host = this.hosts.get(hostId)
     if (res.type === 'revert_to_step' && res.ok && res.agentId) {
       this.fullTranscriptCache.delete(`${hostId}:${res.agentId}`)
+      this.transcriptStore?.delete(hostId, res.agentId)
     }
     if (res.type === 'load_full_transcript' && res.ok && res.agentId && Array.isArray(res.transcript)) {
       const liveTask = (host?.bridgeState?.tasks || []).find(t => t?.id === res.agentId)
@@ -637,6 +640,13 @@ export const commandsAndSharesMethods = {
         sessionRev: liveTask?.sessionRev || '',
         totalCount: Number(res.totalCount) || res.transcript.length,
         transcript: res.transcript,
+      })
+      this.transcriptStore?.put(hostId, res.agentId, {
+        transcript: res.transcript,
+        sessionRev: liveTask?.sessionRev || '',
+        totalCount: Number(res.totalCount) || res.transcript.length,
+        at: now,
+        force: true,
       })
       while (this.fullTranscriptCache.size > 80) {
         const oldestKey = this.fullTranscriptCache.keys().next().value

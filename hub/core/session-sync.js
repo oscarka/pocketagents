@@ -478,6 +478,22 @@ export const sessionSyncMethods = {
           if (payload.bridgeStateSig) {
             record._lastBridgeStateSig = String(payload.bridgeStateSig)
           }
+          if (this.transcriptStore && Array.isArray(payload.bridgeState?.tasks)) {
+            for (const task of payload.bridgeState.tasks) {
+              if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) continue
+              if (task.wireTruncated || task.historyTextTruncated) continue
+              this.transcriptStore.put(hostId, task.id, {
+                transcript: task.transcript,
+                sessionRev: task.sessionRev || '',
+                totalCount: Math.max(
+                  Number(task.totalTranscriptCount) || 0,
+                  Number(task.messageCount) || 0,
+                  task.transcript.length,
+                ),
+                at: now,
+              })
+            }
+          }
         } else if (payload.liteHeartbeat && record.bridgeState && payload.systemTelemetry) {
           record.bridgeState.systemTelemetry = payload.systemTelemetry
         }
@@ -537,7 +553,9 @@ export const sessionSyncMethods = {
         }
         if (res?.id) {
           // Strip oversized transcripts after 120 entries / store with timestamp for janitor TTL expiry
-          this.commandResultsById.set(res.id, { hostId, ...lightResForById, _cachedAt: now })
+          const storedCmdResult = { hostId, ...lightResForById, _cachedAt: now }
+          this.commandResultsById.set(res.id, storedCmdResult)
+          this.notifyCommandResultWaiters?.(res.id, storedCmdResult)
           while (this.commandResultsById.size > 120) {
             const oldest = this.commandResultsById.keys().next().value
             if (!oldest) break

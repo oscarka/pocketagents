@@ -323,7 +323,9 @@ export const persistenceAndFileMethods = {
           record.recentResults.splice(0, record.recentResults.length - 25)
         }
         if (cmd.id) {
-          this.commandResultsById.set(cmd.id, { hostId: record.hostId, ...expiredRes })
+          const storedExpired = { hostId: record.hostId, ...expiredRes }
+          this.commandResultsById.set(cmd.id, storedExpired)
+          this.notifyCommandResultWaiters?.(cmd.id, storedExpired)
         }
         continue
       }
@@ -510,15 +512,18 @@ export const persistenceAndFileMethods = {
   },
 
   async flushPersist() {
+    let out
     if (this._persistTimer) {
       clearTimeout(this._persistTimer)
       this._persistTimer = null
-      return this.persist()
+      out = await this.persist()
+    } else if (this._persistInFlight) {
+      out = await this._persistInFlight
     }
-    if (this._persistInFlight) {
-      return this._persistInFlight
+    if (this.transcriptStore) {
+      await this.transcriptStore.flush()
     }
-    return undefined
+    return out
   },
 
   async persist() {

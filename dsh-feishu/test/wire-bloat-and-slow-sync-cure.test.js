@@ -226,7 +226,7 @@ test('client timeouts, SSE health window, and hydration banner prevent cross-oce
 
   // Never abort /transcript?compact=1 at 6s or /api/commands at 4s on cross-ocean cellular links
   assert.match(rendererSrc, /fetchJsonWithTimeout\(url,\s*18000\)/)
-  assert.match(rendererSrc, /\/api\/commands\/\$\{encodeURIComponent\(cmdId\)\}\?compact=1`,\s*15000/)
+  assert.match(rendererSrc, /\/api\/commands\/\$\{encodeURIComponent\(cmdId\)\}\?compact=1&waitMs=\$\{remainingMs\}`,\s*\n\s*remainingMs \+ 6000/)
   assert.match(syncSrc, /fetchStateOnceWithTimeout\(timeoutMs = 20000/)
   assert.match(syncSrc, /now\(\) - activeFetchStartedAt >= 6000/)
 

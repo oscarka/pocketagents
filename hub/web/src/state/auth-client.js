@@ -10,6 +10,7 @@ export function createAuthClient(deps = {}) {
     fetchState = async () => ({ ok: false }),
     connectSSE = () => {},
     setConnectionBanner = () => {},
+    onAuthCleared = null,
     showToast = () => {},
     fetchImpl = (...args) => globalThis.fetch(...args),
     storage = typeof localStorage !== 'undefined' ? localStorage : null,
@@ -191,6 +192,8 @@ export function createAuthClient(deps = {}) {
           throw new Error('Superseded');
         }
         authLockConfirmed = true;
+        removeStorage('dsh_hub_state_cache_v1');
+        try { onAuthCleared?.(); } catch { }
         closeSSE();
         toggleAuthOverlay(true);
         throw new Error('Unauthorized');
@@ -278,6 +281,8 @@ export function createAuthClient(deps = {}) {
       if (!check.ok) {
         if (check.unauthorized) {
           removeStorage('dsh_hub_token');
+          removeStorage('dsh_hub_state_cache_v1');
+          try { onAuthCleared?.(); } catch { }
           authLockConfirmed = true;
           showToast('❌ 访问密码或配对码不正确，请重试');
           toggleAuthOverlay(true);
@@ -299,6 +304,8 @@ export function createAuthClient(deps = {}) {
       if (!state.ok && !state.superseded) {
         if (state.unauthorized) {
           removeStorage('dsh_hub_token');
+          removeStorage('dsh_hub_state_cache_v1');
+          try { onAuthCleared?.(); } catch { }
           authLockConfirmed = true;
           showToast('❌ 访问密码校验已失效，请重新输入');
           toggleAuthOverlay(true);
@@ -316,6 +323,8 @@ export function createAuthClient(deps = {}) {
 
   function lockAndLogout() {
     removeStorage('dsh_hub_token');
+    removeStorage('dsh_hub_state_cache_v1');
+    try { onAuthCleared?.(); } catch { }
     authLockConfirmed = true;
     closeSSE();
     toggleAuthOverlay(true);

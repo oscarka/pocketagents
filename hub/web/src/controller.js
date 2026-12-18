@@ -78,6 +78,7 @@ import {
   matchesOptimisticUserText,
 } from './state/session-store';
 import { createSyncEngine } from './state/sync-engine';
+import { createLocalTranscriptStore } from './state/local-transcript-db';
 import { createInlineMediaController } from './media/inline-media';
 import { createVideoPlaybackController } from './media/video-playback';
 import { createHtmlSandboxController } from './media/html-sandbox-controller';
@@ -195,6 +196,7 @@ export function initHubController() {
 
   // ==================== 1. 鉴权、状态中心与实时同步引擎 (Wave 2 模块化装配) ====================
   let syncEngine = null;
+  let localTranscriptStore = null;
   let filePreviewCtrl = null;
   let fileExportCtrl = null;
   let videoPlaybackCtrl = null;
@@ -234,6 +236,7 @@ export function initHubController() {
     fetchState: opts => (syncEngine ? syncEngine.fetchState(opts) : Promise.resolve({ ok: false })),
     connectSSE: () => syncEngine?.connectSSE(),
     setConnectionBanner: (disconnected, msg) => syncEngine?.setConnectionBanner(disconnected, msg),
+    onAuthCleared: () => { void localTranscriptStore?.clearAll(); },
     showToast: msg => showToast(msg),
   });
   const {
@@ -279,6 +282,11 @@ export function initHubController() {
     findSessionGlobal,
   } = sessionStore;
 
+  localTranscriptStore = createLocalTranscriptStore({
+    memoryMirrorMap: hydratedWireTranscriptBySession,
+    ...(isDemoMode ? { indexedDBImpl: null } : {}),
+  });
+
   syncEngine = createSyncEngine({
     isDemoMode,
     urlParams,
@@ -296,6 +304,7 @@ export function initHubController() {
     flushPendingDeepLink: () => flushPendingDeepLink(),
     ensureLocalPushSubscriptionSynced: () => ensureLocalPushSubscriptionSynced(),
     hasActiveUserInputInProgress: () => hasActiveUserInputInProgress(),
+    isUserInteracting: () => Boolean(chatNavCtrl?.isChatUserScrolling?.()),
     clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
     onSseConnectGoalCopilotProbe: () => {
       if (typeof goalCopilotUi !== 'undefined' && !goalCopilotUi.getPluginConfig().loaded) {
@@ -779,6 +788,7 @@ export function initHubController() {
     getNormalizedSessions,
     findSessionGlobal,
     hydratedWireTranscriptBySession,
+    localTranscriptStore,
     expandedTranscriptBySession,
     hostHydratedSessionRevBySession,
     apiFetch,
@@ -819,6 +829,7 @@ export function initHubController() {
     getDismissedAgyCliBannerHosts: () => hostMgmtCtrl?.dismissedAgyCliBannerHosts || new Set(),
     expandedTranscriptBySession,
     hydratedWireTranscriptBySession,
+    localTranscriptStore,
     hydratingWireSessionIds,
     hostHydratedSessionRevBySession,
     artifactsExpandedSessionIds,
@@ -1015,6 +1026,8 @@ export function initHubController() {
   sessionListRenderer = createSessionListRenderer({
     isDemoMode,
     getHubState: () => sessionStore.getHubState(),
+    getLangPref: () => langPref,
+    applyLangToDom,
     getCurrentHostId: () => currentHostId,
     getCurrentProject: () => currentProject,
     setCurrentProject: p => { currentProject = p; },
@@ -1447,7 +1460,22 @@ export function initHubController() {
       renderAntigravityPluginSheetBody();
     }
     triageCtrl?.onStateUpdated();
-    applyLangToDom(document.body, langPref);
+    if (langPref === 'en') {
+      const topHostNameEl = document.getElementById('topHostName');
+      if (topHostNameEl) applyLangToDom(topHostNameEl, langPref);
+      if (turboBtn) applyLangToDom(turboBtn, langPref);
+      if (currentTab === 'files' && mainVp) applyLangToDom(mainVp, langPref);
+      if (filePreviewCtrl.getDesktopStageMode() === 'code') {
+        const codePane = document.getElementById('desktopStageCodePane');
+        if (codePane) applyLangToDom(codePane, langPref);
+      }
+      const inChatSheetEl = document.getElementById('inChatFileSheet');
+      if (inChatSheetEl?.classList.contains('open')) applyLangToDom(inChatSheetEl, langPref);
+      const hostSheetEl = document.getElementById('hostSheet');
+      if (hostSheetEl?.classList.contains('open')) applyLangToDom(hostSheetEl, langPref);
+      const pluginSheetEl = document.getElementById('pluginDetailSheet');
+      if (pluginSheetEl?.classList.contains('open')) applyLangToDom(pluginSheetEl, langPref);
+    }
   }
 
   // ==================== 5-11. 列表、新建任务、会话操作与主机面板 (已抽离至 features/*.js) ====================
@@ -2672,6 +2700,13 @@ export function initHubController() {
     if (cachedSnapshot) {
       sessionStore.setHubState(cachedSnapshot);
     }
+    // 异步从 IndexedDB 预热最近 24 条会话全文到内存镜像（~2ms，不阻塞主线程），点开最近聊天 0ms 出全文
+    void localTranscriptStore.preloadRecent(24).then(({ loaded }) => {
+      if (loaded > 0 && activeSessionId) {
+        chatStageRenderer?.invalidateChatKey();
+        renderAll();
+      }
+    });
   }
   try {
     initWechatVoiceMode();

@@ -37,6 +37,7 @@ export function createSyncEngine(deps = {}) {
     flushPendingDeepLink = () => {},
     ensureLocalPushSubscriptionSynced = async () => {},
     hasActiveUserInputInProgress = () => false,
+    isUserInteracting = () => false,
     clearHomeScreenAppBadge = () => {},
     onSseConnectGoalCopilotProbe = () => {},
     onFastApprovalUpdate = null,
@@ -136,25 +137,34 @@ export function createSyncEngine(deps = {}) {
       flushCachedHubStateSnapshot(state, ts);
       return;
     }
-    if (ts - lastSavedStateCacheAt < 5000) return;
+    if (ts - lastSavedStateCacheAt < 15000) return;
     pendingIdleSnapshotState = state;
     if (pendingIdleSnapshotHandle != null) return;
+    const scheduleIdleSave = (delayMs = 350) => {
+      if (windowRef && typeof windowRef.requestIdleCallback === 'function' && delayMs <= 350) {
+        pendingIdleSnapshotUsesRic = true;
+        pendingIdleSnapshotHandle = windowRef.requestIdleCallback(runIdleSave, { timeout: 1500 });
+      } else if (windowRef && typeof windowRef.setTimeout === 'function') {
+        pendingIdleSnapshotUsesRic = false;
+        pendingIdleSnapshotHandle = windowRef.setTimeout(runIdleSave, delayMs);
+      } else {
+        runIdleSave();
+      }
+    };
     const runIdleSave = () => {
       pendingIdleSnapshotHandle = null;
       pendingIdleSnapshotUsesRic = false;
       const latest = pendingIdleSnapshotState;
+      if (!latest) return;
+      // Avoid synchronous localStorage.setItem while user is actively scrolling on iOS WKWebView
+      if (isUserInteracting()) {
+        scheduleIdleSave(800);
+        return;
+      }
       pendingIdleSnapshotState = null;
-      if (latest) flushCachedHubStateSnapshot(latest, now());
+      flushCachedHubStateSnapshot(latest, now());
     };
-    if (windowRef && typeof windowRef.requestIdleCallback === 'function') {
-      pendingIdleSnapshotUsesRic = true;
-      pendingIdleSnapshotHandle = windowRef.requestIdleCallback(runIdleSave, { timeout: 1200 });
-    } else if (windowRef && typeof windowRef.setTimeout === 'function') {
-      pendingIdleSnapshotUsesRic = false;
-      pendingIdleSnapshotHandle = windowRef.setTimeout(runIdleSave, 350);
-    } else {
-      runIdleSave();
-    }
+    scheduleIdleSave(350);
   }
 
   function scheduleDeltaRender() {

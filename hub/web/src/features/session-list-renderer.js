@@ -15,6 +15,8 @@ export function createSessionListRenderer(deps = {}) {
   const {
     isDemoMode = false,
     getHubState = () => ({ hosts: [] }),
+    getLangPref = () => 'zh',
+    applyLangToDom = null,
     getCurrentHostId = () => 'ALL_HOSTS',
     getCurrentProject = () => 'ALL',
     setCurrentProject = () => {},
@@ -116,6 +118,9 @@ export function createSessionListRenderer(deps = {}) {
       ...projects.map(p => `<button class="filter-pill ${currentProject === p ? 'active' : ''}" title="${esc(p)}" onclick="selectProject('${escJsStr(p)}')">${esc(formatCompactProjectLabel(p, nowDate))} <span class="count">${counts[p]}</span></button>`),
     ].join('');
     strip.scrollLeft = prevScrollLeft;
+    if (getLangPref() === 'en' && typeof applyLangToDom === 'function') {
+      applyLangToDom(strip, 'en');
+    }
   }
 
   function renderSessionList(sessionsArg) {
@@ -417,6 +422,9 @@ export function createSessionListRenderer(deps = {}) {
         </div>
       `;
     viewport.scrollTop = prevScrollTop;
+    if (getLangPref() === 'en' && typeof applyLangToDom === 'function') {
+      applyLangToDom(viewport, 'en');
+    }
   }
 
   function dismissStep6QrBanner() {

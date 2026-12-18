@@ -2555,7 +2555,9 @@ export function createHubServer({
         const hostId = decodeURIComponent(sessTranscriptMatch[1])
         const agentId = decodeURIComponent(sessTranscriptMatch[2])
         const compact = urlObj.searchParams.get('compact') === '1'
-        const full = hub.getSessionFullTranscript(hostId, agentId, { compact })
+        const ifRev = urlObj.searchParams.get('rev') || ''
+        const ifCount = Number(urlObj.searchParams.get('count')) || 0
+        const full = await hub.getSessionFullTranscriptAsync(hostId, agentId, { compact, ifRev, ifCount })
         if (!full) {
           return { status: 404, json: { ok: false, error: 'Session transcript not found' } }
         }
@@ -2578,7 +2580,11 @@ export function createHubServer({
       if (method === 'GET' && cmdResultMatch) {
         const cmdId = decodeURIComponent(cmdResultMatch[1])
         const compact = urlObj.searchParams.get('compact') === '1'
-        const rawResult = hub.getCommandResult(cmdId)
+        const waitMs = Math.min(15_000, Math.max(0, Number(urlObj.searchParams.get('waitMs')) || 0))
+        let rawResult = hub.getCommandResult(cmdId)
+        if (!rawResult && waitMs > 0) {
+          rawResult = await hub.waitForCommandResult(cmdId, waitMs, { signal })
+        }
         const result =
           compact && rawResult && Array.isArray(rawResult.transcript)
             ? {

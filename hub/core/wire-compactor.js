@@ -673,6 +673,7 @@ export const wireCompactorMethods = {
             fromCache = false
             staleCache = true
             this.fullTranscriptCache.delete(`${cleanHostId}:${cleanAgentId}`)
+            this.transcriptStore?.delete(cleanHostId, cleanAgentId)
           }
         }
       }
@@ -731,6 +732,74 @@ export const wireCompactorMethods = {
       sessionRev: liveTask?.sessionRev || cached?.sessionRev || '',
       transcript: outTranscript,
     }
+  },
+
+  async getSessionFullTranscriptAsync(hostId, agentId, { compact = false, ifRev = '', ifCount = 0 } = {}) {
+    const cleanHostId = String(hostId ?? '').trim()
+    const cleanAgentId = String(agentId ?? '').trim()
+    if (!cleanHostId || !cleanAgentId) return null
+    const cacheKey = `${cleanHostId}:${cleanAgentId}`
+    let fromDiskStore = false
+    if (!this.fullTranscriptCache.has(cacheKey) && this.transcriptStore) {
+      const persisted = await this.transcriptStore.getAsync(cleanHostId, cleanAgentId)
+      if (persisted && Array.isArray(persisted.transcript) && persisted.transcript.length > 0) {
+        this.fullTranscriptCache.set(cacheKey, {
+          at: persisted.at || this.now(),
+          cachedAt: this.now(),
+          sessionRev: persisted.sessionRev || '',
+          totalCount: Number(persisted.totalCount) || persisted.transcript.length,
+          transcript: persisted.transcript,
+        })
+        fromDiskStore = true
+      }
+    }
+    const full = this.getSessionFullTranscript(cleanHostId, cleanAgentId, { compact })
+    if (!full) return null
+
+    if (
+      this.transcriptStore &&
+      !full.maybeTruncated &&
+      Array.isArray(full.transcript) &&
+      full.transcript.length > 0
+    ) {
+      const cachedAfter = this.fullTranscriptCache.get(cacheKey)
+      const baseTr =
+        compact &&
+        cachedAfter &&
+        Array.isArray(cachedAfter.transcript) &&
+        cachedAfter.transcript.length > full.transcript.length
+          ? cachedAfter.transcript
+          : full.transcript
+      this.transcriptStore.put(cleanHostId, cleanAgentId, {
+        transcript: baseTr,
+        sessionRev: full.sessionRev || '',
+        totalCount: full.totalCount,
+        at: this.now(),
+      })
+    }
+
+    const cleanIfRev = String(ifRev || '').trim()
+    const cleanIfCount = Math.max(0, Number(ifCount) || 0)
+    if (
+      cleanIfRev &&
+      full.sessionRev &&
+      cleanIfRev === full.sessionRev &&
+      !full.maybeTruncated &&
+      cleanIfCount >= full.transcript.length
+    ) {
+      return {
+        ok: true,
+        unchanged: true,
+        hostId: cleanHostId,
+        agentId: cleanAgentId,
+        sessionRev: full.sessionRev,
+        totalCount: full.totalCount,
+        hasMore: full.hasMore,
+        fromCache: full.fromCache,
+        fromDiskStore,
+      }
+    }
+    return fromDiskStore ? { ...full, fromDiskStore: true } : full
   },
 
   getFullState({ lite = false, activeSessionId = '' } = {}) {

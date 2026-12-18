@@ -214,6 +214,7 @@ export function createChatStageRenderer(deps = {}) {
     getDismissedAgyCliBannerHosts = () => new Set(),
     expandedTranscriptBySession = new Map(),
     hydratedWireTranscriptBySession = new Map(),
+    localTranscriptStore = null,
     hydratingWireSessionIds = new Set(),
     hostHydratedSessionRevBySession = new Map(),
     artifactsExpandedSessionIds = new Set(),
@@ -367,31 +368,81 @@ export function createChatStageRenderer(deps = {}) {
     if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId)) return;
     const hostObj = (getHubState()?.hosts || []).find(h => h && h.hostId === hostId);
     const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
-    const existing = hydratedWireTranscriptBySession.get(sessionId);
-    const existingStillTruncated = Boolean(
-      existing &&
-      !existing.complete &&
-      (isLikelyTruncatedReplyText(existing.transcript) || hasTruncatedEarlierTurnText(existing.transcript))
-    );
-    const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
-    const hostCooldownMs = prevHostAttempt?.succeeded === false ? 12000 : 60000;
-    const alreadyTriedHostRecently = Boolean(
-      prevHostAttempt &&
-      (!sessionRev || !prevHostAttempt.sessionRev || prevHostAttempt.sessionRev === sessionRev) &&
-      (now() - (prevHostAttempt.at || 0) < hostCooldownMs)
-    );
-    const revChanged = Boolean(sessionRev && existing?.sessionRev && existing.sessionRev !== sessionRev);
-    if (
-      existing &&
-      !revChanged &&
-      (!existingStillTruncated || !hostOnline || alreadyTriedHostRecently) &&
-      (!sessionRev || existing.sessionRev === sessionRev || (now() - (existing.fetchedAt || 0) < 20000))
-    ) {
+    const persistHydratedEntry = entry => {
+      hydratedWireTranscriptBySession.set(sessionId, entry);
+      if (localTranscriptStore && typeof localTranscriptStore.put === 'function') {
+        void localTranscriptStore.put(sessionId, { ...entry, hostId });
+      }
+    };
+    const isFreshEnoughToSkip = entry => {
+      if (!entry || !Array.isArray(entry.transcript) || entry.transcript.length === 0) return false;
+      const stillTruncated = Boolean(
+        !entry.complete &&
+        (isLikelyTruncatedReplyText(entry.transcript) || hasTruncatedEarlierTurnText(entry.transcript))
+      );
+      const prevHost = hostHydratedSessionRevBySession.get(sessionId);
+      const cooldownMs = prevHost?.succeeded === false ? 12000 : 60000;
+      const triedHost = Boolean(
+        prevHost &&
+        (!sessionRev || !prevHost.sessionRev || prevHost.sessionRev === sessionRev) &&
+        (now() - (prevHost.at || 0) < cooldownMs)
+      );
+      const revChangedNow = Boolean(sessionRev && entry.sessionRev && entry.sessionRev !== sessionRev);
+      return Boolean(
+        !revChangedNow &&
+        (!stillTruncated || !hostOnline || triedHost) &&
+        (!sessionRev || entry.sessionRev === sessionRev || (now() - (entry.fetchedAt || 0) < 20000))
+      );
+    };
+
+    let existing = hydratedWireTranscriptBySession.get(sessionId);
+    if (isFreshEnoughToSkip(existing)) {
       return;
     }
+    const prevHostAttempt = hostHydratedSessionRevBySession.get(sessionId);
+    const hostCooldownMs = prevHostAttempt?.succeeded === false ? 12000 : 60000;
     hydratingWireSessionIds.add(sessionId);
+    let skippedNetworkRender = false;
     try {
-      const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1`;
+      // 1. Instant local IndexedDB lookup (~1-2ms) before touching Cloud Hub or waking the host
+      if (!existing && localTranscriptStore && typeof localTranscriptStore.get === 'function') {
+        try {
+          const localHit = await localTranscriptStore.get(sessionId, { hostId });
+          if (localHit && Array.isArray(localHit.transcript) && localHit.transcript.length > 0) {
+            existing = localHit;
+            if (getActiveSessionId() === sessionId || getTriageCtrl()?.isOpen?.()) {
+              lastRenderedChatKey = '';
+              renderAll();
+              if (
+                getActiveSessionId() === sessionId &&
+                (
+                  getChatPinnedToBottom() ||
+                  isAnchorLatestReplyPending(sessionId) ||
+                  pendingRestoreScrollBySession.has(sessionId)
+                )
+              ) {
+                scheduleChatPaintAndScrollSync(sessionId);
+              }
+            }
+            // If IndexedDB already holds the exact complete sessionRev reported by SSE/state, skip HTTP completely
+            if (
+              existing.complete &&
+              sessionRev &&
+              existing.sessionRev === sessionRev &&
+              !isLikelyTruncatedReplyText(existing.transcript) &&
+              !hasTruncatedEarlierTurnText(existing.transcript)
+            ) {
+              skippedNetworkRender = true;
+              return;
+            }
+          }
+        } catch { }
+      }
+
+      const revSuffix = existing?.complete && existing?.sessionRev
+        ? `&rev=${encodeURIComponent(existing.sessionRev)}${Array.isArray(existing.transcript) && existing.transcript.length > 0 ? `&count=${existing.transcript.length}` : ''}`
+        : '';
+      const url = `/api/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/transcript?compact=1${revSuffix}`;
       let data = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
@@ -403,6 +454,13 @@ export function createChatStageRenderer(deps = {}) {
           }
         }
       }
+      if (data?.ok && data.unchanged === true && existing) {
+        existing.fetchedAt = now();
+        if (data.sessionRev) existing.sessionRev = data.sessionRev;
+        existing.complete = true;
+        skippedNetworkRender = true;
+        return;
+      }
       const effectiveRev = data?.sessionRev || sessionRev || '';
       const cloudTr = data?.ok && Array.isArray(data.transcript) ? data.transcript : [];
       const cloudLooksTruncated = Boolean(
@@ -411,7 +469,16 @@ export function createChatStageRenderer(deps = {}) {
         isLikelyTruncatedReplyText(cloudTr) ||
         hasTruncatedEarlierTurnText(cloudTr)
       );
-      if (cloudTr.length > 0) {
+      const localAlreadyCompleteForRev = Boolean(
+        existing?.complete &&
+        effectiveRev &&
+        existing.sessionRev === effectiveRev &&
+        Array.isArray(existing.transcript) &&
+        existing.transcript.length >= cloudTr.length &&
+        !isLikelyTruncatedReplyText(existing.transcript) &&
+        !hasTruncatedEarlierTurnText(existing.transcript)
+      );
+      if (cloudTr.length > 0 && !(cloudLooksTruncated && localAlreadyCompleteForRev)) {
         const prevLen = existing?.transcript?.length || 0;
         const prevLastLen = getLastAssistantTextLen(existing?.transcript);
         const nextLastLen = getLastAssistantTextLen(cloudTr);
@@ -424,9 +491,10 @@ export function createChatStageRenderer(deps = {}) {
           cloudTr.length > prevLen ||
           (cloudTr.length === prevLen && (nextLastLen > prevLastLen || nextTotalLen >= prevTotalLen))
         ) {
-          hydratedWireTranscriptBySession.set(sessionId, {
+          persistHydratedEntry({
             transcript: cloudTr,
             sessionRev: effectiveRev,
+            totalCount: Number(data?.totalCount) || cloudTr.length,
             fetchedAt: now(),
             fromHost: false,
             complete: !cloudLooksTruncated,
@@ -435,6 +503,7 @@ export function createChatStageRenderer(deps = {}) {
       }
       const canFallbackToHost = Boolean(
         cloudLooksTruncated &&
+        !localAlreadyCompleteForRev &&
         hostOnline &&
         !(
           prevHostAttempt &&
@@ -454,19 +523,25 @@ export function createChatStageRenderer(deps = {}) {
         const baselineLastLen = getLastAssistantTextLen(baselineSess?.transcript);
         const baselineTotalLen = getTotalTranscriptTextLen(baselineSess?.transcript);
         try {
+          let dispatchTimer = null;
           const cmdRes = await Promise.race([
             dispatchHostCommand(hostId, {
               type: 'load_full_transcript',
               agentId: sessionId,
               maxMessages: 14,
             }),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('dispatch_timeout')), 15000)),
-          ]);
+            new Promise((_, reject) => {
+              dispatchTimer = setTimeout(() => reject(new Error('dispatch_timeout')), 15000);
+            }),
+          ]).finally(() => {
+            if (dispatchTimer) clearTimeout(dispatchTimer);
+          });
           const cmdId = cmdRes?.command?.id;
           if (cmdId) {
             const pollDeadline = now() + 30000;
-            for (let i = 0; i < 24 && now() < pollDeadline; i += 1) {
-              await new Promise(r => setTimeout(r, i < 4 ? 600 : 1000));
+            // Instant long-poll (`?waitMs=9000`): wakes within ~50ms of host delivery in 1 request instead of 24 rapid polls
+            for (let i = 0; i < 4 && now() < pollDeadline; i += 1) {
+              if (i > 0) await new Promise(r => setTimeout(r, 250));
               // Short-circuit immediately if Cloud Hub SSE already delivered a strictly richer, complete transcript
               const liveSess = findSessionGlobal(sessionId)?.session;
               if (liveSess && Array.isArray(liveSess.transcript) && liveSess.transcript.length > 0) {
@@ -483,9 +558,10 @@ export function createChatStageRenderer(deps = {}) {
                   !isLikelyTruncatedReplyText(liveSess.transcript) &&
                   !hasTruncatedEarlierTurnText(liveSess.transcript)
                 ) {
-                  hydratedWireTranscriptBySession.set(sessionId, {
+                  persistHydratedEntry({
                     transcript: liveSess.transcript,
                     sessionRev: liveSess.sessionRev || effectiveRev,
+                    totalCount: Math.max(Number(liveSess.totalTranscriptCount) || 0, liveSess.transcript.length),
                     fetchedAt: now(),
                     fromHost: true,
                     complete: true,
@@ -495,12 +571,17 @@ export function createChatStageRenderer(deps = {}) {
                 }
               }
               try {
-                const pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}?compact=1`, 15000);
+                const remainingMs = Math.max(1000, Math.min(9000, pollDeadline - now()));
+                const pollData = await fetchJsonWithTimeout(
+                  `/api/commands/${encodeURIComponent(cmdId)}?compact=1&waitMs=${remainingMs}`,
+                  remainingMs + 6000
+                );
                 if (pollData?.ready) {
                   if (Array.isArray(pollData?.result?.transcript) && pollData.result.transcript.length > 0) {
-                    hydratedWireTranscriptBySession.set(sessionId, {
+                    persistHydratedEntry({
                       transcript: pollData.result.transcript,
                       sessionRev: effectiveRev,
+                      totalCount: Number(pollData.result.totalCount) || pollData.result.transcript.length,
                       fetchedAt: now(),
                       fromHost: true,
                       complete: true,
@@ -523,7 +604,7 @@ export function createChatStageRenderer(deps = {}) {
       }
     } catch { } finally {
       hydratingWireSessionIds.delete(sessionId);
-      if (getActiveSessionId() === sessionId || getTriageCtrl()?.isOpen?.()) {
+      if (!skippedNetworkRender && (getActiveSessionId() === sessionId || getTriageCtrl()?.isOpen?.())) {
         lastRenderedChatKey = '';
         renderAll();
         if (
@@ -573,26 +654,41 @@ export function createChatStageRenderer(deps = {}) {
           totalCount: totalExpected || data.transcript.length,
           fetchedAt: now(),
         });
+        if (localTranscriptStore && typeof localTranscriptStore.put === 'function') {
+          void localTranscriptStore.put(sessionId, {
+            hostId,
+            transcript: data.transcript,
+            sessionRev: data.sessionRev || currentSess?.sessionRev || '',
+            totalCount: totalExpected || data.transcript.length,
+            fromHost: false,
+            complete: true,
+          });
+        }
         lastRenderedChatKey = '';
         renderAll();
         showToast(`✅ 已加载完整历史（共 ${data.transcript.length} 条）`);
         return;
       }
+      let earlierDispatchTimer = null;
       const cmdRes = await Promise.race([
         dispatchHostCommand(hostId, {
           type: 'load_full_transcript',
           agentId: sessionId,
           maxMessages: 300,
         }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('请求电脑超时')), 8000)),
-      ]);
+        new Promise((_, reject) => {
+          earlierDispatchTimer = setTimeout(() => reject(new Error('请求电脑超时')), 8000);
+        }),
+      ]).finally(() => {
+        if (earlierDispatchTimer) clearTimeout(earlierDispatchTimer);
+      });
       const cmdId = cmdRes?.command?.id;
       if (cmdId) {
-        for (let i = 0; i < 24; i++) {
-          await new Promise(r => setTimeout(r, 500));
+        for (let i = 0; i < 4; i += 1) {
+          if (i > 0) await new Promise(r => setTimeout(r, 250));
           let pollData = null;
           try {
-            pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}`, 4000);
+            pollData = await fetchJsonWithTimeout(`/api/commands/${encodeURIComponent(cmdId)}?waitMs=8000`, 12000);
           } catch {
             continue;
           }
@@ -602,6 +698,16 @@ export function createChatStageRenderer(deps = {}) {
               totalCount: Number(pollData.result.totalCount) || pollData.result.transcript.length,
               fetchedAt: now(),
             });
+            if (localTranscriptStore && typeof localTranscriptStore.put === 'function') {
+              void localTranscriptStore.put(sessionId, {
+                hostId,
+                transcript: pollData.result.transcript,
+                sessionRev: currentSess?.sessionRev || '',
+                totalCount: Number(pollData.result.totalCount) || pollData.result.transcript.length,
+                fromHost: true,
+                complete: true,
+              });
+            }
             lastRenderedChatKey = '';
             renderAll();
             showToast(`✅ 已从电脑加载完整历史（共 ${pollData.result.transcript.length} 条）`);
@@ -643,6 +749,24 @@ export function createChatStageRenderer(deps = {}) {
       !(hasLoadedFullState() && (s.status === 'running' || s.status === 'approval'))
     ) {
       void hydrateColdSessionTranscript(s.hostId, s.id, s.sessionRev || '');
+    } else if (
+      localTranscriptStore &&
+      typeof localTranscriptStore.put === 'function' &&
+      s.status !== 'running' &&
+      Array.isArray(s.transcript) &&
+      s.transcript.length > 0 &&
+      !s._wireTruncated &&
+      !s._historyTextTruncated &&
+      !isLikelyTruncatedReplyText(s.transcript) &&
+      !hasTruncatedEarlierTurnText(s.transcript)
+    ) {
+      void localTranscriptStore.put(s.id, {
+        hostId: s.hostId,
+        transcript: s.transcript,
+        sessionRev: s.sessionRev || '',
+        totalCount: Math.max(Number(s.totalTranscriptCount) || 0, s.transcript.length),
+        complete: true,
+      });
     }
 
     const chatHeaderTitle = stripRedundantProjectPrefix(s.title, s.project);

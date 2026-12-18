@@ -24,6 +24,7 @@ import { pushServiceMethods } from './core/push-service.js'
 import { sessionSyncMethods } from './core/session-sync.js'
 import { commandsAndSharesMethods } from './core/commands-and-shares.js'
 import { fastFsTunnelMethods } from './core/fast-fs-tunnel.js'
+import { PersistentTranscriptStore } from './core/transcript-store.js'
 
 export class HubCore {
   constructor({
@@ -96,6 +97,8 @@ export class HubCore {
     this.hostFsListeners = new Set()
     this.hostFsAbortListeners = new Set()
     this.fullTranscriptCache = new Map()
+    this.transcriptStore = new PersistentTranscriptStore({ stateFile, now })
+    this.commandResultWaiters = new Map()
     this.pendingFsRequests = new Map()
     this.fsHotCache = new Map()
     this.mediaStreamCache = new Map()
@@ -235,6 +238,55 @@ export class HubCore {
         // ignore listener error
       }
     }
+  }
+
+  notifyCommandResultWaiters(cmdId, result) {
+    const id = String(cmdId || '').trim()
+    if (!id) return
+    const waiters = this.commandResultWaiters.get(id)
+    if (!waiters || waiters.size === 0) return
+    this.commandResultWaiters.delete(id)
+    for (const resolve of waiters) {
+      try {
+        resolve(result)
+      } catch {
+        // ignore waiter error
+      }
+    }
+  }
+
+  waitForCommandResult(cmdId, timeoutMs = 10_000, { signal = null } = {}) {
+    const id = String(cmdId || '').trim()
+    if (!id) return Promise.resolve(null)
+    const existing = this.getCommandResult(id)
+    if (existing) return Promise.resolve(existing)
+    const wait = Math.min(15_000, Math.max(0, Number(timeoutMs) || 0))
+    if (wait <= 0 || signal?.aborted) return Promise.resolve(null)
+    return new Promise(resolve => {
+      let done = false
+      const onAbort = () => finish(null)
+      const finish = val => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        if (signal) signal.removeEventListener('abort', onAbort)
+        const set = this.commandResultWaiters.get(id)
+        if (set) {
+          set.delete(finish)
+          if (set.size === 0) this.commandResultWaiters.delete(id)
+        }
+        resolve(val || this.getCommandResult(id) || null)
+      }
+      const timer = setTimeout(() => finish(null), wait)
+      timer.unref?.()
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      let set = this.commandResultWaiters.get(id)
+      if (!set) {
+        set = new Set()
+        this.commandResultWaiters.set(id, set)
+      }
+      set.add(finish)
+    })
   }
 
   emitStateChange(event = 'state') {

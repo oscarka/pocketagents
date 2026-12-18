@@ -37,6 +37,7 @@ export function createAntigravityToolsController(deps = {}) {
     getNormalizedSessions = () => [],
     findSessionGlobal = () => null,
     hydratedWireTranscriptBySession = new Map(),
+    localTranscriptStore = null,
     expandedTranscriptBySession = new Map(),
     hostHydratedSessionRevBySession = new Map(),
     apiFetch = () => Promise.reject(new Error('apiFetch not configured')),
@@ -290,10 +291,13 @@ export function createAntigravityToolsController(deps = {}) {
     const cleanId = String(cmdId || '').trim();
     if (!cleanId) return { ok: false, error: '无效的指令编号' };
     const deadline = now() + Math.max(1000, Number(timeoutMs) || 10000);
+    let attempt = 0;
     while (now() < deadline) {
-      await sleepMs(220);
+      if (attempt > 0) await sleepMs(220);
+      attempt += 1;
+      const waitMs = Math.max(1000, Math.min(5000, deadline - now()));
       try {
-        const res = await apiFetch(`/api/commands/${encodeURIComponent(cleanId)}`);
+        const res = await apiFetch(`/api/commands/${encodeURIComponent(cleanId)}?waitMs=${waitMs}`);
         const data = await res.json().catch(() => null);
         if (data?.ready || data?.command?.status === 'completed') {
           return data?.result || { ok: false, error: '电脑端未返回结果' };
@@ -533,6 +537,9 @@ export function createAntigravityToolsController(deps = {}) {
       const revertedCount = Number(result.revertedCount) || (Array.isArray(result.revertedFiles) ? result.revertedFiles.length : 0);
 
       hydratedWireTranscriptBySession.delete(targetSessionId);
+      if (localTranscriptStore && typeof localTranscriptStore.remove === 'function') {
+        void localTranscriptStore.remove(targetSessionId);
+      }
       expandedTranscriptBySession.delete(targetSessionId);
       hostHydratedSessionRevBySession.delete(targetSessionId);
       invalidateChatKey();

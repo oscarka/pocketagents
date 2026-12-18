@@ -20,17 +20,19 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
         turbo: h.bridgeState.turbo || null,
         systemTelemetry: h.bridgeState.systemTelemetry || null,
         tasks: (h.bridgeState.tasks || []).map((t, tIdx) => {
+          // Keep synchronous localStorage snapshot lightweight (~85% smaller) for 0ms list boot;
+          // full per-session transcripts persist asynchronously off-main-thread in IndexedDB.
           const isHot = tIdx < 8 || Boolean(t.pinned) || t.status === 'running' || t.status === 'approval';
-          const maxCachedLen = isHot ? 6000 : 500;
+          const maxCachedLen = isHot ? 600 : 220;
           const srcTr = Array.isArray(t.transcript) ? t.transcript : [];
-          let slicedCacheTr = srcTr.slice(-(isHot ? 4 : 2));
-          if (slicedCacheTr.length > 0 && srcTr.some(m => m?.role === 'user') && !slicedCacheTr.some(m => m?.role === 'user')) {
+          let slicedCacheTr = srcTr.slice(-(isHot ? 2 : 1));
+          if (isHot && slicedCacheTr.length > 0 && srcTr.some(m => m?.role === 'user') && !slicedCacheTr.some(m => m?.role === 'user')) {
             const lastUser = [...srcTr].reverse().find(m => m?.role === 'user');
             if (lastUser) {
-              slicedCacheTr = [lastUser, ...slicedCacheTr.slice(-(isHot ? 3 : 1))];
+              slicedCacheTr = [lastUser, ...slicedCacheTr.slice(-1)];
             }
           }
-          let cacheSliced = Boolean(t.wireTruncated || (!isHot && srcTr.length > slicedCacheTr.length));
+          let cacheSliced = Boolean(t.wireTruncated || srcTr.length > slicedCacheTr.length);
           const cachedTranscript = slicedCacheTr.map(m => {
             const rawText = String(m?.text || '');
             if (rawText.length > maxCachedLen) cacheSliced = true;
@@ -39,9 +41,7 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
               role: m.role,
               text: rawText.slice(0, maxCachedLen),
               time: m.time,
-              ...(isHot && m.thinking ? { thinking: String(m.thinking).slice(0, 1200) } : {}),
-              ...(isHot && Array.isArray(m.tools) && m.tools.length > 0 ? { tools: m.tools.slice(0, 8) } : {}),
-              artifacts: m.artifacts || [],
+              artifacts: [],
             };
           });
           return compactTaskPreservingMetadata(t, {
