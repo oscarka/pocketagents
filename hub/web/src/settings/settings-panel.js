@@ -12,18 +12,41 @@ import {
   getPermissionModeMeta,
   normalizeWebPermissionMode,
 } from '../utils/permission-policy-ui.js';
+import {
+  DEFAULT_SESSION_SYNC_POLICY,
+  normalizeSessionSyncPolicy,
+  SESSION_SYNC_LIMIT_MAX,
+  SESSION_SYNC_LIMIT_MIN,
+} from '../../../shared/session-policy.js';
 
 export const SETTINGS_SUBPAGE_TITLES = {
   hosts_list: '已接入电脑',
   host_detail: '电脑详情与控制',
   add_host: '添加电脑与手机扫码',
   push: '锁屏通知',
+  session_sync: '对话同步与显示',
   security: '审批与安全防护',
   password: '密码与配对登录',
   shares: '加密分享记录',
   capabilities: '各 AI 工具能力说明',
   copilot: '扩展插件',
 };
+
+const SESSION_SYNC_HARNESS_META = [
+  { id: 'antigravity-ide', label: 'Antigravity' },
+  { id: 'dsh', label: 'DSH' },
+  { id: 'workbuddy', label: 'WorkBuddy' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'doubao', label: '豆包' },
+];
+
+const SESSION_SYNC_DAY_OPTIONS = [
+  { days: 0, label: '不限' },
+  { days: 30, label: '近 30 天' },
+  { days: 14, label: '近 14 天' },
+  { days: 7, label: '近 7 天' },
+];
 
 const SVG_ICONS = {
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
@@ -41,6 +64,7 @@ const SVG_ICONS = {
   grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
   chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>',
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>',
   target: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg>',
 };
 
@@ -202,6 +226,8 @@ export function createSettingsPanel(deps) {
       voiceSummaries,
       copilotSummary: typeof deps.getCopilotSummaryText === 'function' ? deps.getCopilotSummaryText() : '',
       pushBadge: computePushBadgeMeta(cachedPushStatusText).text,
+      sessionSyncSig: JSON.stringify(normalizeSessionSyncPolicy(state.sessionSyncPolicyOverride || hubState.sessionSyncPolicy)),
+      sessionSyncStatusText: state.sessionSyncStatusText || '',
       tokenTail,
       enrollmentCode: hubState.enrollment?.code || '',
       joinedCount: hubState.enrollment?.joinedCount || 0,
@@ -247,7 +273,7 @@ export function createSettingsPanel(deps) {
     });
   }
 
-  function renderSubpageHeaderHtml(title) {
+  function renderSubpageHeaderHtml(title, rightActionHtml = '') {
     return `
       <div class="ios-sub-header">
         <button
@@ -260,7 +286,164 @@ export function createSettingsPanel(deps) {
           <span>设置</span>
         </button>
         <div class="ios-sub-title">${deps.esc(title)}</div>
-        <div class="ios-sub-spacer"></div>
+        ${rightActionHtml || '<div class="ios-sub-spacer"></div>'}
+      </div>
+    `;
+  }
+
+  function formatSessionSyncCompact(rawPolicy) {
+    const pol = normalizeSessionSyncPolicy(rawPolicy);
+    const pinPart = pol.pinnedExemptFromLimit ? '置顶不占位' : '总上限';
+    const dayPart = pol.hideInactiveDays > 0 ? `近${pol.hideInactiveDays}天` : '不限天数';
+    return `${pinPart} · ${dayPart}`;
+  }
+
+  function renderSessionSyncSubpageHtml(state) {
+    const { hubState, sessionSyncStatusText = '', sessionSyncPolicyOverride = null } = state;
+    const pol = normalizeSessionSyncPolicy(sessionSyncPolicyOverride || hubState.sessionSyncPolicy);
+    const hosts = hubState.hosts || [];
+    const onlineHostNames = hosts
+      .filter(h => deps.isHostLiveOnline(h) && (h.trustStatus || h.trust?.status) !== 'revoked')
+      .map(h => h.hostName || h.hostId);
+
+    const statsByHarness = new Map();
+    for (const h of hosts) {
+      const tasks = h.bridgeState?.tasks || [];
+      for (const t of tasks) {
+        const rawH = String(t?.harness || 'dsh').trim().toLowerCase();
+        const key = rawH === 'antigravity' ? 'antigravity-ide' : rawH;
+        const cur = statsByHarness.get(key) || { total: 0, pinned: 0, hostIds: new Set() };
+        cur.total += 1;
+        if (t?.pinned || hubState.sessionPinState?.[t?.id]?.pinned) cur.pinned += 1;
+        cur.hostIds.add(h.hostId);
+        statsByHarness.set(key, cur);
+      }
+    }
+
+    const statusPillText = sessionSyncStatusText || '⚡ 1 秒热生效';
+    const statusPillTone = sessionSyncStatusText.includes('✅')
+      ? 'tone-green'
+      : sessionSyncStatusText.includes('⏳')
+        ? 'tone-amber'
+        : 'tone-blue';
+    const onlineScopeDesc = onlineHostNames.length > 0
+      ? `全部在线电脑（${onlineHostNames.join(' / ')}）`
+      : '全部在线电脑';
+
+    const toolRowsHtml = SESSION_SYNC_HARNESS_META.map(tool => {
+      const val = Number(pol.harnessLimits?.[tool.id] ?? DEFAULT_SESSION_SYNC_POLICY.harnessLimits[tool.id] ?? 20);
+      const defVal = Number(DEFAULT_SESSION_SYNC_POLICY.harnessLimits[tool.id] ?? 20);
+      const isModified = val !== defVal;
+      const st = statsByHarness.get(tool.id);
+      let metaText = '当前无活跃会话 · 按单台限额';
+      if (st && st.total > 0) {
+        if (st.pinned > 0 && pol.pinnedExemptFromLimit) {
+          metaText = `<strong>${st.pinned} 置顶</strong> · 共 ${st.total} 条（额外保底 ${val} 条普通）`;
+        } else if (st.pinned > 0) {
+          metaText = `${st.pinned} 置顶 · 共 ${st.total} 条（总上限 ${val}）`;
+        } else {
+          metaText = `${st.hostIds.size} 台电脑共 ${st.total} 条 · 按单台限额`;
+        }
+      }
+      const minusDisabled = val <= SESSION_SYNC_LIMIT_MIN ? 'disabled' : '';
+      const plusDisabled = val >= SESSION_SYNC_LIMIT_MAX ? 'disabled' : '';
+      return `
+        <div class="ss-tool-row" data-ss-harness="${deps.esc(tool.id)}">
+          <div class="ss-tool-left">
+            ${deps.renderHarnessBadgeHtml(tool.id, 'inline')}
+            <div class="ss-tool-text">
+              <div class="ss-tool-name">${deps.esc(tool.label)}</div>
+              <div class="ss-tool-meta">${metaText}</div>
+            </div>
+          </div>
+          <div class="ss-stepper ${isModified ? 'is-modified' : ''}">
+            <button
+              type="button"
+              class="ss-step-btn"
+              aria-label="减少 ${deps.esc(tool.label)} 保留条数"
+              onclick="stepSessionSyncHarnessLimit('${deps.escJsStr(tool.id)}', -5)"
+              ${minusDisabled}
+            >−</button>
+            <span class="ss-step-val">${val}</span>
+            <button
+              type="button"
+              class="ss-step-btn"
+              aria-label="增加 ${deps.esc(tool.label)} 保留条数"
+              onclick="stepSessionSyncHarnessLimit('${deps.escJsStr(tool.id)}', 5)"
+              ${plusDisabled}
+            >＋</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const resetBtnHtml = `
+      <button
+        type="button"
+        class="ios-sub-action-btn"
+        onclick="resetSessionSyncPolicy()"
+      >恢复默认</button>
+    `;
+
+    return `
+      <div class="settings-wrap ios-settings-wrap ios-subpage-wrap" data-settings-subpage="session_sync">
+        ${renderSubpageHeaderHtml(SETTINGS_SUBPAGE_TITLES.session_sync, resetBtnHtml)}
+
+        <div class="ios-card ss-card">
+          <div class="ss-toggle-row">
+            <div class="ss-toggle-copy">
+              <div class="ss-title">
+                <span>置顶与活跃对话不占名额</span>
+                <span class="settings-mini-tag tone-green">默认推荐</span>
+              </div>
+              <div class="ss-desc">置顶、运行中、待审批对话永远保留，不再扣减下方普通对话名额（取消置顶也不会被挤丢）</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked="${pol.pinnedExemptFromLimit ? 'true' : 'false'}"
+              aria-label="置顶与活跃对话不占名额"
+              class="ios-toggle-switch ${pol.pinnedExemptFromLimit ? 'is-on' : ''}"
+              onclick="toggleSessionSyncPinnedExempt()"
+            ><span class="ios-toggle-knob"></span></button>
+          </div>
+
+          <div class="ss-divider"></div>
+
+          <div class="ss-days-block">
+            <div class="ss-title">隐藏超期未动对话（仅未置顶）</div>
+            <div class="ss-desc">超过所选天数没动的旧对话自动收起，不占列表（置顶和运行中对话永远不受限制）</div>
+            <div class="ss-seg-control" role="radiogroup" aria-label="隐藏超期未动对话天数">
+              ${SESSION_SYNC_DAY_OPTIONS.map(opt => {
+                const active = pol.hideInactiveDays === opt.days;
+                return `
+                  <button
+                    type="button"
+                    class="ss-seg-btn ${active ? 'active' : ''}"
+                    aria-pressed="${active ? 'true' : 'false'}"
+                    onclick="setSessionSyncHideDays(${opt.days})"
+                  >${deps.esc(opt.label)}</button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="ios-card ss-card">
+          <div class="ss-quota-head">
+            <div class="ss-title">各工具保留的最近对话数</div>
+            <span class="settings-mini-tag ${statusPillTone}" id="sessionSyncStatusPill">${deps.esc(statusPillText)}</span>
+          </div>
+          <div class="ss-desc">每台电脑、每个工具${pol.pinnedExemptFromLimit ? '额外保底保留的「普通未置顶」' : '总共保留的'}条数（步进 5，可调 0～60；设 0 则只显示置顶/活跃）</div>
+          <div class="ss-tool-list">
+            ${toolRowsHtml}
+          </div>
+        </div>
+
+        <div class="ss-hint-card">
+          <strong>📡 全局即时生效 &amp; 省电保护：</strong>
+          <span>每次修改自动保存到云端并同步给${deps.esc(onlineScopeDesc)}，无需重启并自动刷新列表；超过 1 小时未动的老对话云端会自动压成极小摘要，电脑本地解析缓存也会随条数自动扩容，不会拖慢手机或额外耗电。</span>
+        </div>
       </div>
     `;
   }
@@ -457,6 +640,18 @@ export function createSettingsPanel(deps) {
               <span class="ios-ico red">${SVG_ICONS.bell}</span>
               <span class="ios-row-title">锁屏通知</span>
               <span class="ios-row-val tone-${pushBadge.tone}" id="settingsPushSummaryBadge">${deps.esc(pushBadge.text)}</span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="session_sync"
+              onclick="openSettingsSubpage('session_sync')"
+            >
+              <span class="ios-ico blue">${SVG_ICONS.sliders}</span>
+              <span class="ios-row-title">对话同步与显示</span>
+              <span class="ios-row-val tone-blue" id="settingsSessionSyncSummary">${deps.esc(formatSessionSyncCompact(state.sessionSyncPolicyOverride || hubState.sessionSyncPolicy))}</span>
               <span class="ios-chev">${SVG_ICONS.chev}</span>
             </button>
 
@@ -1226,6 +1421,8 @@ export function createSettingsPanel(deps) {
       html = renderAddHostSubpageHtml();
     } else if (activeSubpage === 'push') {
       html = renderPushSubpageHtml(state);
+    } else if (activeSubpage === 'session_sync') {
+      html = renderSessionSyncSubpageHtml(state);
     } else if (activeSubpage === 'security') {
       html = renderSecuritySubpageHtml(state);
     } else if (activeSubpage === 'password') {

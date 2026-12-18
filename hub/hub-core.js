@@ -15,6 +15,7 @@
 import { randomBytes } from 'node:crypto'
 import { generateOrLoadVapidKeys } from './web-push.js'
 import { sendApnsNotification } from './apns-push.js'
+import { DEFAULT_SESSION_SYNC_POLICY, normalizeSessionSyncPolicy } from './shared/session-policy.js'
 import { deviceAuthMethods } from './core/device-auth.js'
 import { hostEnrollmentMethods } from './core/host-enrollment.js'
 import { persistenceAndFileMethods } from './core/persistence-and-files.js'
@@ -74,6 +75,7 @@ export class HubCore {
     this.pushedFailureSigs = new Map()
     this.sessionReadState = new Map()
     this.sessionPinState = new Map()
+    this.sessionSyncPolicy = normalizeSessionSyncPolicy(DEFAULT_SESSION_SYNC_POLICY)
     this.lastObservedHarnessPin = new Map()
     this.hostTaskStates = new Map()
     this.hostTaskTurnStates = new Map()

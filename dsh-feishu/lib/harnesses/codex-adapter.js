@@ -4,7 +4,10 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renam
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { capSessionsPreservingImportant } from '../../../hub/shared/session-policy.js'
+import {
+  capSessionsPreservingImportant,
+  getSessionSyncHarnessLimit,
+} from '../../../hub/shared/session-policy.js'
 import { extractAlwaysAllowCandidate } from '../permission-policy.js'
 
 const execFileAsync = promisify(execFile)
@@ -2184,14 +2187,24 @@ export class CodexAdapter {
     }
   }
 
-  async listSessions({ now = Date.now(), maxMessages = 80 } = {}) {
+  async listSessions({ now = Date.now(), maxMessages = 80, sessionSyncPolicy = null } = {}) {
     const limit = Number(maxMessages) > 0 ? Number(maxMessages) : 80
+    const effectiveMaxSessions = sessionSyncPolicy
+      ? getSessionSyncHarnessLimit(sessionSyncPolicy, 'codex', this.maxSessions)
+      : this.maxSessions
+    const importantExempt = sessionSyncPolicy
+      ? Boolean(sessionSyncPolicy.pinnedExemptFromLimit)
+      : false
+    const maxInactiveDays = sessionSyncPolicy ? Number(sessionSyncPolicy.hideInactiveDays || 0) : 0
     const sessionsDir = join(this.codexHome, 'sessions')
     const allFiles = existsSync(sessionsDir)
       ? walkJsonlFiles(sessionsDir, 4).sort((a, b) => b.mtimeMs - a.mtimeMs)
       : []
     const pinnedThreadIds = this.readPinnedThreadSet()
-    const files = capSessionsPreservingImportant(allFiles, this.maxSessions, {
+    const files = capSessionsPreservingImportant(allFiles, effectiveMaxSessions, {
+      importantExempt,
+      maxInactiveDays,
+      now,
       getId: f => f.path,
       getSortKey: f => f.mtimeMs,
       isImportant: f => {
@@ -2200,6 +2213,7 @@ export class CodexAdapter {
         return pinnedThreadIds.has(idMatch)
       },
     })
+    const dynamicFileCacheCap = Math.max(64, files.length + 16)
 
     const titles = this.loadThreadTitles()
     const bin = this.resolveBinaryPath()
@@ -2227,7 +2241,7 @@ export class CodexAdapter {
           }
           this.fileCache.delete(file.path)
           this.fileCache.set(file.path, parsed)
-          while (this.fileCache.size > 64) {
+          while (this.fileCache.size > dynamicFileCacheCap) {
             const oldest = this.fileCache.keys().next().value
             if (!oldest) break
             this.fileCache.delete(oldest)

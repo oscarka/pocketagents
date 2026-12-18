@@ -1,7 +1,9 @@
 import { getApnsPublicStatus } from '../apns-push.js'
 import {
   compactTaskPreservingMetadata,
+  filterTasksBySessionSyncPolicy,
   getTaskRecentTimestamp,
+  isImportantSession,
   pickTopRecentTaskIds,
 } from '../shared/session-policy.js'
 import { ACTIVE_HEARTBEAT_WINDOW_MS, INLINE_TEXT_PREVIEW_MAX_CHARS } from './constants.js'
@@ -137,7 +139,17 @@ export const wireCompactorMethods = {
     }
     const recentActiveCutoffMs = now - 60 * 60 * 1000
     const recentDayCutoffMs = now - 24 * 60 * 60 * 1000
-    const rawTasksArr = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+    const unfilteredTasksArr = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+    const activeSyncPolicy = this.sessionSyncPolicy
+    const rawTasksArr = activeSyncPolicy && Number(activeSyncPolicy.updatedAt) > 0
+      ? filterTasksBySessionSyncPolicy(unfilteredTasksArr, activeSyncPolicy, {
+        now,
+        isImportant: t => Boolean(
+          isImportantSession(t) ||
+          (t?.id && this.sessionPinState?.get(t.id)?.pinned),
+        ),
+      })
+      : unfilteredTasksArr
     // Only promote recently active sessions (within 24h) as top-recent hot sessions so ancient
     // idle sessions on secondary Macs never bloat `/api/state` with 14-message full transcripts!
     const recent24hTasks = rawTasksArr.filter(t => getTaskRecentTimestamp(t) >= recentDayCutoffMs)
@@ -882,6 +894,7 @@ export const wireCompactorMethods = {
       enrollment: this.getOrCreateEnrollmentCode(),
       sessionReadState: wireSessionReadState,
       sessionPinState: wireSessionPinState,
+      sessionSyncPolicy: this.getSessionSyncPolicy(),
       hosts,
       snapshots,
       migrations,

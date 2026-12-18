@@ -18,6 +18,10 @@ import {
   extractAlwaysAllowCandidate,
 } from '../permission-policy.js'
 import {
+  capSessionsPreservingImportant,
+  getSessionSyncHarnessLimit,
+} from '../../../hub/shared/session-policy.js'
+import {
   getClaudeApprovalDir,
   isClaudePermissionHookInstalled,
   touchClaudeWatcherHeartbeat,
@@ -415,7 +419,14 @@ export class ClaudeAdapter {
     }
   }
 
-  async listSessions({ now = Date.now() } = {}) {
+  async listSessions({ now = Date.now(), sessionSyncPolicy = null, hostPinnedMap = null } = {}) {
+    const effectiveMaxSessions = sessionSyncPolicy
+      ? getSessionSyncHarnessLimit(sessionSyncPolicy, 'claude', this.maxSessions)
+      : this.maxSessions
+    const importantExempt = sessionSyncPolicy
+      ? Boolean(sessionSyncPolicy.pinnedExemptFromLimit)
+      : false
+    const maxInactiveDays = sessionSyncPolicy ? Number(sessionSyncPolicy.hideInactiveDays || 0) : 0
     const pendingApprovals = this.listPendingApprovals({ now })
     const pendingBySession = new Map()
     for (const app of pendingApprovals) {
@@ -424,12 +435,30 @@ export class ClaudeAdapter {
       }
     }
 
+    const pinnedRawIds = new Set()
+    if (hostPinnedMap && typeof hostPinnedMap === 'object') {
+      for (const [k, v] of Object.entries(hostPinnedMap)) {
+        if (v && String(k).startsWith(CLAUDE_SESSION_PREFIX)) {
+          pinnedRawIds.add(String(k).slice(CLAUDE_SESSION_PREFIX.length))
+        }
+      }
+    }
+
     const projectsDir = join(this.claudeHome, 'projects')
-    const files = existsSync(projectsDir)
-      ? walkClaudeProjectFiles(projectsDir, 3)
-          .sort((a, b) => b.mtimeMs - a.mtimeMs)
-          .slice(0, Math.max(this.maxSessions * 3, 25))
+    const allFiles = existsSync(projectsDir)
+      ? walkClaudeProjectFiles(projectsDir, 3).sort((a, b) => b.mtimeMs - a.mtimeMs)
       : []
+    const scanBudget = Math.max((importantExempt ? pinnedRawIds.size + effectiveMaxSessions : effectiveMaxSessions) * 3, 25)
+    const files = capSessionsPreservingImportant(allFiles, scanBudget, {
+      importantExempt: true,
+      getId: f => f.path,
+      getSortKey: f => f.mtimeMs,
+      isImportant: f => {
+        const rawId = basename(f.path, '.jsonl')
+        return pinnedRawIds.has(rawId) || pendingBySession.has(`${CLAUDE_SESSION_PREFIX}${rawId}`)
+      },
+    })
+    const dynamicFileCacheCap = Math.max(64, effectiveMaxSessions + pinnedRawIds.size + 20)
 
     if (files.length === 0 && pendingApprovals.length === 0) return []
     const hasBin = Boolean(this.binaryPath && existsSync(this.binaryPath))
@@ -438,8 +467,12 @@ export class ClaudeAdapter {
 
     const results = []
     const seenSessionIds = new Set()
+    let normalParsedCount = 0
+    const normalParseTarget = effectiveMaxSessions + 6
     for (const file of files) {
-      if (results.length >= this.maxSessions) break
+      const quickRawId = basename(file.path, '.jsonl')
+      const quickPinned = pinnedRawIds.has(quickRawId) || pendingBySession.has(`${CLAUDE_SESSION_PREFIX}${quickRawId}`)
+      if (!quickPinned && normalParsedCount >= normalParseTarget) continue
       let parsed = this.fileCache.get(file.path)
       if (!parsed || parsed.mtimeMs !== file.mtimeMs || parsed.size !== file.size) {
         try {
@@ -453,7 +486,7 @@ export class ClaudeAdapter {
           }
           this.fileCache.delete(file.path)
           this.fileCache.set(file.path, parsed)
-          while (this.fileCache.size > 64) {
+          while (this.fileCache.size > dynamicFileCacheCap) {
             const oldest = this.fileCache.keys().next().value
             if (!oldest) break
             this.fileCache.delete(oldest)
@@ -520,6 +553,7 @@ export class ClaudeAdapter {
         rawId: sessionId,
         harness: 'claude',
         harnessLabel: 'Claude Code',
+        pinned: Boolean(hostPinnedMap?.[fullId] || pinnedRawIds.has(sessionId)),
         title,
         status,
         statusLabel,
@@ -540,6 +574,7 @@ export class ClaudeAdapter {
           confidence,
         },
       })
+      if (!quickPinned) normalParsedCount += 1
     }
 
     // Surface first-turn Claude sessions awaiting tool permission even before .jsonl flushes an assistant entry
@@ -574,7 +609,12 @@ export class ClaudeAdapter {
       })
     }
 
-    return results
+    return capSessionsPreservingImportant(results, effectiveMaxSessions, {
+      importantExempt,
+      maxInactiveDays,
+      now,
+      getSortKey: s => Number(s?.lastActivity || s?.updatedAt || 0),
+    })
   }
 
   async createSession({ prompt, cwd, model = '', execImpl } = {}) {

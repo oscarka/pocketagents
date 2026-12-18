@@ -500,6 +500,8 @@ export async function loadAntigravityIdeSessions({
   brainDirs = getDefaultAntigravityBrainDirs(),
   dshHome = '',
   maxSessions = 20,
+  importantExempt = false,
+  maxInactiveDays = 0,
   maxMessages = 25,
   targetConversationId = '',
   settledApprovals = new Set(),
@@ -756,8 +758,12 @@ export async function loadAntigravityIdeSessions({
 
   // Pre-filter offline subagents via fast 4 KB header sniff BEFORE reading `.pbtxt`/proto metadata
   // so `topCandidates` stays compact and subagents NEVER waste metadata I/O or steal main-session slots.
-  const remainingNormalSlots = Math.max(4, maxSessions - priorityCandidates.length)
-  const normalCandidateTarget = Math.min(Math.max(maxSessions + 6, 28), remainingNormalSlots + 8)
+  const remainingNormalSlots = importantExempt
+    ? Math.max(0, maxSessions)
+    : Math.max(4, maxSessions - priorityCandidates.length)
+  const normalCandidateTarget = remainingNormalSlots === 0
+    ? 0
+    : Math.min(Math.max(remainingNormalSlots + 8, 28), remainingNormalSlots + 12)
   const selectedNormalCandidates = []
   let offlineHeaderProbes = 0
   const MAX_OFFLINE_HEADER_PROBES = 240
@@ -788,7 +794,10 @@ export async function loadAntigravityIdeSessions({
   const nativeMetaMap = await loadAntigravityMetadataForCandidates(brainDirs, topCandidates)
 
   const sessions = []
-  const normalSessionTarget = Math.min(Math.max(maxSessions + 4, 24), remainingNormalSlots + 4)
+  const normalSessionTarget = remainingNormalSlots === 0
+    ? 0
+    : Math.min(Math.max(remainingNormalSlots + 4, 24), remainingNormalSlots + 8)
+  const effectiveParseCacheCap = Math.max(MAX_SESSION_PARSE_CACHE, priorityCandidates.length + Math.max(maxSessions, 20) + 20, 64)
   let collectedNormalSessions = 0
   for (const item of topCandidates) {
     if (!item._isPriority && collectedNormalSessions >= normalSessionTarget) break
@@ -970,7 +979,7 @@ export async function loadAntigravityIdeSessions({
         parsed.pinned = effectivePinned
         if (sessionParseCache.has(item.convId)) sessionParseCache.delete(item.convId)
         sessionParseCache.set(item.convId, { cacheKey, maxMessages, session: parsed })
-        while (sessionParseCache.size > MAX_SESSION_PARSE_CACHE) {
+        while (sessionParseCache.size > effectiveParseCacheCap) {
           const oldestKey = sessionParseCache.keys().next().value
           if (!oldestKey) break
           sessionParseCache.delete(oldestKey)
@@ -1032,6 +1041,9 @@ export async function loadAntigravityIdeSessions({
 
   const stabilized = sessions.map(s => applyStateHysteresis(s, highConfidenceSessionStates, now, 12_000))
   return capSessionsPreservingImportant(stabilized, maxSessions, {
+    importantExempt,
+    maxInactiveDays,
+    now,
     getSortKey: s => Number(s?.lastActivity || 0),
   })
 }

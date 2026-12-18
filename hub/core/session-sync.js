@@ -1,5 +1,9 @@
 import { randomBytes } from 'node:crypto'
-import { isLowConfidencePinDrop } from '../shared/session-policy.js'
+import {
+  DEFAULT_SESSION_SYNC_POLICY,
+  isLowConfidencePinDrop,
+  normalizeSessionSyncPolicy,
+} from '../shared/session-policy.js'
 import {
   ACTIVE_HEARTBEAT_WINDOW_MS,
   APPROVAL_SETTLED_COOL_MS,
@@ -281,6 +285,54 @@ export const sessionSyncMethods = {
       this.emitStateChange('session_pinned')
     }
     return { ok: true, sessionId: cleanId, hostId: resolvedHostId, pinState: pinEntry }
+  },
+
+  getSessionSyncPolicy() {
+    return normalizeSessionSyncPolicy(this.sessionSyncPolicy)
+  },
+
+  setSessionSyncPolicy(patch = {}, { reset = false } = {}) {
+    const now = this.now()
+    const base = reset ? DEFAULT_SESSION_SYNC_POLICY : (this.sessionSyncPolicy || DEFAULT_SESSION_SYNC_POLICY)
+    const rawPatch = reset ? {} : (patch && typeof patch === 'object' ? patch : {})
+    const mergedHarnessLimits = {
+      ...(base.harnessLimits || DEFAULT_SESSION_SYNC_POLICY.harnessLimits),
+      ...(rawPatch.harnessLimits && typeof rawPatch.harnessLimits === 'object' ? rawPatch.harnessLimits : {}),
+    }
+    const nextPolicy = normalizeSessionSyncPolicy(
+      {
+        ...rawPatch,
+        harnessLimits: mergedHarnessLimits,
+        updatedAt: now,
+      },
+      base,
+    )
+    this.sessionSyncPolicy = nextPolicy
+
+    const notifiedHosts = []
+    for (const host of this.hosts.values()) {
+      if (!host?.hostId || host.trust?.status === 'revoked') continue
+      if (!this.isOnline(host, now)) continue
+      host.commands = (host.commands ?? []).filter(c => c && c.type !== 'set_session_sync_policy')
+      const cmd = {
+        id: `cmd-${now.toString(36)}-${randomBytes(3).toString('hex')}`,
+        type: 'set_session_sync_policy',
+        sessionSyncPolicy: nextPolicy,
+        createdAt: now,
+        expiresAt: now + 90_000,
+      }
+      host.commands.push(cmd)
+      notifiedHosts.push(host.hostId)
+      this.emitHostCommand(host.hostId, host.commands.length)
+    }
+
+    void this.persist()
+    this.emitStateChange('session_sync_policy_updated')
+    return {
+      ok: true,
+      sessionSyncPolicy: nextPolicy,
+      notifiedHosts,
+    }
   },
 
   handleHeartbeat(payload = {}) {
@@ -749,6 +801,7 @@ export const sessionSyncMethods = {
       ...(needFullSync ? { needFullSync: true } : {}),
       activeHostId: this.activeHostId,
       shouldConnectFeishu: this.activeHostId === hostId,
+      sessionSyncPolicy: this.getSessionSyncPolicy(),
       commands,
       ...(fsRequests.length > 0 ? { fsRequests } : {}),
       hostsSummary: this.getHostsSummary(),

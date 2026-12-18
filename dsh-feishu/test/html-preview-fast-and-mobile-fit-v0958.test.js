@@ -186,7 +186,7 @@ test('/fs/stream compresses HTML with gzip, preserves anti-XSS text/plain MIME, 
     assert.equal(res2.headers['content-type'], 'text/plain; charset=utf-8')
     assert.equal(gunzipSync(res2.buffer).toString('utf8'), htmlDoc)
 
-    // 3rd request with ?download=1 bypasses cache & gzip and sends attachment header
+    // 3rd request with ?download=1 hits Hub RAM cache (0 extra Mac reads!), skips gzip, and sends attachment + text/html header
     const res3 = await httpRequestRaw(
       `${baseUrl}/api/hosts/mac-html/fs/stream?path=lookdev%2Fdeck.html&download=1`,
       {
@@ -198,8 +198,10 @@ test('/fs/stream compresses HTML with gzip, preserves anti-XSS text/plain MIME, 
     )
     unsub()
     assert.equal(res3.status, 200)
-    assert.equal(hostRequests, 2)
+    assert.equal(hostRequests, 1, 'download=1 reuses Hub RAM cache without re-reading Mac')
+    assert.equal(res3.headers['x-dsh-hub-cache'], '1')
     assert.equal(res3.headers['content-encoding'], undefined)
+    assert.equal(res3.headers['content-type'], 'text/html; charset=utf-8')
     assert.match(String(res3.headers['content-disposition'] || ''), /attachment/)
     assert.equal(res3.buffer.toString('utf8'), htmlDoc)
   } finally {

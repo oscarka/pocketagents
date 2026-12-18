@@ -1664,6 +1664,18 @@ export function createHubServer({
         return { status: outcome.ok ? 200 : 400, json: outcome }
       }
 
+      if (method === 'GET' && pathname === '/api/session-sync-policy') {
+        return {
+          status: 200,
+          json: { ok: true, sessionSyncPolicy: hub.getSessionSyncPolicy() },
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/session-sync-policy') {
+        const outcome = hub.setSessionSyncPolicy(body || {}, { reset: Boolean(body?.reset) })
+        return { status: outcome.ok ? 200 : 400, json: outcome }
+      }
+
       if (method === 'GET' && pathname === '/api/state') {
         const reqPort = Number(urlObj.port || process.env.PORT || process.env.HUB_PORT || 8080)
         const lite = urlObj.searchParams.get('lite') === '1'
@@ -2253,7 +2265,7 @@ export function createHubServer({
           .toLowerCase()
         const exposeHeaders =
           'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-sandbox-mt, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
-        const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath || isOfficeDocPath) && !rangeHeader && !download && !transcode && !fastPreview
+        const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath || isOfficeDocPath) && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
           ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw })
@@ -2261,7 +2273,7 @@ export function createHubServer({
         if (mediaCacheKey && !bypassCache) {
           const cachedMedia = hub.getMediaStreamCache(mediaCacheKey)
           if (cachedMedia) {
-            if (ifNoneMatch && cachedMedia.etag && ifNoneMatch === cachedMedia.etag) {
+            if (!rangeHeader && !download && ifNoneMatch && cachedMedia.etag && ifNoneMatch === cachedMedia.etag) {
               return {
                 status: 304,
                 headers: {
@@ -2276,33 +2288,79 @@ export function createHubServer({
             }
             const isCachedSvg = Boolean(cachedMedia.isSvg)
             const serveCachedSvgAsImage = !download && isCachedSvg && secFetchDest === 'image'
+            const cachedMime = serveCachedSvgAsImage
+              ? 'image/svg+xml; charset=utf-8'
+              : download
+                ? (cachedMedia.rawMime || cachedMedia.mime || 'application/octet-stream')
+                : (cachedMedia.mime || 'application/octet-stream')
+            const totalLen = cachedMedia.buffer.length
+            const cachedDispName = cachedMedia.name || String(cachedMedia.relPath || reqPath || '').split('/').filter(Boolean).pop() || ''
+            const cachedBaseHeaders = {
+              'content-type': cachedMime,
+              'accept-ranges': 'bytes',
+              'cache-control': 'private, max-age=300',
+              'access-control-expose-headers': exposeHeaders,
+              ...(sandboxCorsOrigin ? { 'access-control-allow-origin': sandboxCorsOrigin } : {}),
+              ...(isHtmlPath && !download && isAdminReq
+                ? { 'x-dsh-sandbox-mt': hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(cachedMedia.relPath || reqPath) }) }
+                : {}),
+              'x-dsh-hub-cache': '1',
+              'x-content-type-options': 'nosniff',
+              'content-security-policy': serveCachedSvgAsImage
+                ? "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+                : "default-src 'none'; sandbox",
+              ...(isCachedSvg ? { vary: 'Sec-Fetch-Dest' } : {}),
+              ...(cachedMedia.relPath
+                ? { 'x-dsh-resolved-path': encodeURIComponent(String(cachedMedia.relPath)) }
+                : {}),
+              ...(cachedMedia.etag ? { etag: cachedMedia.etag } : {}),
+              ...(cachedMedia.variant ? { 'x-dsh-media-variant': cachedMedia.variant } : {}),
+              ...(cachedMedia.isThumb ? { 'x-dsh-thumb': '1' } : {}),
+              ...(cachedMedia.origSize > 0 ? { 'x-dsh-orig-size': String(cachedMedia.origSize) } : {}),
+              ...(download && cachedDispName
+                ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(cachedDispName)}` }
+                : {}),
+            }
+            if (rangeHeader) {
+              const rm = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim())
+              if (rm && (rm[1] !== '' || rm[2] !== '')) {
+                let start = 0
+                let end = totalLen - 1
+                if (rm[1] === '') {
+                  const suffixLen = Math.max(0, Number(rm[2]) || 0)
+                  start = Math.max(0, totalLen - suffixLen)
+                } else {
+                  start = Number(rm[1]) || 0
+                  if (rm[2] !== '') end = Math.min(totalLen - 1, Number(rm[2]) || 0)
+                }
+                if (totalLen === 0 || start >= totalLen || end < start) {
+                  return {
+                    status: 416,
+                    headers: {
+                      ...cachedBaseHeaders,
+                      'content-range': `bytes */${totalLen}`,
+                      'content-length': '0',
+                    },
+                    body: '',
+                  }
+                }
+                const sliceBuf = cachedMedia.buffer.subarray(start, end + 1)
+                return {
+                  status: 206,
+                  headers: {
+                    ...cachedBaseHeaders,
+                    'content-range': `bytes ${start}-${end}/${totalLen}`,
+                    'content-length': String(sliceBuf.length),
+                  },
+                  buffer: sliceBuf,
+                }
+              }
+            }
             return {
               status: 200,
               headers: {
-                'content-type': serveCachedSvgAsImage
-                  ? 'image/svg+xml; charset=utf-8'
-                  : (cachedMedia.mime || 'application/octet-stream'),
-                'content-length': String(cachedMedia.buffer.length),
-                'accept-ranges': 'bytes',
-                'cache-control': 'private, max-age=300',
-                'access-control-expose-headers': exposeHeaders,
-                ...(sandboxCorsOrigin ? { 'access-control-allow-origin': sandboxCorsOrigin } : {}),
-                ...(isHtmlPath && !download && isAdminReq
-                  ? { 'x-dsh-sandbox-mt': hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(cachedMedia.relPath || reqPath) }) }
-                  : {}),
-                'x-dsh-hub-cache': '1',
-                'x-content-type-options': 'nosniff',
-                'content-security-policy': serveCachedSvgAsImage
-                  ? "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
-                  : "default-src 'none'; sandbox",
-                ...(isCachedSvg ? { vary: 'Sec-Fetch-Dest' } : {}),
-                ...(cachedMedia.relPath
-                  ? { 'x-dsh-resolved-path': encodeURIComponent(String(cachedMedia.relPath)) }
-                  : {}),
-                ...(cachedMedia.etag ? { etag: cachedMedia.etag } : {}),
-                ...(cachedMedia.variant ? { 'x-dsh-media-variant': cachedMedia.variant } : {}),
-                ...(cachedMedia.isThumb ? { 'x-dsh-thumb': '1' } : {}),
-                ...(cachedMedia.origSize > 0 ? { 'x-dsh-orig-size': String(cachedMedia.origSize) } : {}),
+                ...cachedBaseHeaders,
+                'content-length': String(totalLen),
               },
               buffer: cachedMedia.buffer,
               ...(htmlCompressible ? { compressible: true } : {}),
@@ -2418,9 +2476,12 @@ export function createHubServer({
             ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(out.meta.name)}` }
             : {}),
         }
+        const cachedInlineSafeMime =
+          (isActiveHtmlMime || isSvgMime) ? 'text/plain; charset=utf-8' : rawStreamMime
         const itemCacheMaxBytes = (isPdfPath || isOfficeDocPath) ? HUB_PDF_CACHE_MAX_ITEM_BYTES : HUB_MEDIA_CACHE_MAX_ITEM_BYTES
         const shouldCacheStreamResponse =
           Boolean(mediaCacheKey) &&
+          !rangeHeader &&
           (out.status || 200) === 200 &&
           (String(out.meta?.mime || '').toLowerCase().startsWith('image/') || isHtmlPath || isPdfPath || isOfficeDocPath)
         if (out.stream) {
@@ -2448,7 +2509,8 @@ export function createHubServer({
                 onCompleteBuffer: fullBuf => {
                   hub.storeMediaStreamCache(mediaCacheKey, {
                     buffer: fullBuf,
-                    mime: cachedDefaultMime,
+                    mime: cachedInlineSafeMime,
+                    rawMime: rawStreamMime,
                     isSvg: isSvgMime,
                     relPath: out.meta?.relPath || '',
                     etag: out.meta?.etag || '',
@@ -2456,7 +2518,7 @@ export function createHubServer({
                     variant: out.meta?.variant || '',
                     isThumb: Boolean(out.meta?.isThumb),
                     origSize: Number(out.meta?.origSize) || 0,
-                  }, 90_000, itemCacheMaxBytes)
+                  }, 180_000, itemCacheMaxBytes)
                 },
               }
               : {}),
@@ -2466,7 +2528,8 @@ export function createHubServer({
         if (shouldCacheStreamResponse && buf.length > 0 && buf.length <= itemCacheMaxBytes) {
           hub.storeMediaStreamCache(mediaCacheKey, {
             buffer: buf,
-            mime: cachedDefaultMime,
+            mime: cachedInlineSafeMime,
+            rawMime: rawStreamMime,
             isSvg: isSvgMime,
             relPath: out.meta?.relPath || '',
             etag: out.meta?.etag || '',
@@ -2474,7 +2537,7 @@ export function createHubServer({
             variant: out.meta?.variant || '',
             isThumb: Boolean(out.meta?.isThumb),
             origSize: Number(out.meta?.origSize) || 0,
-          }, 90_000, itemCacheMaxBytes)
+          }, 180_000, itemCacheMaxBytes)
         }
         return {
           status: out.status || 200,

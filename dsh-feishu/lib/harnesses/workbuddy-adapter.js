@@ -7,6 +7,10 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { execFile, execFileSync, spawn as cpSpawn } from 'node:child_process'
 import { decorateTaskMetadata, DEFAULT_HARNESS_CAPABILITIES } from '../harness-router.js'
+import {
+  capSessionsPreservingImportant,
+  getSessionSyncHarnessLimit,
+} from '../../../hub/shared/session-policy.js'
 
 export const WORKBUDDY_SESSION_PREFIX = 'workbuddy:'
 const MAX_TRANSCRIPT_MESSAGES = 80
@@ -1978,7 +1982,7 @@ export class WorkBuddyAdapter {
                 '.timeout 5000',
                 '-json',
                 dbPath,
-                'SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 50;',
+                'SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 100;',
               ],
               { timeout: 6000 },
               (err, stdout) => {
@@ -2242,7 +2246,7 @@ export class WorkBuddyAdapter {
     })
   }
 
-  async listSessions() {
+  async listSessions({ now = Date.now(), sessionSyncPolicy = null } = {}) {
     if (!this.isAvailable() && this.runtimeSessions.size === 0) return []
 
     try {
@@ -2338,7 +2342,14 @@ export class WorkBuddyAdapter {
       })
       .map(e => this._formatSessionRecord(e))
     all.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
-    return all
+    if (!sessionSyncPolicy) return all
+    const effectiveMaxSessions = getSessionSyncHarnessLimit(sessionSyncPolicy, 'workbuddy', 20)
+    return capSessionsPreservingImportant(all, effectiveMaxSessions, {
+      importantExempt: Boolean(sessionSyncPolicy.pinnedExemptFromLimit),
+      maxInactiveDays: Number(sessionSyncPolicy.hideInactiveDays || 0),
+      now,
+      getSortKey: s => Number(s?.updatedAt || s?.lastActivity || 0),
+    })
   }
 
   async getSession(sessionId = '') {

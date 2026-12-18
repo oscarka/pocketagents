@@ -32,6 +32,7 @@ import {
   videoPreviewSrc,
 } from '../utils/filePreview.ts';
 import { applyLangToDom, getLangPref } from '../utils/i18n.js';
+import { evictCachedFileBlob, warmCachedFileBlobFromBrowserCache } from '../utils/fileBlobCache.js';
 import { getHostProjects } from '../state/session-store.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
@@ -1079,6 +1080,10 @@ export function createFilePreviewController(deps = {}) {
       stage.classList.add('is-loaded');
       attachInlineImageZoom(stage);
     }
+    const loadedSrc = String(imgEl.currentSrc || imgEl.src || '').trim();
+    if (loadedSrc && !/[?&]thumb=1(?:&|$)/i.test(loadedSrc)) {
+      void warmCachedFileBlobFromBrowserCache(loadedSrc);
+    }
     const hostId = imgEl.dataset?.hostId || '';
     const inDrawer = imgEl.dataset?.inDrawer === '1';
     const preview = hostId ? getPinnedPreviewTarget(hostId, inDrawer) : null;
@@ -1142,6 +1147,8 @@ export function createFilePreviewController(deps = {}) {
   function retryFilePreview(hostId, inDrawer = false) {
     const preview = getPinnedPreviewTarget(hostId, inDrawer);
     if (!preview) return;
+    if (preview.streamUrl) evictCachedFileBlob(preview.streamUrl);
+    if (preview.backupStreamUrl) evictCachedFileBlob(preview.backupStreamUrl);
     if (preview.streamUrl && (preview.kind === 'image' || isImageFileName(preview.name || preview.relPath || ''))) {
       preview.kind = 'image';
       preview._loadError = '';

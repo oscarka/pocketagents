@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { generateOrLoadVapidKeys } from '../web-push.js'
+import { normalizeSessionSyncPolicy } from '../shared/session-policy.js'
 import {
   APPROVAL_SETTLING_TTL_MS,
   FILE_PREVIEW_BLOB_TTL_MS,
@@ -115,6 +116,9 @@ export const persistenceAndFileMethods = {
             })
           }
         }
+      }
+      if (data.sessionSyncPolicy && typeof data.sessionSyncPolicy === 'object') {
+        this.sessionSyncPolicy = normalizeSessionSyncPolicy(data.sessionSyncPolicy)
       }
       if (Array.isArray(data.securityEvents)) {
         this.securityEvents = data.securityEvents
@@ -575,6 +579,7 @@ export const persistenceAndFileMethods = {
             approvalLedger: [...this.approvalLedger.entries()],
             sessionReadState: Object.fromEntries(this.sessionReadState),
             sessionPinState: Object.fromEntries(this.sessionPinState),
+            sessionSyncPolicy: this.sessionSyncPolicy,
             securityEvents: this.securityEvents.slice(-100),
             deviceApprovalEnabled: Boolean(this.deviceApprovalEnabled),
             trustedDevices: [...this.trustedDevices.values()],

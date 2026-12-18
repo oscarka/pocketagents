@@ -2,6 +2,8 @@
 // Built on docx-preview (Apache-2.0) and pptxtojson (MIT), both sharing jszip.
 // Zero backend dependencies, zero CDN calls, strict DOM sanitization, and full Blob URL cleanup.
 
+import { fetchOrJoinCachedFileBlob } from './fileBlobCache.js';
+
 const ZOOM_STEPS = [0.75, 1.0, 1.25, 1.5, 2.0, 2.5];
 const REFLOW_FONT_STEPS = [0.85, 1.0, 1.15, 1.3, 1.5];
 const PT_TO_PX = 96 / 72;
@@ -204,56 +206,13 @@ export function sanitizeOfficeHtml(rawHtml) {
 }
 
 async function fetchBinaryBytesWithProgress(url, { signal, onProgress, knownSize = 0 } = {}) {
-  const resp = await fetch(url, {
-    credentials: 'same-origin',
+  const out = await fetchOrJoinCachedFileBlob(url, {
     signal,
+    onProgress,
+    knownSize,
+    wantBytes: true,
   });
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const parsed = JSON.parse(errText);
-      if (parsed?.error) msg = String(parsed.error);
-    } catch { }
-    const err = new Error(msg);
-    err.status = resp.status;
-    throw err;
-  }
-
-  const headerLen = Number(resp.headers.get('content-length')) || Number(knownSize) || 0;
-  if (!resp.body || typeof resp.body.getReader !== 'function') {
-    const ab = await resp.arrayBuffer();
-    const bytes = new Uint8Array(ab);
-    onProgress?.(bytes.length, headerLen || bytes.length);
-    return bytes;
-  }
-
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  let lastEmitAt = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value && value.byteLength > 0) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      const nowMs = Date.now();
-      if (nowMs - lastEmitAt >= 90) {
-        lastEmitAt = nowMs;
-        onProgress?.(loaded, headerLen);
-      }
-    }
-  }
-  onProgress?.(loaded, headerLen || loaded);
-
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return merged;
+  return out.bytes;
 }
 
 async function fetchWithBackup(primaryUrl, backupUrl, opts) {

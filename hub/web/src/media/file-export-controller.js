@@ -15,6 +15,12 @@ import {
   stripMarkdownToPlainText,
 } from '../utils/fileExport.ts';
 import { fetchMediaViaWebRtc, parseStreamUrlDescriptor } from '../utils/webrtcMedia.js';
+import {
+  buildCanonicalStreamFetchUrl,
+  buildFileBlobCacheKey,
+  fetchOrJoinCachedFileBlob,
+  getCachedFileBlob,
+} from '../utils/fileBlobCache.js';
 
 export const EXPORT_TRAY_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M5 7l3 3 3-3M2.8 11.4v1.4A1.2 1.2 0 0 0 4 14h8a1.2 1.2 0 0 0 1.2-1.2v-1.4"/></svg>';
 
@@ -240,6 +246,22 @@ export function createFileExportController(deps = {}) {
       return;
     }
 
+    // 0ms synchronous cache hit for PDF / Word / PPT / original images / non-video files already loaded
+    // by preview OR by another Save button — runs BEFORE wakeLock/network so iOS opens native Share on tap #1!
+    const sharedCacheKey = buildFileBlobCacheKey(dlUrl);
+    if (sharedCacheKey) {
+      const cached = getCachedFileBlob(sharedCacheKey);
+      if (cached?.blob) {
+        const guessedMime = guessExportMimeByName(safeName);
+        const effectiveMime =
+          cached.mime && cached.mime !== 'application/octet-stream'
+            ? cached.mime
+            : guessedMime;
+        await shareOrSaveBlob(cached.blob, safeName, { mimeType: effectiveMime, btnEl });
+        return;
+      }
+    }
+
     if (btnEl?.dataset?.downloading === '1') return;
     setExportBtnBusy(btnEl, '⏳ 准备中…');
 
@@ -278,7 +300,34 @@ export function createFileExportController(deps = {}) {
       let blob = null;
       let mimeType = guessExportMimeByName(safeName);
 
-      const streamDesc = !isDataUrl ? parseStreamUrlDescriptor(effectiveDlUrl) : null;
+      // Non-video original files (PDF / Word / PPT / images / docs / archives):
+      // Share & coalesce the exact same single canonical GET as preview (no duplicate download,
+      // hits both client in-flight coalescer AND Hub RAM cache + browser HTTP cache).
+      if (sharedCacheKey && !isDataUrl) {
+        const canonicalUrl = buildCanonicalStreamFetchUrl(effectiveDlUrl);
+        const baseAuthHeaders = token ? { authorization: `Bearer ${token}` } : {};
+        const sharedOut = await fetchOrJoinCachedFileBlob(canonicalUrl, {
+          fetchImpl,
+          headers: baseAuthHeaders,
+          onProgress: (received, totalBytes) => {
+            if (totalBytes > 0) {
+              const pct = Math.min(99, Math.round((received / totalBytes) * 100));
+              updateProgressText(`⏳ 拉取中 ${pct}%…`);
+            } else if (received > 0) {
+              updateProgressText(`⏳ 已拉取 ${formatBytes(received)}…`);
+            }
+          },
+        });
+        if (sharedOut?.blob) {
+          blob = sharedOut.blob;
+          const outMime = String(sharedOut.mime || '').split(';')[0].trim();
+          if (outMime && outMime !== 'application/octet-stream') {
+            mimeType = outMime;
+          }
+        }
+      }
+
+      const streamDesc = !blob && !isDataUrl ? parseStreamUrlDescriptor(effectiveDlUrl) : null;
       if (streamDesc) {
         const p2pOut = await fetchMediaViaWebRtc(effectiveDlUrl, {
           token,

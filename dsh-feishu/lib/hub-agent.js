@@ -10,7 +10,13 @@ import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 const gzipAsync = promisify(gzip)
 import { checkAccessibilityPermission, getTurboNativeBinaryPath, TurboController } from '../../dsh-turbo/index.js'
-import { getTaskRecentTimestamp, pickTopRecentTaskIds } from '../../hub/shared/session-policy.js'
+import {
+  DEFAULT_SESSION_SYNC_POLICY,
+  getSessionSyncHarnessLimit,
+  getTaskRecentTimestamp,
+  normalizeSessionSyncPolicy,
+  pickTopRecentTaskIds,
+} from '../../hub/shared/session-policy.js'
 import {
   AntigravityAcpClient,
   detectAntigravityHostStatus,
@@ -347,6 +353,7 @@ export class HubAgent {
       persist: Boolean(this.config?.dshHome),
       logger: this.logger,
     })
+    this.sessionSyncPolicy = this._loadInitialSessionSyncPolicy()
     this.autoApprovingAgyCodes = new Set()
     this.agyAcpClient = !this.execImpl
       ? new AntigravityAcpClient({
@@ -758,19 +765,82 @@ export class HubAgent {
     return Boolean(this.config?.dshHome && resolve(this.config.dshHome) === resolve(defaultDshHome))
   }
 
+  _loadInitialSessionSyncPolicy() {
+    const baseLimits = {
+      ...DEFAULT_SESSION_SYNC_POLICY.harnessLimits,
+      ...(Number(this.config?.maxAntigravitySessions) > 0 ? { 'antigravity-ide': Number(this.config.maxAntigravitySessions) } : {}),
+      ...(Number(this.config?.maxCodexSessions) > 0 ? { codex: Number(this.config.maxCodexSessions) } : {}),
+      ...(Number(this.config?.maxClaudeSessions) > 0 ? { claude: Number(this.config.maxClaudeSessions) } : {}),
+      ...(Number(this.config?.maxDoubaoSessions) > 0 ? { doubao: Number(this.config.maxDoubaoSessions) } : {}),
+    }
+    const base = normalizeSessionSyncPolicy({ harnessLimits: baseLimits })
+    if (this.config?.dshHome) {
+      try {
+        const policyPath = join(resolve(this.config.dshHome), 'session-sync-policy.json')
+        if (existsSync(policyPath)) {
+          const parsed = JSON.parse(readFileSync(policyPath, 'utf8'))
+          return normalizeSessionSyncPolicy(parsed, base)
+        }
+      } catch {
+        // ignore missing or corrupt local policy file
+      }
+    }
+    return base
+  }
+
+  applySessionSyncPolicy(rawPolicy, { persist = true } = {}) {
+    if (!rawPolicy || typeof rawPolicy !== 'object') {
+      return { changed: false, policy: this.sessionSyncPolicy }
+    }
+    const prev = this.sessionSyncPolicy || normalizeSessionSyncPolicy(DEFAULT_SESSION_SYNC_POLICY)
+    const next = normalizeSessionSyncPolicy(rawPolicy, prev)
+    const changed = JSON.stringify(prev) !== JSON.stringify(next)
+    this.sessionSyncPolicy = next
+    if (this.harnessRouter?.adapters) {
+      for (const [id, adapter] of this.harnessRouter.adapters.entries()) {
+        if (adapter && typeof adapter === 'object' && typeof adapter.maxSessions === 'number') {
+          adapter.maxSessions = getSessionSyncHarnessLimit(next, id, adapter.maxSessions)
+        }
+      }
+    }
+    if (persist && this.config?.dshHome) {
+      try {
+        const dshDir = resolve(this.config.dshHome)
+        const policyPath = join(dshDir, 'session-sync-policy.json')
+        writeFileSync(policyPath, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 })
+      } catch {
+        // best effort local persistence
+      }
+    }
+    return { changed, policy: next }
+  }
+
   async refreshDshStats(force = false) {
     const now = Date.now()
+    const syncPol = this.sessionSyncPolicy || normalizeSessionSyncPolicy(DEFAULT_SESSION_SYNC_POLICY)
+    const dshLimit = getSessionSyncHarnessLimit(syncPol, 'dsh', 25)
+    const agyLimit = getSessionSyncHarnessLimit(syncPol, 'antigravity-ide', this.config.maxAntigravitySessions || 25)
+    const hostPinnedMap = this.config?.dshHome
+      ? await readHostPinnedSessionsMap(this.config.dshHome).catch(() => ({}))
+      : {}
     try {
       const [statsRes, diskRes, agyRes, extRes] = await Promise.allSettled([
         force || !this.cachedStats || now - this.lastStatsAt >= 25_000
           ? inspectDshHome(this.config.dshHome)
           : Promise.resolve(this.cachedStats),
-        loadDiskSessionsFromDshHome(this.config.dshHome),
+        loadDiskSessionsFromDshHome(this.config.dshHome, {
+          maxSessions: dshLimit,
+          importantExempt: Boolean(syncPol.pinnedExemptFromLimit),
+          maxInactiveDays: Number(syncPol.hideInactiveDays || 0),
+          now,
+        }),
         this.shouldLoadAntigravityIde()
           ? loadAntigravityIdeSessions({
             brainDirs: this.config.antigravityBrainDirs || undefined,
             dshHome: this.config.dshHome,
-            maxSessions: this.config.maxAntigravitySessions || 20,
+            maxSessions: agyLimit,
+            importantExempt: Boolean(syncPol.pinnedExemptFromLimit),
+            maxInactiveDays: Number(syncPol.hideInactiveDays || 0),
             settledApprovals: this.settledAgyApprovals,
             excludeConversationIds: this.deletedAgyIds,
             now,
@@ -782,6 +852,8 @@ export class HubAgent {
           ? this.harnessRouter.listExternalSessions({
             dshHome: this.config.dshHome,
             now,
+            sessionSyncPolicy: syncPol,
+            hostPinnedMap,
           })
           : Promise.resolve([]),
       ])
@@ -2359,6 +2431,17 @@ export class HubAgent {
       if (Array.isArray(data.hostsSummary)) {
         this.fleetSummary = data.hostsSummary
       }
+      if (data.sessionSyncPolicy && typeof data.sessionSyncPolicy === 'object') {
+        const incomingUpdatedAt = Number(data.sessionSyncPolicy.updatedAt || 0)
+        const currentUpdatedAt = Number(this.sessionSyncPolicy?.updatedAt || 0)
+        if (incomingUpdatedAt > currentUpdatedAt) {
+          const applied = this.applySessionSyncPolicy(data.sessionSyncPolicy)
+          if (applied.changed) {
+            this.lastAckedBridgeStateSig = ''
+            this.scheduleFollowUpTick?.(120)
+          }
+        }
+      }
       if (Array.isArray(data.pushSubscriptionsBackup) && data.pushSubscriptionsBackup.length > 0) {
         this.cachedPushSubscriptions = data.pushSubscriptionsBackup
       }
@@ -2392,6 +2475,7 @@ export class HubAgent {
             || cmd?.type === 'revert_preview'
             || cmd?.type === 'revert_to_step'
             || cmd?.type === 'set_permission_policy'
+            || cmd?.type === 'set_session_sync_policy'
           ) {
             hasFastReadCmd = true
           }
@@ -3768,6 +3852,17 @@ export class HubAgent {
             mode: cmd.mode || undefined,
             permissionPolicy: policyRes.permissionPolicy,
             message: '✅ 已在电脑端生效并保存审批档位',
+          }
+        }
+        case 'set_session_sync_policy': {
+          const applied = this.applySessionSyncPolicy(cmd.sessionSyncPolicy || cmd)
+          await this.refreshDshStats(true)
+          this.lastAckedBridgeStateSig = ''
+          this.scheduleFollowUpTick?.(80)
+          return {
+            ok: true,
+            sessionSyncPolicy: applied.policy,
+            message: '✅ 已在电脑端生效对话同步配置',
           }
         }
         case 'request_ax_permission': {

@@ -772,6 +772,31 @@ export function createDemoSandbox({ getHubState, setHubState, getLang, onStateMu
     if (pathname === '/api/sessions/read' || pathname === '/api/sessions/pin') {
       return jsonResp({ ok: true, demo: true });
     }
+    if (pathname === '/api/session-sync-policy') {
+      let body = {};
+      try { body = JSON.parse(options.body || '{}'); } catch { }
+      const state = getHubState();
+      const base = state.sessionSyncPolicy || {
+        pinnedExemptFromLimit: true,
+        hideInactiveDays: 0,
+        harnessLimits: { 'antigravity-ide': 25, dsh: 25, workbuddy: 20, codex: 10, claude: 10, doubao: 15 },
+      };
+      const next = body.reset
+        ? {
+          pinnedExemptFromLimit: true,
+          hideInactiveDays: 0,
+          harnessLimits: { 'antigravity-ide': 25, dsh: 25, workbuddy: 20, codex: 10, claude: 10, doubao: 15 },
+          updatedAt: Date.now(),
+        }
+        : {
+          pinnedExemptFromLimit: typeof body.pinnedExemptFromLimit === 'boolean' ? body.pinnedExemptFromLimit : base.pinnedExemptFromLimit,
+          hideInactiveDays: body.hideInactiveDays !== undefined ? Number(body.hideInactiveDays) || 0 : base.hideInactiveDays,
+          harnessLimits: { ...base.harnessLimits, ...(body.harnessLimits || {}) },
+          updatedAt: Date.now(),
+        };
+      state.sessionSyncPolicy = next;
+      return jsonResp({ ok: true, demo: true, sessionSyncPolicy: next, notifiedHosts: ['demo-mac'] });
+    }
     if (/^\/api\/hosts\/[^/]+\/command$/.test(pathname) && method === 'POST') {
       const hostId = decodeURIComponent(pathname.split('/')[3] || '');
       let body = {};

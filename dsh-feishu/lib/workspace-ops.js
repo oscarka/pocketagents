@@ -1501,7 +1501,15 @@ export function extractDshTurnErrorDetail(event) {
 
 export async function loadDiskSessionsFromDshHome(
   dshHome,
-  { maxSessions = 25, maxMessages = 14, includeArchived = false, syncWorkspaceStorage = true } = {},
+  {
+    maxSessions = 25,
+    importantExempt = false,
+    maxInactiveDays = 0,
+    now = Date.now(),
+    maxMessages = 14,
+    includeArchived = false,
+    syncWorkspaceStorage = true,
+  } = {},
 ) {
   if (!dshHome) return []
   const sessionsRoot = join(resolve(dshHome), 'sessions')
@@ -1557,7 +1565,9 @@ export async function loadDiskSessionsFromDshHome(
   )
 
   rawCandidates.sort((a, b) => (Number(b.isPinned) - Number(a.isPinned)) || (b.fileStat.mtimeMs - a.fileStat.mtimeMs))
-  const candidateBudget = Math.max(maxSessions + 12, 36)
+  const pinnedCandCount = rawCandidates.reduce((acc, c) => acc + (c.isPinned ? 1 : 0), 0)
+  const candidateBudget = Math.max((importantExempt ? pinnedCandCount + maxSessions : maxSessions) + 12, 36)
+  const dshParseCacheCap = Math.max(64, candidateBudget + 16)
   const selectedCandidates = rawCandidates.slice(0, candidateBudget)
 
   const results = []
@@ -1925,7 +1935,7 @@ export async function loadDiskSessionsFromDshHome(
           tailTranscript: transcript.slice(-cachedTailCap),
           session: sessionObj,
         })
-        while (dshSessionParseCache.size > 64) {
+        while (dshSessionParseCache.size > dshParseCacheCap) {
           const oldestKey = dshSessionParseCache.keys().next().value
           if (!oldestKey) break
           dshSessionParseCache.delete(oldestKey)
@@ -1949,6 +1959,9 @@ export async function loadDiskSessionsFromDshHome(
     }
   }
   return capSessionsPreservingImportant(results, maxSessions, {
+    importantExempt,
+    maxInactiveDays,
+    now,
     getSortKey: s => Number(s?.lastActivity || 0),
   })
 }

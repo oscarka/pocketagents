@@ -5,6 +5,7 @@
 // - Self-hosts CJK CMaps (/pdfjs/cmaps/) & standard fonts (/pdfjs/standard_fonts/) with zero external CDN.
 
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { fetchOrJoinCachedFileBlob } from './fileBlobCache.js';
 
 let pdfjsPromise = null;
 
@@ -62,56 +63,13 @@ function hasPdfMagicHeader(bytes) {
 }
 
 async function fetchPdfBytesWithProgress(url, { signal, onProgress, knownSize = 0 } = {}) {
-  const resp = await fetch(url, {
-    credentials: 'same-origin',
+  const out = await fetchOrJoinCachedFileBlob(url, {
     signal,
+    onProgress,
+    knownSize,
+    wantBytes: true,
   });
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const parsed = JSON.parse(errText);
-      if (parsed?.error) msg = String(parsed.error);
-    } catch { }
-    const err = new Error(msg);
-    err.status = resp.status;
-    throw err;
-  }
-
-  const headerLen = Number(resp.headers.get('content-length')) || Number(knownSize) || 0;
-  if (!resp.body || typeof resp.body.getReader !== 'function') {
-    const ab = await resp.arrayBuffer();
-    const bytes = new Uint8Array(ab);
-    onProgress?.(bytes.length, headerLen || bytes.length);
-    return bytes;
-  }
-
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  let lastEmitAt = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value && value.byteLength > 0) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      const nowMs = Date.now();
-      if (nowMs - lastEmitAt >= 90) {
-        lastEmitAt = nowMs;
-        onProgress?.(loaded, headerLen);
-      }
-    }
-  }
-  onProgress?.(loaded, headerLen || loaded);
-
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return merged;
+  return out.bytes;
 }
 
 const ZOOM_STEPS = [0.75, 1.0, 1.25, 1.5, 2.0, 2.5];

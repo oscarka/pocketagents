@@ -265,6 +265,20 @@ As PocketAgents adds more AI-assisted workflows, model credentials and feature s
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-18 · v1.0.9</code> — Unified Non-Video Preview/Save Cache &amp; Coalesced Downloads + Global Session Sync &amp; Display Settings (Pinned-Exempt Quotas &amp; Inactive Auto-Hide)</strong></summary>
+
+- **Global Session Sync &amp; Display Settings (`v1.0.9`)**:
+  - Added **Settings → Session Sync &amp; Display** (full EN/ZH + Light/Dark support) with zero-restart live sync to all online computers (`POST /api/session-sync-policy`):
+    - **Pinned &amp; Active Exempt from Limits** (ON by default): pinned, running, and approval-waiting chats always stay visible without stealing normal unpinned slots (permanently fixing recent chats disappearing upon unpinning when many chats are pinned).
+    - **Auto-Hide Inactive Chats (Unpinned Only)**: filter idle unpinned chats by `All` / `30d` / `14d` / `7d` while keeping pinned and running chats forever.
+    - **Per-Tool Recent Chat Quotas (`0–60`, step 5)**: tune Antigravity, DSH, WorkBuddy, Codex, Claude Code, and Doubao independently (`0` = pinned/active only), with automatic host parse-cache scaling to avoid extra disk I/O or battery drain.
+- **Unified Non-Video File Cache &amp; Coalesced Preview/Save Downloads (`v1.0.9`)**:
+  - Previewing and Saving PDF, Word (`.docx`), PowerPoint (`.pptx`), lossless original images, and other non-video files now share a single bounded client cache (`40 MB / 12 items / 10 min` LRU; videos stay intentionally separated for HLS streaming vs full MP4 download).
+  - Concurrent preview + Save taps coalesce into **1 HTTP fetch** with shared progress and ref-counted abort safety; already-loaded files trigger iOS native Share/Save in 0ms on the first tap without a second-tap prompt, and Cloud Hub RAM cache now serves `download=1` &amp; `Range` requests without re-reading the host computer.
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-16 – 2026-12-17 · v1.0.8</code> — Antigravity Generative UI Embeds, Mobile Document Upload (PDF/Word/PPT up to 20 MB), Markdown Audio &amp; Gallery UX, Zero-Reflow Chat Scroll &amp; Inline Custom Approval Input</strong></summary>
 
 - **Antigravity Generative UI Inline Widgets (`<agent-embed>`) (`v1.0.8`)**:

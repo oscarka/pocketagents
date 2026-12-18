@@ -14,6 +14,11 @@ import {
   shouldShowInstallHint,
 } from './utils/format';
 import { createSettingsPanel } from './settings/settings-panel.js';
+import {
+  clampSessionSyncLimit,
+  DEFAULT_SESSION_SYNC_POLICY,
+  normalizeSessionSyncPolicy,
+} from '../../shared/session-policy.js';
 import { createGoalCopilotUi } from './copilot/goal-copilot-ui.js';
 import {
   renderInlineMarkdown,
@@ -1470,14 +1475,22 @@ export function initHubController() {
     },
   });
 
+  let sessionSyncStatusText = '';
+  let sessionSyncOptimisticPolicy = null;
+  let sessionSyncDebounceTimer = null;
+  let sessionSyncClearStatusTimer = null;
+  let sessionSyncPendingPatch = null;
+
   settingsPanel = createSettingsPanel({
     getState: () => ({
       hubState,
+      sessionSyncPolicyOverride: sessionSyncOptimisticPolicy,
       themePref,
       langPref,
       cachedPushStatusText: pushSecCtrl.getCachedPushStatusText(),
       cachedPushStatusColor: pushSecCtrl.getCachedPushStatusColor(),
       cachedPushDeviceListText: pushSecCtrl.getCachedPushDeviceListText(),
+      sessionSyncStatusText,
       upgradingHostMap: hostMgmtCtrl.upgradingHostMap,
       installingAgyCliMap: hostMgmtCtrl.installingAgyCliMap,
       currentDeviceId: getOrCreateClientDeviceId(),
@@ -1517,6 +1530,145 @@ export function initHubController() {
       renderSettingsTab();
     }
   });
+
+  function setSessionSyncUiStatus(text, { clearAfterMs = 0 } = {}) {
+    sessionSyncStatusText = String(text || '');
+    if (sessionSyncClearStatusTimer) {
+      clearTimeout(sessionSyncClearStatusTimer);
+      sessionSyncClearStatusTimer = null;
+    }
+    if (clearAfterMs > 0 && sessionSyncStatusText) {
+      sessionSyncClearStatusTimer = setTimeout(() => {
+        sessionSyncClearStatusTimer = null;
+        sessionSyncStatusText = '';
+        lastRenderedSettingsKey = '';
+        settingsPanel?.invalidate?.();
+        if (currentTab === 'settings') renderSettingsTab();
+      }, clearAfterMs);
+    }
+    lastRenderedSettingsKey = '';
+    settingsPanel?.invalidate?.();
+    if (currentTab === 'settings') renderSettingsTab();
+  }
+
+  async function flushSessionSyncPolicyUpdate({ reset = false } = {}) {
+    const payload = reset
+      ? { reset: true }
+      : (sessionSyncPendingPatch || {});
+    sessionSyncPendingPatch = null;
+    try {
+      const resp = await apiFetch('/api/session-sync-policy', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.ok) {
+        if (!sessionSyncPendingPatch) sessionSyncOptimisticPolicy = null;
+        setSessionSyncUiStatus('⚠️ 保存失败，请重试', { clearAfterMs: 3500 });
+        showToast(data?.error || '保存对话同步配置失败');
+        return { ok: false };
+      }
+      if (data.sessionSyncPolicy) {
+        hubState.sessionSyncPolicy = normalizeSessionSyncPolicy(data.sessionSyncPolicy);
+      }
+      if (!sessionSyncPendingPatch) {
+        sessionSyncOptimisticPolicy = null;
+      }
+      const notifiedCount = Array.isArray(data.notifiedHosts) ? data.notifiedHosts.length : 0;
+      setSessionSyncUiStatus(
+        notifiedCount > 0 ? `✅ 已同步 ${notifiedCount} 台电脑` : '✅ 已保存',
+        { clearAfterMs: 3800 },
+      );
+      if (syncEngine && typeof syncEngine.fetchState === 'function') {
+        void syncEngine.fetchState({ silent: true, force: true });
+        setTimeout(() => {
+          void syncEngine.fetchState({ silent: true, force: true });
+        }, 900);
+      }
+      return data;
+    } catch {
+      if (!sessionSyncPendingPatch) sessionSyncOptimisticPolicy = null;
+      setSessionSyncUiStatus('⚠️ 网络波动，保存失败', { clearAfterMs: 3500 });
+      showToast('保存对话同步配置失败，请稍后重试');
+      return { ok: false };
+    }
+  }
+
+  function queueSessionSyncPolicyMutation(patch = {}, { immediate = false, reset = false } = {}) {
+    if (sessionSyncDebounceTimer) {
+      clearTimeout(sessionSyncDebounceTimer);
+      sessionSyncDebounceTimer = null;
+    }
+    const cur = normalizeSessionSyncPolicy(sessionSyncOptimisticPolicy || hubState.sessionSyncPolicy);
+    if (reset) {
+      const nextReset = normalizeSessionSyncPolicy({
+        ...DEFAULT_SESSION_SYNC_POLICY,
+        updatedAt: Date.now(),
+      });
+      sessionSyncOptimisticPolicy = nextReset;
+      hubState.sessionSyncPolicy = nextReset;
+      sessionSyncPendingPatch = null;
+      setSessionSyncUiStatus('⏳ 正在恢复默认并同步…');
+      void flushSessionSyncPolicyUpdate({ reset: true });
+      return;
+    }
+    const nextLimits = {
+      ...cur.harnessLimits,
+      ...(patch.harnessLimits || {}),
+    };
+    const nextPol = normalizeSessionSyncPolicy(
+      {
+        ...cur,
+        ...patch,
+        harnessLimits: nextLimits,
+        updatedAt: Date.now(),
+      },
+      cur,
+    );
+    sessionSyncOptimisticPolicy = nextPol;
+    hubState.sessionSyncPolicy = nextPol;
+    sessionSyncPendingPatch = {
+      pinnedExemptFromLimit: nextPol.pinnedExemptFromLimit,
+      hideInactiveDays: nextPol.hideInactiveDays,
+      harnessLimits: { ...nextPol.harnessLimits },
+    };
+    setSessionSyncUiStatus('⏳ 正在保存并同步…');
+    if (immediate) {
+      void flushSessionSyncPolicyUpdate();
+    } else {
+      sessionSyncDebounceTimer = setTimeout(() => {
+        sessionSyncDebounceTimer = null;
+        void flushSessionSyncPolicyUpdate();
+      }, 280);
+    }
+  }
+
+  function toggleSessionSyncPinnedExempt() {
+    const cur = normalizeSessionSyncPolicy(sessionSyncOptimisticPolicy || hubState.sessionSyncPolicy);
+    queueSessionSyncPolicyMutation({ pinnedExemptFromLimit: !cur.pinnedExemptFromLimit }, { immediate: true });
+  }
+
+  function setSessionSyncHideDays(days) {
+    const cleanDays = Math.max(0, Number(days) || 0);
+    const cur = normalizeSessionSyncPolicy(sessionSyncOptimisticPolicy || hubState.sessionSyncPolicy);
+    if (cur.hideInactiveDays === cleanDays) return;
+    queueSessionSyncPolicyMutation({ hideInactiveDays: cleanDays }, { immediate: true });
+  }
+
+  function stepSessionSyncHarnessLimit(harnessId, delta) {
+    const key = String(harnessId || '').trim();
+    if (!key) return;
+    const cur = normalizeSessionSyncPolicy(sessionSyncOptimisticPolicy || hubState.sessionSyncPolicy);
+    const curVal = Number(cur.harnessLimits?.[key] ?? 20);
+    const nextVal = clampSessionSyncLimit(curVal + (Number(delta) || 0), curVal);
+    if (nextVal === curVal) return;
+    queueSessionSyncPolicyMutation({ harnessLimits: { [key]: nextVal } }, { immediate: false });
+  }
+
+  function resetSessionSyncPolicy() {
+    queueSessionSyncPolicyMutation({}, { immediate: true, reset: true });
+  }
 
   function rawCloseSettingsSubpage() {
     settingsPanel.closeSubpage();
@@ -2055,6 +2207,10 @@ export function initHubController() {
     renderSettingsTab,
     openSettingsSubpage,
     closeSettingsSubpage,
+    toggleSessionSyncPinnedExempt,
+    setSessionSyncHideDays,
+    stepSessionSyncHarnessLimit,
+    resetSessionSyncPolicy,
     refreshPushStatus,
     disableIphonePush,
     activateFeishuHost,

@@ -2,6 +2,10 @@ import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { discoverDoubaoIndexedDbDirs, readDoubaoIndexedDbSnapshot } from './doubao-idb.js'
+import {
+  capSessionsPreservingImportant,
+  getSessionSyncHarnessLimit,
+} from '../../../hub/shared/session-policy.js'
 
 export const DOUBAO_SESSION_PREFIX = 'doubao:'
 export const DOUBAO_BOARD_RUNNING_STALE_MS = 10 * 60_000
@@ -497,7 +501,14 @@ export class DoubaoAdapter {
     }
   }
 
-  async listSessions({ now = Date.now(), maxMessages = 80 } = {}) {
+  async listSessions({ now = Date.now(), maxMessages = 80, sessionSyncPolicy = null, hostPinnedMap = null } = {}) {
+    const effectiveMaxSessions = sessionSyncPolicy
+      ? getSessionSyncHarnessLimit(sessionSyncPolicy, 'doubao', this.maxSessions || 15)
+      : (this.maxSessions || 15)
+    const importantExempt = sessionSyncPolicy
+      ? Boolean(sessionSyncPolicy.pinnedExemptFromLimit)
+      : false
+    const maxInactiveDays = sessionSyncPolicy ? Number(sessionSyncPolicy.hideInactiveDays || 0) : 0
     this._setupWatchers()
     const roots = discoverDoubaoSessionRoots(this.doubaoHome)
     const idbSnap = readDoubaoIndexedDbSnapshot(this.doubaoHome)
@@ -538,7 +549,7 @@ export class DoubaoAdapter {
 
     const sessionDirs = [...sessionMap.values()]
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, Math.max((this.maxSessions || 15) + 8, 24))
+      .slice(0, Math.max(effectiveMaxSessions + 16, 30))
     const results = []
 
     for (const sess of sessionDirs) {
@@ -743,7 +754,7 @@ export class DoubaoAdapter {
         harnessLabel: '豆包电脑版',
         project: projectLabel,
         title,
-        pinned: Boolean(idbMeta?.pinned),
+        pinned: Boolean(idbMeta?.pinned || hostPinnedMap?.[`${DOUBAO_SESSION_PREFIX}${sess.id}`]),
         status,
         statusLabel,
         turnState: status === 'running' ? 'running' : hasConcluded ? 'conclusion' : 'idle',
@@ -771,7 +782,12 @@ export class DoubaoAdapter {
       })
     }
     results.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
-    return results.slice(0, this.maxSessions)
+    return capSessionsPreservingImportant(results, effectiveMaxSessions, {
+      importantExempt,
+      maxInactiveDays,
+      now,
+      getSortKey: s => Number(s?.updatedAt || s?.lastActivity || 0),
+    })
   }
 
   async createSession() {

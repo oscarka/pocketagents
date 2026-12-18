@@ -2,6 +2,7 @@
 // Pure transform math helpers are exported so Node unit tests can verify exact focal zooming & clamping without DOM.
 
 import { applyLangToDom } from '../utils/i18n.js';
+import { warmCachedFileBlobFromBrowserCache } from '../utils/fileBlobCache.js';
 
 export const IMAGE_ZOOM_MIN = 1;
 export const IMAGE_ZOOM_MAX = 6;
@@ -588,6 +589,7 @@ export function createImageLightboxController(deps = {}) {
       }
       if (!imgEl.isConnected && imgEl.isConnected !== undefined) return;
       imgEl.src = cleanOrig;
+      void warmCachedFileBlobFromBrowserCache(cleanOrig);
       onUpgraded?.();
       if (showNotice) {
         showToast('✨ 放大查看已自动切换无损原图');
