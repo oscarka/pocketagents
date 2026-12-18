@@ -226,13 +226,16 @@
       display: flex;
       flex-direction: column;
       transform: translateX(100%);
-      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      visibility: hidden;
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.24s;
       min-width: 0;
       pointer-events: none;
     }
 
     .chat-fullscreen.open {
       transform: translateX(0);
+      visibility: visible;
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s;
       pointer-events: auto;
     }
 
@@ -242,6 +245,7 @@
         inset: auto;
         flex: 1;
         transform: none !important;
+        visibility: visible !important;
         transition: none;
         z-index: 10;
         pointer-events: auto;
@@ -663,6 +667,7 @@
       overflow-x: hidden;
       background: var(--surface);
       overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
     }
 
     .file-loading-dot {
@@ -696,18 +701,24 @@
       border-left: 4px solid transparent;
       background: var(--surface);
       cursor: pointer;
-      transition: background 0.15s, border-color 0.15s;
       width: 100%;
       min-width: 0;
-      contain: layout style;
+      contain: layout style paint;
+      content-visibility: auto;
+      contain-intrinsic-size: auto 74px;
     }
 
     .session-row.pinned-row {
       background: var(--surface-2);
     }
 
-    .session-row:hover {
-      background: var(--subtle);
+    @media (hover: hover) {
+      .session-row {
+        transition: background 0.15s, border-color 0.15s;
+      }
+      .session-row:hover {
+        background: var(--subtle);
+      }
     }
 
     /* 整行状态高亮：绿=运行中，蓝=已出结论(未读)，黄=待授权，橙=异常中断 */

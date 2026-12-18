@@ -9,6 +9,9 @@ import { createHubServer } from '../../hub/server.js'
 import { HubAgent } from '../lib/hub-agent.js'
 import { loadTruncatedStepContents } from '../lib/antigravity/transcript-parser.js'
 import { loadAntigravityIdeSessions } from '../lib/antigravity/session-loader.js'
+import { createSessionListRenderer } from '../../hub/web/src/features/session-list-renderer.js'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 function makeUniqueText(len, tag) {
   let out = `[${tag}] `
@@ -388,4 +391,123 @@ test('Phase 2 Hub Wire & Disk Diet: stale >24h pinned chats slim on /api/state w
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 })
   }
+})
+
+test('List Scroll & Exit-Chat Smoothness: preserves DOM across mobile-chat-open, defers while scrolling, patches 1 changed row in place, and skips closed-chat renders', () => {
+  let clock = 1_800_800_000_000
+  let mobileChatOpen = false
+  let innerHtmlWrites = 0
+  let rowReplaceCalls = 0
+  const listeners = {}
+
+  const makeRowNode = id => ({
+    id,
+    replaceWith(nextEl) {
+      rowReplaceCalls += 1
+      const idx = listEl.rows.indexOf(this)
+      if (idx >= 0) listEl.rows[idx] = nextEl
+    },
+  })
+  const listEl = {
+    rows: [],
+    querySelectorAll: sel => (sel === '.session-row' ? listEl.rows : []),
+  }
+  const viewport = {
+    scrollTop: 420,
+    _html: '',
+    get innerHTML() { return this._html },
+    set innerHTML(val) {
+      innerHtmlWrites += 1
+      this._html = val
+      const matches = [...String(val).matchAll(/data-session-id="([^"]+)"/g)]
+      listEl.rows = matches.map(m => makeRowNode(m[1]))
+    },
+    querySelector(sel) {
+      return sel === '.session-list' && viewport._html.includes('session-list') ? listEl : null
+    },
+    addEventListener: (type, fn) => {
+      if (!listeners[type]) listeners[type] = []
+      listeners[type].push(fn)
+    },
+  }
+  const stripEl = { scrollLeft: 0, innerHTML: '', children: [] }
+  const hostObj = { hostId: 'mac-air', hostName: 'Air', online: true, activelyConnected: true, lastSeen: clock - 5000 }
+  const sessions = [
+    { id: 's-1', hostId: 'mac-air', hostName: 'Air', hostOnline: true, harness: 'antigravity-ide', harnessLabel: 'AGY', status: 'idle', pinned: false, title: 'Chat 1', project: 'p1', lastRole: 'assistant', lastPreview: 'hello 1', timeLabel: '1m' },
+    { id: 's-2', hostId: 'mac-air', hostName: 'Air', hostOnline: true, harness: 'antigravity-ide', harnessLabel: 'AGY', status: 'running', pinned: false, title: 'Chat 2', project: 'p1', lastRole: 'assistant', lastPreview: 'working v1', timeLabel: 'now' },
+  ]
+  const doc = {
+    body: { classList: { contains: c => c === 'mobile-chat-open' && mobileChatOpen } },
+    getElementById: id => (id === 'mainViewport' ? viewport : id === 'projectStrip' ? stripEl : null),
+    createElement: tag => {
+      if (tag === 'template') {
+        const tpl = {
+          _h: '',
+          content: { firstElementChild: null },
+          set innerHTML(v) {
+            this._h = v
+            const m = /data-session-id="([^"]+)"/.exec(String(v))
+            this.content.firstElementChild = makeRowNode(m ? m[1] : '')
+          },
+        }
+        return tpl
+      }
+      return {}
+    },
+  }
+  let deferredCb = null
+  const renderer = createSessionListRenderer({
+    getHubState: () => ({ hosts: [hostObj], sessionReadState: {} }),
+    getNormalizedSessions: () => sessions,
+    documentRef: doc,
+    windowRef: { setTimeout: fn => { deferredCb = fn; return 1 } },
+    now: () => clock,
+  })
+
+  // 1. Initial render writes innerHTML once
+  renderer.renderSessionList(sessions)
+  assert.equal(innerHtmlWrites, 1)
+  assert.equal(listEl.rows.length, 2)
+
+  // 2. Online host lastSeen ticks by 2 minutes -> MUST NOT rewrite innerHTML!
+  hostObj.lastSeen = clock + 120_000
+  renderer.renderSessionList(sessions)
+  assert.equal(innerHtmlWrites, 1, 'online host lastSeen tick must not rebuild list')
+
+  // 3. Open chat (mobile-chat-open=true) and close chat with unchanged list -> ZERO innerHTML rewrite on exit!
+  mobileChatOpen = true
+  renderer.renderSessionList(sessions)
+  mobileChatOpen = false
+  renderer.renderSessionList(sessions)
+  assert.equal(innerHtmlWrites, 1, 'exiting chat back to unchanged list must not rebuild all rows')
+
+  // 4. Single row preview updates while NOT scrolling -> incremental 1-row replaceWith, ZERO viewport.innerHTML write!
+  sessions[1] = { ...sessions[1], lastPreview: 'working v2' }
+  renderer.renderSessionList(sessions)
+  assert.equal(innerHtmlWrites, 1, 'single-row update must NOT wipe viewport.innerHTML')
+  assert.equal(rowReplaceCalls, 1, 'must patch ONLY the 1 changed row in place')
+
+  // 5. While user is touching/scrolling #mainViewport, SSE update defers cleanly until scroll settles
+  listeners.touchstart.forEach(fn => fn())
+  assert.equal(renderer.isListUserScrolling(), true)
+  sessions[1] = { ...sessions[1], lastPreview: 'working v3 during scroll' }
+  renderer.renderSessionList(sessions)
+  assert.equal(rowReplaceCalls, 1, 'must defer DOM mutation while user is touching/scrolling list')
+  assert.equal(innerHtmlWrites, 1)
+  listeners.touchend.forEach(fn => fn())
+  clock += 300
+  assert.equal(renderer.isListUserScrolling(), false)
+  assert.ok(typeof deferredCb === 'function')
+  deferredCb()
+  assert.equal(rowReplaceCalls, 2, 'deferred update flushes via 1-row patch once scroll settles')
+  assert.equal(innerHtmlWrites, 1)
+
+  // 6. Source contracts: controller skips hidden mobile chat renders, overlay-router releases pull-refresh on upward swipe
+  const controllerSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  assert.match(controllerSrc, /const isChatStageVisible = Boolean/)
+  assert.match(controllerSrc, /if \(activeSessionId && isChatStageVisible\)/)
+  const overlaySrc = readFileSync(resolve(process.cwd(), 'hub/web/src/ui/overlay-router.js'), 'utf8')
+  assert.match(overlaySrc, /if \(dy < -2 \|\| vp\.scrollTop > 0\.5\)/)
+  const cssSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/styles/app.css'), 'utf8')
+  assert.match(cssSrc, /content-visibility:\s*auto;/)
 })

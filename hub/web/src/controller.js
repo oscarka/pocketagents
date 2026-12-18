@@ -304,7 +304,9 @@ export function initHubController() {
     flushPendingDeepLink: () => flushPendingDeepLink(),
     ensureLocalPushSubscriptionSynced: () => ensureLocalPushSubscriptionSynced(),
     hasActiveUserInputInProgress: () => hasActiveUserInputInProgress(),
-    isUserInteracting: () => Boolean(chatNavCtrl?.isChatUserScrolling?.()),
+    isUserInteracting: () => Boolean(
+      chatNavCtrl?.isChatUserScrolling?.() || sessionListRenderer?.isListUserScrolling?.()
+    ),
     clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
     onSseConnectGoalCopilotProbe: () => {
       if (typeof goalCopilotUi !== 'undefined' && !goalCopilotUi.getPluginConfig().loaded) {
@@ -1416,9 +1418,8 @@ export function initHubController() {
     if (currentTab === 'chats') {
       searchBox.style.display = hosts.length === 0 ? 'none' : 'block';
       if (isMobileChatFullscreen) {
-        // Mobile fullscreen chat hides the session list behind a fixed overlay; skip O(N) 3-Mac
-        // normalization while chatting/scrolling, and invalidate so closing chat paints fresh immediately.
-        sessionListRenderer.invalidate();
+        // Mobile fullscreen chat covers the session list; skip O(N) normalization without wiping
+        // `lastRenderedListKey` so exiting chat back to the list avoids a synchronous 89-row innerHTML rebuild.
       } else {
         normalizedSessions = getNormalizedSessions();
         renderProjectStrip(normalizedSessions);
@@ -1436,10 +1437,13 @@ export function initHubController() {
     // 桌面双栏的「代码」页是独立容器，也要跟着刷新
     if (filePreviewCtrl.getDesktopStageMode() === 'code') renderFilePanes();
 
-    // 如果有打开的会话，增量更新聊天窗口（不打断输入与已展开的思考过程）
-    if (activeSessionId) {
+    // 如果有打开且可见的会话，增量更新聊天窗口（手机端退回列表后绝不在后台重绘已关闭的隐藏聊天 DOM）
+    const isChatStageVisible = Boolean(
+      isDesktopSplitLayout() || document.body.classList.contains('mobile-chat-open')
+    );
+    if (activeSessionId && isChatStageVisible) {
       renderActiveChatStage();
-    } else if (window.innerWidth >= 769 && document.body.classList.contains('DesktopSplitMode')) {
+    } else if (!activeSessionId && window.innerWidth >= 769 && document.body.classList.contains('DesktopSplitMode')) {
       if (!normalizedSessions) normalizedSessions = getNormalizedSessions();
       const first = normalizedSessions[0];
       if (first) {

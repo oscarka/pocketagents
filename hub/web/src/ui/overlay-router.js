@@ -978,8 +978,13 @@ export function createOverlayRouter(deps = {}) {
       const dx = t.clientX - startX;
       const dy = t.clientY - startY;
       if (!pulling) {
+        if (dy < -2 || vp.scrollTop > 0.5) {
+          tracking = false;
+          detachPullMove();
+          return;
+        }
         if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
-        if (dy <= 0 || vp.scrollTop > 0.5 || Math.abs(dy) < Math.abs(dx) * 1.35) {
+        if (dy <= 0 || Math.abs(dy) < Math.abs(dx) * 1.35) {
           tracking = false;
           detachPullMove();
           return;

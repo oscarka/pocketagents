@@ -374,6 +374,12 @@ export function createChatStageRenderer(deps = {}) {
         void localTranscriptStore.put(sessionId, { ...entry, hostId });
       }
     };
+    const isActiveSessionVisibleNow = () => {
+      if (getActiveSessionId() !== sessionId) return false;
+      const cls = documentRef?.body?.classList;
+      if (!cls || typeof cls.contains !== 'function') return true;
+      return Boolean(cls.contains('mobile-chat-open') || cls.contains('DesktopSplitMode'));
+    };
     const isFreshEnoughToSkip = entry => {
       if (!entry || !Array.isArray(entry.transcript) || entry.transcript.length === 0) return false;
       const stillTruncated = Boolean(
@@ -410,11 +416,11 @@ export function createChatStageRenderer(deps = {}) {
           const localHit = await localTranscriptStore.get(sessionId, { hostId });
           if (localHit && Array.isArray(localHit.transcript) && localHit.transcript.length > 0) {
             existing = localHit;
-            if (getActiveSessionId() === sessionId || getTriageCtrl()?.isOpen?.()) {
+            if (isActiveSessionVisibleNow() || getTriageCtrl()?.isOpen?.()) {
               lastRenderedChatKey = '';
               renderAll();
               if (
-                getActiveSessionId() === sessionId &&
+                isActiveSessionVisibleNow() &&
                 (
                   getChatPinnedToBottom() ||
                   isAnchorLatestReplyPending(sessionId) ||
@@ -513,7 +519,7 @@ export function createChatStageRenderer(deps = {}) {
       );
       if (canFallbackToHost) {
         hostHydratedSessionRevBySession.set(sessionId, { sessionRev: effectiveRev, at: now(), succeeded: false });
-        if (getActiveSessionId() === sessionId) {
+        if (isActiveSessionVisibleNow()) {
           lastRenderedChatKey = '';
           renderAll();
         }
@@ -604,11 +610,11 @@ export function createChatStageRenderer(deps = {}) {
       }
     } catch { } finally {
       hydratingWireSessionIds.delete(sessionId);
-      if (!skippedNetworkRender && (getActiveSessionId() === sessionId || getTriageCtrl()?.isOpen?.())) {
+      if (!skippedNetworkRender && (isActiveSessionVisibleNow() || getTriageCtrl()?.isOpen?.())) {
         lastRenderedChatKey = '';
         renderAll();
         if (
-          getActiveSessionId() === sessionId &&
+          isActiveSessionVisibleNow() &&
           (
             getChatPinnedToBottom() ||
             isAnchorLatestReplyPending(sessionId) ||
