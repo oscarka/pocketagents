@@ -1,32 +1,13 @@
 // Bilingual (zh / en) auto-detection, manual switcher, and DOM/string translator for DSH Remote Control Hub
 
 const EXACT_ZH_TO_EN = {
-  // Remote GitHub Plugin Install & Studio (Zero-Trust Two-Step Review)
+  // Remote GitHub Plugin Install (Settings visible entry labels; Studio/Wizard entries lazy-registered on load)
   '➕ 从 GitHub 安装': '➕ Install from GitHub',
   '📦 GitHub 插件包（手机界面 + 电脑组件同步）': '📦 GitHub Plugin Packages (Mobile UI + Host Sync)',
   '🔌 外部 HTTP 扩展服务（协议 v1.1 · 多插件隔离）': '🔌 External HTTP Plugins (Protocol v1.1)',
-  '➕ 新增 HTTP 服务': '➕ Add HTTP Plugin',
   '尚未安装 GitHub 插件包': 'No GitHub Plugins Installed',
-  '↻ 检查更新': '↻ Check Updates',
-  '⏳ 检查中…': '⏳ Checking…',
-  '⬆️ 预检并升级': '⬆️ Preview & Update',
-  '🎛️ 插件交互面板': '🎛️ Plugin Studio',
-  '🎛️ 参数与选图面板': '🎛️ Params & Assets Studio',
-  '💰 先算费用与查余额': '💰 Estimate Cost & Balance',
-  '✅ 确认参数并执行': '✅ Confirm & Execute',
   '🛡️ 从 GitHub 安全安装插件': '🛡️ Secure GitHub Plugin Install',
-  'GitHub 插件仓库地址': 'GitHub Plugin Repo URL',
-  '分支（可选，留空为默认分支）': 'Branch (optional, defaults to repo default)',
-  '🔍 第一步：安全预检（不安装）': '🔍 Step 1: Security Preview (Read-Only)',
-  '⏳ 电脑端正在安全预检…': '⏳ Running security preview on host…',
-  'L2 含本机组件': 'L2 Host Components',
-  'L1 低风险': 'L1 Low Risk',
-  '← 返回修改': '← Back',
-  '✅ 确认安全安装': '✅ Confirm Secure Install',
-  '✅ 确认安全升级': '✅ Confirm Secure Update',
-  '▶️ 立即启用插件': '▶️ Enable Plugin Now',
-  '卸载': 'Uninstall',
-  '安装后先保持停用（可审查后再一键启用）': 'Keep disabled after install (enable after review)',
+  '🎛️ 插件交互面板': '🎛️ Plugin Studio',
   // Auth & Preview Toolbar
   '🔒 DSH 远控总控台': '🔒 DSH Remote Control Hub',
   'DSH 远控控制台登录': 'DSH Remote Control Hub',
@@ -2622,6 +2603,11 @@ export function translateZhStringToEn(raw) {
 }
 
 let domHasEnTranslation = false;
+
+export function registerExactZhToEn(entries = {}) {
+  if (!entries || typeof entries !== 'object') return;
+  Object.assign(EXACT_ZH_TO_EN, entries);
+}
 
 export function applyLangToDom(root = typeof document !== 'undefined' ? document.body : null, lang = getLangPref()) {
   if (!root || typeof document === 'undefined') return;

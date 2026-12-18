@@ -7,7 +7,14 @@
  * 3. 完全向后兼容 v1 单插件接口；所有展示内容与按钮 100% 由外部插件服务数据驱动。
  */
 
-import { getLangPref, translateZhStringToEn } from '../utils/i18n.js'
+import { applyLangToDom, getLangPref, translateZhStringToEn } from '../utils/i18n.js'
+import { escJsStr } from '../utils/format.ts'
+
+function applyLangSafe(el) {
+  if (el && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    applyLangToDom(el, getLangPref())
+  }
+}
 
 function matchesWorkspaceRuleClient(rule = '', { cwd = '', project = '' } = {}) {
   const cleanRule = String(rule || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -120,7 +127,7 @@ export function createGoalCopilotUi(deps) {
   }
 
   function escJsArg(s) {
-    return String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    return escJsStr(s)
   }
 
   function getEnabledPlugins() {
@@ -795,6 +802,7 @@ export function createGoalCopilotUi(deps) {
         toggleBtn.dataset.pluginId = first.id
         toggleBtn.textContent = first.label
         toggleBtn.classList.toggle('is-active', first.active)
+        applyLangSafe(toggleBtn)
       }
       if (extraBtnsEl) {
         if (extras.length === 0) {
@@ -805,6 +813,7 @@ export function createGoalCopilotUi(deps) {
           extraBtnsEl.innerHTML = extras
             .map(t => `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${t.active ? ' is-active' : ''}" title="${esc(t.name)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(t.id)}')">${esc(t.label)}</button>`)
             .join('')
+          applyLangSafe(extraBtnsEl)
         }
       }
     }
@@ -825,6 +834,7 @@ export function createGoalCopilotUi(deps) {
       lastCopilotCardsSig = cardsHtml
       cardEl.style.display = 'block'
       cardEl.innerHTML = cardsHtml
+      applyLangSafe(cardEl)
     }
   }
 
@@ -1038,7 +1048,8 @@ export function createGoalCopilotUi(deps) {
       const rawId = String(pluginId || '').trim()
       if (rawId.startsWith('pa:')) {
         const rest = rawId.slice(3)
-        const sep = rest.indexOf(':')
+        // Use lastIndexOf(':') so hostIds containing colons never corrupt pluginId
+        const sep = rest.lastIndexOf(':')
         const targetHostId = sep >= 0 ? rest.slice(0, sep) : (s.hostId || '')
         const targetPid = sep >= 0 ? rest.slice(sep + 1) : rest
         window.openPluginStudioSheet?.(targetHostId, targetPid, s.id)
@@ -1066,8 +1077,7 @@ export function createGoalCopilotUi(deps) {
       const qa = (plugin?.studioPanel?.quickActions || [])[Number(actionIdx)]
       if (!qa?.prompt) return
       if (typeof deps.sendPromptToSession === 'function') {
-        void deps.sendPromptToSession(s, qa.prompt)
-        deps.showToast?.(`📨 已发送「${qa.label}」`)
+        void deps.sendPromptToSession(s, qa.prompt, { toastMessage: `📨 已发送「${qa.label}」` })
       }
     }
     window.copilotRefreshPanel = (pluginId = '') => {

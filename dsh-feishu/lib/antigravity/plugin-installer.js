@@ -245,6 +245,25 @@ export function buildHardenedGitCloneArgs(canonicalUrl, destDir, branch = '') {
   return args
 }
 
+export function buildHardenedGitEnv(baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  }
+}
+
+export function buildHardenedGitRevParseArgs(repoDir) {
+  return [
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.fsmonitor=false',
+    '-C', repoDir,
+    'rev-parse',
+    'HEAD',
+  ]
+}
+
 export function buildHardenedGitLsRemoteArgs(canonicalUrl, branch = '') {
   const args = [
     '-c', 'core.hooksPath=/dev/null',
@@ -332,21 +351,24 @@ export async function inspectPluginDirectory(
     }
   }
 
-  // Inspect MCP servers
+  // Inspect MCP servers across mcp_config.json, .mcp.json, and inline plugin.json mcpServers
   const remoteMcpServers = []
   const stdioMcpServers = []
   let hasNonHttpsMcp = false
-  try {
-    const mcpCfg = await readBoundedJson(join(pluginDirPath, 'mcp_config.json'))
-    const servers = mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === 'object' ? mcpCfg.mcpServers : {}
+  const seenServerKeys = new Set()
+  const inspectMcpServersObj = (servers, sourceLabel) => {
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return
     for (const [serverName, entry] of Object.entries(servers)) {
       if (!entry || typeof entry !== 'object') continue
       const url = String(entry.serverUrl || entry.url || '').trim()
       const command = String(entry.command || '').trim()
+      const key = `${sourceLabel}:${serverName}:${url || command}`
+      if (seenServerKeys.has(key)) continue
+      seenServerKeys.add(key)
       if (url) {
         const isHttps = /^https:\/\//i.test(url)
         if (!isHttps) hasNonHttpsMcp = true
-        remoteMcpServers.push({ name: serverName, url, isHttps })
+        remoteMcpServers.push({ name: serverName, url, isHttps, source: sourceLabel })
       } else if (command) {
         const args = Array.isArray(entry.args) ? entry.args.map(a => String(a)) : []
         const envKeys = entry.env && typeof entry.env === 'object' ? Object.keys(entry.env) : []
@@ -356,22 +378,40 @@ export async function inspectPluginDirectory(
           args,
           commandPreview: [command, ...args].join(' ').slice(0, 260),
           envKeys,
+          source: sourceLabel,
         })
       }
     }
-  } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      return {
-        ok: false,
-        code: 'INVALID_MCP_CONFIG',
-        error: `mcp_config.json 解析失败：${redactText(err?.message || '')}`,
+  }
+  if (manifest.mcpServers && typeof manifest.mcpServers === 'object') {
+    inspectMcpServersObj(manifest.mcpServers, 'plugin.json')
+  }
+  for (const relMcpPath of ['mcp_config.json', '.mcp.json']) {
+    try {
+      const mcpCfg = await readBoundedJson(join(pluginDirPath, relMcpPath))
+      const servers = mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === 'object'
+        ? mcpCfg.mcpServers
+        : (mcpCfg && typeof mcpCfg === 'object' && !Array.isArray(mcpCfg) && relMcpPath === '.mcp.json' ? mcpCfg : {})
+      inspectMcpServersObj(servers, relMcpPath)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        return {
+          ok: false,
+          code: 'INVALID_MCP_CONFIG',
+          error: `${relMcpPath} 解析失败：${redactText(err?.message || '')}`,
+        }
       }
     }
   }
 
-  // Inspect hooks.json AND hooks/hooks.json (both root and standard nested hooks dir)
+  // Inspect hooks.json, hooks/hooks.json, AND inline plugin.json hooks
   let hookCommands = []
   let hasHooksFile = false
+  if (manifest.hooks && typeof manifest.hooks === 'object') {
+    hasHooksFile = true
+    const extracted = extractHookCommands(manifest.hooks).map(h => ({ ...h, source: 'plugin.json' }))
+    hookCommands = [...hookCommands, ...extracted].slice(0, 24)
+  }
   for (const relHooksPath of ['hooks.json', join('hooks', 'hooks.json')]) {
     try {
       const hooksCfg = await readBoundedJson(join(pluginDirPath, relHooksPath))
@@ -548,9 +588,12 @@ export async function previewGitHubAntigravityPlugin(
   try {
     await execImpl('git', buildHardenedGitCloneArgs(parsedRepo.canonicalUrl, cloneDir, parsedBranch.branch), {
       timeout: 30_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: buildHardenedGitEnv(env),
     })
-    const { stdout: shaOut } = await execImpl('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { timeout: 5_000 })
+    const { stdout: shaOut } = await execImpl('git', buildHardenedGitRevParseArgs(cloneDir), {
+      timeout: 5_000,
+      env: buildHardenedGitEnv(env),
+    })
     const commitSha = String(shaOut || '').trim()
     if (!SHA40_RE.test(commitSha)) {
       return { ok: false, code: 'INVALID_COMMIT_SHA', error: '无法读取仓库提交哈希（HEAD）' }
@@ -733,9 +776,12 @@ export async function installGitHubAntigravityPlugin(
   try {
     await execImpl('git', buildHardenedGitCloneArgs(pending.canonicalUrl, cloneDir, pending.branch), {
       timeout: 30_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: buildHardenedGitEnv(env),
     })
-    const { stdout: shaOut } = await execImpl('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { timeout: 5_000 })
+    const { stdout: shaOut } = await execImpl('git', buildHardenedGitRevParseArgs(cloneDir), {
+      timeout: 5_000,
+      env: buildHardenedGitEnv(env),
+    })
     const actualSha = String(shaOut || '').trim().toLowerCase()
     if (actualSha !== pending.commitSha.toLowerCase()) {
       return {

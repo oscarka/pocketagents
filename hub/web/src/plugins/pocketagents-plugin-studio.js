@@ -4,10 +4,59 @@
 // come declaratively from each installed plugin's `pocketagents-plugin.json`.
 
 import { esc, escJsStr, safeExternalHref } from '../utils/format.ts';
-import { applyLangToDom } from '../utils/i18n.js';
+import { applyLangToDom, registerExactZhToEn } from '../utils/i18n.js';
 import { isHostLiveOnline } from '../utils/session-labels.js';
 
+registerExactZhToEn({
+  '↻ 检查更新': '↻ Check Updates',
+  '⏳ 检查中…': '⏳ Checking…',
+  '⬆️ 预检并升级': '⬆️ Preview & Update',
+  '🎛️ 参数与选图面板': '🎛️ Params & Assets Studio',
+  '💰 先算费用与查余额': '💰 Estimate Cost & Balance',
+  '✅ 确认参数并执行': '✅ Confirm & Execute',
+  '⏳ 发送中…': '⏳ Sending…',
+  '💰 当前可用余额': '💰 Available Balance',
+  '🧾 本次预估消耗': '🧾 Estimated Cost',
+  '尚未查询': 'Not queried yet',
+  '点下方核价': 'Tap Quote below',
+  '⚠️ 余额不足': '⚠️ Insufficient Balance',
+  '✅ 余额充足': '✅ Balance Sufficient',
+  '🎬 已出片': '🎬 Output Ready',
+  '📡 实时状态': '📡 Live Status',
+  '🎬 查看原片 ↗': '🎬 Open Media ↗',
+  '查看原片 ↗': 'Open Media ↗',
+  '💳 去充值 ↗': '💳 Top Up ↗',
+  '💳 前往充值 ↗': '💳 Top Up ↗',
+  '📤 手机直传素材（同步到电脑并交由 AI 调用对应上传组件）': '📤 Upload Media from Phone (Syncs to Host AI Uploader)',
+  '📎 选择文件上传': '📎 Choose File to Upload',
+  '⏳ 上传中…': '⏳ Uploading…',
+  '✍️ 提示词 / 任务说明（可微调）': '✍️ Prompt / Task Instructions',
+  '目标电脑': 'Target Computer',
+  'GitHub 插件仓库地址': 'GitHub Plugin Repo URL',
+  '分支（可选，留空为默认分支）': 'Branch (optional, defaults to repo default)',
+  '🔍 第一步：安全预检（不安装）': '🔍 Step 1: Security Preview (Read-Only)',
+  '⏳ 电脑端正在安全预检…': '⏳ Running security preview on host…',
+  'L2 含本机组件': 'L2 Host Components',
+  'L1 低风险': 'L1 Low Risk',
+  '← 返回修改': '← Back',
+  '✅ 确认安全安装': '✅ Confirm Secure Install',
+  '✅ 确认安全升级': '✅ Confirm Secure Update',
+  '⏳ 校验哈希并同步安装中…': '⏳ Verifying commit & installing…',
+  '▶️ 立即启用插件': '▶️ Enable Plugin Now',
+  '卸载': 'Uninstall',
+  '完成': 'Done',
+  '安装后先保持停用（可审查后再一键启用）': 'Keep disabled after install (enable after review)',
+  '插件已停用或未同步配置。': 'Plugin disabled or configuration not synced.',
+  '💡 请先打开一个对话会话，再从面板直接发送指令执行。': '💡 Open a chat session first to dispatch commands from this studio.',
+});
+
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+function applyLangSafe(el, lang) {
+  if (el && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    applyLangToDom(el, lang);
+  }
+}
 
 function formatPluginBytes(bytes = 0) {
   const n = Number(bytes) || 0;
@@ -16,20 +65,25 @@ function formatPluginBytes(bytes = 0) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function matchesPluginToolSubscription(subscriptions, server = '', tool = '') {
+export function matchesPluginToolSubscription(subscriptions, server = '', tool = '', rawMcpName = '') {
   const subs = Array.isArray(subscriptions) ? subscriptions : [];
   if (subs.length === 0) return false;
   const s = String(server || '').trim().toLowerCase();
   const t = String(tool || '').trim().toLowerCase();
+  const raw = String(rawMcpName || '').trim().toLowerCase();
+  const colon = s && t ? `${s}:${t}` : (t || s);
+  const slash = s && t ? `${s}/${t}` : colon;
+  const underscored = s && t ? `${s}_${t}` : colon;
+  const candidates = [s, t, colon, slash, underscored, raw].filter(Boolean);
   for (const rawRule of subs) {
     const rule = String(rawRule || '').trim().toLowerCase();
     if (!rule) continue;
-    if (rule === '*' || rule === s || rule === t || rule === `${s}:${t}` || rule === `${s}/${t}`) return true;
+    if (rule === '*') return true;
     if (rule.endsWith('*')) {
       const prefix = rule.slice(0, -1);
-      if (prefix && (s.startsWith(prefix) || t.startsWith(prefix) || `${s}:${t}`.startsWith(prefix))) {
-        return true;
-      }
+      if (prefix && candidates.some(c => c.startsWith(prefix))) return true;
+    } else if (candidates.includes(rule)) {
+      return true;
     }
   }
   return false;
@@ -67,8 +121,9 @@ function pickNumericMetric(obj, exactKeys, prefixRe) {
 export function extractStudioTelemetry(plugin, session) {
   const events = Array.isArray(session?.pluginToolEvents) ? session.pluginToolEvents : [];
   const subs = Array.isArray(plugin?.toolSubscriptions) ? plugin.toolSubscriptions : [];
+  const defaultUnit = String(plugin?.studioPanel?.currencyUnit || '').trim() || 'Credits';
   const matched = subs.length > 0
-    ? events.filter(ev => ev && matchesPluginToolSubscription(subs, ev.server, ev.tool))
+    ? events.filter(ev => ev && matchesPluginToolSubscription(subs, ev.server, ev.tool, ev.rawMcpName))
     : [];
 
   let balance = null;
@@ -78,12 +133,13 @@ export function extractStudioTelemetry(plugin, session) {
   const mediaList = [];
   let latestProjectUrl = '';
   let latestStatus = '';
+  let latestTaskId = '';
+  let latestNextAction = '';
 
   for (const ev of matched) {
     const r = ev.result && typeof ev.result === 'object' ? ev.result : {};
     const a = ev.args && typeof ev.args === 'object' ? ev.args : {};
 
-    // Generic wallet / balance detection across any vendor metric key
     const walletAvail = typeof r.wallet?.available === 'number'
       ? { key: 'available', value: r.wallet.available, inferredUnit: '' }
       : pickNumericMetric(r, ['available', 'balance', 'credits', 'points'], /^spendable_([a-z0-9]+)$/i);
@@ -91,19 +147,18 @@ export function extractStudioTelemetry(plugin, session) {
       balance = {
         available: walletAvail.value,
         onHold: typeof r.wallet?.on_hold === 'number' ? r.wallet.on_hold : null,
-        unit: r.unit || walletAvail.inferredUnit || balance?.unit || 'credits',
+        unit: r.unit || walletAvail.inferredUnit || balance?.unit || defaultUnit,
         planName: r.planName || '',
-        topUpUrl: r.top_up_url || '',
+        topUpUrl: r.top_up_url || balance?.topUpUrl || '',
         at: ev.at || 0,
       };
     }
 
-    // Generic cost quote detection across any vendor metric key
     const estMetric = pickNumericMetric(r, ['estimated_cost', 'cost'], /^estimated_([a-z0-9]+)$/i);
     if (estMetric) {
       quote = {
         estimatedCost: estMetric.value,
-        unit: r.unit || estMetric.inferredUnit || balance?.unit || 'credits',
+        unit: r.unit || estMetric.inferredUnit || balance?.unit || defaultUnit,
         balanceCovers: typeof r.balance_covers === 'boolean' ? r.balance_covers : (balance ? balance.available >= estMetric.value : null),
         spendable: walletAvail ? walletAvail.value : (balance?.available ?? null),
         params: { ...(a || {}), ...(r.applied_params || {}) },
@@ -127,22 +182,38 @@ export function extractStudioTelemetry(plugin, session) {
 
     if (r.project_url) latestProjectUrl = r.project_url;
     if (r.status) latestStatus = r.status;
+    if (r.task_id) latestTaskId = r.task_id;
+    if (r.next_action) latestNextAction = r.next_action;
 
     if (Array.isArray(r.items)) {
       for (const it of r.items) {
         if (!it || typeof it !== 'object') continue;
-        const url = it.media_url || it.image_url || '';
+        const pluralUrls = Array.isArray(it.media_urls) ? it.media_urls.filter(Boolean) : [];
+        const urls = pluralUrls.length > 0
+          ? pluralUrls
+          : [it.media_url || it.image_url || ''].filter(Boolean);
         const thumb = it.thumbnail_url || it.image_url || '';
-        if (url && (it.node_id || it.status === 'succeeded' || it.status === 'completed' || /get_production|create_/i.test(ev.tool || ''))) {
-          mediaList.push({
-            nodeId: it.node_id || it.asset_id || '',
-            name: it.name || it.title || it.node_id || '生成产物',
-            type: it.type || it.media_type || (/\.(mp4|mov|webm)(\?|$)/i.test(url) ? 'video' : 'image'),
-            status: it.status || r.status || 'done',
-            mediaUrl: url,
-            thumbUrl: thumb,
-            projectId: r.project_id || a.project_id || '',
-            at: ev.at || 0,
+        const isGeneratedMedia = urls.length > 0 && (
+          it.node_id
+          || it.status === 'succeeded'
+          || it.status === 'completed'
+          || /get_production|create_/i.test(ev.tool || '')
+        );
+        if (isGeneratedMedia) {
+          urls.forEach((url, idx) => {
+            mediaList.push({
+              nodeId: it.node_id || it.asset_id || '',
+              name: urls.length > 1
+                ? `${it.name || it.title || it.node_id || '生成产物'} #${idx + 1}`
+                : (it.name || it.title || it.node_id || '生成产物'),
+              type: it.type || it.media_type || (/\.(mp4|mov|webm)(\?|$)/i.test(url) ? 'video' : 'image'),
+              status: it.status || r.status || 'done',
+              mediaUrl: url,
+              thumbUrl: thumb || (/\.(png|jpe?g|webp|gif)(\?|$)/i.test(url) ? url : ''),
+              projectId: r.project_id || a.project_id || '',
+              taskId: r.task_id || latestTaskId || '',
+              at: ev.at || 0,
+            });
           });
         } else {
           const aid = it.asset_id || it.node_id || '';
@@ -160,7 +231,6 @@ export function extractStudioTelemetry(plugin, session) {
     }
   }
 
-  // Deduplicate mediaList by mediaUrl keeping most recent
   const mediaByUrl = new Map();
   for (const m of mediaList) {
     mediaByUrl.set(m.mediaUrl, m);
@@ -175,6 +245,8 @@ export function extractStudioTelemetry(plugin, session) {
     media: [...mediaByUrl.values()].slice(-8).reverse(),
     latestProjectUrl,
     latestStatus,
+    latestTaskId,
+    latestNextAction,
   };
 }
 
@@ -191,6 +263,13 @@ function readFileAsBase64(file) {
   });
 }
 
+function isImageFileLike(file) {
+  if (!file) return false;
+  const mime = String(file.type || '').toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif)$/i.test(String(file.name || ''));
+}
+
 export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusByKey = {}) {
   if (!Array.isArray(paPlugins) || paPlugins.length === 0) {
     return `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:6px;"><div class="settings-item-title">尚未安装 GitHub 插件包</div><div class="settings-item-desc">点右上角「从 GitHub 安装」，填写插件仓库地址并通过零信任静态审查后，自动解锁手机交互面板并同步电脑端辅助小组件。</div></div></div>`;
@@ -202,7 +281,7 @@ export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusBy
     const u = updateStatusByKey[`${p.hostId}:${p.id}`] || null;
     const tags = [
       p.studioPanel ? '🎛️ 交互面板' : '',
-      Array.isArray(p.hostComponents) && p.hostComponents.length ? `🧰 本机组件 (${p.hostComponents.length})` : '',
+      Array.isArray(p.hostComponents) && p.hostComponents.length ? `🧰 辅助组件 (${p.hostComponents.length})` : '',
       p.companionAntigravityPlugin?.dir ? `🧩 伴生技能 (${p.companionAntigravityPlugin.dir})` : '',
     ].filter(Boolean);
     const updHtml = u?.hasUpdate
@@ -220,20 +299,20 @@ export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusBy
 export function computePaTelemetrySig(plugin, session) {
   const t = extractStudioTelemetry(plugin, session);
   if (!t || t.matchedCount === 0) return '';
-  return `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media[0]?.mediaUrl || ''}`;
+  return `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media.length}:${t.media[0]?.mediaUrl || ''}:${t.assets.length}`;
 }
 
 export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') {
   const t = extractStudioTelemetry(plugin, session);
   if (!t || t.matchedCount === 0) return '';
-  const sig = `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media[0]?.mediaUrl || ''}`;
+  const sig = computePaTelemetrySig(plugin, session);
   if (dismissedSig && dismissedSig === sig) return '';
   const sh = escJsStr(session.hostId || '');
   const sp = escJsStr(plugin.id);
   const ss = escJsStr(session.id || '');
   const { balance: bal, quote: q } = t;
   const mediaUrl = t.media[0]?.mediaUrl || '';
-  const unit = q?.unit || bal?.unit || 'credits';
+  const unit = q?.unit || bal?.unit || plugin?.studioPanel?.currencyUnit || 'Credits';
   const tone = q?.balanceCovers === false ? 'danger' : q?.balanceCovers === true || mediaUrl ? 'success' : 'info';
   const badgeTxt = q?.balanceCovers === false ? '⚠️ 余额不足' : q?.balanceCovers === true ? '✅ 余额充足' : mediaUrl ? '🎬 已出片' : '📡 实时状态';
   const metrics = [
@@ -248,7 +327,31 @@ export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') 
   if (typeof q?.params?.generate_audio === 'boolean') pills.push(q.params.generate_audio ? '🔊 含音效' : '🔇 静音');
   const qas = (plugin.studioPanel?.quickActions || []).slice(0, 2);
   const safeHref = safeExternalHref(mediaUrl);
-  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${badgeTxt}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length ? `<div class="copilot-brief-line">${metrics.join(' · ')}</div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">🎛️ 参数与选图面板</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
+  const safeTopUp = q?.balanceCovers === false && bal?.topUpUrl ? safeExternalHref(bal.topUpUrl) : '';
+  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${badgeTxt}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length ? `<div class="copilot-brief-line">${metrics.join(' · ')}</div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">🎛️ 参数与选图面板</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${safeTopUp ? `<a href="${esc(safeTopUp)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">💳 去充值 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
+}
+
+function renderBalanceBannerInnerHtml(telemetry, panel) {
+  const bal = telemetry.balance;
+  const q = telemetry.quote;
+  const unit = q?.unit || bal?.unit || panel?.currencyUnit || 'Credits';
+  const postBalance = bal && q ? Math.max(0, bal.available - q.estimatedCost) : null;
+  const covers = q?.balanceCovers;
+  const safeTopUp = covers === false && bal?.topUpUrl ? safeExternalHref(bal.topUpUrl) : '';
+  return `
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
+      <div style="padding:9px 11px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.10));">
+        <div style="font-size:11px;color:var(--muted);">💰 当前可用余额${bal?.planName ? ` · ${esc(bal.planName)}` : ''}</div>
+        <div style="font-size:15px;font-weight:750;color:var(--text);margin-top:2px;">${bal ? `${esc(bal.available.toLocaleString())} <span style="font-size:11px;font-weight:500;color:var(--muted);">${esc(unit)}</span>` : '<span style="font-size:12px;color:var(--muted);">尚未查询</span>'}</div>
+        ${safeTopUp ? `<a href="${esc(safeTopUp)}" target="_blank" rel="noopener" style="display:inline-block;margin-top:3px;font-size:11px;color:var(--primary);text-decoration:none;">💳 前往充值 ↗</a>` : ''}
+      </div>
+      <div style="padding:9px 11px;border-radius:10px;background:${covers === false ? 'rgba(239,68,68,0.12)' : covers === true ? 'rgba(34,197,94,0.10)' : 'var(--surface-2,rgba(128,128,128,0.10))'};">
+        <div style="font-size:11px;color:var(--muted);">🧾 本次预估消耗</div>
+        <div style="font-size:15px;font-weight:750;color:${covers === false ? 'var(--red,#dc2626)' : 'var(--text)'};margin-top:2px;">${q ? `${esc(q.estimatedCost.toLocaleString())} <span style="font-size:11px;font-weight:500;color:var(--muted);">${esc(unit)}</span>` : '<span style="font-size:12px;color:var(--muted);">点下方核价</span>'}</div>
+        ${postBalance !== null ? `<div style="font-size:10.5px;color:${covers === false ? 'var(--red,#dc2626)' : 'var(--green,#16a34a)'};margin-top:1px;">${covers === false ? '⚠️ 余额不足' : `✅ 扣费后约剩 ${esc(postBalance.toLocaleString())}`}</div>` : ''}
+      </div>
+    </div>
+  `;
 }
 
 export function createPocketAgentsPluginStudio(deps = {}) {
@@ -259,7 +362,9 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     findSessionGlobal = () => null,
     dispatchHostCommand = async () => ({ ok: false }),
     waitForHostCommandResult = async () => ({ ok: false }),
-    sendPromptToSession = async () => {},
+    sendPromptToSession = async () => false,
+    compressImageFile = null,
+    scheduleFallbackStateSync = () => {},
     fetchState = async () => ({ ok: true }),
     openSheet = () => {},
     closeSheet = () => {},
@@ -271,7 +376,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
   let activeGithubInstallState = null;
   let activeStudioState = null;
+  let lastInstallRenderSig = '';
+  let lastStudioRenderSig = '';
   const busyPluginKeys = new Set();
+
+  function isUserInteractingInside(containerEl) {
+    if (!containerEl || !documentRef) return false;
+    const active = documentRef.activeElement;
+    if (!active) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    return typeof containerEl.contains === 'function' ? containerEl.contains(active) : false;
+  }
 
   function pickDefaultHost(preferredHostId = '') {
     const hosts = getHubState().hosts || [];
@@ -285,30 +401,38 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
   // ==================== A. Zero-Trust GitHub Plugin Installer & Updater ====================
 
+  function computeInstallRenderSig(st, host, hostOnline) {
+    return `${st.hostId}:${hostOnline ? 1 : 0}:${st.step}:${st.loadingPreview ? 1 : 0}:${st.installing ? 1 : 0}:${st.overwrite ? 1 : 0}:${st.startDisabled ? 1 : 0}:${st.preview?.previewToken || ''}:${st.installResult?.commitSha || ''}:${st.error || ''}:${host?.hostName || ''}`;
+  }
+
   function renderGitHubPluginInstallSheetBody() {
     const bodyEl = documentRef?.getElementById('githubPluginInstallBody');
     const titleEl = documentRef?.getElementById('githubPluginInstallTitle');
     if (!bodyEl || !activeGithubInstallState) return;
     const st = activeGithubInstallState;
     const hosts = getHubState().hosts || [];
-    const host = hosts.find(h => h.hostId === st.hostId) || pickDefaultHost(st.hostId);
-    if (host && host.hostId !== st.hostId) {
+    // P1-7: NEVER silently switch target host during review/done steps if the original Mac temporarily blips offline!
+    const exactHost = hosts.find(h => h.hostId === st.hostId) || null;
+    const host = exactHost || (st.step === 'input' ? pickDefaultHost(st.hostId) : null);
+    if (st.step === 'input' && host && host.hostId !== st.hostId) {
       st.hostId = host.hostId;
       st.hostName = host.hostName || host.hostId;
     }
     const hostName = host?.hostName || st.hostName || st.hostId || '电脑端';
     const hostOnline = Boolean(host && isHostLiveOnline(host));
+    lastInstallRenderSig = computeInstallRenderSig(st, host, hostOnline);
 
     if (titleEl) {
       titleEl.textContent = st.isUpdateFlow ? `⬆️ 升级插件到 ${hostName}` : `🛡️ 安装插件到 ${hostName}`;
+      applyLangSafe(titleEl, getLangPref());
     }
 
     if (st.step === 'done' && st.installResult) {
       const r = st.installResult;
       const companionHtml = r.companionInstalled && r.companionDir
-        ? `<div class="plugin-detail-notice" style="margin-top:8px;">🧩 已自动同步安装伴生电脑技能/MCP 组件（<code>${esc(r.companionDir)}</code>）${r.hostComponentsCount > 0 ? ` 及 ${r.hostComponentsCount} 个本机辅助小组件` : ''}。</div>`
+        ? `<div class="plugin-detail-notice" style="margin-top:8px;">🧩 已自动同步安装伴生电脑技能/MCP 组件（<code>${esc(r.companionDir)}</code>）${r.hostComponentsCount > 0 ? ` 及 ${r.hostComponentsCount} 个辅助文件/组件` : ''}。</div>`
         : r.hostComponentsCount > 0
-          ? `<div class="plugin-detail-notice" style="margin-top:8px;">🧰 已同步安装 ${r.hostComponentsCount} 个电脑端辅助小组件，电脑端无需额外手动配置。</div>`
+          ? `<div class="plugin-detail-notice" style="margin-top:8px;">🧰 已同步安装 ${r.hostComponentsCount} 个电脑端辅助文件/组件，电脑端无需额外手动配置。</div>`
           : '';
       const oauthHintHtml = r.hasRemoteMcp
         ? `<div class="plugin-detail-notice" style="margin-top:8px;">🔐 <strong>首次授权提示</strong>：如果该插件包含 OAuth 远程 MCP，且电脑尚未登录过一次，请回到电脑完成一次浏览器登录授权；已登录过的电脑无需重复操作。</div>`
@@ -333,7 +457,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
           </div>
         </div>
       `;
-      applyLangToDom(bodyEl, getLangPref());
+      applyLangSafe(bodyEl, getLangPref());
       return;
     }
 
@@ -354,9 +478,10 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         ? 'background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.45);color:var(--text);padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;'
         : 'background:rgba(34,197,94,0.10);border:1px solid rgba(34,197,94,0.35);color:var(--text);padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;';
 
+      // P2: Clear, accurate hostComponents wording (AI-invoked helper files, never auto-run by phone)
       const hostCompHtml = hostComponents.length > 0
         ? `<div style="margin-top:10px;">
-             <div style="font-size:12px;font-weight:700;color:var(--amber,#d97706);">🧰 同步安装的电脑端辅助小组件 (${hostComponents.length})</div>
+             <div style="font-size:12px;font-weight:700;color:var(--amber,#d97706);">🧰 供电脑端 AI 技能按需调用的辅助文件/组件 (${hostComponents.length})</div>
              ${hostComponents.map(hc => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(hc.name)}</strong> (<code>${esc(hc.entry)}</code>)${hc.purpose ? `<div style="color:var(--muted);margin-top:2px;">${esc(hc.purpose)}</div>` : ''}</div>`).join('')}
            </div>`
         : '';
@@ -368,7 +493,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         : '';
       const hooksHtml = hookList.length > 0
         ? `<div style="margin-top:10px;">
-             <div style="font-size:12px;font-weight:700;color:var(--red,#dc2626);">🪝 生命周期钩子（hooks.json）</div>
+             <div style="font-size:12px;font-weight:700;color:var(--red,#dc2626);">🪝 生命周期钩子（hooks）</div>
              ${hookList.map(h => `<div style="margin-top:4px;padding:7px 9px;border-radius:8px;background:var(--surface-2,rgba(128,128,128,0.12));font-size:11.5px;word-break:break-all;"><strong>${esc(h.event)}</strong>: <code>${esc(h.command)}</code></div>`).join('')}
            </div>`
         : '';
@@ -407,6 +532,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
             <span class="settings-mini-tag ${isL2 ? 'tone-red' : 'tone-green'}">${isL2 ? 'L2 含本机组件' : 'L1 低风险'}</span>
           </div>
 
+          ${!hostOnline ? `<div style="margin-top:8px;color:var(--red,#dc2626);font-size:12.5px;">⚪ 原预检电脑 <strong>${esc(hostName)}</strong> 当前离线，请等待该电脑重新上线后再确认安装。</div>` : ''}
           ${featuresPills.length > 0 ? `<div class="plugin-detail-pills" style="margin-top:8px;">${featuresPills.map(f => `<span class="plugin-detail-pill">${esc(f)}</span>`).join('')}</div>` : ''}
 
           <div style="${riskBoxStyle}margin-top:10px;">
@@ -445,7 +571,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
           </div>
         </div>
       `;
-      applyLangToDom(bodyEl, getLangPref());
+      applyLangSafe(bodyEl, getLangPref());
       return;
     }
 
@@ -461,7 +587,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     bodyEl.innerHTML = `
       <div class="plugin-detail-card">
         <div class="plugin-detail-notice" style="margin-bottom:10px;">
-          🛡️ <strong>两步零信任安装</strong>：填写标准 <code>https://github.com/owner/repo</code> 地址。电脑端先在隔离临时目录静默审查（禁 Git Hook、禁符号链接、不执行任何脚本），展示手机交互面板与全部电脑端小组件，确认后再锁定提交哈希同步安装。
+          🛡️ <strong>两步零信任安装</strong>：填写标准 <code>https://github.com/owner/repo</code> 地址。电脑端先在隔离临时目录静默审查（禁 Git Hook、禁符号链接、不执行任何脚本），展示手机交互面板与全部电脑端组件，确认后再锁定提交哈希同步安装。
         </div>
         ${hostPickerHtml}
         ${!hostOnline ? `<div style="margin-bottom:10px;color:var(--red,#dc2626);font-size:12.5px;">⚪ 电脑 <strong>${esc(hostName)}</strong> 当前离线，仅在线电脑支持远程安全安装插件。</div>` : ''}
@@ -480,7 +606,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         </div>
       </div>
     `;
-    applyLangToDom(bodyEl, getLangPref());
+    applyLangSafe(bodyEl, getLangPref());
   }
 
   function openGitHubPluginInstallSheet(hostId = '', presetRepoUrl = '', presetBranch = '', autoPreview = false) {
@@ -503,6 +629,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       installResult: null,
       error: '',
     };
+    lastInstallRenderSig = '';
     renderGitHubPluginInstallSheetBody();
     openSheet('githubPluginInstallSheet');
     if (autoPreview && cleanUrl && host && isHostLiveOnline(host)) {
@@ -727,7 +854,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const cleanId = String(pluginId || '').trim();
     if (!cleanHost || !cleanId) return;
     if (typeof confirm === 'function') {
-      const ok = confirm(`确定彻底卸载插件「${displayName || cleanId}」吗？\n将同步移除电脑端插件包及其伴生技能/辅助组件，不影响你已登录的账号凭证。`);
+      const ok = confirm(`确定彻底卸载插件「${displayName || cleanId}」吗？\n将同步移除电脑端插件包及由本插件安装的伴生组件，不影响其他插件与你已登录的账号凭证。`);
       if (!ok) return;
     }
     const key = `rm:${cleanHost}:${cleanId}`;
@@ -761,12 +888,25 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
   // ==================== B. Declarative Interactive Plugin Studio Drawer ====================
 
+  function resolveSessionOnHost(targetHostId, targetSessionId) {
+    const sid = String(targetSessionId || getActiveSessionId() || '').trim();
+    if (!sid) return null;
+    const found = findSessionGlobal(sid);
+    if (found?.session && (!targetHostId || found.session.hostId === targetHostId)) {
+      return found.session;
+    }
+    // P1-7: Fallback directly inside targetHostId's task list if cross-host same-id collision occurs
+    const host = (getHubState().hosts || []).find(h => h.hostId === targetHostId);
+    const task = (host?.bridgeState?.tasks || []).find(t => t && t.id === sid);
+    if (task) return { ...task, hostId: targetHostId };
+    return found?.session || null;
+  }
+
   function getActiveStudioContext() {
     if (!activeStudioState) return null;
     const host = (getHubState().hosts || []).find(h => h.hostId === activeStudioState.hostId) || null;
     const plugin = (host?.bridgeState?.pocketagentsPlugins || []).find(p => p && p.id === activeStudioState.pluginId) || null;
-    const found = findSessionGlobal(activeStudioState.sessionId || getActiveSessionId());
-    const session = found?.session || null;
+    const session = resolveSessionOnHost(activeStudioState.hostId, activeStudioState.sessionId);
     return { host, plugin, session };
   }
 
@@ -793,15 +933,21 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       showToast('未找到该插件的交互面板配置');
       return;
     }
-    const found = findSessionGlobal(sid);
-    const session = found?.session || null;
+    // P1-7: Disallow opening disabled plugin studio
+    if (plugin.enabled === false) {
+      showToast('该插件当前已停用，请先在「设置 → 扩展插件」中启用');
+      return;
+    }
+    const session = resolveSessionOnHost(host?.hostId || cleanHost, sid);
     const telemetry = extractStudioTelemetry(plugin, session);
     const modes = Array.isArray(plugin.studioPanel.modes) ? plugin.studioPanel.modes : [];
     const firstMode = modes[0] || null;
     const uploadTargets = Array.isArray(plugin.studioPanel.uploadTargets) ? plugin.studioPanel.uploadTargets : [];
 
-    // Preserve previous form edits if reopening same plugin & session, otherwise pre-fill from latest telemetry
-    const sameOpen = activeStudioState && activeStudioState.pluginId === cleanPid && activeStudioState.sessionId === sid;
+    const sameOpen = activeStudioState
+      && activeStudioState.hostId === (host?.hostId || cleanHost)
+      && activeStudioState.pluginId === cleanPid
+      && activeStudioState.sessionId === sid;
     const activeModeId = sameOpen && modes.some(m => m.id === activeStudioState.modeId)
       ? activeStudioState.modeId
       : (firstMode?.id || '');
@@ -827,12 +973,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       selectedAssetIds: preselectedAssets,
       uploadTargetId: uploadTargets[0]?.id || '',
       uploadFolder: uploadTargets[0]?.defaultFolder || '',
+      pickingFile: false,
       uploading: false,
       submitting: false,
     };
 
+    lastStudioRenderSig = '';
     renderPluginStudioSheetBody();
     openSheet('pluginStudioSheet');
+  }
+
+  function computeStudioRenderSig(ctx, st, hostOnline, telemetry) {
+    return `${st.hostId}:${hostOnline ? 1 : 0}:${ctx.plugin?.enabled !== false ? 1 : 0}:${st.modeId}:${st.uploading ? 1 : 0}:${st.submitting ? 1 : 0}:${st.uploadTargetId}:${st.selectedAssetIds.size}:${computePaTelemetrySig(ctx.plugin, ctx.session)}:${telemetry.media.length}:${telemetry.assets.length}`;
   }
 
   function renderPluginStudioSheetBody() {
@@ -840,8 +992,9 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const titleEl = documentRef?.getElementById('pluginStudioTitle');
     if (!bodyEl || !activeStudioState) return;
     const ctx = getActiveStudioContext();
-    if (!ctx?.plugin || !ctx.plugin.studioPanel) {
+    if (!ctx?.plugin || !ctx.plugin.studioPanel || ctx.plugin.enabled === false) {
       bodyEl.innerHTML = `<div class="plugin-detail-card"><div class="plugin-detail-notice">插件已停用或未同步配置。</div></div>`;
+      applyLangSafe(bodyEl, getLangPref());
       return;
     }
     const { host, plugin, session } = ctx;
@@ -849,40 +1002,31 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const st = activeStudioState;
     const hostOnline = Boolean(host && isHostLiveOnline(host));
     const telemetry = extractStudioTelemetry(plugin, session);
+    lastStudioRenderSig = computeStudioRenderSig(ctx, st, hostOnline, telemetry);
+
     const modes = Array.isArray(panel.modes) ? panel.modes : [];
     const activeMode = modes.find(m => m.id === st.modeId) || modes[0] || null;
     if (activeMode && !st.valuesByMode[activeMode.id]) {
       st.valuesByMode[activeMode.id] = initModeValues(activeMode, telemetry.latestArgs);
     }
     const fieldValues = activeMode ? (st.valuesByMode[activeMode.id] || {}) : {};
-    const uploadTargets = Array.isArray(panel.uploadTargets) ? panel.uploadTargets : [];
+    const uploadTargets = panel.supportsAttachmentUpload !== false && Array.isArray(panel.uploadTargets)
+      ? panel.uploadTargets
+      : [];
     const activeUploadTarget = uploadTargets.find(t => t.id === st.uploadTargetId) || uploadTargets[0] || null;
     const quickActions = Array.isArray(panel.quickActions) ? panel.quickActions : [];
     const galleryActions = Array.isArray(panel.galleryActions) ? panel.galleryActions : [];
 
     if (titleEl) {
       titleEl.textContent = `${plugin.icon || '🎛️'} ${panel.title || plugin.name}`;
+      applyLangSafe(titleEl, getLangPref());
     }
 
-    // 1. Live Balance & Cost Comparison Banner
-    const bal = telemetry.balance;
-    const q = telemetry.quote;
-    const unit = q?.unit || bal?.unit || 'credits';
-    const postBalance = bal && q ? Math.max(0, bal.available - q.estimatedCost) : null;
-    const covers = q?.balanceCovers;
-    const balanceBannerHtml = `
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px;">
-        <div style="padding:9px 11px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.10));">
-          <div style="font-size:11px;color:var(--muted);">💰 当前可用余额${bal?.planName ? ` · ${esc(bal.planName)}` : ''}</div>
-          <div style="font-size:15px;font-weight:750;color:var(--text);margin-top:2px;">${bal ? `${esc(bal.available.toLocaleString())} <span style="font-size:11px;font-weight:500;color:var(--muted);">${esc(unit)}</span>` : '<span style="font-size:12px;color:var(--muted);">尚未查询</span>'}</div>
-        </div>
-        <div style="padding:9px 11px;border-radius:10px;background:${covers === false ? 'rgba(239,68,68,0.12)' : covers === true ? 'rgba(34,197,94,0.10)' : 'var(--surface-2,rgba(128,128,128,0.10))'};">
-          <div style="font-size:11px;color:var(--muted);">🧾 本次预估消耗</div>
-          <div style="font-size:15px;font-weight:750;color:${covers === false ? 'var(--red,#dc2626)' : 'var(--text)'};margin-top:2px;">${q ? `${esc(q.estimatedCost.toLocaleString())} <span style="font-size:11px;font-weight:500;color:var(--muted);">${esc(unit)}</span>` : '<span style="font-size:12px;color:var(--muted);">点下方核价</span>'}</div>
-          ${postBalance !== null ? `<div style="font-size:10.5px;color:${covers === false ? 'var(--red,#dc2626)' : 'var(--green,#16a34a)'};margin-top:1px;">${covers === false ? '⚠️ 余额不足' : `✅ 扣费后约剩 ${esc(postBalance.toLocaleString())}`}</div>` : ''}
-        </div>
-      </div>
-    `;
+    // 1. Live Balance & Cost Comparison Mount (surgically patchable during SSE pushes without losing focus!)
+    const balanceBannerHtml = `<div id="pluginStudioBalanceMount" style="margin-bottom:10px;">${renderBalanceBannerInnerHtml(telemetry, panel)}</div>`;
+    const subtitleHtml = panel.subtitle
+      ? `<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">${esc(panel.subtitle)}</div>`
+      : '';
 
     // 2. Mode Tabs
     const modeTabsHtml = modes.length > 1
@@ -938,14 +1082,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
          </div>`
       : '';
 
-    // 4. Reference Assets + Mobile File Upload to Library
-    const assetsHtml = telemetry.assets.length > 0
+    // 4. Reference Assets (gated by supportsAssetLibrary + thumbnail preview)
+    const assetsHtml = panel.supportsAssetLibrary !== false && telemetry.assets.length > 0
       ? `<div style="margin-bottom:10px;">
            <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:5px;">🖼️ 本会话已同步素材（点选附加为参考，已选 ${st.selectedAssetIds.size}）</div>
            <div style="display:flex;flex-wrap:wrap;gap:6px;">
              ${telemetry.assets.map(a => {
                const picked = st.selectedAssetIds.has(a.id);
-               return `<button type="button" class="pill-action-btn ${picked ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')">${picked ? '✓ ' : ''}${a.type === 'video' ? '🎞️ ' : '🖼️ '}${esc(a.name)}</button>`;
+               const safeThumb = a.thumb ? safeExternalHref(a.thumb) : '';
+               const thumbImg = safeThumb
+                 ? `<img src="${esc(safeThumb)}" alt="" loading="lazy" style="width:20px;height:20px;border-radius:4px;object-fit:cover;vertical-align:middle;margin-right:4px;" />`
+                 : (a.type === 'video' ? '🎞️ ' : '🖼️ ');
+               return `<button type="button" class="pill-action-btn ${picked ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')">${picked ? '✓ ' : ''}${thumbImg}<span>${esc(a.name)}</span></button>`;
              }).join('')}
            </div>
          </div>`
@@ -953,7 +1101,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
     const uploadHtml = uploadTargets.length > 0
       ? `<div style="padding:10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));margin-bottom:10px;">
-           <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px;">📤 手机直传素材（自动同步到电脑并调用对应上传组件）</div>
+           <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px;">📤 手机直传素材（同步到电脑并交由 AI 调用对应上传组件）</div>
            ${uploadTargets.length > 1 ? `
              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px;">
                ${uploadTargets.map(t => `<button type="button" class="pill-action-btn ${t.id === activeUploadTarget?.id ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;" onclick="selectPluginStudioUploadTarget('${escJsStr(t.id)}')">${esc(t.label)}</button>`).join('')}
@@ -962,8 +1110,8 @@ export function createPocketAgentsPluginStudio(deps = {}) {
            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
              <input type="text" value="${esc(st.uploadFolder || '')}" placeholder="目标文件夹（如 Others）" oninput="onPluginStudioUploadFolderChange(this.value)" style="flex:1;min-width:120px;padding:7px 9px;border-radius:8px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:12px;" />
              <input type="file" id="pluginStudioFileInput" accept="${esc(activeUploadTarget?.accept || 'image/*')}" style="display:none;" onchange="onPluginStudioFileSelected(this)" />
-             <button type="button" class="pill-action-btn primary" ${!hostOnline || !session || st.uploading ? 'disabled style="opacity:0.5;"' : ''} onclick="triggerPluginStudioFilePicker()">
-               ${st.uploading ? '⏳ 上传中…' : `📎 选择文件上传`}
+             <button type="button" class="pill-action-btn primary" ${!hostOnline || !session || st.uploading || st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="triggerPluginStudioFilePicker()">
+               ${st.uploading ? '⏳ 上传中…' : '📎 选择文件上传'}
              </button>
            </div>
          </div>`
@@ -977,22 +1125,26 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       </div>
     `;
 
-    // 6. Recent Generated Media Gallery
+    // 6. Recent Generated Media Gallery (with thumbnail previews!)
     const galleryHtml = telemetry.media.length > 0
       ? `<div style="margin-bottom:10px;">
            <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:5px;">🎬 最近生成结果 (${telemetry.media.length})</div>
            <div style="display:flex;flex-direction:column;gap:8px;">
              ${telemetry.media.slice(0, 4).map((m, idx) => {
                const safeUrl = safeExternalHref(m.mediaUrl);
+               const safeThumb = m.thumbUrl ? safeExternalHref(m.thumbUrl) : '';
                return `
                  <div style="padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));">
-                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                     <span style="font-size:12px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.type === 'video' ? '🎞️' : '🖼️'} ${esc(m.name)}</span>
-                     ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="pill-action-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;">查看原片 ↗</a>` : ''}
+                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                     <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+                       ${safeThumb ? `<img src="${esc(safeThumb)}" alt="" loading="lazy" style="width:40px;height:28px;border-radius:6px;object-fit:cover;flex-shrink:0;" />` : ''}
+                       <span style="font-size:12px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.type === 'video' ? '🎞️' : '🖼️'} ${esc(m.name)}</span>
+                     </div>
+                     ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="pill-action-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;flex-shrink:0;">查看原片 ↗</a>` : ''}
                    </div>
                    ${galleryActions.length > 0 ? `
                      <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
-                       ${galleryActions.map((act, aIdx) => `<button type="button" class="pill-action-btn" style="padding:3px 8px;font-size:11px;" onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(act.label)}</button>`).join('')}
+                       ${galleryActions.map((act, aIdx) => `<button type="button" data-studio-submit-btn="1" class="pill-action-btn" style="padding:3px 8px;font-size:11px;" ${st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(act.label)}</button>`).join('')}
                      </div>
                    ` : ''}
                  </div>
@@ -1005,14 +1157,15 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     // 7. Quick Actions & Main Footer
     const quickHtml = quickActions.length > 0
       ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-           ${quickActions.map(qa => `<button type="button" class="pill-action-btn" style="padding:5px 10px;font-size:12px;" ${!hostOnline || !session ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuickAction('${escJsStr(qa.prompt)}')">${esc(qa.label)}</button>`).join('')}
+           ${quickActions.map((qa, idx) => `<button type="button" data-studio-submit-btn="1" class="pill-action-btn" style="padding:5px 10px;font-size:12px;" ${!hostOnline || !session || st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuickAction(${idx})">${esc(qa.label)}</button>`).join('')}
          </div>`
       : '';
 
-    const disabledExec = !hostOnline || !session || st.submitting;
+    const disabledExec = !hostOnline || !session || st.submitting || st.uploading;
     bodyEl.innerHTML = `
       <div class="plugin-detail-card">
         ${!session ? `<div class="plugin-detail-notice" style="margin-bottom:10px;">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
+        ${subtitleHtml}
         ${balanceBannerHtml}
         ${modeTabsHtml}
         ${fieldsHtml}
@@ -1023,15 +1176,15 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         ${quickHtml}
         <div class="plugin-detail-actions" style="margin-top:6px;">
           ${activeMode?.quotePromptTemplate ? `
-            <button type="button" class="pill-action-btn" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuote()">💰 先算费用与查余额</button>
+            <button type="button" data-studio-submit-btn="1" class="pill-action-btn" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuote()">${st.submitting ? '⏳ 发送中…' : '💰 先算费用与查余额'}</button>
           ` : ''}
           ${activeMode?.executePromptTemplate ? `
-            <button type="button" class="pill-action-btn primary" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioExecute()">✅ 确认参数并执行</button>
+            <button type="button" data-studio-submit-btn="1" class="pill-action-btn primary" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioExecute()">${st.submitting ? '⏳ 发送中…' : '✅ 确认参数并执行'}</button>
           ` : ''}
         </div>
       </div>
     `;
-    applyLangToDom(bodyEl, getLangPref());
+    applyLangSafe(bodyEl, getLangPref());
   }
 
   function buildStudioVars(activeMode) {
@@ -1067,7 +1220,6 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const mid = activeStudioState.modeId;
     if (!activeStudioState.valuesByMode[mid]) activeStudioState.valuesByMode[mid] = {};
     activeStudioState.valuesByMode[mid][key] = value;
-    // Re-render for toggle/select chips; avoid re-render on text input to preserve cursor
     const ctx = getActiveStudioContext();
     const activeMode = (ctx?.plugin?.studioPanel?.modes || []).find(m => m.id === mid);
     const field = (activeMode?.fields || []).find(f => f.key === key);
@@ -1109,17 +1261,38 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
   function triggerPluginStudioFilePicker() {
     const input = documentRef?.getElementById('pluginStudioFileInput');
-    if (input) {
-      input.value = '';
-      input.click();
+    if (!input) return;
+    if (activeStudioState) {
+      activeStudioState.pickingFile = true;
+      // Auto-release pickingFile lock if user cancels iOS/desktop file dialog without triggering onchange
+      const clearPicking = () => {
+        setTimeout(() => {
+          if (activeStudioState && !activeStudioState.uploading) {
+            activeStudioState.pickingFile = false;
+          }
+        }, 800);
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('focus', clearPicking, { once: true });
+      }
+      if (typeof input.addEventListener === 'function') {
+        input.addEventListener('cancel', clearPicking, { once: true });
+      }
     }
+    input.value = '';
+    input.click();
   }
 
   async function onPluginStudioFileSelected(inputEl) {
     const st = activeStudioState;
+    if (st) st.pickingFile = false;
     const ctx = getActiveStudioContext();
     const file = inputEl?.files?.[0];
-    if (!st || !ctx?.session || !file) return;
+    if (!st || !ctx?.session || !file || st.uploading || st.submitting) return;
+    if (!file.size || file.size <= 0) {
+      showToast('❌ 所选文件为空，请重新选择');
+      return;
+    }
     if (file.size > MAX_STUDIO_UPLOAD_BYTES) {
       showToast('❌ 单个上传文件超过 20 MB 上限，请压缩后再传');
       return;
@@ -1131,49 +1304,77 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     st.uploading = true;
     renderPluginStudioSheetBody();
     try {
-      const dataBase64 = await readFileAsBase64(file);
-      const text = renderStudioTemplate(target.promptTemplate, {
-        filename: file.name,
-        folder: String(st.uploadFolder || target.defaultFolder || 'Others').trim(),
-      });
-      const res = await dispatchHostCommand(ctx.session.hostId, {
-        type: ctx.session.status === 'running' ? 'steer' : 'prompt',
-        agentId: ctx.session.id,
-        cwd: ctx.session.cwd || '',
-        text,
-        prompt: text,
-        attachments: [
-          {
-            name: file.name,
-            mimeType: file.type || 'application/octet-stream',
-            dataBase64,
-          },
-        ],
-      });
-      if (!res?.ok) {
-        showToast('❌ 上传指令发送失败：' + (res?.error || '电脑未响应'));
+      let uploadName = file.name || 'upload.bin';
+      let uploadMime = file.type || 'application/octet-stream';
+      let dataBase64 = '';
+      if (isImageFileLike(file) && typeof compressImageFile === 'function') {
+        const compressed = await compressImageFile(file);
+        uploadName = compressed?.name || uploadName;
+        uploadMime = compressed?.mimeType || uploadMime;
+        dataBase64 = String(compressed?.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+      } else {
+        dataBase64 = await readFileAsBase64(file);
+      }
+      if (!dataBase64) {
+        showToast('❌ 文件读取失败，请重试');
         return;
       }
-      showToast(`📤 已将「${file.name}」发往电脑执行上传入库`);
-      closeSheet('pluginStudioSheet');
+      const text = renderStudioTemplate(target.promptTemplate, {
+        filename: uploadName,
+        folder: String(st.uploadFolder || target.defaultFolder || 'Others').trim(),
+      });
+      const ok = await sendPromptToSession(ctx.session, text, {
+        attachments: [{ name: uploadName, mimeType: uploadMime, dataBase64 }],
+        toastMessage: `📤 已将「${uploadName}」发往电脑执行上传入库`,
+      });
+      if (ok) {
+        scheduleFallbackStateSync();
+        closeSheet('pluginStudioSheet');
+      }
     } catch (err) {
       showToast('❌ 上传失败：' + (err?.message || err));
     } finally {
       st.uploading = false;
-      renderPluginStudioSheetBody();
+      if (documentRef?.getElementById('pluginStudioSheet')?.classList.contains('open')) {
+        renderPluginStudioSheetBody();
+      }
     }
   }
 
+  function setStudioSubmitButtonsDisabled(disabled) {
+    const bodyEl = documentRef?.getElementById('pluginStudioBody');
+    if (!bodyEl || typeof bodyEl.querySelectorAll !== 'function') return;
+    bodyEl.querySelectorAll('[data-studio-submit-btn]').forEach(btn => {
+      btn.disabled = Boolean(disabled);
+      btn.style.opacity = disabled ? '0.5' : '';
+    });
+  }
+
   async function sendStudioPrompt(text, toastMsg = '📨 已发送指令') {
+    const st = activeStudioState;
     const ctx = getActiveStudioContext();
     const clean = String(text || '').trim();
+    if (!st || st.submitting || st.uploading) return false;
     if (!ctx?.session || !clean) {
       showToast('请先进入一个有效对话');
-      return;
+      return false;
     }
-    await sendPromptToSession(ctx.session, clean);
-    showToast(toastMsg);
-    closeSheet('pluginStudioSheet');
+    // P0-2: Hard re-entrancy lock prevents double-tap duplicate billing!
+    st.submitting = true;
+    setStudioSubmitButtonsDisabled(true);
+    try {
+      const ok = await sendPromptToSession(ctx.session, clean, { toastMessage: toastMsg });
+      if (ok) {
+        closeSheet('pluginStudioSheet');
+        return true;
+      }
+      return false;
+    } finally {
+      st.submitting = false;
+      if (documentRef?.getElementById('pluginStudioSheet')?.classList.contains('open')) {
+        renderPluginStudioSheetBody();
+      }
+    }
   }
 
   async function runPluginStudioQuote() {
@@ -1192,7 +1393,15 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     await sendStudioPrompt(text, '🚀 已确认参数并下发执行');
   }
 
-  async function runPluginStudioQuickAction(promptText) {
+  async function runPluginStudioQuickAction(idxOrPrompt) {
+    const ctx = getActiveStudioContext();
+    let promptText = '';
+    if (typeof idxOrPrompt === 'number') {
+      promptText = (ctx?.plugin?.studioPanel?.quickActions || [])[idxOrPrompt]?.prompt || '';
+    } else {
+      promptText = String(idxOrPrompt || '');
+    }
+    if (!promptText) return;
     await sendStudioPrompt(promptText, '📨 已发送快捷操作');
   }
 
@@ -1207,18 +1416,70 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       node_id: item.nodeId || '',
       media_url: item.mediaUrl || '',
       project_id: item.projectId || '',
+      task_id: item.taskId || '',
       name: item.name || '',
     });
     await sendStudioPrompt(text, `📨 已发送「${act.label}」指令`);
   }
 
   function onStateUpdated() {
-    if (documentRef?.getElementById('githubPluginInstallSheet')?.classList.contains('open')) {
-      renderGitHubPluginInstallSheetBody();
+    // P0-2: Diff-checked updates; NEVER blow away user focus or active iOS file picker!
+    const installSheet = documentRef?.getElementById('githubPluginInstallSheet');
+    if (installSheet?.classList?.contains('open') && activeGithubInstallState) {
+      const bodyEl = documentRef?.getElementById('githubPluginInstallBody');
+      const st = activeGithubInstallState;
+      const host = (getHubState().hosts || []).find(h => h.hostId === st.hostId) || null;
+      const hostOnline = Boolean(host && isHostLiveOnline(host));
+      const nextSig = computeInstallRenderSig(st, host, hostOnline);
+      if (nextSig !== lastInstallRenderSig && !isUserInteractingInside(bodyEl)) {
+        renderGitHubPluginInstallSheetBody();
+      }
     }
-    if (documentRef?.getElementById('pluginStudioSheet')?.classList.contains('open')) {
+
+    const studioSheet = documentRef?.getElementById('pluginStudioSheet');
+    if (studioSheet?.classList?.contains('open') && activeStudioState) {
+      const bodyEl = documentRef?.getElementById('pluginStudioBody');
+      const ctx = getActiveStudioContext();
+      if (!ctx?.plugin || !ctx.plugin.studioPanel) return;
+      const hostOnline = Boolean(ctx.host && isHostLiveOnline(ctx.host));
+      const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
+      const nextSig = computeStudioRenderSig(ctx, activeStudioState, hostOnline, telemetry);
+      if (nextSig === lastStudioRenderSig) return;
+      if (isUserInteractingInside(bodyEl) || activeStudioState.pickingFile || activeStudioState.uploading) {
+        // Surgically patch ONLY the live balance/quote banner without disturbing typing or photo picker!
+        const balMount = documentRef?.getElementById('pluginStudioBalanceMount');
+        if (balMount) {
+          balMount.innerHTML = renderBalanceBannerInnerHtml(telemetry, ctx.plugin.studioPanel);
+          applyLangSafe(balMount, getLangPref());
+          lastStudioRenderSig = nextSig;
+        }
+        return;
+      }
       renderPluginStudioSheetBody();
     }
+  }
+
+  // Bind internal drawer handlers directly on window so iOS input.click() stays inside
+  // synchronous user-gesture context AND Wave 0 static contract verifies every handler.
+  if (typeof window !== 'undefined') {
+    Object.assign(window, {
+      onGitHubPluginInstallFieldChange,
+      resetGitHubPluginPreview,
+      submitGitHubPluginPreview,
+      confirmGitHubPluginInstall,
+      onPluginStudioModeChange,
+      onPluginStudioFieldChange,
+      onPluginStudioPromptChange,
+      togglePluginStudioAsset,
+      selectPluginStudioUploadTarget,
+      onPluginStudioUploadFolderChange,
+      triggerPluginStudioFilePicker,
+      onPluginStudioFileSelected,
+      runPluginStudioQuote,
+      runPluginStudioExecute,
+      runPluginStudioQuickAction,
+      runPluginStudioGalleryAction,
+    });
   }
 
   return {

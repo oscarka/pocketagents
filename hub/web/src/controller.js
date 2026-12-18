@@ -659,13 +659,17 @@ export function initHubController() {
     setupChatScrollWatcher,
   } = chatNavCtrl;
 
-  async function sendPromptToSession(session, rawPromptText) {
+  async function sendPromptToSession(session, rawPromptText, opts = {}) {
     const text = String(rawPromptText || '').trim();
-    if (!session || !text) return;
+    const attachments = Array.isArray(opts?.attachments) ? opts.attachments.filter(Boolean) : [];
+    if (!session || (!text && attachments.length === 0)) return false;
+    const optimisticText = attachments.length > 0
+      ? `${text}\n[📎 已附带 ${attachments.length} 个附件]`
+      : text;
     const clientCmdId = `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const optMap = ensureOptimisticMsgsMap();
     const wireTr = Array.isArray(session._wireTranscript) ? session._wireTranscript : [];
-    const probeOpt = { text, rawText: text };
+    const probeOpt = { text: optimisticText, rawText: text };
     const baselineSameUserCount = wireTr.filter(
       m => m && m.role === 'user' && matchesOptimisticUserText(m.text, probeOpt)
     ).length;
@@ -673,7 +677,7 @@ export function initHubController() {
     const optEntry = {
       id: `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       cmdId: clientCmdId,
-      text,
+      text: optimisticText,
       rawText: text,
       time: Date.now(),
       baselineSameUserCount,
@@ -696,23 +700,27 @@ export function initHubController() {
         text,
         prompt: text,
         ...(chosenChatModel ? { model: chosenChatModel } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       });
       if (!res || res.ok === false) {
         optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
         persistOptimisticMsgsMap();
         showToast('❌ ' + (res?.error || '发送指令失败'));
         renderAll();
-        return;
+        return false;
       }
-      showToast('📨 已发送新方案指令');
+      if (!opts?.silentToast) {
+        showToast(opts?.toastMessage || '📨 已发送新方案指令');
+      }
     } catch (err) {
       optMap[session.id] = (optMap[session.id] || []).filter(item => item.id !== optEntry.id);
       persistOptimisticMsgsMap();
       showToast('❌ 发送失败：' + (err?.message || err));
       renderAll();
-      return;
+      return false;
     }
     scheduleFallbackStateSync();
+    return true;
   }
 
   chatActionsCtrl = createChatActionsController({
@@ -823,6 +831,8 @@ export function initHubController() {
             dispatchHostCommand,
             waitForHostCommandResult,
             sendPromptToSession,
+            compressImageFile,
+            scheduleFallbackStateSync,
             fetchState,
             openSheet: id => openSheet(id),
             closeSheet: id => closeSheet(id),
@@ -840,28 +850,13 @@ export function initHubController() {
     }
     return pluginStudioLoadPromise;
   }
-  const lazyStudio = fn => (...args) => void ensurePluginStudio().then(s => s[fn](...args));
+  const lazyStudio = fn => (...args) =>
+    pluginStudioInstance ? pluginStudioInstance[fn](...args) : void ensurePluginStudio().then(s => s[fn](...args));
   const openGitHubPluginInstallSheet = lazyStudio('openGitHubPluginInstallSheet');
-  const onGitHubPluginInstallFieldChange = lazyStudio('onGitHubPluginInstallFieldChange');
-  const resetGitHubPluginPreview = lazyStudio('resetGitHubPluginPreview');
-  const submitGitHubPluginPreview = lazyStudio('submitGitHubPluginPreview');
-  const confirmGitHubPluginInstall = lazyStudio('confirmGitHubPluginInstall');
   const checkPocketAgentsPluginUpdate = lazyStudio('checkPocketAgentsPluginUpdate');
   const togglePocketAgentsPluginRemote = lazyStudio('togglePocketAgentsPluginRemote');
   const uninstallPocketAgentsPluginRemote = lazyStudio('uninstallPocketAgentsPluginRemote');
   const openPluginStudioSheet = lazyStudio('openPluginStudioSheet');
-  const onPluginStudioModeChange = lazyStudio('onPluginStudioModeChange');
-  const onPluginStudioFieldChange = lazyStudio('onPluginStudioFieldChange');
-  const onPluginStudioPromptChange = lazyStudio('onPluginStudioPromptChange');
-  const togglePluginStudioAsset = lazyStudio('togglePluginStudioAsset');
-  const selectPluginStudioUploadTarget = lazyStudio('selectPluginStudioUploadTarget');
-  const onPluginStudioUploadFolderChange = lazyStudio('onPluginStudioUploadFolderChange');
-  const triggerPluginStudioFilePicker = lazyStudio('triggerPluginStudioFilePicker');
-  const onPluginStudioFileSelected = lazyStudio('onPluginStudioFileSelected');
-  const runPluginStudioQuote = lazyStudio('runPluginStudioQuote');
-  const runPluginStudioExecute = lazyStudio('runPluginStudioExecute');
-  const runPluginStudioQuickAction = lazyStudio('runPluginStudioQuickAction');
-  const runPluginStudioGalleryAction = lazyStudio('runPluginStudioGalleryAction');
 
   chatStageRenderer = createChatStageRenderer({
     getHubState: () => sessionStore.getHubState(),
@@ -2355,26 +2350,10 @@ export function initHubController() {
     toggleRemoteAntigravityPlugin,
     uninstallRemoteAntigravityPlugin,
     openGitHubPluginInstallSheet,
-    onGitHubPluginInstallFieldChange,
-    resetGitHubPluginPreview,
-    submitGitHubPluginPreview,
-    confirmGitHubPluginInstall,
     checkPocketAgentsPluginUpdate,
     togglePocketAgentsPluginRemote,
     uninstallPocketAgentsPluginRemote,
     openPluginStudioSheet,
-    onPluginStudioModeChange,
-    onPluginStudioFieldChange,
-    onPluginStudioPromptChange,
-    togglePluginStudioAsset,
-    selectPluginStudioUploadTarget,
-    onPluginStudioUploadFolderChange,
-    triggerPluginStudioFilePicker,
-    onPluginStudioFileSelected,
-    runPluginStudioQuote,
-    runPluginStudioExecute,
-    runPluginStudioQuickAction,
-    runPluginStudioGalleryAction,
     openConversationDeepLink,
     toggleMdPreviewMode,
     toggleHtmlPreviewMode,

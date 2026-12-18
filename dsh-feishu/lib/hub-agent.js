@@ -85,6 +85,31 @@ import {
 } from './permission-policy.js'
 import { redactText, safeError } from './redact.js'
 
+function redactDeepBounded(val, depth = 0) {
+  if (depth > 4 || val === null || val === undefined) return val
+  if (typeof val === 'string') return val ? redactText(val) : val
+  if (Array.isArray(val)) return val.map(v => redactDeepBounded(v, depth + 1))
+  if (typeof val === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = redactDeepBounded(v, depth + 1)
+    }
+    return out
+  }
+  return val
+}
+
+function compactColdPluginToolEvents(events) {
+  if (!Array.isArray(events) || events.length === 0) return undefined
+  return events.slice(-2).map(ev => {
+    if (!ev || typeof ev !== 'object') return ev
+    const r = ev.result && typeof ev.result === 'object' ? ev.result : null
+    if (!r) return ev
+    const { items: _omitItems, folders: _omitFolders, ...lightRes } = r
+    return { ...ev, result: lightRes }
+  })
+}
+
 function redactOutboundBridgeState(state) {
   if (!state || typeof state !== 'object') return state
   const redactStr = v => (typeof v === 'string' && v ? redactText(v) : v)
@@ -113,6 +138,9 @@ function redactOutboundBridgeState(state) {
             }
           }
         }
+      }
+      if (Array.isArray(t.pluginToolEvents) && t.pluginToolEvents.length > 0) {
+        t.pluginToolEvents = redactDeepBounded(t.pluginToolEvents)
       }
       if (t.pendingApproval && typeof t.pendingApproval === 'object') {
         const pa = t.pendingApproval
@@ -274,12 +302,17 @@ export function compactOutboundBridgeStateForHeartbeat(bridgeState, now = Date.n
       ? (isHotSession ? task.artifacts.slice(0, 12) : task.artifacts.slice(0, 6))
       : task.artifacts
 
-    const { recentActivity: _omitRecentActivity, ...taskRest } = task
+    const { recentActivity: _omitRecentActivity, pluginToolEvents: rawPte, ...taskRest } = task
+    const isWithin24h = taskRecentTs > 0 && now - taskRecentTs < 24 * 60 * 60 * 1000
+    const compactedPte = Array.isArray(rawPte) && rawPte.length > 0
+      ? (isHotSession || isWithin24h ? rawPte.slice(-12) : compactColdPluginToolEvents(rawPte))
+      : undefined
     return {
       ...taskRest,
       ...(typeof taskRest.lastOutput === 'string' && taskRest.lastOutput.length > (isHotSession ? 1600 : 400)
         ? { lastOutput: taskRest.lastOutput.slice(0, isHotSession ? 1600 : 400) }
         : {}),
+      ...(compactedPte ? { pluginToolEvents: compactedPte } : {}),
       changedFiles,
       artifacts,
       messageCount: totalTranscriptCount,
@@ -1760,7 +1793,9 @@ export class HubAgent {
         .map(t => {
           const tr = Array.isArray(t.transcript) ? t.transcript : []
           const last = tr.at(-1)
-          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${t.model || ''}:${t.pendingApproval?.code || ''}`
+          const pte = Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : []
+          const lastPte = pte.at(-1)
+          return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pte.length}:${lastPte?.at || lastPte?.tool || ''}:${t.model || ''}:${t.pendingApproval?.code || ''}`
         })
         .join('|')
       : ''
@@ -1772,7 +1807,7 @@ export class HubAgent {
       ? bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
       : ''
     const paPluginsSig = Array.isArray(bridgeState.pocketagentsPlugins)
-      ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}`).join('|')
+      ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
       : ''
     const agySt = bridgeState.antigravityStatus
     const agyStatusSig = agySt
@@ -2304,9 +2339,8 @@ export class HubAgent {
       } catch { }
       try {
         const paPlugins = await listInstalledPocketAgentsPlugins({ dshHome: this.config?.dshHome })
-        if (paPlugins.length > 0) {
-          bridgeState.pocketagentsPlugins = paPlugins
-        }
+        // Always emit array (even []) so uninstalling the last plugin clears Hub/mobile state cleanly (P1-5)
+        bridgeState.pocketagentsPlugins = paPlugins
         // Whitelisted tool-detail passthrough: only transmit structured MCP tool results subscribed by enabled PocketAgents plugins
         const enabledSubs = paPlugins
           .filter(p => p && p.enabled && Array.isArray(p.toolSubscriptions))
@@ -2316,7 +2350,10 @@ export class HubAgent {
           if (enabledSubs.length === 0) {
             delete t.pluginToolEvents
           } else {
-            const filtered = t.pluginToolEvents.filter(ev => matchesSubscribedTool(enabledSubs, ev?.server, ev?.tool))
+            const filtered = t.pluginToolEvents.filter(ev =>
+              matchesSubscribedTool(enabledSubs, ev?.server, ev?.tool)
+              || (ev?.rawMcpName && matchesSubscribedTool(enabledSubs, '', ev.rawMcpName)),
+            )
             if (filtered.length > 0) {
               t.pluginToolEvents = filtered
             } else {

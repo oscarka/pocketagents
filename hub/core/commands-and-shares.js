@@ -20,6 +20,7 @@ const PLUGIN_REMOTE_CMD_TYPES = new Set([
 ])
 const PLUGIN_RATE_WINDOW_MS = 10 * 60_000
 const PLUGIN_RATE_MAX_PER_WINDOW = 8
+const PLUGIN_CHECK_UPDATE_RATE_MAX_PER_WINDOW = 30
 const PLUGIN_CMD_TTL_MS = 60_000
 const HUB_GITHUB_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,38})\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})(?:\.git)?\/?$/
 const HUB_GITHUB_SHORT_RE = /^([A-Za-z0-9][A-Za-z0-9._-]{0,38})\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})$/
@@ -266,14 +267,19 @@ export const commandsAndSharesMethods = {
         }
       }
       if (!this.pluginCmdRateBuckets) this.pluginCmdRateBuckets = new Map()
-      const bucket = (this.pluginCmdRateBuckets.get(cleanHostId) || []).filter(ts => now - ts < PLUGIN_RATE_WINDOW_MS)
-      if (bucket.length >= PLUGIN_RATE_MAX_PER_WINDOW) {
-        this.pluginCmdRateBuckets.set(cleanHostId, bucket)
+      const isReadOnlyCheckUpdate = cmdType === 'check_plugin_update'
+      const rateBucketKey = isReadOnlyCheckUpdate ? `check:${cleanHostId}` : cleanHostId
+      const rateLimitMax = isReadOnlyCheckUpdate ? PLUGIN_CHECK_UPDATE_RATE_MAX_PER_WINDOW : PLUGIN_RATE_MAX_PER_WINDOW
+      const bucket = (this.pluginCmdRateBuckets.get(rateBucketKey) || []).filter(ts => now - ts < PLUGIN_RATE_WINDOW_MS)
+      if (bucket.length >= rateLimitMax) {
+        this.pluginCmdRateBuckets.set(rateBucketKey, bucket)
         return {
           ok: false,
           statusCode: 429,
           code: 'PLUGIN_RATE_LIMITED',
-          error: '远程插件安装/卸载操作过于频繁（每 10 分钟最多 8 次），请稍后再试',
+          error: isReadOnlyCheckUpdate
+            ? '检查更新过于频繁（每 10 分钟最多 30 次），请稍后再试'
+            : '远程插件安装/卸载操作过于频繁（每 10 分钟最多 8 次），请稍后再试',
         }
       }
       if (cmdType === 'preview_github_plugin' && !isSafeHubGitHubRepoInput(commandPayload.repoUrl)) {
@@ -308,7 +314,7 @@ export const commandsAndSharesMethods = {
         }
       }
       bucket.push(now)
-      this.pluginCmdRateBuckets.set(cleanHostId, bucket)
+      this.pluginCmdRateBuckets.set(rateBucketKey, bucket)
     }
 
     let resolvedApprovalCode = ''

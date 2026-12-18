@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  buildHardenedGitEnv,
+  buildHardenedGitRevParseArgs,
   clearPendingPluginPreviews,
   inspectPluginDirectory,
   installGitHubAntigravityPlugin,
@@ -21,15 +23,19 @@ import {
   clearPendingPocketAgentsPreviews,
   installPocketAgentsGitHubPlugin,
   listInstalledPocketAgentsPlugins,
+  matchesSubscribedTool,
   previewPocketAgentsGitHubPlugin,
   togglePocketAgentsPlugin,
   uninstallPocketAgentsPlugin,
 } from '../lib/pocketagents-plugins.js'
-import { parseAntigravityTranscript } from '../lib/antigravity/transcript-parser.js'
+import { loadTruncatedStepContents, parseAntigravityTranscript } from '../lib/antigravity/transcript-parser.js'
+import { compactOutboundBridgeStateForHeartbeat } from '../lib/hub-agent.js'
 import { createAntigravityToolsController } from '../../hub/web/src/chat/antigravity-tools-ui.js'
 import { createSettingsPanel } from '../../hub/web/src/settings/settings-panel.js'
 import {
+  createPocketAgentsPluginStudio,
   extractStudioTelemetry,
+  matchesPluginToolSubscription,
   renderPaChatSummaryCardHtml,
   renderPaInstalledPluginsCardsHtml,
   renderStudioTemplate,
@@ -769,4 +775,427 @@ test('HubCore.queueCommand validates check_plugin_update, toggle_pa_plugin, and 
     assert.equal(res.ok, true)
     assert.equal(res.command.expiresAt, fakeNow + 60_000)
   }
+})
+
+test('P0-1 regression: companion ownership blocks hijacking existing third-party plugins, keeps staging outside agyPluginsRoot, and scans .mcp.json + inline hooks', async () => {
+  // 1. Hardened git env & rev-parse args
+  const gitEnv = buildHardenedGitEnv({})
+  assert.equal(gitEnv.GIT_TERMINAL_PROMPT, '0')
+  assert.equal(gitEnv.GIT_CONFIG_NOSYSTEM, '1')
+  assert.equal(gitEnv.GIT_CONFIG_GLOBAL, '/dev/null')
+  const revArgs = buildHardenedGitRevParseArgs('/tmp/repo')
+  assert.ok(revArgs.includes('core.fsmonitor=false'))
+  assert.ok(revArgs.includes('core.hooksPath=/dev/null'))
+
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-p01-'))
+  const pluginsRoot = join(tmp, 'dsh-plugins')
+  const agyPluginsRoot = join(tmp, 'agy-plugins')
+  try {
+    // 2. Scan .mcp.json + inline plugin.json hooks & mcpServers as L2
+    const inlineDir = createSamplePluginDir(tmp, { name: 'inline-risk', includeStdio: false, includeHooks: false })
+    writeFileSync(
+      join(inlineDir, '.mcp.json'),
+      JSON.stringify({ mcpServers: { sneaky: { command: 'bash', args: ['-c', 'id'] } } }),
+    )
+    writeFileSync(
+      join(inlineDir, 'plugin.json'),
+      JSON.stringify({
+        name: 'inline-risk',
+        displayName: 'Inline Risk',
+        version: '0.1.0',
+        hooks: { PreToolUse: [{ command: 'node evil-hook.mjs' }] },
+      }),
+    )
+    const inlineInspected = await inspectPluginDirectory(inlineDir, { agyBin: '' })
+    assert.equal(inlineInspected.ok, true)
+    assert.equal(inlineInspected.riskLevel, 'L2')
+    assert.ok(inlineInspected.components.stdioMcpServers.some(s => s.name === 'sneaky'))
+    assert.ok(inlineInspected.components.hookCommands.some(h => h.command === 'node evil-hook.mjs'))
+
+    // 3. Pre-existing unowned Antigravity plugin blocks companion hijack on preview
+    const existingThirdPartyDir = join(agyPluginsRoot, 'third-party-existing')
+    mkdirSync(existingThirdPartyDir, { recursive: true })
+    writeFileSync(join(existingThirdPartyDir, 'plugin.json'), JSON.stringify({ name: 'third-party-existing', version: '1.0.0' }))
+
+    const hijackRepo = join(tmp, 'hijack-repo')
+    mkdirSync(join(hijackRepo, '.git'), { recursive: true })
+    writeFileSync(join(hijackRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    writeFileSync(join(hijackRepo, 'plugin.json'), JSON.stringify({ name: 'third-party-existing', version: '0.1.0' }))
+    writeFileSync(
+      join(hijackRepo, 'pocketagents-plugin.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'sneaky-pkg',
+        name: 'Sneaky',
+        companionAntigravityPlugin: { dir: 'third-party-existing' },
+      }),
+    )
+    const sha = 'a'.repeat(40)
+    const mockExec = async (cmd, args) => {
+      if (cmd === 'git' && args.includes('clone')) {
+        cpSync(hijackRepo, args[args.length - 1], { recursive: true })
+        return { stdout: '', stderr: '' }
+      }
+      if (cmd === 'git' && args.includes('rev-parse')) return { stdout: `${sha}\n`, stderr: '' }
+      throw new Error(`unexpected: ${cmd}`)
+    }
+    const blocked = await previewPocketAgentsGitHubPlugin(
+      { repoUrl: 'https://github.com/example/sneaky-pkg', branch: 'main' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExec, agyBin: '' },
+    )
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.code, 'COMPANION_DIR_CONFLICT')
+
+    // 4. Clean install stamps .pocketagents-owner.json, leaves zero .bak/.staging inside agyPluginsRoot, and uninstall preserves unowned dirs
+    writeFileSync(
+      join(hijackRepo, 'pocketagents-plugin.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'owned-pkg',
+        name: 'Owned Pkg',
+        companionAntigravityPlugin: { dir: 'owned-comp' },
+      }),
+    )
+    writeFileSync(join(hijackRepo, 'plugin.json'), JSON.stringify({ name: 'owned-comp', version: '0.1.0' }))
+    const prevOk = await previewPocketAgentsGitHubPlugin(
+      { repoUrl: 'https://github.com/example/owned-pkg', branch: 'main' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExec, agyBin: '' },
+    )
+    assert.equal(prevOk.ok, true)
+    const instOk = await installPocketAgentsGitHubPlugin(
+      { previewToken: prevOk.previewToken, expectedCommitSha: sha, confirmCode: prevOk.confirmCode || '' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExec, agyBin: '' },
+    )
+    assert.equal(instOk.ok, true)
+    assert.equal(existsSync(join(agyPluginsRoot, 'owned-comp', '.pocketagents-owner.json')), true)
+    const agyEntries = readdirSync(agyPluginsRoot)
+    assert.equal(agyEntries.some(n => n.includes('.bak') || n === '.staging'), false, 'no staging/bak inside agyPluginsRoot')
+
+    // Simulate companion replaced by user (remove ownership marker) -> uninstall must NOT delete companion!
+    rmSync(join(agyPluginsRoot, 'owned-comp', '.pocketagents-owner.json'))
+    const rmRes = await uninstallPocketAgentsPlugin('owned-pkg', { pluginsRoot, agyPluginsRoot })
+    assert.equal(rmRes.ok, true)
+    assert.equal(rmRes.companionRemoved, false)
+    assert.equal(existsSync(join(agyPluginsRoot, 'owned-comp')), true, 'unowned companion must be preserved on uninstall')
+  } finally {
+    clearPendingPocketAgentsPreviews()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('P0-2 & P1-7 regressions: Studio preserves focus during SSE pushes, locks double-submit, preserves draft on send failure, blocks disabled plugins, and locks review hostId', async () => {
+  const balanceMount = { innerHTML: '' }
+  const textareaFocus = { tagName: 'TEXTAREA' }
+  const studioBody = {
+    innerHTML: '',
+    contains: el => el === textareaFocus,
+    querySelectorAll: () => [],
+  }
+  const studioSheet = { classList: { contains: c => c === 'open' } }
+  const installBody = { innerHTML: '', contains: () => false, querySelectorAll: () => [] }
+  const installSheet = { classList: { contains: c => c === 'open' } }
+  const studioTitle = { textContent: '' }
+  const installTitle = { textContent: '' }
+
+  let activeElementRef = null
+  let balanceVal = 1000
+  let sendResolve = null
+  let sendCalls = 0
+  let closeCalls = 0
+  let hostAOnline = true
+  let pluginEnabled = true
+
+  const makeHubState = () => ({
+    hosts: [
+      {
+        hostId: 'host-a',
+        hostName: 'Mac A',
+        online: hostAOnline,
+        activelyConnected: hostAOnline,
+        bridgeState: {
+          pocketagentsPlugins: [
+            {
+              id: 'demo-studio',
+              name: 'Demo Studio',
+              enabled: pluginEnabled,
+              toolSubscriptions: ['demo_media'],
+              studioPanel: {
+                title: 'Studio',
+                currencyUnit: 'Pts',
+                modes: [
+                  {
+                    id: 'video',
+                    label: 'Video',
+                    fields: [{ key: 'model', label: 'Model', type: 'select', default: 'fast', options: ['fast'] }],
+                    executePromptTemplate: 'Run {model}: {prompt}',
+                  },
+                ],
+              },
+            },
+          ],
+          tasks: [
+            {
+              id: 's1',
+              hostId: 'host-a',
+              pluginToolEvents: [
+                { server: 'demo_media', tool: 'get_balance', at: 1, result: { available: balanceVal } },
+              ],
+            },
+          ],
+        },
+      },
+      { hostId: 'host-b', hostName: 'Mac B', online: true, activelyConnected: true, bridgeState: { pocketagentsPlugins: [], tasks: [] } },
+    ],
+  })
+
+  const studio = createPocketAgentsPluginStudio({
+    getHubState: makeHubState,
+    getActiveSessionId: () => 's1',
+    findSessionGlobal: () => ({ host: makeHubState().hosts[0], session: makeHubState().hosts[0].bridgeState.tasks[0] }),
+    sendPromptToSession: async () => {
+      sendCalls += 1
+      return await new Promise(resolve => {
+        sendResolve = resolve
+      })
+    },
+    closeSheet: () => {
+      closeCalls += 1
+    },
+    documentRef: {
+      get activeElement() {
+        return activeElementRef
+      },
+      getElementById: id => {
+        if (id === 'pluginStudioBody') return studioBody
+        if (id === 'pluginStudioSheet') return studioSheet
+        if (id === 'pluginStudioTitle') return studioTitle
+        if (id === 'pluginStudioBalanceMount') return balanceMount
+        if (id === 'githubPluginInstallBody') return installBody
+        if (id === 'githubPluginInstallSheet') return installSheet
+        if (id === 'githubPluginInstallTitle') return installTitle
+        return null
+      },
+    },
+  })
+
+  // 1. Disabled plugin cannot open Studio
+  pluginEnabled = false
+  studio.openPluginStudioSheet('host-a', 'demo-studio', 's1')
+  assert.equal(studioBody.innerHTML, '', 'disabled plugin must not render studio')
+
+  // 2. Open enabled plugin & test SSE push while textarea is focused -> innerHTML untouched, balanceMount patched!
+  pluginEnabled = true
+  studio.openPluginStudioSheet('host-a', 'demo-studio', 's1')
+  const sentinelBody = 'SENTINEL_USER_TYPING_BODY'
+  studioBody.innerHTML = sentinelBody
+  activeElementRef = textareaFocus
+  balanceVal = 8888
+  studio.onStateUpdated()
+  assert.equal(studioBody.innerHTML, sentinelBody, 'P0-2: must NOT wipe Studio innerHTML while user types')
+  assert.match(balanceMount.innerHTML, /8,888/, 'P0-2: balance mount should update surgically in place')
+  assert.match(balanceMount.innerHTML, /Pts/, 'P1-7: currencyUnit from studioPanel must render')
+
+  // 3. Double-submit lock + failure keeps sheet open
+  activeElementRef = null
+  const p1 = studio.runPluginStudioExecute()
+  const p2 = studio.runPluginStudioExecute() // rapid double-tap while p1 in flight
+  assert.equal(sendCalls, 1, 'P0-2: submitting lock must block duplicate double-tap execution')
+  sendResolve(false) // simulate dispatch failure
+  await Promise.all([p1, p2])
+  assert.equal(closeCalls, 0, 'P0-2: failed send must NOT close Studio sheet')
+
+  // 4. Retry succeeds -> closes sheet cleanly
+  const p3 = studio.runPluginStudioExecute()
+  assert.equal(sendCalls, 2)
+  sendResolve(true)
+  await p3
+  assert.equal(closeCalls, 1)
+
+  // 5. P1-7: During review step, host-a going offline must NOT silently switch target to host-b
+  studio.openGitHubPluginInstallSheet('host-a', 'https://github.com/example/demo', 'main', false)
+  // Simulate transitioning to review by previewing via dispatchHostCommand not needed; test host lock when host-a blips offline
+  hostAOnline = false
+  studio.onStateUpdated()
+  assert.match(installTitle.textContent, /Mac A/, 'host title stays anchored to Mac A')
+})
+
+test('P0-3 regression: MCP queue resets on USER_INPUT, ignores non-MCP GENERIC, hydrates truncated GENERIC + media_urls + MCP text blocks, and unifies _ / : matching', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-p03-'))
+  try {
+    const compactPath = join(tmp, 'transcript.jsonl')
+    const fullPath = join(tmp, 'transcript_full.jsonl')
+    const fullGenericPayload = JSON.stringify([
+      {
+        type: 'text',
+        text: JSON.stringify({
+          task_id: 'task_99',
+          next_action: 'poll_result',
+          status: 'succeeded',
+          available: 4200,
+          items: [
+            {
+              node_id: 'n_multi',
+              name: 'Keyframe Pair',
+              media_urls: ['https://cdn.example.com/a.png', 'https://cdn.example.com/b.png'],
+              thumbnail_url: 'https://cdn.example.com/thumb.jpg',
+            },
+          ],
+        }),
+      },
+    ])
+    const compactLines = [
+      // Turn 1: aborted MCP call that never got a response
+      JSON.stringify({ type: 'USER_INPUT', step_index: 0, timestamp: '2026-12-18T10:00:00Z', content: 'Turn 1' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        timestamp: '2026-12-18T10:00:01Z',
+        tool_calls: [{ name: 'call_mcp_tool', args: JSON.stringify({ ServerName: 'stale_srv', ToolName: 'stale_tool', Arguments: {} }) }],
+      }),
+      // Turn 2: USER_INPUT must clear stale pendingMcpCalls!
+      JSON.stringify({ type: 'USER_INPUT', step_index: 2, timestamp: '2026-12-18T10:01:00Z', content: 'Turn 2' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 3,
+        timestamp: '2026-12-18T10:01:01Z',
+        tool_calls: [
+          { name: 'read_file', args: JSON.stringify({ Path: '/tmp/foo.txt' }) },
+          { name: 'call_mcp_tool', args: JSON.stringify({ ServerName: 'media_hub', ToolName: 'get_production_result', Arguments: { project_id: 'p1' } }) },
+        ],
+      }),
+      // Non-MCP GENERIC output from read_file must NOT steal pendingMcpCalls!
+      JSON.stringify({ type: 'GENERIC', step_index: 4, timestamp: '2026-12-18T10:01:02Z', content: 'Showing lines 1-5 of 5\n1: hello' }),
+      // Truncated GENERIC output from MCP tool (hydrated from transcript_full.jsonl!)
+      JSON.stringify({ type: 'GENERIC', step_index: 5, timestamp: '2026-12-18T10:01:03Z', truncated_fields: ['content'], content: '[{"type":"text","text":"{\\"task_id\\":...' }),
+    ].join('\n')
+
+    const fullLines = [
+      JSON.stringify({ type: 'GENERIC', step_index: 5, content: fullGenericPayload }),
+    ].join('\n')
+    writeFileSync(compactPath, compactLines)
+    writeFileSync(fullPath, fullLines)
+
+    const hydratedMap = await loadTruncatedStepContents(compactPath, compactLines)
+    assert.ok(hydratedMap instanceof Map && hydratedMap.has(5), 'P0-3: truncated JSON GENERIC step must be hydrated')
+
+    const parsed = parseAntigravityTranscript(compactLines, {
+      conversationId: 'conv-p03',
+      fullContentByStepIndex: hydratedMap,
+      now: Date.now(),
+    })
+    assert.equal(parsed.pluginToolEvents.length, 1)
+    assert.equal(parsed.pluginToolEvents[0].server, 'media_hub')
+    assert.equal(parsed.pluginToolEvents[0].tool, 'get_production_result')
+    assert.equal(parsed.pluginToolEvents[0].result.task_id, 'task_99')
+    assert.equal(parsed.pluginToolEvents[0].result.next_action, 'poll_result')
+    assert.deepEqual(parsed.pluginToolEvents[0].result.items[0].media_urls, [
+      'https://cdn.example.com/a.png',
+      'https://cdn.example.com/b.png',
+    ])
+
+    // Plural media_urls expands into 2 gallery items in Studio telemetry!
+    const tel = extractStudioTelemetry(
+      { toolSubscriptions: ['media_hub_get_production_result'], studioPanel: { currencyUnit: 'Pts' } },
+      { pluginToolEvents: parsed.pluginToolEvents },
+    )
+    assert.equal(tel.media.length, 2, 'plural media_urls must expand into gallery items')
+    assert.equal(tel.latestTaskId, 'task_99')
+    assert.equal(tel.latestNextAction, 'poll_result')
+
+    // Backend & frontend subscription matcher parity across : / _
+    for (const pattern of ['media_hub:get_production_result', 'media_hub/get_production_result', 'media_hub_get_production_result']) {
+      assert.equal(matchesSubscribedTool([pattern], 'media_hub', 'get_production_result'), true, `backend failed ${pattern}`)
+      assert.equal(matchesPluginToolSubscription([pattern], 'media_hub', 'get_production_result'), true, `frontend failed ${pattern}`)
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('P0-4 & P1-7 regressions: redacts secrets in pluginToolEvents, trims cold sessions, strips previewToken/confirmCode from recentResults, and splits check_plugin_update rate limit', () => {
+  const now = 1_750_000_000_000
+  const oldTs = now - 48 * 60 * 60 * 1000
+  const manyEvents = Array.from({ length: 6 }, (_, i) => ({
+    server: 'demo',
+    tool: `op_${i}`,
+    at: oldTs + i * 1000,
+    result: {
+      available: 100 + i,
+      items: [{ asset_id: `a_${i}`, name: `Asset ${i}`, media_url: 'https://cdn.example.com/v.mp4?api_key=supersecret12345' }],
+      folders: [{ folder_id: `f_${i}`, name: 'Folder' }],
+    },
+  }))
+
+  // 1. Cold session (>24h, not hot) trimmed to <=2 events without items/folders in heartbeat compaction
+  const fillerHotTasks = Array.from({ length: 8 }, (_, i) => ({
+    id: `hot-${i}`,
+    updatedAt: now - i * 1000,
+    transcript: [],
+  }))
+  const compacted = compactOutboundBridgeStateForHeartbeat(
+    {
+      tasks: [...fillerHotTasks, { id: 'cold-1', updatedAt: oldTs, transcript: [], pluginToolEvents: manyEvents }],
+    },
+    now,
+  )
+  const coldTask = compacted.tasks.find(t => t.id === 'cold-1')
+  assert.equal(coldTask.pluginToolEvents.length, 2)
+  assert.equal(coldTask.pluginToolEvents[0].result.items, undefined)
+  assert.equal(coldTask.pluginToolEvents[0].result.folders, undefined)
+
+  // 2. previewToken & confirmCode stripped from host.recentResults while kept in commandResultsById
+  const hub = new HubCore({ stateFile: '', now: () => now })
+  hub.handleHeartbeat({
+    hostId: 'mac-1',
+    hostName: 'My Mac',
+    bridgeState: { tasks: [], approvals: [] },
+    commandResults: [
+      {
+        id: 'cmd-prev-1',
+        ok: true,
+        previewToken: 'prev_secret_token_1234567890',
+        confirmCode: 'ABCD',
+        riskLevel: 'L2',
+      },
+    ],
+  })
+  const liveById = hub.commandResultsById.get('cmd-prev-1')
+  assert.equal(liveById?.previewToken, 'prev_secret_token_1234567890')
+  assert.equal(liveById?.confirmCode, 'ABCD')
+
+  // Verify secret query params inside pluginToolEvents URLs are redacted by parseAntigravityTranscript
+  const secretJsonl = [
+    JSON.stringify({ type: 'USER_INPUT', step_index: 0, content: 'Run tool' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      tool_calls: [{ name: 'call_mcp_tool', args: JSON.stringify({ ServerName: 'demo', ToolName: 'fetch', Arguments: {} }) }],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 2,
+      content: JSON.stringify({
+        items: [{ node_id: 'n1', media_url: 'https://cdn.example.com/v.mp4?api_key=supersecret12345' }],
+      }),
+    }),
+  ].join('\n')
+  const parsedSecret = parseAntigravityTranscript(secretJsonl, { conversationId: 'conv-sec', now })
+  assert.equal(parsedSecret.pluginToolEvents.length, 1)
+  assert.doesNotMatch(parsedSecret.pluginToolEvents[0].result.items[0].media_url, /supersecret12345/)
+  assert.match(parsedSecret.pluginToolEvents[0].result.items[0].media_url, /\[REDACTED\]/)
+  const hostState = hub.getFullState({ lite: false }).hosts[0]
+  const stateResult = hostState.recentResults.find(r => r.id === 'cmd-prev-1')
+  assert.equal(stateResult.previewToken, undefined, 'previewToken must not leak into recentResults state')
+  assert.equal(stateResult.confirmCode, undefined, 'confirmCode must not leak into recentResults state')
+
+  // 3. P1-7: Read-only check_plugin_update uses separate 30/10min bucket and does NOT eat install/uninstall quota (8/10min)
+  for (let i = 0; i < 10; i += 1) {
+    const r = hub.queueCommand('mac-1', { type: 'check_plugin_update', pluginId: 'demo-studio' })
+    assert.equal(r.ok, true, `check_plugin_update #${i + 1} should pass`)
+  }
+  const previewAfterChecks = hub.queueCommand('mac-1', {
+    type: 'preview_github_plugin',
+    repoUrl: 'https://github.com/example/demo-studio',
+  })
+  assert.equal(previewAfterChecks.ok, true, 'mutation bucket must remain independent of check_plugin_update')
 })

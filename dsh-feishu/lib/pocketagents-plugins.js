@@ -7,7 +7,9 @@ import { execFileAsync } from './antigravity/shared-utils.js'
 import { invalidateAntigravityPluginsCache, toggleAntigravityPlugin } from './antigravity/meta-and-plugins.js'
 import {
   buildHardenedGitCloneArgs,
+  buildHardenedGitEnv,
   buildHardenedGitLsRemoteArgs,
+  buildHardenedGitRevParseArgs,
   getDefaultAntigravityPluginsDir,
   inspectPluginDirectory,
   isRemotePluginInstallDisabled,
@@ -20,6 +22,7 @@ import {
 } from './antigravity/plugin-installer.js'
 
 const SHA40_RE = /^[0-9a-f]{40}$/i
+const COMPANION_OWNER_FILENAME = '.pocketagents-owner.json'
 const PREVIEW_TTL_MS = 5 * 60_000
 const MAX_PENDING_PREVIEWS = 24
 const CONFIRM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -204,7 +207,7 @@ export function sanitizePocketAgentsManifest(rawManifest, fallbackId = '') {
     ? [...new Set(
       rawManifest.toolSubscriptions
         .map(s => cleanShortText(s, 80).toLowerCase())
-        .filter(s => /^[a-z0-9_:*.-]{1,80}$/.test(s)),
+        .filter(s => /^[a-z0-9_:*./-]{1,80}$/.test(s)),
     )].slice(0, 32)
     : []
 
@@ -266,21 +269,67 @@ export function matchesSubscribedTool(patterns = [], serverName = '', toolName =
   if (!Array.isArray(patterns) || patterns.length === 0) return false
   const s = String(serverName || '').trim().toLowerCase()
   const t = String(toolName || '').trim().toLowerCase()
-  const combined = s && t ? `${s}:${t}` : (t || s)
-  const underscored = s && t ? `${s}_${t}` : combined
-  const candidates = [s, t, combined, underscored].filter(Boolean)
+  const colon = s && t ? `${s}:${t}` : (t || s)
+  const slash = s && t ? `${s}/${t}` : colon
+  const underscored = s && t ? `${s}_${t}` : colon
+  const candidates = [s, t, colon, slash, underscored].filter(Boolean)
   for (const rawPat of patterns) {
     const pat = String(rawPat || '').trim().toLowerCase()
     if (!pat) continue
     if (pat === '*') return true
     if (pat.endsWith('*')) {
       const prefix = pat.slice(0, -1)
-      if (candidates.some(c => c.startsWith(prefix))) return true
+      if (prefix && candidates.some(c => c.startsWith(prefix))) return true
     } else if (candidates.includes(pat)) {
       return true
     }
   }
   return false
+}
+
+async function readCompanionOwner(dirPath) {
+  try {
+    const ownerPath = join(dirPath, COMPANION_OWNER_FILENAME)
+    const st = await lstat(ownerPath)
+    if (!st.isFile() || st.isSymbolicLink()) return null
+    const parsed = await readBoundedJson(ownerPath)
+    if (parsed && typeof parsed === 'object' && parsed.managedBy === 'pocketagents' && typeof parsed.pluginId === 'string') {
+      return parsed
+    }
+  } catch {
+    // not owned / missing
+  }
+  return null
+}
+
+async function inspectCompanionDirOwnership(agyPluginsRoot, compDir, expectedPluginId) {
+  const cleanDir = sanitizePluginDirName(compDir)
+  if (!cleanDir) return { exists: false, ownedBySelf: false, conflict: true, reason: '伴生插件目录名不合法' }
+  const targetDir = resolve(agyPluginsRoot, cleanDir)
+  try {
+    const st = await lstat(targetDir)
+    if (st.isSymbolicLink()) {
+      return { exists: true, ownedBySelf: false, conflict: true, reason: '目标伴生插件目录为符号链接，拒绝操作' }
+    }
+    const owner = await readCompanionOwner(targetDir)
+    if (owner && owner.pluginId === expectedPluginId) {
+      return { exists: true, ownedBySelf: true, conflict: false, owner }
+    }
+    return {
+      exists: true,
+      ownedBySelf: false,
+      conflict: true,
+      ownerPluginId: owner?.pluginId || '',
+      reason: owner?.pluginId
+        ? `伴生插件目录 ${cleanDir} 归属其他 PocketAgents 插件 (${owner.pluginId})，禁止越权覆盖`
+        : `电脑端 ~/.gemini/config/plugins/${cleanDir} 已存在用户自行安装的插件，禁止覆盖他方插件`,
+    }
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { exists: false, ownedBySelf: false, conflict: false }
+    }
+    return { exists: true, ownedBySelf: false, conflict: true, reason: `无法校验伴生目录状态：${err?.message || ''}` }
+  }
 }
 
 async function readRegistryFile(pluginsRoot) {
@@ -428,6 +477,23 @@ export async function inspectPocketAgentsPluginDirectory(
     }
   }
 
+  // Check if companion Antigravity directory collides with an existing unowned plugin (P0-1 ownership guard)
+  let companionOwnership = null
+  if (manifest.companionAntigravityPlugin?.dir) {
+    companionOwnership = await inspectCompanionDirOwnership(
+      agyPluginsRoot,
+      manifest.companionAntigravityPlugin.dir,
+      manifest.id,
+    )
+    if (companionOwnership.conflict) {
+      return {
+        ok: false,
+        code: 'COMPANION_DIR_CONFLICT',
+        error: `安全拦截：${companionOwnership.reason}`,
+      }
+    }
+  }
+
   // Check if already installed in PocketAgents registry
   const existingList = await listInstalledPocketAgentsPlugins({ pluginsRoot, forceRefresh: true })
   const existingEntry = existingList.find(p => p.id === manifest.id) || null
@@ -515,9 +581,12 @@ export async function previewPocketAgentsGitHubPlugin(
   try {
     await execImpl('git', buildHardenedGitCloneArgs(parsedRepo.canonicalUrl, cloneDir, parsedBranch.branch), {
       timeout: 30_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: buildHardenedGitEnv(env),
     })
-    const { stdout: shaOut } = await execImpl('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { timeout: 5_000 })
+    const { stdout: shaOut } = await execImpl('git', buildHardenedGitRevParseArgs(cloneDir), {
+      timeout: 5_000,
+      env: buildHardenedGitEnv(env),
+    })
     const commitSha = String(shaOut || '').trim()
     if (!SHA40_RE.test(commitSha)) {
       return { ok: false, code: 'INVALID_COMMIT_SHA', error: '无法读取仓库提交哈希（HEAD）' }
@@ -592,7 +661,20 @@ export async function previewPocketAgentsGitHubPlugin(
   }
 }
 
-async function copyDirectoryAtomicWithRollback(srcDir, targetRoot, dirName, { overwrite = false } = {}) {
+async function moveDirSafe(src, dest) {
+  try {
+    await rename(src, dest)
+  } catch (err) {
+    if (err?.code === 'EXDEV') {
+      await cp(src, dest, { recursive: true, dereference: false })
+      await rm(src, { recursive: true, force: true })
+      return
+    }
+    throw err
+  }
+}
+
+async function swapDirectoryTransactional(srcDir, targetRoot, dirName, { overwrite = false, stagingRoot = '' } = {}) {
   await mkdir(targetRoot, { recursive: true })
   const resolvedRoot = await realpath(targetRoot)
   const targetDir = resolve(resolvedRoot, dirName)
@@ -617,23 +699,46 @@ async function copyDirectoryAtomicWithRollback(srcDir, targetRoot, dirName, { ov
       error: `插件目录 ${dirName} 已存在；如需覆盖更新请勾选「覆盖更新已安装插件」`,
     }
   }
-  const backupDir = `${targetDir}.bak.${randomBytes(4).toString('hex')}`
+  // Keep staging & backup OUTSIDE targetRoot (e.g. ~/.dsh/plugins/.staging/) so ~/.gemini/config/plugins never sees .bak dirs
+  const stageBase = stagingRoot || join(resolvedRoot, '.staging')
+  await mkdir(stageBase, { recursive: true })
+  const nonce = randomBytes(6).toString('hex')
+  const stagedNewDir = join(stageBase, `new-${dirName}-${nonce}`)
+  const backupDir = join(stageBase, `bak-${dirName}-${nonce}`)
   let movedExisting = false
+  let installedNew = false
   try {
+    await cp(srcDir, stagedNewDir, { recursive: true, dereference: false })
     if (targetExists) {
-      await rename(targetDir, backupDir)
+      await moveDirSafe(targetDir, backupDir)
       movedExisting = true
     }
-    await cp(srcDir, targetDir, { recursive: true, dereference: false })
-    if (movedExisting) {
-      await rm(backupDir, { recursive: true, force: true }).catch(() => {})
-      movedExisting = false
+    await moveDirSafe(stagedNewDir, targetDir)
+    installedNew = true
+    return {
+      ok: true,
+      targetDir,
+      rollback: async () => {
+        if (installedNew) {
+          await rm(targetDir, { recursive: true, force: true }).catch(() => {})
+        }
+        if (movedExisting) {
+          await moveDirSafe(backupDir, targetDir).catch(() => {})
+        }
+        await rm(stagedNewDir, { recursive: true, force: true }).catch(() => {})
+      },
+      commitCleanup: async () => {
+        if (movedExisting) {
+          await rm(backupDir, { recursive: true, force: true }).catch(() => {})
+        }
+        await rm(stagedNewDir, { recursive: true, force: true }).catch(() => {})
+      },
     }
-    return { ok: true, targetDir }
   } catch (err) {
+    await rm(stagedNewDir, { recursive: true, force: true }).catch(() => {})
     if (movedExisting) {
       await rm(targetDir, { recursive: true, force: true }).catch(() => {})
-      await rename(backupDir, targetDir).catch(() => {})
+      await moveDirSafe(backupDir, targetDir).catch(() => {})
     }
     throw err
   }
@@ -708,14 +813,20 @@ export async function installPocketAgentsGitHubPlugin(
   pendingPaPluginPreviews.delete(cleanToken)
 
   const resolvedPaRoot = pluginsRoot || getDefaultPocketAgentsPluginsDir(dshHome)
+  const stagingRoot = join(resolvedPaRoot, '.staging')
   const tmpBase = await mkdtemp(join(tmpdir(), 'pa-pkg-inst-'))
   const cloneDir = join(tmpBase, 'repo')
+  let paSwap = null
+  let compSwap = null
   try {
     await execImpl('git', buildHardenedGitCloneArgs(pending.canonicalUrl, cloneDir, pending.branch), {
       timeout: 30_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: buildHardenedGitEnv(env),
     })
-    const { stdout: shaOut } = await execImpl('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { timeout: 5_000 })
+    const { stdout: shaOut } = await execImpl('git', buildHardenedGitRevParseArgs(cloneDir), {
+      timeout: 5_000,
+      env: buildHardenedGitEnv(env),
+    })
     const actualSha = String(shaOut || '').trim().toLowerCase()
     if (actualSha !== pending.commitSha.toLowerCase()) {
       return {
@@ -728,21 +839,47 @@ export async function installPocketAgentsGitHubPlugin(
     const reAudit = await walkAndAuditPluginTree(cloneDir)
     if (!reAudit.ok) return reAudit
 
+    // Re-check companion ownership BEFORE mutating either directory (P0-1)
+    let companionDir = ''
+    let companionOwnership = null
+    if (pending.manifest?.companionAntigravityPlugin?.dir) {
+      companionDir = pending.manifest.companionAntigravityPlugin.dir
+      companionOwnership = await inspectCompanionDirOwnership(agyPluginsRoot, companionDir, pending.pluginId)
+      if (companionOwnership.conflict) {
+        return {
+          ok: false,
+          code: 'COMPANION_DIR_CONFLICT',
+          error: `安全拦截：${companionOwnership.reason}`,
+        }
+      }
+    }
+
     // Strip .git so zero git hooks/config ever land in ~/.dsh/plugins or ~/.gemini/config/plugins
     await rm(join(cloneDir, '.git'), { recursive: true, force: true })
 
-    // 1. Install PocketAgents plugin package into ~/.dsh/plugins/<id>
-    const paCopy = await copyDirectoryAtomicWithRollback(cloneDir, resolvedPaRoot, pending.pluginId, { overwrite })
-    if (!paCopy.ok) return paCopy
+    // 1. Transactional install of PocketAgents plugin package into ~/.dsh/plugins/<id>
+    paSwap = await swapDirectoryTransactional(cloneDir, resolvedPaRoot, pending.pluginId, {
+      overwrite,
+      stagingRoot,
+    })
+    if (!paSwap.ok) return paSwap
 
-    // 2. If companion Antigravity plugin is declared, install companion copy cleanly as well
+    // 2. Transactional install of companion Antigravity plugin with ownership marker stamped BEFORE swap
     let companionInstalled = false
-    let companionDir = ''
-    if (pending.manifest?.companionAntigravityPlugin?.dir) {
-      companionDir = pending.manifest.companionAntigravityPlugin.dir
-      // Stamp `"disabled": true` into staged companion plugin.json BEFORE copying if startDisabled
+    if (companionDir) {
       const stagedCompDir = join(tmpBase, 'companion')
       await cp(cloneDir, stagedCompDir, { recursive: true, dereference: false })
+      // Stamp PocketAgents ownership marker so future upgrades & uninstalls verify provenance
+      await writeFile(
+        join(stagedCompDir, COMPANION_OWNER_FILENAME),
+        `${JSON.stringify({
+          managedBy: 'pocketagents',
+          pluginId: pending.pluginId,
+          repoSlug: pending.slug,
+          installedAt: nowMs,
+        }, null, 2)}\n`,
+        'utf8',
+      )
       if (startDisabled) {
         try {
           const compManifestPath = join(stagedCompDir, 'plugin.json')
@@ -755,21 +892,20 @@ export async function installPocketAgentsGitHubPlugin(
           // ignore if no root plugin.json
         }
       }
-      const compCopy = await copyDirectoryAtomicWithRollback(stagedCompDir, agyPluginsRoot, companionDir, {
-        overwrite: true, // companion always updates in lockstep with parent PocketAgents plugin
+      compSwap = await swapDirectoryTransactional(stagedCompDir, agyPluginsRoot, companionDir, {
+        overwrite: Boolean(companionOwnership?.ownedBySelf),
+        stagingRoot,
       })
-      if (compCopy.ok) {
-        companionInstalled = true
-        if (startDisabled) {
-          await toggleAntigravityPlugin(companionDir, false, { execImpl, agyBin }).catch(() => {})
-        } else {
-          await toggleAntigravityPlugin(companionDir, true, { execImpl, agyBin }).catch(() => {})
-        }
-        invalidateAntigravityPluginsCache()
+      if (!compSwap.ok) {
+        await paSwap.rollback()
+        return compSwap
       }
+      companionInstalled = true
+      await toggleAntigravityPlugin(companionDir, !startDisabled, { execImpl, agyBin }).catch(() => {})
+      invalidateAntigravityPluginsCache()
     }
 
-    // 3. Persist registry record with repoUrl + branch + installedSha for one-click update checks
+    // 3. Persist registry record (if this fails, catch block rolls back BOTH paSwap and compSwap!)
     const reg = await readRegistryFile(resolvedPaRoot)
     const prevIdx = reg.plugins.findIndex(p => p?.id === pending.pluginId)
     const prevRec = prevIdx >= 0 ? reg.plugins[prevIdx] : null
@@ -792,6 +928,8 @@ export async function installPocketAgentsGitHubPlugin(
       reg.plugins.push(nextRec)
     }
     await writeRegistryFile(resolvedPaRoot, reg)
+    await paSwap.commitCleanup()
+    if (compSwap) await compSwap.commitCleanup()
     invalidatePocketAgentsPluginsCache()
 
     return {
@@ -811,11 +949,13 @@ export async function installPocketAgentsGitHubPlugin(
       message: `✅ 已在电脑端安全安装 PocketAgents 插件「${pending.manifest.name}」(@ ${pending.commitSha.slice(0, 7)})`,
     }
   } catch (err) {
+    if (compSwap?.rollback) await compSwap.rollback().catch(() => {})
+    if (paSwap?.rollback) await paSwap.rollback().catch(() => {})
     const detail = redactText(String(err?.stderr || err?.stdout || err?.message || '安装插件失败').trim())
     return {
       ok: false,
       code: 'INSTALL_FAILED',
-      error: `安装失败：${detail.slice(0, 200)}`,
+      error: `安装失败（已自动回滚）：${detail.slice(0, 200)}`,
     }
   } finally {
     await rm(tmpBase, { recursive: true, force: true }).catch(() => {})
@@ -854,7 +994,7 @@ export async function checkPocketAgentsPluginUpdate(
       buildHardenedGitLsRemoteArgs(parsedRepo.canonicalUrl, parsedBranch.branch),
       {
         timeout: 12_000,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        env: buildHardenedGitEnv(env),
       },
     )
     const firstLine = String(stdout || '').trim().split(/\r?\n/)[0] || ''
@@ -891,6 +1031,7 @@ export async function togglePocketAgentsPlugin(
   {
     dshHome = '',
     pluginsRoot = '',
+    agyPluginsRoot = getDefaultAntigravityPluginsDir(),
     execImpl = execFileAsync,
     agyBin = '',
     env = process.env,
@@ -907,21 +1048,45 @@ export async function togglePocketAgentsPlugin(
   const entry = reg.plugins.find(p => p?.id === cleanId)
   if (!entry) return { ok: false, code: 'NOT_FOUND', error: `未找到 PocketAgents 插件 ${cleanId}` }
 
+  let companionSyncWarning = ''
+  const compDir = entry.manifest?.companionAntigravityPlugin?.dir
+  if (compDir) {
+    const ownership = await inspectCompanionDirOwnership(agyPluginsRoot, compDir, cleanId)
+    if (ownership.ownedBySelf) {
+      let cliOk = false
+      try {
+        const cliRes = await toggleAntigravityPlugin(compDir, Boolean(enabled), { execImpl, agyBin })
+        cliOk = Boolean(cliRes?.ok)
+      } catch (err) {
+        companionSyncWarning = redactText(String(err?.message || ''))
+      }
+      // Fallback/mirror disabled flag directly in companion plugin.json when CLI unavailable or using custom agyPluginsRoot
+      try {
+        const compManifestPath = join(agyPluginsRoot, compDir, 'plugin.json')
+        const compManifest = await readBoundedJson(compManifestPath)
+        if (compManifest && typeof compManifest === 'object' && !Array.isArray(compManifest)) {
+          if (enabled) delete compManifest.disabled
+          else compManifest.disabled = true
+          await writeFile(compManifestPath, `${JSON.stringify(compManifest, null, 2)}\n`, 'utf8')
+          if (!cliOk) companionSyncWarning = ''
+        }
+      } catch (err) {
+        if (!cliOk) companionSyncWarning = companionSyncWarning || redactText(String(err?.message || '伴生组件状态同步失败'))
+      }
+      invalidateAntigravityPluginsCache()
+    }
+  }
+
   entry.enabled = Boolean(enabled)
   entry.updatedAt = Date.now()
   await writeRegistryFile(resolvedPaRoot, reg)
   invalidatePocketAgentsPluginsCache()
 
-  const compDir = entry.manifest?.companionAntigravityPlugin?.dir
-  if (compDir) {
-    await toggleAntigravityPlugin(compDir, Boolean(enabled), { execImpl, agyBin }).catch(() => {})
-    invalidateAntigravityPluginsCache()
-  }
-
   return {
     ok: true,
     pluginId: cleanId,
     enabled: Boolean(enabled),
+    ...(companionSyncWarning ? { companionSyncWarning } : {}),
     message: enabled
       ? `✅ 已启用 PocketAgents 插件「${entry.manifest?.name || cleanId}」`
       : `⏸ 已停用 PocketAgents 插件「${entry.manifest?.name || cleanId}」`,
@@ -972,15 +1137,22 @@ export async function uninstallPocketAgentsPlugin(
 
   const compDir = removed?.manifest?.companionAntigravityPlugin?.dir
   let companionRemoved = false
+  let companionSkippedReason = ''
   if (compDir) {
-    const compRes = await uninstallUserAntigravityPlugin(compDir, { pluginsRoot: agyPluginsRoot, env })
-    companionRemoved = Boolean(compRes?.ok)
+    const ownership = await inspectCompanionDirOwnership(agyPluginsRoot, compDir, cleanId)
+    if (ownership.ownedBySelf) {
+      const compRes = await uninstallUserAntigravityPlugin(compDir, { pluginsRoot: agyPluginsRoot, env })
+      companionRemoved = Boolean(compRes?.ok)
+    } else if (ownership.exists) {
+      companionSkippedReason = ownership.reason || '伴生目录非本插件创建，已保留原插件'
+    }
   }
 
   return {
     ok: true,
     pluginId: cleanId,
     companionRemoved,
+    ...(companionSkippedReason ? { companionSkippedReason } : {}),
     message: `🗑️ 已从电脑端彻底卸载 PocketAgents 插件「${removed?.manifest?.name || cleanId}」${companionRemoved ? '及其电脑端伴生组件' : ''}`,
   }
 }
