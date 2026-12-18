@@ -2607,6 +2607,7 @@ let domHasEnTranslation = false;
 export function registerExactZhToEn(entries = {}) {
   if (!entries || typeof entries !== 'object') return;
   Object.assign(EXACT_ZH_TO_EN, entries);
+  EN_TRANSLATE_CACHE.clear();
 }
 
 export function applyLangToDom(root = typeof document !== 'undefined' ? document.body : null, lang = getLangPref()) {

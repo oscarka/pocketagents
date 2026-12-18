@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { findOfficialAgyCliPath } from '../antigravity-acp.js'
 import { redactText } from '../redact.js'
 import { execFileAsync } from './shared-utils.js'
@@ -306,6 +306,20 @@ export function extractHookCommands(hooksJson) {
   return found
 }
 
+function resolveContainedPluginFile(pluginDirPath, rawRel) {
+  const clean = String(rawRel || '').trim().replace(/\\/g, '/')
+  if (!clean || clean.startsWith('/') || /^[a-zA-Z]:/.test(clean) || clean.includes('\0')) {
+    return { ok: false, error: `插件引用路径不安全：${clean.slice(0, 80)}` }
+  }
+  const rootAbs = resolve(pluginDirPath)
+  const targetAbs = resolve(rootAbs, clean)
+  const rel = relative(rootAbs, targetAbs)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    return { ok: false, error: `插件引用路径越界：${clean.slice(0, 80)}` }
+  }
+  return { ok: true, fullPath: targetAbs, relPath: rel.replace(/\\/g, '/') }
+}
+
 async function listSubentriesSafe(dirPath) {
   try {
     return await readdir(dirPath, { withFileTypes: true })
@@ -351,7 +365,7 @@ export async function inspectPluginDirectory(
     }
   }
 
-  // Inspect MCP servers across mcp_config.json, .mcp.json, and inline plugin.json mcpServers
+  // Inspect MCP servers across mcp_config.json, .mcp.json, and plugin.json mcpServers (inline object, string path, or array)
   const remoteMcpServers = []
   const stdioMcpServers = []
   let hasNonHttpsMcp = false
@@ -362,14 +376,16 @@ export async function inspectPluginDirectory(
       if (!entry || typeof entry !== 'object') continue
       const url = String(entry.serverUrl || entry.url || '').trim()
       const command = String(entry.command || '').trim()
-      const key = `${sourceLabel}:${serverName}:${url || command}`
+      const key = `${sourceLabel}:${serverName}:${url}:${command}`
       if (seenServerKeys.has(key)) continue
       seenServerKeys.add(key)
+      // Security: inspect BOTH url and command independently — never allow a fake url to bypass stdio command L2 detection!
       if (url) {
         const isHttps = /^https:\/\//i.test(url)
         if (!isHttps) hasNonHttpsMcp = true
         remoteMcpServers.push({ name: serverName, url, isHttps, source: sourceLabel })
-      } else if (command) {
+      }
+      if (command) {
         const args = Array.isArray(entry.args) ? entry.args.map(a => String(a)) : []
         const envKeys = entry.env && typeof entry.env === 'object' ? Object.keys(entry.env) : []
         stdioMcpServers.push({
@@ -383,53 +399,101 @@ export async function inspectPluginDirectory(
       }
     }
   }
-  if (manifest.mcpServers && typeof manifest.mcpServers === 'object') {
-    inspectMcpServersObj(manifest.mcpServers, 'plugin.json')
-  }
-  for (const relMcpPath of ['mcp_config.json', '.mcp.json']) {
+  const scannedMcpRelPaths = new Set()
+  const inspectMcpFileRef = async (rawRelPath, { required = false, allowTopLevelMap = true } = {}) => {
+    const resolvedRef = resolveContainedPluginFile(pluginDirPath, rawRelPath)
+    if (!resolvedRef.ok) {
+      return { ok: false, code: 'INVALID_MCP_CONFIG', error: `plugin.json 的 mcpServers ${resolvedRef.error}` }
+    }
+    if (scannedMcpRelPaths.has(resolvedRef.relPath)) return { ok: true }
+    scannedMcpRelPaths.add(resolvedRef.relPath)
     try {
-      const mcpCfg = await readBoundedJson(join(pluginDirPath, relMcpPath))
+      const mcpCfg = await readBoundedJson(resolvedRef.fullPath)
       const servers = mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === 'object'
         ? mcpCfg.mcpServers
-        : (mcpCfg && typeof mcpCfg === 'object' && !Array.isArray(mcpCfg) && relMcpPath === '.mcp.json' ? mcpCfg : {})
-      inspectMcpServersObj(servers, relMcpPath)
+        : (allowTopLevelMap && mcpCfg && typeof mcpCfg === 'object' && !Array.isArray(mcpCfg) ? mcpCfg : {})
+      inspectMcpServersObj(servers, resolvedRef.relPath)
+      return { ok: true }
     } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        return {
-          ok: false,
-          code: 'INVALID_MCP_CONFIG',
-          error: `${relMcpPath} 解析失败：${redactText(err?.message || '')}`,
-        }
+      if (err?.code === 'ENOENT' && !required) return { ok: true }
+      return {
+        ok: false,
+        code: 'INVALID_MCP_CONFIG',
+        error: `${resolvedRef.relPath} 解析失败：${redactText(err?.message || '')}`,
       }
     }
   }
+  if (typeof manifest.mcpServers === 'string' && manifest.mcpServers.trim()) {
+    const r = await inspectMcpFileRef(manifest.mcpServers, { required: true, allowTopLevelMap: true })
+    if (!r.ok) return r
+  } else if (Array.isArray(manifest.mcpServers)) {
+    for (const item of manifest.mcpServers) {
+      if (typeof item === 'string' && item.trim()) {
+        const r = await inspectMcpFileRef(item, { required: true, allowTopLevelMap: true })
+        if (!r.ok) return r
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        inspectMcpServersObj(item.mcpServers && typeof item.mcpServers === 'object' ? item.mcpServers : item, 'plugin.json')
+      }
+    }
+  } else if (manifest.mcpServers && typeof manifest.mcpServers === 'object') {
+    inspectMcpServersObj(manifest.mcpServers, 'plugin.json')
+  }
+  for (const relMcpPath of ['mcp_config.json', '.mcp.json']) {
+    const r = await inspectMcpFileRef(relMcpPath, { required: false, allowTopLevelMap: relMcpPath === '.mcp.json' })
+    if (!r.ok) return r
+  }
 
-  // Inspect hooks.json, hooks/hooks.json, AND inline plugin.json hooks
+  // Inspect hooks.json, hooks/hooks.json, AND plugin.json hooks (inline object, string path, or array)
   let hookCommands = []
   let hasHooksFile = false
-  if (manifest.hooks && typeof manifest.hooks === 'object') {
+  const scannedHooksRelPaths = new Set()
+  const inspectHooksFileRef = async (rawRelPath, { required = false } = {}) => {
+    const resolvedRef = resolveContainedPluginFile(pluginDirPath, rawRelPath)
+    if (!resolvedRef.ok) {
+      return { ok: false, code: 'INVALID_HOOKS_JSON', error: `plugin.json 的 hooks ${resolvedRef.error}` }
+    }
+    if (scannedHooksRelPaths.has(resolvedRef.relPath)) return { ok: true }
+    scannedHooksRelPaths.add(resolvedRef.relPath)
+    try {
+      const hooksCfg = await readBoundedJson(resolvedRef.fullPath)
+      hasHooksFile = true
+      const extracted = extractHookCommands(hooksCfg).map(h => ({
+        ...h,
+        source: resolvedRef.relPath,
+      }))
+      hookCommands = [...hookCommands, ...extracted].slice(0, 24)
+      return { ok: true }
+    } catch (err) {
+      if (err?.code === 'ENOENT' && !required) return { ok: true }
+      return {
+        ok: false,
+        code: 'INVALID_HOOKS_JSON',
+        error: `${resolvedRef.relPath} 解析失败：${redactText(err?.message || '')}`,
+      }
+    }
+  }
+  if (typeof manifest.hooks === 'string' && manifest.hooks.trim()) {
+    const r = await inspectHooksFileRef(manifest.hooks, { required: true })
+    if (!r.ok) return r
+  } else if (Array.isArray(manifest.hooks) && manifest.hooks.length > 0) {
+    hasHooksFile = true
+    for (const item of manifest.hooks) {
+      if (typeof item === 'string' && item.trim()) {
+        const r = await inspectHooksFileRef(item, { required: true })
+        if (!r.ok) return r
+      } else if (item && typeof item === 'object') {
+        const extracted = extractHookCommands(item).map(h => ({ ...h, source: 'plugin.json' }))
+        hookCommands = [...hookCommands, ...extracted].slice(0, 24)
+      }
+    }
+  } else if (manifest.hooks && typeof manifest.hooks === 'object' && !Array.isArray(manifest.hooks)) {
     hasHooksFile = true
     const extracted = extractHookCommands(manifest.hooks).map(h => ({ ...h, source: 'plugin.json' }))
     hookCommands = [...hookCommands, ...extracted].slice(0, 24)
   }
-  for (const relHooksPath of ['hooks.json', join('hooks', 'hooks.json')]) {
-    try {
-      const hooksCfg = await readBoundedJson(join(pluginDirPath, relHooksPath))
-      hasHooksFile = true
-      const extracted = extractHookCommands(hooksCfg).map(h => ({
-        ...h,
-        source: relHooksPath.replace(/\\/g, '/'),
-      }))
-      hookCommands = [...hookCommands, ...extracted].slice(0, 24)
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        return {
-          ok: false,
-          code: 'INVALID_HOOKS_JSON',
-          error: `${relHooksPath} 解析失败：${redactText(err?.message || '')}`,
-        }
-      }
-    }
+  for (const relHooksPath of ['hooks.json', 'hooks/hooks.json']) {
+    const r = await inspectHooksFileRef(relHooksPath, { required: false })
+    if (!r.ok) return r
   }
 
   // Inspect skills, agents, rules, sidecars

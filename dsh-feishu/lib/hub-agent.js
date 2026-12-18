@@ -86,7 +86,7 @@ import {
 import { redactText, safeError } from './redact.js'
 
 function redactDeepBounded(val, depth = 0) {
-  if (depth > 4 || val === null || val === undefined) return val
+  if (depth > 8 || val === null || val === undefined) return val
   if (typeof val === 'string') return val ? redactText(val) : val
   if (Array.isArray(val)) return val.map(v => redactDeepBounded(v, depth + 1))
   if (typeof val === 'object') {
@@ -110,7 +110,7 @@ function compactColdPluginToolEvents(events) {
   })
 }
 
-function redactOutboundBridgeState(state) {
+export function redactOutboundBridgeState(state) {
   if (!state || typeof state !== 'object') return state
   const redactStr = v => (typeof v === 'string' && v ? redactText(v) : v)
   if (Array.isArray(state.tasks)) {
@@ -2351,8 +2351,7 @@ export class HubAgent {
             delete t.pluginToolEvents
           } else {
             const filtered = t.pluginToolEvents.filter(ev =>
-              matchesSubscribedTool(enabledSubs, ev?.server, ev?.tool)
-              || (ev?.rawMcpName && matchesSubscribedTool(enabledSubs, '', ev.rawMcpName)),
+              matchesSubscribedTool(enabledSubs, ev?.server, ev?.tool, ev?.rawMcpName),
             )
             if (filtered.length > 0) {
               t.pluginToolEvents = filtered

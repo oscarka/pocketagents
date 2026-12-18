@@ -48,6 +48,12 @@ registerExactZhToEn({
   '安装后先保持停用（可审查后再一键启用）': 'Keep disabled after install (enable after review)',
   '插件已停用或未同步配置。': 'Plugin disabled or configuration not synced.',
   '💡 请先打开一个对话会话，再从面板直接发送指令执行。': '💡 Open a chat session first to dispatch commands from this studio.',
+  '✓ 已选': '✓ Selected',
+  '视频': 'Video',
+  '图片': 'Image',
+  '素材': 'Asset',
+  '云端素材（无缩略图）': 'Cloud Asset (No Thumb)',
+  '⚠️ 来源仓库已变更，请谨慎核对！': '⚠️ Source Repository Changed — Verify Carefully!',
 });
 
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -82,7 +88,11 @@ export function matchesPluginToolSubscription(subscriptions, server = '', tool =
     if (rule.endsWith('*')) {
       const prefix = rule.slice(0, -1);
       if (prefix && candidates.some(c => c.startsWith(prefix))) return true;
-    } else if (candidates.includes(rule)) {
+    } else if (
+      candidates.includes(rule)
+      || (raw && raw.startsWith(`${rule}_`))
+      || (underscored && underscored.startsWith(`${rule}_`))
+    ) {
       return true;
     }
   }
@@ -192,7 +202,9 @@ export function extractStudioTelemetry(plugin, session) {
         const urls = pluralUrls.length > 0
           ? pluralUrls
           : [it.media_url || it.image_url || ''].filter(Boolean);
-        const thumb = it.thumbnail_url || it.image_url || '';
+        const thumb = it.thumbnail_url || it.thumb_url || it.cover_url || it.poster_url || it.preview_url || it.first_frame_url || it.image_url || '';
+        const width = typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0 ? Math.round(it.width) : 0;
+        const height = typeof it.height === 'number' && Number.isFinite(it.height) && it.height > 0 ? Math.round(it.height) : 0;
         const isGeneratedMedia = urls.length > 0 && (
           it.node_id
           || it.status === 'succeeded'
@@ -201,15 +213,18 @@ export function extractStudioTelemetry(plugin, session) {
         );
         if (isGeneratedMedia) {
           urls.forEach((url, idx) => {
+            const mediaType = it.type || it.media_type || (/\.(mp4|mov|webm|m4v)(\?|$)/i.test(url) ? 'video' : 'image');
             mediaList.push({
               nodeId: it.node_id || it.asset_id || '',
               name: urls.length > 1
                 ? `${it.name || it.title || it.node_id || '生成产物'} #${idx + 1}`
                 : (it.name || it.title || it.node_id || '生成产物'),
-              type: it.type || it.media_type || (/\.(mp4|mov|webm)(\?|$)/i.test(url) ? 'video' : 'image'),
+              type: mediaType,
               status: it.status || r.status || 'done',
               mediaUrl: url,
-              thumbUrl: thumb || (/\.(png|jpe?g|webp|gif)(\?|$)/i.test(url) ? url : ''),
+              thumbUrl: thumb || (mediaType !== 'video' && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(url) ? url : ''),
+              width,
+              height,
               projectId: r.project_id || a.project_id || '',
               taskId: r.task_id || latestTaskId || '',
               at: ev.at || 0,
@@ -223,6 +238,8 @@ export function extractStudioTelemetry(plugin, session) {
               name: it.name || it.title || aid,
               type: it.type || it.media_type || 'asset',
               thumb,
+              width,
+              height,
               path: it.path || '',
             });
           }
@@ -327,8 +344,13 @@ export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') 
   if (typeof q?.params?.generate_audio === 'boolean') pills.push(q.params.generate_audio ? '🔊 含音效' : '🔇 静音');
   const qas = (plugin.studioPanel?.quickActions || []).slice(0, 2);
   const safeHref = safeExternalHref(mediaUrl);
+  const firstMedia = t.media[0] || null;
+  const safePreviewThumb = firstMedia?.thumbUrl ? safeExternalHref(firstMedia.thumbUrl) : '';
   const safeTopUp = q?.balanceCovers === false && bal?.topUpUrl ? safeExternalHref(bal.topUpUrl) : '';
-  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${badgeTxt}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length ? `<div class="copilot-brief-line">${metrics.join(' · ')}</div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">🎛️ 参数与选图面板</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${safeTopUp ? `<a href="${esc(safeTopUp)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">💳 去充值 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
+  const previewThumbHtml = safePreviewThumb
+    ? `<img src="${esc(safePreviewThumb)}" alt="" loading="lazy" style="width:48px;height:30px;border-radius:6px;object-fit:cover;flex-shrink:0;border:1px solid var(--hairline);" />`
+    : '';
+  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${badgeTxt}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length || previewThumbHtml ? `<div class="copilot-brief-line" style="display:flex;align-items:center;gap:8px;">${previewThumbHtml}<span style="flex:1;min-width:0;">${metrics.join(' · ') || esc(firstMedia?.name || '')}</span></div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">🎛️ 参数与选图面板</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${safeTopUp ? `<a href="${esc(safeTopUp)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">💳 去充值 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
 }
 
 function renderBalanceBannerInnerHtml(telemetry, panel) {
@@ -378,6 +400,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
   let activeStudioState = null;
   let lastInstallRenderSig = '';
   let lastStudioRenderSig = '';
+  let deferredStudioRender = false;
   const busyPluginKeys = new Set();
 
   function isUserInteractingInside(containerEl) {
@@ -546,6 +569,13 @@ export function createPocketAgentsPluginStudio(deps = {}) {
           ${hooksHtml}
           ${remoteHtml}
           ${skillsHtml}
+
+          ${p.repoSlugChanged ? `
+            <div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);font-size:12px;color:var(--text);line-height:1.5;">
+              <div style="font-weight:700;color:var(--amber,#d97706);">⚠️ 来源仓库已变更，请谨慎核对！</div>
+              <div>已安装插件 <code>${esc(p.pluginId)}</code> 原来源为 <code>${esc(p.existingRepoSlug || '')}</code>，当前来自不同仓库 <code>${esc(p.repo?.slug || '')}</code>。</div>
+            </div>
+          ` : ''}
 
           ${p.alreadyInstalled ? `
             <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--amber,#d97706);cursor:pointer;">
@@ -891,14 +921,17 @@ export function createPocketAgentsPluginStudio(deps = {}) {
   function resolveSessionOnHost(targetHostId, targetSessionId) {
     const sid = String(targetSessionId || getActiveSessionId() || '').trim();
     if (!sid) return null;
+    const cleanHost = String(targetHostId || '').trim();
     const found = findSessionGlobal(sid);
-    if (found?.session && (!targetHostId || found.session.hostId === targetHostId)) {
+    if (found?.session && (!cleanHost || found.session.hostId === cleanHost)) {
       return found.session;
     }
-    // P1-7: Fallback directly inside targetHostId's task list if cross-host same-id collision occurs
-    const host = (getHubState().hosts || []).find(h => h.hostId === targetHostId);
-    const task = (host?.bridgeState?.tasks || []).find(t => t && t.id === sid);
-    if (task) return { ...task, hostId: targetHostId };
+    if (cleanHost) {
+      // Strictly isolate lookup to targetHostId — never fall back to another computer's same-ID session!
+      const host = (getHubState().hosts || []).find(h => h.hostId === cleanHost);
+      const task = (host?.bridgeState?.tasks || []).find(t => t && t.id === sid);
+      return task ? { ...task, hostId: cleanHost } : null;
+    }
     return found?.session || null;
   }
 
@@ -979,8 +1012,28 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     };
 
     lastStudioRenderSig = '';
+    deferredStudioRender = false;
     renderPluginStudioSheetBody();
     openSheet('pluginStudioSheet');
+  }
+
+  function flushDeferredStudioRenderIfIdle() {
+    if (!deferredStudioRender || !activeStudioState) return;
+    const studioSheet = documentRef?.getElementById('pluginStudioSheet');
+    const bodyEl = documentRef?.getElementById('pluginStudioBody');
+    if (!studioSheet?.classList?.contains('open')) return;
+    if (isUserInteractingInside(bodyEl) || activeStudioState.pickingFile || activeStudioState.uploading) return;
+    renderPluginStudioSheetBody();
+  }
+
+  function ensureStudioFocusOutFlushBound() {
+    const studioSheet = documentRef?.getElementById('pluginStudioSheet');
+    if (!studioSheet || studioSheet.__paDeferredFocusBound || typeof studioSheet.addEventListener !== 'function') return;
+    studioSheet.__paDeferredFocusBound = true;
+    studioSheet.addEventListener('focusout', () => {
+      if (!deferredStudioRender) return;
+      setTimeout(flushDeferredStudioRenderIfIdle, 60);
+    });
   }
 
   function computeStudioRenderSig(ctx, st, hostOnline, telemetry) {
@@ -991,6 +1044,8 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const bodyEl = documentRef?.getElementById('pluginStudioBody');
     const titleEl = documentRef?.getElementById('pluginStudioTitle');
     if (!bodyEl || !activeStudioState) return;
+    ensureStudioFocusOutFlushBound();
+    deferredStudioRender = false;
     const ctx = getActiveStudioContext();
     if (!ctx?.plugin || !ctx.plugin.studioPanel || ctx.plugin.enabled === false) {
       bodyEl.innerHTML = `<div class="plugin-detail-card"><div class="plugin-detail-notice">插件已停用或未同步配置。</div></div>`;
@@ -1082,18 +1137,35 @@ export function createPocketAgentsPluginStudio(deps = {}) {
          </div>`
       : '';
 
-    // 4. Reference Assets (gated by supportsAssetLibrary + thumbnail preview)
+    // 4. Reference Assets (2-column visual thumbnail cards; honest metadata card when upstream omits thumbs)
     const assetsHtml = panel.supportsAssetLibrary !== false && telemetry.assets.length > 0
       ? `<div style="margin-bottom:10px;">
-           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:5px;">🖼️ 本会话已同步素材（点选附加为参考，已选 ${st.selectedAssetIds.size}）</div>
-           <div style="display:flex;flex-wrap:wrap;gap:6px;">
+           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:6px;">🖼️ 本会话已同步素材（点选附加为参考，已选 ${st.selectedAssetIds.size}）</div>
+           <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
              ${telemetry.assets.map(a => {
                const picked = st.selectedAssetIds.has(a.id);
                const safeThumb = a.thumb ? safeExternalHref(a.thumb) : '';
-               const thumbImg = safeThumb
-                 ? `<img src="${esc(safeThumb)}" alt="" loading="lazy" style="width:20px;height:20px;border-radius:4px;object-fit:cover;vertical-align:middle;margin-right:4px;" />`
-                 : (a.type === 'video' ? '🎞️ ' : '🖼️ ');
-               return `<button type="button" class="pill-action-btn ${picked ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')">${picked ? '✓ ' : ''}${thumbImg}<span>${esc(a.name)}</span></button>`;
+               const isVideoAsset = String(a.type || '').toLowerCase() === 'video' || /\.(mp4|mov|webm|m4v)$/i.test(a.name || '');
+               const typeLabel = isVideoAsset ? '视频' : String(a.type || '').toLowerCase() === 'image' ? '图片' : '素材';
+               const dimText = a.width && a.height ? `${a.width}×${a.height}` : '';
+               const subLine = [dimText, a.path ? a.path.split('/').slice(-2).join('/') : ''].filter(Boolean).join(' · ');
+               const mediaBox = safeThumb
+                 ? `<img src="${esc(safeThumb)}" alt="${esc(a.name)}" loading="lazy" style="width:100%;height:78px;object-fit:cover;display:block;background:#0f172a;" />`
+                 : `<div style="width:100%;height:78px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;background:linear-gradient(135deg,rgba(30,41,59,0.92),rgba(15,23,42,0.96));color:#cbd5e1;padding:6px;box-sizing:border-box;">
+                      <span style="font-size:22px;line-height:1;">${isVideoAsset ? '🎞️' : '🖼️'}</span>
+                      <span style="font-size:10px;opacity:0.82;">${dimText ? esc(dimText) : '云端素材（无缩略图）'}</span>
+                    </div>`;
+               return `<button type="button" data-pa-asset-card="${esc(a.id)}" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')" style="position:relative;display:flex;flex-direction:column;padding:0;overflow:hidden;border-radius:10px;border:${picked ? '2px solid var(--primary,#2563eb)' : '1px solid var(--hairline)'};background:var(--surface-2,rgba(128,128,128,0.08));text-align:left;cursor:pointer;box-shadow:${picked ? '0 0 0 2px rgba(37,99,235,0.18)' : 'none'};">
+                 <div style="position:relative;width:100%;overflow:hidden;">
+                   ${mediaBox}
+                   <span style="position:absolute;top:5px;left:5px;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:700;background:${picked ? 'var(--primary,#2563eb)' : 'rgba(15,23,42,0.68)'};color:#fff;">${picked ? '✓ 已选' : '○'}</span>
+                   <span style="position:absolute;top:5px;right:5px;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:650;background:rgba(15,23,42,0.72);color:#e2e8f0;">${typeLabel}</span>
+                 </div>
+                 <div style="padding:6px 8px;width:100%;box-sizing:border-box;">
+                   <div style="font-size:11.5px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(a.name)}</div>
+                   ${subLine ? `<div style="font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;">${esc(subLine)}</div>` : ''}
+                 </div>
+               </button>`;
              }).join('')}
            </div>
          </div>`
@@ -1125,26 +1197,37 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       </div>
     `;
 
-    // 6. Recent Generated Media Gallery (with thumbnail previews!)
+    // 6. Recent Generated Media Gallery (16:9 inline video player + full-width image previews!)
     const galleryHtml = telemetry.media.length > 0
       ? `<div style="margin-bottom:10px;">
-           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:5px;">🎬 最近生成结果 (${telemetry.media.length})</div>
-           <div style="display:flex;flex-direction:column;gap:8px;">
+           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:6px;">🎬 最近生成结果 (${telemetry.media.length})</div>
+           <div style="display:flex;flex-direction:column;gap:9px;">
              ${telemetry.media.slice(0, 4).map((m, idx) => {
                const safeUrl = safeExternalHref(m.mediaUrl);
                const safeThumb = m.thumbUrl ? safeExternalHref(m.thumbUrl) : '';
+               const isVideo = String(m.type || '').toLowerCase() === 'video' || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(m.mediaUrl || '');
+               let visualPreviewHtml = '';
+               if (isVideo && safeUrl) {
+                 visualPreviewHtml = `<video controls playsinline webkit-playsinline preload="metadata" ${safeThumb ? `poster="${esc(safeThumb)}"` : ''} src="${esc(safeUrl)}" style="width:100%;aspect-ratio:16/9;max-height:220px;border-radius:8px;background:#0f172a;object-fit:contain;display:block;margin-bottom:7px;"></video>`;
+               } else if (safeThumb || safeUrl) {
+                 const imgSrc = safeThumb || safeUrl;
+                 const imgTag = `<img src="${esc(imgSrc)}" alt="${esc(m.name)}" loading="lazy" style="width:100%;max-height:210px;border-radius:8px;object-fit:cover;display:block;background:#0f172a;margin-bottom:7px;" />`;
+                 visualPreviewHtml = safeUrl
+                   ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" style="display:block;">${imgTag}</a>`
+                   : imgTag;
+               }
                return `
-                 <div style="padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));">
+                 <div data-pa-media-card="${idx}" style="padding:9px 10px;border-radius:11px;border:1px solid var(--hairline);background:var(--surface-2,rgba(128,128,128,0.08));">
+                   ${visualPreviewHtml}
                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                     <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
-                       ${safeThumb ? `<img src="${esc(safeThumb)}" alt="" loading="lazy" style="width:40px;height:28px;border-radius:6px;object-fit:cover;flex-shrink:0;" />` : ''}
-                       <span style="font-size:12px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.type === 'video' ? '🎞️' : '🖼️'} ${esc(m.name)}</span>
+                     <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                       <span style="font-size:12px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isVideo ? '🎞️' : '🖼️'} ${esc(m.name)}</span>
                      </div>
                      ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="pill-action-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;flex-shrink:0;">查看原片 ↗</a>` : ''}
                    </div>
                    ${galleryActions.length > 0 ? `
-                     <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
-                       ${galleryActions.map((act, aIdx) => `<button type="button" data-studio-submit-btn="1" class="pill-action-btn" style="padding:3px 8px;font-size:11px;" ${st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(act.label)}</button>`).join('')}
+                     <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:7px;">
+                       ${galleryActions.map((act, aIdx) => `<button type="button" data-studio-submit-btn="1" class="pill-action-btn" style="padding:4px 9px;font-size:11px;" ${st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(act.label)}</button>`).join('')}
                      </div>
                    ` : ''}
                  </div>
@@ -1269,6 +1352,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         setTimeout(() => {
           if (activeStudioState && !activeStudioState.uploading) {
             activeStudioState.pickingFile = false;
+            flushDeferredStudioRenderIfIdle();
           }
         }, 800);
       };
@@ -1446,13 +1530,15 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       const nextSig = computeStudioRenderSig(ctx, activeStudioState, hostOnline, telemetry);
       if (nextSig === lastStudioRenderSig) return;
       if (isUserInteractingInside(bodyEl) || activeStudioState.pickingFile || activeStudioState.uploading) {
-        // Surgically patch ONLY the live balance/quote banner without disturbing typing or photo picker!
+        // Surgically patch ONLY the live balance/quote banner without disturbing typing or photo picker,
+        // and keep lastStudioRenderSig stale + set deferredStudioRender so newly arrived media/assets
+        // render immediately once focus leaves the input!
         const balMount = documentRef?.getElementById('pluginStudioBalanceMount');
         if (balMount) {
           balMount.innerHTML = renderBalanceBannerInnerHtml(telemetry, ctx.plugin.studioPanel);
           applyLangSafe(balMount, getLangPref());
-          lastStudioRenderSig = nextSig;
         }
+        deferredStudioRender = true;
         return;
       }
       renderPluginStudioSheetBody();

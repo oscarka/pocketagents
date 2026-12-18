@@ -265,14 +265,15 @@ export function sanitizePocketAgentsManifest(rawManifest, fallbackId = '') {
   }
 }
 
-export function matchesSubscribedTool(patterns = [], serverName = '', toolName = '') {
+export function matchesSubscribedTool(patterns = [], serverName = '', toolName = '', rawMcpName = '') {
   if (!Array.isArray(patterns) || patterns.length === 0) return false
   const s = String(serverName || '').trim().toLowerCase()
   const t = String(toolName || '').trim().toLowerCase()
+  const raw = String(rawMcpName || '').trim().toLowerCase()
   const colon = s && t ? `${s}:${t}` : (t || s)
   const slash = s && t ? `${s}/${t}` : colon
   const underscored = s && t ? `${s}_${t}` : colon
-  const candidates = [s, t, colon, slash, underscored].filter(Boolean)
+  const candidates = [s, t, colon, slash, underscored, raw].filter(Boolean)
   for (const rawPat of patterns) {
     const pat = String(rawPat || '').trim().toLowerCase()
     if (!pat) continue
@@ -280,7 +281,11 @@ export function matchesSubscribedTool(patterns = [], serverName = '', toolName =
     if (pat.endsWith('*')) {
       const prefix = pat.slice(0, -1)
       if (prefix && candidates.some(c => c.startsWith(prefix))) return true
-    } else if (candidates.includes(pat)) {
+    } else if (
+      candidates.includes(pat)
+      || (raw && raw.startsWith(`${pat}_`))
+      || (underscored && underscored.startsWith(`${pat}_`))
+    ) {
       return true
     }
   }
@@ -494,12 +499,23 @@ export async function inspectPocketAgentsPluginDirectory(
     }
   }
 
-  // Check if already installed in PocketAgents registry
+  // Check if already installed in PocketAgents registry (and whether a DIFFERENT GitHub repo is trying to claim this plugin ID!)
   const existingList = await listInstalledPocketAgentsPlugins({ pluginsRoot, forceRefresh: true })
   const existingEntry = existingList.find(p => p.id === manifest.id) || null
   const alreadyInstalled = Boolean(existingEntry)
+  const existingRepoSlug = String(existingEntry?.repoSlug || '').trim()
+  const incomingRepoSlug = String(repoMeta?.slug || '').trim()
+  const repoSlugChanged = Boolean(
+    alreadyInstalled
+    && existingRepoSlug
+    && incomingRepoSlug
+    && existingRepoSlug.toLowerCase() !== incomingRepoSlug.toLowerCase(),
+  )
 
   const riskReasons = []
+  if (repoSlugChanged) {
+    riskReasons.push(`来源仓库已变更：已安装插件「${manifest.id}」原属 ${existingRepoSlug}，当前将由不同仓库 ${incomingRepoSlug} 覆盖，请确认来源可信`)
+  }
   if (manifest.hostComponents.length > 0) {
     riskReasons.push(`包含 ${manifest.hostComponents.length} 个电脑端辅助小组件（会在电脑端协同执行本机能力）`)
   }
@@ -515,6 +531,8 @@ export async function inspectPocketAgentsPluginDirectory(
     pluginId: manifest.id,
     alreadyInstalled,
     existingInstalledSha: existingEntry?.installedSha || '',
+    existingRepoSlug,
+    repoSlugChanged,
     riskLevel,
     riskReasons,
     treeStats: {
@@ -642,6 +660,8 @@ export async function previewPocketAgentsGitHubPlugin(
       installDir: inspection.pluginId,
       alreadyInstalled: inspection.alreadyInstalled,
       existingInstalledSha: inspection.existingInstalledSha,
+      existingRepoSlug: inspection.existingRepoSlug || '',
+      repoSlugChanged: Boolean(inspection.repoSlugChanged),
       riskLevel: inspection.riskLevel,
       riskReasons: inspection.riskReasons,
       treeStats: inspection.treeStats,
@@ -1054,13 +1074,16 @@ export async function togglePocketAgentsPlugin(
     const ownership = await inspectCompanionDirOwnership(agyPluginsRoot, compDir, cleanId)
     if (ownership.ownedBySelf) {
       let cliOk = false
+      let cliErr = ''
       try {
         const cliRes = await toggleAntigravityPlugin(compDir, Boolean(enabled), { execImpl, agyBin })
         cliOk = Boolean(cliRes?.ok)
+        if (!cliOk) cliErr = redactText(String(cliRes?.error || '伴生组件 CLI 切换失败'))
       } catch (err) {
-        companionSyncWarning = redactText(String(err?.message || ''))
+        cliErr = redactText(String(err?.message || '伴生组件 CLI 切换失败'))
       }
-      // Fallback/mirror disabled flag directly in companion plugin.json when CLI unavailable or using custom agyPluginsRoot
+      // Mirror disabled flag in companion plugin.json as a secondary marker (does NOT silence CLI sync failure)
+      let manifestErr = ''
       try {
         const compManifestPath = join(agyPluginsRoot, compDir, 'plugin.json')
         const compManifest = await readBoundedJson(compManifestPath)
@@ -1068,12 +1091,18 @@ export async function togglePocketAgentsPlugin(
           if (enabled) delete compManifest.disabled
           else compManifest.disabled = true
           await writeFile(compManifestPath, `${JSON.stringify(compManifest, null, 2)}\n`, 'utf8')
-          if (!cliOk) companionSyncWarning = ''
         }
       } catch (err) {
-        if (!cliOk) companionSyncWarning = companionSyncWarning || redactText(String(err?.message || '伴生组件状态同步失败'))
+        manifestErr = redactText(String(err?.message || '伴生组件清单写入失败'))
+      }
+      if (!cliOk) {
+        companionSyncWarning = cliErr || manifestErr || '伴生组件状态同步失败'
+      } else if (manifestErr) {
+        companionSyncWarning = manifestErr
       }
       invalidateAntigravityPluginsCache()
+    } else if (ownership.exists) {
+      companionSyncWarning = ownership.reason || '伴生目录非本插件创建，未能同步切换状态'
     }
   }
 
@@ -1082,14 +1111,19 @@ export async function togglePocketAgentsPlugin(
   await writeRegistryFile(resolvedPaRoot, reg)
   invalidatePocketAgentsPluginsCache()
 
+  const baseMsg = enabled
+    ? `✅ 已启用 PocketAgents 插件「${entry.manifest?.name || cleanId}」`
+    : `⏸ 已停用 PocketAgents 插件「${entry.manifest?.name || cleanId}」`
+  const message = companionSyncWarning
+    ? `${baseMsg}（⚠️ 伴生组件同步异常：${companionSyncWarning.slice(0, 80)}）`
+    : baseMsg
+
   return {
     ok: true,
     pluginId: cleanId,
     enabled: Boolean(enabled),
     ...(companionSyncWarning ? { companionSyncWarning } : {}),
-    message: enabled
-      ? `✅ 已启用 PocketAgents 插件「${entry.manifest?.name || cleanId}」`
-      : `⏸ 已停用 PocketAgents 插件「${entry.manifest?.name || cleanId}」`,
+    message,
   }
 }
 

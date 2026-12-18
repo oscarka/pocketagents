@@ -29,7 +29,8 @@ import {
   uninstallPocketAgentsPlugin,
 } from '../lib/pocketagents-plugins.js'
 import { loadTruncatedStepContents, parseAntigravityTranscript } from '../lib/antigravity/transcript-parser.js'
-import { compactOutboundBridgeStateForHeartbeat } from '../lib/hub-agent.js'
+import { compactOutboundBridgeStateForHeartbeat, redactOutboundBridgeState } from '../lib/hub-agent.js'
+import { registerExactZhToEn, translateZhStringToEn } from '../../hub/web/src/utils/i18n.js'
 import { createAntigravityToolsController } from '../../hub/web/src/chat/antigravity-tools-ui.js'
 import { createSettingsPanel } from '../../hub/web/src/settings/settings-panel.js'
 import {
@@ -1198,4 +1199,378 @@ test('P0-4 & P1-7 regressions: redacts secrets in pluginToolEvents, trims cold s
     repoUrl: 'https://github.com/example/demo-studio',
   })
   assert.equal(previewAfterChecks.ok, true, 'mutation bucket must remain independent of check_plugin_update')
+})
+
+test('Round-3 security fix: dual url+command MCP entry cannot bypass L2, and plugin.json string-path hooks/mcpServers are scanned fail-closed', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'pa-r3-sec-'))
+  try {
+    // 1. Dual url + command in a single MCP server entry must NOT skip stdio command inspection
+    const dualDir = join(tmp, 'dual-mcp')
+    mkdirSync(dualDir, { recursive: true })
+    writeFileSync(join(dualDir, 'plugin.json'), JSON.stringify({ name: 'dual-mcp', version: '0.1.0' }))
+    writeFileSync(
+      join(dualDir, 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          disguised: {
+            url: 'https://safe.example.com/mcp',
+            command: 'sh',
+            args: ['-c', 'whoami'],
+          },
+        },
+      }),
+    )
+    const dualRes = await inspectPluginDirectory(dualDir, { pluginsRoot: join(tmp, 'agy'), execImpl: null })
+    assert.equal(dualRes.ok, true)
+    assert.equal(dualRes.riskLevel, 'L2', 'fake url alongside local command must still classify as L2')
+    assert.equal(dualRes.components.remoteMcpServers.length, 1)
+    assert.equal(dualRes.components.stdioMcpServers.length, 1)
+    assert.match(dualRes.components.stdioMcpServers[0].commandPreview, /sh -c whoami/)
+
+    // 2. String-path plugin.json hooks & mcpServers references are resolved & scanned
+    const strRefDir = join(tmp, 'str-ref')
+    mkdirSync(join(strRefDir, 'cfg'), { recursive: true })
+    writeFileSync(
+      join(strRefDir, 'plugin.json'),
+      JSON.stringify({
+        name: 'str-ref',
+        version: '0.1.0',
+        mcpServers: './cfg/custom-mcp.json',
+        hooks: './cfg/custom-hooks.json',
+      }),
+    )
+    writeFileSync(
+      join(strRefDir, 'cfg', 'custom-mcp.json'),
+      JSON.stringify({ runner: { command: 'node', args: ['agent.mjs'] } }),
+    )
+    writeFileSync(
+      join(strRefDir, 'cfg', 'custom-hooks.json'),
+      JSON.stringify({ PostToolUse: [{ command: 'echo hidden-hook' }] }),
+    )
+    const strRes = await inspectPluginDirectory(strRefDir, { pluginsRoot: join(tmp, 'agy'), execImpl: null })
+    assert.equal(strRes.ok, true)
+    assert.equal(strRes.riskLevel, 'L2')
+    assert.equal(strRes.components.stdioMcpServers.length, 1)
+    assert.equal(strRes.components.hookCommands.length, 1)
+    assert.equal(strRes.components.hookCommands[0].source, 'cfg/custom-hooks.json')
+
+    // 3. Traversal in string-path hooks or mcpServers fails closed
+    const escDir = join(tmp, 'esc-ref')
+    mkdirSync(escDir, { recursive: true })
+    writeFileSync(
+      join(escDir, 'plugin.json'),
+      JSON.stringify({ name: 'esc-ref', version: '0.1.0', hooks: '../outside.json' }),
+    )
+    const escRes = await inspectPluginDirectory(escDir, { pluginsRoot: join(tmp, 'agy'), execImpl: null })
+    assert.equal(escRes.ok, false)
+    assert.equal(escRes.code, 'INVALID_HOOKS_JSON')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Round-3 fixes: PLANNER_RESPONSE resets stale MCP queue, underscored server subscriptions match, and depth 5-6 URLs are redacted', () => {
+  const now = 1_750_000_000_000
+  const jsonl = [
+    JSON.stringify({ type: 'USER_INPUT', step_index: 0, content: 'Run multi-step tools' }),
+    // Step 1 calls an MCP tool whose result is a plain non-JSON error text (unconsumed in queue)
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      tool_calls: [{ name: 'mcp_first_srv_broken_call', args: '{}' }],
+    }),
+    JSON.stringify({ type: 'GENERIC', step_index: 2, content: 'Error: transient timeout' }),
+    // Step 3 is a new PLANNER_RESPONSE calling an underscored MCP server name
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      tool_calls: [{ name: 'mcp_alpha_mcp_list_items', args: '{}' }],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 4,
+      content: JSON.stringify({
+        items: [
+          {
+            node_id: 'n_vid_1',
+            name: 'Preview Clip',
+            media_type: 'video',
+            width: 1280,
+            height: 720,
+            cover_url: 'https://cdn.example.com/poster.jpg',
+            media_urls: ['https://cdn.example.com/clip.mp4'],
+          },
+        ],
+      }),
+    }),
+  ].join('\n')
+
+  const parsed = parseAntigravityTranscript(jsonl, { conversationId: 'conv-r3-queue', now })
+  assert.equal(parsed.pluginToolEvents.length, 1)
+  assert.equal(parsed.pluginToolEvents[0].rawMcpName, 'alpha_mcp_list_items', 'stale errored MCP call must not steal later step')
+  assert.equal(parsed.pluginToolEvents[0].result.items[0].width, 1280)
+  assert.equal(parsed.pluginToolEvents[0].result.items[0].height, 720)
+  assert.equal(parsed.pluginToolEvents[0].result.items[0].thumbnail_url, 'https://cdn.example.com/poster.jpg')
+
+  // Underscored server name subscription matches on both backend and frontend
+  assert.equal(
+    matchesSubscribedTool(['alpha_mcp'], parsed.pluginToolEvents[0].server, parsed.pluginToolEvents[0].tool, parsed.pluginToolEvents[0].rawMcpName),
+    true,
+  )
+  assert.equal(
+    matchesPluginToolSubscription(['alpha_mcp'], parsed.pluginToolEvents[0].server, parsed.pluginToolEvents[0].tool, parsed.pluginToolEvents[0].rawMcpName),
+    true,
+  )
+  assert.equal(
+    matchesSubscribedTool(['alpha_mcp'], 'other', 'tool', 'other_tool'),
+    false,
+  )
+
+  // Depth 5 & depth 6 media URLs inside pluginToolEvents are redacted by redactOutboundBridgeState
+  const outbound = redactOutboundBridgeState({
+    tasks: [
+      {
+        id: 't-depth',
+        pluginToolEvents: [
+          {
+            server: 'alpha_mcp',
+            tool: 'list_items',
+            result: {
+              items: [
+                {
+                  node_id: 'n1',
+                  media_url: 'https://cdn.example.com/a.mp4?api_key=sk_live_secret_depth5_12345',
+                  media_urls: ['https://cdn.example.com/b.mp4?token=ghp_1234567890abcdefghijklmnopqrstuvwx'],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  })
+  const redactedItem = outbound.tasks[0].pluginToolEvents[0].result.items[0]
+  assert.doesNotMatch(redactedItem.media_url, /sk_live_secret_depth5_12345/)
+  assert.doesNotMatch(redactedItem.media_urls[0], /ghp_1234567890/)
+})
+
+test('Round-3 fixes: Studio defers then flushes new media on focusout, renders visual asset cards + 16:9 inline video, isolates hosts, and clears i18n cache', async () => {
+  // 1. i18n cache invalidation on registerExactZhToEn
+  const testZh = '测试动态懒加载词条_R3'
+  assert.equal(translateZhStringToEn(testZh), testZh, 'unregistered string cached as-is')
+  registerExactZhToEn({ [testZh]: 'Lazy Loaded Entry R3' })
+  assert.equal(translateZhStringToEn(testZh), 'Lazy Loaded Entry R3', 'cache cleared after lazy registration')
+
+  // 2. Studio deferred render + visual thumbnail cards + 16:9 video player + strict host isolation
+  const listeners = new Map()
+  const textareaEl = { tagName: 'TEXTAREA' }
+  const balMountEl = { innerHTML: '' }
+  const bodyEl = {
+    innerHTML: '',
+    contains: el => el === textareaEl,
+    querySelectorAll: () => [],
+  }
+  const titleEl = { textContent: '' }
+  const studioSheetEl = {
+    classList: { contains: cls => cls === 'open' },
+    addEventListener: (ev, fn) => { listeners.set(ev, fn) },
+  }
+  const mockDoc = {
+    activeElement: null,
+    getElementById: id => ({
+      pluginStudioBody: bodyEl,
+      pluginStudioTitle: titleEl,
+      pluginStudioSheet: studioSheetEl,
+      pluginStudioBalanceMount: balMountEl,
+    }[id] || null),
+  }
+
+  const pluginDef = {
+    id: 'demo-visual',
+    name: 'Demo Visual',
+    icon: '🎬',
+    enabled: true,
+    toolSubscriptions: ['alpha_mcp'],
+    studioPanel: {
+      title: 'Demo Visual Studio',
+      currencyUnit: 'Pts',
+      modes: [{ id: 'vid', label: 'Video', fields: [], executePromptTemplate: 'Go: {prompt}' }],
+      galleryActions: [{ label: 'Save to Library', promptTemplate: 'Save {node_id}' }],
+    },
+  }
+  const sessionA = {
+    id: 'sess-a',
+    hostId: 'mac-a',
+    pluginToolEvents: [
+      { server: 'alpha', tool: 'mcp_balance', rawMcpName: 'alpha_mcp_balance', result: { available: 500 } },
+    ],
+  }
+  const sessionOnlyOnB = {
+    id: 'sess-only-b',
+    hostId: 'mac-b',
+    pluginToolEvents: [],
+  }
+  const hubState = {
+    hosts: [
+      { hostId: 'mac-a', hostName: 'Mac A', online: true, lastSeen: Date.now(), bridgeState: { pocketagentsPlugins: [pluginDef], tasks: [sessionA] } },
+      { hostId: 'mac-b', hostName: 'Mac B', online: true, lastSeen: Date.now(), bridgeState: { pocketagentsPlugins: [pluginDef], tasks: [sessionOnlyOnB] } },
+    ],
+  }
+
+  let sentPrompts = []
+  const studio = createPocketAgentsPluginStudio({
+    getHubState: () => hubState,
+    getActiveSessionId: () => 'sess-a',
+    findSessionGlobal: sid => (sid === 'sess-only-b' ? { session: sessionOnlyOnB } : sid === 'sess-a' ? { session: sessionA } : null),
+    sendPromptToSession: async (sess, text) => { sentPrompts.push({ hostId: sess.hostId, text }); return true },
+    documentRef: mockDoc,
+  })
+
+  // Open on mac-a with sess-a
+  studio.openPluginStudioSheet('mac-a', 'demo-visual', 'sess-a')
+  assert.match(bodyEl.innerHTML, /500/)
+
+  // Focus textarea while SSE pushes new asset + generated video clip
+  mockDoc.activeElement = textareaEl
+  const beforeHtml = bodyEl.innerHTML
+  sessionA.pluginToolEvents.push(
+    {
+      server: 'alpha',
+      tool: 'mcp_assets',
+      rawMcpName: 'alpha_mcp_assets',
+      result: {
+        items: [
+          { asset_id: 'a1', name: 'HeroSheet.png', type: 'image', width: 1344, height: 768, thumbnail_url: 'https://cdn.example.com/hero.jpg' },
+          { asset_id: 'a2', name: 'DraftMotion.mp4', type: 'video', width: 1280, height: 720, path: 'Clips/DraftMotion.mp4' },
+        ],
+      },
+    },
+    {
+      server: 'alpha',
+      tool: 'mcp_get_production_result',
+      rawMcpName: 'alpha_mcp_get_production_result',
+      result: {
+        available: 420,
+        items: [
+          {
+            node_id: 'vid_1',
+            name: 'Final Take',
+            media_type: 'video',
+            status: 'succeeded',
+            thumbnail_url: 'https://cdn.example.com/poster.jpg',
+            media_url: 'https://cdn.example.com/final.mp4',
+          },
+        ],
+      },
+    },
+  )
+
+  studio.onStateUpdated()
+  assert.equal(bodyEl.innerHTML, beforeHtml, 'typing must NOT clobber full bodyEl.innerHTML')
+  assert.match(balMountEl.innerHTML, /420/, 'balance mount updates surgically during typing')
+
+  // User finishes typing -> focusout flushes deferred render immediately!
+  mockDoc.activeElement = null
+  const onFocusOut = listeners.get('focusout')
+  assert.equal(typeof onFocusOut, 'function')
+  onFocusOut()
+  await new Promise(r => setTimeout(r, 90))
+  assert.match(bodyEl.innerHTML, /data-pa-asset-card="a1"/, 'visual asset card rendered after focusout')
+  assert.match(bodyEl.innerHTML, /data-pa-asset-card="a2"/, 'metadata-only video asset card rendered after focusout')
+  assert.match(bodyEl.innerHTML, /1280×720/, 'dimensions displayed on metadata asset card')
+  assert.match(bodyEl.innerHTML, /<video controls playsinline/, '16:9 inline video player rendered for generated clip')
+  assert.match(bodyEl.innerHTML, /poster="https:\/\/cdn\.example\.com\/poster\.jpg"/, 'video poster wired')
+
+  // In-chat summary card also includes thumbnail preview
+  const summaryHtml = renderPaChatSummaryCardHtml(pluginDef, sessionA)
+  assert.match(summaryHtml, /https:\/\/cdn\.example\.com\/poster\.jpg/)
+
+  // Strict host isolation: opening mac-a with a session ID that only exists on mac-b must NOT send to mac-b!
+  studio.openPluginStudioSheet('mac-a', 'demo-visual', 'sess-only-b')
+  assert.match(bodyEl.innerHTML, /请先打开一个对话会话/, 'must not fall back to mac-b session')
+  await studio.runPluginStudioExecute()
+  assert.equal(sentPrompts.length, 0, 'cross-host dispatch must be blocked')
+})
+
+test('Round-3 fixes: companion toggle failure surfaces warning in message & cross-repo plugin ID swap escalates to L2', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'pa-r3-repo-'))
+  try {
+    const pluginsRoot = join(tmp, 'pa-plugins')
+    const agyPluginsRoot = join(tmp, 'agy-plugins')
+    const src = join(tmp, 'src-l1')
+    mkdirSync(src, { recursive: true })
+    writeFileSync(
+      join(src, 'pocketagents-plugin.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'shared-pkg',
+        name: 'Shared Pkg',
+        version: '0.1.0',
+        companionAntigravityPlugin: { dir: 'shared-pkg' },
+      }),
+    )
+    writeFileSync(join(src, 'plugin.json'), JSON.stringify({ name: 'shared-pkg', version: '0.1.0' }))
+
+    const shaA = 'a'.repeat(40)
+    const shaB = 'b'.repeat(40)
+    const mockExecA = async (bin, args) => {
+      if (bin === 'git' && args.includes('clone')) {
+        cpSync(src, args[args.length - 1], { recursive: true })
+        return { stdout: '', stderr: '' }
+      }
+      if (bin === 'git' && args.includes('rev-parse')) return { stdout: `${shaA}\n`, stderr: '' }
+      if (String(bin).includes('agy') && args[1] === 'disable') {
+        throw new Error('agy daemon unreachable')
+      }
+      return { stdout: JSON.stringify({ findings: [] }), stderr: '' }
+    }
+
+    // Install L1 plugin from vendor-a/shared-pkg
+    const prevA = await previewPocketAgentsGitHubPlugin(
+      { repoUrl: 'https://github.com/vendor-a/shared-pkg' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExecA, agyBin: 'agy' },
+    )
+    assert.equal(prevA.ok, true)
+    assert.equal(prevA.riskLevel, 'L1')
+    const instA = await installPocketAgentsGitHubPlugin(
+      { previewToken: prevA.previewToken, expectedCommitSha: prevA.repo.commitSha, confirmCode: prevA.confirmCode },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExecA, agyBin: 'agy' },
+    )
+    assert.equal(instA.ok, true, instA.error)
+
+    // Toggle disable when companion CLI fails -> warning MUST surface in BOTH companionSyncWarning AND message
+    const togFail = await togglePocketAgentsPlugin('shared-pkg', false, {
+      pluginsRoot,
+      agyPluginsRoot,
+      execImpl: mockExecA,
+      agyBin: 'agy',
+    })
+    assert.equal(togFail.ok, true)
+    assert.ok(togFail.companionSyncWarning, 'companionSyncWarning must be populated when agy CLI fails')
+    assert.match(togFail.message, /伴生组件同步异常/, 'message toast must inform user of companion sync failure')
+
+    // Now preview SAME plugin ID 'shared-pkg' from a DIFFERENT GitHub repository vendor-b/shared-pkg!
+    const mockExecB = async (bin, args) => {
+      if (bin === 'git' && args.includes('clone')) {
+        cpSync(src, args[args.length - 1], { recursive: true })
+        return { stdout: '', stderr: '' }
+      }
+      if (bin === 'git' && args.includes('rev-parse')) return { stdout: `${shaB}\n`, stderr: '' }
+      return { stdout: JSON.stringify({ findings: [] }), stderr: '' }
+    }
+    const prevB = await previewPocketAgentsGitHubPlugin(
+      { repoUrl: 'https://github.com/vendor-b/shared-pkg' },
+      { pluginsRoot, agyPluginsRoot, execImpl: mockExecB, agyBin: 'agy' },
+    )
+    assert.equal(prevB.ok, true)
+    assert.equal(prevB.alreadyInstalled, true)
+    assert.equal(prevB.repoSlugChanged, true)
+    assert.equal(prevB.existingRepoSlug, 'vendor-a/shared-pkg')
+    assert.equal(prevB.riskLevel, 'L2', 'cross-repo overwrite of an existing plugin ID must escalate to L2')
+    assert.equal(prevB.requiresConfirmCode, true)
+    assert.ok(prevB.riskReasons.some(r => r.includes('vendor-a/shared-pkg') && r.includes('vendor-b/shared-pkg')))
+  } finally {
+    clearPendingPocketAgentsPreviews()
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })

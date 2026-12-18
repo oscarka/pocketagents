@@ -153,6 +153,8 @@ function compactMcpResultPayload(rawText) {
           ? it.media_urls.map(u => redactSafeUrl(u)).filter(Boolean).slice(0, 6)
           : []
         const singleMediaUrl = it.media_url ? redactSafeUrl(it.media_url) : (pluralUrls[0] || '')
+        const rawThumb = it.thumbnail_url || it.thumb_url || it.cover_url || it.poster_url || it.preview_url || it.first_frame_url || ''
+        const safeThumbUrl = rawThumb ? redactSafeUrl(rawThumb) : ''
         return {
           ...(it.node_id ? { node_id: redactText(String(it.node_id)).slice(0, 80) } : {}),
           ...(it.asset_id ? { asset_id: redactText(String(it.asset_id)).slice(0, 80) } : {}),
@@ -163,10 +165,12 @@ function compactMcpResultPayload(rawText) {
           ...(it.media_type ? { media_type: String(it.media_type).slice(0, 32) } : {}),
           ...(it.status ? { status: String(it.status).slice(0, 32) } : {}),
           ...(it.path ? { path: redactText(String(it.path)).slice(0, 140) } : {}),
+          ...(typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0 ? { width: Math.round(it.width) } : {}),
+          ...(typeof it.height === 'number' && Number.isFinite(it.height) && it.height > 0 ? { height: Math.round(it.height) } : {}),
           ...(singleMediaUrl ? { media_url: singleMediaUrl } : {}),
           ...(pluralUrls.length > 0 ? { media_urls: pluralUrls } : {}),
           ...(it.image_url ? { image_url: redactSafeUrl(it.image_url) } : {}),
-          ...(it.thumbnail_url ? { thumbnail_url: redactSafeUrl(it.thumbnail_url) } : {}),
+          ...(safeThumbUrl ? { thumbnail_url: safeThumbUrl } : {}),
         }
       })
   }
@@ -652,6 +656,9 @@ export function parseAntigravityTranscript(jsonlText, {
       const rawContent = fullStepContent.trim()
       const rawThinking = String(step.thinking ?? '').trim()
       const { tools, inferredWs, approvalRequest, fileChanges, artifacts } = parseAntigravityToolCalls(fullStepToolCalls)
+      // Reset any unconsumed MCP calls from an earlier planner step (e.g. errored or non-JSON tool result)
+      // so they can never shift or misattribute tool results in this new planner step.
+      pendingMcpCalls.length = 0
       if (Array.isArray(fullStepToolCalls)) {
         for (const tc of fullStepToolCalls) {
           const mcpCall = extractPendingMcpCall(tc)
