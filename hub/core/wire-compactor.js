@@ -492,8 +492,30 @@ export const wireCompactorMethods = {
         ...t,
         pluginToolEvents: t.pluginToolEvents.slice(-2).map(ev => {
           if (!ev?.result || typeof ev.result !== 'object') return ev
-          const { items: _i, folders: _f, ...lightRes } = ev.result
-          return { ...ev, result: lightRes }
+          const {
+            items: _i,
+            folders: _f,
+            summary: _s,
+            notice: _n,
+            message: _m,
+            error: _e,
+            video: _v,
+            topic: rawTopic,
+            ...lightRes
+          } = ev.result
+          const compactTopic = rawTopic && typeof rawTopic === 'object'
+            ? {
+                ...(rawTopic.id ? { id: String(rawTopic.id).slice(0, 48) } : {}),
+                ...(rawTopic.status ? { status: String(rawTopic.status).slice(0, 32) } : {}),
+              }
+            : undefined
+          return {
+            ...ev,
+            result: {
+              ...lightRes,
+              ...(compactTopic && Object.keys(compactTopic).length > 0 ? { topic: compactTopic } : {}),
+            },
+          }
         }),
       }
     })

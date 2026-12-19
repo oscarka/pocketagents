@@ -129,22 +129,63 @@ function compactMcpResultPayload(rawText) {
   const obj = unwrapMcpJsonPayload(rawText)
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
   const out = {}
-  for (const k of ['status', 'tool', 'unit', 'project_id', 'project_url', 'image_id', 'top_up_url', 'task_id', 'next_action']) {
+  for (const k of [
+    'status', 'tool', 'unit', 'project_id', 'project_url', 'image_id', 'top_up_url', 'task_id', 'next_action',
+    'topic_id', 'title', 'summary', 'notice', 'message', 'verdict', 'error', 'next_turn_role', 'git_branch',
+  ]) {
     if (typeof obj[k] === 'string' && obj[k].trim()) {
       out[k] = k.endsWith('_url') ? redactSafeUrl(obj[k]) : redactText(obj[k].trim()).slice(0, 260)
     }
   }
   let numCount = 0
   for (const [k, v] of Object.entries(obj)) {
-    if (numCount >= 8) break
+    if (numCount >= 10) break
     if (typeof v !== 'number' || !Number.isFinite(v)) continue
-    if (/^(?:estimated_[a-z0-9_]+|spendable_[a-z0-9_]+|cost|available|balance|credits|points|tokens)$/i.test(k)) {
+    if (/^(?:estimated_[a-z0-9_]+|spendable_[a-z0-9_]+|cost|available|balance|credits|points|tokens|round|current_round|max_rounds|stepCount|message_id|count|total)$/i.test(k)) {
       out[k] = v
       numCount += 1
     }
   }
-  for (const k of ['balance_covers', 'would_submit', 'has_more']) {
+  for (const k of ['balance_covers', 'would_submit', 'has_more', 'ok', 'auto_relay']) {
     if (typeof obj[k] === 'boolean') out[k] = obj[k]
+  }
+  if (obj.topic && typeof obj.topic === 'object' && !Array.isArray(obj.topic)) {
+    const tp = {}
+    for (const tk of ['id', 'title', 'status', 'next_turn_role', 'git_branch']) {
+      if (typeof obj.topic[tk] === 'string' && obj.topic[tk].trim()) {
+        tp[tk] = redactText(obj.topic[tk].trim()).slice(0, 120)
+      }
+    }
+    for (const nk of ['current_round', 'max_rounds']) {
+      if (typeof obj.topic[nk] === 'number' && Number.isFinite(obj.topic[nk])) {
+        tp[nk] = Math.round(obj.topic[nk])
+      }
+    }
+    if (Object.keys(tp).length > 0) out.topic = tp
+  }
+  if (Array.isArray(obj.topics)) {
+    out.topic_count = obj.topics.length
+    const head = obj.topics[0]
+    if (head && typeof head === 'object' && !Array.isArray(head) && !out.topic) {
+      const tp = {
+        ...(typeof head.id === 'string' && head.id.trim() ? { id: redactText(head.id.trim()).slice(0, 80) } : {}),
+        ...(typeof head.title === 'string' && head.title.trim() ? { title: redactText(head.title.trim()).slice(0, 120) } : {}),
+        ...(typeof head.status === 'string' && head.status.trim() ? { status: redactText(head.status.trim()).slice(0, 40) } : {}),
+        ...(typeof head.current_round === 'number' && Number.isFinite(head.current_round) ? { current_round: Math.round(head.current_round) } : {}),
+        ...(typeof head.max_rounds === 'number' && Number.isFinite(head.max_rounds) ? { max_rounds: Math.round(head.max_rounds) } : {}),
+      }
+      if (Object.keys(tp).length > 0) out.topic = tp
+    }
+  }
+  if (obj.video && typeof obj.video === 'object' && !Array.isArray(obj.video)) {
+    const vOut = {}
+    if (typeof obj.video.ok === 'boolean') vOut.ok = obj.video.ok
+    if (typeof obj.video.frameCount === 'number' && Number.isFinite(obj.video.frameCount)) vOut.frameCount = Math.round(obj.video.frameCount)
+    if (typeof obj.video.bytes === 'number' && Number.isFinite(obj.video.bytes)) vOut.bytes = Math.round(obj.video.bytes)
+    if (Object.keys(vOut).length > 0) out.video = vOut
+  }
+  if (Array.isArray(obj.screenshots) && obj.screenshots.length > 0) {
+    out.screenshot_count = obj.screenshots.length
   }
   if (obj.wallet && typeof obj.wallet === 'object') {
     out.wallet = {

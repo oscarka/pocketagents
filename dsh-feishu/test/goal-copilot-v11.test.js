@@ -690,4 +690,290 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       globalThis.window = origWin
     }
   })
+
+  await t.test('Bridge passes full >600-char assistant reply (head+tail up to 6000), enforces fail-closed workspace scope, and UI deduplicates Toolbox trigger while keeping dual-card tabs distinct', async () => {
+    // 1. Bridge _findTaskContext prefers full transcript assistant reply over 600-char task.lastOutput
+    const longBody = `${'A'.repeat(1800)}\n<<<AGENT_BOARD_HANDOFF\n{"summary":"done","commit_sha":"abc123"}\n>>>`
+    const megaBody = `${'HEAD_MARKER_'.repeat(300)}${'M'.repeat(4000)}\n<<<AGENT_BOARD_HANDOFF\n{"verdict":"approve","commit_sha":"tail999"}\n>>>`
+    const mockHub = {
+      hosts: new Map([
+        [
+          'mac-1',
+          {
+            hostId: 'mac-1',
+            hostName: 'Mac 1',
+            bridgeState: {
+              tasks: [
+                {
+                  id: 'agy-ide:long-reply',
+                  title: 'Long Reply Task',
+                  project: 'workspace-alpha',
+                  lastOutput: longBody.slice(0, 600),
+                  transcript: [
+                    { role: 'user', text: 'Fix bug' },
+                    { role: 'assistant', text: longBody },
+                  ],
+                },
+                {
+                  id: 'agy-ide:mega-reply',
+                  title: 'Mega Reply Task',
+                  project: 'workspace-alpha',
+                  lastOutput: megaBody.slice(0, 600),
+                  transcript: [
+                    { role: 'user', text: 'Verify release' },
+                    { role: 'assistant', text: megaBody },
+                  ],
+                },
+              ],
+              approvals: [],
+            },
+          },
+        ],
+      ]),
+    }
+    const bridge = new GoalCopilotBridge({ hub: mockHub, configFile: '' })
+    const ctx = bridge._findTaskContext('mac-1', 'agy-ide:long-reply')
+    assert.ok(ctx.lastOutput.length > 1800, `Expected full reply >1800 chars, got ${ctx.lastOutput.length}`)
+    assert.match(ctx.lastOutput, /<<<AGENT_BOARD_HANDOFF/)
+    assert.match(ctx.lastOutput, /"commit_sha":"abc123"/)
+
+    // Replies > 6000 chars MUST keep both head and tail (so trailing structured markers are never clipped)
+    const megaCtx = bridge._findTaskContext('mac-1', 'agy-ide:mega-reply')
+    assert.ok(megaCtx.lastOutput.length <= 6000)
+    assert.match(megaCtx.lastOutput, /^HEAD_MARKER_/)
+    assert.match(megaCtx.lastOutput, /"commit_sha":"tail999"/)
+
+    // P1-3: Short latest turn ("已完成") MUST NOT bleed an older longer previous-turn assistant reply!
+    mockHub.hosts.get('mac-1').bridgeState.tasks.push({
+      id: 'agy-ide:short-new-turn',
+      title: 'Short New Turn',
+      project: 'workspace-alpha',
+      lastOutput: '已完成',
+      transcript: [
+        { role: 'assistant', text: `PREVIOUS_TURN_OLD_REPLY_${'Z'.repeat(1500)}` },
+        { role: 'user', text: 'Next quick task' },
+        { role: 'assistant', text: '已完成' },
+      ],
+    })
+    const shortCtx = bridge._findTaskContext('mac-1', 'agy-ide:short-new-turn')
+    assert.equal(shortCtx.lastOutput, '已完成')
+
+    // P0-2: runAction enforces allowedWorkspaces for both current session AND payload.resolvedSessions!
+    bridge.plugins = [
+      {
+        id: 'scoped-bot',
+        enabled: true,
+        pluginUrl: 'http://127.0.0.1:8789',
+        scope: { allowedWorkspaces: ['workspace-alpha'], allowReverseDispatch: true },
+      },
+    ]
+    mockHub.hosts.get('mac-1').bridgeState.tasks.push({
+      id: 'agy-ide:secret-beta',
+      title: 'Secret Beta',
+      project: 'workspace-beta',
+      cwd: '/Users/dev/workspace-beta',
+      lastOutput: 'TOP_SECRET_CONTEXT',
+    })
+    const blockedCurrent = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:secret-beta',
+      actionId: 'studio_launch',
+      inputText: 'run',
+    })
+    assert.equal(blockedCurrent.ok, false)
+    assert.equal(blockedCurrent.code, 'WORKSPACE_FORBIDDEN')
+
+    const blockedTarget = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:long-reply',
+      actionId: 'studio_launch',
+      payload: {
+        resolvedSessions: {
+          verifier: { hostId: 'mac-1', agentId: 'agy-ide:secret-beta', project: 'workspace-beta' },
+        },
+      },
+      inputText: 'run',
+    })
+    assert.equal(blockedTarget.ok, false)
+    assert.equal(blockedTarget.code, 'WORKSPACE_FORBIDDEN')
+
+    // P0-2 (4 bypass regressions):
+    // (a) streamPanel ("Recall Control Panel") MUST enforce allowedWorkspaces (403)!
+    const blockedStream = await bridge.streamPanel({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:secret-beta',
+      event: 'manual_trigger',
+    })
+    assert.equal(blockedStream.status, 403)
+    assert.equal(blockedStream.json.code, 'WORKSPACE_FORBIDDEN')
+
+    // (b) Empty agentId MUST NOT bypass allowedWorkspaces!
+    const blockedEmptyAgent = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: '',
+      actionId: 'studio_launch',
+      inputText: 'run',
+    })
+    assert.equal(blockedEmptyAgent.ok, false)
+    assert.equal(blockedEmptyAgent.code, 'WORKSPACE_FORBIDDEN')
+
+    // (c) Unknown/forged resolvedSession with client-faked project name MUST fail closed!
+    const blockedForgedSession = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:long-reply',
+      actionId: 'studio_launch',
+      payload: {
+        resolvedSessions: {
+          verifier: { hostId: 'mac-1', agentId: 'agy-ide:nonexistent', project: 'workspace-alpha' },
+        },
+      },
+      inputText: 'run',
+    })
+    assert.equal(blockedForgedSession.ok, false)
+    assert.equal(blockedForgedSession.code, 'WORKSPACE_FORBIDDEN')
+
+    // (d) Raw `hostId::agentId` embedded in payload.fields MUST also be checked!
+    const blockedRawField = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:long-reply',
+      actionId: 'studio_launch',
+      payload: {
+        fields: { verifier: 'mac-1::agy-ide:secret-beta' },
+      },
+      inputText: 'run',
+    })
+    assert.equal(blockedRawField.ok, false)
+    assert.equal(blockedRawField.code, 'WORKSPACE_FORBIDDEN')
+
+    // 2. UI deduplicates same-ID GitHub Studio plugin + HTTP External plugin in Toolbox triggers and summary text,
+    //    while keeping BOTH MCP telemetry card and HTTP panel card accessible with disambiguated tab labels!
+    const origFetch = globalThis.fetch
+    const origDoc = globalThis.document
+    const origWin = globalThis.window
+    const els = {
+      chatCopilotBtn: { style: {}, dataset: {}, textContent: '', innerHTML: '', classList: { toggle() {} } },
+      chatCopilotExtraBtns: { style: {}, innerHTML: '', childElementCount: 0 },
+      copilotReviewCard: { style: {}, innerHTML: '', childElementCount: 0 },
+    }
+    globalThis.document = { getElementById: id => els[id] || null }
+    globalThis.window = {}
+    let returnHttpPanel = false
+    globalThis.fetch = async url => {
+      if (url === '/api/copilot/config') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            config: { enabled: true, anyEnabled: true },
+            plugins: [
+              {
+                id: 'agent-communicate',
+                enabled: true,
+                name: '多机协作黑板',
+                shortLabel: '📋 协作黑板',
+                pluginUrl: 'http://127.0.0.1:8789',
+                scope: { allowReverseDispatch: true, allowedWorkspaces: [] },
+              },
+            ],
+          }),
+        }
+      }
+      if (url.startsWith('/api/copilot/health')) {
+        return { ok: true, json: async () => ({ ok: true, connected: true, detail: { name: '多机协作黑板' } }) }
+      }
+      if (url.startsWith('/api/copilot/panel')) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            enabled: true,
+            panels: returnHttpPanel
+              ? [{ pluginId: 'agent-communicate', title: '协作控制面板', body: '等待放行', options: [], updatedAt: Date.now() }]
+              : [],
+          }),
+        }
+      }
+      throw new Error(`Unexpected fetch ${url}`)
+    }
+
+    try {
+      const session = {
+        id: 's1',
+        hostId: 'mac-1',
+        project: 'demo',
+        status: 'idle',
+        pluginToolEvents: [
+          {
+            server: 'board',
+            tool: 'submit_handoff',
+            at: Date.now() - 500,
+            result: { topic: { id: 't1', title: '双机协作', status: 'ACTIVE', current_round: 2, max_rounds: 6 } },
+          },
+        ],
+      }
+      const ui = createGoalCopilotUi({
+        getToken: () => 'tok',
+        getActiveSession: () => session,
+        getPluginStudioSync: () => ({
+          renderPaChatSummaryCardHtml: () => '<div data-pa-plugin-card="agent-communicate">MCP Status Card</div>',
+          computePaTelemetrySig: () => 'sig-1',
+          matchesPluginToolSubscription: () => true,
+        }),
+        getHubState: () => ({
+          hosts: [
+            {
+              hostId: 'mac-1',
+              hostName: 'Mac 1',
+              online: true,
+              bridgeState: {
+                pocketagentsPlugins: [
+                  {
+                    id: 'agent-communicate',
+                    name: '多机协作黑板',
+                    shortLabel: '📋 协作黑板',
+                    enabled: true,
+                    toolSubscriptions: ['board*'],
+                    studioPanel: { title: '多机协作启动台', externalPluginId: 'agent-communicate', showBalanceBanner: false, modes: [] },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      })
+      await ui.refreshConfig({ probeHealth: true })
+      await ui.syncSessionPanel(session)
+      ui.renderForActiveSession(session)
+
+      // Exactly ONE trigger in Toolbox/composer (the unified Studio trigger), zero duplicate twin entries!
+      assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
+      assert.equal(els.chatCopilotBtn.dataset.pluginId, 'pa:mac-1:agent-communicate')
+      assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
+      assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
+      assert.equal(ui.getSessionToolboxItems(session).length, 1)
+      assert.equal(ui.getPluginSummaryText(), '已启用 · 多机协作黑板')
+      assert.equal(ui.getPluginHealth('agent-communicate')?.connected, true)
+
+      // When BOTH MCP telemetry card AND HTTP control panel are active on the same plugin ID ->
+      // Toolbox still deduplicates to 1 trigger, while the card bar shows distinct `· 状态` & `· 面板` tabs!
+      returnHttpPanel = true
+      await ui.syncSessionPanel(session)
+      ui.renderForActiveSession(session)
+      assert.equal(ui.getSessionToolboxItems(session).length, 1)
+      assert.equal(ui.getSessionToolboxItems(session)[0].active, true)
+      assert.match(els.copilotReviewCard.innerHTML, /pa-multi-card-shell/)
+      assert.match(els.copilotReviewCard.innerHTML, /📋 协作黑板 · 状态/)
+      assert.match(els.copilotReviewCard.innerHTML, /📋 协作黑板 · 面板/)
+    } finally {
+      globalThis.fetch = origFetch
+      globalThis.document = origDoc
+      globalThis.window = origWin
+    }
+  })
 })

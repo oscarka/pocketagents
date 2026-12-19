@@ -388,6 +388,43 @@ test('Phase 2 Hub Wire & Disk Diet: stale >24h pinned chats slim on /api/state w
     assert.equal(diskTasks[20].transcript.length, 2, 'cold idle disk tasks slim to 2-msg preview')
     assert.ok(diskTasks[20].transcript.at(-1).text.length <= 320)
     assert.equal(diskTasks[20].wireTruncated, true)
+
+    // 3. Cold pluginToolEvents disk & delta diet: cold tasks keep <= 2 stripped pluginToolEvents on disk,
+    //    and workflow topic.current_round updates always trigger a Phase-2 delta heartbeat!
+    const oldEventTs = now - 72 * HOUR
+    const tasksWithEvents = tasks.map((t, idx) =>
+      idx === 20
+        ? {
+          ...t,
+          pluginToolEvents: Array.from({ length: 6 }, (_, ei) => ({
+            server: 'board',
+            tool: 'submit_handoff',
+            at: oldEventTs + ei * 1000,
+            result: {
+              status: 'ACTIVE',
+              summary: 'S'.repeat(240),
+              notice: 'N'.repeat(240),
+              topic: { id: 't1', title: 'Huge Title', status: 'ACTIVE', current_round: ei + 1, max_rounds: 10 },
+              video: { ok: true, frameCount: 30, bytes: 99999 },
+            },
+          })),
+        }
+        : t,
+    )
+    hub.handleHeartbeat({
+      hostId: 'mac-air',
+      hostName: 'MacBook Air',
+      bridgeState: { tasks: tasksWithEvents, approvals: [], workspaces: ['/repo'] },
+    })
+    await hub.flushPersist()
+    const rawDiskWithEvents = await readFile(stateFile, 'utf8')
+    assert.ok(rawDiskWithEvents.length < 85_000, `50-task hub-state.json with cold pluginToolEvents must stay < 85 KB (got ${rawDiskWithEvents.length} B)`)
+    const coldDiskTask = JSON.parse(rawDiskWithEvents).hosts[0].bridgeState.tasks[20]
+    assert.equal(coldDiskTask.pluginToolEvents.length, 2)
+    assert.equal(coldDiskTask.pluginToolEvents[0].result.summary, undefined)
+    assert.equal(coldDiskTask.pluginToolEvents[0].result.video, undefined)
+    assert.equal(coldDiskTask.pluginToolEvents[0].result.topic.id, 't1')
+    assert.equal(coldDiskTask.pluginToolEvents[0].result.topic.title, undefined)
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 })
   }

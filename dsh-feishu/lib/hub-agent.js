@@ -105,8 +105,32 @@ function compactColdPluginToolEvents(events) {
     if (!ev || typeof ev !== 'object') return ev
     const r = ev.result && typeof ev.result === 'object' ? ev.result : null
     if (!r) return ev
-    const { items: _omitItems, folders: _omitFolders, ...lightRes } = r
-    return { ...ev, result: lightRes }
+    const {
+      items: _omitItems,
+      folders: _omitFolders,
+      summary: _omitSummary,
+      notice: _omitNotice,
+      message: _omitMessage,
+      error: _omitError,
+      topic: rawTopic,
+      video: _omitVideo,
+      ...lightRes
+    } = r
+    const compactTopic = rawTopic && typeof rawTopic === 'object'
+      ? {
+          ...(rawTopic.id ? { id: String(rawTopic.id).slice(0, 48) } : {}),
+          ...(rawTopic.status ? { status: String(rawTopic.status).slice(0, 32) } : {}),
+          ...(typeof rawTopic.current_round === 'number' ? { current_round: rawTopic.current_round } : {}),
+          ...(typeof rawTopic.max_rounds === 'number' ? { max_rounds: rawTopic.max_rounds } : {}),
+        }
+      : undefined
+    return {
+      ...ev,
+      result: {
+        ...lightRes,
+        ...(compactTopic && Object.keys(compactTopic).length > 0 ? { topic: compactTopic } : {}),
+      },
+    }
   })
 }
 
@@ -186,7 +210,7 @@ export function computeSingleTaskSig(t) {
   const last = tr.at(-1)
   const pte = Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : []
   const lastPte = pte.at(-1)
-  const pteSig = `${pte.length}:${lastPte?.at || ''}:${lastPte?.tool || ''}:${lastPte?.result?.status || ''}:${Array.isArray(lastPte?.result?.items) ? lastPte.result.items.length : 0}`
+  const pteSig = `${pte.length}:${lastPte?.at || ''}:${lastPte?.tool || ''}:${lastPte?.result?.status || ''}:${Array.isArray(lastPte?.result?.items) ? lastPte.result.items.length : 0}:${lastPte?.result?.topic?.status || ''}:${lastPte?.result?.topic?.current_round ?? ''}:${lastPte?.result?.verdict || ''}:${lastPte?.result?.video?.ok ? 1 : 0}:${lastPte?.result?.screenshot_count || 0}`
   return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pteSig}:${t.model || ''}:${t.pendingApproval?.code || ''}`
 }
 

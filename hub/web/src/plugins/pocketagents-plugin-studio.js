@@ -61,6 +61,17 @@ registerExactZhToEn({
   '暂无可用插件': 'No plugins available',
   '未找到匹配的插件': 'No matching plugins',
   '本对话已用': 'Used here',
+  '✅ 已通过': '✅ Approved',
+  '🛑 熔断待拍板': '🛑 Escalated · Review Needed',
+  '📋 待确认范围': '📋 Confirm Scope',
+  '🎛️ 打开控制面板': '🎛️ Open Control Panel',
+  '🟢 外部服务已连接': '🟢 External service connected',
+  '🟡 外部服务暂未连通（将回退对话指令）': '🟡 External service offline (falls back to chat prompt)',
+  '🎬 已录屏': '🎬 Recording Ready',
+  '📡 召回控制面板': '📡 Recall Panel',
+  '（当前无匹配会话）': '(No matching sessions)',
+  '🚀 已下发给外部插件执行': '🚀 Dispatched to external plugin',
+  '外部插件执行失败': 'External plugin action failed',
 });
 
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -159,6 +170,15 @@ export function extractStudioTelemetry(plugin, session) {
   let latestStatus = '';
   let latestTaskId = '';
   let latestNextAction = '';
+  let latestTool = '';
+  let latestSummary = '';
+  let latestTopicTitle = '';
+  let latestTopicStatus = '';
+  let latestProgress = '';
+  let latestNextRole = '';
+  let latestVerdict = '';
+  let latestVideoOk = false;
+  let latestScreenshotCount = 0;
 
   for (const ev of matched) {
     const r = ev.result && typeof ev.result === 'object' ? ev.result : {};
@@ -208,6 +228,28 @@ export function extractStudioTelemetry(plugin, session) {
     if (r.status) latestStatus = r.status;
     if (r.task_id) latestTaskId = r.task_id;
     if (r.next_action) latestNextAction = r.next_action;
+    if (ev.tool || r.tool) latestTool = String(ev.tool || r.tool || '');
+    const candSummary = r.notice || r.summary || r.message || '';
+    if (typeof candSummary === 'string' && candSummary.trim()) latestSummary = candSummary.trim();
+    if (r.verdict) latestVerdict = String(r.verdict);
+    if (r.video && typeof r.video === 'object' && r.video.ok) latestVideoOk = true;
+    if (typeof r.screenshot_count === 'number' && r.screenshot_count > 0) {
+      latestScreenshotCount = Math.round(r.screenshot_count);
+    }
+    if (r.topic && typeof r.topic === 'object') {
+      if (r.topic.title) latestTopicTitle = String(r.topic.title);
+      if (r.topic.status) latestTopicStatus = String(r.topic.status);
+      if (r.topic.next_turn_role) latestNextRole = String(r.topic.next_turn_role);
+      if (typeof r.topic.current_round === 'number' && typeof r.topic.max_rounds === 'number' && r.topic.max_rounds > 0) {
+        latestProgress = `${r.topic.current_round}/${r.topic.max_rounds}`;
+      }
+    } else {
+      if (r.title) latestTopicTitle = String(r.title);
+      if (r.next_turn_role) latestNextRole = String(r.next_turn_role);
+      if (typeof r.current_round === 'number' && typeof r.max_rounds === 'number' && r.max_rounds > 0) {
+        latestProgress = `${r.current_round}/${r.max_rounds}`;
+      }
+    }
 
     if (Array.isArray(r.items)) {
       for (const it of r.items) {
@@ -278,6 +320,15 @@ export function extractStudioTelemetry(plugin, session) {
     latestStatus,
     latestTaskId,
     latestNextAction,
+    latestTool,
+    latestSummary,
+    latestTopicTitle,
+    latestTopicStatus,
+    latestProgress,
+    latestNextRole,
+    latestVerdict,
+    latestVideoOk,
+    latestScreenshotCount,
   };
 }
 
@@ -330,7 +381,7 @@ export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusBy
 export function computePaTelemetrySig(plugin, session) {
   const t = extractStudioTelemetry(plugin, session);
   if (!t || t.matchedCount === 0) return '';
-  return `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media.length}:${t.media[0]?.mediaUrl || ''}:${t.assets.length}`;
+  return `${t.matchedCount}:${t.balance?.available ?? ''}:${t.quote?.estimatedCost ?? ''}:${t.media.length}:${t.media[0]?.mediaUrl || ''}:${t.assets.length}:${t.latestTool}:${t.latestTopicStatus}:${t.latestProgress}:${t.latestVideoOk ? 1 : 0}:${t.latestScreenshotCount}:${t.latestSummary.slice(0, 48)}`;
 }
 
 export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') {
@@ -344,18 +395,56 @@ export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') 
   const { balance: bal, quote: q } = t;
   const mediaUrl = t.media[0]?.mediaUrl || '';
   const unit = q?.unit || bal?.unit || plugin?.studioPanel?.currencyUnit || 'Credits';
-  const tone = q?.balanceCovers === false ? 'danger' : q?.balanceCovers === true || mediaUrl ? 'success' : 'info';
-  const badgeTxt = q?.balanceCovers === false ? '⚠️ 余额不足' : q?.balanceCovers === true ? '✅ 余额充足' : mediaUrl ? '🎬 已出片' : '📡 实时状态';
+  const isBillingPlugin = plugin?.studioPanel?.showBalanceBanner !== false;
+  const statusUpper = String(t.latestTopicStatus || t.latestStatus || '').toUpperCase();
+  const tone = q?.balanceCovers === false || statusUpper === 'ESCALATED_TO_HUMAN'
+    ? 'danger'
+    : q?.balanceCovers === true || mediaUrl || statusUpper === 'APPROVED'
+      ? 'success'
+      : statusUpper === 'PAUSED_MAX_ROUNDS' || statusUpper === 'WAITING_SCOPE_CONFIRM'
+        ? 'warning'
+        : 'info';
+  const badgeTxt = q?.balanceCovers === false
+    ? '⚠️ 余额不足'
+    : q?.balanceCovers === true
+      ? '✅ 余额充足'
+      : mediaUrl
+        ? '🎬 已出片'
+        : statusUpper === 'APPROVED'
+          ? '✅ 已通过'
+          : statusUpper === 'PAUSED_MAX_ROUNDS'
+            ? `⏹ 满轮待拍板${t.latestProgress ? ` (${t.latestProgress})` : ''}`
+            : statusUpper === 'ESCALATED_TO_HUMAN'
+              ? '🛑 熔断待拍板'
+              : statusUpper === 'WAITING_SCOPE_CONFIRM'
+                ? '📋 待确认范围'
+                : t.latestProgress
+                  ? `🔄 ${t.latestProgress} 轮`
+                  : '📡 实时状态';
   const metrics = [
     bal ? `💰 余额 <strong>${esc(bal.available.toLocaleString())}</strong> ${esc(unit)}` : '',
     q ? `🧾 预估 <strong>${esc(q.estimatedCost.toLocaleString())}</strong> ${esc(unit)}${bal ? `（扣后约剩 ${esc(Math.max(0, bal.available - q.estimatedCost).toLocaleString())}）` : ''}` : '',
   ].filter(Boolean);
+  if (!metrics.length && (t.latestTopicTitle || t.latestSummary)) {
+    const headline = t.latestTopicTitle && t.latestSummary && !t.latestSummary.includes(t.latestTopicTitle)
+      ? `<strong>${esc(t.latestTopicTitle)}</strong> · ${esc(t.latestSummary)}`
+      : esc(t.latestSummary || t.latestTopicTitle);
+    metrics.push(headline);
+  }
   const pills = q?.params
     ? ['model', 'resolution', 'aspect_ratio', 'duration']
         .filter(k => q.params[k] !== undefined && q.params[k] !== '')
         .map(k => (k === 'duration' ? `${q.params[k]}s` : String(q.params[k])))
     : [];
   if (typeof q?.params?.generate_audio === 'boolean') pills.push(q.params.generate_audio ? '🔊 含音效' : '🔇 静音');
+  if (!pills.length) {
+    if (t.latestTool) pills.push(`🔧 ${t.latestTool}`);
+    if (t.latestProgress) pills.push(`进度 ${t.latestProgress}`);
+    if (t.latestNextRole) pills.push(`下一棒 ${t.latestNextRole}`);
+    if (t.latestVerdict) pills.push(t.latestVerdict === 'approve' ? '✅ approve' : `🔁 ${t.latestVerdict}`);
+    if (t.latestVideoOk) pills.push('🎬 已录屏');
+    if (t.latestScreenshotCount > 0) pills.push(`📸 ${t.latestScreenshotCount} 张截图`);
+  }
   const qas = (plugin.studioPanel?.quickActions || []).slice(0, 2);
   const safeHref = safeExternalHref(mediaUrl);
   const firstMedia = t.media[0] || null;
@@ -364,7 +453,33 @@ export function renderPaChatSummaryCardHtml(plugin, session, dismissedSig = '') 
   const previewThumbHtml = safePreviewThumb
     ? `<img src="${esc(safePreviewThumb)}" alt="" loading="lazy" style="width:48px;height:30px;border-radius:6px;object-fit:cover;flex-shrink:0;border:1px solid var(--hairline);" />`
     : '';
-  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${badgeTxt}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length || previewThumbHtml ? `<div class="copilot-brief-line" style="display:flex;align-items:center;gap:8px;">${previewThumbHtml}<span style="flex:1;min-width:0;">${metrics.join(' · ') || esc(firstMedia?.name || '')}</span></div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">🎛️ 参数与选图面板</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${safeTopUp ? `<a href="${esc(safeTopUp)}" target="_blank" rel="noopener" class="copilot-btn default" style="text-decoration:none;">💳 去充值 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
+  const primaryOpenLabel = isBillingPlugin
+    ? '🎛️ 参数与选图面板'
+    : `🎛️ ${plugin.studioPanel?.title || '打开控制面板'}`;
+  return `<div class="copilot-card-inner tone-${tone}" data-pa-plugin-card="${esc(plugin.id)}" style="margin-bottom:6px;"><div class="copilot-card-head"><div class="copilot-card-head-left"><span class="copilot-mode-tag">${esc(plugin.icon || '🧩')} ${esc(plugin.name || plugin.id)}</span><span class="copilot-status-badge tone-${tone}">${esc(badgeTxt)}</span></div><div class="copilot-card-head-right"><button type="button" class="copilot-btn ghost" onclick="dismissPluginChatCard('${sp}')">✕</button></div></div>${metrics.length || previewThumbHtml ? `<div class="copilot-brief-line" style="display:flex;align-items:center;gap:8px;">${previewThumbHtml}<span style="flex:1;min-width:0;">${metrics.join(' · ') || esc(firstMedia?.name || '')}</span></div>` : ''}${pills.length ? `<div class="copilot-rules-row">${pills.map(x => `<span class="copilot-rule-pill">${esc(x)}</span>`).join('')}</div>` : ''}<div class="copilot-card-actions"><button type="button" class="copilot-btn primary" onclick="openPluginStudioSheet('${sh}','${sp}','${ss}')">${esc(primaryOpenLabel)}</button>${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" class="copilot-btn default" style="text-decoration:none;">🎬 查看原片 ↗</a>` : ''}${safeTopUp ? `<a href="${esc(safeTopUp)}" target="_blank" rel="noopener noreferrer" class="copilot-btn default" style="text-decoration:none;">💳 去充值 ↗</a>` : ''}${qas.map((qa, i) => `<button type="button" class="copilot-btn default" onclick="runPluginChatQuickAction('${sh}','${sp}',${i})">${esc(qa.label)}</button>`).join('')}</div></div>`;
+}
+
+export function buildToolboxItemBadge(item, session) {
+  if (!item?.active) return '';
+  if (item.kind === 'pa' && item.plugin) {
+    const t = extractStudioTelemetry(item.plugin, session);
+    const unit = t.balance?.unit || item.plugin.studioPanel?.currencyUnit || '';
+    if (t.balance?.available !== null && t.balance?.available !== undefined) {
+      return `已用 · 剩 ${t.balance.available.toLocaleString()}${unit ? ` ${unit}` : ''}`;
+    }
+    if (t.media.length > 0) {
+      return `已用 · ${t.media.length} 项生成`;
+    }
+    if (t.assets.length > 0) {
+      return `已用 · ${t.assets.length} 项素材`;
+    }
+    const stUpper = String(t.latestTopicStatus || t.latestStatus || '').toUpperCase();
+    if (stUpper === 'APPROVED') return '✅ 已通过';
+    if (t.latestProgress) return `已用 · ${t.latestProgress} 轮`;
+    if (t.latestVideoOk) return '🎬 已录屏';
+    if (t.latestScreenshotCount > 0) return `📸 ${t.latestScreenshotCount} 张截图`;
+  }
+  return '本对话已用';
 }
 
 function renderBalanceBannerInnerHtml(telemetry, panel) {
@@ -511,6 +626,9 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     renderAll = () => {},
     showToast = () => {},
     onUpdateStatusChange = () => {},
+    getExternalPluginInfo = () => null,
+    refreshExternalPluginPanel = null,
+    executeExternalPluginAction = null,
     getSessionToolboxItems = () => [],
     openPluginManagement = () => {},
     openTriggerPlugin = () => {},
@@ -1073,15 +1191,139 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     return { host, plugin, session };
   }
 
-  function initModeValues(mode, latestArgs = null) {
+  function matchesAllowedWorkspaces(extPlugin, task) {
+    const allowed = Array.isArray(extPlugin?.scope?.allowedWorkspaces)
+      ? extPlugin.scope.allowedWorkspaces.map(r => String(r || '').trim()).filter(Boolean)
+      : [];
+    if (allowed.length === 0) return true;
+    const proj = String(task?.project || '').trim().toLowerCase();
+    const cwd = String(task?.cwd || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return allowed.some(rawRule => {
+      const rule = rawRule.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (!rule || rule === '*') return false;
+      if (rule.startsWith('/') || rule.includes('/')) {
+        return cwd === rule || cwd.startsWith(`${rule}/`) || cwd.endsWith(`/${rule}`);
+      }
+      if (proj && proj === rule) return true;
+      if (cwd && (cwd === rule || cwd.endsWith(`/${rule}`) || cwd.includes(`/${rule}/`))) return true;
+      return false;
+    });
+  }
+
+  function resolveOwnExternalPlugin(plugin) {
+    const extId = plugin?.studioPanel?.externalPluginId;
+    if (!extId || extId !== plugin.id) return null;
+    return getExternalPluginInfo(plugin.id);
+  }
+
+  function isReachableWebUrl(urlStr = '') {
+    const safe = safeExternalHref(urlStr);
+    if (!safe) return false;
+    try {
+      const parsed = new URL(safe);
+      const h = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const isLoopback = h === 'localhost' || h === '127.0.0.1' || h === '::1';
+      if (!isLoopback) return true;
+      if (typeof window === 'undefined' || !window.location?.hostname) return true;
+      const pageHost = String(window.location.hostname).replace(/^\[|\]$/g, '').toLowerCase();
+      return pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost === '::1';
+    } catch {
+      return false;
+    }
+  }
+
+  function listSelectableSessions(extPlugin = null) {
+    const hosts = getHubState().hosts || [];
+    const items = [];
+    for (const h of hosts) {
+      if (!h || !h.hostId) continue;
+      const online = Boolean(isHostLiveOnline(h));
+      const hostName = String(h.hostName || h.hostId);
+      const tasks = Array.isArray(h?.bridgeState?.tasks) ? h.bridgeState.tasks : [];
+      for (const t of tasks) {
+        if (!t || !t.id) continue;
+        if (extPlugin && !matchesAllowedWorkspaces(extPlugin, t)) continue;
+        const title = String(t.title || t.project || t.id).slice(0, 60);
+        items.push({
+          value: `${h.hostId}::${t.id}`,
+          label: `${online ? '🟢' : '⚪'} ${hostName} · ${title}`,
+          plainLabel: `${hostName} / ${title}`,
+          online,
+          pinned: Boolean(t.pinned),
+          updatedAt: Number(t.updatedAt || t.lastActivity || 0),
+          meta: {
+            hostId: h.hostId,
+            hostName,
+            agentId: t.id,
+            sessionTitle: title,
+            project: String(t.project || ''),
+            harness: String(t.harness || ''),
+          },
+        });
+      }
+    }
+    items.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+    return items;
+  }
+
+  function pickDefaultSessionSelections(mode, existingValues = {}, sessions = [], latestArgs = null) {
+    const next = { ...existingValues };
+    const usedHostIds = new Set();
+    const usedValues = new Set();
+    const validSet = new Set(sessions.map(s => s.value));
+    for (const f of mode?.fields || []) {
+      if (f.type !== 'session_select') continue;
+      const cur = String(next[f.key] || '');
+      if (cur && validSet.has(cur)) {
+        const hit = sessions.find(s => s.value === cur);
+        if (hit) usedHostIds.add(hit.meta.hostId);
+        usedValues.add(cur);
+      }
+    }
+    for (const f of mode?.fields || []) {
+      if (f.type !== 'session_select') continue;
+      const cur = String(next[f.key] || '');
+      if (cur && validSet.has(cur)) continue;
+      const fromArgs = latestArgs && latestArgs[f.key] !== undefined ? String(latestArgs[f.key]) : '';
+      if (fromArgs && validSet.has(fromArgs)) {
+        next[f.key] = fromArgs;
+        const hit = sessions.find(s => s.value === fromArgs);
+        if (hit) usedHostIds.add(hit.meta.hostId);
+        usedValues.add(fromArgs);
+        continue;
+      }
+      const pick =
+        sessions.find(s => s.online && !usedHostIds.has(s.meta.hostId))
+        || sessions.find(s => s.online && !usedValues.has(s.value))
+        || sessions.find(s => !usedValues.has(s.value))
+        || sessions[0];
+      if (pick) {
+        next[f.key] = pick.value;
+        usedHostIds.add(pick.meta.hostId);
+        usedValues.add(pick.value);
+      } else {
+        next[f.key] = '';
+      }
+    }
+    return next;
+  }
+
+  function initModeValues(mode, latestArgs = null, extPlugin = null) {
     const values = {};
     for (const f of mode?.fields || []) {
       const fromArgs = latestArgs && latestArgs[f.key] !== undefined ? latestArgs[f.key] : undefined;
       if (f.type === 'toggle') {
         values[f.key] = fromArgs !== undefined ? Boolean(fromArgs) : Boolean(f.default);
-      } else {
+      } else if (f.type !== 'session_select') {
         values[f.key] = fromArgs !== undefined ? String(fromArgs) : String(f.default ?? '');
       }
+    }
+    if (mode?.fields?.some(f => f.type === 'session_select')) {
+      return pickDefaultSessionSelections(mode, values, listSelectableSessions(extPlugin), latestArgs);
     }
     return values;
   }
@@ -1133,7 +1375,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       modeId: activeModeId,
       valuesByMode: sameOpen
         ? { ...activeStudioState.valuesByMode }
-        : { [activeModeId]: initModeValues(activeMode, telemetry.latestArgs) },
+        : { [activeModeId]: initModeValues(activeMode, telemetry.latestArgs, resolveOwnExternalPlugin(plugin)) },
       prompt: sameOpen ? activeStudioState.prompt : String(telemetry.latestArgs?.prompt || ''),
       selectedAssetIds: preselectedAssets,
       uploadTargetId: uploadTargets[0]?.id || '',
@@ -1194,10 +1436,22 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const telemetry = extractStudioTelemetry(plugin, session);
     lastStudioRenderSig = computeStudioRenderSig(ctx, st, hostOnline, telemetry);
 
+    const extPlugin = resolveOwnExternalPlugin(plugin);
     const modes = Array.isArray(panel.modes) ? panel.modes : [];
     const activeMode = modes.find(m => m.id === st.modeId) || modes[0] || null;
     if (activeMode && !st.valuesByMode[activeMode.id]) {
-      st.valuesByMode[activeMode.id] = initModeValues(activeMode, telemetry.latestArgs);
+      st.valuesByMode[activeMode.id] = initModeValues(activeMode, telemetry.latestArgs, extPlugin);
+    }
+    const selectableSessions = activeMode?.fields?.some(f => f.type === 'session_select')
+      ? listSelectableSessions(extPlugin)
+      : [];
+    if (activeMode && activeMode.fields?.some(f => f.type === 'session_select')) {
+      st.valuesByMode[activeMode.id] = pickDefaultSessionSelections(
+        activeMode,
+        st.valuesByMode[activeMode.id] || {},
+        selectableSessions,
+        telemetry.latestArgs,
+      );
     }
     const fieldValues = activeMode ? (st.valuesByMode[activeMode.id] || {}) : {};
     const uploadTargets = panel.supportsAttachmentUpload !== false && Array.isArray(panel.uploadTargets)
@@ -1212,10 +1466,28 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       applyLangSafe(titleEl, getLangPref());
     }
 
-    // 1. Live Balance & Cost Comparison Mount (surgically patchable during SSE pushes without losing focus!)
-    const balanceBannerHtml = `<div id="pluginStudioBalanceMount" style="margin-bottom:10px;">${renderBalanceBannerInnerHtml(telemetry, panel)}</div>`;
+    // 1. Live Balance & Cost Comparison Mount (only when plugin uses billing/balance banner)
+    const showBalance = panel.showBalanceBanner !== false;
+    const balanceBannerHtml = showBalance
+      ? `<div id="pluginStudioBalanceMount" style="margin-bottom:10px;">${renderBalanceBannerInnerHtml(telemetry, panel)}</div>`
+      : '';
     const subtitleHtml = panel.subtitle
       ? `<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">${esc(panel.subtitle)}</div>`
+      : '';
+    const extConnected = extPlugin?.enabled && extPlugin.connected !== false;
+    const safeExtWebUrl = extConnected && extPlugin?.pluginUrl && isReachableWebUrl(extPlugin.pluginUrl)
+      ? safeExternalHref(extPlugin.pluginUrl)
+      : '';
+    const sessionAllowedForExt = Boolean(session && extPlugin && matchesAllowedWorkspaces(extPlugin, session));
+    const canRecallPanel = Boolean(extPlugin?.enabled && sessionAllowedForExt && typeof refreshExternalPluginPanel === 'function');
+    const openWebHtml = extPlugin?.enabled && (safeExtWebUrl || canRecallPanel)
+      ? `<div style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));">
+           <span style="font-size:11.5px;color:var(--muted);">${extConnected ? '🟢 外部服务已连接' : '🟡 外部服务暂未连通（将回退对话指令）'}</span>
+           <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+             ${canRecallPanel ? `<button type="button" class="pill-action-btn" style="padding:4px 10px;font-size:11.5px;" onclick="refreshPluginStudioExternalPanel()">📡 召回控制面板</button>` : ''}
+             ${safeExtWebUrl && panel.openWebLabel ? `<a href="${esc(safeExtWebUrl)}" target="_blank" rel="noopener noreferrer" class="pill-action-btn" style="padding:4px 10px;font-size:11.5px;text-decoration:none;">${esc(panel.openWebLabel)}</a>` : ''}
+           </div>
+         </div>`
       : '';
 
     // 2. Mode Tabs
@@ -1230,6 +1502,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       ? `<div style="display:flex;flex-direction:column;gap:9px;margin-bottom:10px;">
            ${activeMode.fields.map(f => {
              const curVal = fieldValues[f.key];
+             if (f.type === 'session_select') {
+               return `
+                 <div>
+                   <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
+                   <select onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;">
+                     ${selectableSessions.length > 0
+                       ? selectableSessions.map(s => `<option value="${esc(s.value)}" ${String(curVal ?? '') === s.value ? 'selected' : ''}>${esc(s.label)}</option>`).join('')
+                       : '<option value="">（当前无匹配会话）</option>'}
+                   </select>
+                 </div>
+               `;
+             }
              if (f.type === 'toggle') {
                const checked = Boolean(curVal);
                return `
@@ -1325,10 +1609,12 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       : '';
 
     // 5. Prompt Editor
+    const promptLabelText = panel.promptLabel || '✍️ 提示词 / 任务说明（可微调）';
+    const promptPlaceholderText = panel.promptPlaceholder || '输入画面描述、运镜或任务要求…';
     const promptHtml = `
       <div style="margin-bottom:10px;">
-        <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">✍️ 提示词 / 任务说明（可微调）</div>
-        <textarea rows="3" placeholder="输入画面描述、运镜或任务要求…" oninput="onPluginStudioPromptChange(this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;resize:vertical;">${esc(st.prompt || '')}</textarea>
+        <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(promptLabelText)}</div>
+        <textarea rows="3" placeholder="${esc(promptPlaceholderText)}" oninput="onPluginStudioPromptChange(this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;resize:vertical;">${esc(st.prompt || '')}</textarea>
       </div>
     `;
 
@@ -1379,11 +1665,15 @@ export function createPocketAgentsPluginStudio(deps = {}) {
          </div>`
       : '';
 
-    const disabledExec = !hostOnline || !session || st.submitting || st.uploading;
+    const canUseExternalAction = Boolean(activeMode?.actionId && extConnected && typeof executeExternalPluginAction === 'function');
+    const disabledExec = (!canUseExternalAction && (!hostOnline || !session)) || st.submitting || st.uploading;
+    const quoteBtnLabel = activeMode?.quoteLabel || '💰 先算费用与查余额';
+    const execBtnLabel = activeMode?.executeLabel || '✅ 确认参数并执行';
     bodyEl.innerHTML = `
       <div class="plugin-detail-card">
-        ${!session ? `<div class="plugin-detail-notice" style="margin-bottom:10px;">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
+        ${!session && !canUseExternalAction ? `<div class="plugin-detail-notice" style="margin-bottom:10px;">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
         ${subtitleHtml}
+        ${openWebHtml}
         ${balanceBannerHtml}
         ${modeTabsHtml}
         ${fieldsHtml}
@@ -1394,10 +1684,10 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         ${quickHtml}
         <div class="plugin-detail-actions" style="margin-top:6px;">
           ${activeMode?.quotePromptTemplate ? `
-            <button type="button" data-studio-submit-btn="1" class="pill-action-btn" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuote()">${st.submitting ? '⏳ 发送中…' : '💰 先算费用与查余额'}</button>
+            <button type="button" data-studio-submit-btn="1" class="pill-action-btn" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuote()">${st.submitting ? '⏳ 发送中…' : esc(quoteBtnLabel)}</button>
           ` : ''}
-          ${activeMode?.executePromptTemplate ? `
-            <button type="button" data-studio-submit-btn="1" class="pill-action-btn primary" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioExecute()">${st.submitting ? '⏳ 发送中…' : '✅ 确认参数并执行'}</button>
+          ${(activeMode?.executePromptTemplate || canUseExternalAction) ? `
+            <button type="button" data-studio-submit-btn="1" class="pill-action-btn primary" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioExecute()">${st.submitting ? '⏳ 发送中…' : esc(execBtnLabel)}</button>
           ` : ''}
         </div>
       </div>
@@ -1407,16 +1697,48 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
   function buildStudioVars(activeMode) {
     const st = activeStudioState;
-    const vals = (activeMode && st?.valuesByMode?.[activeMode.id]) || {};
+    const ctx = getActiveStudioContext();
+    const extPlugin = resolveOwnExternalPlugin(ctx?.plugin);
+    const sessions = listSelectableSessions(extPlugin);
+    const rawVals = (activeMode && st?.valuesByMode?.[activeMode.id]) || {};
+    const vals = activeMode?.fields?.some(f => f.type === 'session_select')
+      ? pickDefaultSessionSelections(activeMode, rawVals, sessions)
+      : rawVals;
+    const sessionByVal = new Map(sessions.map(s => [s.value, s]));
+    const displayVals = { ...vals };
+    for (const f of activeMode?.fields || []) {
+      if (f.type === 'session_select') {
+        const hit = sessionByVal.get(String(vals[f.key] || ''));
+        if (hit) displayVals[f.key] = hit.plainLabel;
+      }
+    }
     const assetsList = [...(st?.selectedAssetIds || [])];
     return {
-      ...vals,
+      ...displayVals,
       mode: activeMode?.id || '',
       mode_label: activeMode?.label || '',
       prompt: String(st?.prompt || '').trim(),
       assets: assetsList.length > 0 ? assetsList.join(', ') : '（无）',
       folder: String(st?.uploadFolder || '').trim() || 'Others',
     };
+  }
+
+  function buildResolvedSessionFields(activeMode, extPlugin = null) {
+    const st = activeStudioState;
+    const sessions = listSelectableSessions(extPlugin);
+    const rawVals = (activeMode && st?.valuesByMode?.[activeMode.id]) || {};
+    const vals = activeMode?.fields?.some(f => f.type === 'session_select')
+      ? pickDefaultSessionSelections(activeMode, rawVals, sessions)
+      : rawVals;
+    const sessionByVal = new Map(sessions.map(s => [s.value, s]));
+    const resolvedSessions = {};
+    for (const f of activeMode?.fields || []) {
+      if (f.type === 'session_select') {
+        const hit = sessionByVal.get(String(vals[f.key] || ''));
+        if (hit) resolvedSessions[f.key] = hit.meta;
+      }
+    }
+    return { fields: { ...vals }, resolvedSessions };
   }
 
   function onPluginStudioModeChange(modeId) {
@@ -1428,7 +1750,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     activeStudioState.modeId = target.id;
     if (!activeStudioState.valuesByMode[target.id]) {
       const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
-      activeStudioState.valuesByMode[target.id] = initModeValues(target, telemetry.latestArgs);
+      activeStudioState.valuesByMode[target.id] = initModeValues(target, telemetry.latestArgs, resolveOwnExternalPlugin(ctx.plugin));
     }
     renderPluginStudioSheetBody();
   }
@@ -1441,7 +1763,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const ctx = getActiveStudioContext();
     const activeMode = (ctx?.plugin?.studioPanel?.modes || []).find(m => m.id === mid);
     const field = (activeMode?.fields || []).find(f => f.key === key);
-    if (!field || field.type === 'select' || field.type === 'toggle') {
+    if (!field || field.type === 'select' || field.type === 'session_select' || field.type === 'toggle') {
       renderPluginStudioSheetBody();
     }
   }
@@ -1605,9 +1927,46 @@ export function createPocketAgentsPluginStudio(deps = {}) {
   }
 
   async function runPluginStudioExecute() {
+    const st = activeStudioState;
     const ctx = getActiveStudioContext();
-    const activeMode = (ctx?.plugin?.studioPanel?.modes || []).find(m => m.id === activeStudioState?.modeId);
-    if (!activeMode?.executePromptTemplate) return;
+    const panel = ctx?.plugin?.studioPanel;
+    const activeMode = (panel?.modes || []).find(m => m.id === st?.modeId);
+    if (!activeMode || !st || st.submitting || st.uploading) return;
+
+    const extPlugin = resolveOwnExternalPlugin(ctx?.plugin);
+    if (activeMode.actionId && extPlugin?.enabled && extPlugin.connected !== false && typeof executeExternalPluginAction === 'function') {
+      st.submitting = true;
+      setStudioSubmitButtonsDisabled(true);
+      try {
+        const { fields, resolvedSessions } = buildResolvedSessionFields(activeMode, extPlugin);
+        const promptText = String(st.prompt || '').trim();
+        const res = await executeExternalPluginAction({
+          pluginId: ctx.plugin.id,
+          hostId: ctx.session?.hostId || st.hostId || 'local',
+          agentId: ctx.session?.id || st.sessionId || '',
+          actionId: activeMode.actionId,
+          payload: { modeId: activeMode.id, fields, resolvedSessions, prompt: promptText },
+          inputText: promptText,
+        });
+        if (res?.ok) {
+          showToast(res.toast || '🚀 已下发给外部插件执行');
+          closeSheet('pluginStudioSheet');
+          return;
+        }
+        showToast(`⚠️ ${res?.error || '外部插件执行失败'}`);
+        return;
+      } catch (err) {
+        showToast(`❌ 外部插件请求失败：${err?.message || err}`);
+        return;
+      } finally {
+        st.submitting = false;
+        if (documentRef?.getElementById('pluginStudioSheet')?.classList.contains('open')) {
+          renderPluginStudioSheetBody();
+        }
+      }
+    }
+
+    if (!activeMode.executePromptTemplate) return;
     const text = renderStudioTemplate(activeMode.executePromptTemplate, buildStudioVars(activeMode));
     await sendStudioPrompt(text, '🚀 已确认参数并下发执行');
   }
@@ -1675,7 +2034,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         // and keep lastStudioRenderSig stale + set deferredStudioRender so newly arrived media/assets
         // render immediately once focus leaves the input!
         const balMount = documentRef?.getElementById('pluginStudioBalanceMount');
-        if (balMount) {
+        if (balMount && ctx.plugin.studioPanel.showBalanceBanner !== false) {
           balMount.innerHTML = renderBalanceBannerInnerHtml(telemetry, ctx.plugin.studioPanel);
           applyLangSafe(balMount, getLangPref());
         }
@@ -1707,24 +2066,6 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const items = getSessionToolboxItems(session) || [];
     const q = String(activeToolboxState?.query || '').trim().toLowerCase();
     return `${session?.id || ''}:${q}:${items.map(i => `${i.id}:${i.active ? 1 : 0}:${i.lastAt || 0}:${i.eventCount || 0}`).join('|')}`;
-  }
-
-  function buildToolboxItemBadge(item, session) {
-    if (!item.active) return '';
-    if (item.kind === 'pa' && item.plugin) {
-      const t = extractStudioTelemetry(item.plugin, session);
-      const unit = t.balance?.unit || item.plugin.studioPanel?.currencyUnit || '';
-      if (t.balance?.available !== null && t.balance?.available !== undefined) {
-        return `已用 · 剩 ${t.balance.available.toLocaleString()}${unit ? ` ${unit}` : ''}`;
-      }
-      if (t.media.length > 0) {
-        return `已用 · ${t.media.length} 项生成`;
-      }
-      if (t.assets.length > 0) {
-        return `已用 · ${t.assets.length} 项素材`;
-      }
-    }
-    return '本对话已用';
   }
 
   function renderToolboxRowHtml(item, session) {
@@ -1856,6 +2197,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     openPluginManagement();
   }
 
+  async function refreshPluginStudioExternalPanel() {
+    const ctx = getActiveStudioContext();
+    const extPlugin = resolveOwnExternalPlugin(ctx?.plugin);
+    if (!extPlugin?.enabled || typeof refreshExternalPluginPanel !== 'function') return;
+    closeSheet('pluginStudioSheet');
+    try {
+      await refreshExternalPluginPanel(ctx.plugin.id, ctx.session);
+    } catch (err) {
+      showToast(`❌ 召回控制面板失败：${err?.message || err}`);
+    }
+  }
+
   // Bind internal drawer handlers directly on window so iOS input.click() stays inside
   // synchronous user-gesture context AND Wave 0 static contract verifies every handler.
   if (typeof window !== 'undefined') {
@@ -1876,6 +2229,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       runPluginStudioExecute,
       runPluginStudioQuickAction,
       runPluginStudioGalleryAction,
+      refreshPluginStudioExternalPanel,
       onPluginToolboxSearch,
       openPluginFromToolbox,
       openPluginManageFromToolbox,
@@ -1906,6 +2260,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     runPluginStudioExecute,
     runPluginStudioQuickAction,
     runPluginStudioGalleryAction,
+    refreshPluginStudioExternalPanel,
     openPluginToolboxSheet,
     onPluginToolboxSearch,
     openPluginFromToolbox,

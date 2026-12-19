@@ -694,29 +694,50 @@ export class GoalCopilotBridge {
     }
   }
 
-  _findTaskContext(hostId = '', agentId = '') {
+  _findTaskContext(hostId = '', agentId = '', plugin = null) {
     const host = this.hub?.hosts?.get(hostId) || null
     const bridgeState = host?.bridgeState || {}
     const tasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
-    const task = tasks.find(t => t && matchesAgentId(t.id, agentId)) || null
+    const task = agentId ? (tasks.find(t => t && matchesAgentId(t.id, agentId)) || null) : null
+    const hasScopeFilter = Boolean(plugin && Array.isArray(plugin?.scope?.allowedWorkspaces) && plugin.scope.allowedWorkspaces.length > 0)
     const approvals = (Array.isArray(bridgeState.approvals) ? bridgeState.approvals : [])
-      .filter(a => !agentId || matchesAgentId(a.agentId, agentId))
+      .filter(a => {
+        if (agentId) return matchesAgentId(a.agentId, agentId)
+        if (!hasScopeFilter) return true
+        const aTask = tasks.find(t => t && matchesAgentId(t.id, a.agentId)) || null
+        return Boolean(aTask && matchesPluginWorkspaceScope(plugin, aTask))
+      })
     const rawTr = Array.isArray(task?.transcript) ? task.transcript : []
-    const recentTurns = rawTr
-      .filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+    const conversationTurns = rawTr.filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+    const recentTurns = conversationTurns
       .slice(-8)
       .map(m => ({
         role: m.role,
         text: String(m.text || m.content || '').slice(0, 1200),
       }))
-    const lastAssistant = [...recentTurns].reverse().find(m => m.role === 'assistant')
+    const latestTurn = conversationTurns.at(-1) || null
+    const fullLastAssistantText = latestTurn?.role === 'assistant'
+      ? String(latestTurn.text || latestTurn.content || '').trim()
+      : ''
+    const summaryLastOutput = String(task?.lastOutput || '').trim()
+    // Only expand from transcript when latest turn is assistant AND matches the current turn's summary prefix
+    // (never bleed a longer previous-turn reply when the latest turn is a short "Done"!).
+    const sameTurnAsSummary = !summaryLastOutput
+      || (fullLastAssistantText.length > summaryLastOutput.length
+        && fullLastAssistantText.startsWith(summaryLastOutput.slice(0, Math.min(80, summaryLastOutput.length))))
+    const resolvedLastOutput = fullLastAssistantText && sameTurnAsSummary
+      ? fullLastAssistantText
+      : (summaryLastOutput || fullLastAssistantText)
+    const boundedLastOutput = resolvedLastOutput.length > 6000
+      ? `${resolvedLastOutput.slice(0, 2800)}\n…\n${resolvedLastOutput.slice(-3150)}`
+      : resolvedLastOutput
     return {
       hostName: host?.hostName || hostId,
       sessionTitle: task?.title || '',
       harness: task?.harness || '',
       project: task?.project || '',
       cwd: task?.cwd || '',
-      lastOutput: String(task?.lastOutput || lastAssistant?.text || '').slice(0, 6000),
+      lastOutput: boundedLastOutput,
       recentTurns,
       pendingApprovals: approvals.map(a => ({
         code: a.code,
@@ -839,12 +860,59 @@ export class GoalCopilotBridge {
     }
   }
 
+  _findAuthoritativeTask(hostId = '', agentId = '') {
+    const cleanAgent = String(agentId || '').trim()
+    if (!cleanAgent) return null
+    const cleanHost = String(hostId || '').trim()
+    if (cleanHost) {
+      const h = this.hub?.hosts?.get(cleanHost) || null
+      const tasks = Array.isArray(h?.bridgeState?.tasks) ? h.bridgeState.tasks : []
+      return tasks.find(t => t && matchesAgentId(t.id, cleanAgent)) || null
+    }
+    const hosts = this.hub?.hosts instanceof Map ? [...this.hub.hosts.values()] : []
+    for (const h of hosts) {
+      const tasks = Array.isArray(h?.bridgeState?.tasks) ? h.bridgeState.tasks : []
+      const hit = tasks.find(t => t && matchesAgentId(t.id, cleanAgent))
+      if (hit) return hit
+    }
+    return null
+  }
+
+  _checkAllowedWorkspaceForSession(plugin, hostId = '', agentId = '') {
+    const allowed = Array.isArray(plugin?.scope?.allowedWorkspaces)
+      ? plugin.scope.allowedWorkspaces.filter(Boolean)
+      : []
+    if (allowed.length === 0) return { ok: true }
+    const cleanAgent = String(agentId || '').trim()
+    if (!cleanAgent) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_FORBIDDEN',
+        error: '该外部插件限制了工作区白名单，必须指定有效的白名单会话',
+      }
+    }
+    const realTask = this._findAuthoritativeTask(hostId, cleanAgent)
+    if (!realTask || !matchesPluginWorkspaceScope(plugin, realTask)) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_FORBIDDEN',
+        error: '目标会话不在该外部插件的工作区白名单内，已拒绝访问',
+      }
+    }
+    return { ok: true }
+  }
+
   async streamPanel({ pluginId = '', hostId = '', agentId = '', event = 'manual_trigger', lastOutputOverride = '', signal } = {}) {
-    const ctx = this._findTaskContext(hostId, agentId)
-    const plugin = this._resolvePluginForCall(pluginId, ctx)
+    const prelimCtx = this._findTaskContext(hostId, agentId)
+    const plugin = this._resolvePluginForCall(pluginId, prelimCtx)
     if (!plugin || !plugin.enabled || !plugin.pluginUrl) {
       return { status: 400, json: { ok: false, error: '请先在「设置 → 扩展插件」中启用并填写插件地址' } }
     }
+    const scopeCheck = this._checkAllowedWorkspaceForSession(plugin, hostId, agentId)
+    if (!scopeCheck.ok) {
+      return { status: 403, json: scopeCheck }
+    }
+    const ctx = this._findTaskContext(hostId, agentId, plugin)
     const streamCandidates = resolvePluginEndpointCandidates(plugin.pluginUrl, '/api/panel/stream')
     const primaryStreamUrl = `${plugin.pluginUrl}${streamCandidates[0]}`
     try {
@@ -957,11 +1025,39 @@ export class GoalCopilotBridge {
   }
 
   async runAction({ pluginId = '', hostId = '', agentId = '', actionId = '', payload = null, inputText = '' } = {}) {
-    const ctx = this._findTaskContext(hostId, agentId)
-    const plugin = this._resolvePluginForCall(pluginId, ctx)
+    const prelimCtx = this._findTaskContext(hostId, agentId)
+    const plugin = this._resolvePluginForCall(pluginId, prelimCtx)
     if (!plugin || !plugin.enabled) {
       return { ok: false, error: '外部插件未启用' }
     }
+    // P0 security boundary (fail-closed): strictly enforce allowedWorkspaces for:
+    // (1) active session (even if agentId is omitted!),
+    // (2) every payload.resolvedSessions entry (verified against authoritative Hub task, never trusting client project),
+    // (3) any raw `hostId::agentId` session value embedded in payload.fields.
+    const activeScope = this._checkAllowedWorkspaceForSession(plugin, hostId, agentId)
+    if (!activeScope.ok) return activeScope
+    if (payload && typeof payload === 'object') {
+      if (payload.resolvedSessions && typeof payload.resolvedSessions === 'object') {
+        for (const sess of Object.values(payload.resolvedSessions)) {
+          if (!sess || typeof sess !== 'object') continue
+          const targetScope = this._checkAllowedWorkspaceForSession(plugin, sess.hostId || '', sess.agentId || '')
+          if (!targetScope.ok) return targetScope
+        }
+      }
+      if (payload.fields && typeof payload.fields === 'object') {
+        for (const rawVal of Object.values(payload.fields)) {
+          if (typeof rawVal !== 'string' || !rawVal.includes('::')) continue
+          const sepIdx = rawVal.indexOf('::')
+          const fHost = rawVal.slice(0, sepIdx).trim()
+          const fAgent = rawVal.slice(sepIdx + 2).trim()
+          if (fHost && fAgent) {
+            const fieldScope = this._checkAllowedWorkspaceForSession(plugin, fHost, fAgent)
+            if (!fieldScope.ok) return fieldScope
+          }
+        }
+      }
+    }
+    const ctx = this._findTaskContext(hostId, agentId, plugin)
     const llmConfig = await this._resolveLoopbackBrainLlmConfig(plugin)
     const triggerMeta = this._getTriggerMeta(plugin.id, hostId, agentId)
     const res = await this._fetchPluginJson(plugin, '/api/action', {

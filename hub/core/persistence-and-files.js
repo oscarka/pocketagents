@@ -488,8 +488,40 @@ export const persistenceAndFileMethods = {
         ? task.artifacts.slice(0, isActiveOrTopDisk ? 10 : 3)
         : task.artifacts
       const maxLastOutput = isActiveOrTopDisk ? 1200 : 240
+      const diskPluginToolEvents = Array.isArray(task.pluginToolEvents) && task.pluginToolEvents.length > 0
+        ? (isActiveOrTopDisk
+          ? task.pluginToolEvents.slice(-4)
+          : task.pluginToolEvents.slice(-2).map(ev => {
+            if (!ev?.result || typeof ev.result !== 'object') return ev
+            const {
+              items: _i,
+              folders: _f,
+              summary: _s,
+              notice: _n,
+              message: _m,
+              error: _e,
+              video: _v,
+              topic: rawTopic,
+              ...lightRes
+            } = ev.result
+            const compactTopic = rawTopic && typeof rawTopic === 'object'
+              ? {
+                  ...(rawTopic.id ? { id: String(rawTopic.id).slice(0, 48) } : {}),
+                  ...(rawTopic.status ? { status: String(rawTopic.status).slice(0, 32) } : {}),
+                }
+              : undefined
+            return {
+              ...ev,
+              result: {
+                ...lightRes,
+                ...(compactTopic && Object.keys(compactTopic).length > 0 ? { topic: compactTopic } : {}),
+              },
+            }
+          }))
+        : task.pluginToolEvents
       return {
         ...task,
+        ...(diskPluginToolEvents !== undefined ? { pluginToolEvents: diskPluginToolEvents } : {}),
         lastOutput: typeof task.lastOutput === 'string' && task.lastOutput.length > maxLastOutput
           ? task.lastOutput.slice(0, maxLastOutput)
           : task.lastOutput,

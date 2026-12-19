@@ -255,6 +255,13 @@ export function createGoalCopilotUi(deps) {
   function getPluginSummaryText() {
     const enabledHttp = getEnabledPlugins()
     const enabledPa = getInstalledPocketAgentsPlugins().filter(p => p.enabled)
+    // Deduplicate ONLY exact same-ID pairs where the PA plugin explicitly links studioPanel.externalPluginId === p.id
+    const linkedPaIds = new Set(
+      enabledPa
+        .filter(p => p?.id && p?.studioPanel?.externalPluginId === p.id)
+        .map(p => String(p.id).trim().toLowerCase())
+    )
+    const distinctHttp = enabledHttp.filter(p => !linkedPaIds.has(String(p?.id || '').trim().toLowerCase()))
     if (enabledPa.length === 0) {
       if (enabledHttp.length === 0) return '未启用'
       if (enabledHttp.length === 1) {
@@ -269,12 +276,12 @@ export function createGoalCopilotUi(deps) {
       const connectedCount = enabledHttp.filter(p => healthByPluginId[p.id]?.connected).length
       return `已启用 ${enabledHttp.length} 个（${connectedCount} 已连通）`
     }
-    if (enabledHttp.length === 0) {
+    if (distinctHttp.length === 0) {
       return enabledPa.length === 1
         ? `已启用 · ${enabledPa[0].name || enabledPa[0].id}`
         : `已启用 ${enabledPa.length} 个插件包`
     }
-    return `已启用 ${enabledPa.length + enabledHttp.length} 个`
+    return `已启用 ${enabledPa.length + distinctHttp.length} 个`
   }
 
   function getPluginConfig() {
@@ -777,10 +784,26 @@ export function createGoalCopilotUi(deps) {
     if (!session) return []
     const matchingHttp = getMatchingPluginsForSession(session)
     const matchingPa = getEnabledPocketAgentsStudioPluginsForSession(session)
+    // Deduplicate ONLY exact same-ID GitHub Studio + HTTP External Plugin pairs that explicitly declare
+    // studioPanel.externalPluginId === p.id so a foreign plugin can never hide an unrelated HTTP plugin.
+    const linkedPaIds = new Set(
+      matchingPa
+        .filter(p => p?.id && p?.studioPanel?.externalPluginId === p.id)
+        .map(p => String(p.id).trim().toLowerCase())
+    )
+    const visibleHttp = matchingHttp.filter(
+      p => !linkedPaIds.has(String(p?.id || '').trim().toLowerCase())
+    )
     const items = [
       ...matchingPa.map(p => {
         const matchedEvs = getMatchingPaToolEvents(p, session)
         const lastEv = matchedEvs.at(-1) || null
+        const hasLinkedHttp = Boolean(p?.id && p?.studioPanel?.externalPluginId === p.id)
+        const pKey = hasLinkedHttp ? makePluginKey(p.id, session.hostId, session.id) : ''
+        const linkedPnl = pKey ? panelByKey[pKey] : null
+        const linkedSt = pKey ? streamingByKey[pKey] : null
+        const linkedHttpActive = Boolean(linkedPnl || linkedSt?.active)
+        const linkedAt = Number(linkedPnl?.updatedAt || linkedPnl?.at || linkedSt?.at || 0)
         return {
           kind: 'pa',
           id: `pa:${session.hostId || ''}:${p.id}`,
@@ -790,13 +813,13 @@ export function createGoalCopilotUi(deps) {
           label: p.shortLabel || `${p.icon || '🧩'} ${p.name || p.id}`,
           name: p.name || p.id,
           description: p.description || p.studioPanel?.subtitle || '',
-          active: matchedEvs.length > 0,
-          eventCount: matchedEvs.length,
-          lastAt: Number(lastEv?.at || 0),
+          active: matchedEvs.length > 0 || linkedHttpActive,
+          eventCount: matchedEvs.length + (linkedPnl ? 1 : 0),
+          lastAt: Math.max(Number(lastEv?.at || 0), linkedAt),
           plugin: p,
         }
       }),
-      ...matchingHttp.map(p => {
+      ...visibleHttp.map(p => {
         const pKey = makePluginKey(p.id, session.hostId, session.id)
         const pnl = panelByKey[pKey]
         const st = streamingByKey[pKey]
@@ -891,6 +914,8 @@ export function createGoalCopilotUi(deps) {
       const latestAt = evs.reduce((mx, ev) => Math.max(mx, Number(ev?.at || 0)), 0)
       cards.push({
         id: `pa:${p.id}`,
+        pluginId: p.id,
+        kind: 'pa',
         label: p.shortLabel || `${p.icon || '🧩'} ${p.name || p.id}`,
         html,
         latestAt,
@@ -904,10 +929,24 @@ export function createGoalCopilotUi(deps) {
       const st = streamingByKey[pKey]
       cards.push({
         id: `http:${p.id}`,
+        pluginId: p.id,
+        kind: 'http',
         label: getPluginLabel(p),
         html,
         latestAt: Number(pnl?.updatedAt || pnl?.at || st?.at || 0),
       })
+    }
+    if (cards.length > 1) {
+      const countsByPid = new Map()
+      for (const c of cards) {
+        const k = String(c.pluginId || '').toLowerCase()
+        countsByPid.set(k, (countsByPid.get(k) || 0) + 1)
+      }
+      for (const c of cards) {
+        if ((countsByPid.get(String(c.pluginId || '').toLowerCase()) || 0) > 1) {
+          c.label = `${c.label}${c.kind === 'pa' ? ' · 状态' : ' · 面板'}`
+        }
+      }
     }
 
     if (cards.length === 0) {
@@ -1277,6 +1316,12 @@ export function createGoalCopilotUi(deps) {
   return {
     refreshConfig,
     getPluginConfig,
+    getPluginHealth: id => healthByPluginId[id] || null,
+    refreshPanel: (pluginId = '', sessionArg = null) => {
+      const s = sessionArg || deps.getActiveSession?.()
+      if (!s) return Promise.resolve()
+      return requestPanel(s, 'manual_trigger', pluginId)
+    },
     getPluginSummaryText,
     savePluginConfig,
     savePluginEntry,
