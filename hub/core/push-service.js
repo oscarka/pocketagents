@@ -8,7 +8,7 @@ export const pushServiceMethods = {
     return this.vapidKeys.publicKey
   },
 
-  addPushSubscription({ subscription, deviceName = 'iPhone / Web App', userAgent = '' } = {}) {
+  addPushSubscription({ subscription, deviceName = 'iPhone / Web App', userAgent = '', ownerMemberId = '' } = {}) {
     if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
       return { ok: false, error: '无效的 Web Push 订阅数据（缺少 endpoint 或 p256dh/auth 密钥）' }
     }
@@ -43,6 +43,7 @@ export const pushServiceMethods = {
       },
       deviceName: String(deviceName || 'iPhone / Web App').slice(0, 64),
       userAgent: String(userAgent || '').slice(0, 160),
+      ownerMemberId: String(ownerMemberId || '').trim(),
       createdAt: existing?.createdAt || this.now(),
       updatedAt: this.now(),
       lastSentAt: existing?.lastSentAt || 0,
@@ -62,10 +63,14 @@ export const pushServiceMethods = {
     }
   },
 
-  removePushSubscription(idOrEndpoint) {
+  removePushSubscription(idOrEndpoint, { ownerMemberId = null } = {}) {
     const target = String(idOrEndpoint ?? '').trim()
     if (!target) return { ok: false }
+    const canDelete = sub =>
+      ownerMemberId === null || String(sub?.ownerMemberId || '') === String(ownerMemberId || '')
     if (this.pushSubscriptions.has(target)) {
+      const sub = this.pushSubscriptions.get(target)
+      if (!canDelete(sub)) return { ok: false, forbidden: true }
       this.unsubscribedEndpoints.add(target)
       this.pushSubscriptions.delete(target)
       void this.persist()
@@ -74,6 +79,7 @@ export const pushServiceMethods = {
     }
     for (const [ep, sub] of this.pushSubscriptions) {
       if (sub.id === target) {
+        if (!canDelete(sub)) return { ok: false, forbidden: true }
         this.unsubscribedEndpoints.add(ep)
         this.pushSubscriptions.delete(ep)
         void this.persist()
@@ -84,8 +90,10 @@ export const pushServiceMethods = {
     return { ok: false }
   },
 
-  listPushSubscriptions() {
-    return [...this.pushSubscriptions.values()].map(sub => ({
+  listPushSubscriptions({ ownerMemberId = null } = {}) {
+    return [...this.pushSubscriptions.values()]
+      .filter(sub => ownerMemberId === null || String(sub?.ownerMemberId || '') === String(ownerMemberId || ''))
+      .map(sub => ({
       id: sub.id,
       deviceName: sub.deviceName,
       endpointHost: sub.endpointHost,
@@ -101,6 +109,7 @@ export const pushServiceMethods = {
     bundleId = '',
     appVersion = '',
     userAgent = '',
+    ownerMemberId = '',
   } = {}) {
     const cleanToken = String(deviceToken ?? '').replace(/[^0-9a-fA-F]/g, '').toLowerCase()
     if (cleanToken.length < 32 || cleanToken.length > 512) {
@@ -118,6 +127,7 @@ export const pushServiceMethods = {
       bundleId: String(bundleId || this.apnsConfig?.bundleId || '').slice(0, 128),
       appVersion: String(appVersion || '').slice(0, 32),
       userAgent: String(userAgent || '').slice(0, 160),
+      ownerMemberId: String(ownerMemberId || '').trim(),
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       lastSentAt: existing?.lastSentAt || 0,
@@ -139,11 +149,15 @@ export const pushServiceMethods = {
     }
   },
 
-  removeApnsDevice(idOrToken) {
+  removeApnsDevice(idOrToken, { ownerMemberId = null } = {}) {
     const raw = String(idOrToken ?? '').trim()
     if (!raw) return { ok: false }
+    const canDelete = dev =>
+      ownerMemberId === null || String(dev?.ownerMemberId || '') === String(ownerMemberId || '')
     const cleanToken = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase()
     if (cleanToken && this.apnsDevices.has(cleanToken)) {
+      const dev = this.apnsDevices.get(cleanToken)
+      if (!canDelete(dev)) return { ok: false, forbidden: true }
       this.apnsDevices.delete(cleanToken)
       void this.persist()
       this.emitStateChange('apns_unsubscribed')
@@ -151,6 +165,7 @@ export const pushServiceMethods = {
     }
     for (const [tok, dev] of this.apnsDevices) {
       if (dev.id === raw) {
+        if (!canDelete(dev)) return { ok: false, forbidden: true }
         this.apnsDevices.delete(tok)
         void this.persist()
         this.emitStateChange('apns_unsubscribed')
@@ -160,8 +175,10 @@ export const pushServiceMethods = {
     return { ok: false }
   },
 
-  listApnsDevices() {
-    return [...this.apnsDevices.values()].map(dev => ({
+  listApnsDevices({ ownerMemberId = null } = {}) {
+    return [...this.apnsDevices.values()]
+      .filter(dev => ownerMemberId === null || String(dev?.ownerMemberId || '') === String(ownerMemberId || ''))
+      .map(dev => ({
       id: dev.id,
       deviceName: dev.deviceName,
       tokenPreview: dev.tokenPreview || `${dev.deviceToken.slice(0, 8)}…${dev.deviceToken.slice(-6)}`,
@@ -173,8 +190,11 @@ export const pushServiceMethods = {
     }))
   },
 
-  async broadcastApnsPush(payloadObj = {}, { skipPersist = false } = {}) {
-    const devices = [...this.apnsDevices.values()]
+  async broadcastApnsPush(payloadObj = {}, { skipPersist = false, targetMemberId = '' } = {}) {
+    const cleanTarget = String(targetMemberId || '').trim()
+    const devices = [...this.apnsDevices.values()].filter(
+      dev => String(dev?.ownerMemberId || '') === cleanTarget,
+    )
     const apnsStatus = getApnsPublicStatus(this.apnsConfig)
     if (devices.length === 0) {
       return {
@@ -226,12 +246,18 @@ export const pushServiceMethods = {
     }
   },
 
-  async broadcastWebPush(payloadObj = {}) {
-    const subs = [...this.pushSubscriptions.values()]
-    const apnsCount = this.apnsDevices.size
+  async broadcastWebPush(payloadObj = {}, { targetMemberId = '' } = {}) {
+    const cleanTarget = String(targetMemberId || '').trim()
+    const subs = [...this.pushSubscriptions.values()].filter(
+      sub => String(sub?.ownerMemberId || '') === cleanTarget,
+    )
+    const apnsCount = [...this.apnsDevices.values()].filter(
+      dev => String(dev?.ownerMemberId || '') === cleanTarget,
+    ).length
     const record = {
       id: `push-${randomBytes(4).toString('hex')}`,
       at: this.now(),
+      ownerMemberId: cleanTarget,
       title: payloadObj.title || 'DSH 通知',
       body: payloadObj.body || '',
       tag: payloadObj.tag || 'dsh-notify',
@@ -278,7 +304,7 @@ export const pushServiceMethods = {
         }),
       ),
       apnsCount > 0
-        ? this.broadcastApnsPush(payloadObj, { skipPersist: true }).catch(() => ({
+        ? this.broadcastApnsPush(payloadObj, { skipPersist: true, targetMemberId: cleanTarget }).catch(() => ({
           sentCount: 0,
           totalDevices: 0,
           results: [],
@@ -318,8 +344,9 @@ export const pushServiceMethods = {
     }
   },
 
-  computeActionableBadgeCount(currentApprovalsCount = 0) {
+  computeActionableBadgeCount(currentApprovalsCount = 0, { targetMemberId = '' } = {}) {
     const now = this.now()
+    const cleanTarget = String(targetMemberId || '').trim()
     const BADGE_UNREAD_MAX_AGE_MS = 24 * 3600_000
     const onlineActionableIdleTaskMap = new Map()
     const onlineApprovalSessionIds = new Set()
@@ -349,6 +376,10 @@ export const pushServiceMethods = {
         }
         const matchedTask = app?.agentId ? taskById.get(String(app.agentId)) : null
         if (matchedTask && shouldSuppressTaskPush(matchedTask)) continue
+        const appOwner = String(
+          app?.ownerMemberId || matchedTask?.ownerMemberId || this.getSessionOwner?.(host.hostId, app?.agentId) || '',
+        ).trim()
+        if (appOwner !== cleanTarget) continue
         onlineApprovalsTotal += 1
         if (app?.agentId) {
           const aid = String(app.agentId)
@@ -359,6 +390,8 @@ export const pushServiceMethods = {
 
       for (const t of tasks) {
         if (!t?.id || shouldSuppressTaskPush(t)) continue
+        const taskOwner = String(t.ownerMemberId || this.getSessionOwner?.(host.hostId, t.id) || '').trim()
+        if (taskOwner !== cleanTarget) continue
         const tid = String(t.id)
         const st = String(t.status || 'unknown')
         const isActiveNow =
@@ -453,11 +486,17 @@ export const pushServiceMethods = {
           ...(opt && typeof opt === 'object' && opt.isSyntheticAlways ? { isSyntheticAlways: true } : {}),
         }))
         : undefined
+      const appOwnerMemberId = String(
+        app.ownerMemberId || matchedTask?.ownerMemberId || this.getSessionOwner?.(hostId, app.agentId) || '',
+      ).trim()
+      const ownedApprovalsLen = Array.isArray(activeApprovalsLen)
+        ? activeApprovalsLen.filter(a => String(a?.ownerMemberId || this.getSessionOwner?.(hostId, a?.agentId) || '').trim() === appOwnerMemberId).length
+        : (appOwnerMemberId ? 1 : activeApprovalsLen)
       void this.broadcastWebPush({
         title: formatted.title,
         body: formatted.body,
         tag: formatted.tag,
-        badgeCount: this.computeActionableBadgeCount(activeApprovalsLen),
+        badgeCount: this.computeActionableBadgeCount(ownedApprovalsLen, { targetMemberId: appOwnerMemberId }),
         data: {
           type: 'approval',
           hostId,
@@ -474,7 +513,7 @@ export const pushServiceMethods = {
           ...(compactPushOptions ? { options: compactPushOptions } : {}),
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(app.agentId || '')}`,
         },
-      })
+      }, { targetMemberId: appOwnerMemberId })
     }
 
     // 1. Check for new pending approvals or selection questions
@@ -507,12 +546,12 @@ export const pushServiceMethods = {
             ? curHost.bridgeState.tasks
             : []
           const curTask = curTasks.find(t => t?.id === curApp.agentId) || null
-          pushApprovalNow(curApp, curTask, curApprovals.length)
+          pushApprovalNow(curApp, curTask, curApprovals)
         }, 1500)
         timer.unref?.()
         this.pendingApprovalPushTimers.set(pendingKey, { hostId, code: app.code, timer })
       } else {
-        pushApprovalNow(app, matchedTask, approvals.length)
+        pushApprovalNow(app, matchedTask, approvals)
       }
     }
 
@@ -588,11 +627,17 @@ export const pushServiceMethods = {
         task: targetTask,
       })
       const turnKey = `c${targetTask.lastStepIndex ?? targetTask.lastConclusionAt ?? conclusionAt}`
+      const taskOwnerMemberId = String(
+        targetTask.ownerMemberId || this.getSessionOwner?.(hostId, targetTask.id) || '',
+      ).trim()
+      const ownedApprovalsCount = Array.isArray(targetApprovals)
+        ? targetApprovals.filter(a => String(a?.ownerMemberId || this.getSessionOwner?.(hostId, a?.agentId) || '').trim() === taskOwnerMemberId).length
+        : 0
       void this.broadcastWebPush({
         title: formatted.title,
         body: formatted.body,
         tag: formatted.tag,
-        badgeCount: this.computeActionableBadgeCount(Array.isArray(targetApprovals) ? targetApprovals.length : 0),
+        badgeCount: this.computeActionableBadgeCount(ownedApprovalsCount, { targetMemberId: taskOwnerMemberId }),
         data: {
           type: 'completed',
           hostId,
@@ -601,10 +646,12 @@ export const pushServiceMethods = {
           turnKey,
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(targetTask.id)}`,
         },
-      })
-      try {
-        this.onTaskCompleted?.({ hostId, hostName: targetHostName, task: targetTask, approvals: targetApprovals })
-      } catch { }
+      }, { targetMemberId: taskOwnerMemberId })
+      if (!taskOwnerMemberId) {
+        try {
+          this.onTaskCompleted?.({ hostId, hostName: targetHostName, task: targetTask, approvals: targetApprovals })
+        } catch { }
+      }
       if (fromTimer) {
         void this.persist()
         this.emitStateChange('task_concluded')
@@ -654,11 +701,17 @@ export const pushServiceMethods = {
         task: targetTask,
       })
       const turnKey = `f${targetTask.lastStepIndex ?? targetTask.lastInterruptedAt ?? interruptedAt}`
+      const failOwnerMemberId = String(
+        targetTask.ownerMemberId || this.getSessionOwner?.(hostId, targetTask.id) || '',
+      ).trim()
+      const ownedFailApprovalsCount = Array.isArray(targetApprovals)
+        ? targetApprovals.filter(a => String(a?.ownerMemberId || this.getSessionOwner?.(hostId, a?.agentId) || '').trim() === failOwnerMemberId).length
+        : 0
       void this.broadcastWebPush({
         title: formatted.title,
         body: formatted.body,
         tag: formatted.tag,
-        badgeCount: this.computeActionableBadgeCount(Array.isArray(targetApprovals) ? targetApprovals.length : 0),
+        badgeCount: this.computeActionableBadgeCount(ownedFailApprovalsCount, { targetMemberId: failOwnerMemberId }),
         data: {
           type: 'failed',
           hostId,
@@ -667,7 +720,7 @@ export const pushServiceMethods = {
           turnKey,
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(targetTask.id)}`,
         },
-      })
+      }, { targetMemberId: failOwnerMemberId })
       if (fromTimer) {
         void this.persist()
         this.emitStateChange('task_interrupted')

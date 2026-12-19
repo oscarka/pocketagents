@@ -496,6 +496,18 @@ export const commandsAndSharesMethods = {
       })
     }
     host.commands.push(cmd)
+    if (!this.commandOwnersById) this.commandOwnersById = new Map()
+    this.commandOwnersById.set(cmd.id, {
+      hostId: cleanHostId,
+      ownerMemberId: String(cmd.ownerMemberId || '').trim(),
+      type: cmdType,
+      at: now,
+    })
+    while (this.commandOwnersById.size > 600) {
+      const oldest = this.commandOwnersById.keys().next().value
+      if (!oldest) break
+      this.commandOwnersById.delete(oldest)
+    }
     if (cmd.silentPreview) {
       this.silentPreviewCommandIds = this.silentPreviewCommandIds || new Set()
       this.silentPreviewCommandIds.add(cmd.id)
@@ -715,6 +727,11 @@ export const commandsAndSharesMethods = {
     this._cachedFullStateLite = null
     const now = this.now()
     const host = this.hosts.get(hostId)
+    const cmdOwnerMeta = res?.id ? this.commandOwnersById?.get(String(res.id)) : null
+    const ownerMemberId = String(res?.ownerMemberId || cmdOwnerMeta?.ownerMemberId || '').trim()
+    if (res.type === 'new_session' && res.ok && res.agentId && ownerMemberId) {
+      this.setSessionOwner?.(hostId, res.agentId, ownerMemberId)
+    }
     if (res.type === 'revert_to_step' && res.ok && res.agentId) {
       this.fullTranscriptCache.delete(`${hostId}:${res.agentId}`)
       this.transcriptStore?.delete(hostId, res.agentId)

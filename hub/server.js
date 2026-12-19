@@ -731,7 +731,7 @@ export function createHubServer({
   function hasAdminTrustedDevices() {
     if (!hub.trustedDevices || hub.trustedDevices.size === 0) return false
     for (const dev of hub.trustedDevices.values()) {
-      if (dev?.scope !== 'device') return true
+      if (dev?.scope !== 'device' && dev?.scope !== 'member') return true
     }
     return false
   }
@@ -740,13 +740,85 @@ export function createHubServer({
     if (!expectedToken) return !requireToken
     const dev = getAuthenticatedDevice(headers, urlObj)
     if (dev) {
-      // Hardware / FoloToy device-scoped tokens can ONLY access `/api/device/*` endpoints
-      return dev.scope !== 'device'
+      // Hardware (`device`) and shared (`member`) tokens NEVER have Admin privileges
+      return dev.scope !== 'device' && dev.scope !== 'member'
     }
     if (hub.deviceApprovalEnabled && hasAdminTrustedDevices()) {
       return false
     }
     return checkMasterToken(headers, urlObj)
+  }
+
+  function getAuthenticatedMember(headers = {}, urlObj) {
+    const dev = getAuthenticatedDevice(headers, urlObj)
+    if (dev && dev.scope === 'member' && dev.memberId) {
+      return hub.getActiveMember?.(dev.memberId) || null
+    }
+    const candidate = extractCandidateToken(headers, urlObj)
+    if (!candidate || candidate.startsWith('dev_') || candidate.startsWith('hst_')) return null
+    const passCheck = hub.verifyMemberPassword?.(candidate)
+    if (passCheck?.ok && passCheck.member) {
+      return passCheck.member
+    }
+    return null
+  }
+
+  function resolveCallerAuth(headers = {}, urlObj) {
+    if (checkAuth(headers, urlObj)) {
+      return {
+        ok: true,
+        role: 'admin',
+        isAdmin: true,
+        isMember: false,
+        memberId: '',
+        member: null,
+        device: getAuthenticatedDevice(headers, urlObj),
+      }
+    }
+    const member = getAuthenticatedMember(headers, urlObj)
+    if (member) {
+      return {
+        ok: true,
+        role: 'member',
+        isAdmin: false,
+        isMember: true,
+        memberId: member.id,
+        member,
+        device: getAuthenticatedDevice(headers, urlObj),
+      }
+    }
+    return {
+      ok: false,
+      role: 'none',
+      isAdmin: false,
+      isMember: false,
+      memberId: '',
+      member: null,
+      device: null,
+    }
+  }
+
+  function isMemberAllowedApiRoute(method = 'GET', pathname = '') {
+    if (method === 'GET' && (pathname === '/api/state' || pathname === '/api/events')) return true
+    if (method === 'POST' && /^\/api\/hosts\/[^/]+\/command$/.test(pathname)) return true
+    if (method === 'GET' && /^\/api\/hosts\/[^/]+\/sessions\/[^/]+\/transcript$/.test(pathname)) return true
+    if ((method === 'GET' || method === 'HEAD') && /^\/api\/hosts\/[^/]+\/fs\/(list|read|stream)$/.test(pathname)) return true
+    if ((method === 'GET' || method === 'HEAD') && /^\/api\/hosts\/[^/]+\/fs\/hls\/(?:master\.m3u8|index\.m3u8|seg_\d{5}\.ts)$/.test(pathname)) return true
+    if (method === 'POST' && /^\/api\/hosts\/[^/]+\/fs\/rtc-offer$/.test(pathname)) return true
+    if ((method === 'GET' || method === 'HEAD') && /^\/api\/hosts\/[^/]+\/file-preview$/.test(pathname)) return true
+    if ((method === 'GET' || method === 'DELETE') && /^\/api\/commands\/[^/]+$/.test(pathname)) return true
+    if (method === 'POST' && /^\/api\/commands\/[^/]+\/cancel$/.test(pathname)) return true
+    if (method === 'POST' && (pathname === '/api/sessions/read' || pathname === '/api/sessions/pin')) return true
+    if (method === 'GET' && (pathname === '/api/push/vapid-public-key' || pathname === '/api/push/apns/status')) return true
+    if (method === 'POST' && (
+      pathname === '/api/push/subscribe' ||
+      pathname === '/api/push/unsubscribe' ||
+      pathname === '/api/push/test' ||
+      pathname === '/api/push/apns/subscribe' ||
+      pathname === '/api/push/apns/unsubscribe' ||
+      pathname === '/api/push/apns/test'
+    )) return true
+    return false
   }
 
   function checkDeviceApiAuth(headers = {}, urlObj) {
@@ -758,7 +830,7 @@ export function createHubServer({
   function checkHostOrAdminAuth(headers = {}, urlObj, hostId = '', { allowPending = false } = {}) {
     const dev = getAuthenticatedDevice(headers, urlObj)
     const isAdminAllowed = hub.deviceApprovalEnabled
-      ? Boolean(dev && dev.scope !== 'device')
+      ? Boolean(dev && dev.scope !== 'device' && dev.scope !== 'member')
       : checkAuth(headers, urlObj)
     if (isAdminAllowed) return true
     const candidate = extractCandidateToken(headers, urlObj)
@@ -776,6 +848,10 @@ export function createHubServer({
 
   function checkMediaOrAdminAuth(headers = {}, urlObj, scope = null) {
     if (checkAuth(headers, urlObj)) return true
+    const member = getAuthenticatedMember(headers, urlObj)
+    if (member && (!scope?.hostId || hub.canMemberAccessHost(member, scope.hostId))) {
+      return true
+    }
     const mt = urlObj ? String(urlObj.searchParams.get('mt') ?? '').trim() : ''
     if (mt && hub.verifyMediaTicket(mt, undefined, scope)) return true
     return false
@@ -1235,6 +1311,35 @@ export function createHubServer({
       const clientKey = reqClientIp
       const outcome = hub.exchangePairingCode(body.code, { clientKey })
       if (!outcome.ok) return { status: outcome.rateLimited ? 429 : 401, json: outcome }
+      // Member pairing code: strictly mint a member-scoped device token and NEVER return master HUB_TOKEN!
+      if (outcome.memberId) {
+        const member = hub.getActiveMember?.(outcome.memberId)
+        if (!member) {
+          return {
+            status: 403,
+            json: { ok: false, code: 'MEMBER_DISABLED', error: '该共享邀请已失效或成员已被暂停' },
+          }
+        }
+        const reg = hub.registerTrustedDevice({
+          deviceId: body?.deviceId || '',
+          name: body?.deviceName || `${member.name} 的设备`,
+          userAgent: headers['user-agent'] || '',
+          ip: reqClientIp,
+          scope: 'member',
+          memberId: member.id,
+        })
+        return {
+          status: 200,
+          json: {
+            ...outcome,
+            role: 'member',
+            member: hub.getPublicMemberProfile(member),
+            token: reg.deviceToken,
+            deviceToken: reg.deviceToken,
+            deviceId: reg.device.id,
+          },
+        }
+      }
       // Pairing codes are generated on an already-trusted phone, so mint an approved device token when device approval is enabled (or client passes deviceId)
       if (hub.deviceApprovalEnabled || body?.deviceId) {
         const reg = hub.registerTrustedDevice({
@@ -1247,6 +1352,7 @@ export function createHubServer({
           status: 200,
           json: {
             ...outcome,
+            role: 'admin',
             token: hub.deviceApprovalEnabled ? reg.deviceToken : expectedToken,
             deviceToken: reg.deviceToken,
             deviceId: reg.device.id,
@@ -1257,6 +1363,7 @@ export function createHubServer({
         status: 200,
         json: {
           ...outcome,
+          role: 'admin',
           token: expectedToken,
         },
       }
@@ -1301,23 +1408,42 @@ export function createHubServer({
         }
       }
       const existingDev = getAuthenticatedDevice(headers, urlObj)
-      if (existingDev) {
+      if (existingDev && existingDev.scope !== 'device') {
         authVerifyFailBuckets.delete(clientKey)
-        return {
-          status: 200,
-          json: {
-            ok: true,
-            authRequired: Boolean(expectedToken),
-            deviceApproved: true,
-            deviceId: existingDev.id,
-            deviceApprovalEnabled: Boolean(hub.deviceApprovalEnabled),
-          },
+        if (existingDev.scope === 'member') {
+          const activeMem = hub.getActiveMember?.(existingDev.memberId)
+          if (activeMem) {
+            return {
+              status: 200,
+              json: {
+                ok: true,
+                role: 'member',
+                member: hub.getPublicMemberProfile(activeMem),
+                authRequired: Boolean(expectedToken),
+                deviceApproved: true,
+                deviceId: existingDev.id,
+                deviceApprovalEnabled: false,
+              },
+            }
+          }
+        } else {
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              role: 'admin',
+              authRequired: Boolean(expectedToken),
+              deviceApproved: true,
+              deviceId: existingDev.id,
+              deviceApprovalEnabled: Boolean(hub.deviceApprovalEnabled),
+            },
+          }
         }
       }
       const masterOk = checkMasterToken(headers, urlObj)
       if (masterOk) {
         authVerifyFailBuckets.delete(clientKey)
-        if (hub.deviceApprovalEnabled && hub.trustedDevices.size > 0) {
+        if (hub.deviceApprovalEnabled && hasAdminTrustedDevices()) {
           const pending = hub.createPendingDeviceLogin({
             deviceId: body?.deviceId || headers['x-device-id'] || '',
             name: body?.deviceName || headers['x-device-name'] || '新浏览器设备',
@@ -1349,6 +1475,7 @@ export function createHubServer({
             status: 200,
             json: {
               ok: true,
+              role: 'admin',
               authRequired: Boolean(expectedToken),
               deviceToken: reg.deviceToken,
               deviceId: reg.device.id,
@@ -1358,7 +1485,44 @@ export function createHubServer({
         }
         return {
           status: 200,
-          json: { ok: true, authRequired: Boolean(expectedToken), deviceApprovalEnabled: Boolean(hub.deviceApprovalEnabled) },
+          json: { ok: true, role: 'admin', authRequired: Boolean(expectedToken), deviceApprovalEnabled: Boolean(hub.deviceApprovalEnabled) },
+        }
+      }
+      const candidateSecret = extractCandidateToken(headers, urlObj)
+      const memberCheck = candidateSecret ? hub.verifyMemberPassword?.(candidateSecret) : null
+      if (memberCheck?.disabled) {
+        authVerifyFailBuckets.delete(clientKey)
+        return {
+          status: 403,
+          json: {
+            ok: false,
+            code: 'MEMBER_DISABLED',
+            error: '该共享访问权限已被管理员暂停，请联系管理员重新开启',
+            authRequired: Boolean(expectedToken),
+          },
+        }
+      }
+      if (memberCheck?.ok && memberCheck.member) {
+        authVerifyFailBuckets.delete(clientKey)
+        const reg = hub.registerTrustedDevice({
+          deviceId: body?.deviceId || headers['x-device-id'] || '',
+          name: body?.deviceName || headers['x-device-name'] || `${memberCheck.member.name} 的设备`,
+          userAgent: headers['user-agent'] || '',
+          ip: reqClientIp,
+          scope: 'member',
+          memberId: memberCheck.member.id,
+        })
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            role: 'member',
+            member: hub.getPublicMemberProfile(memberCheck.member),
+            authRequired: Boolean(expectedToken),
+            deviceToken: reg.deviceToken,
+            deviceId: reg.device.id,
+            deviceApprovalEnabled: false,
+          },
         }
       }
       recentFails.push(nowMs)
@@ -1388,7 +1552,10 @@ export function createHubServer({
       // or that specific host's dedicated signed hostToken (NEVER bare master HUB_TOKEN when device approval is enabled).
       if (method === 'POST' && pathname === '/api/heartbeat') {
         const targetHostId = String(body?.hostId ?? '').trim()
-        const isAdminDevice = Boolean(getAuthenticatedDevice(headers, urlObj))
+        const isAdminDevice = Boolean((() => {
+        const d = getAuthenticatedDevice(headers, urlObj)
+        return d && d.scope !== 'device' && d.scope !== 'member'
+      })())
         const isAdminReq = hub.deviceApprovalEnabled ? isAdminDevice : checkAuth(headers, urlObj)
         if (!isAdminReq && (!targetHostId || !checkHostOrAdminAuth(headers, urlObj, targetHostId, { allowPending: true }))) {
           recordApiAuthFailure(reqClientIp)
@@ -1541,6 +1708,8 @@ export function createHubServer({
         || ((method === 'GET' || method === 'POST') && pathname === '/api/device/tts-pcm')
 
       let sharedAuth = { ok: false, isAdmin: false, authHostId: '' }
+      const callerAuth = resolveCallerAuth(headers, urlObj)
+      let activeMediaMember = callerAuth.isMember ? callerAuth.member : null
       if (isSharedHostEndpoint) {
         const claimedHostId = String(body?.hostId || body?.fromHostId || body?.meta?.hostId || '').trim()
         sharedAuth = resolveHostOrAdminIdentity(headers, urlObj, claimedHostId)
@@ -1584,7 +1753,24 @@ export function createHubServer({
             },
           }
         }
-      } else if (!checkAuth(headers, urlObj)) {
+        if (!callerAuth.isAdmin && !activeMediaMember) {
+          const mtRaw = urlObj ? String(urlObj.searchParams.get('mt') ?? '').trim() : ''
+          if (mtRaw.startsWith('mt3.')) {
+            activeMediaMember = hub.resolveMemberFromMediaTicket?.(mtRaw, undefined, { hostId: mediaHostId }) || null
+          }
+        }
+      } else if (callerAuth.isMember) {
+        if (!isMemberAllowedApiRoute(method, pathname)) {
+          return {
+            status: 403,
+            json: {
+              ok: false,
+              code: 'ADMIN_ONLY',
+              error: '该操作仅限管理员执行',
+            },
+          }
+        }
+      } else if (!callerAuth.isAdmin) {
         const scopedDev = getAuthenticatedDevice(headers, urlObj)
         if (scopedDev && scopedDev.scope === 'device') {
           noteSecurityIncident({
@@ -1635,6 +1821,55 @@ export function createHubServer({
         }
       }
 
+      // Admin-only Multi-Member Sharing Management API
+      if (pathname === '/api/members' && method === 'GET') {
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            members: hub.listMembersForAdmin(),
+          },
+        }
+      }
+      if (pathname === '/api/members' && method === 'POST') {
+        const outcome = hub.createMember(body || {})
+        return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+      }
+      const memberRotateMatch = /^\/api\/members\/([^/]+)\/rotate-password$/.exec(pathname)
+      if (method === 'POST' && memberRotateMatch) {
+        const memberId = decodeURIComponent(memberRotateMatch[1])
+        const outcome = hub.rotateMemberPassword(memberId, body || {})
+        return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+      }
+      const memberPairMatch = /^\/api\/members\/([^/]+)\/pairing$/.exec(pathname)
+      if (method === 'POST' && memberPairMatch) {
+        const memberId = decodeURIComponent(memberPairMatch[1])
+        const outcome = hub.createMemberPairingCode(memberId, body || {})
+        const reqPort = Number(urlObj.port || process.env.PORT || process.env.HUB_PORT || 8080)
+        return {
+          status: outcome.ok ? 200 : outcome.statusCode || 400,
+          json: outcome.ok ? { ...outcome, lanOrigins: detectLanOrigins(reqPort, { scheme }) } : outcome,
+        }
+      }
+      const memberRevokeMatch = /^\/api\/members\/([^/]+)\/revoke-devices$/.exec(pathname)
+      if (method === 'POST' && memberRevokeMatch) {
+        const memberId = decodeURIComponent(memberRevokeMatch[1])
+        const outcome = hub.revokeMemberDevices(memberId)
+        return { status: 200, json: outcome }
+      }
+      const memberItemMatch = /^\/api\/members\/([^/]+)$/.exec(pathname)
+      if (memberItemMatch) {
+        const memberId = decodeURIComponent(memberItemMatch[1])
+        if (method === 'PATCH' || method === 'POST') {
+          const outcome = hub.updateMember(memberId, body || {})
+          return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+        }
+        if (method === 'DELETE') {
+          const outcome = hub.deleteMember(memberId)
+          return { status: outcome.ok ? 200 : outcome.statusCode || 404, json: outcome }
+        }
+      }
+
       if ((method === 'GET' || method === 'POST') && pathname === '/api/hosts/enrollment') {
         const forceNew = method === 'POST' && Boolean(body?.forceNew ?? true)
         const enrollment = hub.getOrCreateEnrollmentCode({
@@ -1655,11 +1890,38 @@ export function createHubServer({
       }
 
       if (method === 'POST' && pathname === '/api/sessions/read') {
+        if (callerAuth.isMember) {
+          const sid = String(body?.sessionId ?? '').trim()
+          const found = hub.findSessionOwnerAcrossHosts(sid, callerAuth.member.allowedHostIds)
+          if (!found.ownerMemberId || found.ownerMemberId !== callerAuth.memberId) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权操作该会话' } }
+          }
+        }
         const outcome = hub.markSessionRead(body || {})
         return { status: outcome.ok ? 200 : 400, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/sessions/pin') {
+        if (callerAuth.isMember) {
+          const sid = String(body?.sessionId ?? '').trim()
+          const reqHostId = String(body?.hostId ?? '').trim()
+          const found = reqHostId
+            ? {
+                hostId: reqHostId,
+                ownerMemberId: hub.canMemberAccessHost(callerAuth.member, reqHostId)
+                  ? hub.getSessionOwner(reqHostId, sid)
+                  : '',
+              }
+            : hub.findSessionOwnerAcrossHosts(sid, callerAuth.member.allowedHostIds)
+          if (!found.ownerMemberId || found.ownerMemberId !== callerAuth.memberId) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权置顶该会话' } }
+          }
+          const outcome = hub.setSessionPinned({
+            ...(body || {}),
+            hostId: found.hostId,
+          })
+          return { status: outcome.ok ? 200 : 400, json: outcome }
+        }
         const outcome = hub.setSessionPinned(body || {})
         return { status: outcome.ok ? 200 : 400, json: outcome }
       }
@@ -1681,6 +1943,22 @@ export function createHubServer({
         const lite = urlObj.searchParams.get('lite') === '1'
         const activeSessionId = String(urlObj.searchParams.get('activeSession') || '').trim()
         const curDev = getAuthenticatedDevice(headers, urlObj)
+        if (callerAuth.isMember) {
+          const memberState = hub.getFullStateForMember(callerAuth.member, { lite, activeSessionId })
+          if (!memberState) {
+            return { status: 401, json: { ok: false, error: 'Unauthorized', authRequired: true } }
+          }
+          return {
+            status: 200,
+            headers: { 'cache-control': 'no-store' },
+            json: {
+              ok: true,
+              authRequired: Boolean(expectedToken),
+              currentDeviceId: curDev?.id || '',
+              ...memberState,
+            },
+          }
+        }
         const stateEtag = !activeSessionId
           ? `W/"st-${hub.stateSeq}-${lite ? 'L' : 'F'}-${buildInfo.uiBuild || '0'}-${curDev?.id || 'adm'}"`
           : ''
@@ -1750,15 +2028,23 @@ export function createHubServer({
       const hostCommandMatch = /^\/api\/hosts\/([^/]+)\/command$/.exec(pathname)
       if (method === 'POST' && hostCommandMatch) {
         const hostId = decodeURIComponent(hostCommandMatch[1])
-        const outcome = hub.queueCommand(hostId, body)
-        if (outcome.ok && (body?.type === 'install_github_plugin' || body?.type === 'uninstall_pa_plugin' || body?.type === 'uninstall_plugin' || body?.type === 'toggle_pa_plugin')) {
-          const actionLabel = body.type === 'install_github_plugin'
-            ? `远程安装 GitHub 插件（commit ${String(body.expectedCommitSha || '').slice(0, 7)}）`
-            : body.type === 'toggle_pa_plugin'
-              ? `${body.enabled !== false ? '启用' : '停用'} PocketAgents 插件（${String(body.pluginId || body.id || '').slice(0, 48)}）`
-              : `远程卸载插件（${String(body.pluginId || body.id || body.pluginDir || body.dir || body.pluginName || '').slice(0, 48)}）`
+        let effectiveBody = body
+        if (callerAuth.isMember) {
+          const check = hub.canMemberUseCommand(callerAuth.member, hostId, body)
+          if (!check.ok) {
+            return { status: check.statusCode || 403, json: check }
+          }
+          effectiveBody = check.sanitizedPayload
+        }
+        const outcome = hub.queueCommand(hostId, effectiveBody)
+        if (!callerAuth.isMember && outcome.ok && (effectiveBody?.type === 'install_github_plugin' || effectiveBody?.type === 'uninstall_pa_plugin' || effectiveBody?.type === 'uninstall_plugin' || effectiveBody?.type === 'toggle_pa_plugin')) {
+          const actionLabel = effectiveBody.type === 'install_github_plugin'
+            ? `远程安装 GitHub 插件（commit ${String(effectiveBody.expectedCommitSha || '').slice(0, 7)}）`
+            : effectiveBody.type === 'toggle_pa_plugin'
+              ? `${effectiveBody.enabled !== false ? '启用' : '停用'} PocketAgents 插件（${String(effectiveBody.pluginId || effectiveBody.id || '').slice(0, 48)}）`
+              : `远程卸载插件（${String(effectiveBody.pluginId || effectiveBody.id || effectiveBody.pluginDir || effectiveBody.dir || effectiveBody.pluginName || '').slice(0, 48)}）`
           hub.recordSecurityEvent?.({
-            kind: body.type,
+            kind: effectiveBody.type,
             severity: 'medium',
             ip: reqClientIp,
             method,
@@ -1767,8 +2053,8 @@ export function createHubServer({
             detail: `管理员向主机 ${hostId} 下发：${actionLabel}`,
           })
         }
-        if (outcome.ok && (body?.type === 'prompt' || body?.type === 'steer') && !body?.fromCopilot && body?.agentId) {
-          void goalCopilot.notifyUserSpoke({ hostId, agentId: body.agentId })
+        if (!callerAuth.isMember && outcome.ok && (effectiveBody?.type === 'prompt' || effectiveBody?.type === 'steer') && !effectiveBody?.fromCopilot && effectiveBody?.agentId) {
+          void goalCopilot.notifyUserSpoke({ hostId, agentId: effectiveBody.agentId })
         }
         const status = outcome.ok ? 200 : outcome.statusCode || 404
         return { status, json: outcome }
@@ -1777,7 +2063,13 @@ export function createHubServer({
       const hostPreviewMatch = /^\/api\/hosts\/([^/]+)\/file-preview$/.exec(pathname)
       if (hostPreviewMatch) {
         const hostId = decodeURIComponent(hostPreviewMatch[1])
+        if (activeMediaMember && !hub.canMemberAccessHost(activeMediaMember, hostId)) {
+          return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
+        }
         if (method === 'DELETE') {
+          if (callerAuth.isMember) {
+            return { status: 403, json: { ok: false, code: 'ADMIN_ONLY', error: '该操作仅限管理员执行' } }
+          }
           return { status: 200, json: hub.clearFilePreview(hostId) }
         }
         if (isReadMethod) {
@@ -1787,6 +2079,9 @@ export function createHubServer({
           const blob = hub.getFilePreviewBlob(hostId, expectedAt, expectedPath)
           if (!blob) {
             return { status: 404, json: { ok: false, error: '文件预览已过期或不存在，请重新点击文件加载' } }
+          }
+          if (activeMediaMember && String(blob.ownerMemberId || '') !== activeMediaMember.id) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_FILE_FORBIDDEN', error: '无权访问该文件预览' } }
           }
           if (format === 'json') {
             return { status: 200, json: { ok: true, preview: blob } }
@@ -1831,6 +2126,15 @@ export function createHubServer({
       const hostRtcOfferMatch = /^\/api\/hosts\/([^/]+)\/fs\/rtc-offer$/.exec(pathname)
       if (method === 'POST' && hostRtcOfferMatch) {
         const hostId = decodeURIComponent(hostRtcOfferMatch[1])
+        if (callerAuth.isMember) {
+          if (!hub.canMemberAccessHost(callerAuth.member, hostId)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
+          }
+          const reqAgentId = String(body?.agentId || urlObj.searchParams.get('agentId') || '').trim()
+          if (reqAgentId && !hub.isSessionOwnedByMember(hostId, reqAgentId, callerAuth.memberId)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权访问该会话文件' } }
+          }
+        }
         const sdp = String(body?.sdp ?? '').trim()
         if (!sdp) {
           return { status: 400, json: { ok: false, error: 'Missing SDP offer' } }
@@ -1840,8 +2144,9 @@ export function createHubServer({
           {
             op: 'rtc_offer',
             sdp,
-            cwd: String(body?.cwd || urlObj.searchParams.get('cwd') || ''),
+            cwd: callerAuth.isMember && !callerAuth.member.allowCustomWorkspace ? '' : String(body?.cwd || urlObj.searchParams.get('cwd') || ''),
             agentId: String(body?.agentId || urlObj.searchParams.get('agentId') || ''),
+            ...(callerAuth.isMember ? { ownerMemberId: callerAuth.memberId, memberSlug: callerAuth.member.workspaceFolderName || callerAuth.memberId } : {}),
           },
           { timeoutMs: 8_000, signal },
         )
@@ -1856,8 +2161,19 @@ export function createHubServer({
         const hostId = decodeURIComponent(hostHlsMatch[1])
         const hlsItem = hostHlsMatch[2]
         const reqPath = urlObj.searchParams.get('path') || ''
-        const cwd = urlObj.searchParams.get('cwd') || ''
+        const rawCwd = urlObj.searchParams.get('cwd') || ''
         const agentId = urlObj.searchParams.get('agentId') || ''
+        if (activeMediaMember) {
+          if (!hub.canMemberAccessHost(activeMediaMember, hostId)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
+          }
+          if (agentId && !hub.isSessionOwnedByMember(hostId, agentId, activeMediaMember.id)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权访问该会话媒体' } }
+          }
+        }
+        const cwd = activeMediaMember && !activeMediaMember.allowCustomWorkspace ? '' : rawCwd
+        const hlsOwnerMemberId = activeMediaMember ? activeMediaMember.id : ''
+        const hlsMemberSlug = activeMediaMember ? (activeMediaMember.workspaceFolderName || activeMediaMember.id) : ''
         const rawQueryQuality = String(urlObj.searchParams.get('q') || urlObj.searchParams.get('quality') || '').trim().toLowerCase()
         const raw = urlObj.searchParams.get('raw') === '1' || rawQueryQuality === 'raw'
         const quality = raw
@@ -1875,7 +2191,11 @@ export function createHubServer({
         }
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const tokenParam = String(urlObj.searchParams.get('token') ?? '').trim()
-        const effectiveMt = (mtParam && hub.verifyMediaTicket(mtParam)) ? mtParam : hub.issueMediaTicket()
+        const effectiveMt = activeMediaMember
+          ? hub.issueMemberMediaTicket(activeMediaMember.id)
+          : (mtParam && hub.verifyMediaTicket(mtParam))
+            ? mtParam
+            : hub.issueMediaTicket()
 
         if (hlsItem === 'master.m3u8') {
           if (!reqPath) {
@@ -1913,6 +2233,7 @@ export function createHubServer({
             path: reqPath,
             raw,
             quality,
+            ownerMemberId: hlsOwnerMemberId,
           })
           const rewritePlaylistBody = (rawM3u8, sessionHash) => {
             const segQuery = new URLSearchParams({
@@ -1954,6 +2275,7 @@ export function createHubServer({
               agentId,
               raw,
               ...(quality ? { quality } : {}),
+              ...(hlsOwnerMemberId ? { ownerMemberId: hlsOwnerMemberId, memberSlug: hlsMemberSlug } : {}),
             },
             { timeoutMs: 18_000, signal },
           )
@@ -2061,6 +2383,7 @@ export function createHubServer({
           raw,
           quality,
           segment: hlsItem,
+          ownerMemberId: hlsOwnerMemberId,
         })
         if (hlsCacheKey && !bypassHlsCache) {
           const cachedSeg = hub.getHlsSegmentCache(hlsCacheKey)
@@ -2090,6 +2413,7 @@ export function createHubServer({
             agentId,
             raw,
             ...(quality ? { quality } : {}),
+            ...(hlsOwnerMemberId ? { ownerMemberId: hlsOwnerMemberId, memberSlug: hlsMemberSlug } : {}),
           },
           { timeoutMs: 25_000, signal },
         )
@@ -2110,6 +2434,7 @@ export function createHubServer({
             raw,
             quality,
             segment: hlsItem,
+            ownerMemberId: hlsOwnerMemberId,
           })
         const segHeaders = {
           'content-type': 'video/mp2t',
@@ -2164,8 +2489,20 @@ export function createHubServer({
         const hostId = decodeURIComponent(hostFsMatch[1])
         const fsOp = hostFsMatch[2]
         const reqPath = urlObj.searchParams.get('path') || ''
-        const cwd = urlObj.searchParams.get('cwd') || ''
+        const rawCwd = urlObj.searchParams.get('cwd') || ''
         const agentId = urlObj.searchParams.get('agentId') || ''
+        const fsMember = callerAuth.isMember ? callerAuth.member : activeMediaMember
+        if (fsMember) {
+          if (!hub.canMemberAccessHost(fsMember, hostId)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
+          }
+          if (agentId && !hub.isSessionOwnedByMember(hostId, agentId, fsMember.id)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权访问该会话文件' } }
+          }
+        }
+        const cwd = fsMember && !fsMember.allowCustomWorkspace ? '' : rawCwd
+        const fsOwnerMemberId = fsMember ? fsMember.id : ''
+        const fsMemberSlug = fsMember ? (fsMember.workspaceFolderName || fsMember.id) : ''
         const isAdminReq = checkAuth(headers, urlObj)
         if (isBlockedHubFsPath({ cwd, path: reqPath, op: fsOp, isAdmin: isAdminReq })) {
           noteSecurityIncident({ kind: 'sensitive_path_probe', status: 403, detail: `FS/${fsOp} 探测敏感路径 ${cwd}/${reqPath}` })
@@ -2189,6 +2526,7 @@ export function createHubServer({
               path: reqPath,
               cwd,
               agentId,
+              ...(fsOwnerMemberId ? { ownerMemberId: fsOwnerMemberId, memberSlug: fsMemberSlug } : {}),
             },
             { signal },
           )
@@ -2204,7 +2542,7 @@ export function createHubServer({
             isHtmlRead && isAdminReq
               ? hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(resolvedP || reqPath) })
               : ''
-          const cached = hub.getFsHotCache(hostId, reqPath)
+          const cached = hub.getFsHotCache(hostId, reqPath, fsOwnerMemberId)
           if (cached) {
             const sandboxMt = makeReadSandboxMt(cached.relPath || reqPath)
             return {
@@ -2224,6 +2562,7 @@ export function createHubServer({
               path: reqPath,
               cwd,
               agentId,
+              ...(fsOwnerMemberId ? { ownerMemberId: fsOwnerMemberId, memberSlug: fsMemberSlug } : {}),
             },
             { timeoutMs: 20_000, signal },
           )
@@ -2233,7 +2572,7 @@ export function createHubServer({
             typeof out.meta.content === 'string' &&
             Buffer.byteLength(out.meta.content, 'utf8') <= 256 * 1024
           ) {
-            hub.storeFsHotCache(hostId, reqPath, out.meta)
+            hub.storeFsHotCache(hostId, reqPath, out.meta, 10 * 60_000, fsOwnerMemberId)
           }
           const sandboxMt = out.ok ? makeReadSandboxMt(out.meta?.relPath || reqPath) : ''
           return {
@@ -2284,7 +2623,7 @@ export function createHubServer({
         const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath || isOfficeDocPath) && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
         const mediaCacheKey = mediaCacheEligible
-          ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw })
+          ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw, ownerMemberId: fsOwnerMemberId })
           : ''
         if (mediaCacheKey && !bypassCache) {
           const cachedMedia = hub.getMediaStreamCache(mediaCacheKey)
@@ -2397,6 +2736,7 @@ export function createHubServer({
             fastPreview,
             download,
             raw,
+            ...(fsOwnerMemberId ? { ownerMemberId: fsOwnerMemberId, memberSlug: fsMemberSlug } : {}),
           },
           { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath || isPdfPath || isOfficeDocPath ? 60_000 : 30_000, signal },
         )
@@ -2570,6 +2910,11 @@ export function createHubServer({
       if (method === 'GET' && sessTranscriptMatch) {
         const hostId = decodeURIComponent(sessTranscriptMatch[1])
         const agentId = decodeURIComponent(sessTranscriptMatch[2])
+        if (callerAuth.isMember) {
+          if (!hub.canMemberAccessHost(callerAuth.member, hostId) || !hub.isSessionOwnedByMember(hostId, agentId, callerAuth.memberId)) {
+            return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权查看该会话记录' } }
+          }
+        }
         const compact = urlObj.searchParams.get('compact') === '1'
         const ifRev = urlObj.searchParams.get('rev') || ''
         const ifCount = Number(urlObj.searchParams.get('count')) || 0
@@ -2583,6 +2928,9 @@ export function createHubServer({
       const cmdCancelMatch = /^\/api\/commands\/([^/]+)\/cancel$/.exec(pathname)
       if (method === 'POST' && cmdCancelMatch) {
         const cmdId = decodeURIComponent(cmdCancelMatch[1])
+        if (callerAuth.isMember && !hub.isCommandOwnedByMember(cmdId, callerAuth.memberId)) {
+          return { status: 403, json: { ok: false, code: 'MEMBER_COMMAND_FORBIDDEN', error: '无权取消该指令' } }
+        }
         const outcome = hub.cancelCommand(cmdId)
         return { status: outcome.ok ? 200 : 404, json: outcome }
       }
@@ -2590,11 +2938,17 @@ export function createHubServer({
       const cmdResultMatch = /^\/api\/commands\/([^/]+)$/.exec(pathname)
       if (method === 'DELETE' && cmdResultMatch) {
         const cmdId = decodeURIComponent(cmdResultMatch[1])
+        if (callerAuth.isMember && !hub.isCommandOwnedByMember(cmdId, callerAuth.memberId)) {
+          return { status: 403, json: { ok: false, code: 'MEMBER_COMMAND_FORBIDDEN', error: '无权取消该指令' } }
+        }
         const outcome = hub.cancelCommand(cmdId)
         return { status: outcome.ok ? 200 : 404, json: outcome }
       }
       if (method === 'GET' && cmdResultMatch) {
         const cmdId = decodeURIComponent(cmdResultMatch[1])
+        if (callerAuth.isMember && !hub.isCommandOwnedByMember(cmdId, callerAuth.memberId)) {
+          return { status: 403, json: { ok: false, code: 'MEMBER_COMMAND_FORBIDDEN', error: '无权查看该指令结果' } }
+        }
         const compact = urlObj.searchParams.get('compact') === '1'
         const waitMs = Math.min(15_000, Math.max(0, Number(urlObj.searchParams.get('waitMs')) || 0))
         let rawResult = hub.getCommandResult(cmdId)
@@ -2649,27 +3003,30 @@ export function createHubServer({
           subscription: body.subscription || body,
           deviceName: body.deviceName || 'iPhone 主屏幕 App',
           userAgent: headers['user-agent'] || '',
+          ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '',
         })
         return { status: outcome.ok ? 200 : 400, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/push/unsubscribe') {
-        const outcome = hub.removePushSubscription(body.id || body.endpoint)
-        return { status: 200, json: outcome }
+        const outcome = hub.removePushSubscription(body.id || body.endpoint, {
+          ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '',
+        })
+        return { status: outcome.forbidden ? 403 : 200, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/push/test') {
         const outcome = await hub.broadcastWebPush({
           title: body.title || '🔔 DSH iPhone 锁屏推送已激活！',
-          body: body.body || '当任意电脑有工具待审批、任务完成或异常时，你会立即收到这样的系统级锁屏通知。',
+          body: body.body || '当你的电脑任务有待确认、完成或异常时，你会立即收到这样的系统级锁屏通知。',
           tag: 'dsh-push-test',
           badgeCount: 1,
           data: {
             type: 'test',
-            hostId: hub.activeHostId || '',
+            hostId: callerAuth.isMember ? (callerAuth.member.allowedHostIds[0] || '') : (hub.activeHostId || ''),
             url: '/',
           },
-        })
+        }, { targetMemberId: callerAuth.isMember ? callerAuth.memberId : '' })
         return { status: 200, json: outcome }
       }
 
@@ -2680,7 +3037,7 @@ export function createHubServer({
           json: {
             ok: true,
             apnsConfig: getApnsPublicStatus(hub.apnsConfig),
-            devices: hub.listApnsDevices(),
+            devices: hub.listApnsDevices({ ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '' }),
           },
         }
       }
@@ -2693,27 +3050,30 @@ export function createHubServer({
           bundleId: body.bundleId || '',
           appVersion: body.appVersion || '',
           userAgent: headers['user-agent'] || '',
+          ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '',
         })
         return { status: outcome.ok ? 200 : 400, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/push/apns/unsubscribe') {
-        const outcome = hub.removeApnsDevice(body.deviceToken || body.token || body.id)
-        return { status: 200, json: outcome }
+        const outcome = hub.removeApnsDevice(body.deviceToken || body.token || body.id, {
+          ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '',
+        })
+        return { status: outcome.forbidden ? 403 : 200, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/push/apns/test') {
         const outcome = await hub.broadcastApnsPush({
           title: body.title || '🔔 PocketAgents 原生 App 推送已激活！',
-          body: body.body || '当任意电脑有工具待审批、任务完成或异常时，你会立即收到 Apple 原生锁屏推送。',
+          body: body.body || '当你的任务有待确认、完成或异常时，你会立即收到 Apple 原生锁屏推送。',
           tag: 'dsh-apns-test',
           badgeCount: 1,
           data: {
             type: 'test',
-            hostId: hub.activeHostId || '',
+            hostId: callerAuth.isMember ? (callerAuth.member.allowedHostIds[0] || '') : (hub.activeHostId || ''),
             url: '/',
           },
-        })
+        }, { targetMemberId: callerAuth.isMember ? callerAuth.memberId : '' })
         return { status: 200, json: outcome }
       }
 
@@ -3133,10 +3493,13 @@ export function createHubServer({
 
       // SSE fallback for in-memory fetchAdapter testing
       if (method === 'GET' && pathname === '/api/events') {
+        const sseState = callerAuth.isMember
+          ? hub.getFullStateForMember(callerAuth.member)
+          : hub.getFullState()
         return {
           status: 200,
           headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' },
-          body: `event: state\ndata: ${JSON.stringify({ ok: true, ...hub.getFullState() })}\n\n`,
+          body: `event: state\ndata: ${JSON.stringify({ ok: true, ...sseState })}\n\n`,
         }
       }
 
@@ -3248,15 +3611,21 @@ export function createHubServer({
     try {
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
       if (req.method === 'GET' && urlObj.pathname === '/api/events') {
-        const isAdminReq = checkAuth(req.headers, urlObj)
+        const sseCaller = resolveCallerAuth(req.headers, urlObj)
+        const isAdminReq = sseCaller.isAdmin
+        const isMemberReq = sseCaller.isMember
+        const sseMemberId = sseCaller.memberId
         const requestedHostId = String(urlObj.searchParams.get('hostId') || '').trim()
         const isHostModeRequested =
-          urlObj.searchParams.get('mode') === 'host' ||
-          /^node\b/i.test(String(req.headers['user-agent'] || ''))
+          !isMemberReq &&
+          (
+            urlObj.searchParams.get('mode') === 'host' ||
+            /^node\b/i.test(String(req.headers['user-agent'] || ''))
+          )
 
         let isHostMode = isHostModeRequested
         let watchHostId = requestedHostId
-        if (!isAdminReq) {
+        if (!isAdminReq && !isMemberReq) {
           const candidateToken = extractCandidateToken(req.headers, urlObj)
           const authHostId = hub.resolveAuthenticatedHostId(candidateToken, requestedHostId)
           // Host tokens may NEVER subscribe to the admin full-state SSE stream (which includes
@@ -3405,21 +3774,45 @@ export function createHubServer({
         const wantResyncSignal = wantDelta && urlObj.searchParams.get('resync') === '1'
         const useLite = urlObj.searchParams.get('lite') === '1'
         const clientSeq = Number(urlObj.searchParams.get('seq') || 0)
-        const getEventState = () => hub.getFullState({ lite: useLite })
+        const getEventState = () => {
+          if (isMemberReq) {
+            const freshMem = hub.getActiveMember?.(sseMemberId)
+            if (!freshMem) return null
+            return hub.getFullStateForMember(freshMem, { lite: useLite })
+          }
+          return hub.getFullState({ lite: useLite })
+        }
+        const computeDigestForConn = st =>
+          isMemberReq ? captureStateDigest(st) : getOrComputeStateDigest(st, { lite: useLite })
         let prevDigest = null
+        let cleanupClientSse = () => {}
+        const disconnectRevokedMember = (reason = 'member_revoked') => {
+          if (closed) return
+          safeWrite(`event: auth_revoked\ndata: ${JSON.stringify({ reason, ts: Date.now() })}\n\n`)
+          cleanupClientSse()
+          try { res.end() } catch { }
+        }
         const sendEvent = stateData => {
+          if (!stateData) {
+            if (isMemberReq) disconnectRevokedMember('member_revoked')
+            return
+          }
           lastSsePushAt = Date.now()
           if (wantDelta) {
-            prevDigest = getOrComputeStateDigest(stateData, { lite: useLite })
+            prevDigest = computeDigestForConn(stateData)
           }
           safeWrite(`event: state\ndata: ${JSON.stringify({ ok: true, ...stateData })}\n\n`)
         }
         const sendStateOrDelta = stateData => {
+          if (!stateData) {
+            if (isMemberReq) disconnectRevokedMember('member_revoked')
+            return
+          }
           if (!wantDelta || !prevDigest) {
             sendEvent(stateData)
             return
           }
-          const sharedNextDigest = getOrComputeStateDigest(stateData, { lite: useLite })
+          const sharedNextDigest = computeDigestForConn(stateData)
           const { hasChanges, delta, nextDigest } = buildStateDelta(prevDigest, stateData, {
             granularTasks: wantGranularTasks,
             nextDigest: sharedNextDigest,
@@ -3432,11 +3825,15 @@ export function createHubServer({
         if (urlObj.searchParams.get('initial') === '0') {
           if (wantDelta) {
             const curState = getEventState()
+            if (!curState) {
+              disconnectRevokedMember('member_revoked')
+              return
+            }
             if (clientSeq > 0 && clientSeq !== curState.stateSeq) {
-              const cachedClientDigest = lookupServedStateDigest(clientSeq, { lite: useLite })
+              const cachedClientDigest = isMemberReq ? null : lookupServedStateDigest(clientSeq, { lite: useLite })
               let sentCatchupDelta = false
               if (cachedClientDigest) {
-                const sharedNextDigest = getOrComputeStateDigest(curState, { lite: useLite })
+                const sharedNextDigest = computeDigestForConn(curState)
                 const catchup = buildStateDelta(cachedClientDigest, curState, {
                   granularTasks: wantGranularTasks,
                   nextDigest: sharedNextDigest,
@@ -3453,7 +3850,7 @@ export function createHubServer({
               }
               if (!sentCatchupDelta) {
                 if (wantResyncSignal) {
-                  prevDigest = getOrComputeStateDigest(curState, { lite: useLite })
+                  prevDigest = computeDigestForConn(curState)
                   safeWrite(
                     `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0},"ts":${Date.now()}}\n\n`,
                   )
@@ -3462,7 +3859,7 @@ export function createHubServer({
                 }
               }
             } else {
-              prevDigest = getOrComputeStateDigest(curState, { lite: useLite })
+              prevDigest = computeDigestForConn(curState)
               safeWrite(
                 `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(curState.stateSeq) || 0}}\n\n`,
               )
@@ -3478,6 +3875,9 @@ export function createHubServer({
           if (closed || res.writableEnded || res.destroyed) return
           sendStateOrDelta(getEventState())
         }
+        const unregMemberDisconnect = isMemberReq
+          ? hub.registerMemberSseDisconnector(sseMemberId, disconnectRevokedMember)
+          : () => {}
         const unsubscribe = hub.onStateChange((evt, stateData) => {
           if (closed || res.writableEnded || res.destroyed) return
           const evtName = typeof evt === 'string' ? evt : String(evt?.type || '')
@@ -3491,7 +3891,11 @@ export function createHubServer({
               ? Math.min(30, sseMinIntervalMs)
               : sseMinIntervalMs
           if (isApprovalUrgent) {
-            const targetState = useLite ? getEventState() : (stateData || getEventState())
+            const targetState = (isMemberReq || useLite) ? getEventState() : (stateData || getEventState())
+            if (!targetState) {
+              if (isMemberReq) disconnectRevokedMember('member_revoked')
+              return
+            }
             const fastHosts = Array.isArray(targetState?.hosts)
               ? targetState.hosts.map(h => ({
                 hostId: h?.hostId || '',
@@ -3513,7 +3917,7 @@ export function createHubServer({
               clearTimeout(pendingSseTimer)
               pendingSseTimer = null
             }
-            sendStateOrDelta(useLite ? getEventState() : (stateData || getEventState()))
+            sendStateOrDelta((isMemberReq || useLite) ? getEventState() : (stateData || getEventState()))
             return
           }
           if (!pendingSseTimer) {
@@ -3523,6 +3927,10 @@ export function createHubServer({
           }
         })
         const keepAlive = setInterval(() => {
+          if (isMemberReq && !hub.getActiveMember?.(sseMemberId)) {
+            disconnectRevokedMember('member_revoked')
+            return
+          }
           if (pendingSseTimer) {
             clearTimeout(pendingSseTimer)
             pendingSseTimer = null
@@ -3536,7 +3944,7 @@ export function createHubServer({
           safeWrite(`event: ping\ndata: {"ts":${Date.now()},"stateSeq":${pingSeq}}\n\n`)
         }, ssePingIntervalMs)
         keepAlive.unref?.()
-        const cleanupClientSse = () => {
+        cleanupClientSse = () => {
           if (closed) return
           closed = true
           activeAdminSseCount = Math.max(0, activeAdminSseCount - 1)
@@ -3546,6 +3954,7 @@ export function createHubServer({
             pendingSseTimer = null
           }
           if (rotateTimer) clearTimeout(rotateTimer)
+          unregMemberDisconnect()
           unsubscribe()
           if (outStream !== res) {
             try { outStream.end() } catch { }

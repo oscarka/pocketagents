@@ -132,12 +132,19 @@ export const persistenceAndFileMethods = {
         if (Array.isArray(data.trustedDevices)) {
           for (const d of data.trustedDevices) {
             if (d?.id && d?.token) {
+              const scope =
+                d.scope === 'member' && d.memberId
+                  ? 'member'
+                  : d.scope === 'device'
+                    ? 'device'
+                    : 'admin'
               this.trustedDevices.set(String(d.id), {
                 id: String(d.id),
                 name: String(d.name || '已信任设备').slice(0, 80),
                 userAgent: String(d.userAgent || '').slice(0, 180),
                 ip: String(d.ip || '').slice(0, 64),
-                scope: d.scope === 'device' ? 'device' : 'admin',
+                scope,
+                ...(scope === 'member' ? { memberId: String(d.memberId) } : {}),
                 token: String(d.token),
                 tokenPreview: String(d.tokenPreview || `${String(d.token).slice(0, 8)}...${String(d.token).slice(-4)}`),
                 approvedAt: Number(d.approvedAt) || now,
@@ -146,8 +153,37 @@ export const persistenceAndFileMethods = {
             }
           }
         }
-        if (this.deviceApprovalEnabled && this.trustedDevices.size === 0) {
+        const adminDevCount = [...this.trustedDevices.values()].filter(d => d?.scope !== 'device' && d?.scope !== 'member').length
+        if (this.deviceApprovalEnabled && adminDevCount === 0) {
           this.deviceApprovalEnabled = false
+        }
+      }
+      if (Array.isArray(data.members)) {
+        for (const m of data.members) {
+          if (m?.id && m?.accessPassword) {
+            this.members.set(String(m.id), {
+              id: String(m.id),
+              name: String(m.name || '共享成员').slice(0, 40),
+              enabled: m.enabled !== false,
+              accessPassword: String(m.accessPassword),
+              passwordUpdatedAt: Number(m.passwordUpdatedAt) || Number(m.createdAt) || now,
+              allowedHostIds: Array.isArray(m.allowedHostIds) ? m.allowedHostIds.map(x => String(x)).filter(Boolean) : [],
+              allowedHarnesses: Array.isArray(m.allowedHarnesses) && m.allowedHarnesses.length > 0 ? m.allowedHarnesses.map(x => String(x)) : ['dsh'],
+              permissionMode: String(m.permissionMode || 'sandbox_auto'),
+              workspaceFolderName: String(m.workspaceFolderName || m.id),
+              allowCustomWorkspace: Boolean(m.allowCustomWorkspace),
+              createdAt: Number(m.createdAt) || now,
+              updatedAt: Number(m.updatedAt) || now,
+              lastSeen: Number(m.lastSeen) || 0,
+            })
+          }
+        }
+      }
+      if (data.sessionOwners && typeof data.sessionOwners === 'object') {
+        for (const [k, v] of Object.entries(data.sessionOwners)) {
+          if (k && typeof v === 'string' && v.trim()) {
+            this.sessionOwners.set(String(k), v.trim())
+          }
         }
       }
       if (Array.isArray(data.revokedHostTokens)) {
@@ -638,6 +674,8 @@ export const persistenceAndFileMethods = {
             securityEvents: this.securityEvents.slice(-100),
             deviceApprovalEnabled: Boolean(this.deviceApprovalEnabled),
             trustedDevices: [...this.trustedDevices.values()],
+            members: [...(this.members?.values() || [])],
+            sessionOwners: this.sessionOwners ? Object.fromEntries(this.sessionOwners) : {},
             revokedHostTokens: [...this.revokedHostTokens].slice(-500),
             enrollment: this.enrollment,
           }

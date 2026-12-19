@@ -151,9 +151,14 @@ export function createAuthClient(deps = {}) {
       if (res.status === 401) {
         return { ok: false, unauthorized: true };
       }
+      if (res.status === 403 && data?.code === 'MEMBER_DISABLED') {
+        return { ok: false, unauthorized: true, disabled: true, error: data.error || '该共享访问权限已被管理员暂停' };
+      }
       if (res.ok && data?.ok) {
         return {
           ok: true,
+          role: data.role || 'admin',
+          member: data.member || null,
           authRequired: Boolean(data.authRequired),
           deviceToken: data.deviceToken || '',
           deviceId: data.deviceId || '',
@@ -187,7 +192,7 @@ export function createAuthClient(deps = {}) {
         const errData = await cloned.json().catch(() => ({}));
         errCode = String(errData?.code || '');
       }
-      if (res.status === 401 || errCode === 'DEVICE_APPROVAL_REQUIRED') {
+      if (res.status === 401 || errCode === 'DEVICE_APPROVAL_REQUIRED' || errCode === 'MEMBER_DISABLED') {
         if (getToken() !== sentToken) {
           throw new Error('Superseded');
         }
@@ -250,10 +255,12 @@ export function createAuthClient(deps = {}) {
           const exData = await exRes.json().catch(() => ({}));
           if (exRes.ok && exData.token) {
             authLockConfirmed = false;
+            removeStorage('dsh_hub_state_cache_v1');
+            try { onAuthCleared?.(); } catch { }
             writeStorage('dsh_hub_token', exData.token);
             if (exData.deviceId) writeStorage('dsh_client_device_id', exData.deviceId);
             toggleAuthOverlay(false);
-            showToast('🔓 配对解锁成功，正在加载数据...');
+            showToast(exData.role === 'member' && exData.member?.name ? `🔓 欢迎 ${exData.member.name}，正在进入专属空间...` : '🔓 配对解锁成功，正在加载数据...');
             const paired = await fetchState({ forceFresh: true });
             if (!paired.ok && !paired.superseded) {
               setConnectionBanner(true);
@@ -284,7 +291,7 @@ export function createAuthClient(deps = {}) {
           removeStorage('dsh_hub_state_cache_v1');
           try { onAuthCleared?.(); } catch { }
           authLockConfirmed = true;
-          showToast('❌ 访问密码或配对码不正确，请重试');
+          showToast(check.disabled ? ('⏸ ' + (check.error || '该共享权限已被暂停')) : '❌ 访问密码或配对码不正确，请重试');
           toggleAuthOverlay(true);
           try { inputEl.select(); } catch { }
         } else {
@@ -294,11 +301,13 @@ export function createAuthClient(deps = {}) {
       }
 
       authLockConfirmed = false;
+      removeStorage('dsh_hub_state_cache_v1');
+      try { onAuthCleared?.(); } catch { }
       // 优先保存设备专属签名令牌 dev_...，避免长期在浏览器保存主密码
       writeStorage('dsh_hub_token', check.deviceToken || raw);
       if (check.deviceId) writeStorage('dsh_client_device_id', check.deviceId);
       toggleAuthOverlay(false);
-      showToast('🔓 解锁成功');
+      showToast(check.role === 'member' && check.member?.name ? `🔓 欢迎 ${check.member.name}` : '🔓 解锁成功');
       const state = await fetchState({ forceFresh: true });
       connectSSE();
       if (!state.ok && !state.superseded) {

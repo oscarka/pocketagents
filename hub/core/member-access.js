@@ -1,0 +1,944 @@
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+import { PAIRING_ALPHABET } from './constants.js'
+
+export const SUPPORTED_MEMBER_HARNESSES = Object.freeze(['dsh', 'claude', 'codex', 'workbuddy'])
+export const VALID_MEMBER_PERMISSION_MODES = new Set(['strict', 'sandbox_auto', 'turbo'])
+
+export const MEMBER_ALLOWED_COMMANDS = new Set([
+  'new_session',
+  'prompt',
+  'steer',
+  'stop',
+  'approve',
+  'deny',
+  'approval',
+  'load_full_transcript',
+  'rename_session',
+  'delete_session',
+  'pin_session',
+  'list_files',
+  'read_file',
+])
+
+const MEMBER_HARNESS_SET = new Set(SUPPORTED_MEMBER_HARNESSES)
+
+export function generateMemberPassword() {
+  const groups = []
+  for (let g = 0; g < 3; g += 1) {
+    let chunk = ''
+    for (let i = 0; i < 4; i += 1) {
+      chunk += PAIRING_ALPHABET[randomInt(0, PAIRING_ALPHABET.length)]
+    }
+    groups.push(chunk)
+  }
+  return groups.join('-')
+}
+
+export function sanitizeMemberSlug(raw = '', fallbackId = '') {
+  const ascii = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[-._]+|[-._]+$/g, '')
+    .slice(0, 32)
+  const fallback = String(fallbackId || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 32)
+  if (ascii && ascii.length >= 2) {
+    const suffix = fallback ? fallback.slice(-4) : ''
+    return suffix && !ascii.endsWith(suffix) ? `${ascii}-${suffix}`.slice(0, 40) : ascii
+  }
+  return fallback || `member-${randomBytes(3).toString('hex')}`
+}
+
+export function normalizeMemberHarnesses(raw) {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : []
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    const clean = String(item ?? '').trim().toLowerCase()
+    const mapped =
+      clean === 'claude-code' || clean === 'claudecode'
+        ? 'claude'
+        : clean === 'codex-cli'
+          ? 'codex'
+          : clean === 'codebuddy' || clean === 'wb'
+            ? 'workbuddy'
+            : clean === 'deepseek-harness' || clean === 'dsh-acp'
+              ? 'dsh'
+              : clean
+    if (!MEMBER_HARNESS_SET.has(mapped) || seen.has(mapped)) continue
+    seen.add(mapped)
+    out.push(mapped)
+  }
+  return out.length > 0 ? out : ['dsh']
+}
+
+export function normalizeMemberPermissionMode(raw, fallback = 'sandbox_auto') {
+  const clean = String(raw ?? '').trim().toLowerCase()
+  if (VALID_MEMBER_PERMISSION_MODES.has(clean)) return clean
+  if (clean === 'auto' || clean === 'sandbox' || clean === 'sandbox-auto') return 'sandbox_auto'
+  if (clean === 'full' || clean === 'allow_all') return 'turbo'
+  if (clean === 'strict' || clean === 'ask') return 'strict'
+  return VALID_MEMBER_PERMISSION_MODES.has(fallback) ? fallback : 'sandbox_auto'
+}
+
+export function normalizeMemberHostIds(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    const clean = String(item ?? '').trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
+}
+
+function timingSafeTextEqual(aStr = '', bStr = '') {
+  const a = Buffer.from(String(aStr ?? ''), 'utf8')
+  const b = Buffer.from(String(bStr ?? ''), 'utf8')
+  if (a.length === 0 || a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
+export const memberAccessMethods = {
+  _disconnectMemberSseStreams(memberId = '', reason = 'member_revoked') {
+    const cleanId = String(memberId ?? '').trim()
+    if (!cleanId || !this.memberSseDisconnectors) return
+    const set = this.memberSseDisconnectors.get(cleanId)
+    if (!set || set.size === 0) return
+    for (const disconnect of [...set]) {
+      try {
+        disconnect(reason)
+      } catch {
+        // ignore stream close error
+      }
+    }
+  },
+
+  registerMemberSseDisconnector(memberId = '', disconnectFn) {
+    const cleanId = String(memberId ?? '').trim()
+    if (!cleanId || typeof disconnectFn !== 'function') return () => {}
+    if (!this.memberSseDisconnectors) this.memberSseDisconnectors = new Map()
+    let set = this.memberSseDisconnectors.get(cleanId)
+    if (!set) {
+      set = new Set()
+      this.memberSseDisconnectors.set(cleanId, set)
+    }
+    set.add(disconnectFn)
+    return () => {
+      set.delete(disconnectFn)
+      if (set.size === 0) this.memberSseDisconnectors.delete(cleanId)
+    }
+  },
+
+  getActiveMember(memberId = '') {
+    const cleanId = String(memberId ?? '').trim()
+    if (!cleanId || !this.members) return null
+    const m = this.members.get(cleanId)
+    if (!m || m.enabled === false) return null
+    return m
+  },
+
+  getMember(memberId = '') {
+    const cleanId = String(memberId ?? '').trim()
+    if (!cleanId || !this.members) return null
+    return this.members.get(cleanId) || null
+  },
+
+  verifyMemberPassword(candidatePassword = '') {
+    const candidate = String(candidatePassword ?? '').trim()
+    if (!candidate || !this.members || this.members.size === 0) return { ok: false }
+    for (const member of this.members.values()) {
+      if (!member?.accessPassword) continue
+      if (timingSafeTextEqual(candidate, member.accessPassword)) {
+        if (member.enabled === false) {
+          return { ok: false, disabled: true, member }
+        }
+        member.lastSeen = this.now()
+        return { ok: true, member }
+      }
+    }
+    return { ok: false }
+  },
+
+  setSessionOwner(hostId = '', sessionId = '', memberId = '') {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanSess = String(sessionId ?? '').trim()
+    if (!cleanHost || !cleanSess) return
+    const key = `${cleanHost}:${cleanSess}`
+    const cleanMember = String(memberId ?? '').trim()
+    if (!this.sessionOwners) this.sessionOwners = new Map()
+    if (!cleanMember) {
+      this.sessionOwners.delete(key)
+      return
+    }
+    this.sessionOwners.set(key, cleanMember)
+    while (this.sessionOwners.size > 4000) {
+      const oldest = this.sessionOwners.keys().next().value
+      if (!oldest) break
+      this.sessionOwners.delete(oldest)
+    }
+  },
+
+  getSessionOwner(hostId = '', sessionId = '') {
+    const cleanHost = String(hostId ?? '').trim()
+    const cleanSess = String(sessionId ?? '').trim()
+    if (!cleanHost || !cleanSess) return ''
+    const direct = this.sessionOwners?.get(`${cleanHost}:${cleanSess}`) || ''
+    if (direct) return direct
+    const host = this.hosts?.get(cleanHost)
+    const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+    const matched = tasks.find(t => t && String(t.id || '') === cleanSess)
+    if (matched?.ownerMemberId) return String(matched.ownerMemberId).trim()
+    return ''
+  },
+
+  findSessionOwnerAcrossHosts(sessionId = '', allowedHostIds = null) {
+    const cleanSess = String(sessionId ?? '').trim()
+    if (!cleanSess) return { hostId: '', ownerMemberId: '' }
+    const allowSet = Array.isArray(allowedHostIds) ? new Set(allowedHostIds) : null
+    for (const host of this.hosts.values()) {
+      if (allowSet && !allowSet.has(host.hostId)) continue
+      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      const matched = tasks.find(t => t && String(t.id || '') === cleanSess)
+      if (matched) {
+        const owner = String(matched.ownerMemberId || this.sessionOwners?.get(`${host.hostId}:${cleanSess}`) || '').trim()
+        return { hostId: host.hostId, ownerMemberId: owner }
+      }
+    }
+    if (this.sessionOwners) {
+      for (const [k, owner] of this.sessionOwners.entries()) {
+        const sepIdx = k.indexOf(':')
+        if (sepIdx <= 0) continue
+        const hId = k.slice(0, sepIdx)
+        const sId = k.slice(sepIdx + 1)
+        if (sId === cleanSess && (!allowSet || allowSet.has(hId))) {
+          return { hostId: hId, ownerMemberId: owner }
+        }
+      }
+    }
+    return { hostId: '', ownerMemberId: '' }
+  },
+
+  isTaskOwnedByAnyMember(hostId = '', task = null) {
+    if (!task) return false
+    if (task.ownerMemberId && String(task.ownerMemberId).trim()) return true
+    if (task.id && hostId && this.sessionOwners?.get(`${hostId}:${task.id}`)) return true
+    return false
+  },
+
+  isTaskOwnedByMember(hostId = '', task = null, memberId = '') {
+    const cleanMember = String(memberId ?? '').trim()
+    if (!cleanMember || !task) return false
+    const owner = String(task.ownerMemberId || (task.id && hostId ? this.sessionOwners?.get(`${hostId}:${task.id}`) : '') || '').trim()
+    return owner === cleanMember
+  },
+
+  isSessionOwnedByMember(hostId = '', sessionId = '', memberId = '') {
+    const cleanMember = String(memberId ?? '').trim()
+    if (!cleanMember || !hostId || !sessionId) return false
+    return this.getSessionOwner(hostId, sessionId) === cleanMember
+  },
+
+  canMemberAccessHost(member, hostId = '') {
+    if (!member || member.enabled === false) return false
+    const cleanHost = String(hostId ?? '').trim()
+    if (!cleanHost) return false
+    if (!Array.isArray(member.allowedHostIds) || !member.allowedHostIds.includes(cleanHost)) return false
+    const host = this.hosts?.get(cleanHost)
+    if (!host) return false
+    if (host.trust?.status === 'revoked' || host.trust?.status === 'pending_approval') return false
+    return true
+  },
+
+  getPublicMemberProfile(member) {
+    if (!member) return null
+    return {
+      id: member.id,
+      name: member.name,
+      enabled: member.enabled !== false,
+      allowedHostIds: [...(member.allowedHostIds || [])],
+      allowedHarnesses: [...(member.allowedHarnesses || ['dsh'])],
+      permissionMode: normalizeMemberPermissionMode(member.permissionMode),
+      workspaceFolderName: member.workspaceFolderName || member.id,
+      allowCustomWorkspace: Boolean(member.allowCustomWorkspace),
+      createdAt: Number(member.createdAt) || 0,
+      lastSeen: Number(member.lastSeen) || 0,
+    }
+  },
+
+  listMembersForAdmin() {
+    if (!this.members || this.members.size === 0) return []
+    const deviceByMember = new Map()
+    for (const dev of this.trustedDevices?.values() || []) {
+      if (dev?.scope === 'member' && dev.memberId) {
+        const list = deviceByMember.get(dev.memberId) || []
+        list.push({
+          id: dev.id,
+          name: dev.name,
+          ip: dev.ip,
+          approvedAt: dev.approvedAt,
+          lastSeen: dev.lastSeen,
+        })
+        deviceByMember.set(dev.memberId, list)
+      }
+    }
+    const statsByMember = new Map()
+    for (const host of this.hosts?.values() || []) {
+      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      for (const t of tasks) {
+        const owner = String(t?.ownerMemberId || (t?.id ? this.sessionOwners?.get(`${host.hostId}:${t.id}`) : '') || '').trim()
+        if (!owner) continue
+        const cur = statsByMember.get(owner) || { sessionCount: 0, runningCount: 0, approvalCount: 0 }
+        cur.sessionCount += 1
+        if (t.status === 'running') cur.runningCount += 1
+        if (t.status === 'approval' || t.pendingApproval) cur.approvalCount += 1
+        statsByMember.set(owner, cur)
+      }
+    }
+    return [...this.members.values()]
+      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+      .map(m => {
+        const devs = deviceByMember.get(m.id) || []
+        const st = statsByMember.get(m.id) || { sessionCount: 0, runningCount: 0, approvalCount: 0 }
+        return {
+          id: m.id,
+          name: m.name,
+          enabled: m.enabled !== false,
+          accessPassword: m.accessPassword,
+          passwordUpdatedAt: Number(m.passwordUpdatedAt) || Number(m.createdAt) || 0,
+          allowedHostIds: [...(m.allowedHostIds || [])],
+          allowedHarnesses: [...(m.allowedHarnesses || ['dsh'])],
+          permissionMode: normalizeMemberPermissionMode(m.permissionMode),
+          workspaceFolderName: m.workspaceFolderName || m.id,
+          allowCustomWorkspace: Boolean(m.allowCustomWorkspace),
+          createdAt: Number(m.createdAt) || 0,
+          updatedAt: Number(m.updatedAt) || 0,
+          lastSeen: Math.max(Number(m.lastSeen) || 0, ...devs.map(d => Number(d.lastSeen) || 0)),
+          deviceCount: devs.length,
+          devices: devs,
+          sessionCount: st.sessionCount,
+          runningCount: st.runningCount,
+          approvalCount: st.approvalCount,
+        }
+      })
+  },
+
+  getAssignedMembersForHost(hostId = '') {
+    const cleanHost = String(hostId ?? '').trim()
+    if (!cleanHost || !this.members || this.members.size === 0) return []
+    const out = []
+    for (const m of this.members.values()) {
+      if (!m || !Array.isArray(m.allowedHostIds) || !m.allowedHostIds.includes(cleanHost)) continue
+      out.push({
+        id: m.id,
+        name: m.name,
+        slug: m.workspaceFolderName || m.id,
+        enabled: m.enabled !== false,
+        allowedHarnesses: [...(m.allowedHarnesses || ['dsh'])],
+        permissionMode: normalizeMemberPermissionMode(m.permissionMode),
+      })
+    }
+    return out
+  },
+
+  createMember({
+    name = '',
+    allowedHostIds = [],
+    allowedHarnesses = ['dsh'],
+    permissionMode = 'sandbox_auto',
+    password = '',
+    workspaceFolderName = '',
+    allowCustomWorkspace = false,
+  } = {}) {
+    const cleanName = String(name ?? '').trim().slice(0, 40)
+    if (!cleanName) {
+      return { ok: false, statusCode: 400, error: '请填写成员名称（例如：老婆、老爸）' }
+    }
+    const cleanHosts = normalizeMemberHostIds(allowedHostIds)
+    if (cleanHosts.length === 0) {
+      return { ok: false, statusCode: 400, error: '请至少勾选一台要共享的电脑' }
+    }
+    const customPassword = String(password ?? '').trim()
+    if (customPassword && customPassword.length < 6) {
+      return { ok: false, statusCode: 400, error: '成员访问密码长度不能少于 6 位' }
+    }
+    const accessPassword = customPassword || generateMemberPassword()
+    // Ensure member password does not collide with master HUB_TOKEN or another member's password
+    if (this.tokenSecret && timingSafeTextEqual(accessPassword, this.tokenSecret)) {
+      return { ok: false, statusCode: 400, error: '成员密码不能与管理员主密码相同' }
+    }
+    for (const existing of this.members.values()) {
+      if (existing?.accessPassword && timingSafeTextEqual(accessPassword, existing.accessPassword)) {
+        return { ok: false, statusCode: 400, error: '该密码与其他成员重复，请换一个密码' }
+      }
+    }
+
+    const now = this.now()
+    const id = `mem_${randomBytes(6).toString('hex')}`
+    const slug = sanitizeMemberSlug(workspaceFolderName || cleanName, id)
+    const entry = {
+      id,
+      name: cleanName,
+      enabled: true,
+      accessPassword,
+      passwordUpdatedAt: now,
+      allowedHostIds: cleanHosts,
+      allowedHarnesses: normalizeMemberHarnesses(allowedHarnesses),
+      permissionMode: normalizeMemberPermissionMode(permissionMode),
+      workspaceFolderName: slug,
+      allowCustomWorkspace: Boolean(allowCustomWorkspace),
+      createdAt: now,
+      updatedAt: now,
+      lastSeen: 0,
+    }
+    this.members.set(id, entry)
+    const pairing = this.createPairingCode({
+      hostId: cleanHosts[0] || '',
+      ttlMs: 30 * 60_000,
+      memberId: id,
+    })
+    void this.persist()
+    for (const hId of cleanHosts) {
+      if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
+    }
+    this.emitStateChange('member_created')
+    return {
+      ok: true,
+      member: this.listMembersForAdmin().find(m => m.id === id) || entry,
+      pairing,
+    }
+  },
+
+  updateMember(memberId = '', patch = {}) {
+    const cleanId = String(memberId ?? '').trim()
+    const existing = this.members?.get(cleanId)
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    const now = this.now()
+    const prevHosts = new Set(existing.allowedHostIds || [])
+    if (patch.name !== undefined) {
+      const cleanName = String(patch.name ?? '').trim().slice(0, 40)
+      if (!cleanName) return { ok: false, statusCode: 400, error: '成员名称不能为空' }
+      existing.name = cleanName
+    }
+    if (patch.allowedHostIds !== undefined) {
+      const nextHosts = normalizeMemberHostIds(patch.allowedHostIds)
+      if (nextHosts.length === 0) {
+        return { ok: false, statusCode: 400, error: '请至少保留一台共享电脑' }
+      }
+      existing.allowedHostIds = nextHosts
+    }
+    if (patch.allowedHarnesses !== undefined) {
+      existing.allowedHarnesses = normalizeMemberHarnesses(patch.allowedHarnesses)
+    }
+    if (patch.permissionMode !== undefined) {
+      existing.permissionMode = normalizeMemberPermissionMode(patch.permissionMode, existing.permissionMode)
+    }
+    if (patch.allowCustomWorkspace !== undefined) {
+      existing.allowCustomWorkspace = Boolean(patch.allowCustomWorkspace)
+    }
+    let justDisabled = false
+    if (patch.enabled !== undefined) {
+      const nextEnabled = Boolean(patch.enabled)
+      if (existing.enabled !== false && !nextEnabled) {
+        justDisabled = true
+      }
+      existing.enabled = nextEnabled
+    }
+    existing.updatedAt = now
+
+    if (justDisabled) {
+      this._disconnectMemberSseStreams(cleanId, 'member_disabled')
+    }
+    const touchedHosts = new Set([...prevHosts, ...(existing.allowedHostIds || [])])
+    for (const hId of touchedHosts) {
+      if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
+    }
+    void this.persist()
+    this.emitStateChange('member_updated')
+    return {
+      ok: true,
+      member: this.listMembersForAdmin().find(m => m.id === cleanId) || existing,
+    }
+  },
+
+  rotateMemberPassword(memberId = '', { password = '', revokeDevices = true } = {}) {
+    const cleanId = String(memberId ?? '').trim()
+    const existing = this.members?.get(cleanId)
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    const customPassword = String(password ?? '').trim()
+    if (customPassword && customPassword.length < 6) {
+      return { ok: false, statusCode: 400, error: '成员密码长度不能少于 6 位' }
+    }
+    const nextPassword = customPassword || generateMemberPassword()
+    if (this.tokenSecret && timingSafeTextEqual(nextPassword, this.tokenSecret)) {
+      return { ok: false, statusCode: 400, error: '成员密码不能与管理员主密码相同' }
+    }
+    for (const other of this.members.values()) {
+      if (other.id !== cleanId && other.accessPassword && timingSafeTextEqual(nextPassword, other.accessPassword)) {
+        return { ok: false, statusCode: 400, error: '该密码与其他成员重复，请换一个密码' }
+      }
+    }
+    const now = this.now()
+    existing.accessPassword = nextPassword
+    existing.passwordUpdatedAt = now
+    existing.updatedAt = now
+
+    let revokedCount = 0
+    if (revokeDevices !== false) {
+      revokedCount = this.revokeMemberDevices(cleanId, { skipPersist: true }).revokedCount
+    }
+    void this.persist()
+    this.emitStateChange('member_password_rotated')
+    return {
+      ok: true,
+      accessPassword: nextPassword,
+      revokedCount,
+      member: this.listMembersForAdmin().find(m => m.id === cleanId) || existing,
+    }
+  },
+
+  revokeMemberDevices(memberId = '', { skipPersist = false } = {}) {
+    const cleanId = String(memberId ?? '').trim()
+    let revokedCount = 0
+    for (const [devId, dev] of this.trustedDevices?.entries() || []) {
+      if (dev?.scope === 'member' && dev.memberId === cleanId) {
+        this.trustedDevices.delete(devId)
+        revokedCount += 1
+      }
+    }
+    for (const [code, entry] of this.pairingCodes?.entries() || []) {
+      if (entry?.memberId === cleanId) {
+        this.pairingCodes.delete(code)
+      }
+    }
+    this._disconnectMemberSseStreams(cleanId, 'member_devices_revoked')
+    if (!skipPersist) {
+      void this.persist()
+      this.emitStateChange('member_devices_revoked')
+    }
+    return { ok: true, memberId: cleanId, revokedCount }
+  },
+
+  deleteMember(memberId = '') {
+    const cleanId = String(memberId ?? '').trim()
+    const existing = this.members?.get(cleanId)
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    const affectedHosts = [...(existing.allowedHostIds || [])]
+    this.members.delete(cleanId)
+    this.revokeMemberDevices(cleanId, { skipPersist: true })
+    // Remove push subscriptions belonging to this member
+    for (const [ep, sub] of this.pushSubscriptions?.entries() || []) {
+      if (sub?.ownerMemberId === cleanId) this.pushSubscriptions.delete(ep)
+    }
+    for (const [tok, dev] of this.apnsDevices?.entries() || []) {
+      if (dev?.ownerMemberId === cleanId) this.apnsDevices.delete(tok)
+    }
+    for (const hId of affectedHosts) {
+      if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
+    }
+    void this.persist()
+    this.emitStateChange('member_deleted')
+    return { ok: true, deletedId: cleanId }
+  },
+
+  createMemberPairingCode(memberId = '', { hostId = '', ttlMs = 30 * 60_000 } = {}) {
+    const member = this.getActiveMember(memberId)
+    if (!member) {
+      return { ok: false, statusCode: 404, error: '该成员不存在或已暂停使用' }
+    }
+    const safeTtl = Math.max(60_000, Math.min(24 * 60 * 60_000, Number(ttlMs) || 30 * 60_000))
+    const targetHostId =
+      hostId && member.allowedHostIds.includes(hostId) ? hostId : (member.allowedHostIds[0] || '')
+    const pairing = this.createPairingCode({
+      hostId: targetHostId,
+      ttlMs: safeTtl,
+      memberId: member.id,
+    })
+    return {
+      ok: true,
+      memberId: member.id,
+      memberName: member.name,
+      pairing,
+      code: pairing.code,
+      expiresAt: pairing.expiresAt,
+    }
+  },
+
+  issueMemberMediaTicket(memberId = '', now = this.now()) {
+    const cleanId = String(memberId ?? '').trim()
+    if (!cleanId) return ''
+    const bucketMs = 15 * 60_000
+    const exp = Math.ceil((now + 45 * 60_000) / bucketMs) * bucketMs
+    const memB64 = Buffer.from(cleanId, 'utf8').toString('base64url')
+    const payload = `mt3.${exp}.${memB64}`
+    const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(payload)
+      .digest('base64url')
+    return `${payload}.${sig}`
+  },
+
+  resolveMemberFromMediaTicket(ticket = '', now = this.now(), scope = null) {
+    const raw = String(ticket ?? '').trim()
+    if (!raw.startsWith('mt3.')) return null
+    const parts = raw.split('.')
+    if (parts.length !== 4) return null
+    const exp = Number(parts[1])
+    const memB64 = parts[2]
+    const sig = parts[3]
+    if (!Number.isFinite(exp) || exp <= now || exp - now > 4 * 60 * 60_000 || !memB64 || !sig) {
+      return null
+    }
+    const payload = `mt3.${parts[1]}.${memB64}`
+    const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(payload)
+      .digest('base64url')
+    const a = Buffer.from(sig, 'utf8')
+    const b = Buffer.from(expected, 'utf8')
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null
+    let memberId = ''
+    try {
+      memberId = Buffer.from(memB64, 'base64url').toString('utf8')
+    } catch {
+      return null
+    }
+    const member = this.getActiveMember(memberId)
+    if (!member) return null
+    if (scope?.hostId && !this.canMemberAccessHost(member, scope.hostId)) {
+      return null
+    }
+    return member
+  },
+
+  canMemberUseCommand(member, hostId = '', rawPayload = {}) {
+    if (!member || member.enabled === false) {
+      return { ok: false, statusCode: 403, code: 'MEMBER_DISABLED', error: '该共享访问权限已暂停' }
+    }
+    const cleanHost = String(hostId ?? '').trim()
+    if (!this.canMemberAccessHost(member, cleanHost)) {
+      return { ok: false, statusCode: 403, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' }
+    }
+    const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {}
+    const cmdType = String(payload.type ?? '').trim()
+    if (!MEMBER_ALLOWED_COMMANDS.has(cmdType)) {
+      return { ok: false, statusCode: 403, code: 'MEMBER_COMMAND_FORBIDDEN', error: '该操作仅限管理员执行' }
+    }
+    const allowedHarnesses = normalizeMemberHarnesses(member.allowedHarnesses)
+    if (cmdType === 'new_session') {
+      const reqHarness = String(payload.harness || allowedHarnesses[0] || 'dsh').trim().toLowerCase()
+      const normHarness =
+        reqHarness === 'claude-code' ? 'claude' : reqHarness === 'codebuddy' ? 'workbuddy' : reqHarness
+      if (!allowedHarnesses.includes(normHarness)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'MEMBER_HARNESS_FORBIDDEN',
+          error: `管理员未开放该 AI 工具（当前允许：${allowedHarnesses.join(', ')}）`,
+        }
+      }
+      return {
+        ok: true,
+        sanitizedPayload: {
+          ...payload,
+          harness: normHarness,
+          // Members are locked to their isolated workspace folder unless explicitly allowed
+          ...(member.allowCustomWorkspace ? {} : { cwd: '', createDir: false }),
+          ownerMemberId: member.id,
+          memberSlug: member.workspaceFolderName || member.id,
+          memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+        },
+      }
+    }
+
+    // Session-targeted commands: verify ownership strictly!
+    if (
+      cmdType === 'prompt' ||
+      cmdType === 'steer' ||
+      cmdType === 'stop' ||
+      cmdType === 'load_full_transcript' ||
+      cmdType === 'rename_session' ||
+      cmdType === 'delete_session' ||
+      cmdType === 'pin_session'
+    ) {
+      const targetAgentId = String(payload.agentId ?? '').trim()
+      if (!targetAgentId || !this.isSessionOwnedByMember(cleanHost, targetAgentId, member.id)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'MEMBER_SESSION_FORBIDDEN',
+          error: '无权操作该对话会话',
+        }
+      }
+      return {
+        ok: true,
+        sanitizedPayload: {
+          ...payload,
+          ...(member.allowCustomWorkspace ? {} : { cwd: '' }),
+          ownerMemberId: member.id,
+          memberSlug: member.workspaceFolderName || member.id,
+          memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+        },
+      }
+    }
+
+    if (cmdType === 'approve' || cmdType === 'deny' || cmdType === 'approval') {
+      const host = this.hosts?.get(cleanHost)
+      const approvals = Array.isArray(host?.bridgeState?.approvals) ? host.bridgeState.approvals : []
+      const cleanCode = String(payload.code ?? '').trim().toUpperCase()
+      let targetAgentId = String(payload.agentId ?? '').trim()
+      const liveMatch = cleanCode
+        ? approvals.find(a => String(a?.code || '').trim().toUpperCase() === cleanCode)
+        : targetAgentId
+          ? approvals.find(a => String(a?.agentId || '') === targetAgentId)
+          : null
+      const liveOwner = String(liveMatch?.ownerMemberId || '').trim()
+      if (liveMatch?.agentId) targetAgentId = String(liveMatch.agentId)
+      const ownerMatches =
+        (liveOwner && liveOwner === member.id) ||
+        (targetAgentId && this.isSessionOwnedByMember(cleanHost, targetAgentId, member.id))
+      if (!ownerMatches) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'MEMBER_APPROVAL_FORBIDDEN',
+          error: '无权处理该审批请求',
+        }
+      }
+      return {
+        ok: true,
+        sanitizedPayload: {
+          ...payload,
+          ...(targetAgentId ? { agentId: targetAgentId } : {}),
+          ownerMemberId: member.id,
+          memberSlug: member.workspaceFolderName || member.id,
+          memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+        },
+      }
+    }
+
+    // list_files / read_file
+    if (cmdType === 'list_files' || cmdType === 'read_file') {
+      const targetAgentId = String(payload.agentId ?? '').trim()
+      if (targetAgentId && !this.isSessionOwnedByMember(cleanHost, targetAgentId, member.id)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'MEMBER_SESSION_FORBIDDEN',
+          error: '无权访问该对话关联的文件',
+        }
+      }
+      return {
+        ok: true,
+        sanitizedPayload: {
+          ...payload,
+          ...(member.allowCustomWorkspace ? {} : { cwd: '' }),
+          ownerMemberId: member.id,
+          memberSlug: member.workspaceFolderName || member.id,
+        },
+      }
+    }
+
+    return { ok: false, statusCode: 403, code: 'MEMBER_COMMAND_FORBIDDEN', error: '该操作仅限管理员执行' }
+  },
+
+  isCommandOwnedByMember(cmdId = '', memberId = '') {
+    const cleanCmd = String(cmdId ?? '').trim()
+    const cleanMember = String(memberId ?? '').trim()
+    if (!cleanCmd || !cleanMember) return false
+    const meta = this.commandOwnersById?.get(cleanCmd)
+    if (meta) return meta.ownerMemberId === cleanMember
+    for (const host of this.hosts?.values() || []) {
+      const found =
+        (host.commands || []).find(c => c?.id === cleanCmd) ||
+        (host.inflightCommands || []).find(c => c?.id === cleanCmd) ||
+        (host.recentResults || []).find(r => r?.id === cleanCmd)
+      if (found) {
+        return String(found.ownerMemberId || '') === cleanMember
+      }
+    }
+    return false
+  },
+
+  getFullStateForMember(member, { lite = false, activeSessionId = '' } = {}) {
+    if (!member || member.enabled === false) {
+      return null
+    }
+    const now = this.now()
+    const memberId = member.id
+    const allowedSet = new Set(member.allowedHostIds || [])
+    const allowedHarnessSet = new Set(normalizeMemberHarnesses(member.allowedHarnesses))
+    const cleanActiveSessionId = String(activeSessionId || '').trim()
+    const hosts = []
+    const visibleTaskIds = new Set()
+
+    for (const host of this.hosts.values()) {
+      if (!allowedSet.has(host.hostId)) continue
+      if (host.trust?.status === 'revoked' || host.trust?.status === 'pending_approval') continue
+      const online = this.isOnline(host, now)
+      const activelyConnected = Boolean(host.lastSeen && now - host.lastSeen <= 60_000)
+      const rawBridge = host.bridgeState ?? { tasks: [], approvals: [], workspaces: [] }
+      const memberTasksRaw = (Array.isArray(rawBridge.tasks) ? rawBridge.tasks : []).filter(t =>
+        this.isTaskOwnedByMember(host.hostId, t, memberId),
+      )
+      const memberTaskIdSet = new Set(memberTasksRaw.map(t => String(t?.id || '')).filter(Boolean))
+      const memberApprovalsRaw = (Array.isArray(rawBridge.approvals) ? rawBridge.approvals : []).filter(a => {
+        if (!a) return false
+        if (String(a.ownerMemberId || '').trim() === memberId) return true
+        if (a.agentId && (memberTaskIdSet.has(String(a.agentId)) || this.isSessionOwnedByMember(host.hostId, a.agentId, memberId))) {
+          return true
+        }
+        return false
+      })
+      const memberWorkspacesMap = rawBridge.memberWorkspaces && typeof rawBridge.memberWorkspaces === 'object'
+        ? rawBridge.memberWorkspaces
+        : null
+      const memberWorkspaces = Array.isArray(memberWorkspacesMap?.[memberId])
+        ? memberWorkspacesMap[memberId]
+        : []
+
+      // Filter model catalog strictly to allowed harnesses
+      const rawCatalog = rawBridge.modelCatalog && typeof rawBridge.modelCatalog === 'object'
+        ? rawBridge.modelCatalog
+        : null
+      let filteredCatalog = null
+      if (rawCatalog) {
+        filteredCatalog = {}
+        for (const [k, v] of Object.entries(rawCatalog)) {
+          if (allowedHarnessSet.has(String(k).toLowerCase())) {
+            filteredCatalog[k] = v
+          }
+        }
+      }
+
+      const filteredBridge = {
+        agentVersion: rawBridge.agentVersion || '',
+        supportsMemberIsolation: Boolean(rawBridge.supportsMemberIsolation),
+        tasks: memberTasksRaw,
+        approvals: memberApprovalsRaw,
+        workspaces: memberWorkspaces,
+        ...(filteredCatalog ? { modelCatalog: filteredCatalog } : {}),
+      }
+
+      const reconciledBridgeState = this.compactBridgeStateForWire(
+        this.reconcileBridgeStateApprovals(host.hostId, filteredBridge, now),
+        now,
+        { lite, activeSessionId: cleanActiveSessionId, isPrimaryHost: true, hostId: host.hostId },
+      )
+      for (const t of reconciledBridgeState.tasks || []) {
+        if (t?.id) visibleTaskIds.add(String(t.id))
+      }
+
+      const memberCommands = (host.commands ?? []).filter(c => c && String(c.ownerMemberId || '') === memberId)
+      const memberInflight = this.pruneInflightCommands(host, now).filter(
+        ic => ic && String(ic.ownerMemberId || '') === memberId,
+      )
+      const memberRecentResults = lite
+        ? []
+        : (host.recentResults ?? [])
+          .filter(r => r && String(r.ownerMemberId || '') === memberId)
+          .slice(-8)
+          .reverse()
+          .map(r => {
+            if (
+              r.dataBase64 ||
+              Array.isArray(r.transcript) ||
+              (typeof r.content === 'string' && r.content.length > 4000)
+            ) {
+              const { dataBase64, content, transcript, ...rest } = r
+              return { ...rest, hasBlob: true }
+            }
+            return r
+          })
+
+      const runningCount = (reconciledBridgeState.tasks || []).filter(t => t?.status === 'running').length
+
+      hosts.push({
+        hostId: host.hostId,
+        hostName: host.hostName || host.hostId,
+        platform: host.platform || '',
+        arch: host.arch || '',
+        online,
+        activelyConnected,
+        lastSeen: host.lastSeen,
+        runningCount,
+        taskCount: (reconciledBridgeState.tasks || []).length,
+        bridgeState: reconciledBridgeState,
+        lastFsListing: null,
+        lastFilePreview: null,
+        lastShareResult: null,
+        pendingCommandsCount: memberCommands.filter(c => !c?.deliveredAt || now - c.deliveredAt >= 6_000).length,
+        pendingCommands: memberCommands.map(c => ({
+          id: c.id,
+          type: c.type,
+          agentId: c.agentId || '',
+          text: c.text || '',
+          createdAt: c.createdAt || now,
+          expiresAt: c.expiresAt || 0,
+          queued: Boolean(c.queued),
+          ...(c.deliveredAt ? { delivering: true } : {}),
+        })),
+        inflightCommands: memberInflight.map(ic => ({
+          id: ic.id,
+          type: ic.type,
+          agentId: ic.agentId || '',
+          text: ic.text || '',
+          createdAt: ic.createdAt || now,
+          pulledAt: ic.pulledAt || now,
+          baselineSameCount: ic.baselineSameCount || 0,
+          baselineTotalCount: ic.baselineTotalCount || 0,
+        })),
+        recentResults: memberRecentResults,
+      })
+    }
+
+    const wireSessionReadState = {}
+    for (const [k, v] of this.sessionReadState.entries()) {
+      if (visibleTaskIds.has(k)) wireSessionReadState[k] = v
+    }
+    const wireSessionPinState = {}
+    for (const [k, v] of this.sessionPinState.entries()) {
+      if (visibleTaskIds.has(k)) wireSessionPinState[k] = v
+    }
+
+    return {
+      now,
+      stateSeq: this.stateSeq,
+      ...(this.buildInfo ? { build: this.buildInfo } : {}),
+      role: 'member',
+      currentMember: this.getPublicMemberProfile(member),
+      activeHostId: hosts[0]?.hostId || '',
+      mediaTicket: this.issueMemberMediaTicket(memberId, now),
+      vapidPublicKey: this.vapidKeys.publicKey,
+      pushSubscriptions: this.listPushSubscriptions({ ownerMemberId: memberId }),
+      apnsDevices: this.listApnsDevices({ ownerMemberId: memberId }),
+      apnsConfig: { configured: Boolean(this.apnsConfig?.configured) },
+      pushHistory: lite
+        ? []
+        : (this.pushHistory || [])
+          .filter(p => p && String(p.ownerMemberId || '') === memberId)
+          .slice(-10)
+          .reverse(),
+      securitySummary: { total24h: 0, high24h: 0, uniqueIps24h: 0, totalStored: 0, recentEvents: [] },
+      accessControl: null,
+      enrollment: null,
+      sessionReadState: wireSessionReadState,
+      sessionPinState: wireSessionPinState,
+      hosts,
+      snapshots: [],
+      migrations: [],
+      shares: [],
+    }
+  },
+}

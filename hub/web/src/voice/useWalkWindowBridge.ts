@@ -112,6 +112,9 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   const refreshConfigInFlightRef = useRef<Promise<void> | null>(null);
 
   const refreshConfig = async (silent = false) => {
+    if ((window as any).__dshLastHubState?.role === 'member') {
+      return;
+    }
     if (refreshConfigInFlightRef.current) {
       return refreshConfigInFlightRef.current;
     }

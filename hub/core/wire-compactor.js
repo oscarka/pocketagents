@@ -874,16 +874,29 @@ export const wireCompactorMethods = {
       if (sanitizedPreview && host.lastFilePreview?.dataBase64) {
         host.lastFilePreview = sanitizedPreview
       }
-      const activeCommands = host.commands ?? []
+      const activeCommands = (host.commands ?? []).filter(c => !c?.ownerMemberId)
       const isPrimaryHost = Boolean(
         !this.activeHostId ||
         host.hostId === this.activeHostId ||
         this.hosts.size <= 1,
       )
+      const rawHostBridge = host.bridgeState ?? { tasks: [], approvals: [], workspaces: [] }
+      const adminOnlyBridge = {
+        ...rawHostBridge,
+        tasks: (Array.isArray(rawHostBridge.tasks) ? rawHostBridge.tasks : []).filter(
+          t => !this.isTaskOwnedByAnyMember?.(host.hostId, t),
+        ),
+        approvals: (Array.isArray(rawHostBridge.approvals) ? rawHostBridge.approvals : []).filter(a => {
+          if (!a) return false
+          if (a.ownerMemberId && String(a.ownerMemberId).trim()) return false
+          if (a.agentId && this.getSessionOwner?.(host.hostId, a.agentId)) return false
+          return true
+        }),
+      }
       const reconciledBridgeState = this.compactBridgeStateForWire(
         this.reconcileBridgeStateApprovals(
           host.hostId,
-          host.bridgeState ?? { tasks: [], approvals: [], workspaces: [] },
+          adminOnlyBridge,
           now,
         ),
         now,
@@ -911,7 +924,9 @@ export const wireCompactorMethods = {
           queued: Boolean(c.queued),
           ...(c.deliveredAt ? { delivering: true } : {}),
         })),
-        inflightCommands: this.pruneInflightCommands(host, now).map(ic => ({
+        inflightCommands: this.pruneInflightCommands(host, now)
+          .filter(ic => !ic?.ownerMemberId)
+          .map(ic => ({
           id: ic.id,
           type: ic.type,
           agentId: ic.agentId || '',
@@ -924,6 +939,7 @@ export const wireCompactorMethods = {
         recentResults: lite
           ? []
           : (host.recentResults ?? [])
+            .filter(r => !r?.ownerMemberId)
             .slice(-8)
             .reverse()
             .map(r => {
@@ -992,13 +1008,15 @@ export const wireCompactorMethods = {
       now,
       stateSeq: this.stateSeq,
       ...(this.buildInfo ? { build: this.buildInfo } : {}),
+      role: 'admin',
+      members: this.listMembersForAdmin ? this.listMembersForAdmin() : [],
       activeHostId: this.activeHostId,
       mediaTicket: this.issueMediaTicket(now),
       vapidPublicKey: this.vapidKeys.publicKey,
-      pushSubscriptions: this.listPushSubscriptions(),
-      apnsDevices: this.listApnsDevices(),
+      pushSubscriptions: this.listPushSubscriptions({ ownerMemberId: '' }),
+      apnsDevices: this.listApnsDevices({ ownerMemberId: '' }),
       apnsConfig: getApnsPublicStatus(this.apnsConfig),
-      pushHistory: lite ? [] : this.pushHistory.slice(-10).reverse(),
+      pushHistory: lite ? [] : this.pushHistory.filter(p => !p?.ownerMemberId).slice(-10).reverse(),
       securitySummary: wireSecuritySummary,
       accessControl: this.getAccessControlState(),
       stats: this.getUsageStats(hostSummaries),

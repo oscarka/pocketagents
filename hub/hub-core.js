@@ -24,6 +24,7 @@ import { pushServiceMethods } from './core/push-service.js'
 import { sessionSyncMethods } from './core/session-sync.js'
 import { commandsAndSharesMethods } from './core/commands-and-shares.js'
 import { fastFsTunnelMethods } from './core/fast-fs-tunnel.js'
+import { memberAccessMethods } from './core/member-access.js'
 import { PersistentTranscriptStore } from './core/transcript-store.js'
 
 export class HubCore {
@@ -92,6 +93,10 @@ export class HubCore {
     this.deviceApprovalEnabled = Boolean(deviceApprovalEnabled)
     this.trustedDevices = new Map()
     this.pendingDeviceLogins = new Map()
+    this.members = new Map()
+    this.sessionOwners = new Map()
+    this.commandOwnersById = new Map()
+    this.memberSseDisconnectors = new Map()
     this.sseListeners = new Set()
     this.hostCommandListeners = new Set()
     this.hostFsListeners = new Set()
@@ -315,4 +320,5 @@ Object.assign(
   sessionSyncMethods,
   commandsAndSharesMethods,
   fastFsTunnelMethods,
+  memberAccessMethods,
 )

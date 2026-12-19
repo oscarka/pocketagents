@@ -169,7 +169,7 @@ export const deviceAuthMethods = {
     return { ok: true, securitySummary: this.getSecuritySummary() }
   },
 
-  registerTrustedDevice({ deviceId = '', name = '', userAgent = '', ip = '', scope = 'admin' } = {}) {
+  registerTrustedDevice({ deviceId = '', name = '', userAgent = '', ip = '', scope = 'admin', memberId = '' } = {}) {
     const now = this.now()
     const cleanId =
       String(deviceId || '')
@@ -177,14 +177,27 @@ export const deviceAuthMethods = {
         .replace(/[^a-zA-Z0-9._-]/g, '')
         .slice(0, 64) || `devid_${randomBytes(6).toString('hex')}`
     const existing = this.trustedDevices.get(cleanId)
-    const normalizedScope = scope === 'device' ? 'device' : (existing?.scope === 'device' ? 'device' : 'admin')
-    const token = existing?.token || `dev_${randomBytes(24).toString('hex')}`
+    const cleanMemberId = String(memberId || '').trim()
+    const normalizedScope =
+      scope === 'member' && cleanMemberId
+        ? 'member'
+        : scope === 'device'
+          ? 'device'
+          : existing?.scope === 'member' && existing?.memberId
+            ? 'member'
+            : existing?.scope === 'device'
+              ? 'device'
+              : 'admin'
+    const resolvedMemberId = normalizedScope === 'member' ? (cleanMemberId || existing?.memberId || '') : ''
+    const isScopeChanged = Boolean(existing && (existing.scope !== normalizedScope || (existing.memberId || '') !== resolvedMemberId))
+    const token = (!isScopeChanged && existing?.token) ? existing.token : `dev_${randomBytes(24).toString('hex')}`
     const entry = {
       id: cleanId,
       name: String(name || existing?.name || '已信任设备').trim().slice(0, 80) || '已信任设备',
       userAgent: String(userAgent || existing?.userAgent || '').slice(0, 180),
       ip: String(ip || existing?.ip || '').slice(0, 64),
       scope: normalizedScope,
+      ...(resolvedMemberId ? { memberId: resolvedMemberId } : {}),
       token,
       tokenPreview: `${token.slice(0, 8)}...${token.slice(-4)}`,
       approvedAt: existing?.approvedAt || now,
@@ -203,6 +216,14 @@ export const deviceAuthMethods = {
       if (!dev?.token) continue
       const b = Buffer.from(String(dev.token))
       if (a.length === b.length && timingSafeEqual(a, b)) {
+        if (dev.scope === 'member') {
+          const activeMember = this.getActiveMember?.(dev.memberId)
+          if (!activeMember) return null
+          const now = this.now()
+          if (!activeMember.lastSeen || now - Number(activeMember.lastSeen) >= 60_000) {
+            activeMember.lastSeen = now
+          }
+        }
         // Quantize trusted device lastSeen updates to 60s buckets to avoid churning accessControl on every SSE delta
         const now = this.now()
         if (!dev.lastSeen || now - Number(dev.lastSeen) >= 60_000) {
@@ -407,11 +428,15 @@ export const deviceAuthMethods = {
       return { ok: false, error: '未找到指定信任设备' }
     }
     const target = this.trustedDevices.get(cleanId)
-    const adminCount = [...this.trustedDevices.values()].filter(d => d?.scope !== 'device').length
-    if (this.deviceApprovalEnabled && target?.scope !== 'device' && adminCount <= 1) {
+    const isAdminDevice = d => d?.scope !== 'device' && d?.scope !== 'member'
+    const adminCount = [...this.trustedDevices.values()].filter(isAdminDevice).length
+    if (this.deviceApprovalEnabled && isAdminDevice(target) && adminCount <= 1) {
       return { ok: false, error: '这是最后一台受信任设备，为防止将自己锁在外面，请先关闭「新设备登录审批」或先批准另一台设备' }
     }
     this.trustedDevices.delete(cleanId)
+    if (target?.scope === 'member' && target.memberId) {
+      this._disconnectMemberSseStreams?.(target.memberId, 'device_revoked')
+    }
     void this.persist()
     this.emitStateChange('device_revoked')
     return { ok: true, revokedId: cleanId, accessControl: this.getAccessControlState() }
@@ -449,11 +474,13 @@ export const deviceAuthMethods = {
       if (now > v.expiresAt) this.pendingDeviceLogins.delete(k)
     }
     const trustedDevices = [...this.trustedDevices.values()]
+      .filter(d => d?.scope !== 'member')
       .sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
       .map(d => ({
         id: d.id,
         name: d.name,
         ip: d.ip,
+        scope: d.scope || 'admin',
         tokenPreview: d.tokenPreview,
         approvedAt: d.approvedAt,
         lastSeen: d.lastSeen,

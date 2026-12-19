@@ -41,7 +41,7 @@ function isSafeClaudeApprovalCode(code = '') {
   return /^CLD-[A-Z2-9]{6}$/.test(String(code || ''))
 }
 
-function buildCleanClaudeEnv() {
+function buildCleanClaudeEnv(claudeHome = '') {
   const env = { ...process.env }
   for (const key of Object.keys(env)) {
     if (
@@ -55,6 +55,10 @@ function buildCleanClaudeEnv() {
     ) {
       delete env[key]
     }
+  }
+  const cleanHome = String(claudeHome || '').trim()
+  if (cleanHome && resolve(cleanHome) !== resolve(join(homedir(), '.claude'))) {
+    env.CLAUDE_CONFIG_DIR = resolve(cleanHome)
   }
   return env
 }
@@ -651,7 +655,7 @@ export class ClaudeAdapter {
     }
     const child = this.spawnImpl(bin, args, {
       cwd: cwd && existsSync(cwd) ? cwd : homedir(),
-      env: buildCleanClaudeEnv(),
+      env: buildCleanClaudeEnv(this.claudeHome),
       stdio: 'ignore',
       detached: false,
     })
@@ -718,7 +722,7 @@ export class ClaudeAdapter {
     }
     const child = this.spawnImpl(bin, args, {
       cwd: cwd && existsSync(cwd) ? cwd : homedir(),
-      env: buildCleanClaudeEnv(),
+      env: buildCleanClaudeEnv(this.claudeHome),
       stdio: 'ignore',
       detached: false,
     })

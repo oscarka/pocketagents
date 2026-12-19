@@ -142,15 +142,27 @@ export function createNewTaskController(deps = {}) {
       }).join('');
     }
 
+    const hubState = getHubState();
+    const isMemberMode = hubState?.role === 'member';
+    const memberInfo = isMemberMode ? (hubState.currentMember || {}) : null;
+    const allowedHarnesses = isMemberMode && Array.isArray(memberInfo?.allowedHarnesses) && memberInfo.allowedHarnesses.length > 0
+      ? memberInfo.allowedHarnesses
+      : null;
     const harnessChips = documentRef?.getElementById('newTaskHarnessChips');
     if (harnessChips) {
-      const harnessOpts = [
+      const allHarnessOpts = [
         { id: 'antigravity-ide', label: 'IDE' },
         { id: 'codex', label: 'Codex' },
         { id: 'workbuddy', label: 'WorkBuddy' },
         { id: 'claude', label: 'Claude' },
         { id: 'dsh', label: 'DSH' },
       ];
+      const harnessOpts = allowedHarnesses
+        ? allHarnessOpts.filter(opt => allowedHarnesses.includes(opt.id))
+        : allHarnessOpts;
+      if (harnessOpts.length > 0 && !harnessOpts.some(opt => opt.id === newTaskHarness)) {
+        newTaskHarness = harnessOpts[0].id;
+      }
       harnessChips.innerHTML = harnessOpts.map(opt => `
           <button type="button" class="context-chip ${opt.id === newTaskHarness ? 'selected' : ''}" onclick="selectNewTaskHarness('${opt.id}')">
             ${renderHarnessBadgeHtml(opt.id, 'chip')} ${esc(opt.label)}
@@ -165,8 +177,14 @@ export function createNewTaskController(deps = {}) {
       newTaskCustomIsNew = false;
     }
 
+    const sandboxedMember = Boolean(isMemberMode && !memberInfo?.allowCustomWorkspace);
+    const browseBtn = documentRef?.getElementById('newTaskBrowseDirBtn');
+    const createBtn = documentRef?.getElementById('newTaskCreateWsBtn');
     const moreBtn = documentRef?.getElementById('newTaskProjMoreBtn');
+    if (browseBtn) browseBtn.style.display = sandboxedMember ? 'none' : '';
+    if (createBtn) createBtn.style.display = sandboxedMember ? 'none' : '';
     if (moreBtn) {
+      moreBtn.style.display = sandboxedMember ? 'none' : '';
       moreBtn.textContent = `全部 (${projects.length}) ▾`;
     }
 

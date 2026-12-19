@@ -111,6 +111,7 @@ import { createSessionListRenderer } from './features/session-list-renderer';
 import { createNewTaskController } from './features/new-task-controller';
 import { createSessionActionsController } from './features/session-actions';
 import { createHostManagementController } from './features/host-management-controller';
+import { createMemberManagementController } from './features/member-management-controller';
 import { createPushAndSecurityController } from './features/push-and-security-controller';
 import { createOverlayRouter } from './ui/overlay-router';
 import {
@@ -214,6 +215,7 @@ export function initHubController() {
   let newTaskCtrl = null;
   let sessionActionsCtrl = null;
   let hostMgmtCtrl = null;
+  let memberMgmtCtrl = null;
   let pushSecCtrl = null;
   let overlayRouter = null;
   let goalCopilotUi = null;
@@ -309,8 +311,17 @@ export function initHubController() {
     ),
     clearHomeScreenAppBadge: () => clearHomeScreenAppBadge(),
     onSseConnectGoalCopilotProbe: () => {
+      if (sessionStore.getHubState()?.role === 'member') return;
       if (typeof goalCopilotUi !== 'undefined' && !goalCopilotUi.getPluginConfig().loaded) {
         void goalCopilotUi.refreshConfig({ probeHealth: true });
+      }
+    },
+    onAuthRevoked: reason => {
+      lockAndLogout();
+      if (reason === 'member_disabled') {
+        showToast('⏸ 该共享访问权限已被管理员暂停');
+      } else {
+        showToast('🔒 当前登录权限已被管理员重置，请重新登录');
       }
     },
     onFastApprovalUpdate: payload => {
@@ -1089,6 +1100,39 @@ export function initHubController() {
     openConversationPermissionSheet,
   } = hostMgmtCtrl;
 
+  memberMgmtCtrl = createMemberManagementController({
+    getHubState: () => sessionStore.getHubState(),
+    getLangPref: () => langPref,
+    apiFetch,
+    fetchState,
+    openSheet,
+    closeSheet,
+    invalidateSettingsKey: () => { lastRenderedSettingsKey = ''; },
+    renderSettingsTab: () => renderSettingsTab(),
+    copyText: txt => copyText(txt),
+    showToast: msg => showToast(msg),
+    onMemberLogout: () => {
+      lockAndLogout();
+      settingsPanel?.closeSubpage?.();
+    },
+  });
+  const {
+    toggleMemberPasswordReveal,
+    openMemberEditorSheet,
+    onMemberEditorNameInput,
+    onMemberEditorPwdInput,
+    toggleMemberEditorHost,
+    toggleMemberEditorHarness,
+    selectMemberEditorPerm,
+    submitMemberEditorForm,
+    openMemberInviteSheet,
+    regenerateMemberInviteCode,
+    toggleMemberEnabledAction,
+    rotateMemberPasswordAction,
+    deleteMemberAction,
+    logoutCurrentMember,
+  } = memberMgmtCtrl;
+
   pushSecCtrl = createPushAndSecurityController({
     getHubState: () => sessionStore.getHubState(),
     getCurrentTab: () => currentTab,
@@ -1734,6 +1778,7 @@ export function initHubController() {
     getCopilotSummaryText: () => goalCopilotUi.getPluginSummaryText(),
     getPluginStateSig: () => goalCopilotUi.getPluginStateSig(),
     renderCopilotSettingsSubpageHtml: () => goalCopilotUi.renderSettingsSubpageHtml(),
+    renderMembersSettingsSubpageHtml: () => memberMgmtCtrl.renderSettingsSubpageHtml(),
     isHostLiveOnline,
     formatHostTelemetry,
     compareSemver,
@@ -2479,6 +2524,20 @@ export function initHubController() {
     onDshQuestionCustomInput,
     submitDshQuestionAnswers,
     onAgyApprovalReasonInput,
+    openMemberEditorSheet,
+    onMemberEditorNameInput,
+    onMemberEditorPwdInput,
+    toggleMemberEditorHost,
+    toggleMemberEditorHarness,
+    selectMemberEditorPerm,
+    submitMemberEditorForm,
+    openMemberInviteSheet,
+    regenerateMemberInviteCode,
+    toggleMemberPasswordReveal,
+    toggleMemberEnabledAction,
+    rotateMemberPasswordAction,
+    deleteMemberAction,
+    logoutCurrentMember,
     openHostSheet,
     selectHost,
     selectProject,
@@ -2932,20 +2991,27 @@ export function initHubController() {
         const exRes = await fetch('/api/pairing/exchange', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ code: queryPairCode.toUpperCase() }),
+          body: JSON.stringify({
+            code: queryPairCode.toUpperCase(),
+            deviceId: getOrCreateClientDeviceId(),
+            deviceName: detectClientDeviceName(),
+          }),
         });
         const exData = await exRes.json().catch(() => ({}));
         if (exRes.ok && exData.token) {
           authClient.setAuthLockConfirmed(false);
+          localStorage.removeItem('dsh_hub_state_cache_v1');
+          void localTranscriptStore?.clearAll();
           localStorage.setItem('dsh_hub_token', exData.token);
-          showToast('🔓 扫码登录成功');
+          if (exData.deviceId) localStorage.setItem('dsh_client_device_id', exData.deviceId);
+          showToast(exData.role === 'member' && exData.member?.name ? `🔓 欢迎 ${exData.member.name}` : '🔓 扫码登录成功');
         } else {
           authClient.setAuthLockConfirmed(!getToken());
-          showToast('⚠️ 扫码配对码已过期或无效，请重新扫码');
+          showToast('⚠️ ' + (exData?.error || '扫码配对码已过期或无效，请重新扫码'));
         }
       } catch { }
       if (getToken() || !authClient.isAuthLockConfirmed()) {
-        await fetchState();
+        await fetchState({ forceFresh: true });
         connectSSE();
       } else {
         document.getElementById('authOverlay')?.classList.add('show');
@@ -2957,8 +3023,9 @@ export function initHubController() {
       if (getToken() && !authClient.isAuthLockConfirmed()) {
         connectSSE();
       }
-      // Defer background copilot health probe until after first state & SSE settle
+      // Defer background copilot health probe until after first state & SSE settle (Admin only)
       setTimeout(() => {
+        if (sessionStore.getHubState()?.role === 'member') return;
         void goalCopilotUi.refreshConfig({ probeHealth: true });
       }, 900);
     })();

@@ -361,7 +361,7 @@ export const hostEnrollmentMethods = {
     return ''
   },
 
-  createPairingCode({ hostId = '', ttlMs = 5 * 60_000 } = {}) {
+  createPairingCode({ hostId = '', ttlMs = 5 * 60_000, memberId = '' } = {}) {
     const now = this.now()
     for (const [k, v] of this.pairingCodes) {
       if (now > v.expiresAt) this.pairingCodes.delete(k)
@@ -370,9 +370,11 @@ export const hostEnrollmentMethods = {
     for (let i = 0; i < 6; i += 1) {
       code += PAIRING_ALPHABET[randomInt(0, PAIRING_ALPHABET.length)]
     }
+    const cleanMemberId = String(memberId ?? '').trim()
     const entry = {
       code,
       hostId: hostId || this.activeHostId || '',
+      ...(cleanMemberId ? { memberId: cleanMemberId, role: 'member' } : { role: 'admin' }),
       createdAt: now,
       expiresAt: now + ttlMs,
       failedAttempts: 0,
@@ -420,6 +422,8 @@ export const hostEnrollmentMethods = {
     return {
       ok: true,
       hostId: entry.hostId || this.activeHostId,
+      role: entry.memberId ? 'member' : 'admin',
+      ...(entry.memberId ? { memberId: entry.memberId } : {}),
       pairedAt: now,
     }
   },

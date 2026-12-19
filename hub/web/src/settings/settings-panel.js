@@ -23,6 +23,7 @@ export const SETTINGS_SUBPAGE_TITLES = {
   hosts_list: '已接入电脑',
   host_detail: '电脑详情与控制',
   add_host: '添加电脑与手机扫码',
+  members: '共享与成员管理',
   push: '锁屏通知',
   session_sync: '对话同步与显示',
   security: '审批与安全防护',
@@ -66,6 +67,8 @@ const SVG_ICONS = {
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
   sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>',
   target: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg>',
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+  logout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>',
 };
 
 export function computePushBadgeMeta(statusText = '') {
@@ -219,6 +222,11 @@ export function createSettingsPanel(deps) {
     const ac = hubState.accessControl || { deviceApprovalEnabled: false, trustedDevices: [], pendingDeviceLogins: [], pendingHosts: [] };
 
     return JSON.stringify({
+      role: hubState.role || 'admin',
+      currentMember: hubState.currentMember || null,
+      membersSig: Array.isArray(hubState.members)
+        ? hubState.members.map(m => `${m.id}:${m.name}:${m.enabled ? 1 : 0}:${(m.allowedHostIds || []).join(',')}:${(m.allowedHarnesses || []).join(',')}:${m.permissionMode}:${m.deviceCount}:${m.sessionCount}:${m.passwordUpdatedAt || 0}`).join('|')
+        : '',
       subpage: activeSubpage,
       activeHostId,
       themePref,
@@ -690,8 +698,20 @@ export function createSettingsPanel(deps) {
 
         <!-- 分组：安全与隐私 -->
         <section class="ios-section" data-settings-group="security">
-          <div class="ios-group-label settings-group-title">安全与隐私</div>
+          <div class="ios-group-label settings-group-title">共享与安全</div>
           <div class="ios-card">
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="members"
+              onclick="openSettingsSubpage('members')"
+            >
+              <span class="ios-ico blue">${SVG_ICONS.users}</span>
+              <span class="ios-row-title">共享电脑给他人</span>
+              <span class="ios-row-val ${(hubState.members || []).length > 0 ? 'tone-green' : 'tone-blue'}">${(hubState.members || []).length > 0 ? `${(hubState.members || []).length} 位成员` : '去开启'}</span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+
             <button
               type="button"
               class="ios-row"
@@ -1398,9 +1418,116 @@ export function createSettingsPanel(deps) {
     `;
   }
 
+  function renderMemberHomeHtml(state) {
+    const { hubState, themePref, langPref, cachedPushStatusText } = state;
+    const member = hubState.currentMember || { name: '共享成员', allowedHarnesses: ['dsh'] };
+    const hosts = hubState.hosts || [];
+    const buildInfo = hubState.build || {};
+    const hubVer = String(buildInfo.version || '1.1.0');
+    const pushBadge = computePushBadgeMeta(cachedPushStatusText);
+    const nextThemePref = themePref === 'system' ? 'light' : themePref === 'light' ? 'dark' : 'system';
+    const themeLabel = themePref === 'light' ? '浅色' : themePref === 'dark' ? '深色' : '跟随系统';
+    const nextLangPref = langPref === 'en' ? 'zh' : 'en';
+    const langLabel = langPref === 'en' ? 'English' : '简体中文';
+    const harnessLabels = (member.allowedHarnesses || ['dsh'])
+      .map(id => id === 'dsh' ? 'DeepSeek Harness' : id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id === 'workbuddy' ? 'WorkBuddy' : id)
+      .join(' · ');
+
+    return `
+      <div class="settings-wrap ios-settings-wrap settings-grouped-home" data-member-settings="1">
+        <div class="ios-header">
+          <h1 class="ios-h1">我的</h1>
+        </div>
+
+        <div class="ios-card" style="padding:15px;margin-bottom:14px;">
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
+            <span style="width:42px;height:42px;border-radius:12px;background:var(--primary-soft);color:var(--primary);display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;flex-shrink:0;">
+              ${deps.esc((member.name || '员').slice(0, 1))}
+            </span>
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:16px;font-weight:800;color:var(--text);">${deps.esc(member.name || '共享成员')}</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">独立对话与文件空间 · 仅本人可见</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${hosts.map(h => `
+              <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:4px 9px;border-radius:999px;background:var(--subtle);border:1px solid var(--border);color:var(--text);">
+                <span>${deps.isHostLiveOnline(h) ? '🟢' : '⚪'}</span>
+                <span>${deps.esc(h.hostName || h.hostId)}</span>
+              </span>
+            `).join('') || `<span style="font-size:12px;color:var(--muted);">暂无可用电脑</span>`}
+            <span style="font-size:12px;padding:4px 9px;border-radius:999px;background:var(--subtle);color:var(--text-secondary);">⚡ ${deps.esc(harnessLabels)}</span>
+          </div>
+        </div>
+
+        <section class="ios-section" data-settings-group="general">
+          <div class="ios-group-label settings-group-title">偏好设置</div>
+          <div class="ios-card">
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="push"
+              onclick="openSettingsSubpage('push')"
+            >
+              <span class="ios-ico red">${SVG_ICONS.bell}</span>
+              <span class="ios-row-title">锁屏通知</span>
+              <span class="ios-row-val tone-${pushBadge.tone}" id="settingsPushSummaryBadge">${deps.esc(pushBadge.text)}</span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="theme"
+              onclick="setThemePreference('${nextThemePref}')"
+            >
+              <span class="ios-ico blue">${SVG_ICONS.sun}</span>
+              <span class="ios-row-title">外观</span>
+              <span class="ios-row-val" id="settingsThemeVal">${deps.esc(themeLabel)}</span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="language"
+              onclick="setLangPreference('${nextLangPref}')"
+            >
+              <span class="ios-ico teal">${SVG_ICONS.globe}</span>
+              <span class="ios-row-title">语言</span>
+              <span class="ios-row-val" id="settingsLangVal">${deps.esc(langLabel)}</span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="ios-section" data-settings-group="account">
+          <div class="ios-card">
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="logout"
+              onclick="logoutCurrentMember()"
+            >
+              <span class="ios-ico red">${SVG_ICONS.logout}</span>
+              <span class="ios-row-title" style="color:var(--red);">退出登录</span>
+              <span class="ios-row-val"></span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+          </div>
+        </section>
+
+        <div class="ios-footer">
+          <span class="ios-footer-ver">PocketAgents v${deps.esc(hubVer)}</span>
+        </div>
+      </div>
+    `;
+  }
+
   function render(viewport, opts = {}) {
     if (!viewport) return;
     const state = deps.getState();
+    const isMemberMode = state?.hubState?.role === 'member';
     const voiceCfg = getVoiceConfig();
     const walkActive = Boolean(state.walkActive ?? (typeof window !== 'undefined' && window.__dshWalkModeOpen));
     const voiceSummaries = {
@@ -1420,12 +1547,33 @@ export function createSettingsPanel(deps) {
     lastRenderedKey = signature;
 
     let html = '';
-    if (activeSubpage === 'hosts_list') {
+    if (isMemberMode) {
+      if (activeSubpage === 'push') {
+        html = renderPushSubpageHtml(state);
+      } else {
+        activeSubpage = 'home';
+        html = renderMemberHomeHtml(state);
+      }
+    } else if (activeSubpage === 'hosts_list') {
       html = renderHostsListSubpageHtml(state);
     } else if (activeSubpage === 'host_detail') {
       html = renderHostDetailSubpageHtml(state);
     } else if (activeSubpage === 'add_host') {
       html = renderAddHostSubpageHtml();
+    } else if (activeSubpage === 'members') {
+      const addMemberBtnHtml = `
+        <button
+          type="button"
+          class="ios-sub-action-btn"
+          onclick="openMemberEditorSheet('')"
+        >＋ 添加</button>
+      `;
+      html = `
+        <div class="settings-wrap ios-settings-wrap ios-subpage-wrap" data-settings-subpage="members">
+          ${renderSubpageHeaderHtml(SETTINGS_SUBPAGE_TITLES.members, addMemberBtnHtml)}
+          ${typeof deps.renderMembersSettingsSubpageHtml === 'function' ? deps.renderMembersSettingsSubpageHtml() : ''}
+        </div>
+      `;
     } else if (activeSubpage === 'push') {
       html = renderPushSubpageHtml(state);
     } else if (activeSubpage === 'session_sync') {
