@@ -116,6 +116,14 @@ export function buildExportHtmlFileName(fileName: string): string {
   return `${safeBase}.html`;
 }
 
+export function buildExportPdfFileName(fileName: string): string {
+  const safeBase = String(fileName || 'document.md').split('/').filter(Boolean).pop() || 'document.md';
+  if (MARKDOWN_FILE_EXT_RE.test(safeBase)) {
+    return safeBase.replace(MARKDOWN_FILE_EXT_RE, '.pdf');
+  }
+  return /\.pdf$/i.test(safeBase) ? safeBase : `${safeBase}.pdf`;
+}
+
 export function describeFileKindLabel(fileName: string, kind: string): string {
   const base = String(fileName || '').trim().toLowerCase();
   if (isMarkdownFileName(base)) return 'Markdown 文档';

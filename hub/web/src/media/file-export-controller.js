@@ -7,6 +7,7 @@ import { formatAssistantText } from '../utils/markdown.ts';
 import { appendMediaAuth, buildFastStreamUrl, imagePreviewSrc, previewKind } from '../utils/filePreview.ts';
 import {
   buildExportHtmlFileName,
+  buildExportPdfFileName,
   buildStandaloneMarkdownHtml,
   describeFileKindLabel,
   guessExportMimeByName,
@@ -54,6 +55,24 @@ export function createFileExportController(deps = {}) {
   } = deps;
 
   let activeFileExportCtx = null;
+  let cachedPdfExporterMod = null;
+  let pdfExporterLoadPromise = null;
+
+  function prewarmMarkdownPdfExporter() {
+    if (cachedPdfExporterMod) return Promise.resolve(cachedPdfExporterMod);
+    if (!pdfExporterLoadPromise) {
+      pdfExporterLoadPromise = import('../utils/markdownPdfExport.js')
+        .then(mod => {
+          cachedPdfExporterMod = mod;
+          return mod;
+        })
+        .catch(err => {
+          pdfExporterLoadPromise = null;
+          throw err;
+        });
+    }
+    return pdfExporterLoadPromise;
+  }
 
   function resolvePreviewDownloadUrl(hostId, preview, mt = '', fallbackCwd = '', fallbackAgentId = '') {
     if (!preview) return '';
@@ -553,7 +572,11 @@ export function createFileExportController(deps = {}) {
       isMarkdown: isMd,
       dlUrl,
       htmlExportName: buildExportHtmlFileName(safeName),
+      pdfExportName: buildExportPdfFileName(safeName),
     };
+    if (isMd) {
+      void prewarmMarkdownPdfExporter().catch(() => {});
+    }
 
     const titleEl = documentRef?.getElementById?.('fileExportSheetTitle');
     const bodyEl = documentRef?.getElementById?.('fileExportSheetBody');
@@ -603,10 +626,10 @@ export function createFileExportController(deps = {}) {
         <span class="file-export-action-arrow">›</span>
       </button>
       <button type="button" class="file-export-action-btn" onclick="printCurrentMarkdownToPdf(this)">
-        <span class="file-export-action-ico">🖨️</span>
+        <span class="file-export-action-ico">📕</span>
         <span class="file-export-action-copy">
-          <span class="file-export-action-title">打印 / 另存为 PDF</span>
-          <span class="file-export-action-sub">调起系统打印预览，可直接存为 PDF 文件或发送打印</span>
+          <span class="file-export-action-title">导出 / 保存 PDF</span>
+          <span class="file-export-action-sub">生成排版版 .pdf 文档（含配图），可存手机「文件」/ 发微信 / 打印</span>
         </span>
         <span class="file-export-action-arrow">›</span>
       </button>
@@ -736,57 +759,108 @@ export function createFileExportController(deps = {}) {
   async function printCurrentMarkdownToPdf(btnEl = null) {
     const ctx = activeFileExportCtx;
     if (!ctx?.preview) return;
+    const pdfName = ctx.pdfExportName || buildExportPdfFileName(ctx.safeName);
+
+    // 0ms Tap #2 fast path when a previous async PDF generation armed the iOS Share File
+    if (await tryInvokeCachedShareFile(btnEl, pdfName)) {
+      closeSheet('fileExportSheet');
+      return;
+    }
+
     const ua = navigatorRef ? (navigatorRef.userAgent || '') : '';
     if (/MicroMessenger/i.test(ua)) {
-      showToast('💡 微信内置浏览器不支持直接打印，请点上方「🌐 导出排版版 HTML」分享或用系统浏览器打开');
+      showToast('💡 微信内置浏览器限制直接存盘，可点右上角 ⋯ 在系统浏览器打开保存 PDF');
       return;
     }
     if (btnEl?.dataset?.downloading === '1') return;
+
+    const winRef = typeof window !== 'undefined' ? window : null;
     const needsFetch = !hasCompleteMemoryText(ctx.preview);
-    if (needsFetch) setExportBtnBusy(btnEl, '⏳ 正在准备打印排版…');
-    try {
-      const fullText = needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content;
-      const renderedBody = formatAssistantText(fullText || '');
-      const printableHtml = buildStandaloneMarkdownHtml({
-        title: ctx.safeName,
-        renderedBodyHtml: renderedBody,
-        sourcePath: ctx.relPath,
-      });
-      if (!documentRef) return;
-      const existing = documentRef.getElementById('dshPrintExportFrame');
-      if (existing) existing.remove();
-      const frame = documentRef.createElement('iframe');
-      frame.id = 'dshPrintExportFrame';
-      frame.setAttribute('sandbox', 'allow-same-origin allow-modals');
-      frame.setAttribute('aria-hidden', 'true');
-      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
-      const cleanup = () => {
-        try { frame.remove(); } catch { }
-      };
-      frame.onload = () => {
-        try {
-          const win = frame.contentWindow;
-          if (!win || typeof win.print !== 'function') {
-            cleanup();
-            showToast('💡 当前环境不支持打印，请使用「🌐 导出排版版 HTML」');
-            return;
-          }
-          win.addEventListener('afterprint', cleanup, { once: true });
-          win.focus();
-          win.print();
-          setTimeout(cleanup, 60000);
-        } catch {
-          cleanup();
-          showToast('💡 当前环境不支持打印，请使用「🌐 导出排版版 HTML」');
+
+    // True zero-await synchronous fast path: when the lazy PDF engine is already pre-warmed,
+    // full text is in memory, and all embedded images are already decoded in the preview DOM,
+    // build the PDF synchronously so iOS Standalone PWA opens the native Share Sheet on Tap #1!
+    if (cachedPdfExporterMod && !needsFetch && documentRef) {
+      try {
+        const collected = cachedPdfExporterMod.collectPreviewMarkdownImages(ctx.preview.content || '', {
+          documentRef,
+          inDrawer: ctx.inDrawer,
+          windowRef: winRef,
+        });
+        if (collected.allReadySync) {
+          const { pdfBytes, pageCount } = cachedPdfExporterMod.renderMarkdownToPdfBytesSync({
+            markdown: ctx.preview.content || '',
+            blocks: collected.blocks,
+            title: ctx.safeName,
+            sourcePath: ctx.relPath,
+            imageMap: collected.loadedMap,
+            documentRef,
+          });
+          const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+          const ok = await shareOrSaveBlob(pdfBlob, pdfName, {
+            mimeType: 'application/pdf',
+            btnEl,
+            successToast: `📕 已导出 PDF (${pdfName} · 共 ${pageCount} 页)`,
+          });
+          if (ok) closeSheet('fileExportSheet');
+          return;
         }
-      };
-      frame.srcdoc = printableHtml;
-      documentRef.body.appendChild(frame);
-      closeSheet('fileExportSheet');
+      } catch {
+        // Fall through to full async path with progress & error reporting
+      }
+    }
+
+    const updateCardStatus = text => {
+      if (!btnEl) return;
+      const titleEl = btnEl.querySelector?.('.file-export-action-title');
+      if (titleEl) titleEl.textContent = text;
+    };
+
+    setExportBtnBusy(btnEl, needsFetch ? '⏳ 正在拉取完整文档…' : '⏳ 正在生成 PDF…');
+    try {
+      const pdfMod = await prewarmMarkdownPdfExporter();
+      const fullText = needsFetch ? await resolveFullExportText(ctx) : ctx.preview.content;
+      const collected = pdfMod.collectPreviewMarkdownImages(fullText || '', {
+        documentRef,
+        inDrawer: ctx.inDrawer,
+        windowRef: winRef,
+      });
+
+      if (collected.pendingUrls.size > 0) {
+        const totalImgs = collected.pendingUrls.size;
+        updateCardStatus(`⏳ 加载配图 0/${totalImgs}…`);
+        await pdfMod.preloadPendingMarkdownImages(collected.pendingUrls, collected.loadedMap, {
+          onProgress: (done, total) => {
+            updateCardStatus(`⏳ 加载配图 ${done}/${total}…`);
+          },
+        });
+      }
+
+      updateCardStatus('⏳ 正在排版 PDF…');
+      const { pdfBytes, pageCount } = pdfMod.renderMarkdownToPdfBytesSync({
+        markdown: fullText || '',
+        blocks: collected.blocks,
+        title: ctx.safeName,
+        sourcePath: ctx.relPath,
+        imageMap: collected.loadedMap,
+        documentRef,
+      });
+
+      const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+      const ok = await shareOrSaveBlob(pdfBlob, pdfName, {
+        mimeType: 'application/pdf',
+        btnEl,
+        successToast: `📕 已导出 PDF (${pdfName} · 共 ${pageCount} 页)`,
+      });
+      if (ok) {
+        closeSheet('fileExportSheet');
+      }
     } catch (err) {
-      showToast('❌ 准备打印失败：' + ((err && err.message) || String(err)));
+      showToast('❌ 导出 PDF 失败：' + ((err && err.message) || String(err)));
     } finally {
-      restoreExportBtn(btnEl);
+      if (btnEl && !btnEl.__readyShareFile) {
+        restoreExportBtn(btnEl);
+      }
     }
   }
 
