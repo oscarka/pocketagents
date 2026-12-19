@@ -56,6 +56,9 @@ registerExactZhToEn({
   '⚠️ 来源仓库已变更，请谨慎核对！': '⚠️ Source Repository Changed — Verify Carefully!',
   '🧩 插件工具箱': '🧩 Plugin Toolbox',
   '✓ 同对话可同时用多个': '✓ Multi-plugin compatible',
+  '未在当前对话使用': 'Not used in this chat',
+  '本对话生效中': 'Active here',
+  '去使用': 'Use',
   '管理插件 ›': 'Manage ›',
   '打开面板': 'Open',
   '暂无可用插件': 'No plugins available',
@@ -2072,17 +2075,21 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const badgeTxt = buildToolboxItemBadge(item, session);
     const usedCls = item.active ? ' is-used' : '';
     const desc = String(item.description || '').trim() || (item.kind === 'pa' ? 'PocketAgents 交互工作台插件' : '外部 HTTP 扩展插件');
+    const statusPillHtml = item.active
+      ? `<span style="font-size:10px;font-weight:700;padding:1.5px 6px;border-radius:999px;background:rgba(16,185,129,0.16);color:var(--green,#15803d);">🟢 ${esc(badgeTxt || '本对话生效中')}</span>`
+      : `<span style="font-size:10px;font-weight:600;padding:1.5px 6px;border-radius:999px;background:var(--surface-2,rgba(128,128,128,0.12));color:var(--muted);">未在当前对话使用</span>`;
+    const actionLabel = item.active ? '打开面板' : '去使用';
     return `
       <button type="button" class="pa-toolbox-row${usedCls}" data-pa-toolbox-id="${esc(item.id)}" onclick="openPluginFromToolbox('${escJsStr(item.id)}')">
         <span style="width:36px;height:36px;border-radius:10px;background:${item.active ? 'rgba(16,185,129,0.16)' : 'var(--surface,rgba(128,128,128,0.12))'};display:inline-flex;align-items:center;justify-content:center;font-size:19px;flex-shrink:0;">${esc(item.icon || '🧩')}</span>
         <span style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;">
           <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <strong style="font-size:13.5px;color:var(--text);">${esc(item.name || item.pluginId)}</strong>
-            ${badgeTxt ? `<span style="font-size:10px;font-weight:700;padding:1.5px 6px;border-radius:999px;background:rgba(16,185,129,0.16);color:var(--green,#15803d);">${esc(badgeTxt)}</span>` : ''}
+            ${statusPillHtml}
           </span>
           <span style="font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(desc)}</span>
         </span>
-        <span style="font-size:11.5px;font-weight:700;color:${item.active ? 'var(--primary)' : 'var(--text-secondary,var(--muted))'};background:${item.active ? 'var(--primary-soft,rgba(37,99,235,0.12))' : 'var(--surface)'};border:1px solid ${item.active ? 'rgba(37,99,235,0.22)' : 'var(--hairline,var(--border))'};padding:4px 9px;border-radius:8px;white-space:nowrap;flex-shrink:0;">打开面板</span>
+        <span style="font-size:11.5px;font-weight:700;color:${item.active ? 'var(--primary)' : 'var(--text-secondary,var(--muted))'};background:${item.active ? 'var(--primary-soft,rgba(37,99,235,0.12))' : 'var(--surface)'};border:1px solid ${item.active ? 'rgba(37,99,235,0.22)' : 'var(--hairline,var(--border))'};padding:4px 9px;border-radius:8px;white-space:nowrap;flex-shrink:0;">${actionLabel}</span>
       </button>
     `;
   }
@@ -2092,6 +2099,20 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     if (!mount || !activeToolboxState) return;
     const session = getToolboxSession();
     const allItems = getSessionToolboxItems(session) || [];
+    const totalActiveCount = allItems.filter(it => it.active).length;
+    const statusPill = documentRef?.getElementById('pluginToolboxStatusBadge');
+    if (statusPill) {
+      if (totalActiveCount > 0) {
+        statusPill.style.background = 'rgba(16,185,129,0.14)';
+        statusPill.style.color = 'var(--green,#15803d)';
+        statusPill.textContent = `🟢 本对话已生效 ${totalActiveCount} 个（共 ${allItems.length} 个可用）`;
+      } else {
+        statusPill.style.background = 'var(--surface-2,rgba(128,128,128,0.12))';
+        statusPill.style.color = 'var(--muted)';
+        statusPill.textContent = `⚪ 本对话暂未启用插件（共 ${allItems.length} 个待命）`;
+      }
+      applyLangSafe(statusPill, getLangPref());
+    }
     const q = String(activeToolboxState.query || '').trim().toLowerCase();
     const filtered = q
       ? allItems.filter(it =>
@@ -2120,7 +2141,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       ? `<div style="margin-bottom:12px;">
            <div style="font-size:11.5px;font-weight:700;color:var(--green,#15803d);margin-bottom:6px;display:flex;align-items:center;gap:5px;">
              <span style="width:7px;height:7px;border-radius:999px;background:#10b981;display:inline-block;"></span>
-             <span>本对话已一起用到（${usedItems.length} 个 · 均保持活跃）</span>
+             <span>本对话生效中（${usedItems.length} 个 · 同时活跃）</span>
            </div>
            <div style="display:flex;flex-direction:column;gap:7px;">
              ${usedItems.map(it => renderToolboxRowHtml(it, session)).join('')}
@@ -2131,7 +2152,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const otherSectionHtml = otherItems.length > 0
       ? `<div>
            <div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:6px;">
-             🧩 ${usedItems.length > 0 ? `随时继续调用其他插件（${otherItems.length} 个）` : `可用插件（${otherItems.length} 个 · 可同时使用多个）`}
+             📦 未在本对话使用（${otherItems.length} 个 · 点右侧按需唤起）
            </div>
            <div style="display:flex;flex-direction:column;gap:7px;">
              ${otherItems.map(it => renderToolboxRowHtml(it, session)).join('')}
@@ -2158,7 +2179,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
     bodyEl.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-        <span style="font-size:11px;font-weight:700;padding:2.5px 9px;border-radius:999px;background:rgba(16,185,129,0.14);color:var(--green,#15803d);">✓ 同对话可同时用多个</span>
+        <span id="pluginToolboxStatusBadge" style="font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:var(--surface-2,rgba(128,128,128,0.12));color:var(--muted);">⚪ 本对话暂未启用插件</span>
         <button type="button" class="pill-action-btn" style="padding:3px 10px;font-size:11.5px;" onclick="openPluginManageFromToolbox()">管理插件 ›</button>
       </div>
       ${total >= 3 ? `

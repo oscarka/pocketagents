@@ -953,10 +953,10 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       await ui.syncSessionPanel(session)
       ui.renderForActiveSession(session)
 
-      // Exactly ONE deduplicated trigger inside Toolbox (the unified Studio trigger), neutral `🧩 插件` button in composer!
+      // Exactly ONE deduplicated trigger inside Toolbox (active MCP event -> green active dot + `(1)`), neutral `🧩 插件` when 0 active!
       assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
       assert.equal(els.chatCopilotBtn.dataset.pluginId, '__toolbox__')
-      assert.equal(els.chatCopilotBtn.innerHTML, '<span>🧩 插件</span>')
+      assert.match(els.chatCopilotBtn.innerHTML, /#10b981[\s\S]*🧩 插件[\s\S]*\(1\)/)
       assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
       assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
       assert.equal(ui.getSessionToolboxItems(session).length, 1)

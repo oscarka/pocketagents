@@ -875,8 +875,8 @@ export function createGoalCopilotUi(deps) {
       return
     }
 
-    // Bottom toolbar ALWAYS occupies at most 1 neutral Toolbox slot (`🧩 插件`) whenever >=1 plugin is enabled,
-    // so an unrelated chat never displays a specific plugin's name (e.g. `🎬 TapNow`) directly on the composer bar!
+    // Bottom toolbar ALWAYS occupies at most 1 neutral Toolbox slot (`🧩 插件`) whenever >=1 plugin is enabled.
+    // Show green active dot + `(N)` ONLY for plugins actually active in THIS conversation so 0-active vs N-active is unmistakable!
     const activeCount = allTriggers.filter(t => t.active).length
     const nextButtonsSig = `toolbox:${allTriggers.length}:${activeCount}`
     if (nextButtonsSig !== lastCopilotButtonsSig) {
@@ -888,9 +888,11 @@ export function createGoalCopilotUi(deps) {
       if (toggleBtn) {
         toggleBtn.style.display = 'inline-flex'
         toggleBtn.dataset.pluginId = '__toolbox__'
-        toggleBtn.title = '打开插件工具箱（可同时使用多个插件）'
-        toggleBtn.innerHTML = allTriggers.length > 1
-          ? `<span>🧩 插件</span><span style="opacity:0.8;margin-left:2px;">(${allTriggers.length})</span>`
+        toggleBtn.title = activeCount > 0
+          ? `本对话已有 ${activeCount} 个插件生效中（共 ${allTriggers.length} 个可用）`
+          : `打开插件工具箱（本对话暂未启用，共 ${allTriggers.length} 个待命）`
+        toggleBtn.innerHTML = activeCount > 0
+          ? `<span style="width:6px;height:6px;border-radius:999px;background:#10b981;display:inline-block;margin-right:4px;flex-shrink:0;"></span><span>🧩 插件</span><span style="opacity:0.85;margin-left:2px;">(${activeCount})</span>`
           : '<span>🧩 插件</span>'
         toggleBtn.classList.toggle('is-active', activeCount > 0)
         applyLangSafe(toggleBtn)
