@@ -875,13 +875,10 @@ export function createGoalCopilotUi(deps) {
       return
     }
 
-    // Bottom toolbar ALWAYS occupies at most 1 slot (single plugin direct-launch; >=2 plugins -> unified Toolbox!)
-    const isToolbox = allTriggers.length >= 2
+    // Bottom toolbar ALWAYS occupies at most 1 neutral Toolbox slot (`🧩 插件`) whenever >=1 plugin is enabled,
+    // so an unrelated chat never displays a specific plugin's name (e.g. `🎬 TapNow`) directly on the composer bar!
     const activeCount = allTriggers.filter(t => t.active).length
-    const first = allTriggers[0]
-    const nextButtonsSig = isToolbox
-      ? `toolbox:${allTriggers.length}:${activeCount}`
-      : `single:${first.id}:${first.active ? 1 : 0}:${first.label}`
+    const nextButtonsSig = `toolbox:${allTriggers.length}:${activeCount}`
     if (nextButtonsSig !== lastCopilotButtonsSig) {
       lastCopilotButtonsSig = nextButtonsSig
       if (extraBtnsEl && (extraBtnsEl.style.display !== 'none' || extraBtnsEl.childElementCount > 0)) {
@@ -890,17 +887,12 @@ export function createGoalCopilotUi(deps) {
       }
       if (toggleBtn) {
         toggleBtn.style.display = 'inline-flex'
-        if (isToolbox) {
-          toggleBtn.dataset.pluginId = '__toolbox__'
-          toggleBtn.title = '打开插件工具箱（可同时使用多个插件）'
-          toggleBtn.innerHTML = `<span>🧩 插件</span><span style="opacity:0.8;margin-left:2px;">(${allTriggers.length})</span>`
-          toggleBtn.classList.toggle('is-active', activeCount > 0)
-        } else {
-          toggleBtn.dataset.pluginId = first.id
-          toggleBtn.title = first.name
-          toggleBtn.textContent = first.label
-          toggleBtn.classList.toggle('is-active', first.active)
-        }
+        toggleBtn.dataset.pluginId = '__toolbox__'
+        toggleBtn.title = '打开插件工具箱（可同时使用多个插件）'
+        toggleBtn.innerHTML = allTriggers.length > 1
+          ? `<span>🧩 插件</span><span style="opacity:0.8;margin-left:2px;">(${allTriggers.length})</span>`
+          : '<span>🧩 插件</span>'
+        toggleBtn.classList.toggle('is-active', activeCount > 0)
         applyLangSafe(toggleBtn)
       }
     }

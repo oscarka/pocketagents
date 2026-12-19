@@ -646,7 +646,7 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       globalThis.window.selectPluginChatCardTab('http:studio-bot')
       assert.match(els.copilotReviewCard.innerHTML, /Studio Card/)
 
-      // Switch to workspace-beta: ONLY `default` matches -> single direct plugin button & single card!
+      // Switch to workspace-beta: ONLY `default` matches -> still unified neutral `🧩 插件` Toolbox button (no specific plugin name plastered on unrelated chats!)
       activeSession = {
         id: 'agy-ide:beta-1',
         hostId: 'mac-1',
@@ -656,8 +656,10 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       }
       ui.renderForActiveSession()
       assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
-      assert.equal(els.chatCopilotBtn.dataset.pluginId, 'default')
-      assert.equal(els.chatCopilotBtn.textContent, '🎯 副驾')
+      assert.equal(els.chatCopilotBtn.dataset.pluginId, '__toolbox__')
+      assert.equal(els.chatCopilotBtn.innerHTML, '<span>🧩 插件</span>')
+      assert.equal(ui.getSessionToolboxItems(activeSession).length, 1)
+      assert.equal(ui.getSessionToolboxItems(activeSession)[0].id, 'default')
       assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
       assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
 
@@ -951,12 +953,14 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       await ui.syncSessionPanel(session)
       ui.renderForActiveSession(session)
 
-      // Exactly ONE trigger in Toolbox/composer (the unified Studio trigger), zero duplicate twin entries!
+      // Exactly ONE deduplicated trigger inside Toolbox (the unified Studio trigger), neutral `🧩 插件` button in composer!
       assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
-      assert.equal(els.chatCopilotBtn.dataset.pluginId, 'pa:mac-1:agent-communicate')
+      assert.equal(els.chatCopilotBtn.dataset.pluginId, '__toolbox__')
+      assert.equal(els.chatCopilotBtn.innerHTML, '<span>🧩 插件</span>')
       assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
       assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
       assert.equal(ui.getSessionToolboxItems(session).length, 1)
+      assert.equal(ui.getSessionToolboxItems(session)[0].id, 'pa:mac-1:agent-communicate')
       assert.equal(ui.getPluginSummaryText(), '已启用 · 多机协作黑板')
       assert.equal(ui.getPluginHealth('agent-communicate')?.connected, true)
 
