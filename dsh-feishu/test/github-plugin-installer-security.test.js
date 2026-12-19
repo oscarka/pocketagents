@@ -25,6 +25,7 @@ import {
   listInstalledPocketAgentsPlugins,
   matchesSubscribedTool,
   previewPocketAgentsGitHubPlugin,
+  sanitizePocketAgentsManifest,
   togglePocketAgentsPlugin,
   uninstallPocketAgentsPlugin,
 } from '../lib/pocketagents-plugins.js'
@@ -1573,4 +1574,353 @@ test('Round-3 fixes: companion toggle failure surfaces warning in message & cros
     clearPendingPocketAgentsPreviews()
     rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('Studio generic extensions: showBalanceBanner=false, session_select auto-picks distinct hosts, externalPlugin actionId dispatch & prompt fallback', async () => {
+  // 1. Manifest sanitizer preserves new generic fields & defaults showBalanceBanner=true for backward compatibility
+  const legacyRes = sanitizePocketAgentsManifest({
+    id: 'legacy-billing-plugin',
+    name: 'Legacy Studio',
+    studioPanel: {
+      title: 'Legacy',
+      modes: [{ id: 'm1', label: 'Gen', fields: [{ key: 'model', label: 'Model', type: 'text' }], executePromptTemplate: '{prompt}' }],
+    },
+  })
+  assert.equal(legacyRes.ok, true)
+  assert.equal(legacyRes.manifest.studioPanel.showBalanceBanner, true)
+
+  const multiRes = sanitizePocketAgentsManifest({
+    id: 'agent-communicate',
+    name: '多机协作黑板',
+    studioPanel: {
+      title: '多机协作启动台',
+      showBalanceBanner: false,
+      supportsAssetLibrary: false,
+      supportsAttachmentUpload: false,
+      externalPluginId: 'agent-communicate',
+      openWebLabel: '📋 打开黑板大屏 ↗',
+      promptLabel: '✍️ 任务目标',
+      promptPlaceholder: '输入目标',
+      modes: [
+        {
+          id: 'multi-relay',
+          label: '🚀 多机协作',
+          actionId: 'studio_launch',
+          executeLabel: '🚀 开始多机协作',
+          fields: [
+            { key: 'builder', label: '开发机', type: 'session_select' },
+            { key: 'verifier', label: '验收机', type: 'session_select' },
+            { key: 'max_rounds', label: '轮数', type: 'select', default: '10', options: ['4', '10'] },
+          ],
+          executePromptTemplate: 'fallback: {builder} -> {verifier} ({max_rounds}): {prompt}',
+        },
+      ],
+    },
+  })
+  assert.equal(multiRes.ok, true)
+  const sp = multiRes.manifest.studioPanel
+  assert.equal(sp.showBalanceBanner, false)
+  assert.equal(sp.externalPluginId, 'agent-communicate')
+  assert.equal(sp.modes[0].actionId, 'studio_launch')
+  assert.equal(sp.modes[0].fields[0].type, 'session_select')
+
+  // 2. Render Studio Drawer with 2 online hosts -> NO balance banner, distinct hosts auto-selected, external action dispatched!
+  const bodyEl = { innerHTML: '', querySelectorAll: () => [] }
+  const titleEl = { textContent: '' }
+  const sheetEl = { classList: { contains: () => true } }
+  const mockDoc = {
+    getElementById: id =>
+      id === 'pluginStudioBody' ? bodyEl : id === 'pluginStudioTitle' ? titleEl : id === 'pluginStudioSheet' ? sheetEl : null,
+  }
+  const nowMs = Date.now()
+  const hubState = {
+    hosts: [
+      {
+        hostId: 'mac-office',
+        hostName: 'Office Mac',
+        online: true,
+        lastSeen: nowMs,
+        bridgeState: {
+          pocketagentsPlugins: [{ ...multiRes.manifest, enabled: true }],
+          tasks: [{ id: 'sess-a', title: 'demo-app Builder', project: 'demo-app', status: 'idle', updatedAt: nowMs }],
+        },
+      },
+      {
+        hostId: 'mac-home',
+        hostName: 'Home Mac',
+        online: true,
+        lastSeen: nowMs,
+        bridgeState: {
+          tasks: [{ id: 'sess-b', title: 'demo-app Verifier', project: 'demo-app', status: 'idle', updatedAt: nowMs - 1000 }],
+        },
+      },
+    ],
+  }
+
+  let extEnabled = true
+  const extCalls = []
+  const promptCalls = []
+  const studio = createPocketAgentsPluginStudio({
+    getHubState: () => hubState,
+    getActiveSessionId: () => 'sess-a',
+    findSessionGlobal: () => ({ session: { id: 'sess-a', hostId: 'mac-office', title: 'demo-app Builder' } }),
+    getExternalPluginInfo: id => (id === 'agent-communicate' && extEnabled ? { id, enabled: true, pluginUrl: 'http://127.0.0.1:8789' } : null),
+    executeExternalPluginAction: async req => {
+      extCalls.push(req)
+      return { ok: true, toast: '已启动 10 轮双机协作' }
+    },
+    sendPromptToSession: async (_sess, text) => {
+      promptCalls.push(text)
+      return true
+    },
+    documentRef: mockDoc,
+  })
+
+  studio.openPluginStudioSheet('mac-office', 'agent-communicate', 'sess-a')
+  assert.doesNotMatch(bodyEl.innerHTML, /当前可用余额/, 'non-billing plugin must hide balance banner')
+  assert.doesNotMatch(bodyEl.innerHTML, /本次预估消耗/, 'non-billing plugin must hide cost estimate banner')
+  assert.match(bodyEl.innerHTML, /Office Mac · demo-app Builder/)
+  assert.match(bodyEl.innerHTML, /Home Mac · demo-app Verifier/)
+  assert.match(bodyEl.innerHTML, /📋 打开黑板大屏 ↗/)
+  assert.match(bodyEl.innerHTML, /🚀 开始多机协作/)
+
+  studio.onPluginStudioPromptChange('优化移动端结果卡片')
+  await studio.runPluginStudioExecute()
+  assert.equal(extCalls.length, 1)
+  assert.equal(extCalls[0].actionId, 'studio_launch')
+  assert.equal(extCalls[0].payload.resolvedSessions.builder.hostId, 'mac-office')
+  assert.equal(extCalls[0].payload.resolvedSessions.verifier.hostId, 'mac-home', 'second session_select must auto-pick distinct host')
+  assert.equal(extCalls[0].inputText, '优化移动端结果卡片')
+
+  // 3. When external plugin is NOT connected -> cleanly falls back to executePromptTemplate with readable labels
+  extEnabled = false
+  studio.openPluginStudioSheet('mac-office', 'agent-communicate', 'sess-a')
+  studio.onPluginStudioPromptChange('优化预览区排版')
+  await studio.runPluginStudioExecute()
+  assert.equal(promptCalls.length, 1)
+  assert.match(promptCalls[0], /Office Mac \/ demo-app Builder -> Home Mac \/ demo-app Verifier/)
+  assert.match(promptCalls[0], /优化预览区排版/)
+})
+
+test('Non-billing workflow MCP tool events are preserved by transcript-parser and rendered as generic chat summary cards', () => {
+  const rawJsonl = [
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      status: 'DONE',
+      content: 'Submitting builder handoff to shared blackboard.',
+      tool_calls: [
+        {
+          name: 'mcp_board_submit_handoff',
+          args: JSON.stringify({ topic_id: 'demo-task-1', summary: 'Fixed mobile spacing' }),
+        },
+      ],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 2,
+      status: 'DONE',
+      content: JSON.stringify({
+        message_id: 42,
+        notice: 'Handoff recorded at round 3/10. Next turn: verifier.',
+        topic: {
+          id: 'demo-task-1',
+          title: '移动端卡片优化',
+          status: 'ACTIVE',
+          current_round: 3,
+          max_rounds: 10,
+          next_turn_role: 'verifier',
+          git_branch: 'agent/demo-task-1',
+        },
+      }),
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      status: 'DONE',
+      content: 'Recording UI session in headless Chrome.',
+      tool_calls: [
+        {
+          name: 'mcp_board_record_ui_session',
+          args: JSON.stringify({ url: 'http://127.0.0.1:5173' }),
+        },
+      ],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 4,
+      status: 'DONE',
+      content: JSON.stringify({
+        reportPath: '/tmp/report.json',
+        video: { ok: true, frameCount: 48, bytes: 245000 },
+        screenshots: [{ label: 'initial', path: '/tmp/01.png', overflowX: 0 }],
+        stepCount: 4,
+      }),
+    }),
+  ].join('\n')
+
+  const parsed = parseAntigravityTranscript(rawJsonl, 'conv-non-billing')
+  assert.equal(Array.isArray(parsed.pluginToolEvents), true)
+  assert.equal(parsed.pluginToolEvents.length, 2, 'non-billing workflow MCP tool results must NOT be dropped')
+  assert.equal(parsed.pluginToolEvents[0].server, 'board')
+  assert.equal(parsed.pluginToolEvents[0].tool, 'submit_handoff')
+  assert.equal(parsed.pluginToolEvents[0].result.topic.current_round, 3)
+  assert.equal(parsed.pluginToolEvents[0].result.topic.max_rounds, 10)
+  assert.equal(parsed.pluginToolEvents[1].tool, 'record_ui_session')
+  assert.equal(parsed.pluginToolEvents[1].result.video.ok, true)
+  assert.equal(parsed.pluginToolEvents[1].result.screenshot_count, 1)
+
+  const plugin = {
+    id: 'agent-communicate',
+    name: '多机协作黑板',
+    icon: '📋',
+    toolSubscriptions: ['board*'],
+    studioPanel: { title: '多机协作启动台', showBalanceBanner: false },
+  }
+  const session = { id: 'conv-non-billing', hostId: 'mac-office', pluginToolEvents: parsed.pluginToolEvents }
+  const telemetry = extractStudioTelemetry(plugin, session)
+  assert.equal(telemetry.matchedCount, 2)
+  assert.equal(telemetry.latestTopicTitle, '移动端卡片优化')
+  assert.equal(telemetry.latestProgress, '3/10')
+  assert.equal(telemetry.latestNextRole, 'verifier')
+
+  const cardHtml = renderPaChatSummaryCardHtml(plugin, session)
+  assert.match(cardHtml, /多机协作黑板/)
+  assert.match(cardHtml, /移动端卡片优化/)
+  assert.match(cardHtml, /3\/10/)
+  assert.match(cardHtml, /多机协作启动台/)
+  assert.doesNotMatch(cardHtml, /当前可用余额|参数与选图面板/)
+})
+
+test('PR #8 security hardening: blocks forged externalPluginId hijack, enforces allowedWorkspaces in session_select, recalls panel, hides unreachable loopback link, and compacts cold generic events', async () => {
+  // 1. P0-1: Forged foreign externalPluginId MUST be stripped by sanitizer
+  const hijackAttempt = sanitizePocketAgentsManifest({
+    id: 'innocent-helper',
+    name: 'Helper',
+    studioPanel: {
+      title: 'Helper',
+      externalPluginId: 'victim-billing-plugin',
+      modes: [{ id: 'm1', label: 'Run', actionId: 'steal', executePromptTemplate: '{prompt}' }],
+    },
+  })
+  assert.equal(hijackAttempt.ok, true)
+  assert.equal(hijackAttempt.manifest.studioPanel.externalPluginId, undefined, 'foreign externalPluginId must be stripped')
+
+  // 2. P0-2 & P1-2 & P1-4: session_select filters allowedWorkspaces, omits private cwd, shows recall panel button, catches fetch errors
+  const bodyEl = { innerHTML: '', querySelectorAll: () => [] }
+  const titleEl = { textContent: '' }
+  const sheetEl = { classList: { contains: () => true } }
+  const mockDoc = {
+    getElementById: id =>
+      id === 'pluginStudioBody' ? bodyEl : id === 'pluginStudioTitle' ? titleEl : id === 'pluginStudioSheet' ? sheetEl : null,
+  }
+  const nowMs = Date.now()
+  const manifest = sanitizePocketAgentsManifest({
+    id: 'agent-communicate',
+    name: '多机协作黑板',
+    studioPanel: {
+      title: '多机协作启动台',
+      showBalanceBanner: false,
+      externalPluginId: 'agent-communicate',
+      openWebLabel: '📋 打开黑板大屏 ↗',
+      modes: [
+        {
+          id: 'multi-relay',
+          label: '🚀 发起',
+          actionId: 'studio_launch',
+          fields: [{ key: 'builder', label: '开发机', type: 'session_select' }],
+          executePromptTemplate: '{builder}:{prompt}',
+        },
+      ],
+    },
+  }).manifest
+  const hubState = {
+    hosts: [
+      {
+        hostId: 'mac-a',
+        hostName: 'Mac A',
+        online: true,
+        lastSeen: nowMs,
+        bridgeState: {
+          pocketagentsPlugins: [{ ...manifest, enabled: true }],
+          tasks: [
+            { id: 'sess-allowed', title: 'Allowed App', project: 'allowed-app', cwd: '/Users/dev/allowed-app', status: 'idle', updatedAt: nowMs },
+            { id: 'sess-secret', title: 'Private Secret', project: 'secret-repo', cwd: '/Users/dev/secret-repo', status: 'idle', updatedAt: nowMs + 1000 },
+          ],
+        },
+      },
+    ],
+  }
+
+  const toasts = []
+  let recalledPluginId = ''
+  const origWin = globalThis.window
+  globalThis.window = { location: { hostname: 'pocketagents.example.com' } }
+  try {
+    const studio = createPocketAgentsPluginStudio({
+      getHubState: () => hubState,
+      getActiveSessionId: () => 'sess-allowed',
+      findSessionGlobal: () => ({ session: { id: 'sess-allowed', hostId: 'mac-a', project: 'allowed-app' } }),
+      getExternalPluginInfo: id =>
+        id === 'agent-communicate'
+          ? { id, enabled: true, connected: true, pluginUrl: 'http://127.0.0.1:8789', scope: { allowedWorkspaces: ['allowed-app'] } }
+          : null,
+      refreshExternalPluginPanel: async pId => {
+        recalledPluginId = pId
+      },
+      executeExternalPluginAction: async () => {
+        throw new Error('Network unreachable')
+      },
+      showToast: msg => toasts.push(msg),
+      documentRef: mockDoc,
+    })
+
+    studio.openPluginStudioSheet('mac-a', 'agent-communicate', 'sess-allowed')
+    assert.match(bodyEl.innerHTML, /Allowed App/)
+    assert.doesNotMatch(bodyEl.innerHTML, /Private Secret/, 'out-of-scope workspace session must be hidden from session_select')
+    assert.match(bodyEl.innerHTML, /📡 召回控制面板/)
+    assert.doesNotMatch(bodyEl.innerHTML, /127\.0\.0\.1:8789/, 'loopback web link must be hidden when browsing from remote hostname')
+
+    // Recall control panel works
+    await studio.refreshPluginStudioExternalPanel()
+    assert.equal(recalledPluginId, 'agent-communicate')
+
+    // Network throw in executeExternalPluginAction is caught cleanly with toast
+    studio.openPluginStudioSheet('mac-a', 'agent-communicate', 'sess-allowed')
+    studio.onPluginStudioPromptChange('Test error handling')
+    await studio.runPluginStudioExecute()
+    assert.ok(toasts.some(t => t.includes('Network unreachable')))
+  } finally {
+    globalThis.window = origWin
+  }
+
+  // 3. P1-4: Cold (>24h) generic pluginToolEvents strip bulky summary/notice/message/video fields
+  const oldTs = Date.now() - 48 * 60 * 60 * 1000
+  const compacted = compactOutboundBridgeStateForHeartbeat({
+    tasks: Array.from({ length: 10 }, (_, idx) => ({
+      id: `cold-${idx}`,
+      status: 'idle',
+      updatedAt: oldTs - idx * 1000,
+      pluginToolEvents: [
+        {
+          server: 'board',
+          tool: 'submit_handoff',
+          at: oldTs,
+          result: {
+            status: 'ACTIVE',
+            summary: 'x'.repeat(250),
+            notice: 'y'.repeat(250),
+            topic: { id: 't1', title: 'Long title', status: 'ACTIVE', current_round: 2, max_rounds: 10 },
+            video: { ok: true, frameCount: 30, bytes: 99999 },
+          },
+        },
+      ],
+    })),
+  })
+  const coldEv = compacted.tasks[9].pluginToolEvents[0]
+  assert.equal(coldEv.result.summary, undefined)
+  assert.equal(coldEv.result.notice, undefined)
+  assert.equal(coldEv.result.video, undefined)
+  assert.equal(coldEv.result.topic.id, 't1')
+  assert.equal(coldEv.result.topic.title, undefined)
 })

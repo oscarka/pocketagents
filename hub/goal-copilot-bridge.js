@@ -702,21 +702,33 @@ export class GoalCopilotBridge {
     const approvals = (Array.isArray(bridgeState.approvals) ? bridgeState.approvals : [])
       .filter(a => !agentId || matchesAgentId(a.agentId, agentId))
     const rawTr = Array.isArray(task?.transcript) ? task.transcript : []
-    const recentTurns = rawTr
-      .filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+    const conversationTurns = rawTr.filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+    const recentTurns = conversationTurns
       .slice(-8)
       .map(m => ({
         role: m.role,
         text: String(m.text || m.content || '').slice(0, 1200),
       }))
-    const lastAssistant = [...recentTurns].reverse().find(m => m.role === 'assistant')
+    const latestTurn = conversationTurns.at(-1) || null
+    const fullLastAssistantText = latestTurn?.role === 'assistant'
+      ? String(latestTurn.text || latestTurn.content || '').trim()
+      : ''
+    const summaryLastOutput = String(task?.lastOutput || '').trim()
+    // Only expand from transcript when latest turn is assistant AND matches the current turn's summary prefix
+    // (never bleed a longer previous-turn reply when the latest turn is a short "Done"!).
+    const sameTurnAsSummary = !summaryLastOutput
+      || (fullLastAssistantText.length > summaryLastOutput.length
+        && fullLastAssistantText.startsWith(summaryLastOutput.slice(0, Math.min(80, summaryLastOutput.length))))
+    const resolvedLastOutput = fullLastAssistantText && sameTurnAsSummary
+      ? fullLastAssistantText
+      : (summaryLastOutput || fullLastAssistantText)
     return {
       hostName: host?.hostName || hostId,
       sessionTitle: task?.title || '',
       harness: task?.harness || '',
       project: task?.project || '',
       cwd: task?.cwd || '',
-      lastOutput: String(task?.lastOutput || lastAssistant?.text || '').slice(0, 6000),
+      lastOutput: resolvedLastOutput.slice(0, 6000),
       recentTurns,
       pendingApprovals: approvals.map(a => ({
         code: a.code,
@@ -961,6 +973,29 @@ export class GoalCopilotBridge {
     const plugin = this._resolvePluginForCall(pluginId, ctx)
     if (!plugin || !plugin.enabled) {
       return { ok: false, error: '外部插件未启用' }
+    }
+    // P0 security boundary: enforce allowedWorkspaces before sending context or action to external plugin
+    if (agentId && !matchesPluginWorkspaceScope(plugin, ctx)) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_FORBIDDEN',
+        error: '当前会话不在该外部插件的工作区白名单内，已拒绝执行',
+      }
+    }
+    if (payload && typeof payload === 'object' && payload.resolvedSessions && typeof payload.resolvedSessions === 'object') {
+      for (const sess of Object.values(payload.resolvedSessions)) {
+        if (!sess || typeof sess !== 'object') continue
+        const targetHost = this.hub?.hosts?.get(String(sess.hostId || '')) || null
+        const targetTask = (targetHost?.bridgeState?.tasks || []).find(t => t && matchesAgentId(t.id, String(sess.agentId || ''))) || null
+        const scopeCandidate = targetTask || { project: sess.project || '', cwd: sess.cwd || '' }
+        if (!matchesPluginWorkspaceScope(plugin, scopeCandidate)) {
+          return {
+            ok: false,
+            code: 'WORKSPACE_FORBIDDEN',
+            error: '所选目标会话不在该外部插件的工作区白名单内，已拒绝执行',
+          }
+        }
+      }
     }
     const llmConfig = await this._resolveLoopbackBrainLlmConfig(plugin)
     const triggerMeta = this._getTriggerMeta(plugin.id, hostId, agentId)
