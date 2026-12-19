@@ -259,6 +259,17 @@ As PocketAgents adds more AI-assisted workflows, model credentials and feature s
 
 ---
 
+## 🧩 Official Plugins (1-Tap GitHub Install)
+
+Install any official plugin right from your phone under **Settings → Extensions → ➕ Install from GitHub**, then tap **⚡ Sync** inside the unified plugin card to mirror it across all your other online computers. Browse all ecosystem plugins on GitHub via topic [`#pocketagents-plugin`](https://github.com/topics/pocketagents-plugin).
+
+| Category | Plugin | Repository | What It Adds |
+| :--- | :--- | :--- | :--- |
+| 🎨 **Creative &amp; Media** | **🎬 TapNow Studio** | [`oscarka/pocketagents-plugin-tapnow`](https://github.com/oscarka/pocketagents-plugin-tapnow) | Real-time Tapies balance vs. cost drawer, video/image model selectors, mobile photo &amp; MP4 library upload, official TapNow MCP, and isolated Chrome MP4 uploader |
+| 🤝 **Multi-Host Workflow** | **🔁 Multi-Host Relay** | [`oscarka/pocketagents-plugin-relay`](https://github.com/oscarka/pocketagents-plugin-relay) | Cross-computer Builder ↔ Verifier auto-relay loop with 6 hard anti-spin boundaries, SQLite blackboard MCP, and unattended Headless Chrome `recording.mp4` UI review |
+
+---
+
 <a id="whats-new"></a>
 ## 📅 What's New (Recent Releases)
 

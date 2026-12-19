@@ -259,6 +259,17 @@ HUB_TOKEN="自定义一个安全密码" \
 
 ---
 
+## 🧩 官方插件目录（手机端一键安全安装）
+
+打开手机端 **设置 → 扩展插件 → ➕ 从 GitHub 安装** 粘贴仓库地址即可零信任预检安装；装好一台电脑后，直接在合并卡片里点 **⚡ 一键同步** 就能同步到其他在线电脑。也可通过 GitHub 话题 [`#pocketagents-plugin`](https://github.com/topics/pocketagents-plugin) 发现更多生态插件：
+
+| 分类 | 插件名（手机端） | GitHub 仓库 | 核心能力 |
+| :--- | :--- | :--- | :--- |
+| 🎨 **创作与媒体** | **🎬 TapNow Studio** | [`oscarka/pocketagents-plugin-tapnow`](https://github.com/oscarka/pocketagents-plugin-tapnow) | 手机端 Tapies 余额与核价对比、视频/出图参数选型、图片与 MP4 素材直传入库，同步电脑端官方 MCP 与隔离 Chrome 上传器 |
+| 🤝 **多机协作与编排** | **🔁 多机接力** | [`oscarka/pocketagents-plugin-relay`](https://github.com/oscarka/pocketagents-plugin-relay) | 跨电脑 Builder ↔ Verifier 自动接力闭环、6 道防空转硬边界、SQLite 协作黑板 MCP 与无人值守无头 Chrome 录屏审校 |
+
+---
+
 <a id="最近版本更新记录"></a>
 ## 📅 最近版本更新记录
 
