@@ -2616,6 +2616,12 @@ export function registerExactZhToEn(entries = {}) {
   EN_TRANSLATE_CACHE.clear();
 }
 
+export function registerPatternZhToEn(patterns = []) {
+  if (!Array.isArray(patterns) || !patterns.length) return;
+  REGEX_ZH_TO_EN.push(...patterns);
+  EN_TRANSLATE_CACHE.clear();
+}
+
 export function applyLangToDom(root = typeof document !== 'undefined' ? document.body : null, lang = getLangPref()) {
   if (!root || typeof document === 'undefined') return;
   const isEn = lang === 'en';

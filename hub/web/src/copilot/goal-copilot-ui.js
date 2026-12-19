@@ -1081,7 +1081,7 @@ export function createGoalCopilotUi(deps) {
       ? studio.renderPaInstalledPluginsCardsHtml(paPlugins, paUpdateStatusByKey, allHosts)
       : paPlugins.length === 0
         ? `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:6px;"><div class="settings-item-title">尚未安装 GitHub 插件包</div><div class="settings-item-desc">点右上角从 GitHub 安全安装，自动同步手机交互面板与电脑端辅助组件。</div></div></div>`
-        : `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item"><div class="settings-item-desc">⏳ 正在加载 ${paPlugins.length} 个已安装插件…</div></div></div>`
+        : `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item"><div class="settings-item-desc">⏳ 正在加载 ${new Set(paPlugins.map(p => p.id)).size} 个已安装插件…</div></div></div>`
 
     return `
       ${tokenBannerHtml}

@@ -4,7 +4,7 @@
 // come declaratively from each installed plugin's `pocketagents-plugin.json`.
 
 import { esc, escJsStr, safeExternalHref } from '../utils/format.ts';
-import { applyLangToDom, registerExactZhToEn } from '../utils/i18n.js';
+import { applyLangToDom, registerExactZhToEn, registerPatternZhToEn } from '../utils/i18n.js';
 import { isHostLiveOnline } from '../utils/session-labels.js';
 
 registerExactZhToEn({
@@ -76,7 +76,22 @@ registerExactZhToEn({
   '🚀 已下发给外部插件执行': '🚀 Dispatched to external plugin',
   '外部插件执行失败': 'External plugin action failed',
   '该电脑的 PocketAgents 客户端版本偏旧，请先在「设置 → 已接入电脑」升级该电脑端后再重试': 'This computer runs an older PocketAgents daemon. Upgrade it under Settings → Connected Computers first.',
+  '已启用': 'Enabled',
+  '已停用': 'Disabled',
+  '启用': 'Enable',
+  '停用': 'Disable',
+  '未安装': 'Not installed',
+  '⚡ 一键同步': '⚡ Sync',
+  '🟢 已启用': '🟢 Enabled',
+  '⏸ 已停用': '⏸ Disabled',
+  '⚪ 离线': '⚪ Offline',
 });
+
+registerPatternZhToEn([
+  [/^已装 (\d+)\/(\d+) 台$/, '$1/$2 Macs'],
+  [/^💻 还有 (\d+) 台电脑未装此插件，点此一键同步：$/, '💻 Not installed on $1 other computer(s) — sync in 1 tap:'],
+  [/^⚡ 同步到 (.+)$/, '⚡ Sync to $1'],
+]);
 
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -360,48 +375,111 @@ export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusBy
   if (!Array.isArray(paPlugins) || paPlugins.length === 0) {
     return `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:6px;"><div class="settings-item-title">尚未安装 GitHub 插件包</div><div class="settings-item-desc">点右上角「从 GitHub 安装」，填写插件仓库地址并通过零信任静态审查后，自动解锁手机交互面板并同步电脑端辅助小组件。</div></div></div>`;
   }
-  const installedHostsByPlugin = new Map();
-  for (const p of paPlugins) {
-    if (!p?.id || !p?.hostId) continue;
-    if (!installedHostsByPlugin.has(p.id)) installedHostsByPlugin.set(p.id, new Set());
-    installedHostsByPlugin.get(p.id).add(p.hostId);
-  }
   const normalizedHosts = Array.isArray(allHosts)
     ? allHosts.filter(h => h && h.hostId)
     : [];
-  const renderedSyncForPlugin = new Set();
+  const groups = new Map();
+  for (const p of paPlugins) {
+    if (!p?.id) continue;
+    if (!groups.has(p.id)) groups.set(p.id, []);
+    groups.get(p.id).push(p);
+  }
 
-  return paPlugins.map(p => {
-    const sh = escJsStr(p.hostId);
-    const si = escJsStr(p.id);
-    const sn = escJsStr(p.name || p.id);
-    const u = updateStatusByKey[`${p.hostId}:${p.id}`] || null;
-    const tags = [
-      p.studioPanel ? '🎛️ 交互面板' : '',
-      Array.isArray(p.hostComponents) && p.hostComponents.length ? `🧰 辅助组件 (${p.hostComponents.length})` : '',
-      p.companionAntigravityPlugin?.dir ? `🧩 伴生技能 (${p.companionAntigravityPlugin.dir})` : '',
-    ].filter(Boolean);
-    const updHtml = u?.hasUpdate
-      ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:8px;background:rgba(59,130,246,0.12);font-size:12px;"><span>🆕 发现新提交 <code>${esc(u.remoteShortSha)}</code>（当前 <code>${esc(p.shortSha || u.installedShortSha || '')}</code>）</span><button type="button" class="pill-action-btn primary" ${!p.hostOnline ? 'disabled' : ''} onclick="openGitHubPluginInstallSheet('${sh}','${escJsStr(u.repoUrl || p.repoUrl || '')}','${escJsStr(u.branch || p.branch || '')}',true,true)">⬆️ 预检并升级</button></div>`
-      : u?.checkedAt && !u.checking && !u.error
-        ? `<div class="settings-item-desc" style="color:var(--green,#16a34a);">✅ 已是最新版本（<code>${esc(p.shortSha || u.installedShortSha || '')}</code>）</div>`
-        : u?.error
-          ? `<div class="settings-item-desc" style="color:var(--red,#dc2626);">⚠️ ${esc(u.error)}</div>`
-          : '';
-    let syncHostsHtml = '';
-    const syncRepoUrl = String(p.repoUrl || p.repository || (p.repoSlug ? `https://github.com/${p.repoSlug}` : '')).trim();
-    if (syncRepoUrl && normalizedHosts.length > 1 && !renderedSyncForPlugin.has(p.id)) {
-      const installedSet = installedHostsByPlugin.get(p.id) || new Set();
-      const missingHosts = normalizedHosts.filter(h => !installedSet.has(h.hostId));
-      if (missingHosts.length > 0) {
-        renderedSyncForPlugin.add(p.id);
-        syncHostsHtml = `<div style="display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:9px;background:var(--surface-2,rgba(128,128,128,0.08));font-size:12px;"><div style="color:var(--muted);font-size:11.5px;">💻 还有 ${missingHosts.length} 台电脑未装此插件，点此一键同步：</div><div style="display:flex;gap:6px;flex-wrap:wrap;">${missingHosts.map(h => (h.online !== false
-          ? `<button type="button" class="pill-action-btn" onclick="openGitHubPluginInstallSheet('${escJsStr(h.hostId)}','${escJsStr(syncRepoUrl)}','${escJsStr(p.branch || '')}',true,false)">⚡ 同步到 ${esc(h.hostName || h.hostId)}</button>`
-          : `<button type="button" class="pill-action-btn" disabled style="opacity:0.5;">⚪ ${esc(h.hostName || h.hostId)}（离线）</button>`)).join('')}</div></div>`;
+  return [...groups.entries()].map(([pluginId, entries]) => {
+    const primary = entries.find(e => e.enabled && e.hostOnline)
+      || entries.find(e => e.enabled)
+      || entries.find(e => e.hostOnline)
+      || entries[0];
+    const installedByHostId = new Map();
+    for (const e of entries) {
+      if (e?.hostId && !installedByHostId.has(e.hostId)) {
+        installedByHostId.set(e.hostId, e);
       }
     }
-    const dis = !p.hostOnline ? 'disabled style="opacity:0.55;"' : '';
-    return `<div class="ios-card" style="margin-bottom:10px;" data-pa-installed-plugin="${esc(p.id)}"><div class="settings-item" style="flex-direction:column;align-items:stretch;gap:7px;"><div class="settings-item-title">${esc(p.icon || '🧩')} ${esc(p.name || p.id)} ${p.version ? `<span style="font-size:11px;opacity:0.65;">v${esc(p.version)}</span>` : ''} <span class="settings-mini-tag ${p.enabled ? 'tone-green' : 'tone-muted'}">${p.enabled ? '已启用' : '已停用'}</span></div><div class="settings-item-desc">💻 ${esc(p.hostName)} · 📦 ${esc(p.repoSlug || p.id)}${p.shortSha ? ` · <code>${esc(p.shortSha)}</code>` : ''}</div>${p.description ? `<div class="settings-item-desc">${esc(p.description)}</div>` : ''}${tags.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;">${tags.map(t => `<span class="settings-mini-tag tone-blue">${esc(t)}</span>`).join('')}</div>` : ''}${updHtml}${syncHostsHtml}<div style="display:flex;gap:6px;flex-wrap:wrap;"><button type="button" class="pill-action-btn" ${!p.hostOnline || u?.checking ? 'disabled style="opacity:0.55;"' : ''} onclick="checkPocketAgentsPluginUpdate('${sh}','${si}')">${u?.checking ? '⏳ 检查中…' : '↻ 检查更新'}</button><button type="button" class="pill-action-btn" ${dis} onclick="togglePocketAgentsPluginRemote('${sh}','${si}',${!p.enabled})">${p.enabled ? '停用' : '启用'}</button><button type="button" class="pill-action-btn" style="color:#f87171;" ${dis} onclick="uninstallPocketAgentsPluginRemote('${sh}','${si}','${sn}')">卸载</button></div></div></div>`;
+    const syncRepoUrl = String(
+      primary.repoUrl
+      || primary.repository
+      || (primary.repoSlug ? `https://github.com/${primary.repoSlug}` : '')
+      || entries.map(e => e.repoUrl || e.repository || (e.repoSlug ? `https://github.com/${e.repoSlug}` : '')).find(Boolean)
+      || '',
+    ).trim();
+    const syncBranch = String(primary.branch || entries.map(e => e.branch).find(Boolean) || '').trim();
+
+    const installedRows = [];
+    const missingRows = [];
+    const seenHostIds = new Set();
+    for (const h of normalizedHosts) {
+      seenHostIds.add(h.hostId);
+      const inst = installedByHostId.get(h.hostId);
+      if (inst) {
+        installedRows.push({ installed: true, entry: inst });
+      } else if (syncRepoUrl) {
+        missingRows.push({ installed: false, host: h });
+      }
+    }
+    for (const e of entries) {
+      if (e?.hostId && !seenHostIds.has(e.hostId)) {
+        seenHostIds.add(e.hostId);
+        installedRows.push({ installed: true, entry: e });
+      }
+    }
+    installedRows.sort((a, b) => {
+      const score = x => (x.entry.enabled ? 2 : 0) + (x.entry.hostOnline ? 1 : 0);
+      return score(b) - score(a);
+    });
+    missingRows.sort((a, b) => (b.host.online !== false ? 1 : 0) - (a.host.online !== false ? 1 : 0));
+    const orderedRows = [...installedRows, ...missingRows];
+
+    const totalHosts = Math.max(normalizedHosts.length, entries.length);
+    const installedCount = entries.length;
+    const enabledCount = entries.filter(e => e.enabled).length;
+    const summaryBadgeHtml = totalHosts > 1
+      ? `<span class="settings-mini-tag ${enabledCount > 0 ? 'tone-green' : 'tone-muted'}">已装 ${installedCount}/${totalHosts} 台</span>`
+      : `<span class="settings-mini-tag ${primary.enabled ? 'tone-green' : 'tone-muted'}">${primary.enabled ? '已启用' : '已停用'}</span>`;
+
+    const tags = [
+      primary.studioPanel ? '🎛️ 交互面板' : '',
+      Array.isArray(primary.hostComponents) && primary.hostComponents.length ? `🧰 辅助组件 (${primary.hostComponents.length})` : '',
+      primary.companionAntigravityPlugin?.dir ? `🧩 伴生技能 (${primary.companionAntigravityPlugin.dir})` : '',
+    ].filter(Boolean);
+
+    const rowsHtml = orderedRows.map((row, idx) => {
+      const borderStyle = idx > 0 ? 'border-top:1px solid var(--hairline,rgba(128,128,128,0.14));' : '';
+      if (row.installed) {
+        const p = row.entry;
+        const sh = escJsStr(p.hostId);
+        const si = escJsStr(p.id);
+        const sn = escJsStr(p.name || p.id);
+        const u = updateStatusByKey[`${p.hostId}:${p.id}`] || null;
+        const dis = !p.hostOnline ? 'disabled style="opacity:0.55;"' : '';
+        const diffBits = [];
+        if (p.version && primary.version && p.version !== primary.version) diffBits.push(`v${p.version}`);
+        if (p.shortSha && primary.shortSha && p.shortSha !== primary.shortSha) diffBits.push(p.shortSha);
+        const diffHtml = diffBits.length
+          ? ` <span style="font-size:11px;opacity:0.65;"><code>${esc(diffBits.join(' · '))}</code></span>`
+          : '';
+        const statusBadge = !p.hostOnline
+          ? '<span class="settings-mini-tag tone-muted">⚪ 离线</span>'
+          : p.enabled
+            ? '<span class="settings-mini-tag tone-green">🟢 已启用</span>'
+            : '<span class="settings-mini-tag tone-muted">⏸ 已停用</span>';
+        const updHtml = u?.hasUpdate
+          ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;margin-top:6px;border-radius:8px;background:rgba(59,130,246,0.12);font-size:12px;"><span>🆕 发现新提交 <code>${esc(u.remoteShortSha)}</code>（当前 <code>${esc(p.shortSha || u.installedShortSha || '')}</code>）</span><button type="button" class="pill-action-btn primary" ${!p.hostOnline ? 'disabled' : ''} onclick="openGitHubPluginInstallSheet('${sh}','${escJsStr(u.repoUrl || p.repoUrl || syncRepoUrl)}','${escJsStr(u.branch || p.branch || syncBranch)}',true,true)">⬆️ 预检并升级</button></div>`
+          : u?.checkedAt && !u.checking && !u.error
+            ? `<div class="settings-item-desc" style="color:var(--green,#16a34a);margin-top:4px;">✅ 已是最新版本（<code>${esc(p.shortSha || u.installedShortSha || '')}</code>）</div>`
+            : u?.error
+              ? `<div class="settings-item-desc" style="color:var(--red,#dc2626);margin-top:4px;">⚠️ ${esc(u.error)}</div>`
+              : '';
+        return `<div data-pa-plugin-host="${esc(p.hostId)}" style="padding:8px 10px;${borderStyle}"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;"><div style="font-size:13px;font-weight:600;min-width:0;">💻 ${esc(p.hostName || p.hostId)}${diffHtml}</div>${statusBadge}</div>${updHtml}<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"><button type="button" class="pill-action-btn" ${!p.hostOnline || u?.checking ? 'disabled style="opacity:0.55;"' : ''} onclick="checkPocketAgentsPluginUpdate('${sh}','${si}')">${u?.checking ? '⏳ 检查中…' : '↻ 检查更新'}</button><button type="button" class="pill-action-btn${!p.enabled && p.hostOnline ? ' primary' : ''}" ${dis} onclick="togglePocketAgentsPluginRemote('${sh}','${si}',${!p.enabled})">${p.enabled ? '停用' : '启用'}</button><button type="button" class="pill-action-btn" style="color:#f87171;" ${dis} onclick="uninstallPocketAgentsPluginRemote('${sh}','${si}','${sn}')">卸载</button></div></div>`;
+      }
+      const h = row.host;
+      const isOnline = h.online !== false;
+      return `<div data-pa-plugin-host-missing="${esc(h.hostId)}" style="padding:8px 10px;${borderStyle}display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"><div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;"><span style="font-size:13px;font-weight:500;opacity:${isOnline ? '0.88' : '0.55'};">💻 ${esc(h.hostName || h.hostId)}</span><span class="settings-mini-tag tone-muted">${isOnline ? '未安装' : '⚪ 离线'}</span></div>${isOnline
+        ? `<button type="button" class="pill-action-btn" onclick="openGitHubPluginInstallSheet('${escJsStr(h.hostId)}','${escJsStr(syncRepoUrl)}','${escJsStr(syncBranch)}',true,false)">⚡ 一键同步</button>`
+        : `<button type="button" class="pill-action-btn" disabled style="opacity:0.5;">⚪ 离线</button>`}</div>`;
+    }).join('');
+
+    return `<div class="ios-card" style="margin-bottom:10px;" data-pa-installed-plugin="${esc(pluginId)}"><div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px;"><div class="settings-item-title">${esc(primary.icon || '🧩')} ${esc(primary.name || pluginId)} ${primary.version ? `<span style="font-size:11px;opacity:0.65;">v${esc(primary.version)}</span>` : ''} ${summaryBadgeHtml}</div><div class="settings-item-desc">📦 ${esc(primary.repoSlug || pluginId)}${primary.shortSha ? ` · <code>${esc(primary.shortSha)}</code>` : ''}</div>${primary.description ? `<div class="settings-item-desc">${esc(primary.description)}</div>` : ''}${tags.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;">${tags.map(t => `<span class="settings-mini-tag tone-blue">${esc(t)}</span>`).join('')}</div>` : ''}<div style="display:flex;flex-direction:column;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.06));border:1px solid var(--hairline,rgba(128,128,128,0.14));overflow:hidden;">${rowsHtml}</div></div></div>`;
   }).join('');
 }
 
