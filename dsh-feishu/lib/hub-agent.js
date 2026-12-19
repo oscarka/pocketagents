@@ -105,8 +105,32 @@ function compactColdPluginToolEvents(events) {
     if (!ev || typeof ev !== 'object') return ev
     const r = ev.result && typeof ev.result === 'object' ? ev.result : null
     if (!r) return ev
-    const { items: _omitItems, folders: _omitFolders, ...lightRes } = r
-    return { ...ev, result: lightRes }
+    const {
+      items: _omitItems,
+      folders: _omitFolders,
+      summary: _omitSummary,
+      notice: _omitNotice,
+      message: _omitMessage,
+      error: _omitError,
+      topic: rawTopic,
+      video: _omitVideo,
+      ...lightRes
+    } = r
+    const compactTopic = rawTopic && typeof rawTopic === 'object'
+      ? {
+          ...(rawTopic.id ? { id: String(rawTopic.id).slice(0, 48) } : {}),
+          ...(rawTopic.status ? { status: String(rawTopic.status).slice(0, 32) } : {}),
+          ...(typeof rawTopic.current_round === 'number' ? { current_round: rawTopic.current_round } : {}),
+          ...(typeof rawTopic.max_rounds === 'number' ? { max_rounds: rawTopic.max_rounds } : {}),
+        }
+      : undefined
+    return {
+      ...ev,
+      result: {
+        ...lightRes,
+        ...(compactTopic && Object.keys(compactTopic).length > 0 ? { topic: compactTopic } : {}),
+      },
+    }
   })
 }
 

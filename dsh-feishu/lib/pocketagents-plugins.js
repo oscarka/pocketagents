@@ -82,7 +82,7 @@ function sanitizeStudioField(raw) {
   const key = String(raw.key || '').trim().replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 48)
   const label = cleanShortText(raw.label || key, 48)
   if (!key || !label) return null
-  const type = ['select', 'toggle', 'text', 'number'].includes(raw.type) ? raw.type : 'text'
+  const type = ['select', 'session_select', 'toggle', 'text', 'number'].includes(raw.type) ? raw.type : 'text'
   const options = Array.isArray(raw.options)
     ? raw.options
       .map(opt => {
@@ -106,7 +106,7 @@ function sanitizeStudioField(raw) {
   }
 }
 
-function sanitizeStudioPanel(raw) {
+function sanitizeStudioPanel(raw, manifestId = '') {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const modes = Array.isArray(raw.modes)
     ? raw.modes
@@ -116,10 +116,16 @@ function sanitizeStudioPanel(raw) {
         const label = cleanShortText(m.label || id, 48)
         if (!id || !label) return null
         const fields = Array.isArray(m.fields) ? m.fields.map(sanitizeStudioField).filter(Boolean).slice(0, 12) : []
+        const actionId = cleanShortText(m.actionId || '', 64).replace(/[^a-zA-Z0-9_.-]/g, '')
+        const executeLabel = cleanShortText(m.executeLabel || '', 48)
+        const quoteLabel = cleanShortText(m.quoteLabel || '', 48)
         return {
           id,
           label,
           fields,
+          ...(actionId ? { actionId } : {}),
+          ...(executeLabel ? { executeLabel } : {}),
+          ...(quoteLabel ? { quoteLabel } : {}),
           quotePromptTemplate: cleanTemplateText(m.quotePromptTemplate || '', 1200),
           executePromptTemplate: cleanTemplateText(m.executePromptTemplate || '', 1200),
         }
@@ -177,13 +183,25 @@ function sanitizeStudioPanel(raw) {
     : []
 
   if (modes.length === 0 && uploadTargets.length === 0 && quickActions.length === 0) return null
+  // P0 security boundary: a GitHub plugin may ONLY link to a companion HTTP plugin with the EXACT same ID,
+  // preventing low-risk L1 plugins from hiding or hijacking another external plugin.
+  const rawExternalId = sanitizePluginDirName(raw.externalPluginId || '')
+  const externalPluginId = rawExternalId && manifestId && rawExternalId === manifestId ? rawExternalId : ''
+  const openWebLabel = cleanShortText(raw.openWebLabel || '', 48)
+  const promptLabel = cleanShortText(raw.promptLabel || '', 80)
+  const promptPlaceholder = cleanShortText(raw.promptPlaceholder || '', 160)
   return {
     title: cleanShortText(raw.title || '插件工作台', 64),
     subtitle: cleanShortText(raw.subtitle || '', 120),
+    showBalanceBanner: raw.showBalanceBanner !== false,
     balanceField: cleanShortText(raw.balanceField || 'available', 48),
     currencyUnit: cleanShortText(raw.currencyUnit || 'Credits', 24),
     supportsAssetLibrary: raw.supportsAssetLibrary !== false,
     supportsAttachmentUpload: raw.supportsAttachmentUpload !== false,
+    ...(externalPluginId ? { externalPluginId } : {}),
+    ...(openWebLabel ? { openWebLabel } : {}),
+    ...(promptLabel ? { promptLabel } : {}),
+    ...(promptPlaceholder ? { promptPlaceholder } : {}),
     modes,
     uploadTargets,
     quickActions,
@@ -260,7 +278,7 @@ export function sanitizePocketAgentsManifest(rawManifest, fallbackId = '') {
       toolSubscriptions,
       hostComponents,
       companionAntigravityPlugin,
-      studioPanel: sanitizeStudioPanel(rawManifest.studioPanel),
+      studioPanel: sanitizeStudioPanel(rawManifest.studioPanel, id),
     },
   }
 }
@@ -518,6 +536,9 @@ export async function inspectPocketAgentsPluginDirectory(
   }
   if (manifest.hostComponents.length > 0) {
     riskReasons.push(`包含 ${manifest.hostComponents.length} 个电脑端辅助小组件（会在电脑端协同执行本机能力）`)
+  }
+  if (manifest.studioPanel?.externalPluginId) {
+    riskReasons.push(`关联同名外部 HTTP 插件「${manifest.studioPanel.externalPluginId}」（需人工核对来源并输入确认码）`)
   }
   if (companionInspection?.riskReasons?.length > 0) {
     for (const r of companionInspection.riskReasons) {
