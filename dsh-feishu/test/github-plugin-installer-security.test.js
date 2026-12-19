@@ -675,11 +675,20 @@ test('transcript-parser extracts bounded structured pluginToolEvents and Studio 
   assert.match(cardHtml, /参数与选图面板/)
 
   const listHtml = renderPaInstalledPluginsCardsHtml(
-    [{ id: 'demo-studio', name: 'Demo Studio', hostId: 'mac-1', hostName: 'Mac', hostOnline: true, enabled: true, shortSha: '1111111', studioPanel: {} }],
+    [{ id: 'demo-studio', name: 'Demo Studio', hostId: 'mac-1', hostName: 'Mac', hostOnline: true, enabled: true, shortSha: '1111111', repoUrl: 'https://github.com/example/demo-studio', branch: 'main', studioPanel: {} }],
     { 'mac-1:demo-studio': { hasUpdate: true, remoteShortSha: '2222222', repoUrl: 'https://github.com/example/demo-studio', branch: 'main' } },
+    [
+      { hostId: 'mac-1', hostName: 'Mac', online: true },
+      { hostId: 'mac-2', hostName: 'no2mini', online: true },
+      { hostId: 'mac-3', hostName: 'Mac mini 2', online: false },
+    ],
   )
   assert.match(listHtml, /预检并升级/)
   assert.match(listHtml, /2222222/)
+  assert.match(listHtml, /还有 2 台电脑未装此插件/)
+  assert.match(listHtml, /⚡ 同步到 no2mini/)
+  assert.match(listHtml, /openGitHubPluginInstallSheet\('mac-2','https:\/\/github\.com\/example\/demo-studio','main',true,false\)/)
+  assert.match(listHtml, /⚪ Mac mini 2（离线）/)
 })
 
 test('Bug #1, #2, #5 regressions: explicit spec.hostId wins, Settings signature reacts to plugin changes, and host_detail has no duplicate plugin card', () => {
