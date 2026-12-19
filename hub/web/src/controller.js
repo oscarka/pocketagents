@@ -839,6 +839,28 @@ export function initHubController() {
             renderAll: () => renderAll(),
             showToast: msg => showToast(msg),
             onUpdateStatusChange: (hId, pId, st) => goalCopilotUi?.setPocketAgentsUpdateStatus?.(hId, pId, st),
+            getExternalPluginInfo: pId => {
+              const cfg = goalCopilotUi?.getPluginConfig?.();
+              const entry = (cfg?.plugins || []).find(p => p && p.id === pId) || null;
+              if (!entry) return null;
+              const health = goalCopilotUi?.getPluginHealth?.(pId);
+              return { ...entry, connected: health ? Boolean(health.connected) : undefined };
+            },
+            refreshExternalPluginPanel: (pId, sess) => goalCopilotUi?.refreshPanel?.(pId, sess),
+            executeExternalPluginAction: async body => {
+              const resp = await apiFetch('/api/copilot/action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+              const data = await resp.json().catch(() => ({}));
+              if (!resp.ok || !data.ok) {
+                return { ok: false, error: data.error || `HTTP ${resp.status}` };
+              }
+              const s = findSessionGlobal(activeSessionId)?.session;
+              if (s) void goalCopilotUi?.syncSessionPanel?.(s);
+              return data;
+            },
           });
           return pluginStudioInstance;
         })

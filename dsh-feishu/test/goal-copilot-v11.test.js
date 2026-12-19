@@ -682,4 +682,178 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       globalThis.window = origWin
     }
   })
+
+  await t.test('Bridge passes full >600-char assistant reply (up to 6000) and UI deduplicates dual-mode same-ID plugins', async () => {
+    // 1. Bridge _findTaskContext prefers full transcript assistant reply over 600-char task.lastOutput
+    const longBody = `${'A'.repeat(1800)}\n<<<AGENT_BOARD_HANDOFF\n{"summary":"done","commit_sha":"abc123"}\n>>>`
+    const mockHub = {
+      hosts: new Map([
+        [
+          'mac-1',
+          {
+            hostId: 'mac-1',
+            hostName: 'Mac 1',
+            bridgeState: {
+              tasks: [
+                {
+                  id: 'agy-ide:long-reply',
+                  title: 'Long Reply Task',
+                  project: 'workspace-alpha',
+                  lastOutput: longBody.slice(0, 600),
+                  transcript: [
+                    { role: 'user', text: 'Fix bug' },
+                    { role: 'assistant', text: longBody },
+                  ],
+                },
+              ],
+              approvals: [],
+            },
+          },
+        ],
+      ]),
+    }
+    const bridge = new GoalCopilotBridge({ hub: mockHub, configFile: '' })
+    const ctx = bridge._findTaskContext('mac-1', 'agy-ide:long-reply')
+    assert.ok(ctx.lastOutput.length > 1800, `Expected full reply >1800 chars, got ${ctx.lastOutput.length}`)
+    assert.match(ctx.lastOutput, /<<<AGENT_BOARD_HANDOFF/)
+    assert.match(ctx.lastOutput, /"commit_sha":"abc123"/)
+
+    // P1-3: Short latest turn ("已完成") MUST NOT bleed an older longer previous-turn assistant reply!
+    mockHub.hosts.get('mac-1').bridgeState.tasks.push({
+      id: 'agy-ide:short-new-turn',
+      title: 'Short New Turn',
+      project: 'workspace-alpha',
+      lastOutput: '已完成',
+      transcript: [
+        { role: 'assistant', text: `PREVIOUS_TURN_OLD_REPLY_${'Z'.repeat(1500)}` },
+        { role: 'user', text: 'Next quick task' },
+        { role: 'assistant', text: '已完成' },
+      ],
+    })
+    const shortCtx = bridge._findTaskContext('mac-1', 'agy-ide:short-new-turn')
+    assert.equal(shortCtx.lastOutput, '已完成')
+
+    // P0-2: runAction enforces allowedWorkspaces for both current session AND payload.resolvedSessions!
+    bridge.plugins = [
+      {
+        id: 'scoped-bot',
+        enabled: true,
+        pluginUrl: 'http://127.0.0.1:8789',
+        scope: { allowedWorkspaces: ['workspace-alpha'], allowReverseDispatch: true },
+      },
+    ]
+    mockHub.hosts.get('mac-1').bridgeState.tasks.push({
+      id: 'agy-ide:secret-beta',
+      title: 'Secret Beta',
+      project: 'workspace-beta',
+      cwd: '/Users/dev/workspace-beta',
+      lastOutput: 'TOP_SECRET_CONTEXT',
+    })
+    const blockedCurrent = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:secret-beta',
+      actionId: 'studio_launch',
+      inputText: 'run',
+    })
+    assert.equal(blockedCurrent.ok, false)
+    assert.equal(blockedCurrent.code, 'WORKSPACE_FORBIDDEN')
+
+    const blockedTarget = await bridge.runAction({
+      pluginId: 'scoped-bot',
+      hostId: 'mac-1',
+      agentId: 'agy-ide:long-reply',
+      actionId: 'studio_launch',
+      payload: {
+        resolvedSessions: {
+          verifier: { hostId: 'mac-1', agentId: 'agy-ide:secret-beta', project: 'workspace-beta' },
+        },
+      },
+      inputText: 'run',
+    })
+    assert.equal(blockedTarget.ok, false)
+    assert.equal(blockedTarget.code, 'WORKSPACE_FORBIDDEN')
+
+    // 2. UI deduplicates same-ID GitHub Studio plugin + HTTP External plugin in composer triggers and summary text
+    const origFetch = globalThis.fetch
+    const origDoc = globalThis.document
+    const origWin = globalThis.window
+    const els = {
+      chatCopilotBtn: { style: {}, dataset: {}, textContent: '', classList: { toggle() {} } },
+      chatCopilotExtraBtns: { style: {}, innerHTML: '', childElementCount: 0 },
+      copilotReviewCard: { style: {}, innerHTML: '', childElementCount: 0 },
+    }
+    globalThis.document = { getElementById: id => els[id] || null }
+    globalThis.window = {}
+    globalThis.fetch = async url => {
+      if (url === '/api/copilot/config') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            config: { enabled: true, anyEnabled: true },
+            plugins: [
+              {
+                id: 'agent-communicate',
+                enabled: true,
+                name: '多机协作黑板',
+                shortLabel: '📋 协作黑板',
+                pluginUrl: 'http://127.0.0.1:8789',
+                scope: { allowReverseDispatch: true, allowedWorkspaces: [] },
+              },
+            ],
+          }),
+        }
+      }
+      if (url.startsWith('/api/copilot/health')) {
+        return { ok: true, json: async () => ({ ok: true, connected: true, detail: { name: '多机协作黑板' } }) }
+      }
+      if (url.startsWith('/api/copilot/panel')) {
+        return { ok: true, json: async () => ({ ok: true, enabled: true, panels: [] }) }
+      }
+      throw new Error(`Unexpected fetch ${url}`)
+    }
+
+    try {
+      const session = { id: 's1', hostId: 'mac-1', project: 'demo', status: 'idle', pluginToolEvents: [] }
+      const ui = createGoalCopilotUi({
+        getToken: () => 'tok',
+        getActiveSession: () => session,
+        getHubState: () => ({
+          hosts: [
+            {
+              hostId: 'mac-1',
+              hostName: 'Mac 1',
+              online: true,
+              bridgeState: {
+                pocketagentsPlugins: [
+                  {
+                    id: 'agent-communicate',
+                    name: '多机协作黑板',
+                    shortLabel: '📋 协作黑板',
+                    enabled: true,
+                    studioPanel: { title: '多机协作启动台', externalPluginId: 'agent-communicate', showBalanceBanner: false, modes: [] },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      })
+      await ui.refreshConfig({ probeHealth: true })
+      await ui.syncSessionPanel(session)
+      ui.renderForActiveSession(session)
+
+      // Exactly ONE button shown (the unified Studio trigger), zero duplicate twin buttons in extraBtns!
+      assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
+      assert.equal(els.chatCopilotBtn.dataset.pluginId, 'pa:mac-1:agent-communicate')
+      assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
+      assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
+      assert.equal(ui.getPluginSummaryText(), '已启用 · 多机协作黑板')
+    } finally {
+      globalThis.fetch = origFetch
+      globalThis.document = origDoc
+      globalThis.window = origWin
+    }
+  })
 })
