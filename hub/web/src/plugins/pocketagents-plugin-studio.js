@@ -54,6 +54,13 @@ registerExactZhToEn({
   '素材': 'Asset',
   '云端素材（无缩略图）': 'Cloud Asset (No Thumb)',
   '⚠️ 来源仓库已变更，请谨慎核对！': '⚠️ Source Repository Changed — Verify Carefully!',
+  '🧩 插件工具箱': '🧩 Plugin Toolbox',
+  '✓ 同对话可同时用多个': '✓ Multi-plugin compatible',
+  '管理插件 ›': 'Manage ›',
+  '打开面板': 'Open',
+  '暂无可用插件': 'No plugins available',
+  '未找到匹配的插件': 'No matching plugins',
+  '本对话已用': 'Used here',
 });
 
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -383,6 +390,110 @@ function renderBalanceBannerInnerHtml(telemetry, panel) {
   `;
 }
 
+export function renderHttpPluginEditorCardHtml(plugin, brainCreds = [], isNew = false) {
+  const p = plugin || {
+    id: '',
+    enabled: true,
+    name: '',
+    shortLabel: '',
+    pluginUrl: '',
+    hasAuthToken: false,
+    authTokenPreview: '',
+    hasInboundToken: false,
+    inboundTokenPreview: '',
+    brainTarget: 'none',
+    scope: {
+      allowReverseDispatch: false,
+      allowedWorkspaces: [],
+      defaultHostId: '',
+      defaultAgentId: '',
+      autoMatchWorkspace: '',
+    },
+  };
+  const curBrain = p.brainTarget || 'none';
+  const wsText = Array.isArray(p.scope?.allowedWorkspaces) ? p.scope.allowedWorkspaces.join(', ') : '';
+  const allowReverse = Boolean(p.scope?.allowReverseDispatch);
+
+  return `
+    <div class="ios-card" style="margin-top:10px;">
+      <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div class="settings-item-title">${isNew ? '➕ 新增外部插件' : `✏️ 编辑插件 · ${esc(p.id)}`}</div>
+          <button type="button" class="pill-action-btn" onclick="copilotCancelEditPlugin()">取消</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            <div class="settings-item-title" style="font-size:13px;">启用该插件</div>
+            <div class="settings-item-desc">关闭后零请求、零界面占位</div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap;">
+            <input type="checkbox" id="copilotEditEnabled" ${p.enabled ? 'checked' : ''} style="width:18px;height:18px;" />
+            <span>${p.enabled ? '已开启' : '已关闭'}</span>
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:130px;display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">插件 ID（小写字母/数字/连字符）</label>
+            <input id="copilotEditId" type="text" class="copilot-goal-input" value="${esc(p.id)}" placeholder="例如 default 或 my-plugin" ${isNew ? '' : 'readonly style="opacity:0.7;"'} />
+          </div>
+          <div style="flex:1;min-width:130px;display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">显示名称（可选）</label>
+            <input id="copilotEditName" type="text" class="copilot-goal-input" value="${esc(p.name)}" placeholder="例如 复核助手" />
+          </div>
+          <div style="flex:0 0 120px;display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:12px;color:var(--muted);">按钮短标签</label>
+            <input id="copilotEditShortLabel" type="text" class="copilot-goal-input" value="${esc(p.shortLabel)}" placeholder="🎯 副驾" />
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <label style="font-size:12px;color:var(--muted);">插件服务地址（由 Hub 服务端访问，如 http://127.0.0.1:8789 或 https://...）</label>
+          <input id="copilotEditUrl" type="text" class="copilot-goal-input" value="${esc(p.pluginUrl)}" placeholder="http://127.0.0.1:8789" />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <label style="font-size:12px;color:var(--muted);">出向访问密钥（PocketAgents 调插件时携带 · ${p.hasAuthToken ? `已保存 ${esc(p.authTokenPreview)}，留空保持不变` : '远程 HTTPS 服务建议填写'}）</label>
+          <input id="copilotEditAuthToken" type="password" class="copilot-goal-input" value="" placeholder="${p.hasAuthToken ? '留空保持已保存密钥' : '可选 Bearer Token'}" />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <label style="font-size:12px;color:var(--muted);">工作区白名单（逗号分隔，留空表示全部项目；填项目名可将该插件隔离到指定工作区）</label>
+          <input id="copilotEditWorkspaces" type="text" class="copilot-goal-input" value="${esc(wsText)}" placeholder="留空表示全部工作区，或填项目名（逗号分隔）" />
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:rgba(99,102,241,0.06);">
+          <div style="padding-right:10px;">
+            <div class="settings-item-title" style="font-size:13px;">允许外部插件反向投递消息（v1.1）</div>
+            <div class="settings-item-desc">仅允许发普通消息（prompt / steer），严禁审批、文件读写或修改设置，且受工作区白名单限制</div>
+          </div>
+          <input type="checkbox" id="copilotEditAllowReverse" ${allowReverse ? 'checked' : ''} style="width:18px;height:18px;flex-shrink:0;" />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <label style="font-size:12px;color:var(--muted);">反向通道专属密钥（外部插件调 PocketAgents 时携带 · ${p.hasInboundToken ? `已配置 ${esc(p.inboundTokenPreview)}` : '开启反向通道保存时自动生成'}）</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input id="copilotEditInboundToken" type="password" class="copilot-goal-input" style="flex:1;min-width:160px;" value="" placeholder="${p.hasInboundToken ? '留空保持不变，或输入 ≥12 位自定义密钥' : '留空将自动生成安全随机密钥'}" />
+            ${!isNew ? `<button type="button" class="pill-action-btn" onclick="copilotRotatePluginToken('${escJsStr(p.id)}')">🔄 重新生成密钥</button>` : ''}
+          </div>
+        </div>
+        <details style="font-size:12px;color:var(--muted);">
+          <summary style="cursor:pointer;user-select:none;">高级选项（默认绑定会话 / 复用本机模型池）</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input id="copilotEditDefaultHost" type="text" class="copilot-goal-input" style="flex:1;min-width:120px;" value="${esc(p.scope?.defaultHostId || '')}" placeholder="默认主机 ID（可选）" />
+              <input id="copilotEditDefaultAgent" type="text" class="copilot-goal-input" style="flex:1;min-width:120px;" value="${esc(p.scope?.defaultAgentId || '')}" placeholder="默认会话 ID（可选）" />
+            </div>
+            <input id="copilotEditAutoWorkspace" type="text" class="copilot-goal-input" value="${esc(p.scope?.autoMatchWorkspace || '')}" placeholder="自动兜底匹配工作区关键词（可选）" />
+            <select id="copilotEditBrainTarget" class="copilot-goal-input">
+              <option value="none"${curBrain === 'none' ? ' selected' : ''}>模型由插件自行管理（推荐 · 不透传密钥）</option>
+              ${brainCreds.map(c => `<option value="cred:${esc(c.id)}"${curBrain === `cred:${c.id}` ? ' selected' : ''}>仅本机透传：${esc(c.label)}${c.defaultModel ? ` (${esc(c.defaultModel)})` : ''}</option>`).join('')}
+            </select>
+          </div>
+        </details>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="pill-action-btn primary" onclick="copilotSubmitPluginEditor(${isNew ? 'true' : 'false'})">保存并连接</button>
+          <button type="button" class="pill-action-btn" onclick="copilotTestEditorUrl('${escJsStr(p.id)}')">测试连通性</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function createPocketAgentsPluginStudio(deps = {}) {
   const {
     getHubState = () => ({ hosts: [] }),
@@ -400,13 +511,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     renderAll = () => {},
     showToast = () => {},
     onUpdateStatusChange = () => {},
+    getSessionToolboxItems = () => [],
+    openPluginManagement = () => {},
+    openTriggerPlugin = () => {},
     documentRef = typeof document !== 'undefined' ? document : null,
   } = deps;
 
   let activeGithubInstallState = null;
   let activeStudioState = null;
+  let activeToolboxState = null;
   let lastInstallRenderSig = '';
   let lastStudioRenderSig = '';
+  let lastToolboxRenderSig = '';
   let deferredStudioRender = false;
   const busyPluginKeys = new Set();
 
@@ -1568,6 +1684,176 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       }
       renderPluginStudioSheetBody();
     }
+
+    const toolboxSheet = documentRef?.getElementById('pluginToolboxSheet');
+    if (toolboxSheet?.classList?.contains('open') && activeToolboxState) {
+      const nextSig = computeToolboxListSig();
+      if (nextSig !== lastToolboxRenderSig) {
+        renderPluginToolboxListOnly();
+      }
+    }
+  }
+
+  // ==================== C. Multi-Plugin Toolbox Sheet (WeChat "+" style, multi-plugin concurrent) ====================
+
+  function getToolboxSession() {
+    const sid = String(activeToolboxState?.sessionId || getActiveSessionId() || '').trim();
+    if (!sid) return null;
+    return findSessionGlobal(sid)?.session || null;
+  }
+
+  function computeToolboxListSig() {
+    const session = getToolboxSession();
+    const items = getSessionToolboxItems(session) || [];
+    const q = String(activeToolboxState?.query || '').trim().toLowerCase();
+    return `${session?.id || ''}:${q}:${items.map(i => `${i.id}:${i.active ? 1 : 0}:${i.lastAt || 0}:${i.eventCount || 0}`).join('|')}`;
+  }
+
+  function buildToolboxItemBadge(item, session) {
+    if (!item.active) return '';
+    if (item.kind === 'pa' && item.plugin) {
+      const t = extractStudioTelemetry(item.plugin, session);
+      const unit = t.balance?.unit || item.plugin.studioPanel?.currencyUnit || '';
+      if (t.balance?.available !== null && t.balance?.available !== undefined) {
+        return `已用 · 剩 ${t.balance.available.toLocaleString()}${unit ? ` ${unit}` : ''}`;
+      }
+      if (t.media.length > 0) {
+        return `已用 · ${t.media.length} 项生成`;
+      }
+      if (t.assets.length > 0) {
+        return `已用 · ${t.assets.length} 项素材`;
+      }
+    }
+    return '本对话已用';
+  }
+
+  function renderToolboxRowHtml(item, session) {
+    const badgeTxt = buildToolboxItemBadge(item, session);
+    const usedCls = item.active ? ' is-used' : '';
+    const desc = String(item.description || '').trim() || (item.kind === 'pa' ? 'PocketAgents 交互工作台插件' : '外部 HTTP 扩展插件');
+    return `
+      <button type="button" class="pa-toolbox-row${usedCls}" data-pa-toolbox-id="${esc(item.id)}" onclick="openPluginFromToolbox('${escJsStr(item.id)}')">
+        <span style="width:36px;height:36px;border-radius:10px;background:${item.active ? 'rgba(16,185,129,0.16)' : 'var(--surface,rgba(128,128,128,0.12))'};display:inline-flex;align-items:center;justify-content:center;font-size:19px;flex-shrink:0;">${esc(item.icon || '🧩')}</span>
+        <span style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;">
+          <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong style="font-size:13.5px;color:var(--text);">${esc(item.name || item.pluginId)}</strong>
+            ${badgeTxt ? `<span style="font-size:10px;font-weight:700;padding:1.5px 6px;border-radius:999px;background:rgba(16,185,129,0.16);color:var(--green,#15803d);">${esc(badgeTxt)}</span>` : ''}
+          </span>
+          <span style="font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(desc)}</span>
+        </span>
+        <span style="font-size:11.5px;font-weight:700;color:${item.active ? 'var(--primary)' : 'var(--text-secondary,var(--muted))'};background:${item.active ? 'var(--primary-soft,rgba(37,99,235,0.12))' : 'var(--surface)'};border:1px solid ${item.active ? 'rgba(37,99,235,0.22)' : 'var(--hairline,var(--border))'};padding:4px 9px;border-radius:8px;white-space:nowrap;flex-shrink:0;">打开面板</span>
+      </button>
+    `;
+  }
+
+  function renderPluginToolboxListOnly() {
+    const mount = documentRef?.getElementById('pluginToolboxListMount');
+    if (!mount || !activeToolboxState) return;
+    const session = getToolboxSession();
+    const allItems = getSessionToolboxItems(session) || [];
+    const q = String(activeToolboxState.query || '').trim().toLowerCase();
+    const filtered = q
+      ? allItems.filter(it =>
+        `${it.name || ''} ${it.label || ''} ${it.description || ''} ${it.pluginId || ''}`.toLowerCase().includes(q),
+      )
+      : allItems;
+    lastToolboxRenderSig = computeToolboxListSig();
+
+    if (allItems.length === 0) {
+      mount.innerHTML = `<div class="plugin-detail-card"><div class="plugin-detail-notice">暂无可用插件</div></div>`;
+      applyLangSafe(mount, getLangPref());
+      return;
+    }
+    if (filtered.length === 0) {
+      mount.innerHTML = `<div class="plugin-detail-card"><div class="plugin-detail-notice">未找到匹配的插件</div></div>`;
+      applyLangSafe(mount, getLangPref());
+      return;
+    }
+
+    const usedItems = filtered
+      .filter(it => it.active)
+      .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+    const otherItems = filtered.filter(it => !it.active);
+
+    const usedSectionHtml = usedItems.length > 0
+      ? `<div style="margin-bottom:12px;">
+           <div style="font-size:11.5px;font-weight:700;color:var(--green,#15803d);margin-bottom:6px;display:flex;align-items:center;gap:5px;">
+             <span style="width:7px;height:7px;border-radius:999px;background:#10b981;display:inline-block;"></span>
+             <span>本对话已一起用到（${usedItems.length} 个 · 均保持活跃）</span>
+           </div>
+           <div style="display:flex;flex-direction:column;gap:7px;">
+             ${usedItems.map(it => renderToolboxRowHtml(it, session)).join('')}
+           </div>
+         </div>`
+      : '';
+
+    const otherSectionHtml = otherItems.length > 0
+      ? `<div>
+           <div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:6px;">
+             🧩 ${usedItems.length > 0 ? `随时继续调用其他插件（${otherItems.length} 个）` : `可用插件（${otherItems.length} 个 · 可同时使用多个）`}
+           </div>
+           <div style="display:flex;flex-direction:column;gap:7px;">
+             ${otherItems.map(it => renderToolboxRowHtml(it, session)).join('')}
+           </div>
+         </div>`
+      : '';
+
+    mount.innerHTML = `${usedSectionHtml}${otherSectionHtml}`;
+    applyLangSafe(mount, getLangPref());
+  }
+
+  function renderPluginToolboxSheetBody() {
+    const bodyEl = documentRef?.getElementById('pluginToolboxBody');
+    const titleEl = documentRef?.getElementById('pluginToolboxTitle');
+    if (!bodyEl || !activeToolboxState) return;
+    if (titleEl) {
+      titleEl.textContent = '🧩 插件工具箱';
+      applyLangSafe(titleEl, getLangPref());
+    }
+    const session = getToolboxSession();
+    const total = (getSessionToolboxItems(session) || []).length;
+    const host = (getHubState().hosts || []).find(h => h.hostId === session?.hostId) || null;
+    const hostLabel = host?.hostName || session?.hostId || '';
+
+    bodyEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+        <span style="font-size:11px;font-weight:700;padding:2.5px 9px;border-radius:999px;background:rgba(16,185,129,0.14);color:var(--green,#15803d);">✓ 同对话可同时用多个</span>
+        <button type="button" class="pill-action-btn" style="padding:3px 10px;font-size:11.5px;" onclick="openPluginManageFromToolbox()">管理插件 ›</button>
+      </div>
+      ${total >= 3 ? `
+        <div style="margin-bottom:10px;">
+          <input id="pluginToolboxSearchInput" type="search" autocomplete="off" spellcheck="false" value="${esc(activeToolboxState.query || '')}" placeholder="🔍 搜索插件名或用途（${esc(hostLabel ? `${hostLabel} · ` : '')}共 ${total} 个）" oninput="onPluginToolboxSearch(this.value)" style="width:100%;box-sizing:border-box;padding:8px 11px;border-radius:10px;border:1px solid var(--hairline,var(--border));background:var(--bg);color:var(--text);font-size:13px;" />
+        </div>
+      ` : ''}
+      <div id="pluginToolboxListMount"></div>
+    `;
+    applyLangSafe(bodyEl, getLangPref());
+    renderPluginToolboxListOnly();
+  }
+
+  function openPluginToolboxSheet(sessionId = '') {
+    activeToolboxState = {
+      sessionId: String(sessionId || getActiveSessionId() || '').trim(),
+      query: '',
+    };
+    lastToolboxRenderSig = '';
+    renderPluginToolboxSheetBody();
+    openSheet('pluginToolboxSheet');
+  }
+
+  function onPluginToolboxSearch(val) {
+    if (!activeToolboxState) return;
+    activeToolboxState.query = String(val ?? '');
+    renderPluginToolboxListOnly();
+  }
+
+  function openPluginFromToolbox(triggerId = '') {
+    closeSheet('pluginToolboxSheet');
+    if (triggerId) openTriggerPlugin(triggerId);
+  }
+
+  function openPluginManageFromToolbox() {
+    openPluginManagement();
   }
 
   // Bind internal drawer handlers directly on window so iOS input.click() stays inside
@@ -1590,6 +1876,9 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       runPluginStudioExecute,
       runPluginStudioQuickAction,
       runPluginStudioGalleryAction,
+      onPluginToolboxSearch,
+      openPluginFromToolbox,
+      openPluginManageFromToolbox,
     });
   }
 
@@ -1617,8 +1906,14 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     runPluginStudioExecute,
     runPluginStudioQuickAction,
     runPluginStudioGalleryAction,
+    openPluginToolboxSheet,
+    onPluginToolboxSearch,
+    openPluginFromToolbox,
+    openPluginManageFromToolbox,
+    matchesPluginToolSubscription,
     renderPaInstalledPluginsCardsHtml,
     renderPaChatSummaryCardHtml,
+    renderHttpPluginEditorCardHtml,
     computePaTelemetrySig,
     onStateUpdated,
   };

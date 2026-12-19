@@ -70,6 +70,8 @@ export function createGoalCopilotUi(deps) {
   let justGeneratedToken = null // { pluginId, token }
   const paUpdateStatusByKey = {}
   const dismissedPaCardSigByKey = {}
+  const selectedChatCardIdBySessionKey = {}
+  const lastNewestCardSigBySessionKey = {}
 
   function getInstalledPocketAgentsPlugins() {
     const hosts = deps.getHubState?.()?.hosts || []
@@ -741,6 +743,82 @@ export function createGoalCopilotUi(deps) {
     return studio.renderPaChatSummaryCardHtml(plugin, session, dismissedPaCardSigByKey[dismissKey] || '')
   }
 
+  function getMatchingPaToolEvents(plugin, session) {
+    const evs = Array.isArray(session?.pluginToolEvents) ? session.pluginToolEvents : []
+    if (!evs.length || !plugin) return []
+    const subs = Array.isArray(plugin.toolSubscriptions) ? plugin.toolSubscriptions : []
+    if (!subs.length) return []
+    const studio = deps.getPluginStudioSync?.()
+    if (typeof studio?.matchesPluginToolSubscription === 'function') {
+      return evs.filter(ev => ev && studio.matchesPluginToolSubscription(subs, ev.server, ev.tool, ev.rawMcpName))
+    }
+    return evs.filter(ev => {
+      if (!ev) return false
+      const s = String(ev.server || '').toLowerCase()
+      const t = String(ev.tool || '').toLowerCase()
+      const raw = String(ev.rawMcpName || '').toLowerCase()
+      return subs.some(r => {
+        const p = String(r || '').trim().toLowerCase()
+        if (!p) return false
+        if (p === '*') return true
+        const pre = p.endsWith('*') ? p.slice(0, -1) : p
+        const preU = pre.replace(/[:/]/g, '_')
+        return (
+          s === pre || t === pre || raw === pre
+          || (p.endsWith('*') && (s.startsWith(pre) || `${s}:${t}`.startsWith(pre) || raw.startsWith(preU)))
+          || (!p.endsWith('*') && (raw.startsWith(`${preU}_`) || `${s}:${t}` === pre))
+        )
+      })
+    })
+  }
+
+  function getSessionToolboxItems(sessionArg = null) {
+    const session = sessionArg || deps.getActiveSession?.()
+    if (!session) return []
+    const matchingHttp = getMatchingPluginsForSession(session)
+    const matchingPa = getEnabledPocketAgentsStudioPluginsForSession(session)
+    const items = [
+      ...matchingPa.map(p => {
+        const matchedEvs = getMatchingPaToolEvents(p, session)
+        const lastEv = matchedEvs.at(-1) || null
+        return {
+          kind: 'pa',
+          id: `pa:${session.hostId || ''}:${p.id}`,
+          pluginId: p.id,
+          hostId: session.hostId || '',
+          icon: p.icon || '🧩',
+          label: p.shortLabel || `${p.icon || '🧩'} ${p.name || p.id}`,
+          name: p.name || p.id,
+          description: p.description || p.studioPanel?.subtitle || '',
+          active: matchedEvs.length > 0,
+          eventCount: matchedEvs.length,
+          lastAt: Number(lastEv?.at || 0),
+          plugin: p,
+        }
+      }),
+      ...matchingHttp.map(p => {
+        const pKey = makePluginKey(p.id, session.hostId, session.id)
+        const pnl = panelByKey[pKey]
+        const st = streamingByKey[pKey]
+        return {
+          kind: 'http',
+          id: p.id,
+          pluginId: p.id,
+          hostId: session.hostId || '',
+          icon: '🎯',
+          label: getPluginLabel(p),
+          name: p.name || p.id,
+          description: healthByPluginId[p.id]?.detail?.description || p.pluginUrl || '外部 HTTP 扩展插件',
+          active: Boolean(pnl || st?.active),
+          eventCount: pnl ? 1 : 0,
+          lastAt: Number(pnl?.updatedAt || pnl?.at || st?.at || 0),
+          plugin: p,
+        }
+      }),
+    ]
+    return items
+  }
+
   let lastCopilotButtonsSig = ''
   let lastCopilotCardsSig = ''
 
@@ -753,24 +831,7 @@ export function createGoalCopilotUi(deps) {
     const session = sessionArg || deps.getActiveSession?.()
     const matchingHttp = getMatchingPluginsForSession(session)
     const matchingPa = getEnabledPocketAgentsStudioPluginsForSession(session)
-    const allTriggers = [
-      ...matchingHttp.map(p => ({
-        kind: 'http',
-        id: p.id,
-        label: getPluginLabel(p),
-        name: p.name || p.id,
-        active: Boolean(panelByKey[makePluginKey(p.id, session.hostId, session.id)] || streamingByKey[makePluginKey(p.id, session.hostId, session.id)]?.active),
-      })),
-      ...matchingPa.map(p => ({
-        kind: 'pa',
-        id: `pa:${session.hostId || ''}:${p.id}`,
-        pluginId: p.id,
-        hostId: session.hostId || '',
-        label: p.shortLabel || `${p.icon || '🧩'} ${p.name || p.id}`,
-        name: p.name || p.id,
-        active: Boolean(session.pluginToolEvents?.length),
-      })),
-    ]
+    const allTriggers = getSessionToolboxItems(session)
 
     if (!session || allTriggers.length === 0) {
       if (lastCopilotButtonsSig !== 'hidden') {
@@ -791,38 +852,65 @@ export function createGoalCopilotUi(deps) {
       return
     }
 
+    // Bottom toolbar ALWAYS occupies at most 1 slot (single plugin direct-launch; >=2 plugins -> unified Toolbox!)
+    const isToolbox = allTriggers.length >= 2
+    const activeCount = allTriggers.filter(t => t.active).length
     const first = allTriggers[0]
-    const extras = allTriggers.slice(1)
-    const extraMeta = extras.map(t => `${t.id}:${t.active ? 1 : 0}:${t.label}:${t.name}`).join('|')
-    const nextButtonsSig = `${first.id}:${first.active ? 1 : 0}:${first.label}#${extraMeta}`
+    const nextButtonsSig = isToolbox
+      ? `toolbox:${allTriggers.length}:${activeCount}`
+      : `single:${first.id}:${first.active ? 1 : 0}:${first.label}`
     if (nextButtonsSig !== lastCopilotButtonsSig) {
       lastCopilotButtonsSig = nextButtonsSig
+      if (extraBtnsEl && (extraBtnsEl.style.display !== 'none' || extraBtnsEl.childElementCount > 0)) {
+        extraBtnsEl.style.display = 'none'
+        extraBtnsEl.innerHTML = ''
+      }
       if (toggleBtn) {
         toggleBtn.style.display = 'inline-flex'
-        toggleBtn.dataset.pluginId = first.id
-        toggleBtn.textContent = first.label
-        toggleBtn.classList.toggle('is-active', first.active)
-        applyLangSafe(toggleBtn)
-      }
-      if (extraBtnsEl) {
-        if (extras.length === 0) {
-          extraBtnsEl.style.display = 'none'
-          extraBtnsEl.innerHTML = ''
+        if (isToolbox) {
+          toggleBtn.dataset.pluginId = '__toolbox__'
+          toggleBtn.title = '打开插件工具箱（可同时使用多个插件）'
+          toggleBtn.innerHTML = `<span>🧩 插件</span><span style="opacity:0.8;margin-left:2px;">(${allTriggers.length})</span>`
+          toggleBtn.classList.toggle('is-active', activeCount > 0)
         } else {
-          extraBtnsEl.style.display = 'inline-flex'
-          extraBtnsEl.innerHTML = extras
-            .map(t => `<button type="button" class="voice-btn composer-mini-btn copilot-toggle-btn${t.active ? ' is-active' : ''}" title="${esc(t.name)}" onclick="event.preventDefault();event.stopPropagation();copilotOpenOrReview('${escJsArg(t.id)}')">${esc(t.label)}</button>`)
-            .join('')
-          applyLangSafe(extraBtnsEl)
+          toggleBtn.dataset.pluginId = first.id
+          toggleBtn.title = first.name
+          toggleBtn.textContent = first.label
+          toggleBtn.classList.toggle('is-active', first.active)
         }
+        applyLangSafe(toggleBtn)
       }
     }
 
     if (!cardEl) return
-    const httpCardsHtml = matchingHttp.map(p => renderSingleCardHtml(p, session)).filter(Boolean).join('')
-    const paCardsHtml = matchingPa.map(p => renderPaStudioSummaryCardHtml(p, session)).filter(Boolean).join('')
-    const cardsHtml = `${paCardsHtml}${httpCardsHtml}`
-    if (!cardsHtml) {
+    const cards = []
+    for (const p of matchingPa) {
+      const html = renderPaStudioSummaryCardHtml(p, session)
+      if (!html) continue
+      const evs = getMatchingPaToolEvents(p, session)
+      const latestAt = evs.reduce((mx, ev) => Math.max(mx, Number(ev?.at || 0)), 0)
+      cards.push({
+        id: `pa:${p.id}`,
+        label: p.shortLabel || `${p.icon || '🧩'} ${p.name || p.id}`,
+        html,
+        latestAt,
+      })
+    }
+    for (const p of matchingHttp) {
+      const html = renderSingleCardHtml(p, session)
+      if (!html) continue
+      const pKey = makePluginKey(p.id, session.hostId, session.id)
+      const pnl = panelByKey[pKey]
+      const st = streamingByKey[pKey]
+      cards.push({
+        id: `http:${p.id}`,
+        label: getPluginLabel(p),
+        html,
+        latestAt: Number(pnl?.updatedAt || pnl?.at || st?.at || 0),
+      })
+    }
+
+    if (cards.length === 0) {
       if (lastCopilotCardsSig !== 'hidden') {
         lastCopilotCardsSig = 'hidden'
         cardEl.style.display = 'none'
@@ -830,6 +918,33 @@ export function createGoalCopilotUi(deps) {
       }
       return
     }
+
+    let cardsHtml = ''
+    if (cards.length === 1) {
+      cardsHtml = cards[0].html
+    } else {
+      const sessKey = makeSessionKey(session.hostId, session.id)
+      let newestCard = cards[0]
+      for (const c of cards) {
+        if (c.latestAt > newestCard.latestAt) newestCard = c
+      }
+      const newestSig = `${newestCard.id}:${newestCard.latestAt}`
+      if (newestSig !== lastNewestCardSigBySessionKey[sessKey]) {
+        lastNewestCardSigBySessionKey[sessKey] = newestSig
+        selectedChatCardIdBySessionKey[sessKey] = newestCard.id
+      }
+      const pickedId = selectedChatCardIdBySessionKey[sessKey]
+      const activeCard = cards.find(c => c.id === pickedId) || newestCard
+      const tabsHtml = cards
+        .map(c => {
+          const isAct = c.id === activeCard.id
+          const isNew = c.id === newestCard.id && newestCard.latestAt > 0
+          return `<button type="button" class="pa-card-tab${isAct ? ' is-active' : ''}" data-pa-card-tab="${esc(c.id)}" onclick="selectPluginChatCardTab('${escJsStr(c.id)}')"><span>${esc(c.label)}</span>${isNew ? '<span style="opacity:0.85;font-size:10px;">· 最新</span>' : ''}</button>`
+        })
+        .join('')
+      cardsHtml = `<div class="pa-multi-card-shell"><div class="pa-card-tabs">${tabsHtml}</div>${activeCard.html}</div>`
+    }
+
     if (cardsHtml !== lastCopilotCardsSig) {
       lastCopilotCardsSig = cardsHtml
       cardEl.style.display = 'block'
@@ -839,107 +954,12 @@ export function createGoalCopilotUi(deps) {
   }
 
   function renderPluginEditorCardHtml(plugin, brainCreds, isNew) {
-    const p = plugin || {
-      id: '',
-      enabled: true,
-      name: '',
-      shortLabel: '',
-      pluginUrl: '',
-      hasAuthToken: false,
-      authTokenPreview: '',
-      hasInboundToken: false,
-      inboundTokenPreview: '',
-      brainTarget: 'none',
-      scope: {
-        allowReverseDispatch: false,
-        allowedWorkspaces: [],
-        defaultHostId: '',
-        defaultAgentId: '',
-        autoMatchWorkspace: '',
-      },
+    const studio = deps.getPluginStudioSync?.()
+    if (!studio?.renderHttpPluginEditorCardHtml) {
+      deps.preloadPluginStudio?.()
+      return `<div class="ios-card" style="margin-top:10px;"><div class="settings-item"><div class="settings-item-desc">⏳ 正在加载插件表单…</div></div></div>`
     }
-    const curBrain = p.brainTarget || 'none'
-    const wsText = Array.isArray(p.scope?.allowedWorkspaces) ? p.scope.allowedWorkspaces.join(', ') : ''
-    const allowReverse = Boolean(p.scope?.allowReverseDispatch)
-
-    return `
-      <div class="ios-card" style="margin-top:10px;">
-        <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:12px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div class="settings-item-title">${isNew ? '➕ 新增外部插件' : `✏️ 编辑插件 · ${esc(p.id)}`}</div>
-            <button type="button" class="pill-action-btn" onclick="copilotCancelEditPlugin()">取消</button>
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div>
-              <div class="settings-item-title" style="font-size:13px;">启用该插件</div>
-              <div class="settings-item-desc">关闭后零请求、零界面占位</div>
-            </div>
-            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap;">
-              <input type="checkbox" id="copilotEditEnabled" ${p.enabled ? 'checked' : ''} style="width:18px;height:18px;" />
-              <span>${p.enabled ? '已开启' : '已关闭'}</span>
-            </label>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <div style="flex:1;min-width:130px;display:flex;flex-direction:column;gap:4px;">
-              <label style="font-size:12px;color:var(--muted);">插件 ID（小写字母/数字/连字符）</label>
-              <input id="copilotEditId" type="text" class="copilot-goal-input" value="${esc(p.id)}" placeholder="例如 default 或 my-plugin" ${isNew ? '' : 'readonly style="opacity:0.7;"'} />
-            </div>
-            <div style="flex:1;min-width:130px;display:flex;flex-direction:column;gap:4px;">
-              <label style="font-size:12px;color:var(--muted);">显示名称（可选）</label>
-              <input id="copilotEditName" type="text" class="copilot-goal-input" value="${esc(p.name)}" placeholder="例如 复核助手" />
-            </div>
-            <div style="flex:0 0 120px;display:flex;flex-direction:column;gap:4px;">
-              <label style="font-size:12px;color:var(--muted);">按钮短标签</label>
-              <input id="copilotEditShortLabel" type="text" class="copilot-goal-input" value="${esc(p.shortLabel)}" placeholder="🎯 副驾" />
-            </div>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            <label style="font-size:12px;color:var(--muted);">插件服务地址（由 Hub 服务端访问，如 http://127.0.0.1:8789 或 https://...）</label>
-            <input id="copilotEditUrl" type="text" class="copilot-goal-input" value="${esc(p.pluginUrl)}" placeholder="http://127.0.0.1:8789" />
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            <label style="font-size:12px;color:var(--muted);">出向访问密钥（PocketAgents 调插件时携带 · ${p.hasAuthToken ? `已保存 ${esc(p.authTokenPreview)}，留空保持不变` : '远程 HTTPS 服务建议填写'}）</label>
-            <input id="copilotEditAuthToken" type="password" class="copilot-goal-input" value="" placeholder="${p.hasAuthToken ? '留空保持已保存密钥' : '可选 Bearer Token'}" />
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            <label style="font-size:12px;color:var(--muted);">工作区白名单（逗号分隔，留空表示全部项目；填项目名可将该插件隔离到指定工作区）</label>
-            <input id="copilotEditWorkspaces" type="text" class="copilot-goal-input" value="${esc(wsText)}" placeholder="留空表示全部工作区，或填项目名（逗号分隔）" />
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:rgba(99,102,241,0.06);">
-            <div style="padding-right:10px;">
-              <div class="settings-item-title" style="font-size:13px;">允许外部插件反向投递消息（v1.1）</div>
-              <div class="settings-item-desc">仅允许发普通消息（prompt / steer），严禁审批、文件读写或修改设置，且受工作区白名单限制</div>
-            </div>
-            <input type="checkbox" id="copilotEditAllowReverse" ${allowReverse ? 'checked' : ''} style="width:18px;height:18px;flex-shrink:0;" />
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            <label style="font-size:12px;color:var(--muted);">反向通道专属密钥（外部插件调 PocketAgents 时携带 · ${p.hasInboundToken ? `已配置 ${esc(p.inboundTokenPreview)}` : '开启反向通道保存时自动生成'}）</label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <input id="copilotEditInboundToken" type="password" class="copilot-goal-input" style="flex:1;min-width:160px;" value="" placeholder="${p.hasInboundToken ? '留空保持不变，或输入 ≥12 位自定义密钥' : '留空将自动生成安全随机密钥'}" />
-              ${!isNew ? `<button type="button" class="pill-action-btn" onclick="copilotRotatePluginToken('${escJsArg(p.id)}')">🔄 重新生成密钥</button>` : ''}
-            </div>
-          </div>
-          <details style="font-size:12px;color:var(--muted);">
-            <summary style="cursor:pointer;user-select:none;">高级选项（默认绑定会话 / 复用本机模型池）</summary>
-            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <input id="copilotEditDefaultHost" type="text" class="copilot-goal-input" style="flex:1;min-width:120px;" value="${esc(p.scope?.defaultHostId || '')}" placeholder="默认主机 ID（可选）" />
-                <input id="copilotEditDefaultAgent" type="text" class="copilot-goal-input" style="flex:1;min-width:120px;" value="${esc(p.scope?.defaultAgentId || '')}" placeholder="默认会话 ID（可选）" />
-              </div>
-              <input id="copilotEditAutoWorkspace" type="text" class="copilot-goal-input" value="${esc(p.scope?.autoMatchWorkspace || '')}" placeholder="自动兜底匹配工作区关键词（可选）" />
-              <select id="copilotEditBrainTarget" class="copilot-goal-input">
-                <option value="none"${curBrain === 'none' ? ' selected' : ''}>模型由插件自行管理（推荐 · 不透传密钥）</option>
-                ${brainCreds.map(c => `<option value="cred:${esc(c.id)}"${curBrain === `cred:${c.id}` ? ' selected' : ''}>仅本机透传：${esc(c.label)}${c.defaultModel ? ` (${esc(c.defaultModel)})` : ''}</option>`).join('')}
-              </select>
-            </div>
-          </details>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="pill-action-btn primary" onclick="copilotSubmitPluginEditor(${isNew ? 'true' : 'false'})">保存并连接</button>
-            <button type="button" class="pill-action-btn" onclick="copilotTestEditorUrl('${escJsArg(p.id)}')">测试连通性</button>
-          </div>
-        </div>
-      </div>
-    `
+    return studio.renderHttpPluginEditorCardHtml(plugin, brainCreds, isNew)
   }
 
   function renderSettingsSubpageHtml() {
@@ -1046,6 +1066,10 @@ export function createGoalCopilotUi(deps) {
       const s = deps.getActiveSession?.()
       if (!s) return
       const rawId = String(pluginId || '').trim()
+      if (rawId === '__toolbox__') {
+        window.openPluginToolboxSheet?.(s.id)
+        return
+      }
       if (rawId.startsWith('pa:')) {
         const rest = rawId.slice(3)
         // Use lastIndexOf(':') so hostIds containing colons never corrupt pluginId
@@ -1056,6 +1080,12 @@ export function createGoalCopilotUi(deps) {
         return
       }
       void requestPanel(s, 'manual_trigger', rawId)
+    }
+    window.selectPluginChatCardTab = (cardId = '') => {
+      const s = deps.getActiveSession?.()
+      if (!s || !cardId) return
+      selectedChatCardIdBySessionKey[makeSessionKey(s.hostId, s.id)] = String(cardId)
+      renderForActiveSession(s)
     }
     window.dismissPluginChatCard = (pluginId = '') => {
       const s = deps.getActiveSession?.()
@@ -1136,11 +1166,13 @@ export function createGoalCopilotUi(deps) {
     window.copilotStartAddPlugin = () => {
       editingPluginId = ''
       isAddingNewPlugin = true
+      deps.preloadPluginStudio?.()
       deps.rerenderSettings?.()
     }
     window.copilotStartEditPlugin = pluginId => {
       isAddingNewPlugin = false
       editingPluginId = String(pluginId || '').trim()
+      deps.preloadPluginStudio?.()
       deps.rerenderSettings?.()
     }
     window.copilotCancelEditPlugin = () => {
@@ -1257,5 +1289,6 @@ export function createGoalCopilotUi(deps) {
     renderSettingsSubpageHtml,
     setPocketAgentsUpdateStatus,
     getPluginStateSig,
+    getSessionToolboxItems,
   }
 }

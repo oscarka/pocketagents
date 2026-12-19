@@ -583,6 +583,24 @@ export function Sheets() {
         </div>
       </div>
 
+      {/* 抽屉：多插件工具箱（可同时使用多个插件，按需懒加载） */}
+      <div class="sheet-backdrop" id="pluginToolboxSheet" onClick={closeIfBackdrop('pluginToolboxSheet')}>
+        <div class="sheet-panel">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title" style="margin-bottom:10px;">
+            <span id="pluginToolboxTitle">🧩 插件工具箱</span>
+            <button
+              type="button"
+              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;"
+              onClick={() => (window as any).closeSheet?.('pluginToolboxSheet')}
+            >
+              ✕
+            </button>
+          </div>
+          <div id="pluginToolboxBody"></div>
+        </div>
+      </div>
+
       {/* 抽屉：统一文件导出 / 保存 / 分享动作表（叠加在文件预览抽屉上方） */}
       <div class="sheet-backdrop" id="fileExportSheet" onClick={closeIfBackdrop('fileExportSheet')}>
         <div class="sheet-panel file-export-sheet-panel">

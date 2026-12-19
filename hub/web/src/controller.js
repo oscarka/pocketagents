@@ -855,6 +855,13 @@ export function initHubController() {
             renderAll: () => renderAll(),
             showToast: msg => showToast(msg),
             onUpdateStatusChange: (hId, pId, st) => goalCopilotUi?.setPocketAgentsUpdateStatus?.(hId, pId, st),
+            getSessionToolboxItems: s => goalCopilotUi?.getSessionToolboxItems?.(s) || [],
+            openPluginManagement: () => {
+              closeSheet('pluginToolboxSheet');
+              switchTab('settings');
+              openSettingsSubpage('copilot');
+            },
+            openTriggerPlugin: id => window.copilotOpenOrReview?.(id),
           });
           return pluginStudioInstance;
         })
@@ -873,6 +880,7 @@ export function initHubController() {
   const togglePocketAgentsPluginRemote = lazyStudio('togglePocketAgentsPluginRemote');
   const uninstallPocketAgentsPluginRemote = lazyStudio('uninstallPocketAgentsPluginRemote');
   const openPluginStudioSheet = lazyStudio('openPluginStudioSheet');
+  const openPluginToolboxSheet = lazyStudio('openPluginToolboxSheet');
 
   chatStageRenderer = createChatStageRenderer({
     getHubState: () => sessionStore.getHubState(),
@@ -1449,6 +1457,7 @@ export function initHubController() {
       document.getElementById('pluginDetailSheet')?.classList?.contains('open') ||
       document.getElementById('githubPluginInstallSheet')?.classList?.contains('open') ||
       document.getElementById('pluginStudioSheet')?.classList?.contains('open') ||
+      document.getElementById('pluginToolboxSheet')?.classList?.contains('open') ||
       triageCtrl?.isOpen?.()
     );
     // While user's finger or iOS momentum scroll is actively gliding on the mobile session list,
@@ -2485,6 +2494,7 @@ export function initHubController() {
     togglePocketAgentsPluginRemote,
     uninstallPocketAgentsPluginRemote,
     openPluginStudioSheet,
+    openPluginToolboxSheet,
     openConversationDeepLink,
     toggleMdPreviewMode,
     toggleHtmlPreviewMode,

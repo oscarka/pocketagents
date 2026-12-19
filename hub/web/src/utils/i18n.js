@@ -197,6 +197,8 @@ const EXACT_ZH_TO_EN = {
   '发送给插件': 'Send to Plugin',
   '已填入输入框，可修改后发送': 'Filled into composer — edit or send',
   '🎯 副驾': '🎯 Copilot',
+  '🧩 插件': '🧩 Plugins',
+  '· 最新': '· Latest',
   '聊天语音': 'Chat Voice',
   '跟随随行': 'Follow Walk Mode',
   '跟随「边走边听」': 'Follow Walk Mode',

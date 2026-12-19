@@ -632,15 +632,21 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       await ui.refreshConfig({ probeHealth: true })
       await ui.syncSessionPanel(activeSession)
 
-      // On workspace-alpha: BOTH plugins match -> primary btn + 1 extra btn + 2 cards rendered!
+      // On workspace-alpha: BOTH plugins match -> unified single Toolbox button (no bottom-bar overflow!)
+      // + tabbed multi-card shell so both plugins stay concurrently usable without stacking a tall wall!
       assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
-      assert.equal(els.chatCopilotBtn.textContent, '🎯 副驾')
-      assert.equal(els.chatCopilotExtraBtns.style.display, 'inline-flex')
-      assert.match(els.chatCopilotExtraBtns.innerHTML, /🎬 审稿/)
+      assert.equal(els.chatCopilotBtn.dataset.pluginId, '__toolbox__')
+      assert.match(els.chatCopilotBtn.innerHTML, /🧩 插件.*\(2\)/)
+      assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
+      assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
+      assert.match(els.copilotReviewCard.innerHTML, /pa-multi-card-shell/)
+      assert.match(els.copilotReviewCard.innerHTML, /🎯 副驾/)
+      assert.match(els.copilotReviewCard.innerHTML, /🎬 审稿/)
       assert.match(els.copilotReviewCard.innerHTML, /Default Card/)
+      globalThis.window.selectPluginChatCardTab('http:studio-bot')
       assert.match(els.copilotReviewCard.innerHTML, /Studio Card/)
 
-      // Switch to workspace-beta: ONLY `default` matches -> extra btn hides & Studio Card hides!
+      // Switch to workspace-beta: ONLY `default` matches -> single direct plugin button & single card!
       activeSession = {
         id: 'agy-ide:beta-1',
         hostId: 'mac-1',
@@ -650,6 +656,8 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       }
       ui.renderForActiveSession()
       assert.equal(els.chatCopilotBtn.style.display, 'inline-flex')
+      assert.equal(els.chatCopilotBtn.dataset.pluginId, 'default')
+      assert.equal(els.chatCopilotBtn.textContent, '🎯 副驾')
       assert.equal(els.chatCopilotExtraBtns.style.display, 'none')
       assert.equal(els.chatCopilotExtraBtns.innerHTML, '')
 
