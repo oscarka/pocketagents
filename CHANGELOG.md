@@ -2,6 +2,25 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-20
+
+### Added
+
+- **零信任两步 GitHub 插件包体系 & 多电脑一键同步**：
+  - 在 **设置 → 扩展插件** 新增「从 GitHub 安装」两步安全流程：目标电脑在隔离临时目录静默审查（禁 Git Hook、禁符号链接、大小封顶、递归扫描 `.mcp.json`/本地 stdio/hooks/`externalPluginId`），高风险 L2 组件强制 4 位随机确认码并锁定 Commit SHA 原子落盘，同步伴生电脑技能/MCP（带所有权防劫持保护），支持远程检查更新、启停、卸载，并在插件卡片与安装成功页提供 **「⚡ 一键同步到其他未安装电脑」** 快捷按钮（对旧版电脑端自动给出清晰升级指引）。
+- **微信式「🧩 插件工具箱」+ 多插件顶部标签页 + 通用多机协作工作台**：
+  - 底栏始终收纳为单一清晰入口：无活跃插件时安静显示 `🧩 插件`，本对话有插件生效时亮出绿点计数 `🟢 🧩 插件 (N)`；点开工具箱顶部与每行卡片均明确区分 **`⚪ 未在当前对话使用` / `🟢 本对话生效中`**，支持同对话多插件混用置顶与搜索；多张结果卡片自动合并为顶部标签页（含同 ID `· 状态` / `· 面板` 去重区分）不挡聊天；手机全屏聊天内点击「管理插件 ›」自动平滑退出聊天并直达插件管理页。
+  - 懒加载交互工作台（`pocketagents-plugin-studio.js`）支持计费/视觉类（实时余额核价、素材库、16:9 播放预览、手机传图/视频）与通用非计费多机协作类（`showBalanceBanner: false`、跨机 `session_select`、外部 HTTP `actionId` 派发与 6,000 字头尾保留回复透传），并对 `streamPanel` / `runAction` / `resolvedSessions` 全链路强校验工作区白名单（`WORKSPACE_FORBIDDEN`）。
+- **iOS PWA 与移动端真正的 Markdown → PDF 离线导出**：
+  - 新增零外部依赖懒加载 PDF 1.4 生成器（`markdownPdfExport.js`），彻底修复 iOS 主屏幕 PWA 点击「导出 PDF」因隐藏 `iframe.print()` 静默无反应的问题；完整支持中文/Emoji、提示块、自动重复表头的跨页表格、代码块与内嵌预览截图，并在 iOS 首次点击直接呼起原生分享/存储面板。
+
+### Improved & Fixed
+
+- **IM 级对话与列表流畅度架构升级（Phase 1 + Phase 2）**：
+  - 云端新增持久化 Gzip 对话库（`hub/core/transcript-store.js`），手机端新增 IndexedDB 本地热缓存（`local-transcript-db.js`）与 `/api/commands/:id?waitMs=` 长轮询，打开历史对话秒出零白屏；
+  - 宿主机到云端升级为 **增量心跳（`deltaHeartbeat`）** 与每任务 SHA-1 指纹缓存，空闲轮次零压缩零脱敏，单任务变动仅传输增量包并同步瘦身云端磁盘快照与冷会话插件事件；
+  - 全面消除 iOS 会话列表滑动与退出聊天掉帧：90 行 Keyed DOM 复用、静默无变化样式写入、滑动期间延后列表重绘、退出过渡期防抖保护与无遮罩 SVG 图标。
+
 ## [1.0.9] - 2026-12-18
 
 ### Added

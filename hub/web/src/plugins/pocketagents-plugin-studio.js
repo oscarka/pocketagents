@@ -75,6 +75,7 @@ registerExactZhToEn({
   '（当前无匹配会话）': '(No matching sessions)',
   '🚀 已下发给外部插件执行': '🚀 Dispatched to external plugin',
   '外部插件执行失败': 'External plugin action failed',
+  '该电脑的 PocketAgents 客户端版本偏旧，请先在「设置 → 已接入电脑」升级该电脑端后再重试': 'This computer runs an older PocketAgents daemon. Upgrade it under Settings → Connected Computers first.',
 });
 
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -1011,6 +1012,14 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     renderGitHubPluginInstallSheetBody();
   }
 
+  function formatHostPluginCommandError(rawErr, fallback) {
+    const msg = String(rawErr || '').trim();
+    if (/未知指令类型.*(preview_github_plugin|install_github_plugin|check_plugin_update|toggle_pa_plugin|uninstall_pa_plugin)/i.test(msg)) {
+      return '该电脑的 PocketAgents 客户端版本偏旧，请先在「设置 → 已接入电脑」升级该电脑端后再重试';
+    }
+    return msg || fallback;
+  }
+
   async function submitGitHubPluginPreview() {
     const st = activeGithubInstallState;
     if (!st || st.loadingPreview) return;
@@ -1030,12 +1039,12 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         branch: String(st.branch || '').trim(),
       });
       if (!queued?.ok || !queued?.command?.id) {
-        st.error = queued?.error || '下发安全预检指令失败';
+        st.error = formatHostPluginCommandError(queued?.error, '下发安全预检指令失败');
         return;
       }
       const res = await waitForHostCommandResult(queued.command.id, 35000);
       if (!res?.ok) {
-        st.error = res?.error || '安全预检未通过';
+        st.error = formatHostPluginCommandError(res?.error, '安全预检未通过');
         return;
       }
       st.preview = res;

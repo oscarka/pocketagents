@@ -265,6 +265,22 @@ As PocketAgents adds more AI-assisted workflows, model credentials and feature s
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-19 – 2026-12-20 · v1.1.0</code> — IM-Grade Delta Sync &amp; Butter-Smooth iOS Scroll, Zero-Trust GitHub Plugin Packages, Unified Multi-Plugin Toolbox &amp; Real iOS PWA Markdown-to-PDF Export</strong></summary>
+
+- **IM-Grade Chat Performance &amp; Butter-Smooth iOS Scrolling (`v1.1.0`)**:
+  - **Phase 1 Persistent Stores &amp; Instant Open**: Added gzip-compressed Hub transcript storage (`hub/core/transcript-store.js`), phone IndexedDB MRU transcript cache (`local-transcript-db.js`), and `?waitMs=` command long-polling so reopening conversations loads instantly without blocking reloads.
+  - **Phase 2 Host-to-Hub Delta Heartbeats &amp; Disk Diet**: Hosts negotiate `deltaHeartbeat`, skip compaction/redaction completely on idle ticks, send only mutated tasks with SHA-1 per-task memoization, and keep Hub state &amp; cold plugin events slim on wire and disk.
+  - **iOS List Scroll &amp; Exit-Chat Smoothness**: Keyed 90-row list DOM reuse, zero no-op DOM/style writes, scroll-deferred list mutations, scroll-safe post-exit chat DOM release, and mask-free SVG icons.
+- **Zero-Trust GitHub Plugin Packages, Multi-Plugin Toolbox &amp; Multi-Session Studio (`v1.1.0`)**:
+  - **Two-Phase Zero-Trust GitHub Installer**: Safely preview any GitHub plugin repo in an isolated staging dir (hooks/symlinks disabled, size capped, L2 escalation with 4-digit confirmation code &amp; commit-SHA pinning), sync companion Antigravity skills/MCP with ownership protection, remotely check updates/toggle/uninstall, and **1-tap sync installed plugins across all your other online computers**.
+  - **Unified `🧩 Plugins` Toolbox &amp; Tabbed Summary Cards**: Composer toolbar always stays clean (`🧩 Plugins` when idle; green dot + active count `🟢 🧩 Plugins (N)` when active in the current chat); Toolbox clearly separates active vs standby plugins per chat, merges multiple chat cards into a single tabbed shell (with `· Status` / `· Panel` disambiguation), and cleanly exits mobile fullscreen chat when tapping `Manage ›`.
+  - **Multi-Session Workflow Studio**: Lazy-loaded Studio (`pocketagents-plugin-studio.js`) supports both billing/media plugins (quotes, balance, gallery, 16:9 inline video, mobile uploads) and non-billing multi-host workflows (`showBalanceBanner: false`, cross-host `session_select`, external HTTP `actionId` dispatch, fail-closed workspace scope guards, and 6,000-char head+tail reply forwarding).
+- **Real Client-Side Markdown-to-PDF Export for iOS PWA (`v1.1.0`)**:
+  - Replaced broken hidden `iframe.print()` on iOS Home-Screen PWAs with a zero-dependency lazy PDF 1.4 generator (`markdownPdfExport.js`) supporting CJK/emoji, callouts, multi-page repeating-header tables, code blocks, embedded preview screenshots, and Tap #1 native iOS Share Sheet export.
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-18 · v1.0.9</code> — Unified Non-Video Preview/Save Cache &amp; Coalesced Downloads + Global Session Sync &amp; Display Settings (Pinned-Exempt Quotas &amp; Inactive Auto-Hide)</strong></summary>
 
 - **Global Session Sync &amp; Display Settings (`v1.0.9`)**:
