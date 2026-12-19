@@ -634,8 +634,8 @@ export function initHubController() {
     invalidateChatKey: opts => chatStageRenderer?.invalidateChatKey(opts),
     renderActiveChatStage: found => chatStageRenderer?.renderActiveChatStage(found),
     hydrateColdSessionTranscript: (...args) => chatStageRenderer?.hydrateColdSessionTranscript(...args),
-    renderProjectStrip: sessions => renderProjectStrip(sessions),
-    renderSessionList: sessions => renderSessionList(sessions),
+    renderProjectStrip: sessions => { if (currentTab === 'chats') renderProjectStrip(sessions); },
+    renderSessionList: sessions => { if (currentTab === 'chats') renderSessionList(sessions); },
     isListUserScrolling: () => Boolean(sessionListRenderer?.isListUserScrolling?.()),
     freezeListForExitTransition: ms => sessionListRenderer?.freezeForExitTransition?.(ms),
     deferListRenderWhileScrolling: fn => sessionListRenderer?.deferRenderWhileScrolling?.(fn),
@@ -879,9 +879,14 @@ export function initHubController() {
             },
             getSessionToolboxItems: s => goalCopilotUi?.getSessionToolboxItems?.(s) || [],
             openPluginManagement: () => {
-              closeSheet('pluginToolboxSheet');
-              switchTab('settings');
-              openSettingsSubpage('copilot');
+              clearOverlaysForNavigation(() => {
+                rawCloseSheet('pluginToolboxSheet');
+                if (document.body.classList.contains('mobile-chat-open')) {
+                  rawCloseChat();
+                }
+                switchTab('settings');
+                settingsPanel.openSubpage('copilot');
+              }, 'settings-subpage', rawCloseSettingsSubpage);
             },
             openTriggerPlugin: id => window.copilotOpenOrReview?.(id),
           });
@@ -1001,6 +1006,7 @@ export function initHubController() {
     trackOverlay,
     openSheet,
     dismissOverlay,
+    clearOverlaysForNavigation,
     closeSheet,
     setupChatSwipeBack,
     setupSettingsSubpageSwipeBack,

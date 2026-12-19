@@ -34,6 +34,7 @@ import { compactOutboundBridgeStateForHeartbeat, redactOutboundBridgeState } fro
 import { registerExactZhToEn, translateZhStringToEn } from '../../hub/web/src/utils/i18n.js'
 import { createAntigravityToolsController } from '../../hub/web/src/chat/antigravity-tools-ui.js'
 import { createSettingsPanel } from '../../hub/web/src/settings/settings-panel.js'
+import { createOverlayRouter } from '../../hub/web/src/ui/overlay-router.js'
 import {
   buildToolboxItemBadge,
   createPocketAgentsPluginStudio,
@@ -1975,4 +1976,64 @@ test('PR #8 security hardening: elevates externalPluginId/actionId to L2, blocks
   assert.equal(coldEv.result.video, undefined)
   assert.equal(coldEv.result.topic.id, 't1')
   assert.equal(coldEv.result.topic.title, undefined)
+})
+
+test('Toolbox 管理插件 navigation exits mobile fullscreen chat cleanly without popstate race or 300ms list overwrite', () => {
+  const listeners = new Map()
+  const historyStack = [{ __base: true }]
+  let histIdx = 0
+  const mockWin = {
+    addEventListener: (evt, fn) => {
+      if (!listeners.has(evt)) listeners.set(evt, [])
+      listeners.get(evt).push(fn)
+    },
+  }
+  const mockHistory = {
+    get state() {
+      return historyStack[histIdx]
+    },
+    pushState: state => {
+      historyStack.splice(histIdx + 1)
+      historyStack.push(state)
+      histIdx = historyStack.length - 1
+    },
+    go: delta => {
+      histIdx = Math.max(0, Math.min(historyStack.length - 1, histIdx + delta))
+      // Simulate async popstate arrival after synchronous call completes
+      for (const fn of listeners.get('popstate') || []) fn()
+    },
+    back() {
+      this.go(-1)
+    },
+  }
+  const router = createOverlayRouter({ windowRef: mockWin, historyRef: mockHistory, documentRef: null })
+  router.attachHistoryListeners()
+
+  const events = []
+  router.trackOverlay('chat', () => events.push('close:chat'))
+  router.trackOverlay('sheet:pluginToolboxSheet', () => events.push('close:toolbox'))
+  assert.equal(router.overlayStack.length, 2)
+  assert.equal(histIdx, 2)
+
+  router.clearOverlaysForNavigation(
+    () => events.push('nav:settings-copilot'),
+    'settings-subpage',
+    () => events.push('close:settings-subpage'),
+  )
+  assert.deepEqual(events, ['close:toolbox', 'close:chat', 'nav:settings-copilot'])
+  assert.equal(router.overlayStack.length, 1)
+  assert.equal(router.overlayStack[0].kind, 'settings-subpage')
+  assert.equal(histIdx, 1)
+  assert.equal(mockHistory.state.__dshOverlay, 'settings-subpage')
+
+  // Tapping `< 设置` cleanly dismisses settings-subpage and unwinds history back to base!
+  router.dismissOverlay('settings-subpage')
+  assert.deepEqual(events, ['close:toolbox', 'close:chat', 'nav:settings-copilot', 'close:settings-subpage'])
+  assert.equal(router.overlayStack.length, 0)
+  assert.equal(histIdx, 0)
+
+  // Controller wiring guards mobile chat exit + post-exit list sync
+  const ctrlSrc = readFileSync(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  assert.match(ctrlSrc, /openPluginManagement:[\s\S]*clearOverlaysForNavigation[\s\S]*rawCloseChat\(\)[\s\S]*switchTab\('settings'\)[\s\S]*settingsPanel\.openSubpage\('copilot'\)/)
+  assert.match(ctrlSrc, /renderSessionList: sessions => \{ if \(currentTab === 'chats'\) renderSessionList\(sessions\); \}/)
 })
