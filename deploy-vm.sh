@@ -55,7 +55,7 @@ REMOTE_TAR="/tmp/dsh-hub-deploy-$(openssl rand -hex 8 2>/dev/null || date +%s)-$
 trap 'rm -f "${TMP_TAR}"' EXIT
 
 TAR_HUB_DIRS=()
-for sub in hub/shared hub/core hub/voice; do
+for sub in hub/shared hub/core hub/voice hub/relay; do
   if [[ -d "${sub}" ]]; then
     TAR_HUB_DIRS+=("${sub}")
   fi

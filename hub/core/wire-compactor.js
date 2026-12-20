@@ -1007,6 +1007,7 @@ export const wireCompactorMethods = {
       sessionPinState: wireSessionPinState,
       sessionSyncPolicy: this.getSessionSyncPolicy(),
       hosts,
+      relays: this.nativeRelay?.listRelaysForState?.() || [],
       snapshots,
       migrations,
       shares,

@@ -912,6 +912,12 @@ export const sessionSyncMethods = {
       this.emitStateChange(sseEventType)
     }
 
+    try {
+      this.nativeRelay?.handleHostHeartbeat?.(hostId, record)
+    } catch {
+      // ignore relay heartbeat hook error
+    }
+
     return {
       ok: true,
       supportsDeltaHeartbeat: true,

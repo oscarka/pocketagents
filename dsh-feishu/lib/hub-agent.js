@@ -11,6 +11,12 @@ import { gzip } from 'node:zlib'
 const gzipAsync = promisify(gzip)
 import { checkAccessibilityPermission, getTurboNativeBinaryPath, TurboController } from '../../dsh-turbo/index.js'
 import {
+  relayCleanupWorkspace,
+  relayPrepareVerifierWorkspace,
+  relayPrepareWorktree,
+  relayRecordUi,
+} from './relay-host-ops.js'
+import {
   DEFAULT_SESSION_SYNC_POLICY,
   getSessionSyncHarnessLimit,
   getTaskRecentTimestamp,
@@ -4366,6 +4372,33 @@ export class HubAgent {
               ? `⚡ 已同步最新代码 (v${updatedVer}) 并在后台热重启电脑端服务`
               : '⚡ 已同步最新代码并在后台热重启电脑端服务',
           }
+        }
+        case 'relay_prepare_worktree': {
+          return await relayPrepareWorktree({
+            cwd: cmd.cwd,
+            branch: cmd.branch,
+            project: cmd.project,
+            relayId: cmd.relayId,
+          })
+        }
+        case 'relay_prepare_verifier_workspace': {
+          return await relayPrepareVerifierWorkspace({
+            gitRepoUrl: cmd.gitRepoUrl,
+            branch: cmd.branch,
+            targetDir: cmd.targetDir,
+            project: cmd.project,
+            relayId: cmd.relayId,
+          })
+        }
+        case 'relay_cleanup_workspace': {
+          return await relayCleanupWorkspace({
+            targetPath: cmd.targetPath,
+            repoCwd: cmd.repoCwd,
+            kind: cmd.kind,
+          })
+        }
+        case 'relay_record_ui': {
+          return await relayRecordUi(cmd.options || cmd)
         }
         // 兼容两种叫法：Web UI 早期发 remote_toggle/enable，插件内部统一用 remote_mode/active
         case 'remote_mode':

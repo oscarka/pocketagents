@@ -25,6 +25,8 @@ import { VoiceCopilotEngine } from './voice-copilot.js'
 import { VoiceStreamGateway, resolveVoiceStreamPlan } from './voice-stream-gateway.js'
 import { rejectUpgradeSocket } from './ws-lite.js'
 import { GoalCopilotBridge } from './goal-copilot-bridge.js'
+import { NativeRelayEngine } from './relay/relay-engine.js'
+import { handleRelayApiRequest } from './relay/relay-routes.js'
 import {
   buildDeviceDigest,
   buildDeviceSetupInfo,
@@ -492,6 +494,12 @@ export function createHubServer({
     logger,
     now: hub.now,
   })
+  const nativeRelay = new NativeRelayEngine({
+    hub,
+    stateFile: hub.stateFile,
+    now: hub.now,
+  })
+  hub.nativeRelay = nativeRelay
 
   const sandboxVendorMemCache = new Map()
   const sandboxVendorInflight = new Map()
@@ -572,6 +580,7 @@ export function createHubServer({
   hub.onTaskCompleted = payload => {
     try { prevOnTaskCompleted?.(payload) } catch { }
     void goalCopilot.handleTaskCompleted(payload)
+    void nativeRelay.handleTaskCompleted(payload)
   }
 
   const authVerifyFailBuckets = new Map()
@@ -1767,8 +1776,9 @@ export function createHubServer({
             detail: `管理员向主机 ${hostId} 下发：${actionLabel}`,
           })
         }
-        if (outcome.ok && (body?.type === 'prompt' || body?.type === 'steer') && !body?.fromCopilot && body?.agentId) {
+        if (outcome.ok && (body?.type === 'prompt' || body?.type === 'steer') && !body?.fromCopilot && !body?.fromRelay && body?.agentId) {
           void goalCopilot.notifyUserSpoke({ hostId, agentId: body.agentId })
+          nativeRelay.handleUserSpoke({ hostId, agentId: body.agentId })
         }
         const status = outcome.ok ? 200 : outcome.statusCode || 404
         return { status, json: outcome }
@@ -2904,6 +2914,17 @@ export function createHubServer({
           const outcome = voiceCopilot.resolveDraftAction(body || {})
           return { status: outcome.ok ? 200 : 400, json: outcome }
         }
+      }
+
+      // Built-in Native Multi-Host Relay APIs (strictly behind Owner/Admin HUB_TOKEN; zero impact when idle)
+      if (pathname.startsWith('/api/relay/')) {
+        return await handleRelayApiRequest({
+          method,
+          pathname,
+          urlObj,
+          body,
+          relayEngine: nativeRelay,
+        })
       }
 
       // Optional plug-and-play External Reply-Slot Plugin APIs (strictly behind admin HUB_TOKEN; zero impact when off)

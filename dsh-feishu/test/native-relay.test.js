@@ -1,0 +1,398 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { HubCore } from '../../hub/hub-core.js'
+import { createHubServer } from '../../hub/server.js'
+import { extractRelayBlock, detectQuotaOrAuthFailureText } from '../../hub/relay/protocol-parser.js'
+import { RELAY_STATUS } from '../../hub/relay/relay-store.js'
+import {
+  isPathStrictlyInside,
+  relayCleanupWorkspace,
+  relayPrepareVerifierWorkspace,
+  relayPrepareWorktree,
+} from '../lib/relay-host-ops.js'
+
+function mkTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+async function apiJson(baseUrl, token, method, route, body = null) {
+  const res = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body !== null ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== null ? { body: JSON.stringify(body) } : {}),
+  })
+  const data = await res.json().catch(() => ({}))
+  return { status: res.status, data }
+}
+
+test('protocol-parser parses RELAY and legacy AGENT_BOARD blocks safely in O(n)', () => {
+  const r1 = extractRelayBlock('<<<RELAY_HANDOFF {"summary":"ok","commit_sha":"abc123"} >>>', 'handoff')
+  assert.equal(r1.ok, true)
+  assert.equal(r1.kind, 'handoff')
+  assert.equal(r1.data.commit_sha, 'abc123')
+
+  const r2 = extractRelayBlock('<<<RELAY_DISPUTE {"builder_claim":"out of scope","verifier_claim":"need login"} >>>', ['handoff', 'dispute'])
+  assert.equal(r2.ok, true)
+  assert.equal(r2.kind, 'dispute')
+
+  const q = detectQuotaOrAuthFailureText('Error: 429 rate limit exceeded')
+  assert.equal(q?.code, 'QUOTA_EXCEEDED')
+  const auth = detectQuotaOrAuthFailureText('fatal: could not read Username for https://github.com')
+  assert.equal(auth?.code, 'GIT_AUTH_REQUIRED')
+})
+
+test('host relay-host-ops isolates dirty working tree via git worktree, clones verifier safely, and blocks unsafe cleanup', async () => {
+  const root = mkTmpDir('pa-relay-ops-')
+  const fakeHome = path.join(root, 'home')
+  const bareRemote = path.join(root, 'remote.git')
+  const userRepo = path.join(root, 'my-app')
+  fs.mkdirSync(fakeHome, { recursive: true })
+  fs.mkdirSync(userRepo, { recursive: true })
+
+  try {
+    execFileSync('git', ['init', '--bare', bareRemote], { stdio: 'ignore' })
+    execFileSync('git', ['init', '-b', 'main'], { cwd: userRepo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: userRepo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: userRepo, stdio: 'ignore' })
+    fs.writeFileSync(path.join(userRepo, 'index.html'), '<h1>v1</h1>\n')
+    execFileSync('git', ['add', '-A'], { cwd: userRepo, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: userRepo, stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: userRepo, stdio: 'ignore' })
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: userRepo, stdio: 'ignore' })
+
+    // Dirty uncommitted user draft in primary directory
+    fs.writeFileSync(path.join(userRepo, 'draft.txt'), 'user half-finished work\n')
+
+    const prep = await relayPrepareWorktree({
+      cwd: userRepo,
+      branch: 'agent/relay-test-01',
+      project: 'my-app',
+      relayId: 'rly-abc123',
+      homeDir: fakeHome,
+    })
+    assert.equal(prep.ok, true)
+    assert.equal(prep.usedWorktree, true)
+    assert.equal(prep.wasDirty, true)
+    assert.equal(prep.hasGitRemote, true)
+    assert.equal(isPathStrictlyInside(prep.worktreePath, path.join(fakeHome, 'relay-worktrees')), true)
+
+    // Primary user repo must STILL be on main with draft.txt untouched!
+    const mainHeadBranch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: userRepo, encoding: 'utf8' }).trim()
+    assert.equal(mainHeadBranch, 'main')
+    assert.equal(fs.readFileSync(path.join(userRepo, 'draft.txt'), 'utf8'), 'user half-finished work\n')
+
+    // Commit on isolated worktree & push to remote
+    fs.writeFileSync(path.join(prep.worktreePath, 'index.html'), '<h1>v2 fixed</h1>\n')
+    execFileSync('git', ['add', '-A'], { cwd: prep.worktreePath, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'fix in worktree'], { cwd: prep.worktreePath, stdio: 'ignore' })
+    execFileSync('git', ['push', '-u', 'origin', 'agent/relay-test-01'], { cwd: prep.worktreePath, stdio: 'ignore' })
+
+    // Verifier auto-clone into ~/relay-workspaces/
+    const vPrep = await relayPrepareVerifierWorkspace({
+      gitRepoUrl: bareRemote,
+      branch: 'agent/relay-test-01',
+      project: 'my-app',
+      relayId: 'rly-abc123',
+      homeDir: fakeHome,
+    })
+    assert.equal(vPrep.ok, true)
+    assert.equal(isPathStrictlyInside(vPrep.cwd, path.join(fakeHome, 'relay-workspaces')), true)
+    assert.equal(fs.readFileSync(path.join(vPrep.cwd, 'index.html'), 'utf8'), '<h1>v2 fixed</h1>\n')
+
+    // Security containment: refuse to delete user's real repo!
+    const badCleanup = await relayCleanupWorkspace({
+      targetPath: userRepo,
+      homeDir: fakeHome,
+    })
+    assert.equal(badCleanup.ok, false)
+    assert.equal(badCleanup.code, 'CLEANUP_PATH_FORBIDDEN')
+    assert.equal(fs.existsSync(userRepo), true)
+
+    // Safe cleanup of isolated worktree and clone works
+    const c1 = await relayCleanupWorkspace({ targetPath: prep.worktreePath, repoCwd: userRepo, kind: 'worktree', homeDir: fakeHome })
+    const c2 = await relayCleanupWorkspace({ targetPath: vPrep.cwd, kind: 'clone', homeDir: fakeHome })
+    assert.equal(c1.ok, true)
+    assert.equal(c2.ok, true)
+    assert.equal(fs.existsSync(prep.worktreePath), false)
+    assert.equal(fs.existsSync(vPrep.cwd), false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guards + offline resume + user takeover + dispute + +10 extend + P2 auto-approve + settle & 24h auto-sink', async () => {
+  const tmpDir = mkTmpDir('pa-native-relay-e2e-')
+  let fakeNow = Date.now()
+  const token = 'test_native_relay_secret_123456'
+  const hub = new HubCore({
+    stateFile: path.join(tmpDir, 'hub-state.json'),
+    now: () => fakeNow,
+    persistDebounceMs: 0,
+  })
+  const srv = createHubServer({
+    hub,
+    token,
+    requireToken: true,
+  })
+  await new Promise(resolve => srv.server.listen(0, '127.0.0.1', resolve))
+  const { port } = srv.server.address()
+  const baseUrl = `http://127.0.0.1:${port}`
+
+  try {
+    // Register 3 hosts: Air (online, IDE, has demo-app), Mac mini (online, IDE, no demo-app -> autoClone!), no2mini (online, dsh only -> disabled for IDE!)
+    const hb = async (hostId, hostName, tasks = [], workspaces = []) => {
+      return await fetch(`${baseUrl}/api/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          hostId,
+          hostName,
+          platform: 'darwin',
+          arch: 'arm64',
+          bridgeState: { tasks, approvals: [], workspaces },
+        }),
+      }).then(r => r.json())
+    }
+
+    await hb('mac-air', 'Air', [
+      { id: 'agy-existing-1', title: '老对话', harness: 'antigravity-ide', project: 'demo-app', cwd: '/Users/cc/demo-app', status: 'idle' },
+    ], [{ cwd: '/Users/cc/demo-app', project: 'demo-app' }])
+    await hb('mac-mini', 'Mac mini', [
+      { id: 'agy-mini-other', title: '别的项目', harness: 'antigravity-ide', project: 'pet-med', cwd: '/Users/cc/pet-med', status: 'idle' },
+    ], [{ cwd: '/Users/cc/pet-med', project: 'pet-med' }])
+    await hb('no2-mini', 'no2mini', [
+      { id: 'dsh-only-1', title: 'DSH会话', harness: 'dsh', project: 'other', cwd: '/Users/cc/other', status: 'idle' },
+    ], [])
+
+    // 1. Smart pairing plan MUST pick Mac mini with autoClonePlanned=true and mark no2mini disabled for antigravity-ide!
+    const planRes = await apiJson(baseUrl, token, 'GET', '/api/relay/pair-plan?builderHostId=mac-air&project=demo-app&cwd=/Users/cc/demo-app&harness=antigravity-ide')
+    assert.equal(planRes.status, 200)
+    assert.equal(planRes.data.recommendedVerifier.hostId, 'mac-mini')
+    assert.equal(planRes.data.recommendedVerifier.autoClonePlanned, true)
+    const no2 = planRes.data.hosts.find(h => h.hostId === 'no2-mini')
+    assert.equal(no2.hasHarness, false)
+    assert.ok(no2.disabledReason.includes('Antigravity'))
+
+    // 2. Start relay via POST /api/relay/tasks (with startMode: 'scoping', maxRounds: 4 to exercise full cap + extend cleanly)
+    // Intercept queued host commands by answering them via heartbeat in background
+    const startPromise = apiJson(baseUrl, token, 'POST', '/api/relay/tasks', {
+      goal: '修复移动端 390px 排版溢出与负数校验，不引入框架',
+      project: 'demo-app',
+      cwd: '/Users/cc/demo-app',
+      builderHostId: 'mac-air',
+      harness: 'antigravity-ide',
+      maxRounds: 4,
+      startMode: 'scoping',
+    })
+
+    // Poll Air host for relay_prepare_worktree & new_session and answer with realistic results
+    let builderSessionId = ''
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise(r => setTimeout(r, 35))
+      const airHost = srv.hub.hosts.get('mac-air')
+      const cmds = [...(airHost?.commands || [])]
+      if (cmds.length > 0) {
+        airHost.commands = []
+        for (const c of cmds) {
+          if (c.type === 'relay_prepare_worktree') {
+            srv.hub.notifyCommandResultWaiters(c.id, {
+              ok: true,
+              isGitRepo: true,
+              hasGitRemote: true,
+              gitRepoUrl: 'https://github.com/oscarka/demo-app.git',
+              baseBranch: 'main',
+              wasDirty: true,
+              usedWorktree: true,
+              worktreePath: '/Users/cc/relay-worktrees/demo-app-test',
+            })
+          } else if (c.type === 'new_session') {
+            builderSessionId = 'agy-relay-builder-new'
+            srv.hub.notifyCommandResultWaiters(c.id, { ok: true, agentId: builderSessionId, title: c.title })
+          }
+        }
+      }
+      if (builderSessionId) break
+    }
+
+    const startRes = await startPromise
+    assert.equal(startRes.status, 200)
+    assert.equal(startRes.data.ok, true)
+    const relayId = startRes.data.relay.id
+    assert.equal(startRes.data.relay.status, RELAY_STATUS.SCOPING)
+    assert.equal(startRes.data.relay.builder.sessionId, 'agy-relay-builder-new')
+    assert.equal(startRes.data.relay.builder.usedWorktree, true)
+    // Old session untouched!
+    assert.notEqual(startRes.data.relay.builder.sessionId, 'agy-existing-1')
+
+    // 3. Builder submits contract -> WAITING_SCOPE_CONFIRM -> Boss confirms -> ACTIVE
+    await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-air',
+      agentId: builderSessionId,
+      lastOutput: '<<<RELAY_CONTRACT {"summary":"修复 390px 溢出和负数校验","acceptance_criteria":["390px 零溢出","负数输入拦截"],"non_goals":["不引入框架"]} >>>',
+    })
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.WAITING_SCOPE_CONFIRM)
+
+    const confirmRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/confirm-scope`, {})
+    assert.equal(confirmRes.status, 200)
+    assert.equal(confirmRes.data.relay.status, RELAY_STATUS.ACTIVE)
+
+    // 4. Round 1 Builder handoff -> auto-prepares & auto-spawns Verifier on Mac mini!
+    const r1Promise = srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-air',
+      agentId: builderSessionId,
+      lastOutput: '<<<RELAY_HANDOFF {"summary":"修复 390px 溢出","changed_files":["index.html"],"commit_sha":"sha001","build_status":"passed"} >>>',
+    })
+    let verifierSessionId = ''
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise(r => setTimeout(r, 35))
+      const miniHost = srv.hub.hosts.get('mac-mini')
+      const cmds = [...(miniHost?.commands || [])]
+      if (cmds.length > 0) {
+        miniHost.commands = []
+        for (const c of cmds) {
+          if (c.type === 'relay_prepare_verifier_workspace') {
+            srv.hub.notifyCommandResultWaiters(c.id, { ok: true, cwd: '/Users/cc/relay-workspaces/demo-app-test', cloned: true })
+          } else if (c.type === 'new_session') {
+            verifierSessionId = 'agy-relay-verifier-new'
+            srv.hub.notifyCommandResultWaiters(c.id, { ok: true, agentId: verifierSessionId, title: c.title })
+          }
+        }
+      }
+      if (verifierSessionId) break
+    }
+    await r1Promise
+    const afterR1 = srv.hub.nativeRelay.store.get(relayId)
+    assert.equal(afterR1.currentRound, 1)
+    assert.equal(afterR1.verifier.sessionId, 'agy-relay-verifier-new')
+
+    // 5. Round 2a: Verifier sends evidence-free P1 ("丑") -> silently rejected with 0 rounds burned!
+    const badRev = await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-mini',
+      agentId: verifierSessionId,
+      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"不好看","issues":[{"severity":"P1","title":"排版怪","evidence":"丑"}]} >>>',
+    })
+    assert.equal(badRev.action, 'retry_evidence')
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).currentRound, 1)
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).silentGuards.length, 1)
+
+    // 6. Round 2b: Verifier sends concrete evidence -> locks pass #1 -> dispatches Builder (Round 2/4)
+    await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-mini',
+      agentId: verifierSessionId,
+      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"溢出已过，还差负数校验","issues":[{"severity":"P1","title":"负数未拦截","evidence":"输入 -100 后显示 ¥-50，见 recording.mp4 00:08"}],"passed_items":["390px 零溢出"],"video_path":"/Users/cc/.dsh/relay-media/r2/recording.mp4","telemetry":{"overflowX":0,"consoleErrors":0}} >>>',
+    })
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).currentRound, 2)
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).lockedPasses.length, 1)
+
+    // 7. User manually speaks in Builder sub-chat -> PAUSED_USER_TAKEOVER -> Boss resumes!
+    const speakRes = await apiJson(baseUrl, token, 'POST', '/api/hosts/mac-air/command', {
+      type: 'prompt',
+      agentId: builderSessionId,
+      text: '我亲自改一下提示词文案',
+    })
+    assert.equal(speakRes.status, 200)
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.PAUSED_USER_TAKEOVER)
+    await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/resume`, {})
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.ACTIVE)
+
+    // 8. Builder raises DISPUTE -> PAUSED_DISPUTE -> Boss rules for Builder -> ACTIVE
+    await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-air',
+      agentId: builderSessionId,
+      lastOutput: '<<<RELAY_DISPUTE {"builder_claim":"不需要改配色","verifier_claim":"建议换成暗黑主题"} >>>',
+    })
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.PAUSED_DISPUTE)
+    await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/resolve-dispute`, { side: 'builder' })
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.ACTIVE)
+    // Resolve back to builder turn cleanly for R3
+    srv.hub.nativeRelay.store.update(relayId, r => { r.nextTurnRole = 'builder' })
+
+    // 9. Edge case: Mac mini goes offline before Builder submits Round 3 -> WAITING_HOST_ONLINE -> comes back online -> auto-resumes!
+    srv.hub.hosts.get('mac-mini').lastSeen = fakeNow - 120_000
+    await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-air',
+      agentId: builderSessionId,
+      lastOutput: '<<<RELAY_HANDOFF {"summary":"尝试修复负数","changed_files":["index.html"],"commit_sha":"sha003","build_status":"passed"} >>>',
+    })
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).currentRound, 3)
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.WAITING_HOST_ONLINE)
+    // Mac mini comes back online via heartbeat -> auto-resumes!
+    await hb('mac-mini', 'Mac mini', [
+      { id: verifierSessionId, title: '[接力·验收]', harness: 'antigravity-ide', project: 'demo-app', status: 'idle' },
+    ])
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.ACTIVE)
+
+    // 10. Round 4 hits hard maxRounds cap (4/4) -> PAUSED_MAX_ROUNDS!
+    await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-mini',
+      agentId: verifierSessionId,
+      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"小数点边界仍有问题","issues":[{"severity":"P1","title":"小数精度异常","evidence":"输入 0.1+0.2 显示 0.30000000004"}]} >>>',
+    })
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).status, RELAY_STATUS.PAUSED_MAX_ROUNDS)
+    assert.equal(srv.hub.nativeRelay.store.get(relayId).currentRound, 4)
+
+    // 11. Boss extends +10 rounds (4 -> 14) with guidance note -> preserves locked passes and resumes!
+    const extRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/extend`, {
+      extraRounds: 10,
+      note: '修好精度即可，其他不动',
+    })
+    assert.equal(extRes.status, 200)
+    assert.equal(extRes.data.relay.maxRounds, 14)
+    assert.equal(extRes.data.relay.status, RELAY_STATUS.ACTIVE)
+    assert.equal(extRes.data.relay.lockedPasses.length, 1)
+
+    // 12. Round 5 Builder handoff + Round 6 Verifier submits ONLY P2 nit -> auto-APPROVED + signed videoStreamUrl!
+    await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-air',
+      agentId: builderSessionId,
+      lastOutput: '<<<RELAY_HANDOFF {"summary":"修复小数精度","changed_files":["index.html"],"commit_sha":"sha005","build_status":"passed"} >>>',
+    })
+    const finalRev = await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-mini',
+      agentId: verifierSessionId,
+      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"核心功能已全部通过","issues":[{"severity":"P2","title":"阴影略深","evidence":"04.png 卡片阴影可调淡"}],"passed_items":["负数输入拦截"],"video_path":"/Users/cc/.dsh/relay-media/r6/recording.mp4"} >>>',
+    })
+    assert.equal(finalRev.action, 'approved')
+    const detailRes = await apiJson(baseUrl, token, 'GET', `/api/relay/tasks/${relayId}`)
+    assert.equal(detailRes.data.relay.status, RELAY_STATUS.APPROVED)
+    assert.equal(detailRes.data.relay.isTopPinned, true)
+    assert.ok(detailRes.data.relay.turns.some(t => t.videoStreamUrl && t.videoStreamUrl.includes('mediaTicket=')))
+
+    // 13. Boss settles (merge) -> leaves top section immediately (isTopPinned: false, status: SETTLED)!
+    const settleRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/settle`, { action: 'merge' })
+    assert.equal(settleRes.status, 200)
+    assert.equal(settleRes.data.relay.status, RELAY_STATUS.SETTLED)
+    assert.equal(settleRes.data.relay.isTopPinned, false)
+    assert.equal(settleRes.data.relay.cleanupStatus.mergedToMain, true)
+
+    // 14. Verify 24h auto-settle & 8-min timeout watchdog on another task
+    const r2 = srv.hub.nativeRelay.store.createRelay({
+      goal: '超时与24h沉底验证',
+      project: 'demo-app',
+      builder: { hostId: 'mac-air', hostName: 'Air' },
+      verifier: { hostId: 'mac-mini', hostName: 'Mac mini' },
+    })
+    srv.hub.nativeRelay.runWatchdog(fakeNow + 9 * 60_000)
+    assert.equal(srv.hub.nativeRelay.store.get(r2.id).status, RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA)
+
+    srv.hub.nativeRelay.store.update(r2.id, x => {
+      x.status = RELAY_STATUS.APPROVED
+      x.completedAt = fakeNow
+    })
+    srv.hub.nativeRelay.runWatchdog(fakeNow + 25 * 60 * 60 * 1000)
+    assert.equal(srv.hub.nativeRelay.store.get(r2.id).status, RELAY_STATUS.SETTLED)
+  } finally {
+    await new Promise(resolve => srv.server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

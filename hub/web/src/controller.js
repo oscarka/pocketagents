@@ -62,7 +62,6 @@ import {
   consumeReturnToVoiceAfterSend,
   punctuateSpeechText,
 } from './hooks/useVoiceInput';
-import { renderQrCodeSvg } from './utils/qrcode';
 import {
   getLangPref,
   setLangPreference as persistLangPref,
@@ -117,7 +116,10 @@ import {
   getLastAssistantTextLen,
   isLikelyTruncatedReplyText,
 } from './state/transcript-merge';
-import { compressImageFile } from './utils/image-compress';
+async function compressImageFile(file) {
+  const mod = await import('./utils/image-compress');
+  return mod.compressImageFile(file);
+}
 import { compareSemver } from './utils/semver';
 import {
   prepareSpeechScript,
@@ -533,6 +535,7 @@ export function initHubController() {
     isVoiceRecording,
     stopVoiceInput,
     showToast: msg => showToast(msg),
+    getRelayCtrl: () => nativeRelayCtrl,
   });
   const {
     activeSpeechState,
@@ -1119,6 +1122,29 @@ export function initHubController() {
     clearSecurityAlerts,
   } = pushSecCtrl;
 
+  let nativeRelayCtrl = null;
+  let nativeRelayCtrlPromise = null;
+  function ensureNativeRelayCtrl() {
+    if (nativeRelayCtrl) return Promise.resolve(nativeRelayCtrl);
+    if (!nativeRelayCtrlPromise) {
+      nativeRelayCtrlPromise = import('./features/relay-controller').then(({ createNativeRelayController }) => {
+        nativeRelayCtrl = createNativeRelayController({
+          getHubState: () => sessionStore.getHubState(),
+          apiFetch,
+          fetchState,
+          openSheet,
+          closeSheet,
+          openChat,
+          closeMobileChat,
+          showToast: msg => showToast(msg),
+          dispatchHostCommand,
+          renderAll: () => renderAll(),
+        });
+        return nativeRelayCtrl;
+      });
+    }
+    return nativeRelayCtrlPromise;
+  }
   sessionListRenderer = createSessionListRenderer({
     isDemoMode,
     getHubState: () => sessionStore.getHubState(),
@@ -1137,6 +1163,18 @@ export function initHubController() {
     reconcileReadingBookmarks,
     getNormalizedSessions,
     renderAddHostPanelHtml,
+    renderHomeTopRelaysHtml: () => {
+      const st = sessionStore.getHubState();
+      if (nativeRelayCtrl) return nativeRelayCtrl.renderHomeTopRelaysHtml();
+      if (Array.isArray(st?.relays) && st.relays.length > 0) {
+        void ensureNativeRelayCtrl().then(() => renderAll());
+      }
+      return '';
+    },
+    renderHomeSettledRelaysHtml: () => {
+      if (nativeRelayCtrl) return nativeRelayCtrl.renderHomeSettledRelaysHtml();
+      return '';
+    },
     clearSearch: () => clearSearch(),
   });
   const {
@@ -1164,6 +1202,7 @@ export function initHubController() {
     flushVoiceInputBeforeSend,
     stopVoiceInput,
     showToast: msg => showToast(msg),
+    getRelayCtrl: () => nativeRelayCtrl,
   });
   const {
     openNewTaskSheet,
@@ -1232,6 +1271,28 @@ export function initHubController() {
     jumpToSessionFiles,
     deleteTargetSession,
   } = sessionActionsCtrl;
+
+  function setNewTaskRelayMode(enabled) {
+    const cwd = newTaskCtrl?.getNewTaskCwd?.() || '';
+    const ctx = {
+      builderHostId: newTaskCtrl?.getNewTaskHostId?.() || '',
+      cwd,
+      project: cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() || '' : '',
+      harness: newTaskCtrl?.getNewTaskHarness?.() || 'antigravity-ide',
+    };
+    if (!enabled && !nativeRelayCtrl) return;
+    void ensureNativeRelayCtrl().then(ctrl => ctrl.setNewTaskRelayMode(enabled, ctx));
+  }
+
+  function startRelayFromTargetSession() {
+    const sess = sessionActionsCtrl.getActionTargetSession?.();
+    closeSheet('taskActionSheet');
+    if (!sess) return;
+    void ensureNativeRelayCtrl().then(ctrl => ctrl.startRelayFromSession(sess, {
+      setNewTaskDraftTarget: newTaskCtrl.setNewTaskDraftTarget,
+      openNewTaskSheet: newTaskCtrl.openNewTaskSheet,
+    }));
+  }
 
   // ==================== 2. 全局 UI 状态与持久化偏好 ====================
   // (浮层栈、模型选择与各业务模块状态已抽离至 ui/* 与 features/*)
@@ -1488,6 +1549,8 @@ export function initHubController() {
       document.getElementById('githubPluginInstallSheet')?.classList?.contains('open') ||
       document.getElementById('pluginStudioSheet')?.classList?.contains('open') ||
       document.getElementById('pluginToolboxSheet')?.classList?.contains('open') ||
+      document.getElementById('relayFullscreen')?.classList?.contains('open') ||
+      document.getElementById('relayExtendSheet')?.classList?.contains('open') ||
       triageCtrl?.isOpen?.()
     );
     // While user's finger or iOS momentum scroll is actively gliding on the mobile session list,
@@ -1616,6 +1679,7 @@ export function initHubController() {
         renderProjectStrip(normalizedSessions);
         renderSessionList(normalizedSessions);
       }
+      nativeRelayCtrl?.onHubStateUpdated?.();
     } else if (currentTab === 'ai') {
       setSearchDisplay('none');
     } else if (currentTab === 'files') {
@@ -2398,6 +2462,28 @@ export function initHubController() {
     askAiAboutFile,
     switchDesktopStage,
     openNewTaskSheet,
+    setNewTaskRelayMode,
+    toggleNewTaskRelayAdjust: () => nativeRelayCtrl?.toggleNewTaskRelayAdjust?.(),
+    selectRelayVerifierHost: id => nativeRelayCtrl?.selectRelayVerifierHost?.(id),
+    selectRelayMaxRounds: n => nativeRelayCtrl?.selectRelayMaxRounds?.(n),
+    selectRelayStartMode: m => nativeRelayCtrl?.selectRelayStartMode?.(m),
+    startRelayFromTargetSession,
+    openRelayStage: id => void ensureNativeRelayCtrl().then(c => c.openRelayStage(id)),
+    closeRelayStage: () => nativeRelayCtrl?.closeRelayStage?.(),
+    openRelaySubChat: role => void ensureNativeRelayCtrl().then(c => c.openRelaySubChat(role)),
+    openRelaySubChatById: (id, role) => void ensureNativeRelayCtrl().then(c => c.openRelaySubChatById(id, role)),
+    returnToRelayOverview: () => nativeRelayCtrl?.returnToRelayOverview?.(),
+    toggleRelayGuardDetails: () => nativeRelayCtrl?.toggleGuardDetails?.(),
+    openRelayExtendSheet: id => void ensureNativeRelayCtrl().then(c => c.openRelayExtendSheet(id)),
+    selectRelayExtendPreset: v => nativeRelayCtrl?.selectRelayExtendPreset?.(v),
+    submitRelayExtend: () => nativeRelayCtrl?.submitRelayExtend?.(),
+    confirmActiveRelayScope: () => nativeRelayCtrl?.confirmActiveRelayScope?.(),
+    sendRelayIntervene: () => nativeRelayCtrl?.sendRelayIntervene?.(),
+    pauseActiveRelay: () => nativeRelayCtrl?.pauseActiveRelay?.(),
+    resumeActiveRelay: opts => nativeRelayCtrl?.resumeActiveRelay?.(opts),
+    resolveActiveRelayDispute: side => nativeRelayCtrl?.resolveActiveRelayDispute?.(side),
+    settleActiveRelay: action => nativeRelayCtrl?.settleActiveRelay?.(action),
+    approveRelayInlineCommand: (h, c, a, ok) => nativeRelayCtrl?.approveRelayInlineCommand?.(h, c, a, ok),
     renderNewTaskForm,
     selectNewTaskHost,
     selectNewTaskHarness,

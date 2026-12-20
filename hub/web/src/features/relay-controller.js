@@ -1,0 +1,1078 @@
+/**
+ * PocketAgents Native Multi-Host Relay Frontend Controller.
+ * Powers:
+ *  - Mode switcher & 1-line smart auto-pairing inside existing newTaskSheet
+ *  - Home list active grouped section + folded 1-line settled rows
+ *  - Fullscreen Relay Overview Stage (3-tab switch to Builder/Verifier sub-chats, live video, inline approvals, dispute ruling, extend +2/+5/+10/custom, settle/cleanup)
+ *  - 1-tap "转双机闭环" from any existing session without mutating the old chat
+ */
+import { esc, escJsStr, formatTime } from '../utils/format.ts';
+
+function getRelayStatusLabel(status = '') {
+  switch (status) {
+    case 'SCOPING': return { text: '起草范围中', tone: 'teal' };
+    case 'WAITING_SCOPE_CONFIRM': return { text: '待确认范围', tone: 'amber' };
+    case 'ACTIVE': return { text: '自动接力中', tone: 'teal' };
+    case 'WAITING_HOST_ONLINE': return { text: '等待电脑上线', tone: 'amber' };
+    case 'PAUSED_USER_TAKEOVER': return { text: '你正在手动接管', tone: 'amber' };
+    case 'PAUSED_DISPUTE': return { text: '双机分歧待裁决', tone: 'amber' };
+    case 'PAUSED_AUTH_OR_ENV': return { text: '缺权限或 .env', tone: 'amber' };
+    case 'PAUSED_TIMEOUT_OR_QUOTA': return { text: '超时/配额暂停', tone: 'amber' };
+    case 'PAUSED_MANUAL': return { text: '已暂停', tone: 'amber' };
+    case 'PAUSED_MAX_ROUNDS': return { text: '已满轮待续', tone: 'amber' };
+    case 'ESCALATED_TO_HUMAN': return { text: '防空转已熔断', tone: 'amber' };
+    case 'APPROVED': return { text: '已通过 · 待收尾', tone: 'green' };
+    case 'SETTLED': return { text: '已完成', tone: 'green' };
+    case 'CANCELLED': return { text: '已放弃', tone: 'gray' };
+    default: return { text: status || '就绪', tone: 'teal' };
+  }
+}
+
+export function createNativeRelayController(deps = {}) {
+  const {
+    getHubState = () => ({ hosts: [], relays: [] }),
+    apiFetch = () => Promise.reject(new Error('apiFetch not configured')),
+    fetchState = async () => ({ ok: true }),
+    openSheet = () => {},
+    closeSheet = () => {},
+    openChat = () => {},
+    closeMobileChat = () => {},
+    showToast = () => {},
+    dispatchHostCommand = async () => ({ ok: false }),
+    renderAll = () => {},
+    documentRef = typeof document !== 'undefined' ? document : null,
+  } = deps;
+
+  // New-task modal relay state
+  let newTaskRelayMode = false;
+  let newTaskRelayAdjustOpen = false;
+  let selectedVerifierHostId = '';
+  let selectedMaxRounds = 10;
+  let selectedStartMode = 'auto';
+  let autoApproveSafe = false;
+  let draftSourceChat = null;
+  let lastPairPlan = null;
+  let lastPairPlanKey = '';
+  let pairPlanLoading = false;
+
+  // Active fullscreen relay detail state
+  let activeRelayId = '';
+  let activeRelayDetail = null;
+  let activeSubChatRelayId = '';
+  let extendTargetRelayId = '';
+  let extendPreset = 10;
+  let showGuardDetails = false;
+
+  function ensureRelayStageDom() {
+    if (!documentRef) return;
+    const hostRoot = documentRef.querySelector('.app-shell') || documentRef.body;
+    if (!hostRoot) return;
+    if (!documentRef.getElementById('relayFullscreen')) {
+      const stage = documentRef.createElement('section');
+      stage.className = 'nr-stage';
+      stage.id = 'relayFullscreen';
+      stage.setAttribute('aria-hidden', 'true');
+      stage.innerHTML = `
+        <div class="nr-stage-nav">
+          <button type="button" class="back-btn" onclick="window.closeRelayStage && window.closeRelayStage()">‹ 返回</button>
+          <div class="nr-stage-nav-mid">
+            <div class="nr-stage-title" id="relayStageTitle">双机自动闭环</div>
+            <div class="nr-stage-sub" id="relayStageSub">加载中...</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;" id="relayStageNavActions"></div>
+        </div>
+        <div class="nr-view-tabs" id="relayStageTabs">
+          <button type="button" class="nr-vtab active" data-nr-tab="overview">📊 总览进度</button>
+          <button type="button" class="nr-vtab" data-nr-tab="builder" onclick="window.openRelaySubChat && window.openRelaySubChat('builder')">🔵 开发原文</button>
+          <button type="button" class="nr-vtab" data-nr-tab="verifier" onclick="window.openRelaySubChat && window.openRelaySubChat('verifier')">🟣 验收原文</button>
+        </div>
+        <div class="nr-stage-body" id="relayStageBody"></div>
+        <div class="nr-stage-composer">
+          <div class="nr-composer-inner">
+            <textarea class="nr-composer-input" id="relayInterveneInput" rows="2" placeholder="随时插话纠偏（最高优先级发给两台电脑）..."></textarea>
+            <div class="nr-composer-bar">
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button type="button" class="new-task-tool-btn" id="relayVoiceBtn" onclick="event.preventDefault();event.stopPropagation();window.toggleVoiceInput && window.toggleVoiceInput('relayInterveneInput','relayVoiceBtn')">🎤 语音</button>
+                <button type="button" class="new-task-tool-btn" onclick="window.openRelayExtendSheet && window.openRelayExtendSheet()">＋ 续轮</button>
+              </div>
+              <button type="button" class="send-btn composer-send-btn" onclick="window.sendRelayIntervene && window.sendRelayIntervene()">发送</button>
+            </div>
+          </div>
+        </div>
+      `;
+      hostRoot.appendChild(stage);
+    }
+    if (!documentRef.getElementById('relayExtendSheet')) {
+      const sheet = documentRef.createElement('div');
+      sheet.className = 'sheet-backdrop';
+      sheet.id = 'relayExtendSheet';
+      sheet.onclick = e => {
+        if (e.target === sheet) closeSheet('relayExtendSheet');
+      };
+      sheet.innerHTML = `
+        <div class="sheet-panel">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title" style="margin-bottom:8px;">
+            <span>🔁 追加轮数继续闭环</span>
+            <button type="button" style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;" onclick="window.closeSheet && window.closeSheet('relayExtendSheet')">✕</button>
+          </div>
+          <div id="relayExtendBody"></div>
+        </div>
+      `;
+      hostRoot.appendChild(sheet);
+    }
+  }
+
+  ensureRelayStageDom();
+
+  function isNewTaskRelayMode() {
+    return newTaskRelayMode;
+  }
+
+  function resetNewTaskRelayDraft() {
+    newTaskRelayMode = false;
+    newTaskRelayAdjustOpen = false;
+    selectedVerifierHostId = '';
+    selectedMaxRounds = 10;
+    selectedStartMode = 'auto';
+    draftSourceChat = null;
+    updateNewTaskRelayDom();
+  }
+
+  function setNewTaskRelayMode(enabled, ctx = {}) {
+    newTaskRelayMode = Boolean(enabled);
+    if (!newTaskRelayMode) {
+      newTaskRelayAdjustOpen = false;
+    } else {
+      void refreshPairPlan(ctx);
+    }
+    updateNewTaskRelayDom(ctx);
+  }
+
+  function toggleNewTaskRelayAdjust() {
+    newTaskRelayAdjustOpen = !newTaskRelayAdjustOpen;
+    updateNewTaskRelayDom();
+  }
+
+  function selectRelayVerifierHost(hostId) {
+    selectedVerifierHostId = String(hostId || '').trim();
+    updateNewTaskRelayDom();
+  }
+
+  function selectRelayMaxRounds(rounds) {
+    selectedMaxRounds = Math.max(2, Math.min(30, Number.parseInt(String(rounds || 10), 10) || 10));
+    updateNewTaskRelayDom();
+  }
+
+  function selectRelayStartMode(mode) {
+    selectedStartMode = mode === 'scoping' || mode === 'direct' ? mode : 'auto';
+    updateNewTaskRelayDom();
+  }
+
+  function toggleRelayAutoApproveSafe() {
+    autoApproveSafe = !autoApproveSafe;
+    updateNewTaskRelayDom();
+  }
+
+  async function apiJson(url, opts = {}) {
+    const resp = await apiFetch(url, {
+      ...opts,
+      headers: {
+        ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts.headers || {}),
+      },
+    });
+    if (resp && typeof resp.json === 'function') {
+      return await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    }
+    return resp || { ok: false };
+  }
+
+  async function refreshPairPlan({ builderHostId = '', cwd = '', project = '', harness = 'antigravity-ide' } = {}) {
+    const key = `${builderHostId}|${cwd}|${project}|${harness}`;
+    if (pairPlanLoading && key === lastPairPlanKey) return;
+    lastPairPlanKey = key;
+    pairPlanLoading = true;
+    try {
+      const qs = new URLSearchParams({
+        builderHostId: String(builderHostId || ''),
+        cwd: String(cwd || ''),
+        project: String(project || ''),
+        harness: String(harness || 'antigravity-ide'),
+      });
+      const res = await apiJson(`/api/relay/pair-plan?${qs.toString()}`);
+      if (res?.ok) {
+        lastPairPlan = res;
+      }
+    } catch {
+      // ignore
+    } finally {
+      pairPlanLoading = false;
+      updateNewTaskRelayDom();
+    }
+  }
+
+  function updateNewTaskRelayDom(ctx = {}) {
+    const segSingle = documentRef?.getElementById('newTaskModeSingleBtn');
+    const segRelay = documentRef?.getElementById('newTaskModeRelayBtn');
+    const hostLabel = documentRef?.getElementById('newTaskHostLabel');
+    const slot = documentRef?.getElementById('newTaskRelaySmartSlot');
+    const submitBtn = documentRef?.getElementById('newTaskSubmitBtn');
+    const inputEl = documentRef?.getElementById('newTaskInput');
+
+    if (segSingle) segSingle.classList.toggle('active', !newTaskRelayMode);
+    if (segRelay) {
+      segRelay.classList.toggle('active', newTaskRelayMode);
+      segRelay.classList.toggle('is-relay', newTaskRelayMode);
+    }
+    if (hostLabel) {
+      hostLabel.textContent = newTaskRelayMode ? '💻 开发电脑' : '💻 执行电脑';
+    }
+    if (submitBtn) {
+      submitBtn.textContent = newTaskRelayMode
+        ? '🚀 一键自动建双机对话并开跑'
+        : '🚀 立即在电脑上启动任务';
+      submitBtn.style.background = newTaskRelayMode ? '#0d7a71' : '';
+    }
+    if (inputEl && newTaskRelayMode && !inputEl.value) {
+      inputEl.placeholder = '用大白话写清楚你想改什么、不用改什么（系统自动在两台电脑开全新对话，不碰老对话）...';
+    } else if (inputEl && !newTaskRelayMode) {
+      inputEl.placeholder = '输入你想让电脑执行的任务，或点击下方传文件/图片/语音输入...';
+    }
+
+    if (!slot) return;
+    if (!newTaskRelayMode) {
+      slot.style.display = 'none';
+      slot.innerHTML = '';
+      return;
+    }
+
+    slot.style.display = 'block';
+    const plan = lastPairPlan;
+    const hosts = plan?.hosts || [];
+    const chosenV = selectedVerifierHostId
+      ? hosts.find(h => h.hostId === selectedVerifierHostId)
+      : plan?.recommendedVerifier;
+    const vName = chosenV?.hostName || '正在智能匹配验收机...';
+    const isSameHost = chosenV && plan?.builderHostId && chosenV.hostId === plan.builderHostId;
+    const summaryLine = !plan
+      ? '正在自动扫描各台电脑在线状态与已有项目...'
+      : isSameHost
+        ? `本机隔离双开（自动新建 2 个全新对话 + 独立分支 · 最多 ${selectedMaxRounds} 轮）`
+        : chosenV?.hasMatchingProject
+          ? `自动在两台电脑各开 1 个全新对话（不碰老对话）· ${vName} 已有同名项目 · 仅推独立分支 · 最多 ${selectedMaxRounds} 轮`
+          : `自动在两台电脑各开 1 个全新对话（不碰老对话）· ${vName} 缺代码将自动拉取到 ~/relay-workspaces 隔离目录 · 最多 ${selectedMaxRounds} 轮`;
+
+    const adjustHtml = newTaskRelayAdjustOpen ? `
+      <div class="nr-pair-adjust">
+        <div class="nr-adjust-row">
+          <div class="nr-adjust-label">🎬 验收电脑（已自动跳过离线或未开引擎的电脑）</div>
+          <div class="nr-adjust-chips">
+            ${hosts.map(h => {
+              const isSel = (chosenV?.hostId || '') === h.hostId;
+              const isDisabled = !h.online || !h.hasHarness;
+              const label = h.hostId === plan?.builderHostId
+                ? `${h.hostName}（本机双开）`
+                : h.hostName;
+              const tag = isDisabled
+                ? ` · ${h.disabledReason || '不可用'}`
+                : h.hasMatchingProject
+                  ? ' · 已有代码'
+                  : ' · 自动clone';
+              return `
+                <button
+                  type="button"
+                  class="nr-chip ${isSel ? 'selected' : ''} ${isDisabled ? 'disabled' : ''}"
+                  ${isDisabled ? 'disabled' : `onclick="selectRelayVerifierHost('${escJsStr(h.hostId)}')"`}
+                >${esc(label)}${esc(tag)}</button>
+              `;
+            }).join('') || '<span style="font-size:11.5px;color:#64748b;">暂无其他在线电脑，将本机双开</span>'}
+          </div>
+        </div>
+        <div class="nr-adjust-row">
+          <div class="nr-adjust-label">🔁 最大轮数（满轮硬锁死防烧额度，结束后可 +2/+5/+10 续轮）</div>
+          <div class="nr-adjust-chips">
+            ${[4, 6, 10, 15].map(n => `
+              <button type="button" class="nr-chip ${selectedMaxRounds === n ? 'selected' : ''}" onclick="selectRelayMaxRounds(${n})">${n} 轮${n === 10 ? ' · 推荐' : ''}</button>
+            `).join('')}
+          </div>
+        </div>
+        <div class="nr-adjust-row">
+          <div class="nr-adjust-label">📋 启动节奏</div>
+          <div class="nr-adjust-chips">
+            <button type="button" class="nr-chip ${selectedStartMode === 'auto' ? 'selected' : ''}" onclick="selectRelayStartMode('auto')">智能判断（小修直跑 · 大改先定范围）</button>
+            <button type="button" class="nr-chip ${selectedStartMode === 'scoping' ? 'selected' : ''}" onclick="selectRelayStartMode('scoping')">先确认范围再开跑</button>
+            <button type="button" class="nr-chip ${selectedStartMode === 'direct' ? 'selected' : ''}" onclick="selectRelayStartMode('direct')">直接开跑第 1 轮</button>
+          </div>
+        </div>
+      </div>
+    ` : '';
+
+    slot.innerHTML = `
+      <div class="nr-pair-card" data-nr-pair-card="1">
+        <div class="nr-pair-top">
+          <span class="nr-pair-title">🤖 已自动配好验收机：${esc(vName)}</span>
+          <button type="button" class="nr-pair-edit-btn" onclick="toggleNewTaskRelayAdjust()">${newTaskRelayAdjustOpen ? '收起 ▴' : '调整 ▾'}</button>
+        </div>
+        <div class="nr-pair-sub">${esc(summaryLine)}</div>
+        ${adjustHtml}
+      </div>
+    `;
+  }
+
+  async function launchFromNewTask({ hostId, harness, cwd, project, model, goal }) {
+    showToast('🚀 正在准备隔离 worktree 并在电脑上新建双机对话...');
+    try {
+      const res = await apiJson('/api/relay/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          goal,
+          project,
+          cwd,
+          builderHostId: hostId,
+          verifierHostId: selectedVerifierHostId || '',
+          harness,
+          model,
+          maxRounds: selectedMaxRounds,
+          startMode: selectedStartMode,
+          autoApproveSafeCommands: autoApproveSafe,
+          sourceChat: draftSourceChat,
+        }),
+      });
+      if (!res?.ok) {
+        showToast('❌ 启动双机闭环失败：' + (res?.error || '请重试'));
+        return res;
+      }
+      resetNewTaskRelayDraft();
+      showToast(res.toast || '🔁 双机闭环已启动');
+      void fetchState();
+      if (res.relay?.id) {
+        activeRelayId = res.relay.id;
+        activeRelayDetail = res.relay;
+        renderRelayStage();
+        openRelayStage(res.relay.id);
+      }
+      return res;
+    } catch (err) {
+      showToast('❌ 启动失败：' + (err?.message || '网络异常'));
+      return { ok: false, error: err?.message || '网络异常' };
+    }
+  }
+
+  function startRelayFromSession(session, { setNewTaskDraftTarget, openNewTaskSheet } = {}) {
+    if (!session) return;
+    draftSourceChat = { hostId: session.hostId, agentId: session.id };
+    if (typeof setNewTaskDraftTarget === 'function') {
+      setNewTaskDraftTarget(session.hostId, session.cwd || '');
+    }
+    if (typeof openNewTaskSheet === 'function') {
+      openNewTaskSheet();
+    }
+    setNewTaskRelayMode(true, {
+      builderHostId: session.hostId,
+      cwd: session.cwd || '',
+      project: session.project || '',
+      harness: session.harness || 'antigravity-ide',
+    });
+    const box = documentRef?.getElementById('newTaskInput');
+    if (box && !box.value.trim()) {
+      const seed = session.title && !/^new\s/i.test(session.title)
+        ? `基于当前「${session.title}」的讨论，完成优化修复并由验收机录屏验收通过。`
+        : '';
+      if (seed) box.value = seed;
+    }
+    showToast('🔁 已带入项目上下文，将在外部新建 2 个干净对话（不碰当前老对话）');
+  }
+
+  // ---------- Home List Rendering ----------
+
+  function getActiveRelays() {
+    const relays = Array.isArray(getHubState()?.relays) ? getHubState().relays : [];
+    return relays.filter(r => r && r.isTopPinned);
+  }
+
+  function getSettledRelays() {
+    const relays = Array.isArray(getHubState()?.relays) ? getHubState().relays : [];
+    return relays.filter(r => r && !r.isTopPinned);
+  }
+
+  function renderHomeTopRelaysHtml() {
+    const active = getActiveRelays();
+    if (active.length === 0) return '';
+    const cardsHtml = active.map(r => {
+      const st = getRelayStatusLabel(r.status);
+      const cardStateCls = st.tone === 'amber' ? 'is-paused' : st.tone === 'green' ? 'is-approved' : '';
+      const badgeCls = st.tone === 'amber' ? 'amber' : st.tone === 'green' ? 'green' : '';
+      const bActive = r.status === 'ACTIVE' && r.nextTurnRole === 'builder';
+      const vActive = r.status === 'ACTIVE' && r.nextTurnRole === 'verifier';
+      const bSummary = bActive
+        ? '● 正在独立分支改代码与自测…'
+        : r.builder?.sessionId
+          ? (r.currentRound > 0 ? `已完成第 ${r.currentRound} 轮交棒` : '已就绪 · 独立分支隔离')
+          : '正在自动新建干净开发对话…';
+      const vSummary = vActive
+        ? '● 正在拉分支并执行验收…'
+        : r.verifier?.sessionId
+          ? (r.hasVideo ? '已生成操作录屏 · 点击查看' : '已就绪 · 等待开发交棒')
+          : r.verifier?.autoClonePlanned
+            ? '待第 1 轮交棒后自动 clone 并新建验收对话'
+            : '待第 1 轮交棒后自动唤醒';
+
+      const bClick = r.builder?.sessionId
+        ? `event.stopPropagation(); openRelaySubChatById('${escJsStr(r.id)}', 'builder')`
+        : `event.stopPropagation(); openRelayStage('${escJsStr(r.id)}')`;
+      const vClick = r.verifier?.sessionId
+        ? `event.stopPropagation(); openRelaySubChatById('${escJsStr(r.id)}', 'verifier')`
+        : `event.stopPropagation(); openRelayStage('${escJsStr(r.id)}')`;
+
+      return `
+        <div class="nr-group-card ${cardStateCls}" data-relay-id="${esc(r.id)}">
+          <div class="nr-group-main" onclick="openRelayStage('${escJsStr(r.id)}')">
+            <div class="nr-group-top">
+              <span class="nr-group-title">🔁 ${esc(r.title)}</span>
+              <span class="nr-round-badge ${badgeCls}">${r.currentRound}/${r.maxRounds} 轮 · ${esc(st.text)}</span>
+            </div>
+            <div class="nr-group-meta">
+              <span>📁 ${esc(r.project)}</span>
+              <span>·</span>
+              <span style="color:#0f766e;font-weight:700;">${r.pendingApprovalCount > 0 ? `⚠️ ${r.pendingApprovalCount} 条待审批` : '点此进总览 & 看录屏 ›'}</span>
+            </div>
+          </div>
+          <div class="nr-group-sub ${bActive ? 'is-active-turn' : ''}" onclick="${bClick}">
+            <div class="nr-group-sub-left">
+              <span class="nr-tree">├</span>
+              <span class="nr-role-tag">${esc(r.builder?.hostName || '开发机')} · 开发</span>
+              <span class="nr-sub-summary">${esc(bSummary)}</span>
+            </div>
+            <span class="nr-chev">›</span>
+          </div>
+          <div class="nr-group-sub ${vActive ? 'is-active-turn' : ''}" onclick="${vClick}">
+            <div class="nr-group-sub-left">
+              <span class="nr-tree">└</span>
+              <span class="nr-role-tag verifier">${esc(r.verifier?.hostName || '验收机')} · 验收</span>
+              <span class="nr-sub-summary">${esc(vSummary)}</span>
+            </div>
+            <span class="nr-chev">›</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="nr-home-section" data-nr-home-active="1">
+        <div class="nr-home-sec-head">
+          <span>🔁 双机闭环中</span>
+          <span class="nr-home-count">${active.length}</span>
+        </div>
+        ${cardsHtml}
+      </div>
+    `;
+  }
+
+  function renderHomeSettledRelaysHtml() {
+    const settled = getSettledRelays().slice(0, 6);
+    if (settled.length === 0) return '';
+    return `
+      <div class="nr-home-section" data-nr-home-settled="1" style="margin-top:10px;">
+        <div class="nr-home-sec-head">
+          <span>📜 已收尾的双机闭环</span>
+          <span class="nr-home-count">${settled.length}</span>
+        </div>
+        ${settled.map(r => {
+          const isCancelled = r.status === 'CANCELLED';
+          const badgeText = r.cleanupStatus?.mergedToMain
+            ? `✓ 已合并 · ${r.currentRound}轮`
+            : isCancelled
+              ? `已放弃 · ${r.currentRound}轮`
+              : `✓ 已收尾 · ${r.currentRound}轮`;
+          return `
+            <div class="nr-settled-card ${isCancelled ? 'is-cancelled' : ''}" data-relay-settled-id="${esc(r.id)}" onclick="openRelayStage('${escJsStr(r.id)}')">
+              <div class="nr-group-top">
+                <span class="nr-group-title">🔁 ${esc(r.title)}</span>
+                <span class="nr-settled-badge ${isCancelled ? 'gray' : ''}">${esc(badgeText)}</span>
+              </div>
+              <div class="nr-group-meta">
+                <span>${esc(r.builder?.hostName || '')} ⇄ ${esc(r.verifier?.hostName || '')}</span>
+                <span>·</span>
+                <span>📁 ${esc(r.project)}</span>
+                <span>·</span>
+                <span>${esc(formatTime(r.settledAt || r.updatedAt))}</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  // ---------- Fullscreen Relay Stage ----------
+
+  async function openRelayStage(relayId) {
+    const cleanId = String(relayId || '').trim();
+    if (!cleanId) return;
+    activeRelayId = cleanId;
+    activeSubChatRelayId = '';
+    updateChatReturnBanner();
+    const stage = documentRef?.getElementById('relayFullscreen');
+    if (stage) {
+      stage.classList.add('open');
+      stage.setAttribute('aria-hidden', 'false');
+    }
+    renderRelayStage();
+    await refreshActiveRelay();
+  }
+
+  function closeRelayStage() {
+    activeRelayId = '';
+    const stage = documentRef?.getElementById('relayFullscreen');
+    if (stage) {
+      stage.classList.remove('open');
+      stage.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  async function refreshActiveRelay() {
+    if (!activeRelayId) return;
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}`);
+      if (res?.ok && res.relay) {
+        activeRelayDetail = res.relay;
+        renderRelayStage();
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function onHubStateUpdated() {
+    if (activeRelayId) {
+      void refreshActiveRelay();
+    }
+  }
+
+  function updateChatReturnBanner() {
+    const bar = documentRef?.getElementById('chatReturnBanner');
+    if (!bar) return;
+    if (!activeSubChatRelayId) {
+      if (bar.dataset?.nrRelayBar === '1') {
+        bar.style.display = 'none';
+        bar.innerHTML = '';
+        delete bar.dataset.nrRelayBar;
+      }
+      return;
+    }
+    const r = (getHubState()?.relays || []).find(x => x.id === activeSubChatRelayId) || activeRelayDetail;
+    const roundStr = r ? `${r.currentRound}/${r.maxRounds} 轮` : '';
+    bar.dataset.nrRelayBar = '1';
+    bar.style.display = 'block';
+    bar.innerHTML = `
+      <div class="nr-chat-return-bar">
+        <span>🔁 正在查看双机闭环子对话${roundStr ? ` · ${esc(roundStr)}` : ''}</span>
+        <button type="button" class="nr-chat-return-btn" onclick="returnToRelayOverview()">‹ 回到闭环总览</button>
+      </div>
+    `;
+  }
+
+  async function openRelaySubChatById(relayId, role) {
+    const rSummary = (getHubState()?.relays || []).find(x => x.id === relayId) || (activeRelayDetail?.id === relayId ? activeRelayDetail : null);
+    let targetSid = role === 'verifier' ? rSummary?.verifier?.sessionId : rSummary?.builder?.sessionId;
+    if (!targetSid) {
+      try {
+        const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(relayId)}`);
+        if (res?.ok && res.relay) {
+          activeRelayDetail = res.relay;
+          targetSid = role === 'verifier' ? res.relay.verifier?.sessionId : res.relay.builder?.sessionId;
+        }
+      } catch { }
+    }
+    if (!targetSid) {
+      showToast(role === 'verifier' ? '验收对话将在第 1 轮开发交棒后自动创建' : '开发对话正在创建中，请稍候 2 秒');
+      return;
+    }
+    activeSubChatRelayId = relayId;
+    closeRelayStage();
+    openChat(targetSid);
+    updateChatReturnBanner();
+  }
+
+  function openRelaySubChat(role) {
+    if (!activeRelayId) return;
+    void openRelaySubChatById(activeRelayId, role);
+  }
+
+  function returnToRelayOverview() {
+    const rid = activeSubChatRelayId;
+    activeSubChatRelayId = '';
+    updateChatReturnBanner();
+    closeMobileChat();
+    if (rid) void openRelayStage(rid);
+  }
+
+  function toggleGuardDetails() {
+    showGuardDetails = !showGuardDetails;
+    renderRelayStage();
+  }
+
+  function renderRelayStage() {
+    const r = activeRelayDetail && activeRelayDetail.id === activeRelayId
+      ? activeRelayDetail
+      : (getHubState()?.relays || []).find(x => x.id === activeRelayId) || null;
+    const titleEl = documentRef?.getElementById('relayStageTitle');
+    const subEl = documentRef?.getElementById('relayStageSub');
+    const navActEl = documentRef?.getElementById('relayStageNavActions');
+    const bodyEl = documentRef?.getElementById('relayStageBody');
+    if (!bodyEl) return;
+
+    if (!r) {
+      if (titleEl) titleEl.textContent = '双机自动闭环';
+      if (subEl) subEl.textContent = '正在加载详情...';
+      bodyEl.innerHTML = `<div class="nr-card">正在同步双机闭环进度...</div>`;
+      return;
+    }
+
+    const st = getRelayStatusLabel(r.status);
+    if (titleEl) titleEl.textContent = r.title;
+    if (subEl) subEl.textContent = `🌿 ${r.gitBranch} · 第 ${r.currentRound}/${r.maxRounds} 轮 · ${st.text}`;
+    if (navActEl) {
+      const isRunning = r.status === 'ACTIVE' || r.status === 'SCOPING';
+      navActEl.innerHTML = isRunning
+        ? `<button type="button" class="icon-pill-btn" onclick="pauseActiveRelay()">⏸ 暂停</button>`
+        : `<span class="nr-round-badge ${st.tone === 'amber' ? 'amber' : st.tone === 'green' ? 'green' : ''}">${esc(st.text)}</span>`;
+    }
+
+    const lockedPasses = Array.isArray(r.lockedPasses) ? r.lockedPasses : [];
+    const criteria = Array.isArray(r.contract?.acceptanceCriteria) ? r.contract.acceptanceCriteria : [];
+    const silentGuards = Array.isArray(r.silentGuards) ? r.silentGuards : [];
+    const turns = Array.isArray(r.turns) ? r.turns : [];
+    const latestTurn = turns[turns.length - 1] || null;
+    const latestVideoTurn = [...turns].reverse().find(t => t.videoStreamUrl || t.videoPath) || null;
+    const liveApprovals = Array.isArray(r.liveApprovals) ? r.liveApprovals : [];
+    const pct = Math.min(100, Math.round((r.currentRound / Math.max(1, r.maxRounds)) * 100));
+
+    const blocks = [];
+
+    // 1. Live inline approval card (prevents strict-mode deadlock!)
+    if (liveApprovals.length > 0) {
+      const ap = liveApprovals[0];
+      const who = ap.role === 'verifier' ? '验收机' : '开发机';
+      blocks.push(`
+        <div class="nr-card warning">
+          <div style="font-size:13px;font-weight:800;color:#92400e;">⚡ ${who}等待你授权一条操作</div>
+          <div style="font-size:12px;color:#78350f;line-height:1.45;">${esc(ap.command || ap.summary || ap.promptTitle || '待确认操作')}</div>
+          <div class="nr-btn-row">
+            <button type="button" class="nr-btn teal" onclick="approveRelayInlineCommand('${escJsStr(ap.hostId)}','${escJsStr(ap.code || '')}','${escJsStr(ap.agentId || '')}',true)">✓ 允许继续</button>
+            <button type="button" class="nr-btn danger" onclick="approveRelayInlineCommand('${escJsStr(ap.hostId)}','${escJsStr(ap.code || '')}','${escJsStr(ap.agentId || '')}',false)">✕ 拒绝</button>
+          </div>
+        </div>
+      `);
+    }
+
+    // 2. Scope confirmation card (only when WAITING_SCOPE_CONFIRM)
+    if (r.status === 'WAITING_SCOPE_CONFIRM') {
+      blocks.push(`
+        <div class="nr-card success">
+          <div style="font-size:14px;font-weight:800;color:#065f46;">📋 请确认本次改造范围（确认后开跑第 1 轮）</div>
+          <div style="font-size:12px;color:#0f172a;line-height:1.5;">
+            <strong>✅ 验收标准：</strong><br>
+            ${criteria.map(c => `• ${esc(c)}`).join('<br>') || '• 按目标完成并自测通过'}
+          </div>
+          <div style="font-size:12px;color:#991b1b;line-height:1.5;">
+            <strong>🚫 明确不做：</strong><br>
+            ${(r.contract?.nonGoals || []).map(n => `• ${esc(n)}`).join('<br>') || '• 严禁改动 main 主干'}
+          </div>
+          <div class="nr-btn-row">
+            <button type="button" class="nr-btn primary" onclick="confirmActiveRelayScope()">✅ 确认范围，自动开跑第 1 轮</button>
+            <button type="button" class="nr-btn danger" onclick="settleActiveRelay('discard')">取消任务</button>
+          </div>
+        </div>
+      `);
+    }
+
+    // 3. Dispute ruling card (two AIs disagree -> Boss 1-tap verdict)
+    if (r.status === 'PAUSED_DISPUTE' && r.dispute) {
+      blocks.push(`
+        <div class="nr-card dispute">
+          <div style="font-size:14px;font-weight:800;color:#1e40af;">⚖️ 开发机与验收机有分歧，请你 1 秒拍板</div>
+          <div style="font-size:12px;color:#0f172a;line-height:1.5;background:#fff;padding:8px 10px;border-radius:10px;">
+            <div><strong>🔵 ${esc(r.builder?.hostName || '开发机')} 说：</strong>${esc(r.dispute.builderClaim)}</div>
+            <div style="margin-top:6px;"><strong>🟣 ${esc(r.verifier?.hostName || '验收机')} 说：</strong>${esc(r.dispute.verifierClaim)}</div>
+          </div>
+          <div class="nr-btn-row">
+            <button type="button" class="nr-btn primary" onclick="resolveActiveRelayDispute('builder')">听开发机（记入不做）</button>
+            <button type="button" class="nr-btn teal" onclick="resolveActiveRelayDispute('verifier')">听验收机（补修此项）</button>
+          </div>
+        </div>
+      `);
+    }
+
+    // 4. Approved / Settled delivery card
+    if (r.status === 'APPROVED' || r.status === 'SETTLED') {
+      const savedRounds = Math.max(0, r.maxRounds - r.currentRound);
+      blocks.push(`
+        <div class="nr-card success">
+          <div style="font-size:15px;font-weight:900;color:#10b981;">
+            ✅ ${r.status === 'SETTLED' ? '闭环已收尾归档' : `全部达标${savedRounds > 0 ? `，提前 ${savedRounds} 轮完成` : ''}`}
+          </div>
+          <div style="font-size:12.2px;color:var(--text-secondary);line-height:1.5;">
+            ${esc(r.pauseReason || latestTurn?.summary || '所有 P0/P1 验收项已通过，无遗留阻塞问题。')}
+          </div>
+          <div style="background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:11.5px;color:var(--text-secondary);line-height:1.55;">
+            🌿 独立分支：<strong>${esc(r.gitBranch)}</strong><br>
+            🔒 主干状态：<strong>${esc(r.baseBranch || 'main')} 零改动</strong>${r.cleanupStatus?.mergedToMain ? '（已通知合并）' : '（等你确认再合）'}<br>
+            💻 协作双机：${esc(r.builder?.hostName || '')} ⇄ ${esc(r.verifier?.hostName || '')}
+          </div>
+          <div class="nr-btn-row">
+            <button type="button" class="nr-btn primary" onclick="settleActiveRelay('merge')">🔀 合并到 ${esc(r.baseBranch || 'main')} / 提 PR</button>
+          </div>
+          <div class="nr-btn-row">
+            <button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 再续 10 轮返工</button>
+            <button type="button" class="nr-btn" onclick="settleActiveRelay('cleanup')">🧹 清理临时副本与对话</button>
+          </div>
+        </div>
+      `);
+    }
+
+    // 5. Paused / Max Rounds / Escalated / Auth-or-Env / Offline / Timeout card
+    if ([
+      'PAUSED_MAX_ROUNDS',
+      'ESCALATED_TO_HUMAN',
+      'PAUSED_AUTH_OR_ENV',
+      'PAUSED_TIMEOUT_OR_QUOTA',
+      'PAUSED_USER_TAKEOVER',
+      'PAUSED_MANUAL',
+      'WAITING_HOST_ONLINE',
+    ].includes(r.status)) {
+      const isMax = r.status === 'PAUSED_MAX_ROUNDS';
+      const isAuthOrEnv = r.status === 'PAUSED_AUTH_OR_ENV';
+      blocks.push(`
+        <div class="nr-card warning">
+          <div style="font-size:13.5px;font-weight:800;color:#92400e;">⏸ ${esc(st.text)}</div>
+          <div style="font-size:12px;color:#78350f;line-height:1.5;">${esc(r.pauseReason || '任务已暂停，等待你决定下一步。')}</div>
+          ${r.pauseDetail ? `<div style="font-size:11.5px;color:#92400e;background:#fff;padding:7px 9px;border-radius:8px;">${esc(r.pauseDetail)}</div>` : ''}
+          <div class="nr-btn-row">
+            ${isMax
+              ? `<button type="button" class="nr-btn primary" onclick="openRelayExtendSheet()">＋ 追加轮数（+2/+5/+10）</button>`
+              : `<button type="button" class="nr-btn amber" onclick="resumeActiveRelay()">▶ 继续自动接力</button>`}
+            ${isAuthOrEnv
+              ? `<button type="button" class="nr-btn teal" onclick="resumeActiveRelay({ verifyMode: 'code_only' })">切纯代码+单测验收</button>`
+              : `<button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 续轮</button>`}
+            <button type="button" class="nr-btn danger" onclick="settleActiveRelay('discard')">放弃分支</button>
+          </div>
+        </div>
+      `);
+    }
+
+    // 6. Progress & locked passes card
+    blocks.push(`
+      <div class="nr-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;">
+          <span>达标进度（已过项自动锁定防改坏）</span>
+          <span style="color:#0d7a71;">${r.currentRound} / ${r.maxRounds} 轮</span>
+        </div>
+        <div class="nr-bar-track"><div class="nr-bar-fill" style="width:${pct}%;"></div></div>
+        <div class="nr-pills">
+          ${lockedPasses.length > 0
+            ? lockedPasses.map(p => `<span class="nr-lock-pill">✓ ${esc(p.title)}</span>`).join('')
+            : '<span class="nr-todo-pill">⏳ 等待验收机锁定第一项达标结果</span>'}
+        </div>
+      </div>
+    `);
+
+    // 7. Embedded Chrome recording video player (via Hub signed mediaTicket streaming!)
+    if (latestVideoTurn && latestVideoTurn.videoStreamUrl) {
+      const tel = latestVideoTurn.telemetry || {};
+      const telText = tel.overflowX !== undefined
+        ? `溢出 ${tel.overflowX} · 报错 ${tel.consoleErrors || 0}`
+        : '手机端无头 Chrome 实操录屏';
+      blocks.push(`
+        <div class="nr-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;">
+            <span>🎬 第 ${latestVideoTurn.round} 轮操作录屏</span>
+            <span style="font-size:11px;color:#047857;">${esc(telText)}</span>
+          </div>
+          <div class="nr-video-wrap">
+            <video controls playsinline preload="metadata" src="${esc(latestVideoTurn.videoStreamUrl)}"></video>
+            <div class="nr-video-caption">
+              <span>${esc(latestVideoTurn.summary || '录屏复核')}</span>
+            </div>
+          </div>
+        </div>
+      `);
+    }
+
+    // 8. Quiet collapsible guard log
+    if (silentGuards.length > 0) {
+      const lastG = silentGuards[silentGuards.length - 1];
+      blocks.push(`
+        <div class="nr-quiet-guard" onclick="toggleRelayGuardDetails()" style="cursor:pointer;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span>🛡 后台静默护栏已触发 ${silentGuards.length} 次（不白烧轮次）</span>
+            <span style="color:#2563eb;font-weight:700;">${showGuardDetails ? '收起' : '详情'}</span>
+          </div>
+          ${showGuardDetails
+            ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">${silentGuards.map(g => `<div>• ${esc(g.message)}</div>`).join('')}</div>`
+            : `<div style="margin-top:3px;font-size:11px;">最近：${esc(lastG.message)}</div>`}
+        </div>
+      `);
+    }
+
+    // 9. Compact turn history timeline
+    if (turns.length > 0) {
+      blocks.push(`
+        <div class="nr-card">
+          <div style="font-size:12.5px;font-weight:800;">📜 接力轨迹（共 ${turns.length} 条）</div>
+          ${[...turns].reverse().slice(0, 12).map(t => {
+            const roleBadge = t.role === 'builder' ? '🔵 开发' : '🟣 验收';
+            return `
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:12px;color:var(--text-secondary,#64748b);padding-top:6px;border-top:1px solid var(--border,#e2e8f0);">
+                <span><strong style="color:var(--text);">第 ${t.round} 轮 ${roleBadge}</strong> · ${esc(t.summary)}${t.commitSha ? ` (<code>${esc(t.commitSha)}</code>)` : ''}</span>
+                <button type="button" style="border:none;background:transparent;color:#3b82f6;font-size:11px;font-weight:700;white-space:nowrap;cursor:pointer;" onclick="openRelaySubChat('${t.role === 'verifier' ? 'verifier' : 'builder'}')">看原文 ›</button>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `);
+    }
+
+    bodyEl.innerHTML = blocks.join('');
+  }
+
+  // ---------- Extend (+2 / +5 / +10 / custom) Sheet ----------
+
+  function openRelayExtendSheet(relayId = '') {
+    extendTargetRelayId = String(relayId || activeRelayId || '').trim();
+    if (!extendTargetRelayId) return;
+    extendPreset = 10;
+    renderRelayExtendSheet();
+    openSheet('relayExtendSheet');
+  }
+
+  function selectRelayExtendPreset(val) {
+    extendPreset = val === 'custom' ? 'custom' : Number(val) || 10;
+    renderRelayExtendSheet();
+  }
+
+  function renderRelayExtendSheet() {
+    const el = documentRef?.getElementById('relayExtendBody');
+    if (!el) return;
+    const r = activeRelayDetail?.id === extendTargetRelayId
+      ? activeRelayDetail
+      : (getHubState()?.relays || []).find(x => x.id === extendTargetRelayId);
+    const curRound = r?.currentRound || 0;
+    const curMax = r?.maxRounds || 10;
+    const lockCount = Array.isArray(r?.lockedPasses) ? r.lockedPasses.length : (r?.lockedPassCount || 0);
+    const addPreview = extendPreset === 'custom' ? 'N' : extendPreset;
+    const nextMaxPreview = extendPreset === 'custom' ? '新上限' : curMax + extendPreset;
+
+    el.innerHTML = `
+      <div style="background:rgba(16,185,129,0.13);border:1px solid rgba(16,185,129,0.38);border-radius:12px;padding:9px 11px;font-size:12px;color:var(--text);line-height:1.48;margin-bottom:10px;">
+        <strong style="color:#10b981;">✓ 无缝续跑（绝不从头重来）：</strong><br>
+        保留独立分支、已提交代码与 <strong>${lockCount} 项已锁定通过</strong>，直接从第 ${curRound + 1} 轮继续。
+      </div>
+      <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:4px;">选择本次追加轮数</div>
+      <div class="nr-extend-grid">
+        ${[
+          { v: 2, t: '+2 轮', s: '微调收尾' },
+          { v: 5, t: '+5 轮', s: '常规续跑' },
+          { v: 10, t: '+10 轮', s: '深度攻克' },
+          { v: 'custom', t: '自定义', s: '输入数字' },
+        ].map(opt => `
+          <button type="button" class="nr-extend-opt ${extendPreset === opt.v ? 'selected' : ''}" onclick="selectRelayExtendPreset(${opt.v === 'custom' ? "'custom'" : opt.v})">
+            <strong>${opt.t}</strong>
+            <span>${opt.s}</span>
+          </button>
+        `).join('')}
+      </div>
+      ${extendPreset === 'custom' ? `
+        <input id="relayExtendCustomNum" type="number" min="1" max="30" value="8" placeholder="输入追加轮数 (1-30)" style="width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--border);margin-bottom:8px;font-size:14px;" />
+      ` : ''}
+      <textarea id="relayExtendNote" rows="2" placeholder="顺手给下一轮带句话（可选，例如：重点修性能，别动样式）..." style="width:100%;padding:9px 11px;border-radius:11px;border:1px solid var(--border);font-size:13px;font-family:inherit;margin-bottom:10px;"></textarea>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:10px;">
+        <span>🛡 仍受「连续 3 轮无进展熔断」保护</span>
+        <span>上限 ${curMax} → ${nextMaxPreview}</span>
+      </div>
+      <button type="button" class="primary-block-btn" onclick="submitRelayExtend()">🚀 追加 ${addPreview} 轮并继续跑</button>
+    `;
+  }
+
+  async function submitRelayExtend() {
+    if (!extendTargetRelayId) return;
+    let extra = 10;
+    if (extendPreset === 'custom') {
+      const raw = documentRef?.getElementById('relayExtendCustomNum')?.value;
+      extra = Math.max(1, Math.min(30, Number.parseInt(String(raw || '5'), 10) || 5));
+    } else {
+      extra = Number(extendPreset) || 10;
+    }
+    const note = String(documentRef?.getElementById('relayExtendNote')?.value || '').trim();
+    closeSheet('relayExtendSheet');
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(extendTargetRelayId)}/extend`, {
+      method: 'POST',
+      body: JSON.stringify({ extraRounds: extra, note }),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast(res.toast || `🚀 已追加 ${extra} 轮`);
+      renderRelayStage();
+      void fetchState();
+    } else {
+      showToast('❌ 续轮失败：' + (res?.error || '请重试'));
+    }
+  }
+
+  // ---------- Stage Actions ----------
+
+  async function confirmActiveRelayScope() {
+    if (!activeRelayId) return;
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/confirm-scope`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast('✅ 已确认范围，开始第 1 轮开发');
+      renderRelayStage();
+      void fetchState();
+    } else {
+      showToast('❌ ' + (res?.error || '操作失败'));
+    }
+  }
+
+  async function sendRelayIntervene() {
+    if (!activeRelayId) return;
+    const input = documentRef?.getElementById('relayInterveneInput');
+    const message = String(input?.value || '').trim();
+    if (!message) {
+      showToast('请输入你想告诉两台电脑的指示');
+      return;
+    }
+    if (input) input.value = '';
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/intervene`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast(res.toast || '💬 已下发老板插话');
+      renderRelayStage();
+      void fetchState();
+    } else {
+      showToast('❌ ' + (res?.error || '发送失败'));
+    }
+  }
+
+  async function pauseActiveRelay() {
+    if (!activeRelayId) return;
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast('⏸ 已暂停自动接力');
+      renderRelayStage();
+      void fetchState();
+    }
+  }
+
+  async function resumeActiveRelay(opts = {}) {
+    if (!activeRelayId) return;
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(opts || {}),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast(res.toast || '▶ 已恢复自动接力');
+      renderRelayStage();
+      void fetchState();
+    } else {
+      showToast('❌ ' + (res?.error || '恢复失败'));
+    }
+  }
+
+  async function resolveActiveRelayDispute(side) {
+    if (!activeRelayId) return;
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/resolve-dispute`, {
+      method: 'POST',
+      body: JSON.stringify({ side }),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast(res.toast || '⚖️ 裁决已下发');
+      renderRelayStage();
+      void fetchState();
+    } else {
+      showToast('❌ ' + (res?.error || '操作失败'));
+    }
+  }
+
+  async function settleActiveRelay(action) {
+    if (!activeRelayId) return;
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/settle`, {
+      method: 'POST',
+      body: JSON.stringify({ action, cleanupWorkspaces: action === 'cleanup' }),
+    });
+    if (res?.ok) {
+      if (res.relay) activeRelayDetail = res.relay;
+      showToast(res.toast || '✓ 已完成收尾');
+      renderRelayStage();
+      await fetchState();
+      renderAll();
+    } else {
+      showToast('❌ ' + (res?.error || '操作失败'));
+    }
+  }
+
+  async function approveRelayInlineCommand(hostId, code, agentId, allow) {
+    if (!hostId || !code) return;
+    const res = await dispatchHostCommand(hostId, {
+      type: allow ? 'approve' : 'deny',
+      code,
+      agentId,
+    });
+    if (res?.ok) {
+      showToast(allow ? '✓ 已放行该操作，闭环继续' : '✕ 已拒绝该操作');
+      setTimeout(() => void refreshActiveRelay(), 1000);
+    } else {
+      showToast('❌ 审批下发失败：' + (res?.error || '请重试'));
+    }
+  }
+
+  return {
+    isNewTaskRelayMode,
+    resetNewTaskRelayDraft,
+    setNewTaskRelayMode,
+    toggleNewTaskRelayAdjust,
+    selectRelayVerifierHost,
+    selectRelayMaxRounds,
+    selectRelayStartMode,
+    toggleRelayAutoApproveSafe,
+    refreshPairPlan,
+    updateNewTaskRelayDom,
+    launchFromNewTask,
+    startRelayFromSession,
+    getActiveRelays,
+    getSettledRelays,
+    renderHomeTopRelaysHtml,
+    renderHomeSettledRelaysHtml,
+    openRelayStage,
+    closeRelayStage,
+    refreshActiveRelay,
+    onHubStateUpdated,
+    openRelaySubChatById,
+    openRelaySubChat,
+    returnToRelayOverview,
+    toggleGuardDetails,
+    openRelayExtendSheet,
+    selectRelayExtendPreset,
+    submitRelayExtend,
+    confirmActiveRelayScope,
+    sendRelayIntervene,
+    pauseActiveRelay,
+    resumeActiveRelay,
+    resolveActiveRelayDispute,
+    settleActiveRelay,
+    approveRelayInlineCommand,
+  };
+}

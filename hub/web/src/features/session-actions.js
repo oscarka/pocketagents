@@ -1,6 +1,13 @@
 import { esc, escJsStr, escUriJsStr } from '../utils/format.ts';
-import { renderQrCodeSvg } from '../utils/qrcode.js';
 import { applyLangToDom } from '../utils/i18n.js';
+
+let cachedRenderQrCodeSvg = null;
+async function loadRenderQrCodeSvg() {
+  if (cachedRenderQrCodeSvg) return cachedRenderQrCodeSvg;
+  const mod = await import('../utils/qrcode.js');
+  cachedRenderQrCodeSvg = mod.renderQrCodeSvg;
+  return cachedRenderQrCodeSvg;
+}
 import {
   getEffectiveReadingBookmark,
   toggleManualReadingBookmark,
@@ -99,6 +106,7 @@ export function createSessionActionsController(deps = {}) {
           ${readingToggleLabel}
         </button>
         ${clearAutoBtnHtml}
+        <button class="action-item" onclick="startRelayFromTargetSession()">🔁 转双机自动验收闭环（外部新建 2 个干净对话）</button>
         <button class="action-item" onclick="shareTargetSession()">🔗 生成 AES-256 端到端加密回放链接</button>
         <button class="action-item" onclick="jumpToSessionFiles('${escJsStr(s.hostId)}', '${escJsStr(s.id)}', '${escJsStr(s.cwd)}')">📂 查看【${esc(s.project)}】项目文件夹</button>
         <button class="action-item danger" onclick="deleteTargetSession()">
@@ -272,7 +280,14 @@ export function createSessionActionsController(deps = {}) {
     activePairingLink = `${cleanOrigin}/?pair=${encodeURIComponent(activePairingCodeStr)}`;
     const qrBox = documentRef?.getElementById('pairingQrSvgWrap');
     if (qrBox) {
-      qrBox.innerHTML = renderQrCodeSvg(activePairingLink, { sizePx: 184, margin: 3 });
+      if (cachedRenderQrCodeSvg) {
+        qrBox.innerHTML = cachedRenderQrCodeSvg(activePairingLink, { sizePx: 184, margin: 3 });
+      } else {
+        void loadRenderQrCodeSvg().then(fn => {
+          const box = documentRef?.getElementById('pairingQrSvgWrap');
+          if (box && activePairingLink) box.innerHTML = fn(activePairingLink, { sizePx: 184, margin: 3 });
+        });
+      }
     }
     const previewEl = documentRef?.getElementById('pairingFullLinkPreview');
     if (previewEl) {
@@ -320,6 +335,7 @@ export function createSessionActionsController(deps = {}) {
         : (Array.isArray(hubState.lanOrigins) ? hubState.lanOrigins : []);
       const defaultBaseOrigin = isLocalhost && lanCandidates[0] ? lanCandidates[0] : locationRef.origin;
       activePairingLink = `${defaultBaseOrigin}/?pair=${encodeURIComponent(codeStr)}`;
+      const renderQrCodeSvg = await loadRenderQrCodeSvg();
       const qrSvgHtml = renderQrCodeSvg(activePairingLink, { sizePx: 184, margin: 3 });
       const localhostNoticeHtml = isLocalhost
         ? lanCandidates[0]
@@ -434,6 +450,7 @@ export function createSessionActionsController(deps = {}) {
 
   return {
     getActivePairingLink: () => activePairingLink,
+    getActionTargetSession: () => actionTargetSession,
     openCurrentSessionActions,
     openSessionActions,
     renderActionSheet,

@@ -78,6 +78,7 @@ export function createNewTaskController(deps = {}) {
     flushVoiceInputBeforeSend = async () => {},
     stopVoiceInput = () => {},
     showToast = () => {},
+    getRelayCtrl = () => null,
     documentRef = typeof document !== 'undefined' ? document : null,
     windowRef = typeof window !== 'undefined' ? window : null,
   } = deps;
@@ -85,6 +86,7 @@ export function createNewTaskController(deps = {}) {
   let newTaskHostId = '';
   let newTaskCwd = '';
   let newTaskHarness = 'dsh';
+  let newTaskHarnessUserPicked = false;
   let newTaskProjectSearchQuery = '';
   let newTaskPickerMode = 'recent';
   let newTaskBrowseDir = '';
@@ -96,13 +98,34 @@ export function createNewTaskController(deps = {}) {
   let newTaskCreateFolderName = '';
   let newTaskCustomIsNew = false;
 
+  function inferPreferredHarnessForHost(host) {
+    if (!host) return 'dsh';
+    const found = new Set();
+    const declared = Array.isArray(host?.bridgeState?.harnesses) ? host.bridgeState.harnesses : [];
+    for (const h of declared) {
+      const id = typeof h === 'string' ? h : h?.id || h?.harness || '';
+      if (id) found.add(String(id));
+    }
+    const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : [];
+    for (const t of tasks) {
+      if (t?.harness) found.add(String(t.harness));
+    }
+    for (const pref of ['antigravity-ide', 'codex', 'workbuddy', 'claude', 'dsh']) {
+      if (found.has(pref)) return pref;
+    }
+    return 'dsh';
+  }
+
   function openNewTaskSheet() {
+    getRelayCtrl()?.resetNewTaskRelayDraft?.();
+    newTaskHarnessUserPicked = false;
     const hosts = getHubState().hosts || [];
     const currentHostId = getCurrentHostId();
     if (!newTaskHostId || !hosts.some(h => h.hostId === newTaskHostId)) {
       newTaskHostId = currentHostId !== 'ALL_HOSTS' ? currentHostId : (hosts[0]?.hostId || '');
     }
     const host = hosts.find(h => h.hostId === newTaskHostId);
+    newTaskHarness = inferPreferredHarnessForHost(host);
     const projects = getHostProjects(host);
     if (!newTaskCwd && projects[0]) newTaskCwd = projects[0].cwd;
     renderNewTaskForm();
@@ -451,25 +474,53 @@ export function createNewTaskController(deps = {}) {
     if (langPref === 'en') applyLangToDom(body, langPref);
   }
 
+  function syncRelayPairIfActive() {
+    const relayCtrl = getRelayCtrl();
+    if (relayCtrl?.isNewTaskRelayMode?.()) {
+      void relayCtrl.refreshPairPlan({
+        builderHostId: newTaskHostId,
+        cwd: newTaskCwd,
+        project: newTaskCwd ? newTaskCwd.split(/[/\\]/).filter(Boolean).pop() || '' : '',
+        harness: newTaskHarness,
+      });
+    }
+  }
+
   function selectNewTaskHost(id) {
     newTaskHostId = id;
     newTaskCwd = '';
     newTaskCustomIsNew = false;
     newTaskBrowseDir = '';
     newTaskCreateParentDir = '';
+    if (!newTaskHarnessUserPicked) {
+      const host = (getHubState().hosts || []).find(h => h.hostId === id);
+      newTaskHarness = inferPreferredHarnessForHost(host);
+    }
     renderNewTaskForm();
+    syncRelayPairIfActive();
   }
 
   function selectNewTaskHarness(h) {
     newTaskHarness = h;
+    newTaskHarnessUserPicked = true;
     setNewTaskModel('');
     renderNewTaskForm();
+    syncRelayPairIfActive();
   }
 
   function selectNewTaskProject(cwd, isNew = false) {
     newTaskCwd = cwd;
     newTaskCustomIsNew = Boolean(isNew);
     renderNewTaskForm();
+    const relayCtrl = getRelayCtrl();
+    if (relayCtrl?.isNewTaskRelayMode?.()) {
+      void relayCtrl.refreshPairPlan({
+        builderHostId: newTaskHostId,
+        cwd: newTaskCwd,
+        project: newTaskCwd ? newTaskCwd.split(/[/\\]/).filter(Boolean).pop() || '' : '',
+        harness: newTaskHarness,
+      });
+    }
   }
 
   function fillQuickPrompt(text) {
@@ -518,6 +569,24 @@ export function createNewTaskController(deps = {}) {
     composerAttachments.newTask = [];
     renderAttachmentStrip('newTask');
     closeSheet('newTaskSheet');
+    const relayCtrl = getRelayCtrl();
+    if (relayCtrl?.isNewTaskRelayMode?.()) {
+      const chosenModel = getNewTaskModel();
+      const projName = newTaskCwd ? newTaskCwd.split(/[/\\]/).filter(Boolean).pop() || '' : '';
+      const relayRes = await relayCtrl.launchFromNewTask({
+        hostId: newTaskHostId,
+        harness: newTaskHarness,
+        cwd: newTaskCwd,
+        project: projName,
+        model: chosenModel,
+        goal: text,
+      });
+      if (!relayRes || relayRes.ok === false) {
+        if (inputEl && !inputEl.value.trim() && rawText) inputEl.value = rawText;
+        openSheet('newTaskSheet');
+      }
+      return;
+    }
     const engineName = newTaskHarness === 'antigravity-ide'
       ? 'Antigravity IDE'
       : newTaskHarness === 'codex'

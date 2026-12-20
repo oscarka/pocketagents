@@ -39,10 +39,30 @@ export function Sheets() {
             </button>
           </div>
 
+          {/* 0. 原生模式切换：普通单机对话 | 双机自动验收闭环 */}
+          <div class="nr-mode-seg" role="tablist" aria-label="任务模式">
+            <button
+              type="button"
+              id="newTaskModeSingleBtn"
+              class="nr-mode-btn active"
+              onClick={() => (window as any).setNewTaskRelayMode?.(false)}
+            >
+              💬 普通单机对话
+            </button>
+            <button
+              type="button"
+              id="newTaskModeRelayBtn"
+              class="nr-mode-btn"
+              onClick={() => (window as any).setNewTaskRelayMode?.(true)}
+            >
+              🔁 双机自动验收闭环
+            </button>
+          </div>
+
           {/* 1. 结构化执行目标卡片（紧凑合并电脑与引擎） */}
           <div class="new-task-context-card">
             <div class="new-task-context-row">
-              <span class="context-row-label">💻 执行电脑</span>
+              <span class="context-row-label" id="newTaskHostLabel">💻 执行电脑</span>
               <div class="context-row-chips" id="newTaskHostChips"></div>
             </div>
             <div class="new-task-context-row">
@@ -88,6 +108,9 @@ export function Sheets() {
               style="margin-top:5px;font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
             ></div>
           </div>
+
+          {/* 2.5 双机自动配对智能摘要条（仅在双机模式显示，默认 0 必填项） */}
+          <div id="newTaskRelaySmartSlot" style="display:none;"></div>
 
           {/* 3. 核心视觉主角：宽敞输入卡片 + 内置底栏工具栏 */}
           <div class="new-task-card-wrap">
@@ -204,6 +227,7 @@ export function Sheets() {
 
           <button
             type="button"
+            id="newTaskSubmitBtn"
             class="primary-block-btn new-task-submit-btn"
             onClick={() => (window as any).submitNewTask?.()}
           >

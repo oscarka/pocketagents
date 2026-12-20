@@ -185,6 +185,11 @@ export class HubCore {
       if (!oldest) break
       this.migrations.delete(oldest)
     }
+    try {
+      this.nativeRelay?.runWatchdog?.(now)
+    } catch {
+      // ignore relay watchdog error
+    }
   }
 
   onStateChange(listener) {

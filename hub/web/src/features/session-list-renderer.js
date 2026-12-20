@@ -30,6 +30,8 @@ export function createSessionListRenderer(deps = {}) {
     reconcileReadingBookmarks = null,
     getNormalizedSessions = () => [],
     renderAddHostPanelHtml = () => '',
+    renderHomeTopRelaysHtml = () => '',
+    renderHomeSettledRelaysHtml = () => '',
     clearSearch = () => {},
     storage = typeof localStorage !== 'undefined' ? localStorage : null,
     documentRef = typeof document !== 'undefined' ? document : null,
@@ -263,7 +265,13 @@ export function createSessionListRenderer(deps = {}) {
     }
 
     const q = String(getSearchQuery() || '').trim().toLowerCase();
+    const relayOwnedSessionIds = new Set();
+    for (const r of hubState.relays || []) {
+      if (r?.builder?.sessionId) relayOwnedSessionIds.add(String(r.builder.sessionId));
+      if (r?.verifier?.sessionId) relayOwnedSessionIds.add(String(r.verifier.sessionId));
+    }
     const filtered = allSessions.filter(s => {
+      if (!q && relayOwnedSessionIds.has(String(s.id))) return false;
       if (currentProject === 'SMART_ACTIVE' && (s.hostOnline === false || (s.status !== 'running' && s.status !== 'approval'))) return false;
       if (currentProject === 'SMART_UNREAD' && !s.hasUnreadConclusion && !s.isUnreadInterrupted) return false;
       if (currentProject === 'SMART_READING' && !effectiveBmOf(s)) return false;
@@ -306,8 +314,12 @@ export function createSessionListRenderer(deps = {}) {
     const rowsSig = rowSigsByIndex.join('|');
     const isInitialSyncPending = Boolean(getToken()) && !isAuthLockConfirmed() && !hasLoadedInitialState() && (hubState.hosts || []).length === 0;
     const enrollSig = `${hubState.enrollment?.code || ''}:${hubState.enrollment?.joinedCount || 0}:${isInitialSyncPending ? 'sync' : 'ready'}`;
+    const relaysList = Array.isArray(hubState.relays) ? hubState.relays : [];
+    const relaysSig = relaysList
+      .map(r => `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.builder?.sessionId || ''}:${r.verifier?.sessionId || ''}:${r.updatedAt || 0}`)
+      .join(',');
     const filterKey = `${currentHostId}:${currentProject}:${q}`;
-    const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}#${rowsSig}`;
+    const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}:${relaysSig}#${rowsSig}`;
     const existingListEl = viewport.querySelector?.('.session-list') || null;
     if (listKey === lastRenderedListKey && existingListEl) return;
     // Never replace DOM or touch scrollTop while the user's thumb is down or iOS momentum scroll is gliding
@@ -321,7 +333,7 @@ export function createSessionListRenderer(deps = {}) {
     pendingDeferredFlushFn = null;
     clearPendingListFlush();
     const pinnedCount = filtered.reduce((acc, item) => acc + (item.pinned ? 1 : 0), 0);
-    const bannersKey = `${hostsSig}:${showStep6Banner ? 1 : 0}:${bannerKey}`;
+    const bannersKey = `${hostsSig}:${showStep6Banner ? 1 : 0}:${bannerKey}:${relaysSig}`;
     const structureKey = `${todayKey}:${bannersKey}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${enrollSig}:${pinnedCount}#${filtered.map(s => `${s.id}:${s.pinned ? 1 : 0}`).join(',')}`;
     const renderSingleRowHtml = (s, idx, { includeGroupHeader = true } = {}) => {
       let groupHeaderHtml = '';
@@ -494,7 +506,8 @@ export function createSessionListRenderer(deps = {}) {
         </div>
       ` : '';
 
-      return `${liveBannerHtml}${hostOfflineBannerHtml}${step6BannerHtml}`;
+      const relayTopHtml = renderHomeTopRelaysHtml();
+      return `${liveBannerHtml}${hostOfflineBannerHtml}${step6BannerHtml}${relayTopHtml}`;
     };
 
     const createElementFromHtml = html => {
@@ -554,9 +567,14 @@ export function createSessionListRenderer(deps = {}) {
       typeof documentRef?.createElement === 'function'
     ) {
       const langEn = getLangPref() === 'en' && typeof applyLangToDom === 'function';
+      const existingSettledSlot = viewport.querySelector?.('.list-settled-relays-slot') || null;
       if (existingBannersSlot && bannersKey !== lastRenderedBannersKey) {
         existingBannersSlot.innerHTML = buildBannersHtml();
         if (langEn) applyLangToDom(existingBannersSlot, 'en');
+        if (existingSettledSlot) {
+          existingSettledSlot.innerHTML = renderHomeSettledRelaysHtml();
+          if (langEn) applyLangToDom(existingSettledSlot, 'en');
+        }
         lastRenderedBannersKey = bannersKey;
       }
       const existingRowMap = new Map();
@@ -696,11 +714,13 @@ export function createSessionListRenderer(deps = {}) {
       }
     }
 
+    const settledRelaysHtml = renderHomeSettledRelaysHtml();
     viewport.innerHTML = `
         <div class="list-banners-slot">${bannersHtml}</div>
         <div class="session-list">
           ${rowsHtml || emptyStateHtml}
         </div>
+        <div class="list-settled-relays-slot">${settledRelaysHtml}</div>
       `;
     viewport.scrollTop = prevScrollTop;
     if (getLangPref() === 'en' && typeof applyLangToDom === 'function') {

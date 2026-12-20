@@ -1,6 +1,9 @@
 import { esc, formatBytes } from '../utils/format.ts';
 import { composerUsesCoarsePointer, shouldSendOnEnter } from '../utils/gestures.ts';
-import { compressImageFile } from '../utils/image-compress.js';
+async function lazyCompressImageFile(file) {
+  const mod = await import('../utils/image-compress.js');
+  return mod.compressImageFile(file);
+}
 import {
   hasOptimisticSyncedToWire,
   matchesOptimisticUserText,
@@ -91,7 +94,7 @@ export function createOutboxAndDraftsController(deps = {}) {
     sendPromptToActiveSession = () => {},
     renderAll = () => {},
     showToast = () => {},
-    compressImage = compressImageFile,
+    compressImage = lazyCompressImageFile,
     localStorageRef = typeof localStorage !== 'undefined' ? localStorage : null,
     sessionStorageRef = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
     documentRef = typeof document !== 'undefined' ? document : null,

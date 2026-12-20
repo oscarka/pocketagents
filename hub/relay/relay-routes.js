@@ -1,0 +1,81 @@
+/**
+ * Express-free HTTP route handler for PocketAgents Native Relay APIs (/api/relay/*).
+ * Strictly invoked behind Hub's Owner/Admin authentication gate in hub/server.js.
+ */
+
+export async function handleRelayApiRequest({ method, pathname, urlObj, body = {}, relayEngine }) {
+  if (!relayEngine) {
+    return { status: 503, json: { ok: false, error: 'Native relay engine not initialized' } }
+  }
+
+  if (method === 'GET' && pathname === '/api/relay/pair-plan') {
+    const plan = relayEngine.recommendPairing({
+      builderHostId: urlObj.searchParams.get('builderHostId') || '',
+      cwd: urlObj.searchParams.get('cwd') || '',
+      project: urlObj.searchParams.get('project') || '',
+      harness: urlObj.searchParams.get('harness') || 'antigravity-ide',
+    })
+    return { status: 200, json: plan }
+  }
+
+  if (method === 'GET' && pathname === '/api/relay/tasks') {
+    return {
+      status: 200,
+      json: { ok: true, relays: relayEngine.listRelaysForState() },
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/relay/tasks') {
+    const out = await relayEngine.startRelay(body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+
+  const taskMatch = /^\/api\/relay\/tasks\/([^/]+)(?:\/([a-z-]+))?$/.exec(pathname)
+  if (!taskMatch) {
+    return { status: 404, json: { ok: false, error: `Unknown relay endpoint: ${method} ${pathname}` } }
+  }
+
+  const relayId = decodeURIComponent(taskMatch[1])
+  const subAction = taskMatch[2] || ''
+
+  if (method === 'GET' && !subAction) {
+    const detail = relayEngine.getRelayDetail(relayId)
+    if (!detail) return { status: 404, json: { ok: false, error: '找不到该双机闭环任务' } }
+    return { status: 200, json: { ok: true, relay: detail } }
+  }
+
+  if (method !== 'POST') {
+    return { status: 405, json: { ok: false, error: 'Method not allowed' } }
+  }
+
+  if (subAction === 'confirm-scope') {
+    const out = await relayEngine.confirmScope(relayId, body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+  if (subAction === 'intervene') {
+    const out = await relayEngine.intervene(relayId, body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+  if (subAction === 'extend') {
+    const out = await relayEngine.extend(relayId, body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+  if (subAction === 'pause') {
+    const out = relayEngine.pauseRelay(relayId, body?.reason)
+    return { status: out.ok ? 200 : 404, json: out }
+  }
+  if (subAction === 'resume') {
+    const out = await relayEngine.resumeRelay(relayId, body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+  if (subAction === 'resolve-dispute') {
+    const out = await relayEngine.resolveDispute(relayId, body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+  if (subAction === 'settle') {
+    const out = await relayEngine.settleRelay(relayId, body || {})
+    return { status: out.ok ? 200 : 400, json: out }
+  }
+
+  return { status: 404, json: { ok: false, error: `Unknown relay action: ${subAction}` } }
+}
