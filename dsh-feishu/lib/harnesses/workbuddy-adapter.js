@@ -109,7 +109,7 @@ export function getWorkBuddyHome(overrideDir = '') {
   return wbDir
 }
 
-export function getWorkBuddySidecarSocketPath(workbuddyHome = getWorkBuddyHome()) {
+export function getWorkBuddySidecarSocketPath(workbuddyHome = getWorkBuddyHome(), { isolatedMode = false } = {}) {
   try {
     const endpointFile = path.join(workbuddyHome, 'wbipc', 'endpoint.json')
     if (fs.existsSync(endpointFile)) {
@@ -121,6 +121,12 @@ export function getWorkBuddySidecarSocketPath(workbuddyHome = getWorkBuddyHome()
     }
   } catch {
     // ignore wbipc/endpoint.json read errors
+  }
+
+  // In isolatedMode (multi-tenant member context), NEVER fall back to scanning global /tmp/wb-*
+  // which belongs to the host Admin's running WorkBuddy Desktop app!
+  if (isolatedMode) {
+    return ''
   }
 
   if (process.platform === 'win32') {
@@ -867,8 +873,9 @@ export class WorkBuddyAdapter {
     this.label = 'WorkBuddy'
     this.icon = '🐼'
     this.workbuddyHome = getWorkBuddyHome(options.workbuddyHome)
+    this.isolatedMode = Boolean(options.isolatedMode)
     this.binaryPath = options.binaryPath !== undefined ? options.binaryPath : findWorkBuddyBinary()
-    this.sidecarSocketPath = options.sidecarSocketPath || getWorkBuddySidecarSocketPath(this.workbuddyHome)
+    this.sidecarSocketPath = options.sidecarSocketPath || getWorkBuddySidecarSocketPath(this.workbuddyHome, { isolatedMode: this.isolatedMode })
     this.hasExplicitEndpoint = Boolean(options.acpEndpoint || process.env.WORKBUDDY_ACP_ENDPOINT)
     this.defaultEndpoint = options.acpEndpoint || process.env.WORKBUDDY_ACP_ENDPOINT || ''
     this.fetchImpl = options.fetchImpl || globalThis.fetch
@@ -1338,21 +1345,23 @@ export class WorkBuddyAdapter {
   async _resolveDefaultAcpEndpoint(targetCwd = '') {
     if (this.defaultEndpoint) return this.defaultEndpoint
 
-    try {
-      const sidecarList = await this.querySidecarImpl(this.sidecarSocketPath, 'session.list', {})
-      if (sidecarList?.acpEndpoint && typeof sidecarList.acpEndpoint === 'string') {
-        this.defaultEndpoint = sidecarList.acpEndpoint
-        return sidecarList.acpEndpoint
-      }
-      const sessions = Array.isArray(sidecarList) ? sidecarList : (sidecarList?.sessions || [])
-      for (const s of sessions) {
-        if (s?.acpEndpoint) {
-          this.defaultEndpoint = s.acpEndpoint
-          return s.acpEndpoint
+    if (this.sidecarSocketPath) {
+      try {
+        const sidecarList = await this.querySidecarImpl(this.sidecarSocketPath, 'session.list', {})
+        if (sidecarList?.acpEndpoint && typeof sidecarList.acpEndpoint === 'string') {
+          this.defaultEndpoint = sidecarList.acpEndpoint
+          return sidecarList.acpEndpoint
         }
+        const sessions = Array.isArray(sidecarList) ? sidecarList : (sidecarList?.sessions || [])
+        for (const s of sessions) {
+          if (s?.acpEndpoint) {
+            this.defaultEndpoint = s.acpEndpoint
+            return s.acpEndpoint
+          }
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
 
     if (this.binaryPath && typeof this.spawnImpl === 'function') {
@@ -2249,22 +2258,24 @@ export class WorkBuddyAdapter {
   async listSessions({ now = Date.now(), sessionSyncPolicy = null } = {}) {
     if (!this.isAvailable() && this.runtimeSessions.size === 0) return []
 
-    try {
-      const sidecarList = await this.querySidecarImpl(this.sidecarSocketPath, 'session.list', {})
-      const activeSidecarSessions = Array.isArray(sidecarList) ? sidecarList : (sidecarList?.sessions || [])
-      for (const s of activeSidecarSessions) {
-        const rawId = s?.sessionId || s?.id
-        if (!rawId || this.deletedIds.has(rawId)) continue
-        if (s.acpEndpoint && !this.defaultEndpoint) {
-          this.defaultEndpoint = s.acpEndpoint
+    if (this.sidecarSocketPath) {
+      try {
+        const sidecarList = await this.querySidecarImpl(this.sidecarSocketPath, 'session.list', {})
+        const activeSidecarSessions = Array.isArray(sidecarList) ? sidecarList : (sidecarList?.sessions || [])
+        for (const s of activeSidecarSessions) {
+          const rawId = s?.sessionId || s?.id
+          if (!rawId || this.deletedIds.has(rawId)) continue
+          if (s.acpEndpoint && !this.defaultEndpoint) {
+            this.defaultEndpoint = s.acpEndpoint
+          }
+          this._ensureRuntimeEntry(rawId, {
+            acpEndpoint: s.acpEndpoint || this.defaultEndpoint,
+            cwd: s.cwd || process.cwd(),
+          })
         }
-        this._ensureRuntimeEntry(rawId, {
-          acpEndpoint: s.acpEndpoint || this.defaultEndpoint,
-          cwd: s.cwd || process.cwd(),
-        })
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
 
     const pinnedFallbackMap = this._readPinnedMap()

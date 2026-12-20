@@ -297,7 +297,7 @@ export function createSessionListRenderer(deps = {}) {
     try {
       step6Dismissed = storage?.getItem('dsh_step6_qr_dismissed') === '1';
     } catch { }
-    const showStep6Banner = !isDemoMode && (hubState.hosts || []).length > 0 && !step6Dismissed;
+    const showStep6Banner = !isDemoMode && hubState?.role !== 'member' && (hubState.hosts || []).length > 0 && !step6Dismissed;
     const bannerKey = pendingAppInfo
       ? `${pendingAppInfo.host.hostId}:${pendingAppInfo.app.code}:${pendingAppInfo.app.kind || ''}:${pendingAppInfo.app.promptTitle || ''}:${pendingAppInfo.app.settling ? 1 : 0}:${pendingAppInfo.app.lastError || ''}`
       : '';
@@ -691,9 +691,28 @@ export function createSessionListRenderer(deps = {}) {
             </div>
           `;
       } else if (hostsCount === 0) {
-        emptyStateHtml = renderAddHostPanelHtml({ isEmptyState: true });
+        emptyStateHtml = hubState?.role === 'member'
+          ? `
+            <div style="padding:48px 20px;text-align:center;">
+              <div style="font-size:30px;margin-bottom:8px;">💻</div>
+              <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">暂未分配可用电脑</div>
+              <div style="font-size:12.5px;color:var(--muted);">请联系管理员在手机上为你勾选要共享的电脑</div>
+            </div>
+          `
+          : renderAddHostPanelHtml({ isEmptyState: true });
       } else if (allSessions.length === 0) {
-        emptyStateHtml = `
+        emptyStateHtml = hubState?.role === 'member'
+          ? `
+            <div style="padding:44px 20px;text-align:center;">
+              <div style="font-size:32px;margin-bottom:8px;">👋</div>
+              <div style="font-size:15.5px;font-weight:700;color:var(--text);margin-bottom:6px;">欢迎进入你的专属对话空间</div>
+              <div style="font-size:12.5px;color:var(--muted);margin-bottom:16px;line-height:1.55;">你的对话记录与文件完全独立，仅你自己可见。<br/>点击下方即可开始第一个对话。</div>
+              <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+                <button class="pill-action-btn primary" onclick="openNewTaskSheet()">＋ 开始新对话</button>
+              </div>
+            </div>
+          `
+          : `
             <div style="padding:40px 20px;text-align:center;">
               <div style="font-size:30px;margin-bottom:8px;">✨</div>
               <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">电脑已接入，还没有对话记录</div>

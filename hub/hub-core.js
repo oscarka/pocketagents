@@ -24,6 +24,7 @@ import { pushServiceMethods } from './core/push-service.js'
 import { sessionSyncMethods } from './core/session-sync.js'
 import { commandsAndSharesMethods } from './core/commands-and-shares.js'
 import { fastFsTunnelMethods } from './core/fast-fs-tunnel.js'
+import { memberAccessMethods } from './core/member-access.js'
 import { PersistentTranscriptStore } from './core/transcript-store.js'
 
 export class HubCore {
@@ -92,6 +93,10 @@ export class HubCore {
     this.deviceApprovalEnabled = Boolean(deviceApprovalEnabled)
     this.trustedDevices = new Map()
     this.pendingDeviceLogins = new Map()
+    this.members = new Map()
+    this.sessionOwners = new Map()
+    this.commandOwnersById = new Map()
+    this.memberSseDisconnectors = new Map()
     this.sseListeners = new Set()
     this.hostCommandListeners = new Set()
     this.hostFsListeners = new Set()
@@ -192,7 +197,12 @@ export class HubCore {
     }
   }
 
-  onStateChange(listener) {
+  onStateChange(listener, { isMember = false } = {}) {
+    if (isMember) {
+      if (!this.memberSseListeners) this.memberSseListeners = new Set()
+      this.memberSseListeners.add(listener)
+      return () => this.memberSseListeners.delete(listener)
+    }
     this.sseListeners.add(listener)
     return () => this.sseListeners.delete(listener)
   }
@@ -298,13 +308,27 @@ export class HubCore {
     this.stateSeq += 1
     this._cachedFullStateFull = null
     this._cachedFullStateLite = null
-    if (this.sseListeners.size === 0) return
-    const fullState = this.getFullState()
-    for (const listener of this.sseListeners) {
-      try {
-        listener(event, fullState)
-      } catch {
-        // ignore listener error
+    this._memberStateCache?.clear?.()
+    const hasAdminListeners = this.sseListeners.size > 0
+    const hasMemberListeners = Boolean(this.memberSseListeners && this.memberSseListeners.size > 0)
+    if (!hasAdminListeners && !hasMemberListeners) return
+    if (hasAdminListeners) {
+      const fullState = this.getFullState()
+      for (const listener of this.sseListeners) {
+        try {
+          listener(event, fullState)
+        } catch {
+          // ignore listener error
+        }
+      }
+    }
+    if (hasMemberListeners) {
+      for (const listener of this.memberSseListeners) {
+        try {
+          listener(event, null)
+        } catch {
+          // ignore listener error
+        }
       }
     }
   }
@@ -320,4 +344,5 @@ Object.assign(
   sessionSyncMethods,
   commandsAndSharesMethods,
   fastFsTunnelMethods,
+  memberAccessMethods,
 )

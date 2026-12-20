@@ -41,6 +41,7 @@ export function createSyncEngine(deps = {}) {
     clearHomeScreenAppBadge = () => {},
     onSseConnectGoalCopilotProbe = () => {},
     onFastApprovalUpdate = null,
+    onAuthRevoked = null,
     EventSourceImpl = typeof EventSource !== 'undefined' ? EventSource : null,
     storage = typeof localStorage !== 'undefined' ? localStorage : null,
     sessionStoreRef = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
@@ -674,6 +675,17 @@ export function createSyncEngine(deps = {}) {
         if (sseSource !== thisSource) return;
         sseRotatingUntil = now() + 5000;
         connectSSE();
+      });
+      thisSource.addEventListener('auth_revoked', evt => {
+        if (sseSource !== thisSource) return;
+        let reason = 'member_revoked';
+        try {
+          const parsed = evt?.data ? JSON.parse(evt.data) : null;
+          if (parsed?.reason) reason = String(parsed.reason);
+        } catch { }
+        closeSSE();
+        setAuthLockConfirmed(true);
+        try { onAuthRevoked?.(reason); } catch { }
       });
       thisSource.addEventListener('approval_fast', evt => {
         if (sseSource !== thisSource) return;

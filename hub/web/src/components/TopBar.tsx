@@ -1,11 +1,18 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 
 export function TopBar() {
   const [walkState, setWalkState] = useState<{ active: boolean; phase: string }>({
     active: Boolean((window as any).__dshWalkModeOpen),
     phase: 'idle',
   });
+  const [isMemberRole, setIsMemberRole] = useState<boolean>(() =>
+    (window as any).__dshLastHubState?.role === 'member',
+  );
+  const [memberHostCount, setMemberHostCount] = useState<number>(() =>
+    Array.isArray((window as any).__dshLastHubState?.hosts) ? (window as any).__dshLastHubState.hosts.length : 0,
+  );
 
   useEffect(() => {
     const onWalkState = (ev: any) => {
@@ -15,9 +22,26 @@ export function TopBar() {
         phase: String(detail.phase || 'idle'),
       });
     };
+    const onHubState = (ev: any) => {
+      const st = ev?.detail || (window as any).__dshLastHubState;
+      setIsMemberRole(st?.role === 'member');
+      setMemberHostCount(Array.isArray(st?.hosts) ? st.hosts.length : 0);
+    };
     window.addEventListener('dsh:walk-state', onWalkState);
-    return () => window.removeEventListener('dsh:walk-state', onWalkState);
+    window.addEventListener('dsh:hub-state', onHubState);
+    return () => {
+      window.removeEventListener('dsh:walk-state', onWalkState);
+      window.removeEventListener('dsh:hub-state', onHubState);
+    };
   }, []);
+
+  useEffect(() => {
+    const lang = getLangPref();
+    if (lang === 'en') {
+      const el = document.getElementById('mobileTopHostBtn');
+      if (el) applyLangToDom(el, lang);
+    }
+  }, [isMemberRole, memberHostCount]);
 
   return (
     <Fragment>
@@ -27,44 +51,51 @@ export function TopBar() {
           <button
             type="button"
             class="host-switcher-btn"
-            onClick={() => (window as any).openHostSheet?.()}
+            onClick={() => {
+              if (isMemberRole && memberHostCount <= 1) return;
+              (window as any).openHostSheet?.();
+            }}
           >
             <span class="status-dot" id="topHostDot"></span>
             <span class="host-switcher-name" id="topHostName">
               连接中...
             </span>
-            <span class="host-switcher-caret">▾</span>
+            {(!isMemberRole || memberHostCount > 1) && <span class="host-switcher-caret">▾</span>}
           </button>
-          <button
-            type="button"
-            id="turboBadgeBtn"
-            onClick={() => (window as any).openTurboGuideSheet?.()}
-            style="border:1px solid #a7f3d0;background:#ecfdf5;color:#059669;border-radius:999px;padding:4px 9px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;"
-          >
-            ⚡ 极速
-          </button>
+          {!isMemberRole && (
+            <button
+              type="button"
+              id="turboBadgeBtn"
+              onClick={() => (window as any).openTurboGuideSheet?.()}
+              style="border:1px solid #a7f3d0;background:#ecfdf5;color:#059669;border-radius:999px;padding:4px 9px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;"
+            >
+              ⚡ 极速
+            </button>
+          )}
         </div>
         <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-          <button
-            type="button"
-            id="topWalkModeBtn"
-            class={`top-walk-btn ${walkState.active ? `active phase-${walkState.phase}` : ''}`}
-            aria-label="边走边听"
-            title={walkState.active ? '边走边听运行中 · 点击展开' : '开启边走边听'}
-            onClick={() => {
-              if (typeof (window as any).switchTab === 'function') {
-                (window as any).switchTab('ai');
-              } else {
-                (window as any).openWalkMode?.();
-              }
-            }}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
-              <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
-            </svg>
-            {walkState.active && <span class="top-walk-live-dot" />}
-          </button>
+          {!isMemberRole && (
+            <button
+              type="button"
+              id="topWalkModeBtn"
+              class={`top-walk-btn ${walkState.active ? `active phase-${walkState.phase}` : ''}`}
+              aria-label="边走边听"
+              title={walkState.active ? '边走边听运行中 · 点击展开' : '开启边走边听'}
+              onClick={() => {
+                if (typeof (window as any).switchTab === 'function') {
+                  (window as any).switchTab('ai');
+                } else {
+                  (window as any).openWalkMode?.();
+                }
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+                <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+              </svg>
+              {walkState.active && <span class="top-walk-live-dot" />}
+            </button>
+          )}
           <button
             type="button"
             data-lang-toggle="1"

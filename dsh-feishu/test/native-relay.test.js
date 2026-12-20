@@ -396,3 +396,72 @@ test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guard
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('Member sharing isolation: non-admin members see relays:[] and get 403 on all /api/relay/* & relay host commands', async () => {
+  const token = 'admin-relay-member-token-999'
+  const hub = new HubCore({ tokenSecret: token })
+  const created = createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  const req = (method, url, { tok = token, body = {} } = {}) =>
+    created.dispatchRequest({
+      method,
+      url,
+      headers: { authorization: `Bearer ${tok}`, 'user-agent': 'PocketAgentsTest/1.0' },
+      body,
+      remoteAddress: '127.0.0.1',
+    })
+
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      supportsMemberIsolation: true,
+      workspaces: [{ name: 'demo', cwd: '/Users/cc/demo' }],
+      tasks: [{ id: 'agy-ide:1', harness: 'antigravity-ide', cwd: '/Users/cc/demo', status: 'idle', title: 'work' }],
+      approvals: [],
+    },
+  })
+  // Admin has an active relay
+  hub.nativeRelay.store.createRelay({
+    goal: 'Admin secret relay',
+    project: 'demo',
+    builder: { hostId: 'mac-air', hostName: 'Air' },
+    verifier: { hostId: 'mac-air', hostName: 'Air' },
+  })
+
+  // Create family member & obtain member device token
+  const createMem = await req('POST', '/api/members', {
+    body: { name: 'FamilyMember', allowedHostIds: ['mac-air'], allowedHarnesses: ['dsh'], permissionMode: 'sandbox_auto' },
+  })
+  assert.equal(createMem.status, 200)
+  const memAuth = await req('POST', '/api/auth/verify', {
+    tok: createMem.json.member.accessPassword,
+    body: { deviceId: 'family-phone-1' },
+  })
+  const memToken = memAuth.json.deviceToken
+  assert.ok(memToken)
+
+  // 1. Member /api/state returns relays: [] (zero leakage of admin relays)
+  const memState = await req('GET', '/api/state', { tok: memToken })
+  assert.equal(memState.status, 200)
+  assert.deepEqual(memState.json.relays, [])
+
+  // 2. Member blocked (403) on every /api/relay/* endpoint
+  const rList = await req('GET', '/api/relay/tasks', { tok: memToken })
+  const rPair = await req('GET', '/api/relay/pair-plan?builderHostId=mac-air', { tok: memToken })
+  const rStart = await req('POST', '/api/relay/tasks', { tok: memToken, body: { goal: 'hack', builderHostId: 'mac-air' } })
+  assert.equal(rList.status, 403)
+  assert.equal(rPair.status, 403)
+  assert.equal(rStart.status, 403)
+
+  // 3. Member blocked (403) from sending relay host commands
+  const rCmd = await req('POST', '/api/hosts/mac-air/command', {
+    tok: memToken,
+    body: { type: 'relay_prepare_worktree', cwd: '/Users/cc/demo', branch: 'agent/hack' },
+  })
+  assert.equal(rCmd.status, 403)
+
+  // 4. Admin STILL sees the relay cleanly
+  const adminList = await req('GET', '/api/relay/tasks', { tok: token })
+  assert.equal(adminList.status, 200)
+  assert.equal(adminList.json.relays.length, 1)
+})

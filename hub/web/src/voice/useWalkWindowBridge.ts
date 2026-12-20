@@ -112,6 +112,10 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   const refreshConfigInFlightRef = useRef<Promise<void> | null>(null);
 
   const refreshConfig = async (silent = false) => {
+    const lastRole = (window as any).__dshLastHubState?.role;
+    if (lastRole === 'member' || (silent && lastRole !== 'admin')) {
+      return;
+    }
     if (refreshConfigInFlightRef.current) {
       return refreshConfigInFlightRef.current;
     }
@@ -300,6 +304,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   // Expose global openers & chat BYOK helpers on window
   useEffect(() => {
     (window as any).openWalkMode = (opts?: { minimized?: boolean }) => {
+      if ((window as any).__dshLastHubState?.role === 'member') return;
       setWalkOpen(true);
       if (opts?.minimized) {
         setWalkExpanded(false);
@@ -323,6 +328,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
       setWalkOpen(false);
     };
     (window as any).openVoiceLab = (tab?: 'models' | 'walk' | 'chat' | 'simple' | 'profiles' | 'keys' | 'bench' | 'add' | 'list') => {
+      if ((window as any).__dshLastHubState?.role === 'member') return;
       setSoundCheckMsg(null);
       setLabEditCredId('');
       const nextView =
@@ -1017,13 +1023,34 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
       return true;
     };
 
-    // Initial background sync once authenticated (fast hydration so Chat 🔊 Listen always uses cloud TTS)
+    // Initial background sync once confirmed as Admin (never triggers 403 for shared members)
+    let voiceBootSynced = false;
+    const tryBootRefresh = () => {
+      if (voiceBootSynced) return;
+      if ((window as any).__dshLastHubState?.role === 'admin') {
+        voiceBootSynced = true;
+        void refreshConfig(true);
+      }
+    };
+    const onHubStateForVoice = (ev: any) => {
+      const role = ev?.detail?.role || (window as any).__dshLastHubState?.role;
+      if (role === 'admin') {
+        tryBootRefresh();
+      } else if (role === 'member') {
+        voiceBootSynced = false;
+        setWalkOpen(false);
+        setWalkExpanded(false);
+        setLabOpen(false);
+      }
+    };
+    window.addEventListener('dsh:hub-state', onHubStateForVoice);
     const initTimer = setTimeout(() => {
-      void refreshConfig(true);
-    }, 120);
+      tryBootRefresh();
+    }, 150);
 
     return () => {
       clearTimeout(initTimer);
+      window.removeEventListener('dsh:hub-state', onHubStateForVoice);
       clearFgResumeTimer();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisSyncNative);

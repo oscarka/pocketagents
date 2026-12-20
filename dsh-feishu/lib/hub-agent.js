@@ -89,6 +89,7 @@ import {
   hasNativeAlwaysAllowOption,
   HostPermissionPolicyStore,
 } from './permission-policy.js'
+import { MemberIsolationManager } from './member-isolation.js'
 import { redactText, safeError } from './redact.js'
 
 function redactDeepBounded(val, depth = 0) {
@@ -217,7 +218,7 @@ export function computeSingleTaskSig(t) {
   const pte = Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : []
   const lastPte = pte.at(-1)
   const pteSig = `${pte.length}:${lastPte?.at || ''}:${lastPte?.tool || ''}:${lastPte?.result?.status || ''}:${Array.isArray(lastPte?.result?.items) ? lastPte.result.items.length : 0}:${lastPte?.result?.topic?.status || ''}:${lastPte?.result?.topic?.current_round ?? ''}:${lastPte?.result?.verdict || ''}:${lastPte?.result?.video?.ok ? 1 : 0}:${lastPte?.result?.screenshot_count || 0}`
-  return `${t.id}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pteSig}:${t.model || ''}:${t.pendingApproval?.code || ''}`
+  return `${t.id}:${t.ownerMemberId || ''}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pteSig}:${t.model || ''}:${t.pendingApproval?.code || ''}`
 }
 
 export function computeBridgeMetaSig(bridgeState = {}) {
@@ -241,7 +242,10 @@ export function computeBridgeMetaSig(bridgeState = {}) {
   const mcKeys = bridgeState.modelCatalog && typeof bridgeState.modelCatalog === 'object'
     ? Object.entries(bridgeState.modelCatalog).map(([k, v]) => `${k}:${Array.isArray(v?.models) ? v.models.length : (Array.isArray(v) ? v.length : 0)}:${v?.defaultLabel || ''}`).join('|')
     : ''
-  return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsSig}#${pluginsSig}#${paPluginsSig}#${agyStatusSig}#${permPolSig}#${mcKeys}`
+  const memWsSig = bridgeState.memberWorkspaces && typeof bridgeState.memberWorkspaces === 'object'
+    ? Object.entries(bridgeState.memberWorkspaces).sort().map(([k, arr]) => `${k}:${Array.isArray(arr) ? arr.map(w => w?.cwd || '').join(',') : ''}`).join('|')
+    : ''
+  return `${bridgeState.agentVersion || ''}:${Boolean(bridgeState.remoteActive)}:${Boolean(bridgeState.feishuConnected)}:${wsSig}#${pluginsSig}#${paPluginsSig}#${agyStatusSig}#${permPolSig}#${mcKeys}#${memWsSig}`
 }
 
 function compactSingleTaskForHeartbeat(task, { isHotSession, isWithin24h = false }) {
@@ -470,6 +474,7 @@ export class HubAgent {
     bootEpochMs = Date.now(),
     harnessRouter = undefined,
     heartbeatTimeoutMs = 12_000,
+    memberIsolation = undefined,
   }) {
     this.config = config
     this.bridge = bridge
@@ -486,6 +491,16 @@ export class HubAgent {
       dshHome: this.config?.dshHome,
       persist: Boolean(this.config?.dshHome),
       logger: this.logger,
+    })
+    this.memberIsolation = memberIsolation || new MemberIsolationManager({
+      baseDshHome: this.config?.dshHome,
+      sharedWorkspacesRoot: this.config?.sharedWorkspacesRoot || '',
+      execImpl: this.execImpl,
+      fetchImpl: this.fetch,
+      logger: this.logger,
+      onStateChange: () => {
+        this.scheduleFollowUpTick?.(250)
+      },
     })
     this.sessionSyncPolicy = this._loadInitialSessionSyncPolicy()
     this.autoApprovingAgyCodes = new Set()
@@ -879,6 +894,11 @@ export class HubAgent {
       } catch {
         // ignore adapter shutdown errors
       }
+    }
+    try {
+      this.memberIsolation?.shutdown?.()
+    } catch {
+      // ignore member isolation shutdown errors
     }
   }
 
@@ -1536,6 +1556,7 @@ export class HubAgent {
     if (!Array.isArray(tasks) || tasks.length === 0) return prewarmed
     const extraRoots = this.resolveExtraArtifactRoots()
     for (const task of tasks) {
+      if (task?.ownerMemberId) continue
       if (prewarmed.length >= 2) break
       const arts = Array.isArray(task?.artifacts) ? task.artifacts : []
       for (const art of arts) {
@@ -1593,6 +1614,28 @@ export class HubAgent {
     // Lock WebRTC P2P file stream strictly to the workspace cwd/agentId bound when the authenticated offer was created
     const lockedCwd = ctx.cwd || req.cwd || ''
     const lockedAgentId = ctx.agentId || req.agentId || ''
+    const lockedMemberId = String(ctx.ownerMemberId || req.ownerMemberId || '').trim()
+    if (lockedMemberId) {
+      const memCwd = this.memberIsolation.resolveConfinedWorkspaceCwd(lockedMemberId, lockedCwd, ctx.memberSlug || req.memberSlug || '')
+      if (!memCwd.ok) {
+        return { ok: false, status: 403, error: memCwd.error || '无权访问该目录' }
+      }
+      return prepareWorkspaceFileStream(memCwd.rootCwd, String(req.path || ''), {
+        rangeHeader: String(req.rangeHeader || ''),
+        thumb: Boolean(req.thumb),
+        transcode: Boolean(req.transcode),
+        fastPreview: Boolean(req.fastPreview),
+        download: Boolean(req.download),
+        raw: Boolean(req.raw),
+        skipChunkCap: true,
+        dshHome: memCwd.ctx?.dshHome || '',
+        extraRoots: [],
+        sessionReferencedFiles: new Set(),
+        strictRootDenied: true,
+        strictWorkspaceOnly: true,
+        execImpl: this.execImpl,
+      })
+    }
     const { rootCwd, denied } = await this.resolveTrustedFsRootCwd(lockedCwd, lockedAgentId)
     const sessionReferencedFiles = await this.collectSessionReferencedFiles(lockedAgentId)
     return prepareWorkspaceFileStream(rootCwd, String(req.path || ''), {
@@ -1679,16 +1722,47 @@ export class HubAgent {
       this.handledFsReqIds.delete(oldest)
     }
     const op = String(fsReq.op || 'read')
-    const { rootCwd, denied: strictRootDenied } = await this.resolveTrustedFsRootCwd(fsReq.cwd, fsReq.agentId, {
-      allowBrowseOutsideWorkspaces: op === 'list',
-    })
+    const ownerMemberId = String(fsReq.ownerMemberId ?? '').trim()
+    const memberSlug = String(fsReq.memberSlug ?? '').trim()
+    let rootCwd = ''
+    let strictRootDenied = false
+    let memberDshHomeForFs = ''
     const targetUrl = `${this.config.hubUrl.replace(/\/+$/, '')}/api/fs-tunnel/${encodeURIComponent(reqId)}`
+    if (ownerMemberId) {
+      const memCwd = this.memberIsolation.resolveConfinedWorkspaceCwd(ownerMemberId, fsReq.cwd || '', memberSlug)
+      if (!memCwd.ok) {
+        await this.fetch(targetUrl, {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify({
+            meta: {
+              ok: false,
+              status: 403,
+              error: memCwd.error || '无权访问该目录',
+              hostId: this.config.hostId,
+              agentId: fsReq.agentId || '',
+            },
+          }),
+        }).catch(() => {})
+        return
+      }
+      rootCwd = memCwd.rootCwd
+      strictRootDenied = true
+      memberDshHomeForFs = memCwd.ctx?.dshHome || ''
+    } else {
+      const resolvedRoot = await this.resolveTrustedFsRootCwd(fsReq.cwd, fsReq.agentId, {
+        allowBrowseOutsideWorkspaces: op === 'list',
+      })
+      rootCwd = resolvedRoot.rootCwd
+      strictRootDenied = resolvedRoot.denied
+    }
 
     try {
       if (op === 'rtc_offer') {
         const rtcAns = await this.ensureWebRtcServer().acceptOffer(String(fsReq.sdp || ''), {
           cwd: rootCwd,
           agentId: fsReq.agentId || '',
+          ...(ownerMemberId ? { ownerMemberId, memberSlug } : {}),
         })
         await this.fetch(targetUrl, {
           method: 'POST',
@@ -1722,14 +1796,17 @@ export class HubAgent {
         return
       }
 
-      const extraRoots = this.resolveExtraArtifactRoots()
-      const sessionReferencedFiles = await this.collectSessionReferencedFiles(fsReq.agentId || '')
+      const extraRoots = ownerMemberId ? [] : this.resolveExtraArtifactRoots()
+      const sessionReferencedFiles = ownerMemberId ? new Set() : await this.collectSessionReferencedFiles(fsReq.agentId || '')
+      const effectiveFsDshHome = ownerMemberId ? memberDshHomeForFs : (this.config?.dshHome || '')
+      const strictWorkspaceOnly = Boolean(ownerMemberId)
 
       if (op === 'read') {
         const readMeta = await readWorkspaceFileFastMeta(rootCwd, String(fsReq.path || ''), {
           extraRoots,
           sessionReferencedFiles,
           strictRootDenied,
+          strictWorkspaceOnly,
           execImpl: this.execImpl,
         })
         await this.fetch(targetUrl, {
@@ -1752,10 +1829,11 @@ export class HubAgent {
           item: 'index.m3u8',
           raw: Boolean(fsReq.raw),
           quality: String(fsReq.quality || ''),
-          dshHome: this.config?.dshHome || '',
+          dshHome: effectiveFsDshHome,
           extraRoots,
           sessionReferencedFiles,
           strictRootDenied,
+          strictWorkspaceOnly,
           execImpl: this.execImpl,
         })
         if (this.abortedFsReqIds.has(reqId)) return
@@ -1780,10 +1858,11 @@ export class HubAgent {
             item: String(fsReq.segment || ''),
             raw: Boolean(fsReq.raw),
             quality: String(fsReq.quality || ''),
-            dshHome: this.config?.dshHome || '',
+            dshHome: effectiveFsDshHome,
             extraRoots,
             sessionReferencedFiles,
             strictRootDenied,
+            strictWorkspaceOnly,
             execImpl: this.execImpl,
           })
           : await openWorkspaceFileStream(rootCwd, String(fsReq.path || ''), {
@@ -1794,10 +1873,11 @@ export class HubAgent {
             fastPreview: Boolean(fsReq.fastPreview),
             download: Boolean(fsReq.download),
             raw: Boolean(fsReq.raw),
-            dshHome: this.config?.dshHome || '',
+            dshHome: effectiveFsDshHome,
             extraRoots,
             sessionReferencedFiles,
             strictRootDenied,
+            strictWorkspaceOnly,
             execImpl: this.execImpl,
           })
       if (this.abortedFsReqIds.has(reqId)) return
@@ -2392,8 +2472,36 @@ export class HubAgent {
           }
         }
       }
-      bridgeState.taskCount = (bridgeState.tasks || []).length
-      bridgeState.runningCount = (bridgeState.tasks || []).filter(t => t.status === 'running').length
+      // Collect physically isolated member sessions & workspaces for assigned shared members
+      try {
+        const memState = await this.memberIsolation.collectMemberState({
+          syncPolicy: this.sessionSyncPolicy,
+          now: capturedAt,
+        })
+        if (Array.isArray(memState.tasks) && memState.tasks.length > 0) {
+          for (const mt of memState.tasks) {
+            if (!mt?.id) continue
+            const uniqueKey = `${mt.ownerMemberId || ''}:${mt.id}`
+            if (!existingIds.has(uniqueKey)) {
+              bridgeState.tasks.push(mt)
+              existingIds.add(uniqueKey)
+            }
+          }
+        }
+        if (Array.isArray(memState.approvals) && memState.approvals.length > 0) {
+          if (!Array.isArray(bridgeState.approvals)) bridgeState.approvals = []
+          for (const ma of memState.approvals) {
+            if (ma?.code) bridgeState.approvals.push(ma)
+          }
+        }
+        bridgeState.memberWorkspaces = memState.memberWorkspaces || {}
+      } catch {
+        bridgeState.memberWorkspaces = {}
+      }
+      bridgeState.supportsMemberIsolation = true
+      const adminOnlyTasks = (bridgeState.tasks || []).filter(t => !t?.ownerMemberId)
+      bridgeState.taskCount = adminOnlyTasks.length
+      bridgeState.runningCount = adminOnlyTasks.filter(t => t.status === 'running').length
       bridgeState.workspaces = [...wsSet]
       bridgeState.agentVersion = AGENT_VERSION
       bridgeState.permissionPolicy = this.permissionPolicyStore.getPublicSnapshot()
@@ -2603,6 +2711,8 @@ export class HubAgent {
                     remoteActive: outboundBridgeState.remoteActive,
                     feishuConnected: outboundBridgeState.feishuConnected,
                     workspaces: outboundBridgeState.workspaces,
+                    memberWorkspaces: outboundBridgeState.memberWorkspaces,
+                    supportsMemberIsolation: Boolean(outboundBridgeState.supportsMemberIsolation),
                     modelCatalog: outboundBridgeState.modelCatalog,
                     antigravityPlugins: outboundBridgeState.antigravityPlugins,
                     pocketagentsPlugins: Array.isArray(outboundBridgeState.pocketagentsPlugins)
@@ -2771,6 +2881,13 @@ export class HubAgent {
           }
         }
       }
+      if (Array.isArray(data.assignedMembers)) {
+        const mSync = this.memberIsolation.syncAssignedMembers(data.assignedMembers)
+        if (mSync.changed) {
+          this.resetHeartbeatSyncAnchor()
+          this.scheduleFollowUpTick?.(120)
+        }
+      }
       if (Array.isArray(data.pushSubscriptionsBackup) && data.pushSubscriptionsBackup.length > 0) {
         this.cachedPushSubscriptions = data.pushSubscriptionsBackup
       }
@@ -2818,6 +2935,7 @@ export class HubAgent {
           this.pendingResults.push({
             id: cmd.id,
             type: cmd.type,
+            ...(cmd.ownerMemberId ? { ownerMemberId: String(cmd.ownerMemberId) } : {}),
             at: Date.now(),
             ...outcome,
           })
@@ -3008,6 +3126,9 @@ export class HubAgent {
   async handleHubCommand(cmd) {
     const type = String(cmd?.type ?? '')
     try {
+      if (cmd?.ownerMemberId && String(cmd.ownerMemberId).trim()) {
+        return await this.memberIsolation.executeMemberCommand(cmd)
+      }
       switch (type) {
         case 'export_snapshot': {
           const { buffer, meta } = await createSnapshotBuffer(this.config.dshHome, {

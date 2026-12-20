@@ -27,6 +27,9 @@ export function BottomTabs() {
   const [approvalCount, setApprovalCount] = useState(() =>
     countPendingApprovals((window as any).__dshLastHubState),
   );
+  const [isMemberRole, setIsMemberRole] = useState<boolean>(() =>
+    (window as any).__dshLastHubState?.role === 'member',
+  );
 
   useEffect(() => {
     const onWalk = (ev: any) => {
@@ -34,7 +37,9 @@ export function BottomTabs() {
       setWalkState({ active: Boolean(d.active), phase: String(d.phase || 'idle') });
     };
     const onHub = (ev: any) => {
-      setApprovalCount(countPendingApprovals(ev?.detail || (window as any).__dshLastHubState));
+      const st = ev?.detail || (window as any).__dshLastHubState;
+      setApprovalCount(countPendingApprovals(st));
+      setIsMemberRole(st?.role === 'member');
     };
     const onVoiceCfg = (ev: any) => {
       setVoiceReady(hasReadyCloudVoiceConfig(ev?.detail || (window as any).__dshVoiceConfig));
@@ -55,13 +60,13 @@ export function BottomTabs() {
     };
   }, []);
 
-  const showAiOrb = voiceReady || activeTab === 'ai';
+  const showAiOrb = !isMemberRole && (voiceReady || activeTab === 'ai');
 
   useEffect(() => {
     if (footerRef.current) {
       applyLangToDom(footerRef.current, getLangPref());
     }
-  }, [showAiOrb]);
+  }, [showAiOrb, isMemberRole]);
 
   return (
     <footer class="bottom-tabs" ref={footerRef}>
@@ -123,8 +128,8 @@ export function BottomTabs() {
         id="tab-settings"
         onClick={() => (window as any).switchTab?.('settings')}
       >
-        <span class="icon">⚙️</span>
-        <span>设备与设置</span>
+        <span class="icon">{isMemberRole ? '👤' : '⚙️'}</span>
+        <span>{isMemberRole ? '我的' : '设备与设置'}</span>
       </button>
     </footer>
   );

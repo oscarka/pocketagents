@@ -1,0 +1,1066 @@
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { decorateTaskMetadata } from './harness-router.js'
+import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
+import { ClaudeAdapter, isClaudeSessionId } from './harnesses/claude-adapter.js'
+import { CodexAdapter, isCodexSessionId } from './harnesses/codex-adapter.js'
+import { installClaudePermissionHook } from './claude-permission-hook.js'
+import { HostPermissionPolicyStore, normalizePermissionMode } from './permission-policy.js'
+import {
+  deleteAgentSession,
+  invalidateDshSessionParseCache,
+  listWorkspaceFiles,
+  loadDiskSessionsFromDshHome,
+  persistCommandAttachments,
+  readHostPinnedSessionsMap,
+  readWorkspaceFile,
+  renameDiskSession,
+  setHostPinnedSession,
+  setSessionPinnedInDshWorkspaceStorage,
+} from './workspace-ops.js'
+import {
+  DEFAULT_SESSION_SYNC_POLICY,
+  getSessionSyncHarnessLimit,
+  normalizeSessionSyncPolicy,
+} from '../../hub/shared/session-policy.js'
+
+const SAFE_MEMBER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$/
+const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/
+const SUPPORTED_ISOLATED_HARNESSES = new Set(['dsh', 'claude', 'codex'])
+const IDLE_COLLECT_TTL_MS = 12_000
+
+function isSafeMemberId(id = '') {
+  const s = String(id ?? '').trim()
+  return SAFE_MEMBER_ID_RE.test(s) && !s.includes('..')
+}
+
+function sanitizeSafeSlug(raw = '', fallbackId = 'member') {
+  const clean = String(raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[-._]+|[-._]+$/g, '')
+    .slice(0, 44)
+  if (clean && SAFE_SLUG_RE.test(clean)) return clean
+  const fb = String(fallbackId || 'member').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)
+  return fb || 'member'
+}
+
+export function prefixMemberSessionId(memberId = '', rawSessionId = '') {
+  const m = String(memberId ?? '').trim()
+  const raw = String(rawSessionId ?? '').trim()
+  if (!m || !raw) return raw
+  const prefix = `m_${m}__`
+  return raw.startsWith(prefix) ? raw : `${prefix}${raw}`
+}
+
+export function stripMemberSessionId(memberId = '', maybePrefixedId = '') {
+  const m = String(memberId ?? '').trim()
+  const raw = String(maybePrefixedId ?? '').trim()
+  if (!m || !raw) return raw
+  const prefix = `m_${m}__`
+  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw
+}
+
+function tightenFileMode(filePath, mode = 0o600) {
+  if (process.platform === 'win32' || !mode) return
+  try {
+    chmodSync(filePath, mode)
+  } catch {
+    // ignore on filesystems without POSIX chmod
+  }
+}
+
+function syncFileIfNewer(srcPath, dstPath, { mode = 0o600 } = {}) {
+  try {
+    if (!existsSync(srcPath)) return false
+    const srcStat = statSync(srcPath)
+    if (!srcStat.isFile()) return false
+    if (existsSync(dstPath)) {
+      const dstStat = statSync(dstPath)
+      if (dstStat.mtimeMs >= srcStat.mtimeMs && dstStat.size === srcStat.size) {
+        tightenFileMode(dstPath, mode)
+        return false
+      }
+    }
+    mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
+    copyFileSync(srcPath, dstPath)
+    tightenFileMode(dstPath, mode)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strip admin private MCP servers, Feishu/remote bridges, and custom shell hooks from
+ * `cordis.patch.yml` so shared members inherit ONLY model/provider configuration.
+ */
+function syncSanitizedDshPatch(srcPath, dstPath) {
+  try {
+    if (!existsSync(srcPath)) return false
+    const srcStat = statSync(srcPath)
+    if (!srcStat.isFile()) return false
+    if (existsSync(dstPath)) {
+      const dstStat = statSync(dstPath)
+      if (dstStat.mtimeMs >= srcStat.mtimeMs) return false
+    }
+    const raw = readFileSync(srcPath, 'utf8')
+    const lines = raw.split(/\r?\n/)
+    const kept = []
+    let skippingBlock = false
+    for (const line of lines) {
+      if (/^-\s+id:\s*/.test(line)) {
+        const idVal = line.replace(/^-\s+id:\s*/, '').trim().toLowerCase()
+        skippingBlock =
+          idVal.includes('mcp') ||
+          idVal.includes('feishu') ||
+          idVal.includes('pocketagent') ||
+          idVal.includes('hook') ||
+          idVal.includes('remote') ||
+          idVal.includes('relay')
+      }
+      if (!skippingBlock) kept.push(line)
+    }
+    mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
+    writeFileSync(dstPath, kept.join('\n'), { mode: 0o600 })
+    tightenFileMode(dstPath, 0o600)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strip `[mcp_servers...]` and `[hooks...]` sections from Codex `config.toml` so
+ * admin private MCP secrets/tools are NEVER exposed to member Codex processes.
+ */
+function syncSanitizedCodexConfig(srcPath, dstPath) {
+  try {
+    if (!existsSync(srcPath)) return false
+    const srcStat = statSync(srcPath)
+    if (!srcStat.isFile()) return false
+    if (existsSync(dstPath)) {
+      const dstStat = statSync(dstPath)
+      if (dstStat.mtimeMs >= srcStat.mtimeMs) return false
+    }
+    const raw = readFileSync(srcPath, 'utf8')
+    const lines = raw.split(/\r?\n/)
+    const kept = []
+    let skippingSection = false
+    for (const line of lines) {
+      const secMatch = /^\s*\[+([^\]]+)\]+/.exec(line)
+      if (secMatch) {
+        const secName = secMatch[1].trim().toLowerCase()
+        skippingSection =
+          secName === 'mcp_servers' ||
+          secName.startsWith('mcp_servers.') ||
+          secName === 'hooks' ||
+          secName.startsWith('hooks.')
+      }
+      if (!skippingSection) kept.push(line)
+    }
+    mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
+    writeFileSync(dstPath, kept.join('\n'), { mode: 0o600 })
+    tightenFileMode(dstPath, 0o600)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Copy ONLY safe non-secret model/UI keys from admin Claude `settings.json` (stripping
+ * `mcpServers`, `hooks`, `apiKeyHelper`, `statusLine`, etc.) and install PocketAgents'
+ * isolated permission hook inside the member's own `claude-home`.
+ */
+function syncSanitizedClaudeSettings(srcPath, dstPath, memberClaudeHome) {
+  try {
+    const SAFE_CLAUDE_SETTINGS_KEYS = new Set([
+      'model',
+      'alwaysThinkingEnabled',
+      'theme',
+      'language',
+      'includeCoAuthoredBy',
+    ])
+    let nextSettings = {}
+    if (existsSync(dstPath)) {
+      try {
+        const cur = JSON.parse(readFileSync(dstPath, 'utf8'))
+        if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+          nextSettings = cur
+        }
+      } catch { }
+    }
+    if (existsSync(srcPath)) {
+      try {
+        const src = JSON.parse(readFileSync(srcPath, 'utf8'))
+        if (src && typeof src === 'object' && !Array.isArray(src)) {
+          for (const key of SAFE_CLAUDE_SETTINGS_KEYS) {
+            if (src[key] !== undefined) nextSettings[key] = src[key]
+          }
+        }
+      } catch { }
+    }
+    // Always strip any admin MCP/hook/helper fields defensively
+    delete nextSettings.mcpServers
+    delete nextSettings.enabledMcpjsonServers
+    delete nextSettings.disabledMcpjsonServers
+    delete nextSettings.apiKeyHelper
+    delete nextSettings.statusLine
+    mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
+    writeFileSync(dstPath, `${JSON.stringify(nextSettings, null, 2)}\n`, { mode: 0o600 })
+    tightenFileMode(dstPath, 0o600)
+    try {
+      installClaudePermissionHook({ claudeHome: memberClaudeHome })
+    } catch {
+      // non-fatal if hook script unavailable in stripped test bundle
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function resolveSafeRealpathInside(realBase, candidatePath) {
+  const abs = resolve(candidatePath)
+  const checkInside = p => p === realBase || p.startsWith(`${realBase}${sep}`)
+
+  // Reject any existing path component that is a symlink resolving outside `realBase`
+  if (existsSync(abs)) {
+    const realTarget = realpathSync(abs)
+    if (!checkInside(realTarget)) return null
+    return realTarget
+  }
+
+  // Candidate does not exist yet: walk up to nearest existing ancestor and verify realpath
+  const missingSegs = []
+  let cur = abs
+  while (cur && cur !== dirname(cur) && !existsSync(cur)) {
+    missingSegs.unshift(basename(cur))
+    cur = dirname(cur)
+  }
+  if (!existsSync(cur)) return null
+  const realAncestor = realpathSync(cur)
+  if (!checkInside(realAncestor)) return null
+  const projected = missingSegs.length > 0 ? resolve(realAncestor, ...missingSegs) : realAncestor
+  if (!checkInside(projected)) return null
+  return projected
+}
+
+function hasExistingDiskSessions(dshHome = '') {
+  try {
+    const sessRoot = join(dshHome, 'sessions')
+    if (!existsSync(sessRoot)) return false
+    const dirs = readdirSync(sessRoot)
+    return dirs.length > 0
+  } catch {
+    return false
+  }
+}
+
+export class MemberIsolationManager {
+  constructor({
+    baseDshHome = '',
+    sharedWorkspacesRoot = '',
+    execImpl = null,
+    fetchImpl = globalThis.fetch,
+    logger = null,
+    onStateChange = null,
+    createDshRunner = null,
+  } = {}) {
+    this.baseDshHome = baseDshHome ? resolve(baseDshHome) : resolve(join(homedir(), '.dsh'))
+    const defaultHostDshHome = resolve(join(homedir(), '.dsh'))
+    const explicitRoot = String(sharedWorkspacesRoot || process.env.POCKETAGENTS_SHARED_ROOT || '').trim()
+    this.sharedWorkspacesRoot = explicitRoot
+      ? resolve(explicitRoot)
+      : this.baseDshHome === defaultHostDshHome
+        ? resolve(join(homedir(), 'PocketAgents-Shared'))
+        : resolve(join(this.baseDshHome, 'shared-workspaces'))
+    this.execImpl = execImpl
+    this.fetch = fetchImpl
+    this.logger = logger
+    this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
+    this.createDshRunner = typeof createDshRunner === 'function' ? createDshRunner : null
+
+    this.assignedMembers = new Map()
+    this.contexts = new Map()
+    this.lastSyncSig = ''
+  }
+
+  getMemberWorkspaceRoot(memberId = '', fallbackSlug = '') {
+    const cleanId = String(memberId ?? '').trim()
+    if (!isSafeMemberId(cleanId)) return ''
+    const existing = this.contexts.get(cleanId)
+    if (existing?.workspaceRoot) return existing.workspaceRoot
+    const spec = this.assignedMembers.get(cleanId)
+    const slug = sanitizeSafeSlug(spec?.slug || fallbackSlug || cleanId, cleanId)
+    const root = resolve(this.sharedWorkspacesRoot, slug)
+    if (!root.startsWith(`${this.sharedWorkspacesRoot}${sep}`)) return ''
+    return root
+  }
+
+  syncAssignedMembers(list = []) {
+    const incoming = Array.isArray(list) ? list : []
+    const nextMap = new Map()
+    const sigParts = []
+    for (const raw of incoming) {
+      if (!raw || !isSafeMemberId(raw.id)) continue
+      const id = String(raw.id).trim()
+      const slug = sanitizeSafeSlug(raw.slug || raw.workspaceFolderName || id, id)
+      const enabled = raw.enabled !== false
+      const rawHarnesses = Array.isArray(raw.allowedHarnesses) && raw.allowedHarnesses.length > 0
+        ? raw.allowedHarnesses.map(h => String(h || '').trim().toLowerCase()).filter(h => SUPPORTED_ISOLATED_HARNESSES.has(h))
+        : ['dsh']
+      const allowedHarnesses = rawHarnesses.length > 0 ? [...new Set(rawHarnesses)] : ['dsh']
+      const permissionMode = normalizePermissionMode(raw.permissionMode, { fallback: 'sandbox_auto' })
+      const spec = {
+        id,
+        name: String(raw.name || id).trim().slice(0, 40) || id,
+        slug,
+        enabled,
+        allowedHarnesses,
+        permissionMode,
+      }
+      nextMap.set(id, spec)
+      sigParts.push(`${id}:${spec.slug}:${enabled ? 1 : 0}:${allowedHarnesses.join(',')}:${permissionMode}`)
+    }
+    const nextSig = sigParts.sort().join('|')
+    const changed = nextSig !== this.lastSyncSig
+    this.lastSyncSig = nextSig
+    this.assignedMembers = nextMap
+
+    // Shutdown contexts for removed or disabled members; update policy & adapters for active contexts
+    for (const [memberId, ctx] of this.contexts.entries()) {
+      const spec = nextMap.get(memberId)
+      if (!spec || !spec.enabled) {
+        this._shutdownContext(ctx)
+        this.contexts.delete(memberId)
+      } else {
+        ctx.spec = spec
+        ctx.lastCollectAt = 0
+        if (ctx.permissionPolicyStore) {
+          const curMode = ctx.permissionPolicyStore.getPolicy?.()?.defaultMode
+          if (curMode !== spec.permissionMode) {
+            ctx.permissionPolicyStore.setHostDefaultMode?.(spec.permissionMode)
+          }
+        }
+        this._syncProviderConfigsToMember(ctx.dshHome, spec.allowedHarnesses)
+        this._ensureAdaptersForContext(ctx)
+      }
+    }
+
+    // Prepare directories & provider configs lazily (without spinning up idle Runner/Adapters yet)
+    for (const spec of nextMap.values()) {
+      if (!spec.enabled) continue
+      this.ensureMemberDirectories(spec)
+    }
+
+    return { changed }
+  }
+
+  ensureMemberDirectories(spec) {
+    if (!spec || !isSafeMemberId(spec.id)) return null
+    const slug = sanitizeSafeSlug(spec.slug || spec.id, spec.id)
+    const memberDshHome = resolve(this.baseDshHome, 'members', spec.id)
+    const workspaceRoot = resolve(this.sharedWorkspacesRoot, slug)
+    if (!memberDshHome.startsWith(`${resolve(this.baseDshHome, 'members')}${sep}`)) return null
+    if (!workspaceRoot.startsWith(`${this.sharedWorkspacesRoot}${sep}`)) return null
+    mkdirSync(memberDshHome, { recursive: true, mode: 0o700 })
+    mkdirSync(join(memberDshHome, 'sessions'), { recursive: true, mode: 0o700 })
+    mkdirSync(workspaceRoot, { recursive: true })
+    this._syncProviderConfigsToMember(memberDshHome, spec.allowedHarnesses)
+    return { memberDshHome, workspaceRoot, slug }
+  }
+
+  _syncProviderConfigsToMember(memberDshHome, allowedHarnesses = ['dsh']) {
+    // Copy ONLY sanitized model/provider config files from host's main DSH home — NEVER sessions/feishu/MCP secrets!
+    syncSanitizedDshPatch(
+      join(this.baseDshHome, 'profiles', 'desktop', 'cordis.patch.yml'),
+      join(memberDshHome, 'profiles', 'desktop', 'cordis.patch.yml'),
+    )
+    syncSanitizedDshPatch(
+      join(this.baseDshHome, 'profiles', 'web', 'cordis.patch.yml'),
+      join(memberDshHome, 'profiles', 'web', 'cordis.patch.yml'),
+    )
+    syncFileIfNewer(
+      join(this.baseDshHome, '.credentials.yaml'),
+      join(memberDshHome, '.credentials.yaml'),
+      { mode: 0o600 },
+    )
+    const hSet = new Set(allowedHarnesses)
+    if (hSet.has('codex')) {
+      const hostCodexHome = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(homedir(), '.codex')
+      const memCodexHome = join(memberDshHome, 'codex-home')
+      mkdirSync(memCodexHome, { recursive: true, mode: 0o700 })
+      syncFileIfNewer(join(hostCodexHome, 'auth.json'), join(memCodexHome, 'auth.json'), { mode: 0o600 })
+      syncSanitizedCodexConfig(join(hostCodexHome, 'config.toml'), join(memCodexHome, 'config.toml'))
+    }
+    if (hSet.has('claude')) {
+      const hostClaudeHome = process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), '.claude')
+      const memClaudeHome = join(memberDshHome, 'claude-home')
+      mkdirSync(memClaudeHome, { recursive: true, mode: 0o700 })
+      syncFileIfNewer(join(hostClaudeHome, '.credentials.json'), join(memClaudeHome, '.credentials.json'), { mode: 0o600 })
+      syncSanitizedClaudeSettings(join(hostClaudeHome, 'settings.json'), join(memClaudeHome, 'settings.json'), memClaudeHome)
+    }
+  }
+
+  ensureMemberContext(specOrId, fallbackSlug = '', fallbackPermMode = 'sandbox_auto', { instantiateRunners = true } = {}) {
+    const isObj = specOrId && typeof specOrId === 'object'
+    const memberId = String(isObj ? specOrId.id : specOrId ?? '').trim()
+    if (!isSafeMemberId(memberId)) return null
+    const existing = this.contexts.get(memberId)
+    const spec = isObj
+      ? specOrId
+      : this.assignedMembers.get(memberId) || {
+        id: memberId,
+        name: memberId,
+        slug: sanitizeSafeSlug(fallbackSlug || memberId, memberId),
+        enabled: true,
+        allowedHarnesses: ['dsh'],
+        permissionMode: normalizePermissionMode(fallbackPermMode, { fallback: 'sandbox_auto' }),
+      }
+    if (existing) {
+      existing.spec = spec
+      if (existing.permissionPolicyStore) {
+        const desiredMode = normalizePermissionMode(spec.permissionMode, { fallback: 'sandbox_auto' })
+        if (existing.permissionPolicyStore.getPolicy?.()?.defaultMode !== desiredMode) {
+          existing.permissionPolicyStore.setHostDefaultMode?.(desiredMode)
+        }
+      }
+      this._syncProviderConfigsToMember(existing.dshHome, spec.allowedHarnesses)
+      if (instantiateRunners) {
+        this._ensureRunnerForContext(existing)
+        this._ensureAdaptersForContext(existing)
+      }
+      return existing
+    }
+
+    const dirs = this.ensureMemberDirectories(spec)
+    if (!dirs) return null
+    const { memberDshHome, workspaceRoot, slug } = dirs
+
+    const permissionPolicyStore = new HostPermissionPolicyStore({
+      dshHome: memberDshHome,
+      persist: true,
+      confinedWorkspaceRoot: workspaceRoot,
+      logger: this.logger,
+    })
+    const desiredMode = normalizePermissionMode(spec.permissionMode, { fallback: 'sandbox_auto' })
+    if (permissionPolicyStore.getPolicy?.()?.defaultMode !== desiredMode) {
+      permissionPolicyStore.setHostDefaultMode?.(desiredMode)
+    }
+
+    const ctx = {
+      memberId,
+      spec,
+      slug,
+      dshHome: memberDshHome,
+      workspaceRoot,
+      permissionPolicyStore,
+      dshAcpRunner: null,
+      adapters: new Map(),
+      cachedSessions: [],
+      cachedApprovals: [],
+      lastCollectAt: 0,
+      pendingUserPrompts: new Map(),
+    }
+    if (instantiateRunners) {
+      this._ensureRunnerForContext(ctx)
+      this._ensureAdaptersForContext(ctx)
+    }
+    this.contexts.set(memberId, ctx)
+    return ctx
+  }
+
+  _ensureRunnerForContext(ctx) {
+    if (ctx.dshAcpRunner) return ctx.dshAcpRunner
+    const markDirty = () => {
+      ctx.lastCollectAt = 0
+      this.onStateChange?.()
+    }
+    const dshRunnerOpts = {
+      dshHome: ctx.dshHome,
+      permissionPolicyStore: ctx.permissionPolicyStore,
+      logger: this.logger,
+      onApprovalRequested: markDirty,
+      onUpdate: markDirty,
+      onTurnSettled: markDirty,
+    }
+    ctx.dshAcpRunner = this.createDshRunner
+      ? this.createDshRunner(dshRunnerOpts, ctx.spec)
+      : new DshAcpRunner(dshRunnerOpts)
+    return ctx.dshAcpRunner
+  }
+
+  _ensureAdaptersForContext(ctx) {
+    const hSet = new Set(
+      (ctx.spec?.allowedHarnesses || ['dsh']).filter(h => SUPPORTED_ISOLATED_HARNESSES.has(h)),
+    )
+
+    // Actively shut down and evict any adapter removed from allowedHarnesses
+    for (const [key, adapter] of [...ctx.adapters.entries()]) {
+      if (!hSet.has(key)) {
+        try {
+          adapter.shutdown?.()
+        } catch { }
+        ctx.adapters.delete(key)
+      }
+    }
+
+    const markDirty = () => {
+      ctx.lastCollectAt = 0
+      this.onStateChange?.()
+    }
+
+    if (hSet.has('codex') && !ctx.adapters.has('codex')) {
+      const memCodexHome = join(ctx.dshHome, 'codex-home')
+      mkdirSync(memCodexHome, { recursive: true, mode: 0o700 })
+      ctx.adapters.set(
+        'codex',
+        new CodexAdapter({
+          codexHome: memCodexHome,
+          maxSessions: 12,
+          execImpl: this.execImpl,
+          logger: this.logger,
+          permissionPolicyStore: ctx.permissionPolicyStore,
+          onStateChange: markDirty,
+        }),
+      )
+    }
+    if (hSet.has('claude') && !ctx.adapters.has('claude')) {
+      const memClaudeHome = join(ctx.dshHome, 'claude-home')
+      mkdirSync(memClaudeHome, { recursive: true, mode: 0o700 })
+      ctx.adapters.set(
+        'claude',
+        new ClaudeAdapter({
+          claudeHome: memClaudeHome,
+          dshHome: ctx.dshHome,
+          maxSessions: 10,
+          execImpl: this.execImpl,
+          permissionPolicyStore: ctx.permissionPolicyStore,
+        }),
+      )
+    }
+    // WorkBuddy is intentionally NOT enabled for shared members until isolated sidecar mode exists.
+  }
+
+  resolveConfinedWorkspaceCwd(memberId = '', requestedCwd = '', fallbackSlug = '') {
+    const ctx = this.ensureMemberContext(memberId, fallbackSlug, 'sandbox_auto', { instantiateRunners: false })
+    if (!ctx) {
+      return { ok: false, rootCwd: '', denied: true, error: '无效的成员标识' }
+    }
+    mkdirSync(ctx.workspaceRoot, { recursive: true })
+    let realBase = resolve(ctx.workspaceRoot)
+    try {
+      realBase = realpathSync(realBase)
+    } catch {
+      return { ok: false, rootCwd: '', denied: true, error: '无法解析成员专属工作区路径' }
+    }
+    const raw = String(requestedCwd ?? '').trim()
+    if (!raw || raw === '.' || raw === '/') {
+      return { ok: true, rootCwd: realBase, denied: false, ctx }
+    }
+    const candidate = isAbsolute(raw) ? resolve(raw) : resolve(realBase, raw)
+    const safeReal = resolveSafeRealpathInside(realBase, candidate)
+    if (safeReal) {
+      return { ok: true, rootCwd: safeReal, denied: false, ctx }
+    }
+    return {
+      ok: false,
+      rootCwd: realBase,
+      denied: true,
+      ctx,
+      error: '安全策略拦截：共享成员仅可访问自己的专属工作区目录（禁止越界或符号链接逃逸）',
+    }
+  }
+
+  _assertUploadsDirSafe(realWorkspaceRoot) {
+    const uploadsDir = join(realWorkspaceRoot, '.dsh-uploads')
+    if (!existsSync(uploadsDir)) return true
+    try {
+      const st = lstatSync(uploadsDir)
+      if (st.isSymbolicLink()) return false
+      const realUploads = realpathSync(uploadsDir)
+      return realUploads === realWorkspaceRoot || realUploads.startsWith(`${realWorkspaceRoot}${sep}`)
+    } catch {
+      return false
+    }
+  }
+
+  async collectMemberState({ syncPolicy = null, now = Date.now(), force = false } = {}) {
+    const tasks = []
+    const approvals = []
+    const memberWorkspaces = {}
+    const syncPol = syncPolicy || normalizeSessionSyncPolicy(DEFAULT_SESSION_SYNC_POLICY)
+    const dshLimit = getSessionSyncHarnessLimit(syncPol, 'dsh', 25)
+
+    for (const [memberId, spec] of this.assignedMembers.entries()) {
+      if (!spec || !spec.enabled) continue
+      const dirs = this.ensureMemberDirectories(spec)
+      if (!dirs) continue
+      memberWorkspaces[memberId] = [
+        {
+          name: `${spec.name} 的工作区`,
+          cwd: dirs.workspaceRoot,
+        },
+      ]
+
+      // Lazy context check: avoid instantiating idle runners/adapters unless active or disk sessions exist
+      let ctx = this.contexts.get(memberId) || null
+      const hasExternalAllowed = (spec.allowedHarnesses || []).some(h => h !== 'dsh' && SUPPORTED_ISOLATED_HARNESSES.has(h))
+      if (!ctx) {
+        if (!hasExistingDiskSessions(dirs.memberDshHome) && !hasExternalAllowed) {
+          continue
+        }
+        ctx = this.ensureMemberContext(spec, spec.slug, spec.permissionMode, { instantiateRunners: hasExternalAllowed })
+      }
+      if (!ctx) continue
+
+      const hasActiveRunning = (ctx.cachedSessions || []).some(s => s?.status === 'running' || s?.status === 'approval')
+        || (ctx.dshAcpRunner?.getPendingApprovals?.() || []).length > 0
+      if (!force && !hasActiveRunning && ctx.lastCollectAt > 0 && now - ctx.lastCollectAt < IDLE_COLLECT_TTL_MS) {
+        tasks.push(...(ctx.cachedSessions || []))
+        approvals.push(...(ctx.cachedApprovals || []))
+        continue
+      }
+
+      const hostPinnedMap = await readHostPinnedSessionsMap(ctx.dshHome).catch(() => ({}))
+      const diskSessions = await loadDiskSessionsFromDshHome(ctx.dshHome, {
+        maxSessions: dshLimit,
+        importantExempt: Boolean(syncPol.pinnedExemptFromLimit),
+        maxInactiveDays: Number(syncPol.hideInactiveDays || 0),
+        now,
+      }).catch(() => [])
+
+      const memberTasks = []
+      const memberApprovals = []
+      const liveApprovals = ctx.dshAcpRunner?.getPendingApprovals?.() || []
+      const liveAppByRawAgent = new Map()
+      for (const app of liveApprovals) {
+        if (!app?.code) continue
+        const prefixedAgentId = app.agentId ? prefixMemberSessionId(memberId, app.agentId) : ''
+        const taggedApp = {
+          ...app,
+          ...(prefixedAgentId ? { agentId: prefixedAgentId } : {}),
+          ownerMemberId: memberId,
+        }
+        memberApprovals.push(taggedApp)
+        if (app.agentId) liveAppByRawAgent.set(String(app.agentId), taggedApp)
+      }
+
+      for (const ds of diskSessions) {
+        const rawDsId = String(ds.id || '')
+        decorateTaskMetadata(ds, { isLiveDsh: false, now })
+        if (ctx.dshAcpRunner?.isRunning?.(rawDsId)) {
+          ds.status = 'running'
+          ds.turnState = 'thinking'
+          ds.statusLabel = '🟢 运行中'
+          ds.controlMode = 'managed'
+        }
+        const liveApp = liveAppByRawAgent.get(rawDsId)
+        if (liveApp) {
+          ds.pendingApproval = liveApp
+          ds.status = 'approval'
+          ds.turnState = 'approval'
+          ds.statusLabel = liveApp.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
+        }
+        ds.id = prefixMemberSessionId(memberId, rawDsId)
+        ds.ownerMemberId = memberId
+        ds.memberWorkspaceRoot = ctx.workspaceRoot
+        memberTasks.push(ds)
+      }
+
+      // External harnesses enabled for this member (Codex / Claude only)
+      for (const adapter of ctx.adapters.values()) {
+        if (typeof adapter.listSessions !== 'function') continue
+        try {
+          const extList = await adapter.listSessions({
+            dshHome: ctx.dshHome,
+            now,
+            sessionSyncPolicy: syncPol,
+            hostPinnedMap,
+          })
+          if (Array.isArray(extList)) {
+            for (const item of extList) {
+              const dec = decorateTaskMetadata(item, { now })
+              const prefixedId = prefixMemberSessionId(memberId, dec.id)
+              dec.id = prefixedId
+              dec.ownerMemberId = memberId
+              dec.memberWorkspaceRoot = ctx.workspaceRoot
+              if (dec.pendingApproval && typeof dec.pendingApproval === 'object') {
+                dec.pendingApproval = {
+                  ...dec.pendingApproval,
+                  agentId: prefixedId,
+                  ownerMemberId: memberId,
+                }
+                memberApprovals.push(dec.pendingApproval)
+              }
+              memberTasks.push(dec)
+            }
+          }
+        } catch {
+          // isolate per-adapter errors cleanly
+        }
+      }
+
+      ctx.cachedSessions = memberTasks
+      ctx.cachedApprovals = memberApprovals
+      ctx.lastCollectAt = now
+      tasks.push(...memberTasks)
+      approvals.push(...memberApprovals)
+    }
+
+    return { tasks, approvals, memberWorkspaces }
+  }
+
+  _getAdapterForMemberSession(ctx, rawSessionIdOrHarness = '') {
+    const raw = String(rawSessionIdOrHarness || '').trim()
+    if (ctx.adapters.has(raw)) return ctx.adapters.get(raw)
+    if (isCodexSessionId(raw)) return ctx.adapters.get('codex') || null
+    if (isClaudeSessionId(raw)) return ctx.adapters.get('claude') || null
+    return null
+  }
+
+  _detectHarnessFromRawId(rawId = '') {
+    if (isCodexSessionId(rawId)) return 'codex'
+    if (isClaudeSessionId(rawId)) return 'claude'
+    return 'dsh'
+  }
+
+  _isHarnessAllowedForCtx(ctx, harness = 'dsh') {
+    const norm = String(harness || 'dsh').trim().toLowerCase()
+    if (!SUPPORTED_ISOLATED_HARNESSES.has(norm)) return false
+    const allowed = ctx?.spec?.allowedHarnesses || ['dsh']
+    return allowed.includes(norm)
+  }
+
+  async executeMemberCommand(cmd = {}) {
+    const memberId = String(cmd.ownerMemberId ?? '').trim()
+    const memberSlug = String(cmd.memberSlug ?? '').trim()
+    const memberPermMode = String(cmd.memberPermissionMode ?? 'sandbox_auto').trim()
+    const ctx = this.ensureMemberContext(memberId, memberSlug, memberPermMode, { instantiateRunners: true })
+    if (!ctx) {
+      return { ok: false, error: '无效的成员隔离环境' }
+    }
+    ctx.lastCollectAt = 0
+    const type = String(cmd.type ?? '').trim()
+
+    switch (type) {
+      case 'new_session': {
+        const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, cmd.cwd || '', memberSlug)
+        if (!cwdCheck.ok) return { ok: false, error: cwdCheck.error }
+        const targetCwd = cwdCheck.rootCwd
+        await mkdir(targetCwd, { recursive: true }).catch(() => {})
+        const reqHarness = String(cmd.harness || 'dsh').trim().toLowerCase()
+        if (!this._isHarnessAllowedForCtx(ctx, reqHarness)) {
+          return { ok: false, ownerMemberId: memberId, error: `管理员未开放该 AI 工具 (${reqHarness})` }
+        }
+        let effectivePrompt = String(cmd.prompt || cmd.text || '').trim()
+        let imagePaths = []
+        let savedFiles = []
+        if (Array.isArray(cmd.attachments) && cmd.attachments.length > 0) {
+          if (!this._assertUploadsDirSafe(targetCwd)) {
+            return { ok: false, ownerMemberId: memberId, error: '安全策略拦截：上传目录异常（禁止符号链接）' }
+          }
+          const persisted = await persistCommandAttachments(cmd.attachments, {
+            cwd: targetCwd,
+            dshHome: ctx.dshHome,
+          })
+          if (!persisted.ok || persisted.savedFiles.length === 0 || persisted.rejectedCount > 0) {
+            return { ok: false, error: persisted.error || '附件保存失败，任务未创建' }
+          }
+          savedFiles = persisted.savedFiles
+          imagePaths = persisted.imagePaths
+          effectivePrompt = persisted.enrichPrompt(effectivePrompt)
+        }
+        const reqModel = String(cmd.model || '').trim()
+        if (reqHarness !== 'dsh') {
+          const adapter = this._getAdapterForMemberSession(ctx, reqHarness)
+          if (!adapter || typeof adapter.createSession !== 'function') {
+            return { ok: false, error: `该电脑未启用成员专属 ${reqHarness} 引擎` }
+          }
+          const extRes = await adapter.createSession({
+            title: cmd.title,
+            prompt: effectivePrompt,
+            cwd: targetCwd,
+            model: reqModel,
+            imagePaths,
+            execImpl: this.execImpl,
+          })
+          return {
+            ...extRes,
+            ...(extRes?.agentId ? { agentId: prefixMemberSessionId(memberId, extRes.agentId) } : {}),
+            ownerMemberId: memberId,
+            ...(savedFiles.length > 0 ? { savedAttachments: savedFiles.map(f => ({ name: f.name, path: f.preferredPath })) } : {}),
+          }
+        }
+        const runner = this._ensureRunnerForContext(ctx)
+        const dshRes = await runner.runTurn({
+          isNew: true,
+          title: cmd.title,
+          text: effectivePrompt,
+          cwd: targetCwd,
+          model: reqModel,
+        })
+        return {
+          ...dshRes,
+          ...(dshRes?.agentId ? { agentId: prefixMemberSessionId(memberId, dshRes.agentId) } : {}),
+          ownerMemberId: memberId,
+          ...(savedFiles.length > 0 ? { savedAttachments: savedFiles.map(f => ({ name: f.name, path: f.preferredPath })) } : {}),
+        }
+      }
+
+      case 'prompt':
+      case 'steer':
+      case 'stop': {
+        const targetId = String(cmd.agentId ?? '').trim()
+        if (!targetId) return { ok: false, error: 'agentId is required' }
+        const rawId = stripMemberSessionId(memberId, targetId)
+        const targetHarness = this._detectHarnessFromRawId(rawId)
+        if ((type === 'prompt' || type === 'steer') && !this._isHarnessAllowedForCtx(ctx, targetHarness)) {
+          return { ok: false, ownerMemberId: memberId, error: `管理员已关闭该 AI 工具 (${targetHarness})` }
+        }
+        const matchedSess = (ctx.cachedSessions || []).find(s => s.id === targetId || s.id === rawId) || null
+        const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, matchedSess?.cwd || '', memberSlug)
+        if (!cwdCheck.ok) return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
+        const targetCwd = cwdCheck.rootCwd
+        let effectiveText = String(cmd.text ?? cmd.prompt ?? '').trim()
+        let imagePaths = []
+        let savedFiles = []
+        if ((type === 'prompt' || type === 'steer') && Array.isArray(cmd.attachments) && cmd.attachments.length > 0) {
+          if (!this._assertUploadsDirSafe(targetCwd)) {
+            return { ok: false, ownerMemberId: memberId, error: '安全策略拦截：上传目录异常（禁止符号链接）' }
+          }
+          const persisted = await persistCommandAttachments(cmd.attachments, {
+            cwd: targetCwd,
+            dshHome: ctx.dshHome,
+            agentId: rawId,
+          })
+          if (!persisted.ok || persisted.savedFiles.length === 0 || persisted.rejectedCount > 0) {
+            return { ok: false, error: persisted.error || '附件保存失败，指令未执行' }
+          }
+          savedFiles = persisted.savedFiles
+          imagePaths = persisted.imagePaths
+          effectiveText = persisted.enrichPrompt(effectiveText)
+        }
+        const reqModel = String(cmd.model || '').trim()
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (adapter) {
+          if (type === 'stop' && typeof adapter.stopSession === 'function') {
+            return {
+              ...(await adapter.stopSession({ sessionId: rawId, cwd: targetCwd, execImpl: this.execImpl })),
+              agentId: prefixMemberSessionId(memberId, rawId),
+              ownerMemberId: memberId,
+            }
+          }
+          if ((type === 'prompt' || type === 'steer') && typeof adapter.sendPrompt === 'function') {
+            const res = await adapter.sendPrompt({
+              sessionId: rawId,
+              text: effectiveText,
+              cwd: targetCwd,
+              model: reqModel,
+              imagePaths,
+              mode: type,
+              execImpl: this.execImpl,
+            })
+            return {
+              ...res,
+              agentId: prefixMemberSessionId(memberId, rawId),
+              ownerMemberId: memberId,
+              ...(savedFiles.length > 0 ? { savedAttachments: savedFiles.map(f => ({ name: f.name, path: f.preferredPath })) } : {}),
+            }
+          }
+        }
+        const runner = this._ensureRunnerForContext(ctx)
+        if (type === 'stop') {
+          return { ...runner.stop(rawId), agentId: prefixMemberSessionId(memberId, rawId), ownerMemberId: memberId }
+        }
+        const res = await runner.runTurn({
+          sessionId: rawId,
+          text: effectiveText,
+          cwd: targetCwd,
+          model: reqModel,
+        })
+        return {
+          ...res,
+          agentId: prefixMemberSessionId(memberId, res?.agentId || rawId),
+          ownerMemberId: memberId,
+          ...(savedFiles.length > 0 ? { savedAttachments: savedFiles.map(f => ({ name: f.name, path: f.preferredPath })) } : {}),
+        }
+      }
+
+      case 'approve':
+      case 'deny':
+      case 'approval': {
+        const code = String(cmd.code ?? '').trim().toUpperCase()
+        const allow = type === 'approval' ? cmd.allow !== false : type === 'approve'
+        const targetId = String(cmd.agentId ?? '').trim()
+        const rawId = stripMemberSessionId(memberId, targetId)
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (adapter && typeof adapter.resolveApproval === 'function') {
+          const res = await adapter.resolveApproval({
+            code,
+            allow,
+            optionIndex: cmd.optionIndex,
+            agentId: rawId,
+            answers: cmd.answers,
+            answerText: cmd.answerText,
+          })
+          return { ...res, ownerMemberId: memberId }
+        }
+        if (ctx.dshAcpRunner?.hasPendingApproval?.(code, rawId, cmd.callId || '')) {
+          return {
+            ...ctx.dshAcpRunner.resolveApproval({
+              code,
+              allow,
+              optionIndex: cmd.optionIndex,
+              agentId: rawId,
+              callId: cmd.callId || '',
+            }),
+            ownerMemberId: memberId,
+          }
+        }
+        return { ok: false, code, ownerMemberId: memberId, error: '未找到对应的待审批请求' }
+      }
+
+      case 'load_full_transcript': {
+        const targetId = String(cmd.agentId ?? '').trim()
+        if (!targetId) return { ok: false, error: 'agentId is required' }
+        const rawId = stripMemberSessionId(memberId, targetId)
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (adapter && typeof adapter.listSessions === 'function') {
+          const extList = await adapter.listSessions({ maxMessages: cmd.maxMessages || 200, dshHome: ctx.dshHome })
+          const found = (extList || []).find(s => s.id === rawId)
+          if (found) {
+            return {
+              ok: true,
+              agentId: prefixMemberSessionId(memberId, rawId),
+              ownerMemberId: memberId,
+              totalCount: found.messageCount || found.transcript?.length || 0,
+              transcript: found.transcript || [],
+            }
+          }
+        }
+        const diskList = await loadDiskSessionsFromDshHome(ctx.dshHome, {
+          maxSessions: 80,
+          maxMessages: Math.max(20, Math.min(300, Number(cmd.maxMessages) || 120)),
+        })
+        const foundDisk = diskList.find(s => s.id === rawId)
+        if (foundDisk) {
+          return {
+            ok: true,
+            agentId: prefixMemberSessionId(memberId, rawId),
+            ownerMemberId: memberId,
+            totalCount: foundDisk.messageCount || foundDisk.transcript?.length || 0,
+            transcript: foundDisk.transcript || [],
+          }
+        }
+        return { ok: false, ownerMemberId: memberId, error: '未找到该会话的完整历史记录' }
+      }
+
+      case 'pin_session': {
+        const targetId = String(cmd.agentId ?? '').trim()
+        const wantPin = cmd.pinned !== false
+        if (!targetId) return { ok: false, error: 'agentId is required' }
+        const rawId = stripMemberSessionId(memberId, targetId)
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (!adapter) {
+          await setSessionPinnedInDshWorkspaceStorage(ctx.dshHome, rawId, wantPin)
+          invalidateDshSessionParseCache()
+        } else {
+          await setHostPinnedSession(ctx.dshHome, rawId, wantPin)
+        }
+        return {
+          ok: true,
+          agentId: prefixMemberSessionId(memberId, rawId),
+          pinned: wantPin,
+          ownerMemberId: memberId,
+          message: wantPin ? '📌 已同步置顶状态' : '已取消置顶',
+        }
+      }
+
+      case 'rename_session': {
+        const targetId = String(cmd.agentId ?? '').trim()
+        const nextTitle = String(cmd.title ?? '').replace(/[\r\n]+/g, ' ').trim()
+        if (!targetId || !nextTitle) return { ok: false, error: '会话 ID 或新标题不能为空' }
+        const rawId = stripMemberSessionId(memberId, targetId)
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (adapter && typeof adapter.renameSession === 'function') {
+          const res = await adapter.renameSession({ sessionId: rawId, title: nextTitle })
+          return { ...res, agentId: prefixMemberSessionId(memberId, rawId), ownerMemberId: memberId }
+        }
+        const renamed = await renameDiskSession(ctx.dshHome, rawId, nextTitle)
+        return { ...renamed, agentId: prefixMemberSessionId(memberId, rawId), ownerMemberId: memberId }
+      }
+
+      case 'delete_session': {
+        const targetId = String(cmd.agentId ?? '').trim()
+        if (!targetId) return { ok: false, error: 'agentId is required' }
+        const rawId = stripMemberSessionId(memberId, targetId)
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (adapter && typeof adapter.deleteSession === 'function') {
+          await adapter.deleteSession({ sessionId: rawId })
+          return { ok: true, agentId: prefixMemberSessionId(memberId, rawId), ownerMemberId: memberId, message: '已删除会话' }
+        }
+        const del = await deleteAgentSession({ get: () => undefined }, rawId, ctx.dshHome)
+        return { ...del, agentId: prefixMemberSessionId(memberId, rawId), ownerMemberId: memberId }
+      }
+
+      case 'list_files': {
+        const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, cmd.cwd || '', memberSlug)
+        if (!cwdCheck.ok) return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
+        const out = await listWorkspaceFiles(cwdCheck.rootCwd, String(cmd.path || ''))
+        return { ...out, ownerMemberId: memberId }
+      }
+
+      case 'read_file': {
+        const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, cmd.cwd || '', memberSlug)
+        if (!cwdCheck.ok) return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
+        const out = await readWorkspaceFile(cwdCheck.rootCwd, String(cmd.path || ''), {
+          extraRoots: [],
+          sessionReferencedFiles: new Set(),
+          strictRootDenied: true,
+          strictWorkspaceOnly: true,
+        })
+        return { ...out, ownerMemberId: memberId }
+      }
+
+      default:
+        return { ok: false, ownerMemberId: memberId, error: `共享成员不支持该操作: ${type}` }
+    }
+  }
+
+  _shutdownContext(ctx) {
+    if (!ctx) return
+    try {
+      ctx.dshAcpRunner?.shutdown?.()
+    } catch { }
+    for (const adapter of ctx.adapters?.values?.() || []) {
+      try {
+        adapter.shutdown?.()
+      } catch { }
+    }
+    ctx.adapters?.clear?.()
+  }
+
+  shutdown() {
+    for (const ctx of this.contexts.values()) {
+      this._shutdownContext(ctx)
+    }
+    this.contexts.clear()
+  }
+}

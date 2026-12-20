@@ -409,6 +409,18 @@ export const commandsAndSharesMethods = {
         existingInflight ||
         (existingResult && existingResult.hostId === cleanHostId ? existingResult : null)
       if (matched) {
+        const reqOwner = String(commandPayload.ownerMemberId || '').trim()
+        const matchedOwner = String(
+          matched.ownerMemberId || this.commandOwnersById?.get(explicitCmdId)?.ownerMemberId || '',
+        ).trim()
+        if (matchedOwner !== reqOwner) {
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'COMMAND_ID_CONFLICT',
+            error: '命令 ID 归属冲突',
+          }
+        }
         return {
           ok: true,
           deduplicated: true,
@@ -485,6 +497,7 @@ export const commandsAndSharesMethods = {
         actionId: cmd.id,
         hostId: cleanHostId,
         agentId: String(resolvedApprovalAgentId || commandPayload.agentId || ''),
+        ...(cmd.ownerMemberId ? { ownerMemberId: String(cmd.ownerMemberId).trim() } : {}),
         code: resolvedApprovalCode,
         decision,
         optionIndex: Number(commandPayload.optionIndex) || 1,
@@ -496,6 +509,18 @@ export const commandsAndSharesMethods = {
       })
     }
     host.commands.push(cmd)
+    if (!this.commandOwnersById) this.commandOwnersById = new Map()
+    this.commandOwnersById.set(cmd.id, {
+      hostId: cleanHostId,
+      ownerMemberId: String(cmd.ownerMemberId || '').trim(),
+      type: cmdType,
+      at: now,
+    })
+    while (this.commandOwnersById.size > 600) {
+      const oldest = this.commandOwnersById.keys().next().value
+      if (!oldest) break
+      this.commandOwnersById.delete(oldest)
+    }
     if (cmd.silentPreview) {
       this.silentPreviewCommandIds = this.silentPreviewCommandIds || new Set()
       this.silentPreviewCommandIds.add(cmd.id)
@@ -528,10 +553,12 @@ export const commandsAndSharesMethods = {
       const idx = (host.commands ?? []).findIndex(c => c?.id === targetId)
       if (idx !== -1) {
         const [removed] = host.commands.splice(idx, 1)
+        const removedOwner = String(removed?.ownerMemberId || '').trim()
         for (const [k, entry] of this.approvalLedger.entries()) {
           if (
             entry?.actionId === targetId ||
-            (removed?.code && k === `${host.hostId}:${String(removed.code).trim().toUpperCase()}`)
+            (removed?.code && k === `${host.hostId}:${String(removed.code).trim().toUpperCase()}` &&
+              String(entry?.ownerMemberId || '').trim() === removedOwner)
           ) {
             this.approvalLedger.delete(k)
           }
@@ -540,6 +567,7 @@ export const commandsAndSharesMethods = {
           id: targetId,
           type: removed?.type || '',
           agentId: removed?.agentId || '',
+          ...(removedOwner ? { ownerMemberId: removedOwner } : {}),
           ok: false,
           cancelled: true,
           error: '已取消排队中的指令',
@@ -715,6 +743,11 @@ export const commandsAndSharesMethods = {
     this._cachedFullStateLite = null
     const now = this.now()
     const host = this.hosts.get(hostId)
+    const cmdOwnerMeta = res?.id ? this.commandOwnersById?.get(String(res.id)) : null
+    const ownerMemberId = String(res?.ownerMemberId || cmdOwnerMeta?.ownerMemberId || '').trim()
+    if (res.type === 'new_session' && res.ok && res.agentId && ownerMemberId) {
+      this.setSessionOwner?.(hostId, res.agentId, ownerMemberId)
+    }
     if (res.type === 'revert_to_step' && res.ok && res.agentId) {
       this.fullTranscriptCache.delete(`${hostId}:${res.agentId}`)
       this.transcriptStore?.delete(hostId, res.agentId)
@@ -807,13 +840,16 @@ export const commandsAndSharesMethods = {
           host.bridgeState.permissionPolicy = res.permissionPolicy
         }
       }
+      const resOwnerMemberId = String(res.ownerMemberId || '').trim()
       if (res.type === 'list_files' && res.ok) {
-        host.lastFsListing = {
-          at: this.now(),
-          agentId: res.agentId || '',
-          rootCwd: res.rootCwd,
-          subDir: res.subDir,
-          entries: res.entries,
+        if (!resOwnerMemberId) {
+          host.lastFsListing = {
+            at: this.now(),
+            agentId: res.agentId || '',
+            rootCwd: res.rootCwd,
+            subDir: res.subDir,
+            entries: res.entries,
+          }
         }
       } else if (res.type === 'read_file' && res.ok) {
         const at = this.now()
@@ -828,6 +864,7 @@ export const commandsAndSharesMethods = {
           {
             at,
             agentId: res.agentId || '',
+            ...(resOwnerMemberId ? { ownerMemberId: resOwnerMemberId } : {}),
             relPath: res.relPath,
             name: res.name,
             ext: res.ext,
@@ -837,9 +874,9 @@ export const commandsAndSharesMethods = {
             content: res.content,
             dataBase64: res.dataBase64,
           },
-          { silentPreview: isSilent },
+          { silentPreview: isSilent || Boolean(resOwnerMemberId), ownerMemberId: resOwnerMemberId },
         )
-        if (!isSilent) {
+        if (!isSilent && !resOwnerMemberId) {
           host.lastFilePreview = sanitized
         }
       } else if (res.type === 'share_session' && res.ok) {

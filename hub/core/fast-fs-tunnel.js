@@ -93,6 +93,9 @@ export const fastFsTunnelMethods = {
       }
       return normReqPath === ticketPrefix || normReqPath.startsWith(`${ticketPrefix}/`)
     }
+    if (raw.startsWith('mt3.') || raw.startsWith('mt4.')) {
+      return Boolean(this.resolveMemberFromMediaTicket?.(raw, now, scope))
+    }
     if (!raw.startsWith('mt1.')) return false
     const parts = raw.split('.')
     if (parts.length !== 3) return false
@@ -107,11 +110,12 @@ export const fastFsTunnelMethods = {
     return a.length === b.length && timingSafeEqual(a, b)
   },
 
-  storeFsHotCache(hostId, relPath, value, ttlMs = 10 * 60_000) {
+  storeFsHotCache(hostId, relPath, value, ttlMs = 10 * 60_000, ownerMemberId = '') {
     const cleanHost = String(hostId ?? '').trim()
     const cleanPath = String(relPath ?? '').trim()
+    const cleanOwner = String(ownerMemberId ?? '').trim()
     if (!cleanHost || !cleanPath || !value) return
-    const key = `${cleanHost}::${cleanPath}`
+    const key = cleanOwner ? `${cleanHost}::m:${cleanOwner}::${cleanPath}` : `${cleanHost}::${cleanPath}`
     this.fsHotCache.delete(key)
     this.fsHotCache.set(key, {
       value,
@@ -123,11 +127,12 @@ export const fastFsTunnelMethods = {
     }
   },
 
-  getFsHotCache(hostId, relPath) {
+  getFsHotCache(hostId, relPath, ownerMemberId = '') {
     const cleanHost = String(hostId ?? '').trim()
     const cleanPath = String(relPath ?? '').trim()
+    const cleanOwner = String(ownerMemberId ?? '').trim()
     if (!cleanHost || !cleanPath) return null
-    const key = `${cleanHost}::${cleanPath}`
+    const key = cleanOwner ? `${cleanHost}::m:${cleanOwner}::${cleanPath}` : `${cleanHost}::${cleanPath}`
     const hit = this.fsHotCache.get(key)
     if (!hit) return null
     if (this.now() > hit.expiresAt) {
@@ -139,13 +144,15 @@ export const fastFsTunnelMethods = {
     return hit.value
   },
 
-  buildMediaStreamCacheKey(hostId, { cwd = '', path = '', thumb = false, raw = false } = {}) {
+  buildMediaStreamCacheKey(hostId, { cwd = '', path = '', thumb = false, raw = false, ownerMemberId = '' } = {}) {
     const cleanHost = String(hostId ?? '').trim()
     const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
     const cleanPath = String(path ?? '').trim()
+    const cleanOwner = String(ownerMemberId ?? '').trim()
     if (!cleanHost || !cleanPath) return ''
     const variant = raw ? 'raw' : thumb ? 'th' : 'orig'
-    return `${cleanHost}::${cleanCwd}::${cleanPath}::${variant}`
+    const scopePart = cleanOwner ? `m:${cleanOwner}::` : ''
+    return `${cleanHost}::${scopePart}${cleanCwd}::${cleanPath}::${variant}`
   },
 
   storeMediaStreamCache(key, entry, ttlMs = 90_000, maxItemBytes = 2 * 1024 * 1024) {
@@ -254,13 +261,14 @@ export const fastFsTunnelMethods = {
     return `${lines.join('\n')}\n`
   },
 
-  buildHlsPlaylistCacheKey(hostId, { cwd = '', path = '', raw = false, quality = '' } = {}) {
+  buildHlsPlaylistCacheKey(hostId, { cwd = '', path = '', raw = false, quality = '', ownerMemberId = '' } = {}) {
     const cleanHost = String(hostId ?? '').trim()
     const cleanPath = String(path ?? '').trim()
     if (!cleanHost || !cleanPath) return ''
     const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
     const cleanQ = raw ? 'raw' : (String(quality || '').trim().toLowerCase() || 'std')
-    return `${cleanHost}::${cleanCwd}::${cleanPath}::${cleanQ}`
+    const scopePart = ownerMemberId ? `m:${String(ownerMemberId).trim()}::` : ''
+    return `${cleanHost}::${scopePart}${cleanCwd}::${cleanPath}::${cleanQ}`
   },
 
   storeHlsPlaylistCache(key, entry, ttlMs = 60_000) {
@@ -298,19 +306,20 @@ export const fastFsTunnelMethods = {
     return hit
   },
 
-  buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, quality = '', segment = '' } = {}) {
+  buildHlsSegmentCacheKey(hostId, { sessionHash = '', cwd = '', path = '', raw = false, quality = '', segment = '', ownerMemberId = '' } = {}) {
     const cleanHost = String(hostId ?? '').trim()
     const cleanSeg = String(segment ?? '').trim()
     const cleanHash = String(sessionHash ?? '').trim()
     const cleanPath = String(path ?? '').trim()
     if (!cleanHost || !cleanSeg) return ''
+    const scopePart = ownerMemberId ? `m:${String(ownerMemberId).trim()}::` : ''
     if (cleanHash) {
-      return `${cleanHost}::h:${cleanHash}::${cleanSeg}`
+      return `${cleanHost}::${scopePart}h:${cleanHash}::${cleanSeg}`
     }
     if (!cleanPath) return ''
     const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
     const cleanQ = raw ? 'raw' : (String(quality || '').trim().toLowerCase() || 'std')
-    return `${cleanHost}::${cleanCwd}::${cleanPath}::${cleanQ}::${cleanSeg}`
+    return `${cleanHost}::${scopePart}${cleanCwd}::${cleanPath}::${cleanQ}::${cleanSeg}`
   },
 
   storeHlsSegmentCache(key, entry, ttlMs = 10 * 60_000) {
@@ -440,6 +449,8 @@ export const fastFsTunnelMethods = {
       ...(reqSpec.quality ? { quality: String(reqSpec.quality) } : {}),
       ...(reqSpec.segment ? { segment: String(reqSpec.segment) } : {}),
       ...(reqSpec.sdp ? { sdp: String(reqSpec.sdp) } : {}),
+      ...(reqSpec.ownerMemberId ? { ownerMemberId: String(reqSpec.ownerMemberId).trim() } : {}),
+      ...(reqSpec.memberSlug ? { memberSlug: String(reqSpec.memberSlug).trim() } : {}),
       createdAt: now,
     }
     return new Promise(resolve => {

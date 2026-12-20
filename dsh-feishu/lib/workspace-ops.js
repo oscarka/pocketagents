@@ -2840,7 +2840,13 @@ async function findRelativeFileInWorkspaceSubdirs(
 async function resolveWorkspaceOrArtifactFile(
   workspaceRoot,
   relPath = '',
-  { extraRoots = [], sessionReferencedFiles = null, isStream = false, strictRootDenied = false } = {},
+  {
+    extraRoots = [],
+    sessionReferencedFiles = null,
+    isStream = false,
+    strictRootDenied = false,
+    strictWorkspaceOnly = false,
+  } = {},
 ) {
   const originalRel = String(relPath || '').trim()
   let cleanedInput = originalRel.replace(/^file:\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim()
@@ -2883,13 +2889,17 @@ async function resolveWorkspaceOrArtifactFile(
     const candidateAbs = resolve(cleanedInput)
     const candidateReal = await realpath(candidateAbs).catch(() => candidateAbs)
     const extraResolved = []
-    for (const r of extraRoots || []) {
-      if (!r || isOverbroadWorkspaceRoot(r, { homeRoot })) continue
-      extraResolved.push(await resolveRealRoot(r))
+    if (!strictWorkspaceOnly) {
+      for (const r of extraRoots || []) {
+        if (!r || isOverbroadWorkspaceRoot(r, { homeRoot })) continue
+        extraResolved.push(await resolveRealRoot(r))
+      }
     }
     const builtinTempResolved = []
-    for (const br of getBuiltinAgentTempRoots(homeRoot)) {
-      builtinTempResolved.push(await resolveRealRoot(br))
+    if (!strictWorkspaceOnly) {
+      for (const br of getBuiltinAgentTempRoots(homeRoot)) {
+        builtinTempResolved.push(await resolveRealRoot(br))
+      }
     }
     const allowedArtifactRoots = [
       root && !isOverbroadWorkspaceRoot(root, { homeRoot }) ? root : '',
@@ -2903,7 +2913,7 @@ async function resolveWorkspaceOrArtifactFile(
         break
       }
     }
-    if (!matchedRoot) {
+    if (!matchedRoot && !strictWorkspaceOnly) {
       const extCand = extname(candidateReal).toLowerCase()
       const baseCand = basename(candidateReal)
       const isHiddenDotfile = baseCand.startsWith('.')
@@ -2950,7 +2960,7 @@ async function resolveWorkspaceOrArtifactFile(
     }
     if (matchedRoot) {
       realFile = await resolveSafeTarget(matchedRoot, candidateReal)
-    } else if (root && !isOverbroadWorkspaceRoot(root, { homeRoot })) {
+    } else if (!strictWorkspaceOnly && root && !isOverbroadWorkspaceRoot(root, { homeRoot })) {
       // Check if an antigravity brain fallback inside workspace root matches (handled below if stat fails),
       // otherwise explicitly reject disallowed external absolute paths with 403.
       if (/\/\.gemini\/antigravity(?:-ide)?\/brain\//.test(normCheck)) {
@@ -2966,9 +2976,9 @@ async function resolveWorkspaceOrArtifactFile(
     } else {
       return {
         ok: false,
-        status: strictRootDenied ? 403 : 403,
-        error: strictRootDenied
-          ? '安全策略拦截：请求目录不在已授权工作区范围内'
+        status: 403,
+        error: strictWorkspaceOnly || strictRootDenied
+          ? '安全策略拦截：请求文件不在已授权专属工作区范围内'
           : '安全策略拦截：该外部文件未在当前会话中引用或不在允许目录内',
       }
     }
@@ -2977,7 +2987,7 @@ async function resolveWorkspaceOrArtifactFile(
     try {
       realFile = await resolveSafeTarget(root, targetFile)
     } catch (directErr) {
-      if (String(directErr?.message || '') === '文件或目录不存在') {
+      if (!strictWorkspaceOnly && String(directErr?.message || '') === '文件或目录不存在') {
         const subHit = await findRelativeFileInWorkspaceSubdirs(root, rawRel, {
           sessionReferencedFiles,
           isStream,
@@ -3912,13 +3922,14 @@ export function parseHttpByteRange(rangeHeader, totalSize, maxChunkBytes = DEFAU
 export async function readWorkspaceFileFastMeta(
   workspaceRoot,
   relPath = '',
-  { extraRoots = [], sessionReferencedFiles = null, strictRootDenied = false, execImpl = execFileAsync } = {},
+  { extraRoots = [], sessionReferencedFiles = null, strictRootDenied = false, strictWorkspaceOnly = false, execImpl = execFileAsync } = {},
 ) {
   try {
     const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
       extraRoots,
       sessionReferencedFiles,
       strictRootDenied,
+      strictWorkspaceOnly,
     })
     if (!resolved.ok) return resolved
     const { realFile, info, returnRelPath, ext, name } = resolved
@@ -4021,6 +4032,7 @@ export async function prepareWorkspaceFileStream(
     extraRoots = [],
     sessionReferencedFiles = null,
     strictRootDenied = false,
+    strictWorkspaceOnly = false,
     maxChunkBytes = DEFAULT_STREAM_CHUNK_BYTES,
     execImpl = execFileAsync,
     platform = process.platform,
@@ -4030,6 +4042,7 @@ export async function prepareWorkspaceFileStream(
     extraRoots,
     sessionReferencedFiles,
     strictRootDenied,
+    strictWorkspaceOnly,
     isStream: true,
   })
   if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
@@ -4413,6 +4426,7 @@ export async function prepareWorkspaceHlsRequest(
     extraRoots = [],
     sessionReferencedFiles = null,
     strictRootDenied = false,
+    strictWorkspaceOnly = false,
     execImpl = execFileAsync,
     spawnImpl = undefined,
     platform = process.platform,
@@ -4423,6 +4437,7 @@ export async function prepareWorkspaceHlsRequest(
       extraRoots,
       sessionReferencedFiles,
       strictRootDenied,
+      strictWorkspaceOnly,
     })
     if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
     const { realFile, info, ext } = resolved

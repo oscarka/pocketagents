@@ -444,7 +444,7 @@ function safeUnlink(p) {
 
 export async function runClaudePermissionHookProcess({
   rawStdin = '',
-  claudeHome = process.env.CLAUDE_HOME || join(homedir(), '.claude'),
+  claudeHome = process.env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_HOME || join(homedir(), '.claude'),
   dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
   timeoutMs = Number(process.env.DSH_CLAUDE_HOOK_TIMEOUT_MS) || DEFAULT_HOOK_TIMEOUT_MS,
   pollIntervalMs = 180,

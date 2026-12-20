@@ -83,7 +83,10 @@ export const sessionSyncMethods = {
       const online = this.isOnline(host, now)
       const activelyConnected = Boolean(host.lastSeen && now - host.lastSeen <= ACTIVE_HEARTBEAT_WINDOW_MS)
       const bridge = host.bridgeState ?? {}
-      const rawBridgeTasks = Array.isArray(bridge.tasks) ? bridge.tasks : []
+      const rawBridgeTasks = (Array.isArray(bridge.tasks) ? bridge.tasks : []).filter(
+        t => !this.isTaskOwnedByAnyMember?.(host.hostId, t),
+      )
+      const adminRunningCount = rawBridgeTasks.filter(t => t?.status === 'running').length
       const phantomWbCount = rawBridgeTasks.filter(t =>
         /^workbuddy:\d+$/.test(String(t?.id || '').trim()) &&
         (!Array.isArray(t?.transcript) || t.transcript.length === 0) &&
@@ -106,8 +109,8 @@ export const sessionSyncMethods = {
         feishuConnected: Boolean(bridge.feishuConnected),
         feishuStandby: Boolean(bridge.feishuStandby),
         remoteActive: Boolean(bridge.remoteActive),
-        runningCount: Number(bridge.runningCount) || 0,
-        taskCount: Math.max(0, (Number(bridge.taskCount) || rawBridgeTasks.length) - phantomWbCount),
+        runningCount: Array.isArray(bridge.tasks) ? adminRunningCount : (Number(bridge.runningCount) || 0),
+        taskCount: Math.max(0, rawBridgeTasks.length - phantomWbCount),
         sessionCount: Number(dsh.sessionCount) || 0,
         totalBytes: Number(dsh.totalBytes) || 0,
         fileCount: Number(dsh.fileCount) || 0,
@@ -286,9 +289,13 @@ export const sessionSyncMethods = {
     at = 0,
     source = 'client',
     dispatchToHost = true,
+    ownerMemberId = '',
+    memberSlug = '',
   } = {}) {
     const cleanId = String(sessionId ?? '').trim()
     if (!cleanId) return { ok: false, error: 'sessionId is required' }
+    const cleanOwner = String(ownerMemberId || '').trim()
+    const cleanSlug = String(memberSlug || '').trim()
     const now = this.now()
     const isPinned = Boolean(pinned)
     const nextAt = Math.max(Number(at) || 0, now)
@@ -316,6 +323,7 @@ export const sessionSyncMethods = {
         type: 'pin_session',
         agentId: cleanId,
         pinned: isPinned,
+        ...(cleanOwner ? { ownerMemberId: cleanOwner, memberSlug: cleanSlug || cleanOwner } : {}),
       })
     } else {
       void this.persist()
@@ -625,6 +633,11 @@ export const sessionSyncMethods = {
         if (!alreadyRecorded) {
           this.totalCommandsExecuted += 1
         }
+        const cmdOwnerMeta = res?.id ? this.commandOwnersById?.get(String(res.id)) : null
+        const resolvedOwnerMemberId = String(res?.ownerMemberId || cmdOwnerMeta?.ownerMemberId || '').trim()
+        if (resolvedOwnerMemberId && res && typeof res === 'object') {
+          res.ownerMemberId = resolvedOwnerMemberId
+        }
         this.onCommandResult(hostId, res)
         const lightResForById =
           res && (res.dataBase64 || (typeof res.content === 'string' && res.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS))
@@ -691,6 +704,13 @@ export const sessionSyncMethods = {
         }
       }
       if (effectiveBridgeState) {
+        if (Array.isArray(effectiveBridgeState.tasks)) {
+          for (const t of effectiveBridgeState.tasks) {
+            if (t?.id && t.ownerMemberId && String(t.ownerMemberId).trim()) {
+              this.setSessionOwner?.(hostId, t.id, String(t.ownerMemberId).trim())
+            }
+          }
+        }
         urgentStateTransition = Boolean(this.detectAndTriggerWebPush(hostId, hostName, effectiveBridgeState))
       }
     }
@@ -710,7 +730,7 @@ export const sessionSyncMethods = {
           mtimeMs: Number(item.mtimeMs) || now,
           etag: item.etag || '',
           content: item.content,
-        })
+        }, 10 * 60_000, String(item.ownerMemberId || '').trim())
       }
     }
 
@@ -776,6 +796,7 @@ export const sessionSyncMethods = {
             id: cmd.id,
             type: cmd.type,
             agentId: cmd.agentId,
+            ...(cmd.ownerMemberId ? { ownerMemberId: String(cmd.ownerMemberId) } : {}),
             text: cmdText,
             createdAt: cmd.createdAt || now,
             pulledAt: now,
@@ -926,6 +947,7 @@ export const sessionSyncMethods = {
       activeHostId: this.activeHostId,
       shouldConnectFeishu: this.activeHostId === hostId,
       sessionSyncPolicy: this.getSessionSyncPolicy(),
+      assignedMembers: this.getAssignedMembersForHost ? this.getAssignedMembersForHost(hostId) : [],
       commands,
       ...(fsRequests.length > 0 ? { fsRequests } : {}),
       hostsSummary: this.getHostsSummary(),

@@ -40,7 +40,7 @@ export function Sheets() {
           </div>
 
           {/* 0. 原生模式切换：普通单机对话 | 双机自动验收闭环 */}
-          <div class="nr-mode-seg" role="tablist" aria-label="任务模式">
+          <div class="nr-mode-seg" id="newTaskModeSeg" role="tablist" aria-label="任务模式">
             <button
               type="button"
               id="newTaskModeSingleBtn"
@@ -807,6 +807,42 @@ export function Sheets() {
         </div>
         <div id="imageLightboxHint" class="image-lightbox-hint">
           双指捏合放大 · 双击 2.5× · 下滑关闭 · 长按保存
+        </div>
+      </div>
+
+      {/* 抽屉：添加 / 编辑共享成员配置 */}
+      <div class="sheet-backdrop" id="memberEditorSheet" onClick={closeIfBackdrop('memberEditorSheet')}>
+        <div class="sheet-panel" style="max-height:86dvh;overflow-y:auto;">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title" style="margin-bottom:12px;">
+            <span id="memberEditorTitle">＋ 添加共享成员</span>
+            <button
+              type="button"
+              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;"
+              onClick={() => (window as any).closeSheet?.('memberEditorSheet')}
+            >
+              ✕
+            </button>
+          </div>
+          <div id="memberEditorBody"></div>
+        </div>
+      </div>
+
+      {/* 抽屉：共享成员扫码直登二维码与邀请链接 */}
+      <div class="sheet-backdrop" id="memberInviteSheet" onClick={closeIfBackdrop('memberInviteSheet')}>
+        <div class="sheet-panel" style="max-height:86dvh;overflow-y:auto;">
+          <div class="sheet-handle"></div>
+          <div class="sheet-title" style="margin-bottom:12px;">
+            <span id="memberInviteTitle">📱 扫码邀请直登</span>
+            <button
+              type="button"
+              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;"
+              onClick={() => (window as any).closeSheet?.('memberInviteSheet')}
+            >
+              ✕
+            </button>
+          </div>
+          <div id="memberInviteBody"></div>
         </div>
       </div>
     </Fragment>
