@@ -980,4 +980,235 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       globalThis.window = origWin
     }
   })
+
+  await t.test('supports deactivating a plugin per conversation, direct board-status refresh without interrupting AI, honest disconnected banner, and smart current-session defaults', async () => {
+    const { createGoalCopilotUi } = await import('../../hub/web/src/copilot/goal-copilot-ui.js')
+    const { createPocketAgentsPluginStudio } = await import('../../hub/web/src/plugins/pocketagents-plugin-studio.js')
+    const origFetch = globalThis.fetch
+    const origDoc = globalThis.document
+    const origWin = globalThis.window
+    const origLS = globalThis.localStorage
+    try {
+      const store = new Map()
+      globalThis.localStorage = {
+        getItem: k => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)) },
+        removeItem: k => { store.delete(k) },
+      }
+      const makeEl = () => ({
+        style: { display: 'none' },
+        dataset: {},
+        innerHTML: '',
+        textContent: '',
+        title: '',
+        childElementCount: 0,
+        classList: {
+          set: new Set(),
+          add(c) { this.set.add(c) },
+          remove(c) { this.set.delete(c) },
+          contains(c) { return this.set.has(c) },
+          toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c) },
+        },
+        querySelectorAll: () => [],
+      })
+      const els = {
+        chatCopilotBtn: makeEl(),
+        chatCopilotExtraBtns: makeEl(),
+        copilotReviewCard: makeEl(),
+        pluginStudioSheet: makeEl(),
+        pluginStudioBody: makeEl(),
+        pluginStudioTitle: makeEl(),
+        pluginToolboxSheet: makeEl(),
+        pluginToolboxBody: makeEl(),
+        pluginToolboxTitle: makeEl(),
+        pluginToolboxListMount: makeEl(),
+        pluginToolboxStatusBadge: makeEl(),
+      }
+      globalThis.document = { getElementById: id => els[id] || null }
+      globalThis.window = {}
+
+      let extConnected = true
+      let streamCalls = 0
+      const promptsSent = []
+      const toasts = []
+      globalThis.fetch = async url => {
+        const u = String(url)
+        if (u.startsWith('/api/copilot/config')) {
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              config: {
+                anyEnabled: extConnected,
+                plugins: [
+                  {
+                    id: 'relay',
+                    enabled: extConnected,
+                    name: '多机接力',
+                    pluginUrl: 'http://127.0.0.1:8790',
+                    scope: { allowReverseDispatch: true, allowedWorkspaces: [] },
+                  },
+                ],
+              },
+            }),
+          }
+        }
+        if (u.startsWith('/api/copilot/health')) {
+          return { ok: true, json: async () => ({ ok: true, connected: extConnected, detail: { name: '多机接力' } }) }
+        }
+        if (u.startsWith('/api/copilot/panel/stream')) {
+          streamCalls += 1
+          return {
+            ok: true,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true, panel: { title: '🔁 多机接力', badge: '第 1/10 轮', body: '实时黑板状态' } }),
+          }
+        }
+        return { ok: true, json: async () => ({ ok: true, panels: [] }) }
+      }
+
+      const relayPlugin = {
+        id: 'relay',
+        name: '多机接力',
+        shortLabel: '🔁 多机接力',
+        icon: '🔁',
+        enabled: true,
+        toolSubscriptions: ['board*', 'relay*'],
+        studioPanel: {
+          title: '多机接力台',
+          externalPluginId: 'relay',
+          showBalanceBanner: false,
+          modes: [
+            {
+              id: 'multi-relay',
+              label: '发起多机接力',
+              actionId: 'studio_launch',
+              executeLabel: '🚀 开始多机接力',
+              executePromptTemplate: 'fallback {builder} {verifier} {prompt}',
+              fields: [
+                { key: 'builder', label: '开发机', type: 'session_select', default: '' },
+                { key: 'verifier', label: '验收机', type: 'session_select', default: '' },
+              ],
+            },
+          ],
+          quickActions: [
+            { id: 'board-status', label: '🔁 查看接力进度', prompt: 'ask ai board' },
+          ],
+        },
+      }
+      const petSession = {
+        id: 'sess-pet',
+        hostId: 'mac-air',
+        title: 'pet-med',
+        project: 'pet-med',
+        cwd: '/Users/cc/pet-med',
+        pinned: false,
+        updatedAt: 1000,
+        pluginToolEvents: [{ server: 'relay_board', tool: 'read_board', at: 1000, summary: '0_topics' }],
+      }
+      const otherPinnedAir = {
+        id: 'sess-pa',
+        hostId: 'mac-air',
+        title: 'pocketagents优化',
+        project: 'deepseekharness-remote',
+        cwd: '/Users/cc/deepseekharness-remote',
+        pinned: true,
+        updatedAt: 9999,
+      }
+      const miniPet = {
+        id: 'sess-mini-pet',
+        hostId: 'mac-mini',
+        title: 'pet-med-verify',
+        project: 'pet-med',
+        cwd: '/Users/mini/pet-med',
+        pinned: false,
+        updatedAt: 500,
+      }
+      const miniOtherPinned = {
+        id: 'sess-mini-other',
+        hostId: 'mac-mini',
+        title: 'AI Agent Com',
+        project: 'agent-communicate',
+        cwd: '/Users/mini/agent-communicate',
+        pinned: true,
+        updatedAt: 9998,
+      }
+      const hubState = {
+        hosts: [
+          { hostId: 'mac-air', hostName: 'MacBook Air', online: true, bridgeState: { tasks: [otherPinnedAir, petSession], pocketagentsPlugins: [relayPlugin] } },
+          { hostId: 'mac-mini', hostName: 'Mac mini', online: true, bridgeState: { tasks: [miniOtherPinned, miniPet], pocketagentsPlugins: [relayPlugin] } },
+        ],
+      }
+
+      let studio = null
+      const ui = createGoalCopilotUi({
+        getToken: () => 'tok',
+        getActiveSession: () => petSession,
+        getHubState: () => hubState,
+        getPluginStudioSync: () => studio,
+        showToast: m => toasts.push(m),
+        sendPromptToSession: async (_s, text) => { promptsSent.push(text); return true },
+      })
+      studio = createPocketAgentsPluginStudio({
+        getHubState: () => hubState,
+        getActiveSessionId: () => petSession.id,
+        findSessionGlobal: id => {
+          for (const h of hubState.hosts) {
+            const t = h.bridgeState.tasks.find(x => x.id === id)
+            if (t) return { session: { ...t, hostId: h.hostId } }
+          }
+          return null
+        },
+        getExternalPluginInfo: pId => {
+          const entry = (ui.getPluginConfig()?.plugins || []).find(p => p.id === pId) || null
+          if (!entry) return null
+          return { ...entry, connected: ui.getPluginHealth(pId)?.connected }
+        },
+        refreshExternalPluginPanel: (pId, sess) => ui.refreshPanel(pId, sess),
+        executeExternalPluginAction: async () => ({ ok: true, toast: 'ok' }),
+        getSessionToolboxItems: s => ui.getSessionToolboxItems(s),
+        deactivateSessionPlugin: (s, id) => ui.deactivateSessionPlugin(s, id),
+        unmuteSessionPlugin: (s, pid) => ui.unmuteSessionPlugin(s, pid),
+        showToast: m => toasts.push(m),
+        sendPromptToSession: async (_s, text) => { promptsSent.push(text); return true },
+        documentRef: globalThis.document,
+      })
+
+      await ui.refreshConfig({ probeHealth: true })
+      ui.renderForActiveSession(petSession)
+      assert.equal(ui.getSessionToolboxItems(petSession)[0].active, true)
+
+      // 1. Deactivating plugin in toolbox moves it out of active & hides chat card
+      studio.openPluginToolboxSheet(petSession.id)
+      assert.match(els.pluginToolboxListMount.innerHTML, /data-pa-toolbox-deactivate="pa:mac-air:relay"/)
+      studio.deactivatePluginFromToolbox('pa:mac-air:relay')
+      assert.equal(ui.getSessionToolboxItems(petSession)[0].active, false)
+      assert.equal(els.copilotReviewCard.style.display, 'none')
+      assert.doesNotMatch(els.chatCopilotBtn.innerHTML, /\(1\)/)
+
+      // 2. Clicking `board-status` quick action queries external blackboard directly without sending AI prompt
+      globalThis.window.runPluginChatQuickAction('mac-air', 'relay', 0)
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(streamCalls, 1)
+      assert.equal(promptsSent.length, 0)
+
+      // 3. Smart default session selection: Builder = current pet-med session, Verifier = Mac mini pet-med (NOT unrelated pinned chats)
+      studio.openPluginStudioSheet('mac-air', 'relay', petSession.id)
+      assert.match(els.pluginStudioBody.innerHTML, /data-pa-ext-banner="connected"/)
+      assert.match(els.pluginStudioBody.innerHTML, /<option value="mac-air::sess-pet" selected>/)
+      assert.match(els.pluginStudioBody.innerHTML, /<option value="mac-mini::sess-mini-pet" selected>/)
+
+      // 4. Disconnected external relay shows amber warning banner & honest fallback button label
+      extConnected = false
+      await ui.refreshConfig({ probeHealth: true, force: true })
+      studio.renderPluginStudioSheetBody()
+      assert.match(els.pluginStudioBody.innerHTML, /data-pa-ext-banner="disconnected"/)
+      assert.match(els.pluginStudioBody.innerHTML, /未连跨机服务/)
+    } finally {
+      globalThis.fetch = origFetch
+      globalThis.document = origDoc
+      globalThis.window = origWin
+      globalThis.localStorage = origLS
+    }
+  })
 })

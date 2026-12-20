@@ -878,6 +878,8 @@ export function initHubController() {
               return data;
             },
             getSessionToolboxItems: s => goalCopilotUi?.getSessionToolboxItems?.(s) || [],
+            deactivateSessionPlugin: (s, id) => goalCopilotUi?.deactivateSessionPlugin?.(s, id),
+            unmuteSessionPlugin: (s, pid) => goalCopilotUi?.unmuteSessionPlugin?.(s, pid),
             openPluginManagement: () => {
               clearOverlaysForNavigation(() => {
                 rawCloseSheet('pluginToolboxSheet');
