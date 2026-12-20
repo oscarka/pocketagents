@@ -30,6 +30,7 @@ export function createSessionListRenderer(deps = {}) {
     reconcileReadingBookmarks = null,
     getNormalizedSessions = () => [],
     renderAddHostPanelHtml = () => '',
+    isRelayRendererReady = () => true,
     renderHomeTopRelaysHtml = () => '',
     renderHomeSettledRelaysHtml = () => '',
     clearSearch = () => {},
@@ -265,13 +266,22 @@ export function createSessionListRenderer(deps = {}) {
     }
 
     const q = String(getSearchQuery() || '').trim().toLowerCase();
+    const relayReady = Boolean(isRelayRendererReady());
+    const relaysList = hubState?.role === 'member'
+      ? []
+      : (Array.isArray(hubState.relays) ? hubState.relays : []);
+    const activeRelaysForHide = relaysList.filter(r => r && r.isTopPinned);
     const relayOwnedSessionIds = new Set();
-    for (const r of hubState.relays || []) {
-      if (r?.builder?.sessionId) relayOwnedSessionIds.add(String(r.builder.sessionId));
-      if (r?.verifier?.sessionId) relayOwnedSessionIds.add(String(r.verifier.sessionId));
+    // Only hide relay-owned sub-sessions from the flat list when on ALL tab AND the grouped top card
+    // is actually ready to render — never drop active sessions while lazy JS loads or inside filter tabs!
+    if (relayReady && currentProject === 'ALL' && !q && activeRelaysForHide.length > 0) {
+      for (const r of activeRelaysForHide) {
+        if (r?.builder?.sessionId) relayOwnedSessionIds.add(String(r.builder.sessionId));
+        if (r?.verifier?.sessionId) relayOwnedSessionIds.add(String(r.verifier.sessionId));
+      }
     }
     const filtered = allSessions.filter(s => {
-      if (!q && relayOwnedSessionIds.has(String(s.id))) return false;
+      if (relayOwnedSessionIds.size > 0 && relayOwnedSessionIds.has(String(s.id))) return false;
       if (currentProject === 'SMART_ACTIVE' && (s.hostOnline === false || (s.status !== 'running' && s.status !== 'approval'))) return false;
       if (currentProject === 'SMART_UNREAD' && !s.hasUnreadConclusion && !s.isUnreadInterrupted) return false;
       if (currentProject === 'SMART_READING' && !effectiveBmOf(s)) return false;
@@ -314,9 +324,16 @@ export function createSessionListRenderer(deps = {}) {
     const rowsSig = rowSigsByIndex.join('|');
     const isInitialSyncPending = Boolean(getToken()) && !isAuthLockConfirmed() && !hasLoadedInitialState() && (hubState.hosts || []).length === 0;
     const enrollSig = `${hubState.enrollment?.code || ''}:${hubState.enrollment?.joinedCount || 0}:${isInitialSyncPending ? 'sync' : 'ready'}`;
-    const relaysList = Array.isArray(hubState.relays) ? hubState.relays : [];
-    const relaysSig = relaysList
-      .map(r => `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.builder?.sessionId || ''}:${r.verifier?.sessionId || ''}:${r.updatedAt || 0}`)
+    const sessionByIdMap = new Map();
+    for (const s of allSessions) {
+      if (s?.id) sessionByIdMap.set(String(s.id), s);
+    }
+    const relaysSig = `${relayReady ? 'R1' : 'R0'}:` + relaysList
+      .map(r => {
+        const bSess = r?.builder?.sessionId ? sessionByIdMap.get(String(r.builder.sessionId)) : null;
+        const vSess = r?.verifier?.sessionId ? sessionByIdMap.get(String(r.verifier.sessionId)) : null;
+        return `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.pauseCode || ''}:${r.builder?.sessionId || ''}:${bSess?.status || ''}:${(bSess?.lastPreview || '').slice(0, 32)}:${r.verifier?.sessionId || ''}:${vSess?.status || ''}:${(vSess?.lastPreview || '').slice(0, 32)}:${r.updatedAt || 0}`;
+      })
       .join(',');
     const filterKey = `${currentHostId}:${currentProject}:${q}`;
     const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}:${relaysSig}#${rowsSig}`;

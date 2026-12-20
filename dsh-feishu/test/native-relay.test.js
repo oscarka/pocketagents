@@ -10,10 +10,12 @@ import { extractRelayBlock, detectQuotaOrAuthFailureText } from '../../hub/relay
 import { RELAY_STATUS } from '../../hub/relay/relay-store.js'
 import {
   isPathStrictlyInside,
+  relayCheckGit,
   relayCleanupWorkspace,
   relayPrepareVerifierWorkspace,
   relayPrepareWorktree,
 } from '../lib/relay-host-ops.js'
+import { buildCachedHubStateSnapshot, restoreCachedHubStateSnapshot } from '../../hub/web/src/state/snapshot-cache.js'
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -204,7 +206,17 @@ test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guard
       if (cmds.length > 0) {
         airHost.commands = []
         for (const c of cmds) {
-          if (c.type === 'relay_prepare_worktree') {
+          if (c.type === 'relay_check_git') {
+            srv.hub.notifyCommandResultWaiters(c.id, {
+              ok: true,
+              exists: true,
+              isGitRepo: true,
+              hasGitRemote: true,
+              gitRepoUrl: 'https://github.com/oscarka/demo-app.git',
+              baseBranch: 'main',
+              wasDirty: true,
+            })
+          } else if (c.type === 'relay_prepare_worktree') {
             srv.hub.notifyCommandResultWaiters(c.id, {
               ok: true,
               isGitRepo: true,
@@ -464,4 +476,136 @@ test('Member sharing isolation: non-admin members see relays:[] and get 403 on a
   const adminList = await req('GET', '/api/relay/tasks', { tok: token })
   assert.equal(adminList.status, 200)
   assert.equal(adminList.json.relays.length, 1)
+})
+
+test('Pre-launch Git remote verification refuses silent downgrade, activity-aware watchdog protects active turns and fast-pauses stream EOF, and snapshot-cache preserves relays', async () => {
+  // 1. relayCheckGit accurately identifies non-git vs git+remote dirs
+  const nonGitDir = mkTmpDir('pa-nongit-')
+  try {
+    const chk = await relayCheckGit({ cwd: nonGitDir })
+    assert.equal(chk.ok, true)
+    assert.equal(chk.isGitRepo, false)
+    assert.equal(chk.hasGitRemote, false)
+  } finally {
+    fs.rmSync(nonGitDir, { recursive: true, force: true })
+  }
+
+  // 2. Dual-host launch on non-git folder MUST return GIT_REMOTE_REQUIRED (zero silent downgrade, zero orphaned relay!)
+  let fakeNow = Date.now()
+  const token = 'git-precheck-token-123'
+  const hub = new HubCore({ tokenSecret: token, now: () => fakeNow })
+  const created = createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  hub.nativeRelay.now = () => fakeNow
+  hub.nativeRelay.store.now = () => fakeNow
+
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      workspaces: [{ name: 'local-only', cwd: '/Users/cc/local-only' }],
+      tasks: [{ id: 'agy-ide:a', harness: 'antigravity-ide', cwd: '/Users/cc/local-only', status: 'idle', title: 't' }],
+      approvals: [],
+    },
+  })
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      workspaces: [],
+      tasks: [{ id: 'agy-ide:m', harness: 'antigravity-ide', cwd: '/Users/m/app', status: 'idle', title: 'm' }],
+      approvals: [],
+    },
+  })
+
+  // Stub _sendHostCommandAndWait to simulate host relay_check_git returning hasGitRemote: false
+  hub.nativeRelay._sendHostCommandAndWait = async (_hostId, payload) => {
+    if (payload?.type === 'relay_check_git') {
+      return { ok: true, exists: true, isGitRepo: false, hasGitRemote: false, gitRepoUrl: '' }
+    }
+    return { ok: true, queued: true }
+  }
+
+  const pairPlan = await hub.nativeRelay.recommendPairingWithGitCheck({
+    builderHostId: 'mac-air',
+    cwd: '/Users/cc/local-only',
+    project: 'local-only',
+    harness: 'antigravity-ide',
+  })
+  assert.equal(pairPlan.gitCheck.checked, true)
+  assert.equal(pairPlan.gitCheck.hasGitRemote, false)
+
+  const blocked = await hub.nativeRelay.startRelay({
+    goal: 'Test dual host on non-git dir',
+    project: 'local-only',
+    cwd: '/Users/cc/local-only',
+    builderHostId: 'mac-air',
+    harness: 'antigravity-ide',
+  })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.code, 'GIT_REMOTE_REQUIRED')
+  assert.equal(hub.nativeRelay.store.listAll().length, 0)
+
+  // Explicit opt-in same-host works cleanly
+  const explicitLocal = await hub.nativeRelay.startRelay({
+    goal: 'Test explicit local same-host',
+    project: 'local-only',
+    cwd: '/Users/cc/local-only',
+    builderHostId: 'mac-air',
+    verifierHostId: 'mac-air',
+    harness: 'antigravity-ide',
+    allowSameHostFallback: true,
+  })
+  assert.equal(explicitLocal.ok, true)
+  const rId = explicitLocal.relay.id
+  hub.nativeRelay.store.update(rId, r => { r.builder.sessionId = 'agy-ide:builder-live' })
+
+  // 3. Activity-aware watchdog does NOT falsely pause at 9 min while Builder is actively making progress
+  fakeNow += 4 * 60_000
+  hub.nativeRelay.handleHostHeartbeat('mac-air', {
+    hostId: 'mac-air',
+    lastSeen: fakeNow,
+    bridgeState: {
+      tasks: [{ id: 'agy-ide:builder-live', status: 'running', lastOutput: 'Edited taxEngine.js', transcript: [{ role: 'assistant', text: 'working' }] }],
+    },
+  })
+  fakeNow += 5 * 60_000 // total 9 min from start, only 5 min since last progress!
+  hub.nativeRelay.runWatchdog(fakeNow)
+  assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.ACTIVE)
+
+  // 4. Stream EOF interruption pauses fast after 30s grace with STREAM_INTERRUPTED instead of waiting 8 min
+  hub.nativeRelay.handleHostHeartbeat('mac-air', {
+    hostId: 'mac-air',
+    lastSeen: fakeNow,
+    bridgeState: {
+      tasks: [{ id: 'agy-ide:builder-live', status: 'running', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
+    },
+  })
+  assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.ACTIVE) // still in 30s grace
+  fakeNow += 35_000
+  hub.nativeRelay.handleHostHeartbeat('mac-air', {
+    hostId: 'mac-air',
+    lastSeen: fakeNow,
+    bridgeState: {
+      tasks: [{ id: 'agy-ide:builder-live', status: 'running', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
+    },
+  })
+  assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA)
+  assert.equal(hub.nativeRelay.store.get(rId).pauseCode, 'STREAM_INTERRUPTED')
+
+  // 5. snapshot-cache preserves relays across cold-boot restore (admin) and omits for member
+  const snap = buildCachedHubStateSnapshot({
+    hosts: [{ hostId: 'mac-air', hostName: 'Air', bridgeState: { tasks: [] } }],
+    relays: hub.nativeRelay.listRelaysForState(),
+  }, fakeNow)
+  const restored = restoreCachedHubStateSnapshot(snap, fakeNow)
+  assert.equal(restored.relays.length, 1)
+  assert.equal(restored.relays[0].id, rId)
+
+  const memSnap = buildCachedHubStateSnapshot({
+    role: 'member',
+    hosts: [{ hostId: 'mac-air', hostName: 'Air', bridgeState: { tasks: [] } }],
+    relays: hub.nativeRelay.listRelaysForState(),
+  }, fakeNow)
+  const memRestored = restoreCachedHubStateSnapshot(memSnap, fakeNow)
+  assert.deepEqual(memRestored.relays, [])
 })

@@ -7,6 +7,7 @@
  *  - 1-tap "转双机闭环" from any existing session without mutating the old chat
  */
 import { esc, escJsStr, formatTime } from '../utils/format.ts';
+import { buildShortHostNameMap } from '../utils/session-labels.js';
 
 function getRelayStatusLabel(status = '') {
   switch (status) {
@@ -250,18 +251,36 @@ export function createNativeRelayController(deps = {}) {
     slot.style.display = 'block';
     const plan = lastPairPlan;
     const hosts = plan?.hosts || [];
+    const shortHostMap = buildShortHostNameMap(Array.isArray(getHubState()?.hosts) ? getHubState().hosts : hosts);
     const chosenV = selectedVerifierHostId
       ? hosts.find(h => h.hostId === selectedVerifierHostId)
       : plan?.recommendedVerifier;
-    const vName = chosenV?.hostName || '正在智能匹配验收机...';
+    const vName = chosenV ? (shortHostMap[chosenV.hostId] || chosenV.hostName || '验收机') : '正在智能匹配验收机...';
     const isSameHost = chosenV && plan?.builderHostId && chosenV.hostId === plan.builderHostId;
+    const gitCheck = plan?.gitCheck || null;
+    const missingGitRemoteForDual = Boolean(gitCheck?.checked && !gitCheck.hasGitRemote && !isSameHost);
+
+    if (submitBtn && newTaskRelayMode) {
+      if (missingGitRemoteForDual) {
+        submitBtn.textContent = '⚠️ 请先换 Git 项目或改用本机双开';
+        submitBtn.style.background = '#d97706';
+      } else {
+        submitBtn.textContent = isSameHost
+          ? '🚀 启动本机双开隔离闭环'
+          : '🚀 一键自动建双机对话并开跑';
+        submitBtn.style.background = '#0d7a71';
+      }
+    }
+
     const summaryLine = !plan
-      ? '正在自动扫描各台电脑在线状态与已有项目...'
-      : isSameHost
-        ? `本机隔离双开（自动新建 2 个全新对话 + 独立分支 · 最多 ${selectedMaxRounds} 轮）`
-        : chosenV?.hasMatchingProject
-          ? `自动在两台电脑各开 1 个全新对话（不碰老对话）· ${vName} 已有同名项目 · 仅推独立分支 · 最多 ${selectedMaxRounds} 轮`
-          : `自动在两台电脑各开 1 个全新对话（不碰老对话）· ${vName} 缺代码将自动拉取到 ~/relay-workspaces 隔离目录 · 最多 ${selectedMaxRounds} 轮`;
+      ? '正在自动扫描各台电脑在线状态与项目 Git 状态...'
+      : missingGitRemoteForDual
+        ? `项目「${plan.project || '当前目录'}」${gitCheck?.isGitRepo ? '还没有配置 Git 远程仓库' : '还没有初始化 Git 仓库'}，另一台电脑「${vName}」无法自动拉取代码。请换一个已上传 Git 的项目，或点击下方明确切换为本机双开。`
+        : isSameHost
+          ? `本机隔离双开（自动新建 2 个全新对话${gitCheck?.isGitRepo ? ' + 独立分支' : ' · 纯本地目录'} · 最多 ${selectedMaxRounds} 轮）`
+          : chosenV?.hasMatchingProject
+            ? `自动在两台电脑各开 1 个全新对话（不碰老对话）· ${vName} 已有同名项目 · 仅推独立分支 · 最多 ${selectedMaxRounds} 轮`
+            : `自动在两台电脑各开 1 个全新对话（不碰老对话）· ${vName} 缺代码将自动拉取到 ~/relay-workspaces 隔离目录 · 最多 ${selectedMaxRounds} 轮`;
 
     const adjustHtml = newTaskRelayAdjustOpen ? `
       <div class="nr-pair-adjust">
@@ -308,20 +327,35 @@ export function createNativeRelayController(deps = {}) {
       </div>
     ` : '';
 
+    const gitWarnActionHtml = missingGitRemoteForDual && plan?.builderHostId
+      ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+           <button type="button" class="nr-chip selected" style="background:#d97706;border-color:#d97706;" onclick="selectRelayVerifierHost('${escJsStr(plan.builderHostId)}')">💻 改用本机双开（免 Git）</button>
+           <button type="button" class="nr-chip" onclick="openNewTaskProjectPickerSheet()">📂 换一个已上传 Git 的项目</button>
+         </div>`
+      : '';
+
     slot.innerHTML = `
-      <div class="nr-pair-card" data-nr-pair-card="1">
+      <div class="nr-pair-card ${missingGitRemoteForDual ? 'is-warn' : ''}" data-nr-pair-card="1">
         <div class="nr-pair-top">
-          <span class="nr-pair-title">🤖 已自动配好验收机：${esc(vName)}</span>
+          <span class="nr-pair-title ${missingGitRemoteForDual ? 'is-warn' : ''}">${missingGitRemoteForDual ? `⚠️ 未检测到 Git 远程仓库，无法同步给 ${esc(vName)}` : `🤖 已自动配好验收机：${esc(vName)}`}</span>
           <button type="button" class="nr-pair-edit-btn" onclick="toggleNewTaskRelayAdjust()">${newTaskRelayAdjustOpen ? '收起 ▴' : '调整 ▾'}</button>
         </div>
         <div class="nr-pair-sub">${esc(summaryLine)}</div>
+        ${gitWarnActionHtml}
         ${adjustHtml}
       </div>
     `;
   }
 
   async function launchFromNewTask({ hostId, harness, cwd, project, model, goal }) {
-    showToast('🚀 正在准备隔离 worktree 并在电脑上新建双机对话...');
+    const plan = lastPairPlan;
+    const chosenVId = selectedVerifierHostId || plan?.recommendedVerifier?.hostId || '';
+    const isSameHostExplicit = Boolean(chosenVId && chosenVId === hostId);
+    if (plan?.gitCheck?.checked && !plan.gitCheck.hasGitRemote && !isSameHostExplicit) {
+      showToast('⚠️ 该项目尚未关联 Git 远程仓库，请先换一个 Git 项目，或点「改用本机双开」');
+      return { ok: false, code: 'GIT_REMOTE_REQUIRED' };
+    }
+    showToast(isSameHostExplicit ? '🚀 正在启动本机双开隔离闭环...' : '🚀 正在校验 Git 并新建双机对话...');
     try {
       const res = await apiJson('/api/relay/tasks', {
         method: 'POST',
@@ -336,6 +370,7 @@ export function createNativeRelayController(deps = {}) {
           maxRounds: selectedMaxRounds,
           startMode: selectedStartMode,
           autoApproveSafeCommands: autoApproveSafe,
+          allowSameHostFallback: isSameHostExplicit,
           sourceChat: draftSourceChat,
         }),
       });
@@ -396,21 +431,56 @@ export function createNativeRelayController(deps = {}) {
     return relays.filter(r => r && !r.isTopPinned);
   }
 
+  function findBoundLiveTask(hostId = '', sessionId = '') {
+    if (!sessionId) return null;
+    const hosts = Array.isArray(getHubState()?.hosts) ? getHubState().hosts : [];
+    const host = hosts.find(h => h && h.hostId === hostId) || null;
+    const searchHosts = host ? [host] : hosts;
+    for (const h of searchHosts) {
+      const tasks = Array.isArray(h?.bridgeState?.tasks) ? h.bridgeState.tasks : [];
+      const hit = tasks.find(t => t && String(t.id) === String(sessionId));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function formatLiveSubSnippet(task, fallback = '') {
+    if (!task) return fallback;
+    const raw = String(task.lastOutput || '').replace(/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/g, '').trim();
+    const firstLine = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+    const clean = firstLine.replace(/\s+/g, ' ').slice(0, 56);
+    if (clean) {
+      if (task.status === 'running' && !/^[⚠️✅🔧●]/.test(clean)) return `● ${clean}`;
+      return clean;
+    }
+    if (task.status === 'running') return '● 正在执行中…';
+    if (task.status === 'approval') return '⏳ 等待审批确认…';
+    return fallback;
+  }
+
   function renderHomeTopRelaysHtml() {
     const active = getActiveRelays();
     if (active.length === 0) return '';
+    const hosts = Array.isArray(getHubState()?.hosts) ? getHubState().hosts : [];
+    const shortHostMap = buildShortHostNameMap(hosts);
+    const shortOf = (hostId, hostName, fb) => shortHostMap[hostId] || hostName || fb;
+
     const cardsHtml = active.map(r => {
       const st = getRelayStatusLabel(r.status);
+      const isPaused = String(r.status || '').startsWith('PAUSED_') || r.status === 'ESCALATED_TO_HUMAN';
       const cardStateCls = st.tone === 'amber' ? 'is-paused' : st.tone === 'green' ? 'is-approved' : '';
       const badgeCls = st.tone === 'amber' ? 'amber' : st.tone === 'green' ? 'green' : '';
       const bActive = r.status === 'ACTIVE' && r.nextTurnRole === 'builder';
       const vActive = r.status === 'ACTIVE' && r.nextTurnRole === 'verifier';
-      const bSummary = bActive
+      const bTask = findBoundLiveTask(r.builder?.hostId, r.builder?.sessionId);
+      const vTask = findBoundLiveTask(r.verifier?.hostId, r.verifier?.sessionId);
+
+      const bFallback = bActive
         ? '● 正在独立分支改代码与自测…'
         : r.builder?.sessionId
-          ? (r.currentRound > 0 ? `已完成第 ${r.currentRound} 轮交棒` : '已就绪 · 独立分支隔离')
+          ? (r.currentRound > 0 ? `已完成第 ${r.currentRound} 轮交棒` : '已就绪 · 独立开发会话')
           : '正在自动新建干净开发对话…';
-      const vSummary = vActive
+      const vFallback = vActive
         ? '● 正在拉分支并执行验收…'
         : r.verifier?.sessionId
           ? (r.hasVideo ? '已生成操作录屏 · 点击查看' : '已就绪 · 等待开发交棒')
@@ -418,12 +488,27 @@ export function createNativeRelayController(deps = {}) {
             ? '待第 1 轮交棒后自动 clone 并新建验收对话'
             : '待第 1 轮交棒后自动唤醒';
 
+      const bSummary = bTask ? formatLiveSubSnippet(bTask, bFallback) : bFallback;
+      const vSummary = vTask ? formatLiveSubSnippet(vTask, vFallback) : vFallback;
+
+      const bHostLabel = shortOf(r.builder?.hostId, r.builder?.hostName, '开发机');
+      const vHostLabel = shortOf(r.verifier?.hostId, r.verifier?.hostName, '验收机');
+      const modeTag = r.mode === 'same_host' ? ' · 本机双开' : '';
+
       const bClick = r.builder?.sessionId
         ? `event.stopPropagation(); openRelaySubChatById('${escJsStr(r.id)}', 'builder')`
         : `event.stopPropagation(); openRelayStage('${escJsStr(r.id)}')`;
       const vClick = r.verifier?.sessionId
         ? `event.stopPropagation(); openRelaySubChatById('${escJsStr(r.id)}', 'verifier')`
         : `event.stopPropagation(); openRelayStage('${escJsStr(r.id)}')`;
+
+      const canQuickRetry = r.status === 'PAUSED_TIMEOUT_OR_QUOTA' || r.status === 'PAUSED_MANUAL' || r.status === 'PAUSED_USER_TAKEOVER';
+      const pauseStripHtml = isPaused && r.pauseReason
+        ? `<div class="nr-group-pause-strip">
+             <span class="nr-group-pause-txt">⚠️ ${esc(r.pauseReason)}</span>
+             ${canQuickRetry ? `<button type="button" class="nr-group-retry-btn" onclick="event.stopPropagation(); resumeRelayById('${escJsStr(r.id)}')">🔄 重试本轮</button>` : ''}
+           </div>`
+        : '';
 
       return `
         <div class="nr-group-card ${cardStateCls}" data-relay-id="${esc(r.id)}">
@@ -433,15 +518,16 @@ export function createNativeRelayController(deps = {}) {
               <span class="nr-round-badge ${badgeCls}">${r.currentRound}/${r.maxRounds} 轮 · ${esc(st.text)}</span>
             </div>
             <div class="nr-group-meta">
-              <span>📁 ${esc(r.project)}</span>
+              <span>📁 ${esc(r.project)}${esc(modeTag)}</span>
               <span>·</span>
-              <span style="color:#0f766e;font-weight:700;">${r.pendingApprovalCount > 0 ? `⚠️ ${r.pendingApprovalCount} 条待审批` : '点此进总览 & 看录屏 ›'}</span>
+              <span class="nr-group-cta">${r.pendingApprovalCount > 0 ? `⚠️ ${r.pendingApprovalCount} 条待审批` : '进总览 & 看录屏 ›'}</span>
             </div>
           </div>
+          ${pauseStripHtml}
           <div class="nr-group-sub ${bActive ? 'is-active-turn' : ''}" onclick="${bClick}">
             <div class="nr-group-sub-left">
               <span class="nr-tree">├</span>
-              <span class="nr-role-tag">${esc(r.builder?.hostName || '开发机')} · 开发</span>
+              <span class="nr-role-tag">${esc(bHostLabel)} · 开发</span>
               <span class="nr-sub-summary">${esc(bSummary)}</span>
             </div>
             <span class="nr-chev">›</span>
@@ -449,7 +535,7 @@ export function createNativeRelayController(deps = {}) {
           <div class="nr-group-sub ${vActive ? 'is-active-turn' : ''}" onclick="${vClick}">
             <div class="nr-group-sub-left">
               <span class="nr-tree">└</span>
-              <span class="nr-role-tag verifier">${esc(r.verifier?.hostName || '验收机')} · 验收</span>
+              <span class="nr-role-tag verifier">${esc(vHostLabel)} · 验收</span>
               <span class="nr-sub-summary">${esc(vSummary)}</span>
             </div>
             <span class="nr-chev">›</span>
@@ -460,11 +546,11 @@ export function createNativeRelayController(deps = {}) {
 
     return `
       <div class="nr-home-section" data-nr-home-active="1">
-        <div class="nr-home-sec-head">
+        <div class="session-group-header nr-home-sec-head">
           <span>🔁 双机闭环中</span>
-          <span class="nr-home-count">${active.length}</span>
+          <span class="session-group-count">${active.length}</span>
         </div>
-        ${cardsHtml}
+        <div class="nr-home-cards-wrap">${cardsHtml}</div>
       </div>
     `;
   }
@@ -472,12 +558,16 @@ export function createNativeRelayController(deps = {}) {
   function renderHomeSettledRelaysHtml() {
     const settled = getSettledRelays().slice(0, 6);
     if (settled.length === 0) return '';
+    const hosts = Array.isArray(getHubState()?.hosts) ? getHubState().hosts : [];
+    const shortHostMap = buildShortHostNameMap(hosts);
+    const shortOf = (hostId, hostName) => shortHostMap[hostId] || hostName || '';
     return `
-      <div class="nr-home-section" data-nr-home-settled="1" style="margin-top:10px;">
-        <div class="nr-home-sec-head">
+      <div class="nr-home-section" data-nr-home-settled="1" style="margin-top:6px;">
+        <div class="session-group-header nr-home-sec-head">
           <span>📜 已收尾的双机闭环</span>
-          <span class="nr-home-count">${settled.length}</span>
+          <span class="session-group-count">${settled.length}</span>
         </div>
+        <div class="nr-home-cards-wrap">
         ${settled.map(r => {
           const isCancelled = r.status === 'CANCELLED';
           const badgeText = r.cleanupStatus?.mergedToMain
@@ -492,7 +582,7 @@ export function createNativeRelayController(deps = {}) {
                 <span class="nr-settled-badge ${isCancelled ? 'gray' : ''}">${esc(badgeText)}</span>
               </div>
               <div class="nr-group-meta">
-                <span>${esc(r.builder?.hostName || '')} ⇄ ${esc(r.verifier?.hostName || '')}</span>
+                <span>${esc(shortOf(r.builder?.hostId, r.builder?.hostName))} ⇄ ${esc(shortOf(r.verifier?.hostId, r.verifier?.hostName))}</span>
                 <span>·</span>
                 <span>📁 ${esc(r.project)}</span>
                 <span>·</span>
@@ -501,6 +591,7 @@ export function createNativeRelayController(deps = {}) {
             </div>
           `;
         }).join('')}
+        </div>
       </div>
     `;
   }
@@ -975,20 +1066,26 @@ export function createNativeRelayController(deps = {}) {
     }
   }
 
-  async function resumeActiveRelay(opts = {}) {
-    if (!activeRelayId) return;
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/resume`, {
+  async function resumeRelayById(relayId, opts = {}) {
+    const cleanId = String(relayId || '').trim();
+    if (!cleanId) return;
+    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(cleanId)}/resume`, {
       method: 'POST',
       body: JSON.stringify(opts || {}),
     });
     if (res?.ok) {
-      if (res.relay) activeRelayDetail = res.relay;
+      if (activeRelayId === cleanId && res.relay) activeRelayDetail = res.relay;
       showToast(res.toast || '▶ 已恢复自动接力');
-      renderRelayStage();
+      if (activeRelayId === cleanId) renderRelayStage();
       void fetchState();
     } else {
       showToast('❌ ' + (res?.error || '恢复失败'));
     }
+  }
+
+  async function resumeActiveRelay(opts = {}) {
+    if (!activeRelayId) return;
+    await resumeRelayById(activeRelayId, opts);
   }
 
   async function resolveActiveRelayDispute(side) {
@@ -1071,6 +1168,7 @@ export function createNativeRelayController(deps = {}) {
     sendRelayIntervene,
     pauseActiveRelay,
     resumeActiveRelay,
+    resumeRelayById,
     resolveActiveRelayDispute,
     settleActiveRelay,
     approveRelayInlineCommand,

@@ -9,7 +9,7 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
   }
 
   if (method === 'GET' && pathname === '/api/relay/pair-plan') {
-    const plan = relayEngine.recommendPairing({
+    const plan = await relayEngine.recommendPairingWithGitCheck({
       builderHostId: urlObj.searchParams.get('builderHostId') || '',
       cwd: urlObj.searchParams.get('cwd') || '',
       project: urlObj.searchParams.get('project') || '',

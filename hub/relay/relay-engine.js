@@ -15,7 +15,10 @@ import {
   sanitizeSlug,
 } from './relay-store.js'
 
-const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes single-turn inactivity watchdog
+const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes inactivity stall watchdog
+const TURN_HARD_CEILING_MS = 25 * 60 * 1000 // 25 minutes absolute ceiling even when running
+const STREAM_ERR_GRACE_MS = 30 * 1000 // 30s grace for upstream stream error self-retry before fast-pausing
+const GIT_CHECK_CACHE_TTL_MS = 15 * 1000
 
 function normalizeProjectKey(nameOrCwd = '') {
   const raw = String(nameOrCwd || '').trim().replace(/[\\/]+$/, '')
@@ -90,6 +93,58 @@ export class NativeRelayEngine {
       ? path.join(path.dirname(path.resolve(stateFile)), 'relay-state.json')
       : ''
     this.store = new NativeRelayStore({ filePath: relayStateFile, now })
+    this._gitCheckCache = new Map()
+    this._turnActivityMap = new Map()
+  }
+
+  async checkBuilderGit(hostId = '', cwd = '', { forceFresh = false } = {}) {
+    const cleanHostId = String(hostId || '').trim()
+    const cleanCwd = String(cwd || '').trim()
+    if (!cleanHostId || !cleanCwd) return { checked: false }
+    const host = this.hub?.hosts?.get(cleanHostId)
+    if (!host || !this._isHostOnline(host)) return { checked: false }
+
+    const cacheKey = `${cleanHostId}::${cleanCwd}`
+    const cached = this._gitCheckCache.get(cacheKey)
+    if (!forceFresh && cached && this.now() - cached.at < GIT_CHECK_CACHE_TTL_MS) {
+      return cached.result
+    }
+    const res = await this._sendHostCommandAndWait(
+      cleanHostId,
+      { type: 'relay_check_git', cwd: cleanCwd },
+      3500,
+    )
+    if (!res || res.timedOut || res.queued || res.ok === false || typeof res.hasGitRemote !== 'boolean') {
+      return { checked: false }
+    }
+    const result = {
+      checked: true,
+      exists: res.exists !== false,
+      isGitRepo: Boolean(res.isGitRepo),
+      hasGitRemote: Boolean(res.hasGitRemote),
+      gitRepoUrl: String(res.gitRepoUrl || ''),
+      baseBranch: String(res.baseBranch || ''),
+      wasDirty: Boolean(res.wasDirty),
+    }
+    this._gitCheckCache.set(cacheKey, { at: this.now(), result })
+    while (this._gitCheckCache.size > 64) {
+      const oldest = this._gitCheckCache.keys().next().value
+      if (!oldest) break
+      this._gitCheckCache.delete(oldest)
+    }
+    return result
+  }
+
+  async recommendPairingWithGitCheck(params = {}) {
+    const plan = this.recommendPairing(params)
+    const cleanCwd = String(params?.cwd || '').trim()
+    const gitCheck = plan.builderHostId && cleanCwd
+      ? await this.checkBuilderGit(plan.builderHostId, cleanCwd)
+      : { checked: false }
+    return {
+      ...plan,
+      gitCheck,
+    }
   }
 
   _isHostOnline(host) {
@@ -224,6 +279,7 @@ export class NativeRelayEngine {
     maxRounds = 10,
     startMode = 'auto',
     autoApproveSafeCommands = false,
+    allowSameHostFallback = false,
     sourceChat = null,
   } = {}) {
     const cleanGoal = String(goal || '').trim()
@@ -248,6 +304,20 @@ export class NativeRelayEngine {
     const vHost = this.hub?.hosts?.get(chosenVInfo?.hostId || bHost.hostId) || bHost
     const resolvedBuilderCwd = String(cwd || findMatchingProjectOnHost(bHost, normalizeProjectKey(project))?.cwd || '').trim()
     const resolvedProject = String(project || (resolvedBuilderCwd ? path.basename(resolvedBuilderCwd) : 'workspace')).trim()
+
+    // Pre-check Git remote BEFORE creating any relay or session when dual-host is requested!
+    // Never silently downgrade a non-Git folder to local same-host unless the user explicitly opted in.
+    if (mode === 'dual_host' && resolvedBuilderCwd && !allowSameHostFallback) {
+      const preGit = await this.checkBuilderGit(bHost.hostId, resolvedBuilderCwd)
+      if (preGit.checked && !preGit.hasGitRemote) {
+        return {
+          ok: false,
+          code: 'GIT_REMOTE_REQUIRED',
+          gitCheck: preGit,
+          error: `目录「${resolvedProject}」尚未关联 Git 远程仓库，无法同步分支给「${vHost.hostName || vHost.hostId}」验收。请先为项目关联 GitHub 仓库（或换一个 Git 项目），或在弹窗中明确选择「改用本机双开」。`,
+        }
+      }
+    }
 
     // Check if another active relay already exists on the exact same project (warn via metadata, still isolate via worktree)
     const effectiveStartMode = shouldAutoScopeGoal(cleanGoal, startMode) ? 'scoping' : 'direct'
@@ -295,22 +365,29 @@ export class NativeRelayEngine {
         7000,
       )
       if (prepRes?.ok && !prepRes.timedOut && !prepRes.queued) {
+        if (prepRes.hasGitRemote === false && mode === 'dual_host' && !allowSameHostFallback) {
+          this.store.deleteRelay?.(relay.id)
+          return {
+            ok: false,
+            code: 'GIT_REMOTE_REQUIRED',
+            error: `目录「${resolvedProject}」尚未关联 Git 远程仓库，无法同步分支给「${vHost.hostName || vHost.hostId}」验收。请先为项目关联 GitHub 仓库（或换一个 Git 项目），或在弹窗中明确选择「改用本机双开」。`,
+          }
+        }
         this.store.update(relay.id, r => {
           if (prepRes.gitRepoUrl) r.gitRepoUrl = String(prepRes.gitRepoUrl)
           if (prepRes.baseBranch) r.baseBranch = String(prepRes.baseBranch)
           if (prepRes.worktreePath) {
             r.builder.worktreePath = String(prepRes.worktreePath)
-            r.builder.usedWorktree = true
+            r.builder.usedWorktree = Boolean(prepRes.usedWorktree)
             r.builder.prepared = true
           }
           if (prepRes.hasGitRemote === false && r.mode === 'dual_host') {
-            // No Git remote -> automatically degrade to same-host dual session sharing the worktree!
             r.mode = 'same_host'
             r.verifier.hostId = r.builder.hostId
             r.verifier.hostName = r.builder.hostName
             r.verifier.cwd = r.builder.worktreePath || r.builder.cwd
             r.verifier.autoClonePlanned = false
-            worktreeNotice = '当前目录未配置 Git 远程仓库，已自动切换为本机隔离双开闭环。'
+            worktreeNotice = '当前目录未配置 Git 远程仓库，已按你的选择运行本机隔离双开闭环。'
           } else if (prepRes.usedWorktree && prepRes.wasDirty) {
             worktreeNotice = `检测到原目录有未提交改动，已自动在平行 worktree（${prepRes.worktreePath}）拉出独立分支，原目录草稿纹丝不动。`
           }
@@ -502,6 +579,53 @@ export class NativeRelayEngine {
             r[role].sessionId = String(hit.id)
           })
           this._notifyStateChanged('relay_bound')
+        }
+      }
+
+      // 1.5 Track active live coding/verification progress & fast-detect upstream stream interruption!
+      if (relay.status === RELAY_STATUS.ACTIVE || relay.status === RELAY_STATUS.SCOPING) {
+        const activeRole = relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+        const activeSlot = relay[activeRole]
+        if (activeSlot?.hostId === hostId && activeSlot.sessionId) {
+          const activeTask = tasks.find(t => t && String(t.id) === String(activeSlot.sessionId))
+          if (activeTask) {
+            const tailOut = String(activeTask.lastOutput || '').slice(-220)
+            const msgLen = Array.isArray(activeTask.transcript) ? activeTask.transcript.length : 0
+            const sig = `${activeTask.status || ''}:${msgLen}:${tailOut}`
+            const prev = this._turnActivityMap.get(relay.id) || {
+              sig: '',
+              lastChangedAt: Number(relay.activeTurnStartedAt || now),
+              errorSeenAt: 0,
+            }
+            const errHit = detectQuotaOrAuthFailureText(activeTask.lastOutput || '')
+            if (errHit) {
+              if (!prev.errorSeenAt) prev.errorSeenAt = now
+              prev.sig = sig
+              this._turnActivityMap.set(relay.id, prev)
+              if (now - prev.errorSeenAt >= STREAM_ERR_GRACE_MS) {
+                const isAuth = errHit.code === 'GIT_AUTH_REQUIRED'
+                this.store.pause(relay.id, {
+                  status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+                  code: errHit.code,
+                  reason: errHit.message,
+                })
+                this._turnActivityMap.delete(relay.id)
+                this._pushPhoneAlert({
+                  title: `⚠️ 本轮执行中断 · ${relay.title}`,
+                  body: errHit.message,
+                  relayId: relay.id,
+                })
+                this._notifyStateChanged('relay_stream_error')
+              }
+            } else {
+              prev.errorSeenAt = 0
+              if (activeTask.status === 'running' && sig !== prev.sig) {
+                prev.sig = sig
+                prev.lastChangedAt = now
+              }
+              this._turnActivityMap.set(relay.id, prev)
+            }
+          }
         }
       }
 
@@ -810,17 +934,24 @@ export class NativeRelayEngine {
     let changed = this.store.autoSettleExpired(now)
     for (const r of this.store.listAll()) {
       if (r.status !== RELAY_STATUS.ACTIVE && r.status !== RELAY_STATUS.SCOPING) continue
-      const lastTouch = Number(r.activeTurnStartedAt || r.lastActivityAt || r.updatedAt || 0)
-      if (lastTouch > 0 && now - lastTouch >= this.turnTimeoutMs) {
+      const turnStartedAt = Number(r.activeTurnStartedAt || r.lastActivityAt || r.updatedAt || 0)
+      const act = this._turnActivityMap.get(r.id)
+      const lastProgress = Math.max(turnStartedAt, Number(act?.lastChangedAt || 0))
+      const stalledTooLong = lastProgress > 0 && now - lastProgress >= this.turnTimeoutMs
+      const hitHardCeiling = turnStartedAt > 0 && now - turnStartedAt >= TURN_HARD_CEILING_MS
+      if (stalledTooLong || hitHardCeiling) {
         const roleLabel = r.nextTurnRole === 'verifier' ? '验收机' : '开发机'
         this.store.pause(r.id, {
           status: RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
           code: 'TURN_TIMEOUT',
-          reason: `${roleLabel} 超过 ${Math.round(this.turnTimeoutMs / 60_000)} 分钟未返回本轮结果，已自动暂停防止空等；可一键重试或切换模型。`,
+          reason: hitHardCeiling
+            ? `${roleLabel} 单轮执行已超过 ${Math.round(TURN_HARD_CEILING_MS / 60_000)} 分钟上限，已自动暂停防失控；可点「重试本轮」继续。`
+            : `${roleLabel} 超过 ${Math.round(this.turnTimeoutMs / 60_000)} 分钟无新进展，已自动暂停防止空等；可一键重试或切换模型。`,
         })
+        this._turnActivityMap.delete(r.id)
         this._pushPhoneAlert({
           title: `⏱ 单轮响应超时 · ${r.title}`,
-          body: `${roleLabel} 长时间未响应，已暂停，点开可一键重试或换模型。`,
+          body: `${roleLabel} 长时间无进展，已暂停，点开可一键重试或换模型。`,
           relayId: r.id,
         })
         changed = true

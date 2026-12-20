@@ -1259,6 +1259,7 @@ export function initHubController() {
     reconcileReadingBookmarks,
     getNormalizedSessions,
     renderAddHostPanelHtml,
+    isRelayRendererReady: () => Boolean(nativeRelayCtrl),
     renderHomeTopRelaysHtml: () => {
       const st = sessionStore.getHubState();
       if (st?.role === 'member') return '';
@@ -2622,6 +2623,7 @@ export function initHubController() {
     sendRelayIntervene: () => nativeRelayCtrl?.sendRelayIntervene?.(),
     pauseActiveRelay: () => nativeRelayCtrl?.pauseActiveRelay?.(),
     resumeActiveRelay: opts => nativeRelayCtrl?.resumeActiveRelay?.(opts),
+    resumeRelayById: (id, opts) => void ensureNativeRelayCtrl().then(c => c.resumeRelayById?.(id, opts)),
     resolveActiveRelayDispute: side => nativeRelayCtrl?.resolveActiveRelayDispute?.(side),
     settleActiveRelay: action => nativeRelayCtrl?.settleActiveRelay?.(action),
     approveRelayInlineCommand: (h, c, a, ok) => nativeRelayCtrl?.approveRelayInlineCommand?.(h, c, a, ok),

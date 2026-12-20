@@ -11,6 +11,7 @@ import { gzip } from 'node:zlib'
 const gzipAsync = promisify(gzip)
 import { checkAccessibilityPermission, getTurboNativeBinaryPath, TurboController } from '../../dsh-turbo/index.js'
 import {
+  relayCheckGit,
   relayCleanupWorkspace,
   relayPrepareVerifierWorkspace,
   relayPrepareWorktree,
@@ -4493,6 +4494,11 @@ export class HubAgent {
               ? `⚡ 已同步最新代码 (v${updatedVer}) 并在后台热重启电脑端服务`
               : '⚡ 已同步最新代码并在后台热重启电脑端服务',
           }
+        }
+        case 'relay_check_git': {
+          return await relayCheckGit({
+            cwd: cmd.cwd,
+          })
         }
         case 'relay_prepare_worktree': {
           return await relayPrepareWorktree({

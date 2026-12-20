@@ -87,6 +87,68 @@ async function runGit(args, { cwd = undefined, timeoutMs = 45_000, env = {} } = 
   })
 }
 
+export async function relayCheckGit({ cwd = '' } = {}) {
+  const cleanCwd = path.resolve(String(cwd || '').trim())
+  if (!cleanCwd || !fs.existsSync(cleanCwd)) {
+    return {
+      ok: true,
+      exists: false,
+      isGitRepo: false,
+      hasGitRemote: false,
+      gitRepoUrl: '',
+      baseBranch: '',
+      wasDirty: false,
+    }
+  }
+  let repoRoot = ''
+  try {
+    const { stdout } = await runGit(['rev-parse', '--show-toplevel'], { cwd: cleanCwd, timeoutMs: 5000 })
+    repoRoot = String(stdout || '').trim()
+  } catch {
+    return {
+      ok: true,
+      exists: true,
+      isGitRepo: false,
+      hasGitRemote: false,
+      gitRepoUrl: '',
+      baseBranch: '',
+      wasDirty: false,
+    }
+  }
+  let gitRepoUrl = ''
+  try {
+    const { stdout } = await runGit(['remote', 'get-url', 'origin'], { cwd: repoRoot, timeoutMs: 5000 })
+    gitRepoUrl = String(stdout || '').trim()
+  } catch {
+    gitRepoUrl = ''
+  }
+  let baseBranch = 'main'
+  try {
+    const { stdout } = await runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: repoRoot, timeoutMs: 4000 })
+    const cur = String(stdout || '').trim()
+    if (cur) baseBranch = cur
+  } catch {
+    baseBranch = 'main'
+  }
+  let wasDirty = false
+  try {
+    const { stdout } = await runGit(['status', '--porcelain'], { cwd: repoRoot, timeoutMs: 5000 })
+    wasDirty = Boolean(String(stdout || '').trim())
+  } catch {
+    wasDirty = false
+  }
+  return {
+    ok: true,
+    exists: true,
+    isGitRepo: true,
+    hasGitRemote: Boolean(gitRepoUrl),
+    gitRepoUrl,
+    baseBranch,
+    wasDirty,
+    repoRoot,
+  }
+}
+
 export async function relayPrepareWorktree({
   cwd = '',
   branch = '',
@@ -209,14 +271,14 @@ export async function relayPrepareVerifierWorkspace({
     return { ok: false, code: 'NO_GIT_REMOTE', error: '缺少有效 Git 仓库地址，无法自动拉取代码' }
   }
 
-  try {
+  const tryCloneAndCheckout = async repoUrl => {
     const gitDir = path.join(resolvedTarget, '.git')
     if (!fs.existsSync(gitDir)) {
       fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true, mode: 0o700 })
-      const isRemoteUrl = /^(https?:|ssh:|git@)/i.test(gitRepoUrl)
+      const isRemoteUrl = /^(https?:|ssh:|git@)/i.test(repoUrl)
       const cloneArgs = isRemoteUrl
-        ? ['clone', '--no-single-branch', '--depth', '50', gitRepoUrl, resolvedTarget]
-        : ['clone', gitRepoUrl, resolvedTarget]
+        ? ['clone', '--no-single-branch', '--depth', '50', repoUrl, resolvedTarget]
+        : ['clone', repoUrl, resolvedTarget]
       await runGit(cloneArgs, { timeoutMs: 60_000 })
     }
     if (branch && isSafeBranchName(branch)) {
@@ -226,6 +288,10 @@ export async function relayPrepareVerifierWorkspace({
       })
       await runGit(['checkout', '-B', branch, `origin/${branch}`], { cwd: resolvedTarget, timeoutMs: 15_000 })
     }
+  }
+
+  try {
+    await tryCloneAndCheckout(gitRepoUrl)
     return {
       ok: true,
       cwd: resolvedTarget,
@@ -233,7 +299,28 @@ export async function relayPrepareVerifierWorkspace({
     }
   } catch (err) {
     const errText = `${err?.stderr || ''} ${err?.message || ''}`.trim()
-    if (/(permission denied|authentication failed|could not read username|repository not found|host key verification failed|terminal prompts disabled)/i.test(errText)) {
+    const isAuthErr = /(permission denied|authentication failed|could not read username|repository not found|host key verification failed|terminal prompts disabled)/i.test(errText)
+    // Public GitHub repo fallback: if Builder remote is SSH (git@github.com:owner/repo.git) and
+    // Verifier Mac doesn't have SSH keys configured, try read-only HTTPS clone once automatically.
+    const ghSshMatch = /^git@github\.com:([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?$/i.exec(String(gitRepoUrl || '').trim())
+    if (isAuthErr && ghSshMatch) {
+      const httpsUrl = `https://github.com/${ghSshMatch[1]}.git`
+      try {
+        if (fs.existsSync(resolvedTarget) && isPathStrictlyInside(resolvedTarget, workspacesRoot)) {
+          fs.rmSync(resolvedTarget, { recursive: true, force: true })
+        }
+        await tryCloneAndCheckout(httpsUrl)
+        return {
+          ok: true,
+          cwd: resolvedTarget,
+          cloned: true,
+          usedHttpsFallback: true,
+        }
+      } catch {
+        // Fall through to structured GIT_AUTH_REQUIRED error below
+      }
+    }
+    if (isAuthErr) {
       return {
         ok: false,
         code: 'GIT_AUTH_REQUIRED',

@@ -153,6 +153,16 @@ export function detectQuotaOrAuthFailureText(text = '') {
   if (/(rate[_\s-]?limit|429\b|quota\s+exceeded|insufficient_quota|配额不足|额度已用完|resource_exhausted)/i.test(sample)) {
     return { code: 'QUOTA_EXCEEDED', message: '检测到模型配额或频率限制（429 / Quota），已暂停等待切换模型或重试。' }
   }
+  if (/(⚠️\s*执行中断|stream reading error|unexpected eof|api error \(attempt|econnreset|socket hang up)/i.test(sample)) {
+    const firstLine = sample.split(/\r?\n/).find(l => /(执行中断|stream reading error|unexpected eof|api error|econnreset)/i.test(l)) || ''
+    const snippet = firstLine.trim().slice(0, 96)
+    return {
+      code: 'STREAM_INTERRUPTED',
+      message: snippet
+        ? `上游模型连接中断（${snippet}），已自动暂停；点「重试本轮」即可接着刚才进度续跑。`
+        : '上游模型连接中断，已自动暂停；点「重试本轮」即可接着刚才进度续跑。',
+    }
+  }
   if (/(permission denied \(publickey\)|authentication failed for|could not read username for|repository not found|gh auth login|git_auth_required)/i.test(sample)) {
     return { code: 'GIT_AUTH_REQUIRED', message: '验收机拉取私有 Git 仓库缺少授权（需在验收机执行一次 gh auth login 或配置 SSH 密钥）。' }
   }

@@ -716,6 +716,13 @@ export class NativeRelayStore {
     return relay
   }
 
+  deleteRelay(id) {
+    if (!id || !this.relays.has(id)) return false
+    this.relays.delete(id)
+    this.persist()
+    return true
+  }
+
   autoSettleExpired(now = this.now()) {
     let changed = false
     for (const r of this.relays.values()) {

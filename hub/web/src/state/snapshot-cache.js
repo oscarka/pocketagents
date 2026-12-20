@@ -79,6 +79,9 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
   if (state?.sessionReadState && typeof state.sessionReadState === 'object') {
     payload.sessionReadState = state.sessionReadState;
   }
+  if (Array.isArray(state?.relays) && state.relays.length > 0 && state?.role !== 'member') {
+    payload.relays = state.relays.slice(0, 12);
+  }
   return payload;
 }
 
@@ -104,6 +107,7 @@ export function restoreCachedHubStateSnapshot(parsed, now = Date.now(), maxAgeMs
       : {}),
     migrations: [],
     shares: [],
+    relays: Array.isArray(parsed.relays) && parsed.role !== 'member' ? parsed.relays : [],
     pushSubscriptions: [],
   };
 }
