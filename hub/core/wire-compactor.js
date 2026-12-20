@@ -800,7 +800,7 @@ export const wireCompactorMethods = {
 
     if (
       this.transcriptStore &&
-      !full.maybeTruncated &&
+      !full.latestMaybeTruncated &&
       Array.isArray(full.transcript) &&
       full.transcript.length > 0
     ) {

@@ -755,7 +755,7 @@ export function createSessionStore(deps = {}) {
       _wireTotalCount: serverWireTotalCount,
       _wireTruncated: Boolean(
         !expandedEntry &&
-        !(hydratedWire && hydratedWire.complete && wireTranscript !== rawWireTranscript) &&
+        !(hydratedWire && (hydratedWire.complete || hydratedWire.latestComplete) && wireTranscript !== rawWireTranscript) &&
         (
           (t.wireTruncated && wireTranscript === rawWireTranscript) ||
           isLikelyTruncatedReplyText(wireTranscript)

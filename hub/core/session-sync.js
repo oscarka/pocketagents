@@ -11,6 +11,43 @@ import {
   ONLINE_TTL_MS,
 } from './constants.js'
 
+function isLatestReplyIntactForTranscriptStore(task) {
+  if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) return false
+  // Cold preview stubs (<=4 messages marked wireTruncated) must not overwrite complete transcripts,
+  // whereas hot 5–16 message heartbeats whose latest reply is intact MUST be persisted even when
+  // an older turn (>4 turns ago) was trimmed to 2400 chars (including legacy daemons that stamped wireTruncated).
+  if (task.wireTruncated && task.transcript.length <= 4) return false
+  let lastAsstText = null
+  for (let i = task.transcript.length - 1; i >= 0; i -= 1) {
+    const m = task.transcript[i]
+    if (m?.role === 'assistant' && typeof m.text === 'string') {
+      lastAsstText = m.text
+      break
+    }
+  }
+  if (lastAsstText !== null && [160, 280, 600, 2000, 2400].includes(lastAsstText.length)) {
+    return false
+  }
+  return true
+}
+
+function persistHeartbeatTasksToTranscriptStore(transcriptStore, hostId, tasks, now) {
+  if (!transcriptStore || !Array.isArray(tasks) || tasks.length === 0) return
+  for (const task of tasks) {
+    if (!isLatestReplyIntactForTranscriptStore(task)) continue
+    transcriptStore.put(hostId, task.id, {
+      transcript: task.transcript,
+      sessionRev: task.sessionRev || '',
+      totalCount: Math.max(
+        Number(task.totalTranscriptCount) || 0,
+        Number(task.messageCount) || 0,
+        task.transcript.length,
+      ),
+      at: now,
+    })
+  }
+}
+
 export const sessionSyncMethods = {
   isOnline(host, now = this.now()) {
     if (!host?.lastSeen) return false
@@ -442,22 +479,7 @@ export const sessionSyncMethods = {
         recentResults: [],
       }
       this.hosts.set(hostId, record)
-      if (this.transcriptStore && Array.isArray(payload.bridgeState?.tasks)) {
-        for (const task of payload.bridgeState.tasks) {
-          if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) continue
-          if (task.wireTruncated || task.historyTextTruncated) continue
-          this.transcriptStore.put(hostId, task.id, {
-            transcript: task.transcript,
-            sessionRev: task.sessionRev || '',
-            totalCount: Math.max(
-              Number(task.totalTranscriptCount) || 0,
-              Number(task.messageCount) || 0,
-              task.transcript.length,
-            ),
-            at: now,
-          })
-        }
-      }
+      persistHeartbeatTasksToTranscriptStore(this.transcriptStore, hostId, payload.bridgeState?.tasks, now)
     } else {
       record.hostName = hostName
       record.platform = payload.platform || record.platform
@@ -498,22 +520,7 @@ export const sessionSyncMethods = {
           if (payload.bridgeStateSig) {
             record._lastBridgeStateSig = String(payload.bridgeStateSig)
           }
-          if (this.transcriptStore && Array.isArray(payload.bridgeState?.tasks)) {
-            for (const task of payload.bridgeState.tasks) {
-              if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) continue
-              if (task.wireTruncated || task.historyTextTruncated) continue
-              this.transcriptStore.put(hostId, task.id, {
-                transcript: task.transcript,
-                sessionRev: task.sessionRev || '',
-                totalCount: Math.max(
-                  Number(task.totalTranscriptCount) || 0,
-                  Number(task.messageCount) || 0,
-                  task.transcript.length,
-                ),
-                at: now,
-              })
-            }
-          }
+          persistHeartbeatTasksToTranscriptStore(this.transcriptStore, hostId, payload.bridgeState?.tasks, now)
         } else if (payload.deltaHeartbeat && payload.bridgeStateDelta && record.bridgeState) {
           const delta = payload.bridgeStateDelta
           const baseSigMatches = Boolean(
@@ -572,22 +579,7 @@ export const sessionSyncMethods = {
               const nextSig = String(delta.nextSig || payload.bridgeStateSig || '')
               if (nextSig) record._lastBridgeStateSig = nextSig
               deltaApplied = true
-              if (this.transcriptStore && upsertedList.length > 0) {
-                for (const task of upsertedList) {
-                  if (!task?.id || !Array.isArray(task.transcript) || task.transcript.length === 0) continue
-                  if (task.wireTruncated || task.historyTextTruncated) continue
-                  this.transcriptStore.put(hostId, task.id, {
-                    transcript: task.transcript,
-                    sessionRev: task.sessionRev || '',
-                    totalCount: Math.max(
-                      Number(task.totalTranscriptCount) || 0,
-                      Number(task.messageCount) || 0,
-                      task.transcript.length,
-                    ),
-                    at: now,
-                  })
-                }
-              }
+              persistHeartbeatTasksToTranscriptStore(this.transcriptStore, hostId, upsertedList, now)
             }
           }
         } else if (payload.liteHeartbeat && record.bridgeState && payload.systemTelemetry) {

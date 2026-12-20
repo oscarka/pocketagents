@@ -270,6 +270,7 @@ export function createChatStageRenderer(deps = {}) {
   let pendingDomReset = false;
   let lastCopilotSyncedSessionKey = '';
   const lastFirstMsgSigBySession = new Map();
+  const backgroundHistoryHydratingIds = new Set();
   let lastRenderedAssistantTexts = {};
   let lastRenderedUserMessages = {};
 
@@ -365,7 +366,7 @@ export function createChatStageRenderer(deps = {}) {
   }
 
   async function hydrateColdSessionTranscript(hostId, sessionId, sessionRev = '') {
-    if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId)) return;
+    if (!hostId || !sessionId || hydratingWireSessionIds.has(sessionId) || backgroundHistoryHydratingIds.has(sessionId)) return;
     const hostObj = (getHubState()?.hosts || []).find(h => h && h.hostId === hostId);
     const hostOnline = Boolean(hostObj && isHostLiveOnline(hostObj));
     const persistHydratedEntry = entry => {
@@ -420,6 +421,7 @@ export function createChatStageRenderer(deps = {}) {
           const localHit = await localTranscriptStore.get(sessionId, { hostId });
           if (localHit && Array.isArray(localHit.transcript) && localHit.transcript.length > 0) {
             existing = localHit;
+            hydratedWireTranscriptBySession.set(sessionId, localHit);
             if (isActiveSessionVisibleNow() || getTriageCtrl()?.isOpen?.()) {
               lastRenderedChatKey = '';
               renderAll();
@@ -473,12 +475,16 @@ export function createChatStageRenderer(deps = {}) {
       }
       const effectiveRev = data?.sessionRev || sessionRev || '';
       const cloudTr = data?.ok && Array.isArray(data.transcript) ? data.transcript : [];
-      const cloudLooksTruncated = Boolean(
+      const cloudLatestTruncated = Boolean(
         !data?.ok ||
-        data.maybeTruncated ||
-        isLikelyTruncatedReplyText(cloudTr) ||
-        hasTruncatedEarlierTurnText(cloudTr)
+        (typeof data?.latestMaybeTruncated === 'boolean' ? data.latestMaybeTruncated : data?.maybeTruncated) ||
+        isLikelyTruncatedReplyText(cloudTr)
       );
+      const cloudHistoryOnlyTruncated = Boolean(
+        !cloudLatestTruncated &&
+        (data?.maybeTruncated || hasTruncatedEarlierTurnText(cloudTr))
+      );
+      const cloudLooksTruncated = Boolean(cloudLatestTruncated || cloudHistoryOnlyTruncated);
       const localAlreadyCompleteForRev = Boolean(
         existing?.complete &&
         effectiveRev &&
@@ -507,6 +513,7 @@ export function createChatStageRenderer(deps = {}) {
             totalCount: Number(data?.totalCount) || cloudTr.length,
             fetchedAt: now(),
             fromHost: false,
+            latestComplete: !cloudLatestTruncated,
             complete: !cloudLooksTruncated,
           });
         }
@@ -523,6 +530,12 @@ export function createChatStageRenderer(deps = {}) {
       );
       if (canFallbackToHost) {
         hostHydratedSessionRevBySession.set(sessionId, { sessionRev: effectiveRev, at: now(), succeeded: false });
+        // If Cloud Hub already delivered an intact latest reply and we are only enriching earlier
+        // truncated turns from the host, release the blocking "正在同步完整对话内容…" spinner immediately!
+        if (!cloudLatestTruncated && cloudTr.length > 0) {
+          hydratingWireSessionIds.delete(sessionId);
+          backgroundHistoryHydratingIds.add(sessionId);
+        }
         if (isActiveSessionVisibleNow()) {
           lastRenderedChatKey = '';
           renderAll();
@@ -614,6 +627,7 @@ export function createChatStageRenderer(deps = {}) {
       }
     } catch { } finally {
       hydratingWireSessionIds.delete(sessionId);
+      backgroundHistoryHydratingIds.delete(sessionId);
       if (!skippedNetworkRender && (isActiveSessionVisibleNow() || getTriageCtrl()?.isOpen?.())) {
         lastRenderedChatKey = '';
         renderAll();

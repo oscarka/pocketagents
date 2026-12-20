@@ -15,6 +15,55 @@ function hashSessionKey(hostId, agentId) {
   return createHash('sha1').update(`${hostId}\u0000${agentId}`).digest('hex')
 }
 
+function msgHeadSig(m) {
+  if (!m || typeof m !== 'object') return ''
+  const role = String(m.role || '')
+  const text = typeof m.text === 'string' ? m.text.slice(0, 64) : ''
+  return `${role}\u0000${text}`
+}
+
+function preferRicherStoreMsg(prevMsg, nextMsg) {
+  if (!prevMsg || typeof prevMsg !== 'object') return nextMsg
+  if (!nextMsg || typeof nextMsg !== 'object') return prevMsg
+  const prevLen = typeof prevMsg.text === 'string' ? prevMsg.text.length : 0
+  const nextLen = typeof nextMsg.text === 'string' ? nextMsg.text.length : 0
+  if (prevLen > nextLen && typeof nextMsg.text === 'string' && prevMsg.text.startsWith(nextMsg.text.slice(0, 64))) {
+    return { ...nextMsg, text: prevMsg.text }
+  }
+  return nextMsg
+}
+
+function mergeRicherTranscriptForStore(prevTr, nextTr, maxMessages = 60) {
+  if (!Array.isArray(prevTr) || prevTr.length === 0) return nextTr
+  if (!Array.isArray(nextTr) || nextTr.length === 0) return prevTr
+  const richestByHead = new Map()
+  for (const m of prevTr) {
+    const sig = msgHeadSig(m)
+    if (!sig) continue
+    const existing = richestByHead.get(sig)
+    if (!existing || String(m.text || '').length > String(existing.text || '').length) {
+      richestByHead.set(sig, m)
+    }
+  }
+  const enrichedNext = nextTr.map(m => {
+    const sig = msgHeadSig(m)
+    const match = sig ? richestByHead.get(sig) : null
+    return match ? preferRicherStoreMsg(match, m) : m
+  })
+  const firstNextSig = msgHeadSig(enrichedNext[0])
+  if (firstNextSig) {
+    const overlapIdx = prevTr.findIndex(m => msgHeadSig(m) === firstNextSig)
+    if (overlapIdx > 0) {
+      const budget = Math.max(0, maxMessages - enrichedNext.length)
+      if (budget > 0) {
+        const prefix = prevTr.slice(Math.max(0, overlapIdx - budget), overlapIdx)
+        return [...prefix, ...enrichedNext]
+      }
+    }
+  }
+  return enrichedNext
+}
+
 function computeTranscriptRichness(transcript = []) {
   if (!Array.isArray(transcript) || transcript.length === 0) {
     return { count: 0, totalTextLen: 0, lastAsstLen: 0, tailSig: '' }
@@ -135,28 +184,38 @@ export class PersistentTranscriptStore {
     if (!cleanHost || !cleanAgent || !Array.isArray(transcript) || transcript.length === 0) return false
     const key = this._key(cleanHost, cleanAgent)
     const nextRev = String(sessionRev || '')
-    const nextRich = computeTranscriptRichness(transcript)
+    const rawNextRich = computeTranscriptRichness(transcript)
     const nextTotalCount = Math.max(Number(totalCount) || 0, transcript.length)
     const prev = this.ramCache.get(key)
     const hadRamEntry = Boolean(prev)
+    let storedTranscript = transcript
     if (!force && prev && Array.isArray(prev.transcript) && prev.transcript.length > 0) {
       const sameRev = Boolean(prev.sessionRev && nextRev && prev.sessionRev === nextRev)
-      const isPartialWindow = transcript.length < nextTotalCount
       const prevRich = computeTranscriptRichness(prev.transcript)
-      if (
-        (sameRev || !nextRev || isPartialWindow) &&
-        (prevRich.count > nextRich.count ||
-          (prevRich.count === nextRich.count && prevRich.totalTextLen > nextRich.totalTextLen))
-      ) {
-        return false
+      const revAdvanced = Boolean(
+        prev.sessionRev && nextRev && prev.sessionRev !== nextRev && prevRich.tailSig !== rawNextRich.tailSig,
+      )
+      const tailAdvanced = Boolean(!prev.sessionRev || !nextRev) && prevRich.tailSig !== rawNextRich.tailSig && rawNextRich.count >= prevRich.count
+      if (!revAdvanced && !tailAdvanced) {
+        const isPartialWindow = transcript.length < nextTotalCount
+        if (
+          (sameRev || !nextRev || isPartialWindow) &&
+          (prevRich.count > rawNextRich.count ||
+            (prevRich.count === rawNextRich.count && prevRich.totalTextLen > rawNextRich.totalTextLen))
+        ) {
+          return false
+        }
+      } else {
+        // Brand-new turn arrived: preserve any richer earlier turns from `prev` while advancing to the new tail!
+        storedTranscript = mergeRicherTranscriptForStore(prev.transcript, transcript)
       }
     }
-
+    const nextRich = computeTranscriptRichness(storedTranscript)
     const entry = {
       at: Number(at) || this.now(),
       sessionRev: nextRev,
-      totalCount: nextTotalCount,
-      transcript,
+      totalCount: Math.max(nextTotalCount, storedTranscript.length),
+      transcript: storedTranscript,
     }
     this._putRam(key, entry)
 
@@ -190,6 +249,7 @@ export class PersistentTranscriptStore {
           await mkdir(this.dir, { recursive: true })
           this._dirReady = true
         }
+        let diskEntry = entry
         if (protectDeeperDisk) {
           try {
             const existingGz = await readFile(filePath)
@@ -197,17 +257,39 @@ export class PersistentTranscriptStore {
             if (
               existingParsed &&
               Array.isArray(existingParsed.transcript) &&
-              existingParsed.transcript.length > entry.transcript.length
+              existingParsed.transcript.length > 0
             ) {
-              // Keep the deeper on-disk transcript so merge logic can combine it with live tail
-              this._putRam(key, {
-                at: Number(existingParsed.at) || entry.at,
-                sessionRev: String(existingParsed.sessionRev || ''),
-                totalCount: Number(existingParsed.totalCount) || existingParsed.transcript.length,
-                transcript: existingParsed.transcript,
-                fromDisk: true,
-              })
-              return
+              const existingRev = String(existingParsed.sessionRev || '')
+              const sameRev = Boolean(existingRev && entry.sessionRev && existingRev === entry.sessionRev)
+              const existingRich = computeTranscriptRichness(existingParsed.transcript)
+              const incomingRich = computeTranscriptRichness(entry.transcript)
+              const revAdvanced = Boolean(
+                existingRev && entry.sessionRev && existingRev !== entry.sessionRev && existingRich.tailSig !== incomingRich.tailSig,
+              )
+              if (
+                !revAdvanced &&
+                (existingParsed.transcript.length > entry.transcript.length ||
+                  (sameRev && existingParsed.transcript.length === entry.transcript.length && existingRich.totalTextLen > incomingRich.totalTextLen))
+              ) {
+                // Keep the deeper/richer on-disk transcript on same rev
+                this._putRam(key, {
+                  at: Number(existingParsed.at) || entry.at,
+                  sessionRev: existingRev,
+                  totalCount: Number(existingParsed.totalCount) || existingParsed.transcript.length,
+                  transcript: existingParsed.transcript,
+                  fromDisk: true,
+                })
+                return
+              }
+              if (revAdvanced) {
+                const mergedDiskTr = mergeRicherTranscriptForStore(existingParsed.transcript, entry.transcript)
+                diskEntry = {
+                  ...entry,
+                  totalCount: Math.max(entry.totalCount, Number(existingParsed.totalCount) || 0, mergedDiskTr.length),
+                  transcript: mergedDiskTr,
+                }
+                this._putRam(key, diskEntry)
+              }
             }
           } catch {
             // no readable existing disk file; safe to write
@@ -216,10 +298,10 @@ export class PersistentTranscriptStore {
         const payload = JSON.stringify({
           hostId,
           agentId,
-          at: entry.at,
-          sessionRev: entry.sessionRev,
-          totalCount: entry.totalCount,
-          transcript: entry.transcript,
+          at: diskEntry.at,
+          sessionRev: diskEntry.sessionRev,
+          totalCount: diskEntry.totalCount,
+          transcript: diskEntry.transcript,
         })
         const gz = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 5 })
         const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`

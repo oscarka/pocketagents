@@ -683,3 +683,146 @@ test('Phase 1 Main-Thread Relief: slim localStorage snapshot, scroll-deferred wr
   assert.match(listRendererSrc, /applyLangToDom\(strip,\s*'en'\)/)
   assert.match(listRendererSrc, /applyLangToDom\(viewport,\s*'en'\)/)
 })
+
+test('Regression: long multi-turn chats never freeze Hub transcriptStore or lock mobile spinner on earlier-turn 2400-char truncation, and IndexedDB hit writes through to memory Map', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pa-long-chat-reg-'))
+  const stateFile = join(dir, 'dsh-hub-state.json')
+  let clock = 1_800_500_000_000
+  const hub = new HubCore({ stateFile, now: () => clock })
+  await hub.init()
+
+  try {
+    const oldLongFull = makeMsgText(5286, 'OLD-LONG')
+    const oldLong2400 = oldLongFull.slice(0, 2400)
+    const rev1Latest = makeMsgText(1508, 'REV1-LATEST')
+    const rev2Latest = makeMsgText(1620, 'REV2-LATEST')
+
+    // 1. Seed a full transcript at rev-21 (from prior load_full_transcript)
+    hub.transcriptStore.put('mac-air', 'agy-ide:long-chat', {
+      sessionRev: 'rev-21',
+      totalCount: 14,
+      at: clock,
+      transcript: [
+        { role: 'user', text: 'q1' },
+        { role: 'assistant', text: oldLongFull },
+        { role: 'user', text: 'q2' },
+        { role: 'assistant', text: makeMsgText(1100, 'MID1') },
+        { role: 'user', text: 'q3' },
+        { role: 'assistant', text: rev1Latest },
+      ],
+    })
+    await hub.flushPersist()
+
+    // 2. Simulate a legacy or hot heartbeat advancing to rev-34 with 18 total messages (partial window 6 < 18)
+    //    where older turn #1 is trimmed to 2400 chars (even with wireTruncated=true from older daemon!)
+    //    and latest reply rev2Latest (1620 chars) is intact.
+    clock += 5_000
+    hub.handleHeartbeat({
+      hostId: 'mac-air',
+      hostName: 'MacBook Air',
+      bridgeState: {
+        tasks: [
+          {
+            id: 'agy-ide:long-chat',
+            title: 'Multi-User Harness',
+            status: 'idle',
+            sessionRev: 'rev-34',
+            updatedAt: clock,
+            messageCount: 18,
+            totalTranscriptCount: 18,
+            wireTruncated: true,
+            historyTextTruncated: true,
+            transcript: [
+              { role: 'user', text: 'q1' },
+              { role: 'assistant', text: oldLong2400 },
+              { role: 'user', text: 'q2' },
+              { role: 'assistant', text: makeMsgText(1100, 'MID1') },
+              { role: 'user', text: 'q3' },
+              { role: 'assistant', text: rev1Latest },
+              { role: 'user', text: 'q4' },
+              { role: 'assistant', text: rev2Latest },
+            ],
+          },
+        ],
+        approvals: [],
+        workspaces: ['/repo'],
+      },
+    })
+    await hub.flushPersist()
+
+    // 3. Restart Hub: disk transcriptStore MUST hold rev-34 with BOTH the full 5286-char old turn AND brand-new rev2Latest!
+    const hubRestarted = new HubCore({ stateFile, now: () => clock })
+    await hubRestarted.init()
+    const restored = await hubRestarted.transcriptStore.getAsync('mac-air', 'agy-ide:long-chat')
+    assert.ok(restored, 'Hub disk transcriptStore must persist newer turns on long chats')
+    assert.equal(restored.sessionRev, 'rev-34', 'must advance to latest rev instead of freezing at rev-21')
+    assert.equal(restored.transcript.at(-1).text, rev2Latest, 'must preserve brand-new latest reply across restart')
+    assert.equal(restored.transcript[1].text, oldLongFull, 'must preserve richer 5286-char earlier turn when merging new heartbeat')
+
+    // 4. Frontend: IndexedDB hit must immediately write into hydratedWireTranscriptBySession BEFORE renderAll(),
+    //    and when Cloud Hub returns latestMaybeTruncated=false + maybeTruncated=true (older turn 2400 chars),
+    //    hydratingWireSessionIds must clear BEFORE load_full_transcript completes!
+    const hydratedMap = new Map()
+    const hydratingSet = new Set()
+    let renderedHydratedOnIdbHit = false
+    let spinnerClearedBeforeHostDispatch = false
+    let hostDispatched = false
+    const mockIdbHit = {
+      transcript: [
+        { role: 'user', text: 'q3' },
+        { role: 'assistant', text: rev1Latest },
+      ],
+      sessionRev: 'rev-21',
+      totalCount: 14,
+      complete: true,
+    }
+    const renderer = createChatStageRenderer({
+      getHubState: () => ({
+        hosts: [{ hostId: 'mac-air', hostName: 'MacBook Air', online: true, lastSeen: clock, bridgeState: { tasks: [] } }],
+      }),
+      getActiveSessionId: () => 'agy-ide:long-chat',
+      hydratedWireTranscriptBySession: hydratedMap,
+      hydratingWireSessionIds: hydratingSet,
+      localTranscriptStore: {
+        get: async () => mockIdbHit,
+        put: async () => {},
+      },
+      apiFetch: async () => ({
+        json: async () => ({
+          ok: true,
+          sessionRev: 'rev-34',
+          totalCount: 18,
+          maybeTruncated: true,
+          latestMaybeTruncated: false,
+          transcript: [
+            { role: 'user', text: 'q1' },
+            { role: 'assistant', text: oldLong2400 },
+            { role: 'user', text: 'q4' },
+            { role: 'assistant', text: rev2Latest },
+          ],
+        }),
+      }),
+      dispatchHostCommand: async () => {
+        hostDispatched = true
+        spinnerClearedBeforeHostDispatch = !hydratingSet.has('agy-ide:long-chat')
+        return { ok: false }
+      },
+      renderAll: () => {
+        if (hydratedMap.get('agy-ide:long-chat') === mockIdbHit) {
+          renderedHydratedOnIdbHit = true
+        }
+      },
+      now: () => clock,
+    })
+
+    await renderer.hydrateColdSessionTranscript('mac-air', 'agy-ide:long-chat', 'rev-34')
+    assert.equal(renderedHydratedOnIdbHit, true, 'IndexedDB localHit must populate hydratedWireTranscriptBySession before renderAll()')
+    assert.equal(hostDispatched, true, 'may still enrich older 2400-char turn in background')
+    assert.equal(spinnerClearedBeforeHostDispatch, true, 'blocking spinner must clear immediately once intact latest reply arrives from Cloud Hub')
+    assert.equal(hydratedMap.get('agy-ide:long-chat')?.latestComplete, true)
+    assert.equal(hydratedMap.get('agy-ide:long-chat')?.transcript?.at(-1)?.text, rev2Latest)
+  } finally {
+    await hub.flushPersist()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

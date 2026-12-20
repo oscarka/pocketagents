@@ -250,8 +250,9 @@ function compactSingleTaskForHeartbeat(task, { isHotSession, isWithin24h = false
 
   let slicedTr = rawTr.length > maxMsgs ? rawTr.slice(-maxMsgs) : rawTr
   // For hot sessions (16 recent messages kept intact), omitting older history >16 is normal pagination
-  // tracked by totalTranscriptCount/hasMoreTranscript — do NOT mark wireTruncated unless actual message text is truncated.
+  // tracked by totalTranscriptCount/hasMoreTranscript — do NOT mark wireTruncated unless actual latest reply text is truncated.
   let outboundTruncated = !isHotSession && slicedTr.length < rawTr.length
+  let historyTextTruncated = false
   if (slicedTr.length > 0 && rawTr.some(m => m?.role === 'user') && !slicedTr.some(m => m?.role === 'user')) {
     const lastUser = [...rawTr].reverse().find(m => m?.role === 'user')
     if (lastUser) {
@@ -289,7 +290,10 @@ function compactSingleTaskForHeartbeat(task, { isHotSession, isWithin24h = false
     if (m.role !== 'assistant') {
       const maxUserText = isHotSession ? 12000 : 2400
       const userTrunc = typeof mRest.text === 'string' && mRest.text.length > maxUserText
-      if (userTrunc) outboundTruncated = true
+      if (userTrunc) {
+        if (isHotSession && mIdx < slicedTr.length - 2) historyTextTruncated = true
+        else outboundTruncated = true
+      }
       const text = userTrunc ? mRest.text.slice(0, maxUserText) : mRest.text
       return { ...mRest, text }
     }
@@ -320,7 +324,10 @@ function compactSingleTaskForHeartbeat(task, { isHotSession, isWithin24h = false
             : 0
     const maxCmd = isLatestAsst && isHotSession ? 500 : isHotRecent ? 160 : 100
     const textTrunc = typeof mRest.text === 'string' && mRest.text.length > maxText
-    if (textTrunc) outboundTruncated = true
+    if (textTrunc) {
+      if (isHotSession && !isLatestAsst) historyTextTruncated = true
+      else outboundTruncated = true
+    }
     const text = textTrunc ? mRest.text.slice(0, maxText) : mRest.text
     const thinking = maxThink === 0
       ? ''
@@ -368,6 +375,7 @@ function compactSingleTaskForHeartbeat(task, { isHotSession, isWithin24h = false
     messageCount: totalTranscriptCount,
     totalTranscriptCount,
     ...(outboundTruncated ? { wireTruncated: true } : {}),
+    ...(historyTextTruncated ? { historyTextTruncated: true } : {}),
     transcript: compactTranscript,
   }
 }
