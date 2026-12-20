@@ -1550,6 +1550,7 @@ export class HubAgent {
     if (!Array.isArray(tasks) || tasks.length === 0) return prewarmed
     const extraRoots = this.resolveExtraArtifactRoots()
     for (const task of tasks) {
+      if (task?.ownerMemberId) continue
       if (prewarmed.length >= 2) break
       const arts = Array.isArray(task?.artifacts) ? task.artifacts : []
       for (const art of arts) {
@@ -1625,6 +1626,7 @@ export class HubAgent {
         extraRoots: [],
         sessionReferencedFiles: new Set(),
         strictRootDenied: true,
+        strictWorkspaceOnly: true,
         execImpl: this.execImpl,
       })
     }
@@ -1791,12 +1793,14 @@ export class HubAgent {
       const extraRoots = ownerMemberId ? [] : this.resolveExtraArtifactRoots()
       const sessionReferencedFiles = ownerMemberId ? new Set() : await this.collectSessionReferencedFiles(fsReq.agentId || '')
       const effectiveFsDshHome = ownerMemberId ? memberDshHomeForFs : (this.config?.dshHome || '')
+      const strictWorkspaceOnly = Boolean(ownerMemberId)
 
       if (op === 'read') {
         const readMeta = await readWorkspaceFileFastMeta(rootCwd, String(fsReq.path || ''), {
           extraRoots,
           sessionReferencedFiles,
           strictRootDenied,
+          strictWorkspaceOnly,
           execImpl: this.execImpl,
         })
         await this.fetch(targetUrl, {
@@ -1823,6 +1827,7 @@ export class HubAgent {
           extraRoots,
           sessionReferencedFiles,
           strictRootDenied,
+          strictWorkspaceOnly,
           execImpl: this.execImpl,
         })
         if (this.abortedFsReqIds.has(reqId)) return
@@ -1851,6 +1856,7 @@ export class HubAgent {
             extraRoots,
             sessionReferencedFiles,
             strictRootDenied,
+            strictWorkspaceOnly,
             execImpl: this.execImpl,
           })
           : await openWorkspaceFileStream(rootCwd, String(fsReq.path || ''), {
@@ -1865,6 +1871,7 @@ export class HubAgent {
             extraRoots,
             sessionReferencedFiles,
             strictRootDenied,
+            strictWorkspaceOnly,
             execImpl: this.execImpl,
           })
       if (this.abortedFsReqIds.has(reqId)) return
@@ -2486,8 +2493,9 @@ export class HubAgent {
         bridgeState.memberWorkspaces = {}
       }
       bridgeState.supportsMemberIsolation = true
-      bridgeState.taskCount = (bridgeState.tasks || []).length
-      bridgeState.runningCount = (bridgeState.tasks || []).filter(t => t.status === 'running').length
+      const adminOnlyTasks = (bridgeState.tasks || []).filter(t => !t?.ownerMemberId)
+      bridgeState.taskCount = adminOnlyTasks.length
+      bridgeState.runningCount = adminOnlyTasks.filter(t => t.status === 'running').length
       bridgeState.workspaces = [...wsSet]
       bridgeState.agentVersion = AGENT_VERSION
       bridgeState.permissionPolicy = this.permissionPolicyStore.getPublicSnapshot()

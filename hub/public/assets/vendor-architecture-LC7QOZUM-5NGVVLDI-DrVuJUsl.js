@@ -1,0 +1,1 @@
+export{d as createArchitectureServices}from"./vendor-chunk-G35KUZXD-sJYrXGuG.js";import"./vendor-chunk-V3YWWTDH-CNMFZVx7.js";

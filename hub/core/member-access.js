@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { PAIRING_ALPHABET } from './constants.js'
 
-export const SUPPORTED_MEMBER_HARNESSES = Object.freeze(['dsh', 'claude', 'codex', 'workbuddy'])
+export const SUPPORTED_MEMBER_HARNESSES = Object.freeze(['dsh', 'claude', 'codex'])
 export const VALID_MEMBER_PERMISSION_MODES = new Set(['strict', 'sandbox_auto', 'turbo'])
 
 export const MEMBER_ALLOWED_COMMANDS = new Set([
@@ -54,27 +54,38 @@ export function sanitizeMemberSlug(raw = '', fallbackId = '') {
   return fallback || `member-${randomBytes(3).toString('hex')}`
 }
 
+export function canonicalizeMemberHarness(raw = '') {
+  const clean = String(raw ?? '').trim().toLowerCase()
+  if (clean === 'claude-code' || clean === 'claudecode') return 'claude'
+  if (clean === 'codex-cli') return 'codex'
+  if (clean === 'deepseek-harness' || clean === 'dsh-acp') return 'dsh'
+  return clean
+}
+
 export function normalizeMemberHarnesses(raw) {
   const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : []
   const out = []
   const seen = new Set()
   for (const item of list) {
-    const clean = String(item ?? '').trim().toLowerCase()
-    const mapped =
-      clean === 'claude-code' || clean === 'claudecode'
-        ? 'claude'
-        : clean === 'codex-cli'
-          ? 'codex'
-          : clean === 'codebuddy' || clean === 'wb'
-            ? 'workbuddy'
-            : clean === 'deepseek-harness' || clean === 'dsh-acp'
-              ? 'dsh'
-              : clean
+    const mapped = canonicalizeMemberHarness(item)
     if (!MEMBER_HARNESS_SET.has(mapped) || seen.has(mapped)) continue
     seen.add(mapped)
     out.push(mapped)
   }
   return out.length > 0 ? out : ['dsh']
+}
+
+function normalizeMemberScopePath(rawPath = '') {
+  const s = String(rawPath ?? '').replace(/\\/g, '/').trim()
+  if (!s) return ''
+  const isAbs = s.startsWith('/')
+  const parts = []
+  for (const seg of s.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') return null
+    parts.push(seg)
+  }
+  return (isAbs ? '/' : '') + parts.join('/')
 }
 
 export function normalizeMemberPermissionMode(raw, fallback = 'sandbox_auto') {
@@ -151,6 +162,17 @@ export const memberAccessMethods = {
     return this.members.get(cleanId) || null
   },
 
+  touchMemberLastSeen(member, now = this.now()) {
+    if (!member) return false
+    const prev = Number(member.lastSeen || 0)
+    const bucketedNow = Math.floor(now / 60_000) * 60_000
+    if (bucketedNow > prev) {
+      member.lastSeen = bucketedNow
+      return true
+    }
+    return false
+  },
+
   verifyMemberPassword(candidatePassword = '') {
     const candidate = String(candidatePassword ?? '').trim()
     if (!candidate || !this.members || this.members.size === 0) return { ok: false }
@@ -160,7 +182,7 @@ export const memberAccessMethods = {
         if (member.enabled === false) {
           return { ok: false, disabled: true, member }
         }
-        member.lastSeen = this.now()
+        this.touchMemberLastSeen(member)
         return { ok: true, member }
       }
     }
@@ -246,6 +268,41 @@ export const memberAccessMethods = {
     return this.getSessionOwner(hostId, sessionId) === cleanMember
   },
 
+  isSessionOwnedByAnyMember(hostId = '', sessionId = '') {
+    const cleanSess = String(sessionId ?? '').trim()
+    if (!cleanSess) return false
+    if (hostId) {
+      return Boolean(this.getSessionOwner(hostId, cleanSess))
+    }
+    return this.isSessionIdOwnedByAnyMember(cleanSess)
+  },
+
+  isSessionIdOwnedByAnyMember(sessionId = '') {
+    const cleanSess = String(sessionId ?? '').trim()
+    if (!cleanSess) return false
+    if (cleanSess.startsWith('m_')) return true
+    if (this.sessionOwners) {
+      for (const [k, owner] of this.sessionOwners.entries()) {
+        if (!owner) continue
+        const sepIdx = k.indexOf(':')
+        if (sepIdx > 0 && k.slice(sepIdx + 1) === cleanSess) return true
+      }
+    }
+    for (const host of this.hosts?.values() || []) {
+      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      const matched = tasks.find(t => t && String(t.id || '') === cleanSess)
+      if (matched && String(matched.ownerMemberId || '').trim()) return true
+    }
+    return false
+  },
+
+  isHostMemberIsolationReady(hostId = '') {
+    const cleanHost = String(hostId ?? '').trim()
+    if (!cleanHost) return false
+    const host = this.hosts?.get(cleanHost)
+    return Boolean(host?.bridgeState?.supportsMemberIsolation === true)
+  },
+
   canMemberAccessHost(member, hostId = '') {
     if (!member || member.enabled === false) return false
     const cleanHost = String(hostId ?? '').trim()
@@ -267,7 +324,7 @@ export const memberAccessMethods = {
       allowedHarnesses: [...(member.allowedHarnesses || ['dsh'])],
       permissionMode: normalizeMemberPermissionMode(member.permissionMode),
       workspaceFolderName: member.workspaceFolderName || member.id,
-      allowCustomWorkspace: Boolean(member.allowCustomWorkspace),
+      allowCustomWorkspace: false,
       createdAt: Number(member.createdAt) || 0,
       lastSeen: Number(member.lastSeen) || 0,
     }
@@ -317,7 +374,7 @@ export const memberAccessMethods = {
           allowedHarnesses: [...(m.allowedHarnesses || ['dsh'])],
           permissionMode: normalizeMemberPermissionMode(m.permissionMode),
           workspaceFolderName: m.workspaceFolderName || m.id,
-          allowCustomWorkspace: Boolean(m.allowCustomWorkspace),
+          allowCustomWorkspace: false,
           createdAt: Number(m.createdAt) || 0,
           updatedAt: Number(m.updatedAt) || 0,
           lastSeen: Math.max(Number(m.lastSeen) || 0, ...devs.map(d => Number(d.lastSeen) || 0)),
@@ -389,11 +446,12 @@ export const memberAccessMethods = {
       enabled: true,
       accessPassword,
       passwordUpdatedAt: now,
+      devicesRevokedAt: 0,
       allowedHostIds: cleanHosts,
       allowedHarnesses: normalizeMemberHarnesses(allowedHarnesses),
       permissionMode: normalizeMemberPermissionMode(permissionMode),
       workspaceFolderName: slug,
-      allowCustomWorkspace: Boolean(allowCustomWorkspace),
+      allowCustomWorkspace: false,
       createdAt: now,
       updatedAt: now,
       lastSeen: 0,
@@ -442,9 +500,7 @@ export const memberAccessMethods = {
     if (patch.permissionMode !== undefined) {
       existing.permissionMode = normalizeMemberPermissionMode(patch.permissionMode, existing.permissionMode)
     }
-    if (patch.allowCustomWorkspace !== undefined) {
-      existing.allowCustomWorkspace = Boolean(patch.allowCustomWorkspace)
-    }
+    existing.allowCustomWorkspace = false
     let justDisabled = false
     if (patch.enabled !== undefined) {
       const nextEnabled = Boolean(patch.enabled)
@@ -510,6 +566,10 @@ export const memberAccessMethods = {
 
   revokeMemberDevices(memberId = '', { skipPersist = false } = {}) {
     const cleanId = String(memberId ?? '').trim()
+    const member = this.members?.get(cleanId)
+    if (member) {
+      member.devicesRevokedAt = this.now()
+    }
     let revokedCount = 0
     for (const [devId, dev] of this.trustedDevices?.entries() || []) {
       if (dev?.scope === 'member' && dev.memberId === cleanId) {
@@ -546,6 +606,10 @@ export const memberAccessMethods = {
     for (const [tok, dev] of this.apnsDevices?.entries() || []) {
       if (dev?.ownerMemberId === cleanId) this.apnsDevices.delete(tok)
     }
+    // Purge historical session ownership pointers for the deleted member
+    for (const [sessKey, owner] of this.sessionOwners?.entries() || []) {
+      if (owner === cleanId) this.sessionOwners.delete(sessKey)
+    }
     for (const hId of affectedHosts) {
       if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
     }
@@ -577,21 +641,98 @@ export const memberAccessMethods = {
     }
   },
 
+  _getMemberTicketRev(member) {
+    if (!member) return '0:0'
+    return `${Number(member.passwordUpdatedAt) || 0}:${Number(member.devicesRevokedAt) || 0}`
+  },
+
   issueMemberMediaTicket(memberId = '', now = this.now()) {
     const cleanId = String(memberId ?? '').trim()
-    if (!cleanId) return ''
+    const member = this.getActiveMember(cleanId)
+    if (!member) return ''
     const bucketMs = 15 * 60_000
     const exp = Math.ceil((now + 45 * 60_000) / bucketMs) * bucketMs
     const memB64 = Buffer.from(cleanId, 'utf8').toString('base64url')
     const payload = `mt3.${exp}.${memB64}`
+    const rev = this._getMemberTicketRev(member)
     const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
-      .update(payload)
+      .update(`${payload}.${rev}`)
+      .digest('base64url')
+    return `${payload}.${sig}`
+  },
+
+  /**
+   * Issue a host + directory-prefix + member-bound short-lived read-only media ticket (`mt4`)
+   * specifically for member sandboxed HTML previews so relative CSS/JS/images load safely
+   * without ever upgrading to an admin ticket or escaping the previewed directory.
+   */
+  issueScopedMemberMediaTicket({ memberId = '', hostId = '', pathPrefix = '', ttlMs = 15 * 60_000, now = this.now() } = {}) {
+    const cleanMember = String(memberId ?? '').trim()
+    const cleanHost = String(hostId ?? '').trim()
+    const member = this.getActiveMember(cleanMember)
+    if (!member || !cleanHost || !this.canMemberAccessHost(member, cleanHost)) return ''
+    const normPrefix = normalizeMemberScopePath(pathPrefix)
+    if (normPrefix === null) return ''
+    const safeTtl = Math.max(60_000, Math.min(30 * 60_000, Number(ttlMs) || 15 * 60_000))
+    const exp = Math.floor(now + safeTtl)
+    const memB64 = Buffer.from(cleanMember, 'utf8').toString('base64url')
+    const hostB64 = Buffer.from(cleanHost, 'utf8').toString('base64url')
+    const prefixB64 = Buffer.from(normPrefix, 'utf8').toString('base64url')
+    const payload = `mt4.${exp}.${memB64}.${hostB64}.${prefixB64}`
+    const rev = this._getMemberTicketRev(member)
+    const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(`${payload}.${rev}`)
       .digest('base64url')
     return `${payload}.${sig}`
   },
 
   resolveMemberFromMediaTicket(ticket = '', now = this.now(), scope = null) {
     const raw = String(ticket ?? '').trim()
+    if (raw.startsWith('mt4.')) {
+      const parts = raw.split('.')
+      if (parts.length !== 6) return null
+      const exp = Number(parts[1])
+      const memB64 = parts[2]
+      const hostB64 = parts[3]
+      const prefixB64 = parts[4]
+      const sig = parts[5]
+      if (!Number.isFinite(exp) || exp <= now || exp - now > 60 * 60_000 || !memB64 || !hostB64 || !sig) {
+        return null
+      }
+      let memberId = ''
+      let ticketHost = ''
+      let ticketPrefix = ''
+      try {
+        memberId = Buffer.from(memB64, 'base64url').toString('utf8')
+        ticketHost = Buffer.from(hostB64, 'base64url').toString('utf8')
+        ticketPrefix = prefixB64 ? Buffer.from(prefixB64, 'base64url').toString('utf8') : ''
+      } catch {
+        return null
+      }
+      const member = this.getActiveMember(memberId)
+      if (!member || !ticketHost || !this.canMemberAccessHost(member, ticketHost)) return null
+      const payload = `mt4.${parts[1]}.${memB64}.${hostB64}.${prefixB64}`
+      const rev = this._getMemberTicketRev(member)
+      const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
+        .update(`${payload}.${rev}`)
+        .digest('base64url')
+      const a = Buffer.from(sig, 'utf8')
+      const b = Buffer.from(expected, 'utf8')
+      if (a.length !== b.length || !timingSafeEqual(a, b)) return null
+      // Scoped mt4 tickets ALWAYS require matching hostId + path within pathPrefix
+      const reqHost = String(scope?.hostId ?? '').trim()
+      if (!reqHost || reqHost !== ticketHost) return null
+      const normReqPath = normalizeMemberScopePath(scope?.path ?? '')
+      if (normReqPath === null || !normReqPath) return null
+      if (!ticketPrefix) {
+        if (normReqPath.startsWith('/')) return null
+      } else if (ticketPrefix === '/') {
+        if (!normReqPath.startsWith('/')) return null
+      } else if (normReqPath !== ticketPrefix && !normReqPath.startsWith(`${ticketPrefix}/`)) {
+        return null
+      }
+      return member
+    }
     if (!raw.startsWith('mt3.')) return null
     const parts = raw.split('.')
     if (parts.length !== 4) return null
@@ -601,13 +742,6 @@ export const memberAccessMethods = {
     if (!Number.isFinite(exp) || exp <= now || exp - now > 4 * 60 * 60_000 || !memB64 || !sig) {
       return null
     }
-    const payload = `mt3.${parts[1]}.${memB64}`
-    const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
-      .update(payload)
-      .digest('base64url')
-    const a = Buffer.from(sig, 'utf8')
-    const b = Buffer.from(expected, 'utf8')
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return null
     let memberId = ''
     try {
       memberId = Buffer.from(memB64, 'base64url').toString('utf8')
@@ -616,6 +750,14 @@ export const memberAccessMethods = {
     }
     const member = this.getActiveMember(memberId)
     if (!member) return null
+    const payload = `mt3.${parts[1]}.${memB64}`
+    const rev = this._getMemberTicketRev(member)
+    const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
+      .update(`${payload}.${rev}`)
+      .digest('base64url')
+    const a = Buffer.from(sig, 'utf8')
+    const b = Buffer.from(expected, 'utf8')
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null
     if (scope?.hostId && !this.canMemberAccessHost(member, scope.hostId)) {
       return null
     }
@@ -630,7 +772,28 @@ export const memberAccessMethods = {
     if (!this.canMemberAccessHost(member, cleanHost)) {
       return { ok: false, statusCode: 403, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' }
     }
-    const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {}
+    if (!this.isHostMemberIsolationReady(cleanHost)) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'HOST_ISOLATION_UNSUPPORTED',
+        error: '该电脑端 PocketAgents 版本尚未启用成员隔离，请先升级并重启电脑端后再试',
+      }
+    }
+    const payload = rawPayload && typeof rawPayload === 'object' ? { ...rawPayload } : {}
+    // Never allow client-supplied raw command id to collide across tenants in queueCommand deduplication
+    const rawExplicitId = String(payload.id ?? '').trim()
+    delete payload.id
+    const scopedCmdId = rawExplicitId
+      ? `mcmd_${member.id}_${rawExplicitId.replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 64)}`
+      : ''
+    const baseScopedFields = {
+      ...(scopedCmdId ? { id: scopedCmdId } : {}),
+      ownerMemberId: member.id,
+      memberSlug: member.workspaceFolderName || member.id,
+      memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+    }
+
     const cmdType = String(payload.type ?? '').trim()
     if (!MEMBER_ALLOWED_COMMANDS.has(cmdType)) {
       return { ok: false, statusCode: 403, code: 'MEMBER_COMMAND_FORBIDDEN', error: '该操作仅限管理员执行' }
@@ -638,8 +801,7 @@ export const memberAccessMethods = {
     const allowedHarnesses = normalizeMemberHarnesses(member.allowedHarnesses)
     if (cmdType === 'new_session') {
       const reqHarness = String(payload.harness || allowedHarnesses[0] || 'dsh').trim().toLowerCase()
-      const normHarness =
-        reqHarness === 'claude-code' ? 'claude' : reqHarness === 'codebuddy' ? 'workbuddy' : reqHarness
+      const normHarness = canonicalizeMemberHarness(reqHarness)
       if (!allowedHarnesses.includes(normHarness)) {
         return {
           ok: false,
@@ -653,11 +815,9 @@ export const memberAccessMethods = {
         sanitizedPayload: {
           ...payload,
           harness: normHarness,
-          // Members are locked to their isolated workspace folder unless explicitly allowed
-          ...(member.allowCustomWorkspace ? {} : { cwd: '', createDir: false }),
-          ownerMemberId: member.id,
-          memberSlug: member.workspaceFolderName || member.id,
-          memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+          cwd: '',
+          createDir: false,
+          ...baseScopedFields,
         },
       }
     }
@@ -681,14 +841,29 @@ export const memberAccessMethods = {
           error: '无权操作该对话会话',
         }
       }
+      // Enforce allowedHarnesses even on existing sessions for prompt/steer when admin removes a harness
+      if (cmdType === 'prompt' || cmdType === 'steer') {
+        const host = this.hosts?.get(cleanHost)
+        const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+        const task = tasks.find(t => t && String(t.id || '') === targetAgentId)
+        if (task?.harness) {
+          const normTaskHarness = canonicalizeMemberHarness(task.harness)
+          if (!allowedHarnesses.includes(normTaskHarness)) {
+            return {
+              ok: false,
+              statusCode: 403,
+              code: 'MEMBER_HARNESS_FORBIDDEN',
+              error: `管理员已关闭该 AI 工具（当前允许：${allowedHarnesses.join(', ')}）`,
+            }
+          }
+        }
+      }
       return {
         ok: true,
         sanitizedPayload: {
           ...payload,
-          ...(member.allowCustomWorkspace ? {} : { cwd: '' }),
-          ownerMemberId: member.id,
-          memberSlug: member.workspaceFolderName || member.id,
-          memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+          cwd: '',
+          ...baseScopedFields,
         },
       }
     }
@@ -703,11 +878,19 @@ export const memberAccessMethods = {
         : targetAgentId
           ? approvals.find(a => String(a?.agentId || '') === targetAgentId)
           : null
-      const liveOwner = String(liveMatch?.ownerMemberId || '').trim()
-      if (liveMatch?.agentId) targetAgentId = String(liveMatch.agentId)
+      if (!liveMatch) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'MEMBER_APPROVAL_NOT_FOUND',
+          error: '未找到对应的待审批请求',
+        }
+      }
+      const liveOwner = String(liveMatch.ownerMemberId || '').trim()
+      if (liveMatch.agentId) targetAgentId = String(liveMatch.agentId)
       const ownerMatches =
         (liveOwner && liveOwner === member.id) ||
-        (targetAgentId && this.isSessionOwnedByMember(cleanHost, targetAgentId, member.id))
+        (!liveOwner && targetAgentId && this.isSessionOwnedByMember(cleanHost, targetAgentId, member.id))
       if (!ownerMatches) {
         return {
           ok: false,
@@ -721,9 +904,7 @@ export const memberAccessMethods = {
         sanitizedPayload: {
           ...payload,
           ...(targetAgentId ? { agentId: targetAgentId } : {}),
-          ownerMemberId: member.id,
-          memberSlug: member.workspaceFolderName || member.id,
-          memberPermissionMode: normalizeMemberPermissionMode(member.permissionMode),
+          ...baseScopedFields,
         },
       }
     }
@@ -743,9 +924,8 @@ export const memberAccessMethods = {
         ok: true,
         sanitizedPayload: {
           ...payload,
-          ...(member.allowCustomWorkspace ? {} : { cwd: '' }),
-          ownerMemberId: member.id,
-          memberSlug: member.workspaceFolderName || member.id,
+          cwd: '',
+          ...baseScopedFields,
         },
       }
     }
@@ -777,9 +957,16 @@ export const memberAccessMethods = {
     }
     const now = this.now()
     const memberId = member.id
+    const cleanActiveSessionId = String(activeSessionId || '').trim()
+    const ticketRev = this._getMemberTicketRev(member)
+    const cacheKey = `${memberId}:${Number(this.stateSeq) || 0}:${lite ? '1' : '0'}:${cleanActiveSessionId}:${ticketRev}:${Number(member.updatedAt) || 0}`
+    if (!this._memberStateCache) this._memberStateCache = new Map()
+    const cached = this._memberStateCache.get(cacheKey)
+    if (cached && now - cached.at <= 1500) {
+      return cached.state
+    }
     const allowedSet = new Set(member.allowedHostIds || [])
     const allowedHarnessSet = new Set(normalizeMemberHarnesses(member.allowedHarnesses))
-    const cleanActiveSessionId = String(activeSessionId || '').trim()
     const hosts = []
     const visibleTaskIds = new Set()
 
@@ -912,7 +1099,7 @@ export const memberAccessMethods = {
       if (visibleTaskIds.has(k)) wireSessionPinState[k] = v
     }
 
-    return {
+    const resultState = {
       now,
       stateSeq: this.stateSeq,
       ...(this.buildInfo ? { build: this.buildInfo } : {}),
@@ -940,5 +1127,12 @@ export const memberAccessMethods = {
       migrations: [],
       shares: [],
     }
+    this._memberStateCache.set(cacheKey, { at: now, state: resultState })
+    while (this._memberStateCache.size > 64) {
+      const oldest = this._memberStateCache.keys().next().value
+      if (!oldest) break
+      this._memberStateCache.delete(oldest)
+    }
+    return resultState
   },
 }

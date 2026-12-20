@@ -13,7 +13,6 @@ import {
   isStandaloneForHint,
   shouldShowInstallHint,
 } from './utils/format';
-import { createSettingsPanel } from './settings/settings-panel.js';
 import {
   clampSessionSyncLimit,
   DEFAULT_SESSION_SYNC_POLICY,
@@ -111,7 +110,6 @@ import { createSessionListRenderer } from './features/session-list-renderer';
 import { createNewTaskController } from './features/new-task-controller';
 import { createSessionActionsController } from './features/session-actions';
 import { createHostManagementController } from './features/host-management-controller';
-import { createMemberManagementController } from './features/member-management-controller';
 import { createPushAndSecurityController } from './features/push-and-security-controller';
 import { createOverlayRouter } from './ui/overlay-router';
 import {
@@ -238,7 +236,31 @@ export function initHubController() {
     fetchState: opts => (syncEngine ? syncEngine.fetchState(opts) : Promise.resolve({ ok: false })),
     connectSSE: () => syncEngine?.connectSSE(),
     setConnectionBanner: (disconnected, msg) => syncEngine?.setConnectionBanner(disconnected, msg),
-    onAuthCleared: () => { void localTranscriptStore?.clearAll(); },
+    onAuthCleared: () => {
+      try {
+        localStorage.removeItem('dsh_hub_state_cache_v1');
+      } catch { }
+      void localTranscriptStore?.clearAll();
+      sessionStore?.setHubState?.(
+        { hosts: [], role: '', currentMember: null, members: [], activeHostId: '', snapshots: [], migrations: [], shares: [], pushSubscriptions: [] },
+        { reconcilePins: false },
+      );
+      window.__dshLastHubState = null;
+      currentTab = 'chats';
+      currentHostId = 'ALL_HOSTS';
+      currentProject = 'ALL';
+      activeSessionId = '';
+      activeSessionHostId = '';
+      searchQuery = '';
+      settingsPanel?.closeSubpage?.();
+      lastRenderedSettingsKey = '';
+      sessionListRenderer?.invalidate?.();
+      chatStageRenderer?.invalidateChatKey?.();
+      chatStageRenderer?.invalidateComposerKey?.();
+      document.body.classList.remove('mobile-chat-open', 'tab-settings-active', 'tab-ai-active');
+      window.dispatchEvent(new CustomEvent('dsh:hub-state', { detail: { role: '', hosts: [] } }));
+      window.dispatchEvent(new CustomEvent('dsh:tab-change', { detail: { tab: 'chats' } }));
+    },
     showToast: msg => showToast(msg),
   });
   const {
@@ -896,7 +918,7 @@ export function initHubController() {
                   rawCloseChat();
                 }
                 switchTab('settings');
-                settingsPanel.openSubpage('copilot');
+                openSettingsSubpage('copilot');
               }, 'settings-subpage', rawCloseSettingsSubpage);
             },
             openTriggerPlugin: id => window.copilotOpenOrReview?.(id),
@@ -1100,38 +1122,68 @@ export function initHubController() {
     openConversationPermissionSheet,
   } = hostMgmtCtrl;
 
-  memberMgmtCtrl = createMemberManagementController({
-    getHubState: () => sessionStore.getHubState(),
-    getLangPref: () => langPref,
-    apiFetch,
-    fetchState,
-    openSheet,
-    closeSheet,
-    invalidateSettingsKey: () => { lastRenderedSettingsKey = ''; },
-    renderSettingsTab: () => renderSettingsTab(),
-    copyText: txt => copyText(txt),
-    showToast: msg => showToast(msg),
-    onMemberLogout: () => {
-      lockAndLogout();
-      settingsPanel?.closeSubpage?.();
-    },
-  });
-  const {
-    toggleMemberPasswordReveal,
-    openMemberEditorSheet,
-    onMemberEditorNameInput,
-    onMemberEditorPwdInput,
-    toggleMemberEditorHost,
-    toggleMemberEditorHarness,
-    selectMemberEditorPerm,
-    submitMemberEditorForm,
-    openMemberInviteSheet,
-    regenerateMemberInviteCode,
-    toggleMemberEnabledAction,
-    rotateMemberPasswordAction,
-    deleteMemberAction,
-    logoutCurrentMember,
-  } = memberMgmtCtrl;
+  let memberMgmtLoadPromise = null;
+  function loadMemberMgmtCtrl() {
+    if (memberMgmtCtrl) return Promise.resolve(memberMgmtCtrl);
+    if (!memberMgmtLoadPromise) {
+      memberMgmtLoadPromise = import('./features/member-management-controller')
+        .then(({ createMemberManagementController }) => {
+          memberMgmtCtrl = createMemberManagementController({
+            getHubState: () => sessionStore.getHubState(),
+            getLangPref: () => langPref,
+            apiFetch,
+            fetchState,
+            openSheet,
+            closeSheet,
+            invalidateSettingsKey: () => { lastRenderedSettingsKey = ''; },
+            renderSettingsTab: () => renderSettingsTab(),
+            copyText: (txt, opts) => copyText(txt, opts),
+            showToast: msg => showToast(msg),
+            onMemberLogout: () => {
+              lockAndLogout();
+              settingsPanel?.closeSubpage?.();
+            },
+          });
+          lastRenderedSettingsKey = '';
+          if (currentTab === 'settings') renderSettingsTab();
+          return memberMgmtCtrl;
+        })
+        .catch(err => {
+          memberMgmtLoadPromise = null;
+          showToast('❌ 加载成员管理模块失败：' + (err?.message || err));
+          return null;
+        });
+    }
+    return memberMgmtLoadPromise;
+  }
+  const runMemberAction = (methodName, ...args) => {
+    if (memberMgmtCtrl && typeof memberMgmtCtrl[methodName] === 'function') {
+      return memberMgmtCtrl[methodName](...args);
+    }
+    return loadMemberMgmtCtrl().then(ctrl => ctrl?.[methodName]?.(...args));
+  };
+  const toggleMemberPasswordReveal = (...a) => runMemberAction('toggleMemberPasswordReveal', ...a);
+  const copyMemberPasswordAction = (...a) => runMemberAction('copyMemberPasswordAction', ...a);
+  const openMemberEditorSheet = (...a) => runMemberAction('openMemberEditorSheet', ...a);
+  const onMemberEditorNameInput = (...a) => runMemberAction('onMemberEditorNameInput', ...a);
+  const onMemberEditorPwdInput = (...a) => runMemberAction('onMemberEditorPwdInput', ...a);
+  const toggleMemberEditorHost = (...a) => runMemberAction('toggleMemberEditorHost', ...a);
+  const toggleMemberEditorHarness = (...a) => runMemberAction('toggleMemberEditorHarness', ...a);
+  const selectMemberEditorPerm = (...a) => runMemberAction('selectMemberEditorPerm', ...a);
+  const submitMemberEditorForm = (...a) => runMemberAction('submitMemberEditorForm', ...a);
+  const openMemberInviteSheet = (...a) => runMemberAction('openMemberInviteSheet', ...a);
+  const regenerateMemberInviteCode = (...a) => runMemberAction('regenerateMemberInviteCode', ...a);
+  const updateMemberInviteOrigin = (...a) => runMemberAction('updateMemberInviteOrigin', ...a);
+  const toggleMemberEnabledAction = (...a) => runMemberAction('toggleMemberEnabledAction', ...a);
+  const rotateMemberPasswordAction = (...a) => runMemberAction('rotateMemberPasswordAction', ...a);
+  const deleteMemberAction = (...a) => runMemberAction('deleteMemberAction', ...a);
+  const logoutCurrentMember = () => {
+    if (memberMgmtCtrl) return memberMgmtCtrl.logoutCurrentMember();
+    if (!confirm('确定要退出当前登录吗？')) return;
+    lockAndLogout();
+    settingsPanel?.closeSubpage?.();
+  };
+  const ensureMemberMgmtLoaded = () => loadMemberMgmtCtrl();
 
   pushSecCtrl = createPushAndSecurityController({
     getHubState: () => sessionStore.getHubState(),
@@ -1742,12 +1794,12 @@ export function initHubController() {
     sendPromptToSession,
     onPluginConfigChanged: () => {
       lastRenderedSettingsKey = '';
-      settingsPanel.invalidate();
+      settingsPanel?.invalidate?.();
       if (currentTab === 'settings') renderSettingsTab();
     },
     rerenderSettings: () => {
       lastRenderedSettingsKey = '';
-      settingsPanel.invalidate();
+      settingsPanel?.invalidate?.();
       if (currentTab === 'settings') renderSettingsTab();
     },
   });
@@ -1758,45 +1810,67 @@ export function initHubController() {
   let sessionSyncClearStatusTimer = null;
   let sessionSyncPendingPatch = null;
 
-  settingsPanel = createSettingsPanel({
-    getState: () => ({
-      hubState,
-      sessionSyncPolicyOverride: sessionSyncOptimisticPolicy,
-      themePref,
-      langPref,
-      cachedPushStatusText: pushSecCtrl.getCachedPushStatusText(),
-      cachedPushStatusColor: pushSecCtrl.getCachedPushStatusColor(),
-      cachedPushDeviceListText: pushSecCtrl.getCachedPushDeviceListText(),
-      sessionSyncStatusText,
-      upgradingHostMap: hostMgmtCtrl.upgradingHostMap,
-      installingAgyCliMap: hostMgmtCtrl.installingAgyCliMap,
-      currentDeviceId: getOrCreateClientDeviceId(),
-      tokenTail: getToken().slice(-4),
-      walkActive: Boolean(typeof window !== 'undefined' && window.__dshWalkModeOpen),
-    }),
-    getViewport: () => document.getElementById('mainViewport'),
-    getCopilotSummaryText: () => goalCopilotUi.getPluginSummaryText(),
-    getPluginStateSig: () => goalCopilotUi.getPluginStateSig(),
-    renderCopilotSettingsSubpageHtml: () => goalCopilotUi.renderSettingsSubpageHtml(),
-    renderMembersSettingsSubpageHtml: () => memberMgmtCtrl.renderSettingsSubpageHtml(),
-    isHostLiveOnline,
-    formatHostTelemetry,
-    compareSemver,
-    formatTime,
-    formatBytes,
-    renderHarnessBadgeHtml,
-    renderCapabilityMatrixRowsHtml,
-    renderAddHostPanelHtml,
-    esc,
-    escJsStr,
-    escUriJsStr,
-    refreshPushStatus,
-    applyLangToDom,
-  });
+  let settingsPanelLoadPromise = null;
+  function loadSettingsPanel() {
+    if (settingsPanel) return Promise.resolve(settingsPanel);
+    if (!settingsPanelLoadPromise) {
+      settingsPanelLoadPromise = import('./settings/settings-panel.js')
+        .then(({ createSettingsPanel }) => {
+          settingsPanel = createSettingsPanel({
+            getState: () => ({
+              hubState,
+              sessionSyncPolicyOverride: sessionSyncOptimisticPolicy,
+              themePref,
+              langPref,
+              cachedPushStatusText: pushSecCtrl.getCachedPushStatusText(),
+              cachedPushStatusColor: pushSecCtrl.getCachedPushStatusColor(),
+              cachedPushDeviceListText: pushSecCtrl.getCachedPushDeviceListText(),
+              sessionSyncStatusText,
+              upgradingHostMap: hostMgmtCtrl.upgradingHostMap,
+              installingAgyCliMap: hostMgmtCtrl.installingAgyCliMap,
+              currentDeviceId: getOrCreateClientDeviceId(),
+              tokenTail: getToken().slice(-4),
+              walkActive: Boolean(typeof window !== 'undefined' && window.__dshWalkModeOpen),
+            }),
+            getViewport: () => document.getElementById('mainViewport'),
+            getCopilotSummaryText: () => goalCopilotUi.getPluginSummaryText(),
+            getPluginStateSig: () => goalCopilotUi.getPluginStateSig(),
+            renderCopilotSettingsSubpageHtml: () => goalCopilotUi.renderSettingsSubpageHtml(),
+            renderMembersSettingsSubpageHtml: () => {
+              if (memberMgmtCtrl) return memberMgmtCtrl.renderSettingsSubpageHtml();
+              void loadMemberMgmtCtrl();
+              return `<div class="ios-card" style="padding:28px 16px;text-align:center;color:var(--muted);font-size:13px;">⏳ 正在加载成员管理…</div>`;
+            },
+            isHostLiveOnline,
+            formatHostTelemetry,
+            compareSemver,
+            formatTime,
+            formatBytes,
+            renderHarnessBadgeHtml,
+            renderCapabilityMatrixRowsHtml,
+            renderAddHostPanelHtml,
+            esc,
+            escJsStr,
+            escUriJsStr,
+            refreshPushStatus,
+            applyLangToDom,
+          });
+          lastRenderedSettingsKey = '';
+          if (currentTab === 'settings') renderSettingsTab();
+          return settingsPanel;
+        })
+        .catch(err => {
+          settingsPanelLoadPromise = null;
+          showToast('❌ 加载设置页失败：' + (err?.message || err));
+          return null;
+        });
+    }
+    return settingsPanelLoadPromise;
+  }
 
   window.addEventListener('dsh:voice-config', () => {
     lastRenderedSettingsKey = '';
-    settingsPanel.invalidate();
+    settingsPanel?.invalidate?.();
     if (currentTab === 'settings') {
       renderSettingsTab();
     }
@@ -1804,7 +1878,7 @@ export function initHubController() {
 
   window.addEventListener('dsh:walk-state', () => {
     lastRenderedSettingsKey = '';
-    settingsPanel.invalidate();
+    settingsPanel?.invalidate?.();
     if (currentTab === 'settings') {
       renderSettingsTab();
     }
@@ -1950,14 +2024,24 @@ export function initHubController() {
   }
 
   function rawCloseSettingsSubpage() {
-    settingsPanel.closeSubpage();
+    settingsPanel?.closeSubpage?.();
   }
 
   function openSettingsSubpage(page, param = '') {
-    settingsPanel.openSubpage(page, param);
-    if (settingsPanel.getActiveSubpage() !== 'home') {
-      trackOverlay('settings-subpage', rawCloseSettingsSubpage);
+    if (settingsPanel) {
+      settingsPanel.openSubpage(page, param);
+      if (settingsPanel.getActiveSubpage() !== 'home') {
+        trackOverlay('settings-subpage', rawCloseSettingsSubpage);
+      }
+      return;
     }
+    void loadSettingsPanel().then(panel => {
+      if (!panel) return;
+      panel.openSubpage(page, param);
+      if (panel.getActiveSubpage() !== 'home') {
+        trackOverlay('settings-subpage', rawCloseSettingsSubpage);
+      }
+    });
   }
 
   function closeSettingsSubpage() {
@@ -1965,6 +2049,10 @@ export function initHubController() {
   }
 
   function renderSettingsTab() {
+    if (!settingsPanel) {
+      void loadSettingsPanel();
+      return;
+    }
     if (!lastRenderedSettingsKey) {
       settingsPanel.invalidate();
       lastRenderedSettingsKey = 'delegated';
@@ -1988,11 +2076,14 @@ export function initHubController() {
   }
 
   function switchTab(tab) {
-    if (tab === 'settings' && currentTab === 'settings' && settingsPanel.getActiveSubpage() !== 'home') {
+    if (tab === 'ai' && hubState?.role === 'member') {
+      tab = 'files';
+    }
+    if (tab === 'settings' && currentTab === 'settings' && settingsPanel?.getActiveSubpage?.() !== 'home') {
       closeSettingsSubpage();
       return;
     }
-    if (currentTab === 'settings' && tab !== 'settings' && settingsPanel.getActiveSubpage() !== 'home') {
+    if (currentTab === 'settings' && tab !== 'settings' && settingsPanel?.getActiveSubpage?.() !== 'home') {
       closeSettingsSubpage();
     }
     currentTab = tab;
@@ -2533,11 +2624,14 @@ export function initHubController() {
     submitMemberEditorForm,
     openMemberInviteSheet,
     regenerateMemberInviteCode,
+    updateMemberInviteOrigin,
     toggleMemberPasswordReveal,
+    copyMemberPasswordAction,
     toggleMemberEnabledAction,
     rotateMemberPasswordAction,
     deleteMemberAction,
     logoutCurrentMember,
+    ensureMemberMgmtLoaded,
     openHostSheet,
     selectHost,
     selectProject,
@@ -2966,11 +3060,12 @@ export function initHubController() {
     return;
   }
 
-  // 首屏 0ms 瞬时渲染：先从 localStorage 恢复上次快照并立即渲染，彻底消灭等待 /api/state 期间的白屏
-  if (getToken()) {
+  // 首屏 0ms 瞬时渲染：先从 localStorage 恢复上次快照并立即渲染（扫 ?pair= 码切换账号时严格跳过旧缓存，绝不闪出上一账号会话！）
+  if (getToken() && !queryPairCode) {
     const cachedSnapshot = loadCachedHubStateSnapshot();
     if (cachedSnapshot) {
       sessionStore.setHubState(cachedSnapshot);
+      window.__dshLastHubState = cachedSnapshot;
     }
     // 异步从 IndexedDB 预热最近 24 条会话全文到内存镜像（~2ms，不阻塞主线程），点开最近聊天 0ms 出全文
     void localTranscriptStore.preloadRecent(24).then(({ loaded }) => {
@@ -2979,6 +3074,9 @@ export function initHubController() {
         renderAll();
       }
     });
+  } else if (queryPairCode) {
+    try { localStorage.removeItem('dsh_hub_state_cache_v1'); } catch { }
+    window.__dshLastHubState = null;
   }
   try {
     initWechatVoiceMode();

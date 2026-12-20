@@ -289,7 +289,7 @@ export function createSessionListRenderer(deps = {}) {
     try {
       step6Dismissed = storage?.getItem('dsh_step6_qr_dismissed') === '1';
     } catch { }
-    const showStep6Banner = !isDemoMode && (hubState.hosts || []).length > 0 && !step6Dismissed;
+    const showStep6Banner = !isDemoMode && hubState?.role !== 'member' && (hubState.hosts || []).length > 0 && !step6Dismissed;
     const bannerKey = pendingAppInfo
       ? `${pendingAppInfo.host.hostId}:${pendingAppInfo.app.code}:${pendingAppInfo.app.kind || ''}:${pendingAppInfo.app.promptTitle || ''}:${pendingAppInfo.app.settling ? 1 : 0}:${pendingAppInfo.app.lastError || ''}`
       : '';

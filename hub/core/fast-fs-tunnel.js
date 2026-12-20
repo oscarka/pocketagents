@@ -93,7 +93,7 @@ export const fastFsTunnelMethods = {
       }
       return normReqPath === ticketPrefix || normReqPath.startsWith(`${ticketPrefix}/`)
     }
-    if (raw.startsWith('mt3.')) {
+    if (raw.startsWith('mt3.') || raw.startsWith('mt4.')) {
       return Boolean(this.resolveMemberFromMediaTicket?.(raw, now, scope))
     }
     if (!raw.startsWith('mt1.')) return false
@@ -449,6 +449,8 @@ export const fastFsTunnelMethods = {
       ...(reqSpec.quality ? { quality: String(reqSpec.quality) } : {}),
       ...(reqSpec.segment ? { segment: String(reqSpec.segment) } : {}),
       ...(reqSpec.sdp ? { sdp: String(reqSpec.sdp) } : {}),
+      ...(reqSpec.ownerMemberId ? { ownerMemberId: String(reqSpec.ownerMemberId).trim() } : {}),
+      ...(reqSpec.memberSlug ? { memberSlug: String(reqSpec.memberSlug).trim() } : {}),
       createdAt: now,
     }
     return new Promise(resolve => {

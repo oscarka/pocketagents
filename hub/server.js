@@ -581,6 +581,8 @@ export function createHubServer({
   const API_AUTH_FAIL_WINDOW_MS = 60_000
   const API_AUTH_MAX_FAILS = 30
   let activeAdminSseCount = 0
+  let activeTotalMemberSseCount = 0
+  const activeMemberSseCounts = new Map()
   const activeHostSseCounts = new Map()
   const voiceDiagEvents = []
   const VOICE_DIAG_MAX_EVENTS = 120
@@ -591,10 +593,14 @@ export function createHubServer({
   // breaking the `resync -> /api/state -> seq_gap -> resync` infinite download loop.
   const servedFullStateDigests = new Map()
   const servedLiteStateDigests = new Map()
+  const servedMemberStateDigests = new Map()
   const MAX_SERVED_FULL_DIGESTS = 20
   const MAX_SERVED_LITE_DIGESTS = 8
+  const MAX_SERVED_MEMBER_DIGESTS = 32
   const SERVED_DIGEST_TTL_MS = 60_000
   const MAX_ADMIN_SSE_STREAMS = Math.max(8, Number(process.env.HUB_MAX_ADMIN_SSE || 32))
+  const MAX_MEMBER_SSE_PER_MEMBER = Math.max(2, Number(process.env.HUB_MAX_MEMBER_SSE_PER_USER || 4))
+  const MAX_TOTAL_MEMBER_SSE_STREAMS = Math.max(8, Number(process.env.HUB_MAX_MEMBER_SSE_TOTAL || 32))
   let cachedLanOrigins = null
   let cachedLanOriginsAt = 0
   let cachedLanOriginsKey = ''
@@ -657,6 +663,39 @@ export function createHubServer({
     if (!entry) return null
     if (Date.now() - entry.ts > SERVED_DIGEST_TTL_MS) {
       store.delete(numSeq)
+      return null
+    }
+    return entry.digest
+  }
+
+  function rememberMemberServedStateDigest(memberId = '', stateOrDigest, { lite = false, isDigest = false } = {}) {
+    const cleanMember = String(memberId || '').trim()
+    if (!cleanMember || !stateOrDigest) return
+    const seq = Number(stateOrDigest.stateSeq || 0)
+    if (!seq) return
+    const nowMs = Date.now()
+    for (const [k, entry] of servedMemberStateDigests.entries()) {
+      if (nowMs - entry.ts > SERVED_DIGEST_TTL_MS) servedMemberStateDigests.delete(k)
+    }
+    const key = `${cleanMember}:${lite ? '1' : '0'}:${seq}`
+    const digest = isDigest ? stateOrDigest : captureStateDigest(stateOrDigest)
+    if (servedMemberStateDigests.has(key)) servedMemberStateDigests.delete(key)
+    servedMemberStateDigests.set(key, { digest, ts: nowMs })
+    while (servedMemberStateDigests.size > MAX_SERVED_MEMBER_DIGESTS) {
+      const oldestKey = servedMemberStateDigests.keys().next().value
+      servedMemberStateDigests.delete(oldestKey)
+    }
+  }
+
+  function lookupMemberServedStateDigest(memberId = '', seq = 0, { lite = false } = {}) {
+    const cleanMember = String(memberId || '').trim()
+    const numSeq = Number(seq || 0)
+    if (!cleanMember || !numSeq) return null
+    const key = `${cleanMember}:${lite ? '1' : '0'}:${numSeq}`
+    const entry = servedMemberStateDigests.get(key)
+    if (!entry) return null
+    if (Date.now() - entry.ts > SERVED_DIGEST_TTL_MS) {
+      servedMemberStateDigests.delete(key)
       return null
     }
     return entry.digest
@@ -750,15 +789,14 @@ export function createHubServer({
   }
 
   function getAuthenticatedMember(headers = {}, urlObj) {
+    // Members MUST authenticate with a revocable per-device `dev_` token minted via /api/auth/verify
+    // or /api/pairing/exchange; raw accessPassword is never accepted as a persistent Bearer token so
+    // `revoke-devices` immediately terminates every active session.
     const dev = getAuthenticatedDevice(headers, urlObj)
     if (dev && dev.scope === 'member' && dev.memberId) {
-      return hub.getActiveMember?.(dev.memberId) || null
-    }
-    const candidate = extractCandidateToken(headers, urlObj)
-    if (!candidate || candidate.startsWith('dev_') || candidate.startsWith('hst_')) return null
-    const passCheck = hub.verifyMemberPassword?.(candidate)
-    if (passCheck?.ok && passCheck.member) {
-      return passCheck.member
+      const active = hub.getActiveMember?.(dev.memberId) || null
+      if (active) hub.touchMemberLastSeen?.(active)
+      return active
     }
     return null
   }
@@ -1491,7 +1529,9 @@ export function createHubServer({
       const candidateSecret = extractCandidateToken(headers, urlObj)
       const memberCheck = candidateSecret ? hub.verifyMemberPassword?.(candidateSecret) : null
       if (memberCheck?.disabled) {
-        authVerifyFailBuckets.delete(clientKey)
+        // Keep brute-force throttling active even on disabled member passwords
+        recentFails.push(nowMs)
+        authVerifyFailBuckets.set(clientKey, recentFails)
         return {
           status: 403,
           json: {
@@ -1755,8 +1795,11 @@ export function createHubServer({
         }
         if (!callerAuth.isAdmin && !activeMediaMember) {
           const mtRaw = urlObj ? String(urlObj.searchParams.get('mt') ?? '').trim() : ''
-          if (mtRaw.startsWith('mt3.')) {
-            activeMediaMember = hub.resolveMemberFromMediaTicket?.(mtRaw, undefined, { hostId: mediaHostId }) || null
+          if (mtRaw.startsWith('mt3.') || mtRaw.startsWith('mt4.')) {
+            activeMediaMember = hub.resolveMemberFromMediaTicket?.(mtRaw, undefined, {
+              hostId: mediaHostId,
+              path: mediaReqPath,
+            }) || null
           }
         }
       } else if (callerAuth.isMember) {
@@ -1833,7 +1876,11 @@ export function createHubServer({
       }
       if (pathname === '/api/members' && method === 'POST') {
         const outcome = hub.createMember(body || {})
-        return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+        const reqPort = Number(urlObj.port || process.env.PORT || process.env.HUB_PORT || 8080)
+        return {
+          status: outcome.ok ? 200 : outcome.statusCode || 400,
+          json: outcome.ok ? { ...outcome, lanOrigins: detectLanOriginsCached(reqPort, { scheme }) } : outcome,
+        }
       }
       const memberRotateMatch = /^\/api\/members\/([^/]+)\/rotate-password$/.exec(pathname)
       if (method === 'POST' && memberRotateMatch) {
@@ -1919,6 +1966,8 @@ export function createHubServer({
           const outcome = hub.setSessionPinned({
             ...(body || {}),
             hostId: found.hostId,
+            ownerMemberId: callerAuth.memberId,
+            memberSlug: callerAuth.member.workspaceFolderName || callerAuth.memberId,
           })
           return { status: outcome.ok ? 200 : 400, json: outcome }
         }
@@ -1947,6 +1996,9 @@ export function createHubServer({
           const memberState = hub.getFullStateForMember(callerAuth.member, { lite, activeSessionId })
           if (!memberState) {
             return { status: 401, json: { ok: false, error: 'Unauthorized', authRequired: true } }
+          }
+          if (!activeSessionId) {
+            rememberMemberServedStateDigest(callerAuth.memberId, memberState, { lite })
           }
           return {
             status: 200,
@@ -2076,7 +2128,9 @@ export function createHubServer({
           const expectedAt = urlObj.searchParams.get('at')
           const expectedPath = urlObj.searchParams.get('path')
           const format = urlObj.searchParams.get('format')
-          const blob = hub.getFilePreviewBlob(hostId, expectedAt, expectedPath)
+          const blob = hub.getFilePreviewBlob(hostId, expectedAt, expectedPath, {
+            ownerMemberId: activeMediaMember ? activeMediaMember.id : '',
+          })
           if (!blob) {
             return { status: 404, json: { ok: false, error: '文件预览已过期或不存在，请重新点击文件加载' } }
           }
@@ -2130,6 +2184,12 @@ export function createHubServer({
           if (!hub.canMemberAccessHost(callerAuth.member, hostId)) {
             return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
           }
+          if (!hub.isHostMemberIsolationReady(hostId)) {
+            return {
+              status: 409,
+              json: { ok: false, code: 'HOST_ISOLATION_UNSUPPORTED', error: '该电脑端尚未启用成员隔离，请先升级并重启电脑端' },
+            }
+          }
           const reqAgentId = String(body?.agentId || urlObj.searchParams.get('agentId') || '').trim()
           if (reqAgentId && !hub.isSessionOwnedByMember(hostId, reqAgentId, callerAuth.memberId)) {
             return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权访问该会话文件' } }
@@ -2144,7 +2204,7 @@ export function createHubServer({
           {
             op: 'rtc_offer',
             sdp,
-            cwd: callerAuth.isMember && !callerAuth.member.allowCustomWorkspace ? '' : String(body?.cwd || urlObj.searchParams.get('cwd') || ''),
+            cwd: callerAuth.isMember ? '' : String(body?.cwd || urlObj.searchParams.get('cwd') || ''),
             agentId: String(body?.agentId || urlObj.searchParams.get('agentId') || ''),
             ...(callerAuth.isMember ? { ownerMemberId: callerAuth.memberId, memberSlug: callerAuth.member.workspaceFolderName || callerAuth.memberId } : {}),
           },
@@ -2167,11 +2227,17 @@ export function createHubServer({
           if (!hub.canMemberAccessHost(activeMediaMember, hostId)) {
             return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
           }
+          if (!hub.isHostMemberIsolationReady(hostId)) {
+            return {
+              status: 409,
+              json: { ok: false, code: 'HOST_ISOLATION_UNSUPPORTED', error: '该电脑端尚未启用成员隔离，请先升级并重启电脑端' },
+            }
+          }
           if (agentId && !hub.isSessionOwnedByMember(hostId, agentId, activeMediaMember.id)) {
             return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权访问该会话媒体' } }
           }
         }
-        const cwd = activeMediaMember && !activeMediaMember.allowCustomWorkspace ? '' : rawCwd
+        const cwd = activeMediaMember ? '' : rawCwd
         const hlsOwnerMemberId = activeMediaMember ? activeMediaMember.id : ''
         const hlsMemberSlug = activeMediaMember ? (activeMediaMember.workspaceFolderName || activeMediaMember.id) : ''
         const rawQueryQuality = String(urlObj.searchParams.get('q') || urlObj.searchParams.get('quality') || '').trim().toLowerCase()
@@ -2191,11 +2257,25 @@ export function createHubServer({
         }
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const tokenParam = String(urlObj.searchParams.get('token') ?? '').trim()
-        const effectiveMt = activeMediaMember
-          ? hub.issueMemberMediaTicket(activeMediaMember.id)
-          : (mtParam && hub.verifyMediaTicket(mtParam))
-            ? mtParam
-            : hub.issueMediaTicket()
+        // Never upgrade a directory-scoped `mt2.` or `mt4.` ticket to a global admin `mt1.` ticket!
+        let effectiveMt = ''
+        if (activeMediaMember) {
+          if (
+            mtParam &&
+            (mtParam.startsWith('mt3.') || mtParam.startsWith('mt4.')) &&
+            hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })
+          ) {
+            effectiveMt = mtParam
+          } else {
+            effectiveMt = hub.issueMemberMediaTicket(activeMediaMember.id)
+          }
+        } else if (mtParam && mtParam.startsWith('mt2.') && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })) {
+          effectiveMt = mtParam
+        } else if (mtParam && mtParam.startsWith('mt1.') && hub.verifyMediaTicket(mtParam)) {
+          effectiveMt = mtParam
+        } else if (isAdminReq) {
+          effectiveMt = hub.issueMediaTicket()
+        }
 
         if (hlsItem === 'master.m3u8') {
           if (!reqPath) {
@@ -2496,11 +2576,17 @@ export function createHubServer({
           if (!hub.canMemberAccessHost(fsMember, hostId)) {
             return { status: 403, json: { ok: false, code: 'MEMBER_HOST_FORBIDDEN', error: '无权访问该电脑' } }
           }
+          if (!hub.isHostMemberIsolationReady(hostId)) {
+            return {
+              status: 409,
+              json: { ok: false, code: 'HOST_ISOLATION_UNSUPPORTED', error: '该电脑端尚未启用成员隔离，请先升级并重启电脑端' },
+            }
+          }
           if (agentId && !hub.isSessionOwnedByMember(hostId, agentId, fsMember.id)) {
             return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权访问该会话文件' } }
           }
         }
-        const cwd = fsMember && !fsMember.allowCustomWorkspace ? '' : rawCwd
+        const cwd = fsMember ? '' : rawCwd
         const fsOwnerMemberId = fsMember ? fsMember.id : ''
         const fsMemberSlug = fsMember ? (fsMember.workspaceFolderName || fsMember.id) : ''
         const isAdminReq = checkAuth(headers, urlObj)
@@ -2538,10 +2624,21 @@ export function createHubServer({
 
         if (fsOp === 'read') {
           const isHtmlRead = /\.(html?|xhtml)$/i.test(reqPath)
-          const makeReadSandboxMt = resolvedP =>
-            isHtmlRead && isAdminReq
-              ? hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(resolvedP || reqPath) })
-              : ''
+          const makeReadSandboxMt = resolvedP => {
+            if (!isHtmlRead) return ''
+            const prefix = extractParentDirPrefix(resolvedP || reqPath)
+            if (isAdminReq) {
+              return hub.issueScopedMediaTicket({ hostId, pathPrefix: prefix })
+            }
+            if (fsMember) {
+              return hub.issueScopedMemberMediaTicket({
+                memberId: fsMember.id,
+                hostId,
+                pathPrefix: prefix,
+              })
+            }
+            return ''
+          }
           const cached = hub.getFsHotCache(hostId, reqPath, fsOwnerMemberId)
           if (cached) {
             const sandboxMt = makeReadSandboxMt(cached.relPath || reqPath)
@@ -3005,7 +3102,7 @@ export function createHubServer({
           userAgent: headers['user-agent'] || '',
           ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '',
         })
-        return { status: outcome.ok ? 200 : 400, json: outcome }
+        return { status: outcome.ok ? 200 : outcome.forbidden ? 403 : 400, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/push/unsubscribe') {
@@ -3052,7 +3149,7 @@ export function createHubServer({
           userAgent: headers['user-agent'] || '',
           ownerMemberId: callerAuth.isMember ? callerAuth.memberId : '',
         })
-        return { status: outcome.ok ? 200 : 400, json: outcome }
+        return { status: outcome.ok ? 200 : outcome.forbidden ? 403 : 400, json: outcome }
       }
 
       if (method === 'POST' && pathname === '/api/push/apns/unsubscribe') {
@@ -3743,6 +3840,24 @@ export function createHubServer({
           return
         }
 
+        // Enforce SSE connection pool quotas BEFORE sending 200 headers (never causes ERR_HTTP_HEADERS_SENT),
+        // keeping member quotas strictly isolated from Admin SSE capacity.
+        if (isMemberReq) {
+          const curMemberStreams = activeMemberSseCounts.get(sseMemberId) || 0
+          if (curMemberStreams >= MAX_MEMBER_SSE_PER_MEMBER || activeTotalMemberSseCount >= MAX_TOTAL_MEMBER_SSE_STREAMS) {
+            await sendJson(res, 503, { ok: false, error: 'Too many active member SSE connections' }, req.headers)
+            return
+          }
+          activeMemberSseCounts.set(sseMemberId, curMemberStreams + 1)
+          activeTotalMemberSseCount += 1
+        } else {
+          if (activeAdminSseCount >= MAX_ADMIN_SSE_STREAMS) {
+            await sendJson(res, 503, { ok: false, error: 'Too many active SSE connections' }, req.headers)
+            return
+          }
+          activeAdminSseCount += 1
+        }
+
         req.socket?.setNoDelay?.(true)
         // Never apply content-encoding: gzip on text/event-stream: CDN / mobile HTTP/2 proxies buffer
         // small gzip-compressed SSE frames (~200B state_delta) for several seconds until more bytes arrive!
@@ -3764,11 +3879,6 @@ export function createHubServer({
           } catch { }
         }
         safeWrite('retry: 1000\n\n')
-        if (activeAdminSseCount >= MAX_ADMIN_SSE_STREAMS) {
-          await sendJson(res, 503, { ok: false, error: 'Too many active SSE connections' }, req.headers)
-          return
-        }
-        activeAdminSseCount += 1
         const wantDelta = urlObj.searchParams.get('delta') === '1'
         const wantGranularTasks = wantDelta && urlObj.searchParams.get('tp') === '1'
         const wantResyncSignal = wantDelta && urlObj.searchParams.get('resync') === '1'
@@ -3782,8 +3892,14 @@ export function createHubServer({
           }
           return hub.getFullState({ lite: useLite })
         }
-        const computeDigestForConn = st =>
-          isMemberReq ? captureStateDigest(st) : getOrComputeStateDigest(st, { lite: useLite })
+        const computeDigestForConn = st => {
+          if (isMemberReq) {
+            const d = captureStateDigest(st)
+            rememberMemberServedStateDigest(sseMemberId, d, { lite: useLite, isDigest: true })
+            return d
+          }
+          return getOrComputeStateDigest(st, { lite: useLite })
+        }
         let prevDigest = null
         let cleanupClientSse = () => {}
         const disconnectRevokedMember = (reason = 'member_revoked') => {
@@ -3813,10 +3929,13 @@ export function createHubServer({
             return
           }
           const sharedNextDigest = computeDigestForConn(stateData)
-          const { hasChanges, delta, nextDigest } = buildStateDelta(prevDigest, stateData, {
+          const { hasChanges, hasStructuralChanges, delta, nextDigest } = buildStateDelta(prevDigest, stateData, {
             granularTasks: wantGranularTasks,
             nextDigest: sharedNextDigest,
           })
+          // For members, ignore global stateSeq bumps caused solely by Admin/other-member activity:
+          // do NOT ship empty deltas and keep prevDigest anchored so keepAlive ping matches client seq.
+          if (isMemberReq && !hasStructuralChanges) return
           prevDigest = nextDigest
           if (!hasChanges || !delta) return
           lastSsePushAt = Date.now()
@@ -3830,7 +3949,9 @@ export function createHubServer({
               return
             }
             if (clientSeq > 0 && clientSeq !== curState.stateSeq) {
-              const cachedClientDigest = isMemberReq ? null : lookupServedStateDigest(clientSeq, { lite: useLite })
+              const cachedClientDigest = isMemberReq
+                ? lookupMemberServedStateDigest(sseMemberId, clientSeq, { lite: useLite })
+                : lookupServedStateDigest(clientSeq, { lite: useLite })
               let sentCatchupDelta = false
               if (cachedClientDigest) {
                 const sharedNextDigest = computeDigestForConn(curState)
@@ -3838,7 +3959,14 @@ export function createHubServer({
                   granularTasks: wantGranularTasks,
                   nextDigest: sharedNextDigest,
                 })
-                if (catchup.hasChanges && catchup.delta) {
+                if (isMemberReq && !catchup.hasStructuralChanges) {
+                  // Only admin/other-tenant seq advanced since member fetched /api/state; anchor without resync!
+                  prevDigest = cachedClientDigest
+                  safeWrite(
+                    `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(cachedClientDigest.stateSeq) || clientSeq}}\n\n`,
+                  )
+                  sentCatchupDelta = true
+                } else if (catchup.hasChanges && catchup.delta) {
                   const catchupPayload = JSON.stringify({ ok: true, ...catchup.delta })
                   if (!wantResyncSignal || Buffer.byteLength(catchupPayload, 'utf8') <= 65_536) {
                     prevDigest = catchup.nextDigest
@@ -3849,7 +3977,11 @@ export function createHubServer({
                 }
               }
               if (!sentCatchupDelta) {
-                if (wantResyncSignal) {
+                if (isMemberReq) {
+                  // Push a single member state frame in-place instead of emitting `resync` so admin host
+                  // heartbeats can NEVER trap member clients in a resync -> fetchState -> reconnect loop.
+                  sendEvent(curState)
+                } else if (wantResyncSignal) {
                   prevDigest = computeDigestForConn(curState)
                   safeWrite(
                     `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0},"ts":${Date.now()}}\n\n`,
@@ -3902,14 +4034,16 @@ export function createHubServer({
                 approvals: Array.isArray(h?.bridgeState?.approvals) ? h.bridgeState.approvals : [],
               }))
               : []
-            safeWrite(
-              `event: approval_fast\ndata: ${JSON.stringify({
-                ok: true,
-                stateSeq: Number(targetState?.stateSeq || hub.stateSeq || 0),
-                ts: Date.now(),
-                hosts: fastHosts,
-              })}\n\n`,
-            )
+            if (!isMemberReq || fastHosts.some(h => h.approvals.length > 0)) {
+              safeWrite(
+                `event: approval_fast\ndata: ${JSON.stringify({
+                  ok: true,
+                  stateSeq: Number(targetState?.stateSeq || hub.stateSeq || 0),
+                  ts: Date.now(),
+                  hosts: fastHosts,
+                })}\n\n`,
+              )
+            }
           }
           const elapsed = Date.now() - lastSsePushAt
           if (minGap <= 0 || (elapsed >= minGap && !pendingSseTimer)) {
@@ -3925,7 +4059,7 @@ export function createHubServer({
             pendingSseTimer = setTimeout(flushLatestState, waitMs)
             pendingSseTimer.unref?.()
           }
-        })
+        }, { isMember: isMemberReq })
         const keepAlive = setInterval(() => {
           if (isMemberReq && !hub.getActiveMember?.(sseMemberId)) {
             disconnectRevokedMember('member_revoked')
@@ -3935,7 +4069,7 @@ export function createHubServer({
             clearTimeout(pendingSseTimer)
             pendingSseTimer = null
             flushLatestState()
-          } else if (wantDelta && prevDigest && Number(hub.stateSeq || 0) !== Number(prevDigest.stateSeq || 0)) {
+          } else if (!isMemberReq && wantDelta && prevDigest && Number(hub.stateSeq || 0) !== Number(prevDigest.stateSeq || 0)) {
             flushLatestState()
           }
           const pingSeq = wantDelta && prevDigest
@@ -3947,7 +4081,14 @@ export function createHubServer({
         cleanupClientSse = () => {
           if (closed) return
           closed = true
-          activeAdminSseCount = Math.max(0, activeAdminSseCount - 1)
+          if (isMemberReq) {
+            const prevCnt = activeMemberSseCounts.get(sseMemberId) || 0
+            if (prevCnt <= 1) activeMemberSseCounts.delete(sseMemberId)
+            else activeMemberSseCounts.set(sseMemberId, prevCnt - 1)
+            activeTotalMemberSseCount = Math.max(0, activeTotalMemberSseCount - 1)
+          } else {
+            activeAdminSseCount = Math.max(0, activeAdminSseCount - 1)
+          }
           clearInterval(keepAlive)
           if (pendingSseTimer) {
             clearTimeout(pendingSseTimer)
@@ -3968,12 +4109,14 @@ export function createHubServer({
                 pendingSseTimer = null
               }
               if (wantDelta && prevDigest) {
-                rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+                if (isMemberReq) {
+                  rememberMemberServedStateDigest(sseMemberId, prevDigest, { lite: useLite, isDigest: true })
+                } else {
+                  rememberServedStateDigest(prevDigest, { lite: useLite, isDigest: true })
+                }
               }
               safeWrite(`event: rotate\ndata: {"reason":"max_lifetime","ts":${Date.now()}}\n\n`)
-              clearInterval(keepAlive)
-              unsubscribe()
-              closed = true
+              cleanupClientSse()
               try {
                 outStream.end()
               } catch { }

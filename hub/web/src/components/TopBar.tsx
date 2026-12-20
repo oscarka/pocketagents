@@ -1,5 +1,6 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 
 export function TopBar() {
   const [walkState, setWalkState] = useState<{ active: boolean; phase: string }>({
@@ -28,11 +29,27 @@ export function TopBar() {
     };
     window.addEventListener('dsh:walk-state', onWalkState);
     window.addEventListener('dsh:hub-state', onHubState);
-    return () => {
+    useEffect(() => {
+    const lang = getLangPref();
+    if (lang === 'en') {
+      const el = document.getElementById('mobileTopHostBtn');
+      if (el) applyLangToDom(el, lang);
+    }
+  }, [isMemberRole, memberHostCount]);
+
+  return () => {
       window.removeEventListener('dsh:walk-state', onWalkState);
       window.removeEventListener('dsh:hub-state', onHubState);
     };
   }, []);
+
+  useEffect(() => {
+    const lang = getLangPref();
+    if (lang === 'en') {
+      const el = document.getElementById('mobileTopHostBtn');
+      if (el) applyLangToDom(el, lang);
+    }
+  }, [isMemberRole, memberHostCount]);
 
   return (
     <Fragment>

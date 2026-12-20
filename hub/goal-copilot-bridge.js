@@ -694,13 +694,22 @@ export class GoalCopilotBridge {
     }
   }
 
+  _getAdminTasks(host) {
+    const raw = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+    return raw.filter(t => t && !String(t.ownerMemberId || '').trim() && !this.hub?.isTaskOwnedByAnyMember?.(host?.hostId || '', t))
+  }
+
+  _getAdminApprovals(host) {
+    const raw = Array.isArray(host?.bridgeState?.approvals) ? host.bridgeState.approvals : []
+    return raw.filter(a => a && !String(a.ownerMemberId || '').trim() && !this.hub?.isSessionOwnedByAnyMember?.(host?.hostId || '', a.agentId))
+  }
+
   _findTaskContext(hostId = '', agentId = '', plugin = null) {
     const host = this.hub?.hosts?.get(hostId) || null
-    const bridgeState = host?.bridgeState || {}
-    const tasks = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
+    const tasks = this._getAdminTasks(host)
     const task = agentId ? (tasks.find(t => t && matchesAgentId(t.id, agentId)) || null) : null
     const hasScopeFilter = Boolean(plugin && Array.isArray(plugin?.scope?.allowedWorkspaces) && plugin.scope.allowedWorkspaces.length > 0)
-    const approvals = (Array.isArray(bridgeState.approvals) ? bridgeState.approvals : [])
+    const approvals = this._getAdminApprovals(host)
       .filter(a => {
         if (agentId) return matchesAgentId(a.agentId, agentId)
         if (!hasScopeFilter) return true
@@ -866,12 +875,12 @@ export class GoalCopilotBridge {
     const cleanHost = String(hostId || '').trim()
     if (cleanHost) {
       const h = this.hub?.hosts?.get(cleanHost) || null
-      const tasks = Array.isArray(h?.bridgeState?.tasks) ? h.bridgeState.tasks : []
+      const tasks = this._getAdminTasks(h)
       return tasks.find(t => t && matchesAgentId(t.id, cleanAgent)) || null
     }
     const hosts = this.hub?.hosts instanceof Map ? [...this.hub.hosts.values()] : []
     for (const h of hosts) {
-      const tasks = Array.isArray(h?.bridgeState?.tasks) ? h.bridgeState.tasks : []
+      const tasks = this._getAdminTasks(h)
       const hit = tasks.find(t => t && matchesAgentId(t.id, cleanAgent))
       if (hit) return hit
     }
@@ -1146,7 +1155,7 @@ export class GoalCopilotBridge {
     const hosts = this.hub?.hosts instanceof Map ? [...this.hub.hosts.values()] : []
     for (const host of hosts) {
       const online = this._isHostOnline(host)
-      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      const tasks = this._getAdminTasks(host)
       for (const t of tasks) {
         if (!t || !t.id) continue
         if (!matchesPluginWorkspaceScope(plugin, t)) continue
@@ -1262,7 +1271,7 @@ export class GoalCopilotBridge {
     if (reqHostId && reqAgentId) {
       const candidateHost = this.hub?.hosts?.get(reqHostId) || null
       if (candidateHost && this._isHostOnline(candidateHost)) {
-        const tasks = Array.isArray(candidateHost.bridgeState?.tasks) ? candidateHost.bridgeState.tasks : []
+        const tasks = this._getAdminTasks(candidateHost)
         const candidateTask = tasks.find(t => t && matchesAgentId(t.id, reqAgentId)) || null
         if (candidateTask) {
           if (!matchesPluginWorkspaceScope(plugin, candidateTask)) {
@@ -1284,7 +1293,7 @@ export class GoalCopilotBridge {
       const hosts = this.hub?.hosts instanceof Map ? [...this.hub.hosts.values()] : []
       for (const h of hosts) {
         if (!this._isHostOnline(h)) continue
-        const tasks = Array.isArray(h.bridgeState?.tasks) ? h.bridgeState.tasks : []
+        const tasks = this._getAdminTasks(h)
         const found = tasks.find(t => t && matchesAgentId(t.id, reqAgentId))
         if (found) {
           if (!matchesPluginWorkspaceScope(plugin, found)) {
@@ -1311,7 +1320,7 @@ export class GoalCopilotBridge {
       if (defHostId && defAgentId) {
         const defHost = this.hub?.hosts?.get(defHostId) || null
         if (defHost && this._isHostOnline(defHost)) {
-          const tasks = Array.isArray(defHost.bridgeState?.tasks) ? defHost.bridgeState.tasks : []
+          const tasks = this._getAdminTasks(defHost)
           const defTask = tasks.find(t => t && matchesAgentId(t.id, defAgentId)) || null
           if (defTask && matchesPluginWorkspaceScope(plugin, defTask)) {
             resolvedHost = defHost
@@ -1327,7 +1336,7 @@ export class GoalCopilotBridge {
       const candidates = []
       for (const h of hosts) {
         if (!this._isHostOnline(h)) continue
-        const tasks = Array.isArray(h.bridgeState?.tasks) ? h.bridgeState.tasks : []
+        const tasks = this._getAdminTasks(h)
         for (const t of tasks) {
           if (!t || !t.id) continue
           if (!matchesPluginWorkspaceScope(plugin, t)) continue

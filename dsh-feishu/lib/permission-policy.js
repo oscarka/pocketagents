@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export const PERMISSION_POLICY_VERSION = 1
 export const PERMISSION_POLICY_FILENAME = 'permission-policy.json'
@@ -231,6 +231,9 @@ export function sanitizePermissionPolicy(raw = null, now = Date.now()) {
     }
   }
 
+  if (typeof raw.confinedWorkspaceRoot === 'string' && raw.confinedWorkspaceRoot.trim()) {
+    base.confinedWorkspaceRoot = resolve(raw.confinedWorkspaceRoot.trim())
+  }
   return base
 }
 
@@ -276,14 +279,39 @@ export function isSensitivePath(targetPath = '') {
   return false
 }
 
+function resolveRealAncestorSync(targetPath = '') {
+  const abs = resolve(String(targetPath || ''))
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs)
+    } catch {
+      return abs
+    }
+  }
+  const missingParts = []
+  let cur = abs
+  while (cur && cur !== dirname(cur) && !existsSync(cur)) {
+    missingParts.unshift(basename(cur))
+    cur = dirname(cur)
+  }
+  let realBase = cur
+  try {
+    if (existsSync(cur)) realBase = realpathSync(cur)
+  } catch {
+    // keep lexical ancestor
+  }
+  return missingParts.length > 0 ? resolve(realBase, ...missingParts) : realBase
+}
+
 export function isPathInsideWorkspace(targetPath = '', cwd = '') {
   const cleanTarget = String(targetPath || '').trim()
   const cleanCwd = String(cwd || '').trim()
   if (!cleanTarget || !cleanCwd) return false
   if (isSensitivePath(cleanTarget)) return false
   try {
-    const resolvedCwd = resolve(cleanCwd)
-    const resolvedTarget = isAbsolute(cleanTarget) ? resolve(cleanTarget) : resolve(resolvedCwd, cleanTarget)
+    const resolvedCwd = resolveRealAncestorSync(cleanCwd)
+    const lexicalTarget = isAbsolute(cleanTarget) ? resolve(cleanTarget) : resolve(resolvedCwd, cleanTarget)
+    const resolvedTarget = resolveRealAncestorSync(lexicalTarget)
     if (isSensitivePath(resolvedTarget)) return false
     const rel = relative(resolvedCwd, resolvedTarget)
     if (!rel) return true
@@ -292,6 +320,46 @@ export function isPathInsideWorkspace(targetPath = '', cwd = '') {
   } catch {
     return false
   }
+}
+
+function isConfinedForbiddenPath(rawPath = '') {
+  const norm = `/${String(rawPath || '').replace(/\\/g, '/').toLowerCase().replace(/^\/+/, '')}`
+  return (
+    norm.includes('/.dsh/') ||
+    norm.endsWith('/.dsh') ||
+    norm.includes('/.codex/') ||
+    norm.endsWith('/.codex') ||
+    norm.includes('/.claude/') ||
+    norm.endsWith('/.claude') ||
+    norm.includes('/.gemini/') ||
+    norm.endsWith('/.gemini') ||
+    norm.includes('/members/')
+  )
+}
+
+function areCommandArgsConfinedToRoot(tokens = [], cwd = '', confinedRoot = '') {
+  const effectiveCwd = cwd && isPathInsideWorkspace(cwd, confinedRoot) ? cwd : confinedRoot
+  for (const rawTok of tokens.slice(1)) {
+    const tok = String(rawTok || '').trim().replace(/^['"]|['"]$/g, '')
+    if (!tok) continue
+    // Extract value after `--flag=value` if present
+    const eqIdx = tok.startsWith('-') ? tok.indexOf('=') : -1
+    const cand = eqIdx > 0 ? tok.slice(eqIdx + 1).trim() : tok
+    if (!cand) continue
+    if (cand.startsWith('-') && eqIdx < 0) continue
+    if (cand.startsWith('~') || cand.includes('..') || isConfinedForbiddenPath(cand)) {
+      return false
+    }
+    const looksLikeAbsPath = cand.startsWith('/') || /^[A-Za-z]:[/\\]/.test(cand)
+    if (looksLikeAbsPath) {
+      if (!isPathInsideWorkspace(cand, confinedRoot)) return false
+    } else if (cand.includes('/') || cand.includes('\\')) {
+      if (!isPathInsideWorkspace(cand, effectiveCwd) || !isPathInsideWorkspace(resolve(effectiveCwd, cand), confinedRoot)) {
+        return false
+      }
+    }
+  }
+  return true
 }
 
 function hasUnsafeShellMetachars(command = '') {
@@ -499,9 +567,20 @@ export function isSafeForSandboxAuto({
   commandLine = '',
   targetPath = '',
   cwd = '',
+  confinedWorkspaceRoot = '',
 } = {}) {
   if (isQuestionInteraction({ kind, toolName })) return false
   if (targetPath && isSensitivePath(targetPath)) return false
+
+  const cleanConfined = String(confinedWorkspaceRoot || '').trim()
+  if (cleanConfined) {
+    if (targetPath && (isConfinedForbiddenPath(targetPath) || !isPathInsideWorkspace(targetPath, cleanConfined))) {
+      return false
+    }
+    if (cwd && !isPathInsideWorkspace(cwd, cleanConfined)) {
+      return false
+    }
+  }
 
   const cleanTool = String(toolName || '').trim().toLowerCase()
   const cleanKind = String(acpKind || '').trim().toLowerCase()
@@ -510,9 +589,18 @@ export function isSafeForSandboxAuto({
 
   if (!isCommandTool({ toolName: cleanTool, acpKind: cleanKind, commandLine })) {
     if (SAFE_READ_TOOLS.has(cleanTool) || cleanKind === 'read' || cleanKind === 'search' || cleanKind === 'think') {
+      if (cleanConfined) {
+        if (targetPath) return isPathInsideWorkspace(targetPath, cleanConfined) && !isConfinedForbiddenPath(targetPath)
+        if (cleanKind === 'think') return true
+        return Boolean(cwd && isPathInsideWorkspace(cwd, cleanConfined))
+      }
       return !targetPath || !isSensitivePath(targetPath)
     }
     if (SAFE_WORKSPACE_EDIT_TOOLS.has(cleanTool) || cleanKind === 'edit') {
+      if (cleanConfined) {
+        if (targetPath) return isPathInsideWorkspace(targetPath, cleanConfined) && !isConfinedForbiddenPath(targetPath)
+        return Boolean(cwd && isPathInsideWorkspace(cwd, cleanConfined))
+      }
       // If targetPath is known, require workspace containment (or non-sensitive relative path)
       if (targetPath && cwd) {
         return isPathInsideWorkspace(targetPath, cwd)
@@ -526,7 +614,7 @@ export function isSafeForSandboxAuto({
   const rawCmd = String(commandLine || '').trim()
   if (!rawCmd || isHighRiskCommand(rawCmd)) return false
 
-  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmd, cwd)
+  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmd, cleanConfined || cwd)
   if (cdUnsafe || hasUnsafeShellMetachars(innerCmd)) return false
 
   const tokens = stripSimpleEnvAssignments(innerCmd)
@@ -540,6 +628,9 @@ export function isSafeForSandboxAuto({
   // Reject any path argument clearly escaping to sensitive system locations
   for (const tok of tokens.slice(1)) {
     if (isSensitivePath(tok)) return false
+  }
+  if (cleanConfined) {
+    if (!areCommandArgsConfinedToRoot(tokens, cwd, cleanConfined)) return false
   }
 
   if (SANDBOX_SAFE_SINGLE_BINARIES.has(bin)) return true
@@ -593,13 +684,22 @@ export function resolveEffectivePolicy(policy = null, { harness = '', conversati
 }
 
 export function evaluateApprovalWithPolicy(policy = null, request = {}) {
-  const effective = resolveEffectivePolicy(policy, {
+  const safePolicy = sanitizePermissionPolicy(policy)
+  const confinedWorkspaceRoot = String(request.confinedWorkspaceRoot || safePolicy.confinedWorkspaceRoot || '').trim()
+  const effective = resolveEffectivePolicy(safePolicy, {
     harness: request.harness,
     conversationId: request.conversationId || request.agentId || '',
   })
   const isQuestion = isQuestionInteraction(request)
   const highRisk = !isQuestion && (isHighRiskCommand(request.commandLine || request.command || '') || isSensitivePath(request.targetPath || ''))
-  const candidate = isQuestion || highRisk ? null : extractAlwaysAllowCandidate(request)
+  const confinedRequest = confinedWorkspaceRoot ? { ...request, confinedWorkspaceRoot } : request
+  const escapesConfinedRoot = Boolean(
+    confinedWorkspaceRoot &&
+    !isQuestion &&
+    ((request.targetPath && (isConfinedForbiddenPath(request.targetPath) || !isPathInsideWorkspace(request.targetPath, confinedWorkspaceRoot))) ||
+      (request.cwd && !isPathInsideWorkspace(request.cwd, confinedWorkspaceRoot))),
+  )
+  const candidate = isQuestion || highRisk || escapesConfinedRoot ? null : extractAlwaysAllowCandidate(request)
 
   if (isQuestion) {
     return {
@@ -637,7 +737,7 @@ export function evaluateApprovalWithPolicy(policy = null, request = {}) {
     }
   }
 
-  if (effective.mode === 'sandbox_auto' && isSafeForSandboxAuto(request)) {
+  if (effective.mode === 'sandbox_auto' && isSafeForSandboxAuto(confinedRequest)) {
     return {
       autoApprove: true,
       autoReason: 'sandbox_auto',
@@ -737,17 +837,34 @@ export function buildEnhancedApprovalOptions(rawOptions = [], alwaysAllowCandida
  * Stateful, disk-persisted Host Permission Policy Store shared across HubAgent & all local harness adapters.
  */
 export class HostPermissionPolicyStore {
-  constructor({ dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'), persist = true, logger = null } = {}) {
+  constructor({
+    dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
+    persist = true,
+    logger = null,
+    confinedWorkspaceRoot = '',
+  } = {}) {
     this.dshHome = dshHome
     this.persist = persist
     this.logger = logger
+    this.confinedWorkspaceRoot = confinedWorkspaceRoot ? resolve(confinedWorkspaceRoot) : ''
     this.policy = persist ? loadPermissionPolicySync(dshHome) : createEmptyPermissionPolicy(Date.now())
+    if (this.confinedWorkspaceRoot && this.policy.confinedWorkspaceRoot !== this.confinedWorkspaceRoot) {
+      this.policy.confinedWorkspaceRoot = this.confinedWorkspaceRoot
+      if (this.persist && this.dshHome) this._save()
+    }
     this.recentAutoApproved = []
+  }
+
+  getPolicy() {
+    return this.policy
   }
 
   reloadFromDisk() {
     if (!this.persist) return this.policy
     this.policy = loadPermissionPolicySync(this.dshHome)
+    if (this.confinedWorkspaceRoot) {
+      this.policy.confinedWorkspaceRoot = this.confinedWorkspaceRoot
+    }
     return this.policy
   }
 

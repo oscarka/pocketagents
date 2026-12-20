@@ -68,6 +68,8 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
 
   const payload = {
     cachedAt: now,
+    ...(state?.role ? { role: state.role } : {}),
+    ...(state?.currentMember ? { currentMember: state.currentMember } : {}),
     activeHostId: state?.activeHostId || '',
     hosts: compactHosts,
   };
@@ -90,6 +92,8 @@ export function restoreCachedHubStateSnapshot(parsed, now = Date.now(), maxAgeMs
     return null;
   }
   return {
+    ...(parsed.role ? { role: parsed.role } : {}),
+    ...(parsed.currentMember ? { currentMember: parsed.currentMember } : {}),
     hosts: parsed.hosts,
     activeHostId: parsed.activeHostId || '',
     ...(parsed.sessionPinState && typeof parsed.sessionPinState === 'object'

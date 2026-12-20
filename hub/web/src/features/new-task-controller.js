@@ -146,8 +146,10 @@ export function createNewTaskController(deps = {}) {
     const isMemberMode = hubState?.role === 'member';
     const memberInfo = isMemberMode ? (hubState.currentMember || {}) : null;
     const allowedHarnesses = isMemberMode && Array.isArray(memberInfo?.allowedHarnesses) && memberInfo.allowedHarnesses.length > 0
-      ? memberInfo.allowedHarnesses
-      : null;
+      ? memberInfo.allowedHarnesses.filter(h => h !== 'workbuddy')
+      : isMemberMode
+        ? ['dsh']
+        : null;
     const harnessChips = documentRef?.getElementById('newTaskHarnessChips');
     if (harnessChips) {
       const allHarnessOpts = [
@@ -177,7 +179,7 @@ export function createNewTaskController(deps = {}) {
       newTaskCustomIsNew = false;
     }
 
-    const sandboxedMember = Boolean(isMemberMode && !memberInfo?.allowCustomWorkspace);
+    const sandboxedMember = Boolean(isMemberMode);
     const browseBtn = documentRef?.getElementById('newTaskBrowseDirBtn');
     const createBtn = documentRef?.getElementById('newTaskCreateWsBtn');
     const moreBtn = documentRef?.getElementById('newTaskProjMoreBtn');

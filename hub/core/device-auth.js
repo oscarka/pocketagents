@@ -171,39 +171,57 @@ export const deviceAuthMethods = {
 
   registerTrustedDevice({ deviceId = '', name = '', userAgent = '', ip = '', scope = 'admin', memberId = '' } = {}) {
     const now = this.now()
-    const cleanId =
+    const rawCleanId =
       String(deviceId || '')
         .trim()
-        .replace(/[^a-zA-Z0-9._-]/g, '')
+        .replace(/[^a-zA-Z0-9._:-]/g, '')
         .slice(0, 64) || `devid_${randomBytes(6).toString('hex')}`
-    const existing = this.trustedDevices.get(cleanId)
     const cleanMemberId = String(memberId || '').trim()
     const normalizedScope =
       scope === 'member' && cleanMemberId
         ? 'member'
         : scope === 'device'
           ? 'device'
-          : existing?.scope === 'member' && existing?.memberId
-            ? 'member'
-            : existing?.scope === 'device'
-              ? 'device'
-              : 'admin'
-    const resolvedMemberId = normalizedScope === 'member' ? (cleanMemberId || existing?.memberId || '') : ''
-    const isScopeChanged = Boolean(existing && (existing.scope !== normalizedScope || (existing.memberId || '') !== resolvedMemberId))
-    const token = (!isScopeChanged && existing?.token) ? existing.token : `dev_${randomBytes(24).toString('hex')}`
+          : 'admin'
+    const resolvedMemberId = normalizedScope === 'member' ? cleanMemberId : ''
+
+    // Namespace member device IDs strictly under `mem:<memberId>:` so a member can NEVER overwrite
+    // an admin or sibling member device entry, and prevent an admin re-login on the same browser
+    // from silently inheriting a prior member scope.
+    let storageId = rawCleanId
+    if (normalizedScope === 'member') {
+      const memPrefix = `mem:${resolvedMemberId}:`
+      const stripped = rawCleanId.startsWith(memPrefix)
+        ? rawCleanId.slice(memPrefix.length)
+        : rawCleanId.replace(/^mem:[^:]+:/, '')
+      storageId = `${memPrefix}${stripped || randomBytes(6).toString('hex')}`.slice(0, 96)
+    } else {
+      const maybeExisting = this.trustedDevices.get(rawCleanId)
+      if (maybeExisting && (maybeExisting.scope !== normalizedScope || (maybeExisting.memberId || '') !== '')) {
+        storageId = `devid_${randomBytes(6).toString('hex')}`
+      }
+    }
+
+    const existing = this.trustedDevices.get(storageId)
+    const isSameIdentity = Boolean(
+      existing &&
+      existing.scope === normalizedScope &&
+      String(existing.memberId || '') === resolvedMemberId,
+    )
+    const token = isSameIdentity && existing?.token ? existing.token : `dev_${randomBytes(24).toString('hex')}`
     const entry = {
-      id: cleanId,
-      name: String(name || existing?.name || '已信任设备').trim().slice(0, 80) || '已信任设备',
-      userAgent: String(userAgent || existing?.userAgent || '').slice(0, 180),
-      ip: String(ip || existing?.ip || '').slice(0, 64),
+      id: storageId,
+      name: String(name || (isSameIdentity ? existing?.name : '') || '已信任设备').trim().slice(0, 80) || '已信任设备',
+      userAgent: String(userAgent || (isSameIdentity ? existing?.userAgent : '') || '').slice(0, 180),
+      ip: String(ip || (isSameIdentity ? existing?.ip : '') || '').slice(0, 64),
       scope: normalizedScope,
       ...(resolvedMemberId ? { memberId: resolvedMemberId } : {}),
       token,
       tokenPreview: `${token.slice(0, 8)}...${token.slice(-4)}`,
-      approvedAt: existing?.approvedAt || now,
+      approvedAt: (isSameIdentity && existing?.approvedAt) || now,
       lastSeen: now,
     }
-    this.trustedDevices.set(cleanId, entry)
+    this.trustedDevices.set(storageId, entry)
     void this.persist()
     return { device: entry, deviceToken: token }
   },

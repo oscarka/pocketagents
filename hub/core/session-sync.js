@@ -109,7 +109,7 @@ export const sessionSyncMethods = {
         feishuConnected: Boolean(bridge.feishuConnected),
         feishuStandby: Boolean(bridge.feishuStandby),
         remoteActive: Boolean(bridge.remoteActive),
-        runningCount: rawBridgeTasks.length > 0 ? adminRunningCount : (Number(bridge.runningCount) || 0),
+        runningCount: Array.isArray(bridge.tasks) ? adminRunningCount : (Number(bridge.runningCount) || 0),
         taskCount: Math.max(0, rawBridgeTasks.length - phantomWbCount),
         sessionCount: Number(dsh.sessionCount) || 0,
         totalBytes: Number(dsh.totalBytes) || 0,
@@ -289,9 +289,13 @@ export const sessionSyncMethods = {
     at = 0,
     source = 'client',
     dispatchToHost = true,
+    ownerMemberId = '',
+    memberSlug = '',
   } = {}) {
     const cleanId = String(sessionId ?? '').trim()
     if (!cleanId) return { ok: false, error: 'sessionId is required' }
+    const cleanOwner = String(ownerMemberId || '').trim()
+    const cleanSlug = String(memberSlug || '').trim()
     const now = this.now()
     const isPinned = Boolean(pinned)
     const nextAt = Math.max(Number(at) || 0, now)
@@ -319,6 +323,7 @@ export const sessionSyncMethods = {
         type: 'pin_session',
         agentId: cleanId,
         pinned: isPinned,
+        ...(cleanOwner ? { ownerMemberId: cleanOwner, memberSlug: cleanSlug || cleanOwner } : {}),
       })
     } else {
       void this.persist()
@@ -725,7 +730,7 @@ export const sessionSyncMethods = {
           mtimeMs: Number(item.mtimeMs) || now,
           etag: item.etag || '',
           content: item.content,
-        })
+        }, 10 * 60_000, String(item.ownerMemberId || '').trim())
       }
     }
 

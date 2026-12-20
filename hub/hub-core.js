@@ -192,7 +192,12 @@ export class HubCore {
     }
   }
 
-  onStateChange(listener) {
+  onStateChange(listener, { isMember = false } = {}) {
+    if (isMember) {
+      if (!this.memberSseListeners) this.memberSseListeners = new Set()
+      this.memberSseListeners.add(listener)
+      return () => this.memberSseListeners.delete(listener)
+    }
     this.sseListeners.add(listener)
     return () => this.sseListeners.delete(listener)
   }
@@ -298,13 +303,27 @@ export class HubCore {
     this.stateSeq += 1
     this._cachedFullStateFull = null
     this._cachedFullStateLite = null
-    if (this.sseListeners.size === 0) return
-    const fullState = this.getFullState()
-    for (const listener of this.sseListeners) {
-      try {
-        listener(event, fullState)
-      } catch {
-        // ignore listener error
+    this._memberStateCache?.clear?.()
+    const hasAdminListeners = this.sseListeners.size > 0
+    const hasMemberListeners = Boolean(this.memberSseListeners && this.memberSseListeners.size > 0)
+    if (!hasAdminListeners && !hasMemberListeners) return
+    if (hasAdminListeners) {
+      const fullState = this.getFullState()
+      for (const listener of this.sseListeners) {
+        try {
+          listener(event, fullState)
+        } catch {
+          // ignore listener error
+        }
+      }
+    }
+    if (hasMemberListeners) {
+      for (const listener of this.memberSseListeners) {
+        try {
+          listener(event, null)
+        } catch {
+          // ignore listener error
+        }
       }
     }
   }

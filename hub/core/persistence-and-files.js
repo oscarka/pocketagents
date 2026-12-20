@@ -167,11 +167,14 @@ export const persistenceAndFileMethods = {
               enabled: m.enabled !== false,
               accessPassword: String(m.accessPassword),
               passwordUpdatedAt: Number(m.passwordUpdatedAt) || Number(m.createdAt) || now,
+              devicesRevokedAt: Number(m.devicesRevokedAt) || 0,
               allowedHostIds: Array.isArray(m.allowedHostIds) ? m.allowedHostIds.map(x => String(x)).filter(Boolean) : [],
-              allowedHarnesses: Array.isArray(m.allowedHarnesses) && m.allowedHarnesses.length > 0 ? m.allowedHarnesses.map(x => String(x)) : ['dsh'],
+              allowedHarnesses: Array.isArray(m.allowedHarnesses) && m.allowedHarnesses.length > 0
+                ? m.allowedHarnesses.map(x => String(x)).filter(x => x !== 'workbuddy')
+                : ['dsh'],
               permissionMode: String(m.permissionMode || 'sandbox_auto'),
               workspaceFolderName: String(m.workspaceFolderName || m.id),
-              allowCustomWorkspace: Boolean(m.allowCustomWorkspace),
+              allowCustomWorkspace: false,
               createdAt: Number(m.createdAt) || now,
               updatedAt: Number(m.updatedAt) || now,
               lastSeen: Number(m.lastSeen) || 0,
@@ -209,15 +212,17 @@ export const persistenceAndFileMethods = {
     }
   },
 
-  sanitizeFilePreviewForState(hostId, preview, { silentPreview = false } = {}) {
+  sanitizeFilePreviewForState(hostId, preview, { silentPreview = false, ownerMemberId = '' } = {}) {
     if (!preview || typeof preview !== 'object') return null
     const at = Number(preview.at) || this.now()
+    const cleanOwner = String(ownerMemberId || preview.ownerMemberId || '').trim()
+    const blobSlotKey = cleanOwner ? `${hostId}:m:${cleanOwner}` : hostId
     const hasBinaryOrLarge =
       Boolean(preview.dataBase64) ||
       (typeof preview.content === 'string' && preview.content.length > INLINE_TEXT_PREVIEW_MAX_CHARS)
 
-    if (hasBinaryOrLarge) {
-      const existing = this.filePreviewBlobs.get(hostId)
+    if (hasBinaryOrLarge || (cleanOwner && typeof preview.content === 'string')) {
+      const existing = this.filePreviewBlobs.get(blobSlotKey)
       if (
         !existing ||
         existing.at !== at ||
@@ -227,6 +232,7 @@ export const persistenceAndFileMethods = {
         const blobObj = {
           at,
           agentId: preview.agentId || '',
+          ...(cleanOwner ? { ownerMemberId: cleanOwner } : {}),
           relPath: preview.relPath || '',
           name: preview.name || '',
           ext: preview.ext || '',
@@ -237,15 +243,15 @@ export const persistenceAndFileMethods = {
           dataBase64: preview.dataBase64,
           expiresAt: this.now() + FILE_PREVIEW_BLOB_TTL_MS,
         }
-        if (!silentPreview) {
-          this.filePreviewBlobs.set(hostId, blobObj)
+        if (!silentPreview || cleanOwner) {
+          this.filePreviewBlobs.set(blobSlotKey, blobObj)
         }
-        this.filePreviewHistory.set(`${hostId}:${at}`, blobObj)
+        this.filePreviewHistory.set(`${blobSlotKey}:${at}`, blobObj)
         if (preview.relPath) {
-          this.filePreviewHistory.set(`${hostId}:path:${preview.relPath}`, blobObj)
+          this.filePreviewHistory.set(`${blobSlotKey}:path:${preview.relPath}`, blobObj)
         }
         if (preview.name) {
-          this.filePreviewHistory.set(`${hostId}:name:${preview.name}`, blobObj)
+          this.filePreviewHistory.set(`${blobSlotKey}:name:${preview.name}`, blobObj)
         }
         while (this.filePreviewHistory.size > 120) {
           const oldestKey = this.filePreviewHistory.keys().next().value
@@ -257,13 +263,14 @@ export const persistenceAndFileMethods = {
     const sanitized = {
       at,
       agentId: preview.agentId || '',
+      ...(cleanOwner ? { ownerMemberId: cleanOwner } : {}),
       relPath: preview.relPath || '',
       name: preview.name || '',
       ext: preview.ext || '',
       size: Number(preview.size) || 0,
       kind: preview.kind || 'text',
       mime: preview.mime || preview.mimeType || 'text/plain',
-      hasBlob: Boolean(hasBinaryOrLarge || preview.hasBlob || this.filePreviewBlobs.get(hostId)?.at === at),
+      hasBlob: Boolean(hasBinaryOrLarge || preview.hasBlob || this.filePreviewBlobs.get(blobSlotKey)?.at === at),
       previewUrl: `/api/hosts/${encodeURIComponent(hostId)}/file-preview?at=${at}`,
     }
 
@@ -273,17 +280,19 @@ export const persistenceAndFileMethods = {
     return sanitized
   },
 
-  getFilePreviewBlob(hostId, expectedAt = null, expectedPath = null) {
+  getFilePreviewBlob(hostId, expectedAt = null, expectedPath = null, { ownerMemberId = '' } = {}) {
     const cleanHostId = String(hostId ?? '').trim()
     if (!cleanHostId) return null
+    const cleanOwner = String(ownerMemberId || '').trim()
+    const blobSlotKey = cleanOwner ? `${cleanHostId}:m:${cleanOwner}` : cleanHostId
     if (expectedPath) {
-      const byPath = this.filePreviewHistory.get(`${cleanHostId}:path:${expectedPath}`)
+      const byPath = this.filePreviewHistory.get(`${blobSlotKey}:path:${expectedPath}`)
       if (byPath && (!byPath.expiresAt || this.now() <= byPath.expiresAt)) {
         return byPath
       }
       const baseName = String(expectedPath).split('/').filter(Boolean).pop() || ''
       if (baseName) {
-        const byName = this.filePreviewHistory.get(`${cleanHostId}:name:${baseName}`)
+        const byName = this.filePreviewHistory.get(`${blobSlotKey}:name:${baseName}`)
         if (byName && (!byName.expiresAt || this.now() <= byName.expiresAt)) {
           return byName
         }
@@ -291,15 +300,15 @@ export const persistenceAndFileMethods = {
       return null
     }
     if (expectedAt !== null && expectedAt !== undefined && expectedAt !== '') {
-      const byAt = this.filePreviewHistory.get(`${cleanHostId}:${Number(expectedAt)}`)
+      const byAt = this.filePreviewHistory.get(`${blobSlotKey}:${Number(expectedAt)}`)
       if (byAt && (!byAt.expiresAt || this.now() <= byAt.expiresAt)) {
         return byAt
       }
     }
-    const blob = this.filePreviewBlobs.get(cleanHostId)
+    const blob = this.filePreviewBlobs.get(blobSlotKey)
     if (blob) {
       if (blob.expiresAt && this.now() > blob.expiresAt) {
-        this.filePreviewBlobs.delete(cleanHostId)
+        this.filePreviewBlobs.delete(blobSlotKey)
         return null
       }
       if (expectedAt !== null && expectedAt !== undefined && expectedAt !== '' && Number(expectedAt) !== blob.at) {
@@ -307,6 +316,7 @@ export const persistenceAndFileMethods = {
       }
       return blob
     }
+    if (cleanOwner) return null
     const host = this.hosts.get(cleanHostId)
     const preview = host?.lastFilePreview
     if (!preview) return null
@@ -344,6 +354,7 @@ export const persistenceAndFileMethods = {
           commandId: cmd.id,
           type: cmd.type,
           agentId: cmd.agentId || '',
+          ...(cmd.ownerMemberId ? { ownerMemberId: String(cmd.ownerMemberId).trim() } : {}),
           text: cmd.text || cmd.prompt || '',
           createdAt: cmd.createdAt || now,
           ok: false,

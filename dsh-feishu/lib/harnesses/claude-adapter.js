@@ -41,7 +41,7 @@ function isSafeClaudeApprovalCode(code = '') {
   return /^CLD-[A-Z2-9]{6}$/.test(String(code || ''))
 }
 
-function buildCleanClaudeEnv(claudeHome = '') {
+function buildCleanClaudeEnv(claudeHome = '', dshHome = '') {
   const env = { ...process.env }
   for (const key of Object.keys(env)) {
     if (
@@ -58,7 +58,13 @@ function buildCleanClaudeEnv(claudeHome = '') {
   }
   const cleanHome = String(claudeHome || '').trim()
   if (cleanHome && resolve(cleanHome) !== resolve(join(homedir(), '.claude'))) {
-    env.CLAUDE_CONFIG_DIR = resolve(cleanHome)
+    const resolvedClaude = resolve(cleanHome)
+    env.CLAUDE_CONFIG_DIR = resolvedClaude
+    env.CLAUDE_HOME = resolvedClaude
+  }
+  const cleanDshHome = String(dshHome || '').trim()
+  if (cleanDshHome) {
+    env.DSH_HOME = resolve(cleanDshHome)
   }
   return env
 }
@@ -249,6 +255,7 @@ export function parseClaudeSessionContent(rawContent = '', fallbackId = '') {
 export class ClaudeAdapter {
   constructor({
     claudeHome = join(homedir(), '.claude'),
+    dshHome = '',
     binaryPath = '',
     maxSessions = 10,
     execImpl = undefined,
@@ -259,6 +266,7 @@ export class ClaudeAdapter {
     this.label = 'Claude Code'
     this.icon = '✴️'
     this.claudeHome = claudeHome
+    this.dshHome = dshHome || ''
     this.binaryPath = binaryPath || findClaudeBinary()
     this.maxSessions = maxSessions
     this.execImpl = execImpl
@@ -646,7 +654,11 @@ export class ClaudeAdapter {
     const promptArgs = text.startsWith('-') ? ['--', text] : [text]
     const args = [...permFlags, ...modelFlags, '-p', ...promptArgs]
     if (runExec) {
-      await runExec(bin || 'claude', args, { cwd: cwd || undefined, timeout: 60_000 })
+      await runExec(bin || 'claude', args, {
+        cwd: cwd || undefined,
+        env: buildCleanClaudeEnv(this.claudeHome, this.dshHome),
+        timeout: 60_000,
+      })
       return {
         ok: true,
         harness: 'claude',
@@ -655,7 +667,7 @@ export class ClaudeAdapter {
     }
     const child = this.spawnImpl(bin, args, {
       cwd: cwd && existsSync(cwd) ? cwd : homedir(),
-      env: buildCleanClaudeEnv(this.claudeHome),
+      env: buildCleanClaudeEnv(this.claudeHome, this.dshHome),
       stdio: 'ignore',
       detached: false,
     })
@@ -713,7 +725,11 @@ export class ClaudeAdapter {
     const promptArgs = prompt.startsWith('-') ? ['--', prompt] : [prompt]
     const args = ['--resume', rawId, ...permFlags, ...modelFlags, '-p', ...promptArgs]
     if (runExec) {
-      await runExec(bin || 'claude', args, { cwd: cwd || undefined, timeout: 60_000 })
+      await runExec(bin || 'claude', args, {
+        cwd: cwd || undefined,
+        env: buildCleanClaudeEnv(this.claudeHome, this.dshHome),
+        timeout: 60_000,
+      })
       return {
         ok: true,
         agentId: `${CLAUDE_SESSION_PREFIX}${rawId}`,
@@ -722,7 +738,7 @@ export class ClaudeAdapter {
     }
     const child = this.spawnImpl(bin, args, {
       cwd: cwd && existsSync(cwd) ? cwd : homedir(),
-      env: buildCleanClaudeEnv(this.claudeHome),
+      env: buildCleanClaudeEnv(this.claudeHome, this.dshHome),
       stdio: 'ignore',
       detached: false,
     })

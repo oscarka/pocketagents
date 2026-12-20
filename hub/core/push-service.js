@@ -32,7 +32,11 @@ export const pushServiceMethods = {
       return { ok: false, error: 'Web Push 订阅地址仅允许公网 HTTPS 推送端点' }
     }
     const endpointHost = parsedEp.host || 'push-service'
+    const cleanOwner = String(ownerMemberId || '').trim()
     const existing = this.pushSubscriptions.get(endpoint)
+    if (existing && String(existing.ownerMemberId || '') !== cleanOwner) {
+      return { ok: false, forbidden: true, error: '该推送端点已绑定其他账号，禁止覆盖' }
+    }
     const record = {
       id: existing?.id || `sub-${randomBytes(4).toString('hex')}`,
       endpoint,
@@ -43,7 +47,7 @@ export const pushServiceMethods = {
       },
       deviceName: String(deviceName || 'iPhone / Web App').slice(0, 64),
       userAgent: String(userAgent || '').slice(0, 160),
-      ownerMemberId: String(ownerMemberId || '').trim(),
+      ownerMemberId: cleanOwner,
       createdAt: existing?.createdAt || this.now(),
       updatedAt: this.now(),
       lastSentAt: existing?.lastSentAt || 0,
@@ -116,7 +120,11 @@ export const pushServiceMethods = {
       return { ok: false, error: '无效的 Apple APNs 设备令牌 (deviceToken)' }
     }
     const normEnv = String(apnsEnv || '').trim().toLowerCase() === 'production' ? 'production' : 'sandbox'
+    const cleanOwner = String(ownerMemberId || '').trim()
     const existing = this.apnsDevices.get(cleanToken)
+    if (existing && String(existing.ownerMemberId || '') !== cleanOwner) {
+      return { ok: false, forbidden: true, error: '该 APNs 设备令牌已绑定其他账号，禁止覆盖' }
+    }
     const now = this.now()
     const record = {
       id: existing?.id || `apns-${randomBytes(4).toString('hex')}`,
@@ -127,7 +135,7 @@ export const pushServiceMethods = {
       bundleId: String(bundleId || this.apnsConfig?.bundleId || '').slice(0, 128),
       appVersion: String(appVersion || '').slice(0, 32),
       userAgent: String(userAgent || '').slice(0, 160),
-      ownerMemberId: String(ownerMemberId || '').trim(),
+      ownerMemberId: cleanOwner,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       lastSentAt: existing?.lastSentAt || 0,
@@ -192,6 +200,14 @@ export const pushServiceMethods = {
 
   async broadcastApnsPush(payloadObj = {}, { skipPersist = false, targetMemberId = '' } = {}) {
     const cleanTarget = String(targetMemberId || '').trim()
+    if (cleanTarget) {
+      const activeMember = this.getActiveMember?.(cleanTarget)
+      const payloadHostId = String(payloadObj?.data?.hostId || '').trim()
+      if (!activeMember || (payloadHostId && !this.canMemberAccessHost?.(activeMember, payloadHostId))) {
+        const apnsStatus = getApnsPublicStatus(this.apnsConfig)
+        return { ok: true, configured: apnsStatus.configured, sentCount: 0, totalDevices: 0, results: [] }
+      }
+    }
     const devices = [...this.apnsDevices.values()].filter(
       dev => String(dev?.ownerMemberId || '') === cleanTarget,
     )
@@ -248,6 +264,22 @@ export const pushServiceMethods = {
 
   async broadcastWebPush(payloadObj = {}, { targetMemberId = '' } = {}) {
     const cleanTarget = String(targetMemberId || '').trim()
+    if (cleanTarget) {
+      const activeMember = this.getActiveMember?.(cleanTarget)
+      const payloadHostId = String(payloadObj?.data?.hostId || '').trim()
+      if (!activeMember || (payloadHostId && !this.canMemberAccessHost?.(activeMember, payloadHostId))) {
+        return {
+          ok: true,
+          sentCount: 0,
+          totalSubscriptions: 0,
+          webPushSent: 0,
+          webPushTotal: 0,
+          apnsSent: 0,
+          apnsTotal: 0,
+          results: [],
+        }
+      }
+    }
     const subs = [...this.pushSubscriptions.values()].filter(
       sub => String(sub?.ownerMemberId || '') === cleanTarget,
     )
@@ -648,8 +680,11 @@ export const pushServiceMethods = {
         },
       }, { targetMemberId: taskOwnerMemberId })
       if (!taskOwnerMemberId) {
+        const adminOnlyApprovals = Array.isArray(targetApprovals)
+          ? targetApprovals.filter(a => !String(a?.ownerMemberId || this.getSessionOwner?.(hostId, a?.agentId) || '').trim())
+          : []
         try {
-          this.onTaskCompleted?.({ hostId, hostName: targetHostName, task: targetTask, approvals: targetApprovals })
+          this.onTaskCompleted?.({ hostId, hostName: targetHostName, task: targetTask, approvals: adminOnlyApprovals })
         } catch { }
       }
       if (fromTimer) {

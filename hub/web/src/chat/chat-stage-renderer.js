@@ -841,11 +841,34 @@ export function createChatStageRenderer(deps = {}) {
 
     const chatPermPillEl = documentRef?.getElementById('chatPermPill');
     if (chatPermPillEl) {
+      const isMemberView = hubState?.role === 'member';
       const supportsPolicy = !isObserveOnly && s.harness !== 'doubao';
       if (!supportsPolicy) {
         chatPermPillEl.style.display = 'none';
         chatPermPillEl.dataset.permSig = '';
+      } else if (isMemberView) {
+        const memMode = String(hubState?.currentMember?.permissionMode || 'sandbox_auto');
+        const compactLabel = memMode === 'strict'
+          ? '🛡️ 严格'
+          : memMode === 'sandbox_auto'
+            ? '⚡ 沙箱'
+            : '🚀 自动';
+        const toneCls = memMode === 'strict' ? 'tone-strict' : memMode === 'sandbox_auto' ? 'tone-sandbox' : 'tone-turbo';
+        const nextClass = `conv-perm-pill ${toneCls} is-readonly`;
+        const nextPermSig = `mem:${langPref}:${nextClass}:${compactLabel}`;
+        chatPermPillEl.style.display = 'inline-flex';
+        chatPermPillEl.style.pointerEvents = 'none';
+        chatPermPillEl.disabled = true;
+        if (chatPermPillEl.dataset.permSig !== nextPermSig) {
+          chatPermPillEl.dataset.permSig = nextPermSig;
+          chatPermPillEl.className = nextClass;
+          chatPermPillEl.title = '当前操作审批档位（由管理员配置）';
+          chatPermPillEl.innerHTML = `<span>${esc(compactLabel)}</span>`;
+          if (langPref === 'en') applyLangToDom(chatPermPillEl, langPref);
+        }
       } else {
+        chatPermPillEl.style.pointerEvents = '';
+        chatPermPillEl.disabled = false;
         const effPol = resolveWebEffectivePermissionPolicy(found.host?.bridgeState?.permissionPolicy, {
           harness: s.harness,
           conversationId: s.id,

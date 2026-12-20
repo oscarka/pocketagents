@@ -99,7 +99,7 @@ export function createSessionActionsController(deps = {}) {
           ${readingToggleLabel}
         </button>
         ${clearAutoBtnHtml}
-        <button class="action-item" onclick="shareTargetSession()">🔗 生成 AES-256 端到端加密回放链接</button>
+        ${getHubState()?.role === 'member' ? '' : '<button class="action-item" onclick="shareTargetSession()">🔗 生成 AES-256 端到端加密回放链接</button>'}
         <button class="action-item" onclick="jumpToSessionFiles('${escJsStr(s.hostId)}', '${escJsStr(s.id)}', '${escJsStr(s.cwd)}')">📂 查看【${esc(s.project)}】项目文件夹</button>
         <button class="action-item danger" onclick="deleteTargetSession()">
           ${confirmSheetDelete ? '⚠️ 再次点击确认彻底删除' : '🗑️ 删除此条会话记录'}

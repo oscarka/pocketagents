@@ -397,7 +397,9 @@ export const hostEnrollmentMethods = {
       this.pairingFailBuckets.set(bucketKey, bucket)
       for (const [k, v] of this.pairingCodes) {
         v.failedAttempts = (v.failedAttempts || 0) + 1
-        if (v.failedAttempts >= PAIRING_MAX_FAILS_PER_WINDOW) {
+        // Protect 30-minute family member invite codes from being wiped out by 5-10 unrelated wrong guesses
+        const maxMisses = v?.role === 'member' ? PAIRING_MAX_FAILS_PER_WINDOW * 5 : PAIRING_MAX_FAILS_PER_WINDOW
+        if (v.failedAttempts >= maxMisses) {
           this.pairingCodes.delete(k)
         }
       }

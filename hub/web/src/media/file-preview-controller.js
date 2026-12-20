@@ -2123,7 +2123,16 @@ export function createFilePreviewController(deps = {}) {
       )
       : hosts.find(h => h.hostId === currentHostId);
     if (!host) {
-      container.innerHTML = `
+      if (getHubState()?.role === 'member') {
+        container.innerHTML = `
+          <div style="padding:48px 20px;text-align:center;">
+            <div style="font-size:32px;margin-bottom:8px;">📂</div>
+            <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">暂无可浏览的共享电脑</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">请确认管理员分配的电脑在线后刷新重试</div>
+          </div>
+        `;
+      } else {
+        container.innerHTML = `
           <div style="padding:48px 20px;text-align:center;">
             <div style="font-size:32px;margin-bottom:8px;">💻</div>
             <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:6px;">还没有接入电脑</div>
@@ -2131,6 +2140,7 @@ export function createFilePreviewController(deps = {}) {
             <button class="pill-action-btn primary" onclick="switchTab('chats')">👉 去查看一行接入命令</button>
           </div>
         `;
+      }
       return;
     }
     reconcileFileLoading(host);

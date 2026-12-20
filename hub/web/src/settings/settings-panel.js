@@ -288,7 +288,7 @@ export function createSettingsPanel(deps) {
     });
   }
 
-  function renderSubpageHeaderHtml(title, rightActionHtml = '') {
+  function renderSubpageHeaderHtml(title, rightActionHtml = '', { backLabel = '设置' } = {}) {
     return `
       <div class="ios-sub-header">
         <button
@@ -298,7 +298,7 @@ export function createSettingsPanel(deps) {
           onclick="closeSettingsSubpage()"
         >
           <span class="ios-back-ico">${SVG_ICONS.back}</span>
-          <span>设置</span>
+          <span>${deps.esc(backLabel)}</span>
         </button>
         <div class="ios-sub-title">${deps.esc(title)}</div>
         ${rightActionHtml || '<div class="ios-sub-spacer"></div>'}
@@ -1173,10 +1173,11 @@ export function createSettingsPanel(deps) {
   }
 
   function renderPushSubpageHtml(state) {
-    const { cachedPushStatusText, cachedPushStatusColor, cachedPushDeviceListText } = state;
+    const { cachedPushStatusText, cachedPushStatusColor, cachedPushDeviceListText, hubState } = state;
+    const backLabel = hubState?.role === 'member' ? '我的' : '设置';
     return `
       <div class="settings-wrap ios-settings-wrap ios-subpage-wrap" data-settings-subpage="push">
-        ${renderSubpageHeaderHtml(SETTINGS_SUBPAGE_TITLES.push)}
+        ${renderSubpageHeaderHtml(SETTINGS_SUBPAGE_TITLES.push, '', { backLabel })}
         <div class="ios-card">
           <div class="settings-item" style="display:block;">
             <div class="settings-item-title">启用 iPhone 锁屏实时推送</div>
@@ -1430,8 +1431,10 @@ export function createSettingsPanel(deps) {
     const nextLangPref = langPref === 'en' ? 'zh' : 'en';
     const langLabel = langPref === 'en' ? 'English' : '简体中文';
     const harnessLabels = (member.allowedHarnesses || ['dsh'])
-      .map(id => id === 'dsh' ? 'DeepSeek Harness' : id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id === 'workbuddy' ? 'WorkBuddy' : id)
-      .join(' · ');
+      .filter(id => id !== 'workbuddy')
+      .map(id => id === 'dsh' ? 'DeepSeek Harness' : id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id)
+      .join(' · ') || 'DeepSeek Harness';
+    const memberAvatarChar = Array.from(String(member.name || '员').trim())[0] || '员';
 
     return `
       <div class="settings-wrap ios-settings-wrap settings-grouped-home" data-member-settings="1">
@@ -1442,7 +1445,7 @@ export function createSettingsPanel(deps) {
         <div class="ios-card" style="padding:15px;margin-bottom:14px;">
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
             <span style="width:42px;height:42px;border-radius:12px;background:var(--primary-soft);color:var(--primary);display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;flex-shrink:0;">
-              ${deps.esc((member.name || '员').slice(0, 1))}
+              ${deps.esc(memberAvatarChar)}
             </span>
             <div style="min-width:0;flex:1;">
               <div style="font-size:16px;font-weight:800;color:var(--text);">${deps.esc(member.name || '共享成员')}</div>

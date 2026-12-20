@@ -971,12 +971,14 @@ export const wireCompactorMethods = {
     }
     const wireSessionReadState = {}
     for (const [k, v] of this.sessionReadState.entries()) {
+      if (this.isSessionIdOwnedByAnyMember?.(k)) continue
       if (activeTaskIds.size === 0 || activeTaskIds.has(k)) {
         wireSessionReadState[k] = v
       }
     }
     const wireSessionPinState = {}
     for (const [k, v] of this.sessionPinState.entries()) {
+      if (this.isSessionIdOwnedByAnyMember?.(k)) continue
       if (activeTaskIds.size === 0 || activeTaskIds.has(k) || Boolean(v?.pinned)) {
         wireSessionPinState[k] = v
       }
