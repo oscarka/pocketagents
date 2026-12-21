@@ -166,6 +166,7 @@ export function initHubController() {
   const urlParams = new URLSearchParams(location.search);
   const isDemoMode = urlParams.get('demo') === '1' || urlParams.get('demo') === 'true';
   let demoSandbox = null;
+  let createDemoHubStateFn = null;
   const queryToken = isDemoMode ? '' : (urlParams.get('token') || '').trim();
   const queryPairCode = isDemoMode ? '' : (urlParams.get('pair') || '').trim();
   let pendingDeepLinkHostId = (urlParams.get('host') || '').trim();
@@ -244,7 +245,7 @@ export function initHubController() {
       } catch { }
       void localTranscriptStore?.clearAll();
       sessionStore?.setHubState?.(
-        { hosts: [], role: '', currentMember: null, members: [], activeHostId: '', snapshots: [], migrations: [], shares: [], pushSubscriptions: [] },
+        { hosts: [], relays: [], role: '', currentMember: null, members: [], activeHostId: '', snapshots: [], migrations: [], shares: [], pushSubscriptions: [] },
         { reconcilePins: false },
       );
       window.__dshLastHubState = null;
@@ -254,6 +255,8 @@ export function initHubController() {
       activeSessionId = '';
       activeSessionHostId = '';
       searchQuery = '';
+      nativeRelayCtrl?.closeRelayStage?.();
+      nativeRelayCtrl?.resetNewTaskRelayDraft?.();
       settingsPanel?.closeSubpage?.();
       lastRenderedSettingsKey = '';
       sessionListRenderer?.invalidate?.();
@@ -923,7 +926,11 @@ export function initHubController() {
                   rawCloseChat();
                 }
                 switchTab('settings');
-                openSettingsSubpage('copilot');
+                if (settingsPanel) {
+                  settingsPanel.openSubpage('copilot');
+                } else {
+                  void loadSettingsPanel().then(panel => panel?.openSubpage?.('copilot'));
+                }
               }, 'settings-subpage', rawCloseSettingsSubpage);
             },
             openTriggerPlugin: id => window.copilotOpenOrReview?.(id),
@@ -1232,6 +1239,8 @@ export function initHubController() {
           closeSheet,
           openChat,
           closeMobileChat,
+          trackOverlay: (k, fn) => trackOverlay(k, fn),
+          dismissOverlay: (k, fn) => dismissOverlay(k, fn),
           showToast: msg => showToast(msg),
           dispatchHostCommand,
           renderAll: () => renderAll(),
@@ -1516,7 +1525,18 @@ export function initHubController() {
   function setLangPreference(nextLang) {
     langPref = persistLangPref(nextLang);
     if (isDemoMode) {
-      sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
+      if (typeof createDemoHubStateFn === 'function') {
+        sessionStore.setHubState(createDemoHubStateFn(langPref), { reconcilePins: false });
+      } else {
+        void import('./demo-sandbox.js')
+          .then(({ createDemoHubState }) => {
+            createDemoHubStateFn = createDemoHubState;
+            sessionStore.setHubState(createDemoHubState(langPref), { reconcilePins: false });
+            renderAll();
+            applyLangToDom(document.body, langPref);
+          })
+          .catch(() => { });
+      }
       updateDemoBannerCopy();
     }
     chatStageRenderer.invalidateChatKey();
@@ -2121,7 +2141,11 @@ export function initHubController() {
   }
 
   function renderSettingsTab() {
+    const vp = document.getElementById('mainViewport');
     if (!settingsPanel) {
+      if (vp && !vp.querySelector('[data-settings-loading="1"]')) {
+        vp.innerHTML = `<div data-settings-loading="1" style="padding:48px 16px;text-align:center;color:var(--muted);font-size:13px;">${langPref === 'en' ? '⚙️ Loading settings…' : '⚙️ 正在加载设置页…'}</div>`;
+      }
       void loadSettingsPanel();
       return;
     }
@@ -2129,7 +2153,7 @@ export function initHubController() {
       settingsPanel.invalidate();
       lastRenderedSettingsKey = 'delegated';
     }
-    settingsPanel.render(document.getElementById('mainViewport'));
+    settingsPanel.render(vp);
   }
 
   // ==================== 12-13. 主机管理、迁移向导与 iOS/Web 推送 (已抽离至 features/*.js) ====================
@@ -3126,6 +3150,7 @@ export function initHubController() {
 
   if (isDemoMode) {
     void import('./demo-sandbox.js').then(({ createDemoHubState, createDemoSandbox }) => {
+      createDemoHubStateFn = createDemoHubState;
       demoSandbox = createDemoSandbox({
         getHubState: () => sessionStore.getHubState(),
         setHubState: next => {

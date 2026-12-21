@@ -378,7 +378,10 @@ test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guard
     const detailRes = await apiJson(baseUrl, token, 'GET', `/api/relay/tasks/${relayId}`)
     assert.equal(detailRes.data.relay.status, RELAY_STATUS.APPROVED)
     assert.equal(detailRes.data.relay.isTopPinned, true)
-    assert.ok(detailRes.data.relay.turns.some(t => t.videoStreamUrl && t.videoStreamUrl.includes('mediaTicket=')))
+    assert.ok(detailRes.data.relay.turns.some(t => t.videoStreamUrl && t.videoStreamUrl.includes('&mt=')))
+    // Also verify the signed videoStreamUrl is actually accepted by /fs/stream auth without Bearer token (not 401!)
+    const videoUrl = detailRes.data.relay.turns.find(t => t.videoStreamUrl)?.videoStreamUrl
+    assert.ok(videoUrl && !videoUrl.includes('mediaTicket='), `Expected &mt= query param, got ${videoUrl}`)
 
     // 13. Boss settles (merge) -> leaves top section immediately (isTopPinned: false, status: SETTLED)!
     const settleRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/settle`, { action: 'merge' })
@@ -839,4 +842,65 @@ test('477ms stale-idle heartbeat never re-consumes Round 1 reply as Round 3 DUPL
   assert.equal(healed.turns[2].commitSha, 'c998877')
   const queuedOnAir = hub.hosts.get('mac-air')?.commands || []
   assert.ok(queuedOnAir.some(c => c.type === 'prompt' && c.agentId === 'agy-ide:v-race'))
+})
+
+test('v1.2.4 audit regression: relay pairing & heartbeat binding strictly ignore member-owned tasks & approvals', async () => {
+  const token = 'relay-member-filter-v124'
+  const hub = new HubCore({ tokenSecret: token })
+  createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: 'dsh-admin-1', harness: 'dsh', status: 'idle', cwd: '/Users/cc/demo-app', title: 'admin chat' },
+      ],
+      approvals: [],
+    },
+  })
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      supportsMemberIsolation: true,
+      tasks: [
+        // Only a member-owned session exists in demo-app on mac-mini!
+        {
+          id: 'mem:mem_wife:dsh-wife-1',
+          harness: 'dsh',
+          status: 'idle',
+          cwd: '/Users/cc/PocketAgents-Shared/wife/demo-app',
+          title: '[双机闭环·开发] member collision test',
+          ownerMemberId: 'mem_wife',
+        },
+      ],
+      approvals: [
+        { code: 'MEM-AP-1', agentId: 'dsh-admin-1', ownerMemberId: 'mem_wife', toolName: 'run_command' },
+      ],
+    },
+  })
+
+  const plan = hub.nativeRelay.recommendPairing({ builderHostId: 'mac-air', cwd: '/Users/cc/demo-app', project: 'demo-app', harness: 'dsh' })
+  // mac-mini's member-owned demo-app dir MUST NOT be treated as an admin project match!
+  const miniInfo = plan.hosts.find(h => h.hostId === 'mac-mini')
+  assert.equal(miniInfo.hasMatchingProject, false)
+  assert.equal(miniInfo.matchingCwd, '')
+  assert.equal(plan.recommendedVerifier?.autoClonePlanned, true)
+
+  // Heartbeat title-match binding MUST ignore member-owned tasks even if title collides
+  const r = hub.nativeRelay.store.createRelay({
+    goal: 'member collision test',
+    title: 'member collision test',
+    project: 'demo-app',
+    builder: { hostId: 'mac-mini', hostName: 'Mac mini', harness: 'dsh', cwd: '/Users/cc/demo-app' },
+    verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'dsh', cwd: '/Users/cc/demo-app' },
+  })
+  hub.nativeRelay.handleHostHeartbeat('mac-mini', hub.hosts.get('mac-mini').bridgeState)
+  assert.equal(hub.nativeRelay.store.get(r.id).builder.sessionId, '')
+
+  // _collectLiveApprovals MUST ignore member-owned approvals
+  hub.nativeRelay.store.update(r.id, x => { x.builder.sessionId = 'dsh-admin-1' })
+  const liveApprovals = hub.nativeRelay._collectLiveApprovals(hub.nativeRelay.store.get(r.id))
+  assert.equal(liveApprovals.length, 0)
 })

@@ -68,7 +68,7 @@ function normalizeProjectKey(nameOrCwd = '') {
 function inferHostHomeDir(host) {
   const candidates = [
     ...(host?.bridgeState?.workspaces || []).map(w => w?.cwd || w?.path || ''),
-    ...(host?.bridgeState?.tasks || []).map(t => t?.cwd || ''),
+    ...(host?.bridgeState?.tasks || []).filter(t => t && !t.ownerMemberId).map(t => t?.cwd || ''),
   ].filter(Boolean)
   for (const c of candidates) {
     const mUnix = /^(\/(?:Users|home)\/[^/]+)/.exec(String(c))
@@ -89,6 +89,7 @@ function inferHostHarnesses(host) {
   }
   const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
   for (const t of tasks) {
+    if (!t || t.ownerMemberId) continue
     if (t?.harness) set.add(String(t.harness))
   }
   return set
@@ -104,6 +105,7 @@ function findMatchingProjectOnHost(host, projectKey = '') {
   }
   const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
   for (const t of tasks) {
+    if (!t || t.ownerMemberId) continue
     const cwd = String(t?.cwd || '').trim()
     const proj = normalizeProjectKey(t?.project || cwd)
     if (cwd && proj === projectKey) return { cwd, project: t?.project || path.basename(cwd) }
@@ -657,7 +659,9 @@ export class NativeRelayEngine {
 
   handleHostHeartbeat(hostId = '', record = null) {
     if (!hostId || !record) return
-    const tasks = Array.isArray(record?.bridgeState?.tasks) ? record.bridgeState.tasks : []
+    // Strictly ignore shared-member sessions so admin relay never binds or reads member conversations
+    const rawTasks = Array.isArray(record?.bridgeState?.tasks) ? record.bridgeState.tasks : []
+    const tasks = rawTasks.filter(t => t && !t.ownerMemberId)
     const now = this.now()
 
     for (const relay of this.store.listAll()) {
@@ -1398,6 +1402,7 @@ export class NativeRelayEngine {
       const host = this.hub?.hosts?.get(slot.hostId)
       const approvals = Array.isArray(host?.bridgeState?.approvals) ? host.bridgeState.approvals : []
       for (const ap of approvals) {
+        if (ap?.ownerMemberId) continue
         if (String(ap?.agentId || '') === slot.sessionId) {
           out.push({ ...ap, hostId: slot.hostId, role })
         }
@@ -1472,7 +1477,7 @@ export class NativeRelayEngine {
     const turns = relay.turns.map(t => ({
       ...t,
       videoStreamUrl: t.videoPath && t.videoHostId
-        ? `/api/hosts/${encodeURIComponent(t.videoHostId)}/fs/stream?path=${encodeURIComponent(t.videoPath)}${mediaTicket ? `&mediaTicket=${encodeURIComponent(mediaTicket)}` : ''}`
+        ? `/api/hosts/${encodeURIComponent(t.videoHostId)}/fs/stream?path=${encodeURIComponent(t.videoPath)}${mediaTicket ? `&mt=${encodeURIComponent(mediaTicket)}` : ''}`
         : '',
     }))
     return {

@@ -295,12 +295,25 @@ test('Group 1: Full-chain Hub -> dispatchFastFsRequest -> HubAgent /fs/* isolati
       const mt4 = htmlRead.json.sandboxMediaTicket
       assert.ok(mt4 && mt4.startsWith('mt4.'), `Expected mt4 ticket, got ${mt4}`)
 
+      // 5b. v1.2.4 audit fix: /fs/stream for member HTML MUST ALSO emit x-dsh-sandbox-mt (mt4.) on both live & cached responses,
+      // AND allow Origin: null CORS when loading subresources with mt4.!
+      const htmlStream1 = await req('GET', '/api/hosts/mac-mini/fs/stream?path=site/index.html', { token: wifeToken })
+      assert.equal(htmlStream1.status, 200)
+      const streamMt4Fresh = htmlStream1.headers['x-dsh-sandbox-mt']
+      assert.ok(streamMt4Fresh && streamMt4Fresh.startsWith('mt4.'), `Expected x-dsh-sandbox-mt mt4. on fresh stream, got ${streamMt4Fresh}`)
+
+      const htmlStream2 = await req('GET', '/api/hosts/mac-mini/fs/stream?path=site/index.html', { token: wifeToken })
+      assert.equal(htmlStream2.status, 200)
+      const streamMt4Cached = htmlStream2.headers['x-dsh-sandbox-mt']
+      assert.ok(streamMt4Cached && streamMt4Cached.startsWith('mt4.'), `Expected x-dsh-sandbox-mt mt4. on cached stream, got ${streamMt4Cached}`)
+
       const siblingCss = await req(
         'GET',
-        `/api/hosts/mac-mini/fs/stream?path=site/app.css&mt=${encodeURIComponent(mt4)}`,
-        { token: '' },
+        `/api/hosts/mac-mini/fs/stream?path=site/app.css&mt=${encodeURIComponent(streamMt4Fresh)}`,
+        { token: '', headers: { origin: 'null' } },
       )
       assert.equal(siblingCss.status, 200)
+      assert.equal(siblingCss.headers['access-control-allow-origin'], 'null')
       assert.match(siblingCss.buffer.toString('utf8'), /color: teal/)
 
       const parentFileWithMt4 = await req(
@@ -358,6 +371,17 @@ test('Group 2: Old host without supportsMemberIsolation === true returns 409 HOS
     assert.equal(res.status, 409, `Expected 409 on ${m} ${u}, got ${res.status}`)
     assert.equal(res.json.code, 'HOST_ISOLATION_UNSUPPORTED')
   }
+
+  // v1.2.4 audit fix: member /api/sessions/pin on old host MUST return 409 HOST_ISOLATION_UNSUPPORTED
+  hub.hosts.get('old-mini').bridgeState.tasks = [
+    { id: `mem:${dad.id}:dsh-old-1`, harness: 'dsh', status: 'idle', ownerMemberId: dad.id },
+  ]
+  const pinOldRes = await req('POST', '/api/sessions/pin', {
+    token: dadToken,
+    body: { sessionId: `mem:${dad.id}:dsh-old-1`, pinned: true },
+  })
+  assert.equal(pinOldRes.status, 409)
+  assert.equal(pinOldRes.json.code, 'HOST_ISOLATION_UNSUPPORTED')
 })
 
 // ==================== GROUP 3: Identity, Tickets, Dedup, Push & Plugin Security ====================
@@ -1029,4 +1053,60 @@ test('Group 6: Bundle size budget (<1050KB / <340KB gz), lazy chunks, snapshot-c
     const en = translateZhStringToEn(zh)
     assert.ok(!/[\u4e00-\u9fff]/.test(en), `Untranslated CJK in EN mode for "${zh}" -> "${en}"`)
   }
+})
+
+test('v1.2.4 audit regressions: host reboot preserves member pin scope & delta taskCount=0 stays 0', async () => {
+  const { hub, req } = makeHubHarness()
+  seedTwoHosts(hub)
+  const createRes = await req('POST', '/api/members', {
+    body: { name: 'Wife', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh'] },
+  })
+  const wife = createRes.json.member
+  const memberSid = `mem:${wife.id}:dsh-wife-pin-1`
+
+  // Simulate Hub/Host restart: persisted pin decision (>8s old) exists on Hub, prevObs is undefined, host boots with pinned:false
+  hub.sessionPinState.set(memberSid, {
+    pinned: true,
+    at: Date.now() - 60_000,
+    source: 'client',
+    converged: true,
+  })
+  hub.lastObservedHarnessPin.clear()
+  const beforeCmdCount = hub.hosts.get('mac-mini').commands.length
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: '客厅 Mac mini',
+    bridgeStateSig: 'sig-v124-1',
+    bridgeState: {
+      bootId: 'boot-reboot-v124',
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: memberSid, harness: 'dsh', status: 'idle', pinned: false, ownerMemberId: wife.id },
+      ],
+      approvals: [],
+    },
+  })
+  const rebootPinCmds = hub.hosts.get('mac-mini').commands
+    .slice(beforeCmdCount)
+    .filter(c => c.type === 'pin_session' && c.agentId === memberSid)
+  assert.equal(rebootPinCmds.length, 1)
+  assert.equal(rebootPinCmds[0].ownerMemberId, wife.id)
+  assert.equal(rebootPinCmds[0].memberSlug, wife.workspaceFolderName)
+
+  // Incremental delta heartbeat where admin has 0 tasks (delta.taskCount === 0) while member still has 1 task -> taskCount MUST stay 0!
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: '客厅 Mac mini',
+    deltaHeartbeat: true,
+    bridgeStateDelta: {
+      baseSig: 'sig-v124-1',
+      nextSig: 'sig-v124-2',
+      taskOrder: [memberSid],
+      upsertedTasks: [],
+      removedTaskIds: [],
+      taskCount: 0,
+      approvals: [],
+    },
+  })
+  assert.equal(hub.hosts.get('mac-mini').bridgeState.taskCount, 0)
 })

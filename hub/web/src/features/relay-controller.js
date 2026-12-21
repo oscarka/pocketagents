@@ -38,6 +38,8 @@ export function createNativeRelayController(deps = {}) {
     closeSheet = () => {},
     openChat = () => {},
     closeMobileChat = () => {},
+    trackOverlay = null,
+    dismissOverlay = null,
     showToast = () => {},
     dispatchHostCommand = async () => ({ ok: false }),
     renderAll = () => {},
@@ -63,6 +65,9 @@ export function createNativeRelayController(deps = {}) {
   let extendTargetRelayId = '';
   let extendPreset = 10;
   let showGuardDetails = false;
+  let refreshInFlight = false;
+  let lastRefreshAt = 0;
+  let lastRefreshedSig = '';
 
   function ensureRelayStageDom() {
     if (!documentRef) return;
@@ -622,23 +627,22 @@ export function createNativeRelayController(deps = {}) {
 
   // ---------- Fullscreen Relay Stage ----------
 
-  async function openRelayStage(relayId) {
-    const cleanId = String(relayId || '').trim();
-    if (!cleanId) return;
-    activeRelayId = cleanId;
-    activeSubChatRelayId = '';
-    updateChatReturnBanner();
-    const stage = documentRef?.getElementById('relayFullscreen');
-    if (stage) {
-      stage.classList.add('open');
-      stage.setAttribute('aria-hidden', 'false');
-    }
-    renderRelayStage();
-    await refreshActiveRelay();
+  function getRelayRefreshSig(relayId) {
+    const r = (getHubState()?.relays || []).find(x => x && x.id === relayId);
+    if (!r) return '';
+    return [
+      r.status || '',
+      r.currentRound || 0,
+      r.maxRounds || 0,
+      r.updatedAt || 0,
+      r.pendingApprovalCount || 0,
+      r.pauseCode || '',
+    ].join('|');
   }
 
-  function closeRelayStage() {
+  function rawCloseRelayStage() {
     activeRelayId = '';
+    lastRefreshedSig = '';
     const stage = documentRef?.getElementById('relayFullscreen');
     if (stage) {
       stage.classList.remove('open');
@@ -646,23 +650,61 @@ export function createNativeRelayController(deps = {}) {
     }
   }
 
-  async function refreshActiveRelay() {
+  async function openRelayStage(relayId) {
+    const cleanId = String(relayId || '').trim();
+    if (!cleanId) return;
+    activeRelayId = cleanId;
+    activeSubChatRelayId = '';
+    lastRefreshedSig = '';
+    updateChatReturnBanner();
+    const stage = documentRef?.getElementById('relayFullscreen');
+    if (stage) {
+      stage.classList.add('open');
+      stage.setAttribute('aria-hidden', 'false');
+    }
+    if (typeof trackOverlay === 'function') {
+      trackOverlay('relay-stage', rawCloseRelayStage);
+    }
+    renderRelayStage();
+    await refreshActiveRelay({ force: true });
+  }
+
+  function closeRelayStage() {
+    if (typeof dismissOverlay === 'function') {
+      dismissOverlay('relay-stage', rawCloseRelayStage);
+    } else {
+      rawCloseRelayStage();
+    }
+  }
+
+  async function refreshActiveRelay({ force = false } = {}) {
     if (!activeRelayId) return;
+    if (refreshInFlight && !force) return;
+    refreshInFlight = true;
+    const targetId = activeRelayId;
     try {
-      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}`);
-      if (res?.ok && res.relay) {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(targetId)}`);
+      if (res?.ok && res.relay && activeRelayId === targetId) {
         activeRelayDetail = res.relay;
+        lastRefreshedSig = getRelayRefreshSig(targetId);
         renderRelayStage();
       }
     } catch {
       // ignore transient error
+    } finally {
+      lastRefreshAt = Date.now();
+      refreshInFlight = false;
     }
   }
 
   function onHubStateUpdated() {
-    if (activeRelayId) {
-      void refreshActiveRelay();
-    }
+    if (!activeRelayId) return;
+    const sig = getRelayRefreshSig(activeRelayId);
+    const now = Date.now();
+    if (refreshInFlight) return;
+    if (sig && sig === lastRefreshedSig && now - lastRefreshAt < 4000) return;
+    if (!sig && now - lastRefreshAt < 4000) return;
+    void refreshActiveRelay();
   }
 
   function updateChatReturnBanner() {

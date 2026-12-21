@@ -565,7 +565,9 @@ export const sessionSyncMethods = {
               const nextBridgeState = {
                 ...record.bridgeState,
                 tasks: nextTasks,
-                taskCount: Number(delta.taskCount) || nextTasks.length,
+                taskCount: typeof delta.taskCount === 'number' && Number.isFinite(delta.taskCount)
+                  ? delta.taskCount
+                  : nextTasks.length,
               }
               if (Array.isArray(delta.approvals)) nextBridgeState.approvals = delta.approvals
               if (delta.turbo !== undefined) nextBridgeState.turbo = delta.turbo
@@ -866,15 +868,24 @@ export const sessionSyncMethods = {
           pinStateChangedByHarness = true
         } else if (curPin && prevObs === undefined && curPin.pinned !== t.pinned) {
           // On initial host boot, if Hub already holds an explicit user pin decision that hasn't reached the host yet,
-          // preserve it and queue a background sync to the host!
+          // preserve it and queue a background sync to the host (strictly preserving member scope when owned by a member!).
           t.pinned = Boolean(curPin.pinned)
+          const pinOwnerMemberId = String(t.ownerMemberId || this.getSessionOwner?.(hostId, t.id) || '').trim()
+          const canQueuePinSync = !pinOwnerMemberId || Boolean(record?.bridgeState?.supportsMemberIsolation)
           record.commands = record.commands ?? []
-          if (!record.commands.some(c => c?.type === 'pin_session' && c?.agentId === t.id)) {
+          if (canQueuePinSync && !record.commands.some(c => c?.type === 'pin_session' && c?.agentId === t.id)) {
+            const ownerMember = pinOwnerMemberId ? this.getMember?.(pinOwnerMemberId) : null
             record.commands.push({
               id: `cmd-pinsync-${randomBytes(3).toString('hex')}`,
               type: 'pin_session',
               agentId: t.id,
               pinned: Boolean(curPin.pinned),
+              ...(pinOwnerMemberId
+                ? {
+                    ownerMemberId: pinOwnerMemberId,
+                    memberSlug: ownerMember?.workspaceFolderName || pinOwnerMemberId,
+                  }
+                : {}),
               createdAt: now,
             })
           }

@@ -1972,6 +1972,12 @@ export function createHubServer({
           if (!found.ownerMemberId || found.ownerMemberId !== callerAuth.memberId) {
             return { status: 403, json: { ok: false, code: 'MEMBER_SESSION_FORBIDDEN', error: '无权置顶该会话' } }
           }
+          if (!hub.isHostMemberIsolationReady(found.hostId)) {
+            return {
+              status: 409,
+              json: { ok: false, code: 'HOST_ISOLATION_UNSUPPORTED', error: '该电脑端尚未启用成员隔离，请先升级并重启电脑端' },
+            }
+          }
           const outcome = hub.setSessionPinned({
             ...(body || {}),
             hostId: found.hostId,
@@ -2709,16 +2715,31 @@ export function createHubServer({
         const isPdfPath = /\.pdf$/i.test(reqPath)
         const isOfficeDocPath = /\.(docx?|pptx?)$/i.test(reqPath)
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
-        const isScopedMt2 = mtParam.startsWith('mt2.')
+        const isScopedMt = mtParam.startsWith('mt2.') || mtParam.startsWith('mt4.')
         const hasValidScopedMt = Boolean(
-          isScopedMt2 && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath }),
+          isScopedMt && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath }),
         )
         const hasValidMediaTicket = Boolean(
-          hasValidScopedMt || (mtParam && !isScopedMt2 && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })),
+          hasValidScopedMt || (mtParam && !isScopedMt && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })),
         )
+        const makeStreamSandboxMt = resolvedP => {
+          if (!isHtmlPath || download) return ''
+          const prefix = extractParentDirPrefix(resolvedP || reqPath)
+          if (isAdminReq) {
+            return hub.issueScopedMediaTicket({ hostId, pathPrefix: prefix })
+          }
+          if (fsMember) {
+            return hub.issueScopedMemberMediaTicket({
+              memberId: fsMember.id,
+              hostId,
+              pathPrefix: prefix,
+            })
+          }
+          return ''
+        }
         const reqOrigin = String(headers.origin ?? headers.Origin ?? '').trim()
         // Never emit wildcard `*` CORS for global `mt1` tickets; sandboxed `srcdoc` iframes send `Origin: null`
-        // and receive directory-scoped `mt2` tickets, so third-party websites (`https://evil.com`) are always CORS-blocked.
+        // and receive directory-scoped `mt2`/`mt4` tickets, so third-party websites (`https://evil.com`) are always CORS-blocked.
         const sandboxCorsOrigin = !download && hasValidMediaTicket
           ? (reqOrigin === 'null' ? 'null' : (hasValidScopedMt && !reqOrigin ? 'null' : ''))
           : ''
@@ -2757,15 +2778,14 @@ export function createHubServer({
                 : (cachedMedia.mime || 'application/octet-stream')
             const totalLen = cachedMedia.buffer.length
             const cachedDispName = cachedMedia.name || String(cachedMedia.relPath || reqPath || '').split('/').filter(Boolean).pop() || ''
+            const cachedSandboxMt = makeStreamSandboxMt(cachedMedia.relPath || reqPath)
             const cachedBaseHeaders = {
               'content-type': cachedMime,
               'accept-ranges': 'bytes',
               'cache-control': 'private, max-age=300',
               'access-control-expose-headers': exposeHeaders,
               ...(sandboxCorsOrigin ? { 'access-control-allow-origin': sandboxCorsOrigin } : {}),
-              ...(isHtmlPath && !download && isAdminReq
-                ? { 'x-dsh-sandbox-mt': hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(cachedMedia.relPath || reqPath) }) }
-                : {}),
+              ...(cachedSandboxMt ? { 'x-dsh-sandbox-mt': cachedSandboxMt } : {}),
               'x-dsh-hub-cache': '1',
               'x-content-type-options': 'nosniff',
               'content-security-policy': serveCachedSvgAsImage
@@ -2909,6 +2929,7 @@ export function createHubServer({
         const cachedDefaultMime =
           !download && (isActiveHtmlMime || isSvgMime) ? 'text/plain; charset=utf-8' : rawStreamMime
         const safeStreamMime = serveSvgAsImage ? 'image/svg+xml; charset=utf-8' : cachedDefaultMime
+        const streamSandboxMt = makeStreamSandboxMt(out.meta?.relPath || reqPath)
         const commonMediaHeaders = {
           'content-type': safeStreamMime,
           'accept-ranges': 'bytes',
@@ -2921,9 +2942,7 @@ export function createHubServer({
           ...(isSvgMime ? { vary: 'Sec-Fetch-Dest' } : {}),
           'access-control-expose-headers': exposeHeaders,
           ...(sandboxCorsOrigin ? { 'access-control-allow-origin': sandboxCorsOrigin } : {}),
-          ...(isHtmlPath && !download && isAdminReq
-            ? { 'x-dsh-sandbox-mt': hub.issueScopedMediaTicket({ hostId, pathPrefix: extractParentDirPrefix(out.meta?.relPath || reqPath) }) }
-            : {}),
+          ...(streamSandboxMt ? { 'x-dsh-sandbox-mt': streamSandboxMt } : {}),
           ...(out.meta?.relPath
             ? { 'x-dsh-resolved-path': encodeURIComponent(String(out.meta.relPath)) }
             : {}),

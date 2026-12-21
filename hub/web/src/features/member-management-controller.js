@@ -82,6 +82,7 @@ function ensureMemberI18nRegistered() {
     [/^🔄 已更换「(.+)」的新密码并复制到剪贴板（旧设备已全部下线）$/, '🔄 Rotated password for "$1" & copied (old devices signed out)'],
     [/^🗑 已删除成员「(.+)」并回收全部权限$/, '🗑 Deleted member "$1" and revoked access'],
     [/^📋 已复制 (.+) 的专属登录密码$/, '📋 Copied password for $1'],
+    [/^📋 已复制访问网址与专属密码，直接发微信即可！$/, '📋 Copied URL & password — ready to share!'],
     [/^⏳ 有效期剩余 (\d+) 分 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1m $2s (one-time scan)'],
     [/^⏳ 有效期剩余 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1s (one-time scan)'],
     [/^每位成员使用同一个网址 \+ 专属密码\/扫码登录，仅可见你勾选的电脑与自己的对话，隐藏所有管理员设置；共 (\d+) 位成员（(\d+) 位启用中），当前可共享 (\d+) 台电脑。$/, 'Each member signs in on the same URL with their QR or password, seeing only assigned computers and their own chats ($1 members, $2 active, $3 shareable computers).'],
@@ -684,10 +685,18 @@ export function createMemberManagementController(deps = {}) {
     }
   }
 
+  function buildInviteCredsText(baseOrigin, accessPassword) {
+    const isEn = getLangPref() === 'en';
+    const urlLine = isEn ? `URL: ${baseOrigin}` : `访问网址：${baseOrigin}`;
+    const pwdLine = isEn ? `Password: ${accessPassword}` : `专属密码：${accessPassword}`;
+    return `${urlLine}\n${pwdLine}`;
+  }
+
   function updateMemberInviteOrigin(nextOrigin = '') {
     inviteState.customOrigin = String(nextOrigin || '').trim();
     const baseOrigin = resolveInviteBaseOrigin();
     const pairUrl = inviteState.code ? `${baseOrigin}/?pair=${encodeURIComponent(inviteState.code)}` : baseOrigin;
+    const credsText = buildInviteCredsText(baseOrigin, inviteState.accessPassword || '');
     const qrWrap = documentRef?.getElementById('memberInviteQrWrap');
     if (qrWrap && inviteState.code) {
       qrWrap.innerHTML = renderQrCodeSvg(pairUrl, { sizePx: 196, margin: 2 });
@@ -697,6 +706,13 @@ export function createMemberManagementController(deps = {}) {
       copyLinkBtn.setAttribute(
         'onclick',
         `copyCodeText('${escUriJsStr(pairUrl)}', '📋 已复制免密邀请链接，直接发微信即可！')`,
+      );
+    }
+    const copyCredsBtn = documentRef?.getElementById('memberInviteCopyCredsBtn');
+    if (copyCredsBtn) {
+      copyCredsBtn.setAttribute(
+        'onclick',
+        `copyCodeText('${escUriJsStr(credsText)}', '📋 已复制访问网址与专属密码，直接发微信即可！')`,
       );
     }
     const altOriginEl = documentRef?.getElementById('memberInviteAltOrigin');
@@ -722,6 +738,7 @@ export function createMemberManagementController(deps = {}) {
     const hostname = String(locationRef?.hostname || '').toLowerCase();
     const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
     const pairUrl = inviteState.code ? `${baseOrigin}/?pair=${encodeURIComponent(inviteState.code)}` : baseOrigin;
+    const credsText = buildInviteCredsText(baseOrigin, inviteState.accessPassword || '');
     const qrSvg = inviteState.code ? renderQrCodeSvg(pairUrl, { sizePx: 196, margin: 2 }) : '';
 
     const localhostWarnHtml = isLocalhost
@@ -775,9 +792,10 @@ export function createMemberManagementController(deps = {}) {
           <div style="display:flex;gap:8px;">
             <button
               type="button"
+              id="memberInviteCopyCredsBtn"
               class="pill-action-btn"
               style="flex:1;padding:8px 10px;font-size:12.5px;"
-              onclick="copyMemberPasswordAction('${escJsStr(inviteState.memberId)}')"
+              onclick="copyCodeText('${escUriJsStr(credsText)}', '📋 已复制访问网址与专属密码，直接发微信即可！')"
             >🔑 复制网址+密码</button>
             <button
               type="button"
@@ -794,9 +812,10 @@ export function createMemberManagementController(deps = {}) {
       </div>
     `;
 
-    const updateCountdown = () => {
+    const updateCountdown = (isTick = false) => {
       const el = documentRef?.getElementById('memberInviteCountdown');
-      if (!el) {
+      const sheet = documentRef?.getElementById('memberInviteSheet');
+      if (!el || (isTick && sheet && !sheet.classList.contains('open'))) {
         clearInviteTimer();
         return;
       }
@@ -817,8 +836,8 @@ export function createMemberManagementController(deps = {}) {
       if (getLangPref() === 'en') applyLangToDom(el, 'en');
     };
     if (inviteState.code && inviteState.expiresAt > 0) {
-      updateCountdown();
-      inviteCountdownTimer = setInterval(updateCountdown, 1000);
+      updateCountdown(false);
+      inviteCountdownTimer = setInterval(() => updateCountdown(true), 1000);
     }
 
     if (langPref === 'en') {
