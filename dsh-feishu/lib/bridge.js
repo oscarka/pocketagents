@@ -1922,7 +1922,14 @@ export class FeishuBridge {
     if (questions.length === 0) return typeof next === 'function' ? next() : undefined
 
     const code = this.newCode()
-    const callId = String(request?.wait?.callId || request?.callId || `q-${Date.now()}`)
+    const callId = String(
+      request?.wait?.callId ||
+        request?.callId ||
+        request?.questions?.[0]?.intent?.callId ||
+        `q-${Date.now()}`,
+    )
+    const agentId = String(request?.agent?.id || request?.agentId || '').trim()
+    const resolvedAgent = request?.agent || (agentId ? this.agents?.get?.(agentId) : null)
     const firstQ = questions[0]
     const isPlanReview =
       firstQ?.id === 'plan-review' || request?.questions?.[0]?.intent?.kind === 'plan-review'
@@ -1939,33 +1946,48 @@ export class FeishuBridge {
       )
       .join('；')
 
+    const ttlMs = Math.max(Number(this.config?.questionTtlSeconds) || 86400, 3600) * 1000
+    const createdAt = this.now()
     const entry = {
       code,
       kind: 'question',
+      isPlanReview,
       chatId: this.controlChatId,
-      agentId: request.agent?.id || '',
-      project: projectName(cwdOf(request.agent)),
-      cwd: cwdOf(request.agent),
+      agentId,
+      project: projectName(cwdOf(resolvedAgent) || request?.cwd),
+      cwd: cwdOf(resolvedAgent) || request?.cwd || '',
       toolName,
       callId,
-      title: this.taskTitle(request.agent),
+      title: this.taskTitle(resolvedAgent) || request?.title || promptTitle,
       promptTitle,
       reason: cleanForChat(reason, 400),
       questions,
-      createdAt: this.now(),
+      createdAt,
+      expiresAt: createdAt + ttlMs,
       settled: false,
       resolve: undefined,
+      reject: undefined,
       timer: undefined,
       ipcPollTimer: undefined,
       abort: undefined,
       requestSignal: request.signal,
     }
-    const promise = new Promise(resolve => {
+    const makeQuestionErr = (errCode, message) => {
+      const err = new Error(message)
+      err.name = 'UserQuestionError'
+      err.code = errCode
+      return err
+    }
+    const promise = new Promise((resolve, reject) => {
       entry.resolve = resolve
+      entry.reject = reject
     })
-    const ttlMs = Math.max(this.config.approvalTtlSeconds || 300, 300) * 1000
     entry.timer = setTimeout(() => {
-      this.settle(entry, 'unavailable', 'timeout')
+      this.settle(
+        entry,
+        makeQuestionErr('ASK_TIMED_OUT', 'ask_user_question timed out before the user answered'),
+        'timeout',
+      )
     }, ttlMs)
     entry.timer.unref?.()
     this.pending.set(code, entry)
@@ -1986,7 +2008,7 @@ export class FeishuBridge {
         reason: entry.reason,
         questions: entry.questions,
         createdAt: entry.createdAt,
-        expiresAt: entry.createdAt + ttlMs,
+        expiresAt: entry.expiresAt,
       })
       entry.ipcPollTimer = setInterval(async () => {
         if (entry.settled) return
@@ -1998,7 +2020,19 @@ export class FeishuBridge {
         if (resp && !entry.settled) {
           const decision = resp.allow === false || resp.decision === 'rejected' ? 'rejected' : 'answered'
           if (decision === 'rejected') {
-            this.settle(entry, { answers: [] }, 'web-ipc')
+            if (entry.isPlanReview) {
+              this.settle(
+                entry,
+                makeQuestionErr('ASK_CANCELLED', 'the user cancelled ask_user_question'),
+                'web-ipc',
+              )
+            } else {
+              this.settle(
+                entry,
+                { answers: entry.questions.map(q => ({ id: q.id, selected: [] })) },
+                'web-ipc',
+              )
+            }
           } else {
             const answers = buildNormalizedQuestionAnswers(
               entry.questions,
@@ -2021,7 +2055,12 @@ export class FeishuBridge {
     }
 
     if (request.signal) {
-      entry.abort = () => this.settle(entry, 'unavailable', 'cancelled')
+      entry.abort = () =>
+        this.settle(
+          entry,
+          makeQuestionErr('ASK_ABORTED', 'ask_user_question was aborted before the user answered'),
+          'cancelled',
+        )
       if (request.signal.aborted) {
         entry.abort()
         return promise
@@ -2047,7 +2086,15 @@ export class FeishuBridge {
                 this.settle(entry, res, 'desktop-ui')
               }
             },
-            () => {},
+            err => {
+              const errCode = String(err?.code || '')
+              if (
+                !entry.settled &&
+                (errCode === 'ASK_CANCELLED' || errCode === 'ASK_TIMED_OUT' || errCode === 'ASK_ABORTED')
+              ) {
+                this.settle(entry, err, 'desktop-ui-cancelled')
+              }
+            },
           )
         }
       } catch {}
@@ -2111,9 +2158,24 @@ export class FeishuBridge {
     void this.audit?.write('approval_settled', {
       agentId: entry.agentId,
       toolName: entry.toolName,
-      outcome,
+      outcome: outcome instanceof Error ? outcome.code || outcome.message : outcome,
       reason,
     })
+    if (entry.kind === 'question' && outcome instanceof Error && typeof entry.reject === 'function') {
+      entry.reject(outcome)
+      return
+    }
+    if (
+      entry.kind === 'question' &&
+      (outcome === 'cancelled' || outcome === 'unavailable') &&
+      typeof entry.reject === 'function'
+    ) {
+      const err = new Error('ask_user_question was aborted before the user answered')
+      err.name = 'UserQuestionError'
+      err.code = 'ASK_ABORTED'
+      entry.reject(err)
+      return
+    }
     entry.resolve(outcome)
   }
 
@@ -2271,23 +2333,48 @@ export class FeishuBridge {
     if (workspaceSet.size === 0) workspaceSet.add(process.cwd())
 
     const activeApprovals = [...this.pending.values()]
-      .filter(entry => !entry.settled && now - entry.createdAt <= Math.max(this.config.approvalTtlSeconds || 300, 300) * 1000)
-      .map(entry => ({
-        code: entry.code,
-        kind: entry.kind || 'approval',
-        harness: 'dsh',
-        agentId: entry.agentId,
-        title: entry.title || this.taskTitle(this.agents.get(entry.agentId)),
-        project: entry.project || projectName(cwdOf(this.agents.get(entry.agentId))),
-        cwd: entry.cwd || cwdOf(this.agents.get(entry.agentId)),
-        toolName: entry.toolName,
-        callId: entry.callId || '',
-        promptTitle: entry.promptTitle || '',
-        reason: cleanForChat(entry.reason, 400),
-        ...(Array.isArray(entry.questions) ? { questions: entry.questions } : {}),
-        createdAt: entry.createdAt,
-        expiresAt: entry.createdAt + Math.max(this.config.approvalTtlSeconds || 300, 300) * 1000,
-      }))
+      .filter(entry => {
+        if (entry.settled) return false
+        const entryExpiresAt =
+          Number(entry.expiresAt) ||
+          entry.createdAt +
+            Math.max(
+              entry.kind === 'question'
+                ? Number(this.config.questionTtlSeconds) || 86400
+                : Number(this.config.approvalTtlSeconds) || 300,
+              300,
+            ) *
+              1000
+        return now <= entryExpiresAt
+      })
+      .map(entry => {
+        const entryExpiresAt =
+          Number(entry.expiresAt) ||
+          entry.createdAt +
+            Math.max(
+              entry.kind === 'question'
+                ? Number(this.config.questionTtlSeconds) || 86400
+                : Number(this.config.approvalTtlSeconds) || 300,
+              300,
+            ) *
+              1000
+        return {
+          code: entry.code,
+          kind: entry.kind || 'approval',
+          harness: 'dsh',
+          agentId: entry.agentId,
+          title: entry.title || this.taskTitle(this.agents.get(entry.agentId)),
+          project: entry.project || projectName(cwdOf(this.agents.get(entry.agentId))),
+          cwd: entry.cwd || cwdOf(this.agents.get(entry.agentId)),
+          toolName: entry.toolName,
+          callId: entry.callId || '',
+          promptTitle: entry.promptTitle || '',
+          reason: cleanForChat(entry.reason, 400),
+          ...(Array.isArray(entry.questions) ? { questions: entry.questions } : {}),
+          createdAt: entry.createdAt,
+          expiresAt: entryExpiresAt,
+        }
+      })
     const approvalByAgent = new Map(activeApprovals.map(a => [a.agentId, a]))
 
     return {
@@ -2500,7 +2587,18 @@ export class FeishuBridge {
         if (entry && !entry.settled) {
           if (entry.kind === 'question') {
             if (!isAllow) {
-              this.settle(entry, { answers: [] }, 'web-admin')
+              if (entry.isPlanReview) {
+                const err = new Error('the user cancelled ask_user_question')
+                err.name = 'UserQuestionError'
+                err.code = 'ASK_CANCELLED'
+                this.settle(entry, err, 'web-admin')
+              } else {
+                this.settle(
+                  entry,
+                  { answers: entry.questions.map(q => ({ id: q.id, selected: [] })) },
+                  'web-admin',
+                )
+              }
               return { ok: true, code: entry.code, decision: 'rejected', answers: [] }
             }
             const answers = buildNormalizedQuestionAnswers(

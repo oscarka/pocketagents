@@ -534,6 +534,7 @@ export function parseAntigravityTranscript(jsonlText, {
   let hasWorkflowFinishPrompt = false
   let hasFinishToolCall = false
   let pendingApproval = null
+  let lastTurnQuestionApproval = null
   let trailingError = null
   const pendingBackgroundTaskIds = new Set()
   const pendingBackgroundTaskAddedAt = new Map()
@@ -667,6 +668,7 @@ export function parseAntigravityTranscript(jsonlText, {
       }
       if (!userText) continue
       pendingApproval = null // Previous approval is resolved once user inputs
+      lastTurnQuestionApproval = null
       pendingMcpCalls.length = 0 // P0-3: Reset pending MCP call queue on each new user turn
       clearPendingBackgroundTasks()
       unassignedSubagentTools.length = 0
@@ -739,6 +741,17 @@ export function parseAntigravityTranscript(jsonlText, {
       const rawContent = fullStepContent.trim()
       const rawThinking = String(step.thinking ?? '').trim()
       const { tools, inferredWs, approvalRequest, fileChanges, artifacts } = parseAntigravityToolCalls(fullStepToolCalls)
+      if (approvalRequest?.kind === 'question') {
+        lastTurnQuestionApproval = {
+          request: approvalRequest,
+          stepIndex: step.step_index ?? i,
+          stepTime: stepTime || lastActivity,
+          parallelToolCount: Math.max(1, tools.length),
+          completedParallelResults: 0,
+        }
+      } else {
+        lastTurnQuestionApproval = null
+      }
       // Reset any unconsumed MCP calls from an earlier planner step (e.g. errored or non-JSON tool result)
       // so they can never shift or misattribute tool results in this new planner step.
       pendingMcpCalls.length = 0
@@ -964,7 +977,9 @@ export function parseAntigravityTranscript(jsonlText, {
           ?? ((typeof step.step_index === 'number' ? step.step_index : i) + 1)
         const waitingTrajectoryId = activeLiveWaiting?.step?.metadata?.sourceTrajectoryStepInfo?.trajectoryId
           || conversationId
-        if (!settledApprovals.has(code) && now - lastActivity < 10 * 60 * 1000) {
+        const approvalFreshWindowMs = effectiveApprovalRequest.kind === 'question' ? 60 * 60 * 1000 : 10 * 60 * 1000
+        const isApprovalFresh = Boolean((hasLiveSummary && activeLiveWaiting) || now - lastActivity < approvalFreshWindowMs)
+        if (!settledApprovals.has(code) && isApprovalFresh) {
           pendingApproval = {
             code,
             stepIndex: step.step_index ?? i,
@@ -993,6 +1008,18 @@ export function parseAntigravityTranscript(jsonlText, {
       }
     } else if (stepType === 'RUN_COMMAND' || stepType === 'CODE_ACTION' || stepType === 'GENERIC') {
       pendingApproval = null
+      if (lastTurnQuestionApproval) {
+        lastTurnQuestionApproval.completedParallelResults += 1
+        const stepContentStr = typeof step.content === 'string' ? step.content : ''
+        const looksLikeQuestionResult =
+          /\b(?:user answered|user selected|question answer|ask_question.*(?:answered|skipped|cancelled))\b/i.test(stepContentStr)
+        if (
+          looksLikeQuestionResult ||
+          lastTurnQuestionApproval.completedParallelResults >= lastTurnQuestionApproval.parallelToolCount
+        ) {
+          lastTurnQuestionApproval = null
+        }
+      }
       lastConclusionAt = 0
       lastResponseWasInterimWaiting = false
       if (stepType === 'GENERIC' && pendingMcpCalls.length > 0) {
@@ -1126,6 +1153,7 @@ export function parseAntigravityTranscript(jsonlText, {
       || step.status === 'CORTEX_STEP_STATUS_ERROR'
     ) {
       pendingApproval = null
+      lastTurnQuestionApproval = null
       lastConclusionAt = 0
       lastResponseWasInterimWaiting = false
       const rawErr = extractAntigravityErrorStepText(step)
@@ -1187,13 +1215,84 @@ export function parseAntigravityTranscript(jsonlText, {
   // even after a GENERIC tool output line from a parallel tool call, surface the pending approval.
   if (hasLiveSummary && !pendingApproval && Array.isArray(liveWaitingSteps) && liveWaitingSteps.length > 0) {
     const activeLiveWaiting = liveWaitingSteps[liveWaitingSteps.length - 1]
-    pendingApproval = buildPendingApprovalFromWaitingStep(activeLiveWaiting, {
-      targetConvId: conversationId,
-      lastActivity,
-      now,
-      fallbackStepIndex: lines.length,
-      settledApprovals,
-    })
+    const reqInt = activeLiveWaiting?.step?.requestedInteraction || null
+    const hasExplicitPermSpec = Boolean(
+      reqInt?.permission
+      || reqInt?.filePermission
+      || reqInt?.runCommand
+      || reqInt?.mcp
+      || reqInt?.mcpTool
+      || reqInt?.callMcpTool
+      || reqInt?.browserFileUpload
+      || reqInt?.confirmUpload
+      || ['permission', 'filePermission', 'runCommand'].includes(String(reqInt?.interaction?.case || '')),
+    )
+    const liveQSpec = extractLiveWaitingQuestionSpec(activeLiveWaiting)
+    if (!liveQSpec && !hasExplicitPermSpec && lastTurnQuestionApproval?.request) {
+      const qReq = lastTurnQuestionApproval.request
+      const waitingStepIndex = activeLiveWaiting?.step?.metadata?.sourceTrajectoryStepInfo?.stepIndex
+        ?? activeLiveWaiting?.stepIndex
+        ?? activeLiveWaiting?.index
+        ?? (lastTurnQuestionApproval.stepIndex + 1)
+      const waitingTrajectoryId = activeLiveWaiting?.step?.metadata?.sourceTrajectoryStepInfo?.trajectoryId
+        || conversationId
+      const code = `AGY-${String(conversationId).slice(0, 6).toUpperCase()}-${lastTurnQuestionApproval.stepIndex}`
+      if (!settledApprovals.has(code)) {
+        pendingApproval = {
+          code,
+          stepIndex: lastTurnQuestionApproval.stepIndex,
+          waitingStepIndex,
+          trajectoryId: waitingTrajectoryId,
+          harness: 'antigravity-ide',
+          kind: 'question',
+          toolName: qReq.toolName || 'ask_question',
+          promptTitle: qReq.promptTitle || '请做出选择以继续',
+          subtitle: 'Waiting for user input.',
+          commandLine: '',
+          ...(Array.isArray(qReq.questions) && qReq.questions.length > 0 ? { questions: qReq.questions } : {}),
+          options: [],
+          reason: qReq.reason || '等待你在对话框中确认选项或回答澄清问题',
+          createdAt: lastTurnQuestionApproval.stepTime || lastActivity,
+          expiresAt: (lastTurnQuestionApproval.stepTime || lastActivity) + 60 * 60 * 1000,
+        }
+      }
+    } else {
+      pendingApproval = buildPendingApprovalFromWaitingStep(activeLiveWaiting, {
+        targetConvId: conversationId,
+        lastActivity,
+        now,
+        fallbackStepIndex: lines.length,
+        settledApprovals,
+      })
+    }
+  } else if (
+    !hasLiveSummary
+    && !pendingApproval
+    && !trailingError
+    && lastTurnQuestionApproval?.request
+    && now - (lastTurnQuestionApproval.stepTime || lastActivity) < 60 * 60 * 1000
+  ) {
+    const qReq = lastTurnQuestionApproval.request
+    const code = `AGY-${String(conversationId).slice(0, 6).toUpperCase()}-${lastTurnQuestionApproval.stepIndex}`
+    if (!settledApprovals.has(code)) {
+      pendingApproval = {
+        code,
+        stepIndex: lastTurnQuestionApproval.stepIndex,
+        waitingStepIndex: lastTurnQuestionApproval.stepIndex + 1,
+        trajectoryId: conversationId,
+        harness: 'antigravity-ide',
+        kind: 'question',
+        toolName: qReq.toolName || 'ask_question',
+        promptTitle: qReq.promptTitle || '请做出选择以继续',
+        subtitle: 'Waiting for user input.',
+        commandLine: '',
+        ...(Array.isArray(qReq.questions) && qReq.questions.length > 0 ? { questions: qReq.questions } : {}),
+        options: [],
+        reason: qReq.reason || '等待你在对话框中确认选项或回答澄清问题',
+        createdAt: lastTurnQuestionApproval.stepTime || lastActivity,
+        expiresAt: (lastTurnQuestionApproval.stepTime || lastActivity) + 60 * 60 * 1000,
+      }
+    }
   }
 
   if (transcript.length === 0 && !revertedToEmpty) return null

@@ -518,6 +518,18 @@ export const pushServiceMethods = {
           ...(opt && typeof opt === 'object' && opt.isSyntheticAlways ? { isSyntheticAlways: true } : {}),
         }))
         : undefined
+      const compactPushQuestions = isQuestionKind && Array.isArray(app.questions) && app.questions.length > 0
+        ? app.questions.slice(0, 3).map((q, qIdx) => ({
+          id: String(q?.id || `q_${qIdx + 1}`).slice(0, 40),
+          ...(q?.header ? { header: String(q.header).slice(0, 32) } : {}),
+          question: String(q?.question || q?.title || '').slice(0, 120),
+          ...(q?.multiSelect ? { multiSelect: true } : {}),
+          options: (Array.isArray(q?.options) ? q.options : []).slice(0, 4).map((opt, oIdx) => ({
+            label: String(typeof opt === 'string' ? opt : (opt?.label || `选项 ${oIdx + 1}`)).slice(0, 60),
+            ...(opt && typeof opt === 'object' && opt.description ? { description: String(opt.description).slice(0, 60) } : {}),
+          })),
+        }))
+        : undefined
       const appOwnerMemberId = String(
         app.ownerMemberId || matchedTask?.ownerMemberId || this.getSessionOwner?.(hostId, app.agentId) || '',
       ).trim()
@@ -538,11 +550,12 @@ export const pushServiceMethods = {
           title: String(app.promptTitle || app.title || app.toolName || '').slice(0, 100),
           code: app.code,
           harness: String(app.harness || '').slice(0, 40),
-          ...(app.kind ? { kind: String(app.kind).slice(0, 32) } : {}),
+          ...(app.kind ? { kind: String(app.kind).slice(0, 32) } : (isQuestionKind ? { kind: 'question' } : {})),
           toolName: String(app.toolName || '').slice(0, 60),
           subtitle: String(app.subtitle || '').slice(0, 140),
           commandLine: String(app.commandLine || app.reason || '').slice(0, 260),
           ...(compactPushOptions ? { options: compactPushOptions } : {}),
+          ...(compactPushQuestions ? { questions: compactPushQuestions } : {}),
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(app.agentId || '')}`,
         },
       }, { targetMemberId: appOwnerMemberId })

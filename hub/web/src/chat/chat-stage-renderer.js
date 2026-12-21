@@ -1164,7 +1164,11 @@ export function createChatStageRenderer(deps = {}) {
     const artCollapsed = !artifactsExpandedSessionIds.has(s.id);
     const syncingApproval = !s.approvalObj && Boolean(isApprovalPushSyncingForSession(s.id));
     const totalTrTextLen = getTotalTranscriptTextLen(s.transcript);
-    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+    const approvalQCount = Array.isArray(s.approvalObj?.questions) ? s.approvalObj.questions.length : 0;
+    const approvalQOptSig = approvalQCount > 0
+      ? s.approvalObj.questions.map(q => `${q?.id || ''}:${Array.isArray(q?.options) ? q.options.length : 0}:${q?.detail ? 1 : 0}`).join(',')
+      : '';
+    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.kind || ''}:${approvalQCount}:${approvalQOptSig}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
     const nextPluginsSig = `${s.hostId || ''}|${computeHostPluginsSig(found.host)}`;
     if (chatKey === lastRenderedChatKey) {
       if (nextPluginsSig !== lastHydratedPluginsSig) {

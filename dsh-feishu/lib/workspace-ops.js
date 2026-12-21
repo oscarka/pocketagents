@@ -996,63 +996,104 @@ function extractRawPendingDshInteraction(lines = []) {
   const questionsByCallId = new Map()
   const approvalsById = new Map()
 
+  const recordQuestionToolCall = (toolName, callId, rawArgs, time = 0, state = 'open') => {
+    if (!callId) return
+    let parsedArgs = rawArgs
+    if (typeof rawArgs === 'string') {
+      try {
+        parsedArgs = JSON.parse(rawArgs)
+      } catch {
+        parsedArgs = null
+      }
+    }
+    if (toolName === 'ask_user_question' && parsedArgs && typeof parsedArgs === 'object') {
+      const questions = normalizeUserQuestionsList(parsedArgs.questions)
+      if (questions.length > 0) {
+        questionsByCallId.set(callId, {
+          kind: 'question',
+          toolName: 'ask_user_question',
+          callId,
+          questions,
+          state,
+          time,
+        })
+      }
+    } else if (toolName === 'exit_plan_mode') {
+      const plan = String(parsedArgs?.plan || '').trim()
+      const questions = [
+        {
+          id: 'plan-review',
+          header: 'Plan review',
+          question: 'Approve this plan and leave plan mode?',
+          ...(plan ? { detail: plan } : {}),
+          multiSelect: false,
+          options: [
+            {
+              label: 'Approve',
+              description: 'Leave plan mode; the plan is carried out from the next step.',
+            },
+            {
+              label: 'Keep planning',
+              description: 'Stay in plan mode; feedback goes back to the model.',
+            },
+          ],
+        },
+      ]
+      questionsByCallId.set(callId, {
+        kind: 'question',
+        toolName: 'exit_plan_mode',
+        callId,
+        questions,
+        state,
+        time,
+      })
+    }
+  }
+
+  const contentHasPendingFlag = content => {
+    const outText =
+      typeof content === 'string'
+        ? content.trim()
+        : (Array.isArray(content) ? content : [])
+          .filter(b => b?.type === 'text' && typeof b.text === 'string')
+          .map(b => b.text)
+          .join('\n')
+          .trim()
+    if (!outText) return false
+    try {
+      const parsedOut = JSON.parse(outText)
+      return Boolean(parsedOut && parsedOut.pending === true)
+    } catch {
+      return false
+    }
+  }
+
   for (const e of lines) {
     if (!e || typeof e !== 'object') continue
     const toolCallName = e.data?.name || e.data?.toolName
     if (e.type === 'tool/call' && toolCallName) {
       const toolName = String(toolCallName)
       const callId = String(e.data.callId || e.data.id || '').trim()
-      if (!callId) continue
-      const rawArgs = e.data.arguments ?? e.data.input ?? e.data.args
-      let parsedArgs = rawArgs
-      if (typeof rawArgs === 'string') {
-        try {
-          parsedArgs = JSON.parse(rawArgs)
-        } catch {
-          parsedArgs = null
+      recordQuestionToolCall(toolName, callId, e.data.arguments ?? e.data.input ?? e.data.args, e.time || 0, 'open')
+    } else if (e.type === 'tool/ptc-dispatch-start' && toolCallName) {
+      const toolName = String(toolCallName)
+      const subCallId = String(e.data.subCallId || e.data.callId || '').trim()
+      recordQuestionToolCall(toolName, subCallId, e.data.arguments ?? e.data.input ?? e.data.args, e.time || 0, 'open')
+    } else if (e.type === 'tool/ptc-dispatch' && toolCallName) {
+      const toolName = String(toolCallName)
+      const subCallId = String(e.data.subCallId || e.data.callId || '').trim()
+      if (!subCallId) continue
+      const isPendingPtc = !e.data.isError && contentHasPendingFlag(e.data.content)
+      if (isPendingPtc && toolName === 'ask_user_question') {
+        const existing = questionsByCallId.get(subCallId)
+        if (existing) {
+          existing.state = 'continued'
+          if (e.time) existing.time = e.time
+        } else {
+          recordQuestionToolCall(toolName, subCallId, e.data.arguments ?? e.data.input ?? e.data.args, e.time || 0, 'continued')
         }
-      }
-      if (toolName === 'ask_user_question' && parsedArgs && typeof parsedArgs === 'object') {
-        const questions = normalizeUserQuestionsList(parsedArgs.questions)
-        if (questions.length > 0) {
-          questionsByCallId.set(callId, {
-            kind: 'question',
-            toolName: 'ask_user_question',
-            callId,
-            questions,
-            state: 'open',
-            time: e.time || 0,
-          })
-        }
-      } else if (toolName === 'exit_plan_mode') {
-        const plan = String(parsedArgs?.plan || '').trim()
-        const questions = [
-          {
-            id: 'plan-review',
-            header: 'Plan review',
-            question: 'Approve this plan and leave plan mode?',
-            ...(plan ? { detail: plan } : {}),
-            multiSelect: false,
-            options: [
-              {
-                label: 'Approve',
-                description: 'Leave plan mode; the plan is carried out from the next step.',
-              },
-              {
-                label: 'Keep planning',
-                description: 'Stay in plan mode; feedback goes back to the model.',
-              },
-            ],
-          },
-        ]
-        questionsByCallId.set(callId, {
-          kind: 'question',
-          toolName: 'exit_plan_mode',
-          callId,
-          questions,
-          state: 'open',
-          time: e.time || 0,
-        })
+      } else {
+        questionsByCallId.delete(subCallId)
       }
     } else if (e.type === 'tool/result') {
       const msg = e.data?.message || e.data || {}
@@ -1063,25 +1104,11 @@ function extractRawPendingDshInteraction(lines = []) {
       }
       const qEntry = questionsByCallId.get(cid)
       if (!qEntry) continue
-      const blocks = Array.isArray(msg?.content) ? msg.content : []
-      const outText =
-        typeof msg?.content === 'string'
-          ? msg.content.trim()
-          : blocks
-            .filter(b => b?.type === 'text' && typeof b.text === 'string')
-            .map(b => b.text)
-            .join('\n')
-            .trim()
       let isContinued =
         e.data?.error?.code === 'TOOL_OUTCOME_UNKNOWN' ||
         e.data?.outcome === 'TOOL_OUTCOME_UNKNOWN'
-      if (!isContinued && outText) {
-        try {
-          const parsedOut = JSON.parse(outText)
-          if (parsedOut && parsedOut.pending === true) {
-            isContinued = true
-          }
-        } catch { }
+      if (!isContinued) {
+        isContinued = contentHasPendingFlag(msg?.content)
       }
       if (isContinued && qEntry.toolName === 'ask_user_question') {
         qEntry.state = 'continued'
@@ -1125,7 +1152,13 @@ function extractRawPendingDshInteraction(lines = []) {
               .join('\n')
               .trim()
         if (txt && !isSystemInjectedUserText(txt)) {
-          questionsByCallId.clear()
+          // Only close blocking `open` questions and approvals on a new user turn;
+          // `continued` timed questions stay answerable until explicitly answered via `user-question-reply`.
+          for (const [cid, qItem] of questionsByCallId.entries()) {
+            if (qItem.state !== 'continued') {
+              questionsByCallId.delete(cid)
+            }
+          }
           approvalsById.clear()
         }
       }
@@ -1146,7 +1179,7 @@ function materializePendingDshInteraction(
   const q = rawPending.latestQuestion
   if (q) {
     const isFreshContinued = q.state === 'continued' && ageMs <= 24 * 60 * 60_000
-    const isFreshOpen = q.state === 'open' && (hasLock || ageMs <= 15 * 60_000)
+    const isFreshOpen = q.state === 'open' && (hasLock || ageMs <= 4 * 60 * 60_000)
     if (isFreshContinued || isFreshOpen) {
       const cleanCid = String(q.callId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
       const firstQ = q.questions[0]

@@ -312,13 +312,27 @@ export class TurboController {
     this.debounceTimer.unref?.()
   }
 
-  watchDirOnce(dirPath, label = 'dir') {
+  watchDirOnce(dirPath, label = 'dir', { recursive = false, filenameFilter = null } = {}) {
     if (!dirPath || this.watchers.has(dirPath) || this.disposed) return
     try {
-      const watcher = watch(dirPath, { persistent: false }, (_eventType, filename) => {
-        if (!filename || filename.endsWith('.lock') || filename.startsWith('.')) return
-        this.triggerSync(`fs:${label}`)
-      })
+      const watchOpts = recursive ? { persistent: false, recursive: true } : { persistent: false }
+      let watcher
+      try {
+        watcher = watch(dirPath, watchOpts, (_eventType, filename) => {
+          const fname = String(filename || '')
+          if (!fname || fname.endsWith('.lock') || fname.startsWith('.')) return
+          if (typeof filenameFilter === 'function' && !filenameFilter(fname)) return
+          this.triggerSync(`fs:${label}`)
+        })
+      } catch {
+        if (!recursive) return
+        watcher = watch(dirPath, { persistent: false }, (_eventType, filename) => {
+          const fname = String(filename || '')
+          if (!fname || fname.endsWith('.lock') || fname.startsWith('.')) return
+          if (typeof filenameFilter === 'function' && !filenameFilter(fname)) return
+          this.triggerSync(`fs:${label}`)
+        })
+      }
       watcher.on('error', () => {
         try {
           watcher.close()
@@ -370,8 +384,14 @@ export class TurboController {
   async refreshFileWatchers() {
     if (this.disposed) return
     if (this.dshHome) {
-      this.watchDirOnce(join(resolve(this.dshHome), 'sessions'), 'dsh-sessions')
-      this.watchDirOnce(join(resolve(this.dshHome), 'storages'), 'dsh-storages')
+      const resolvedDsh = resolve(this.dshHome)
+      this.watchDirOnce(resolvedDsh, 'dsh-ipc', {
+        filenameFilter: fname => fname === 'pending-interactions.json',
+      })
+      this.watchDirOnce(join(resolvedDsh, 'sessions'), 'dsh-sessions', {
+        recursive: process.platform === 'darwin',
+      })
+      this.watchDirOnce(join(resolvedDsh, 'storages'), 'dsh-storages')
     }
     if (this.claudeHome) {
       this.watchDirOnce(join(resolve(this.claudeHome), '.dsh-remote-approvals'), 'claude-approvals')

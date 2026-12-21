@@ -282,6 +282,218 @@ export function discoverDshModels(dshHome) {
   return catalog
 }
 
+/**
+ * Build a self-contained Cordis `!!js` hook expression that bridges DSH's `user-questions/request`
+ * waterfall (`ask_user_question` & `exit_plan_mode`) over `~/.dsh/pending-interactions.json` +
+ * stderr signaling (`[dsh-acp-question]...`) so phone-launched ACP and Headless DSH sessions
+ * natively surface interactive question popups on mobile Web UI.
+ *
+ * Returns `false` so `- id: user-questions` remains enabled while registering the listener once.
+ */
+export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
+  const safeEngine = JSON.stringify(String(engineTag || 'dsh-acp'))
+  return `(globalThis.__dshRemoteQuestionBridgeInstalled ? false : (globalThis.__dshRemoteQuestionBridgeInstalled = true, (() => {
+  const fs = process.getBuiltinModule("node:fs");
+  const path = process.getBuiltinModule("node:path");
+  const os = process.getBuiltinModule("node:os");
+  const engineTag = ${safeEngine};
+  const resolveHome = () => path.resolve(process.env.DSH_HOME || path.join(os.homedir(), ".dsh"));
+  const readItems = (file) => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      return Array.isArray(raw?.items) ? raw.items : [];
+    } catch { return []; }
+  };
+  const writeItems = (file, items) => {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ updatedAt: Date.now(), items }, null, 2), { mode: 0o600 });
+    } catch {}
+  };
+  const normalizeQs = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((q, idx) => {
+      if (!q || typeof q !== "object") return null;
+      const question = String(q.question || q.title || "").trim();
+      if (!question) return null;
+      const id = String(q.id || ("q-" + (idx + 1))).trim();
+      const header = String(q.header || "").trim();
+      const detail = String(q.detail || "").trim();
+      const multiSelect = Boolean(q.multiSelect ?? q.multi_select);
+      const options = Array.isArray(q.options) ? q.options.map((o) => {
+        if (typeof o === "string") { const lbl = o.trim(); return lbl ? { label: lbl, description: "" } : null; }
+        if (!o || typeof o !== "object") return null;
+        const label = String(o.label || o.title || "").trim();
+        return label ? { label, description: String(o.description || o.desc || "").trim() } : null;
+      }).filter(Boolean) : [];
+      return { id, header, question, ...(detail ? { detail } : {}), multiSelect, options };
+    }).filter(Boolean);
+  };
+  const normalizeAnswers = (questions, rawAnswers, optionIndex) => {
+    const byId = new Map();
+    if (Array.isArray(rawAnswers)) {
+      for (const item of rawAnswers) {
+        if (!item || typeof item !== "object") continue;
+        const id = String(item.id || "").trim();
+        if (!id) continue;
+        const selected = Array.isArray(item.selected)
+          ? item.selected.map((s) => String(s || "").trim()).filter(Boolean)
+          : (typeof item.selected === "string" && item.selected.trim() ? [item.selected.trim()] : []);
+        const custom = String(item.custom || item.customText || "").trim();
+        byId.set(id, { id, selected, ...(custom ? { custom } : {}) });
+      }
+    } else if (rawAnswers && typeof rawAnswers === "object") {
+      for (const [rawId, val] of Object.entries(rawAnswers)) {
+        const id = String(rawId || "").trim();
+        if (!id) continue;
+        if (Array.isArray(val)) {
+          const selected = val.map((s) => String(s || "").trim()).filter(Boolean);
+          if (selected.length > 0) byId.set(id, { id, selected });
+        } else if (typeof val === "string" && val.trim()) {
+          byId.set(id, { id, selected: [val.trim()] });
+        } else if (val && typeof val === "object") {
+          const selected = Array.isArray(val.selected)
+            ? val.selected.map((s) => String(s || "").trim()).filter(Boolean)
+            : (typeof val.selected === "string" && val.selected.trim() ? [val.selected.trim()] : []);
+          const custom = String(val.custom || val.customText || "").trim();
+          if (selected.length > 0 || custom) byId.set(id, { id, selected, ...(custom ? { custom } : {}) });
+        }
+      }
+    }
+    return questions.map((q, idx) => {
+      const qId = String(q.id || ("q-" + (idx + 1))).trim();
+      const provided = byId.get(qId) || (questions.length === 1 ? [...byId.values()][0] : null);
+      if (provided && (provided.selected.length > 0 || provided.custom)) {
+        return { id: qId, selected: provided.selected, ...(provided.custom ? { custom: provided.custom } : {}) };
+      }
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const pick = opts[Math.max(0, (Number(optionIndex) || 1) - 1)] || opts[0];
+      return { id: qId, selected: pick?.label ? [String(pick.label)] : [] };
+    });
+  };
+  const makeQuestionError = (code, msg) => {
+    const err = new Error(msg);
+    err.name = "UserQuestionError";
+    err.code = code;
+    return err;
+  };
+  ctx.on("user-questions/request", (request, next) => {
+    const questions = normalizeQs(request?.questions);
+    if (questions.length === 0) return typeof next === "function" ? next() : undefined;
+    const dshHome = resolveHome();
+    const pendingFile = path.join(dshHome, "pending-interactions.json");
+    const respFile = path.join(dshHome, "pending-interaction-responses.json");
+    const ackFile = path.join(dshHome, "pending-interaction-acks.json");
+    const agentId = String(request?.agent?.id || request?.agentId || "").trim();
+    const callId = String(request?.wait?.callId || request?.questions?.[0]?.intent?.callId || request?.callId || ("q-" + Date.now())).trim();
+    const cwd = String(request?.agent?.session?.header?.cwd || request?.agent?.cwd || process.cwd()).trim();
+    const firstQ = questions[0];
+    const isPlanReview = firstQ?.id === "plan-review" || request?.questions?.[0]?.intent?.kind === "plan-review";
+    const toolName = isPlanReview ? "exit_plan_mode" : "ask_user_question";
+    const cleanSid = agentId.replace(/[^A-Za-z0-9]/g, "").slice(-6).toUpperCase() || "SESS";
+    const cleanCid = callId.replace(/[^A-Za-z0-9]/g, "").slice(-6).toUpperCase() || String(Date.now()).slice(-6);
+    const code = "DSHACP-Q-" + cleanSid + "-" + cleanCid;
+    const promptTitle = isPlanReview ? "📋 计划审批：是否批准该方案并退出计划模式？" : (firstQ?.question || "请做出选择以继续");
+    const reason = questions.map((q) => (q.header ? "[" + q.header + "] " : "") + q.question + (q.options?.length ? " (" + q.options.map((o) => o.label).join(" / ") + ")" : "")).join("；").slice(0, 400);
+    const now = Date.now();
+    const ttlMs = 24 * 60 * 60 * 1000;
+    const proj = path.basename(cwd) || "dsh";
+    const entry = {
+      code,
+      kind: "question",
+      harness: "dsh",
+      engine: engineTag,
+      bridgeLive: true,
+      agentId,
+      callId,
+      toolName,
+      title: proj,
+      project: proj,
+      cwd,
+      promptTitle,
+      reason,
+      questions,
+      createdAt: now,
+      expiresAt: now + ttlMs,
+    };
+    const removePending = () => {
+      const cur = readItems(pendingFile).filter((it) => it && it.code !== code && !(callId && it.callId === callId && it.agentId === agentId));
+      writeItems(pendingFile, cur);
+    };
+    const existing = readItems(pendingFile).filter((it) => it && (!it.expiresAt || it.expiresAt > now) && it.code !== code && !(callId && it.callId === callId && it.agentId === agentId));
+    existing.push(entry);
+    writeItems(pendingFile, existing);
+    try { process.stderr.write("[dsh-acp-question]" + JSON.stringify(entry) + "\\n"); } catch {}
+
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let pollTimer = null;
+      let abortHandler = null;
+      const cleanup = () => {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (abortHandler && request?.signal) { try { request.signal.removeEventListener("abort", abortHandler); } catch {} }
+        removePending();
+        try { process.stderr.write("[dsh-acp-question-settled]" + JSON.stringify({ code, agentId, callId }) + "\\n"); } catch {}
+      };
+      const finishResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(val);
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err);
+      };
+      if (request?.signal) {
+        abortHandler = () => finishReject(makeQuestionError("ASK_ABORTED", "ask_user_question was aborted before the user answered"));
+        if (request.signal.aborted) { abortHandler(); return; }
+        request.signal.addEventListener("abort", abortHandler, { once: true });
+      }
+      pollTimer = setInterval(() => {
+        if (settled) return;
+        const tsNow = Date.now();
+        const resps = readItems(respFile).filter((it) => it && tsNow - (it.at || 0) <= 120000);
+        let matched = null;
+        const remaining = [];
+        for (const it of resps) {
+          const cMatch = String(it.code || "").trim().toUpperCase() === code;
+          const callMatch = Boolean(callId && it.callId && it.callId === callId) && (!agentId || !it.agentId || it.agentId === agentId);
+          if (!matched && (cMatch || callMatch)) matched = it;
+          else remaining.push(it);
+        }
+        if (!matched) return;
+        writeItems(respFile, remaining);
+        const isRejected = matched.allow === false || matched.decision === "rejected";
+        const acks = readItems(ackFile).filter((it) => it && tsNow - (it.at || 0) <= 60000 && String(it.code || "").toUpperCase() !== code);
+        acks.push({
+          code: String(matched.code || code).toUpperCase(),
+          bridgeCode: code,
+          callId,
+          agentId,
+          decision: isRejected ? "rejected" : "answered",
+          appliedBy: engineTag,
+          at: tsNow,
+        });
+        writeItems(ackFile, acks.slice(-40));
+        if (isRejected) {
+          if (isPlanReview) {
+            finishReject(makeQuestionError("ASK_CANCELLED", "the user cancelled ask_user_question"));
+          } else {
+            finishResolve({ answers: questions.map((q) => ({ id: q.id, selected: [] })) });
+          }
+        } else {
+          finishResolve({ answers: normalizeAnswers(questions, matched.answers, matched.optionIndex) });
+        }
+      }, 120);
+      pollTimer.unref?.();
+    });
+  }, { prepend: true });
+})(), false))`
+}
+
 export function buildDshHeadlessPatchFile(dshHome) {
   const resolvedHome = resolve(dshHome || join(homedir(), '.dsh'))
   mkdirSync(resolvedHome, { recursive: true })
@@ -445,6 +657,8 @@ export function buildDshHeadlessPatchFile(dshHome) {
   }
 }), true))`
 
+  const hasAskUserTool = extraBlocks.some(b => /^- id:\s*['"]?tool-ask-user['"]?\b/m.test(b))
+  const questionBridgeJs = buildDshUserQuestionBridgeJs('dsh-headless')
   const yamlLines = [
     '- id: credentials',
     '  disabled: false',
@@ -454,6 +668,18 @@ export function buildDshHeadlessPatchFile(dshHome) {
     '  disabled: false',
     '  config:',
     `    desktopPlatform: ${process.platform}`,
+    '- id: user-questions',
+    `  disabled: !!js ${JSON.stringify(questionBridgeJs)}`,
+    ...(hasAskUserTool
+      ? []
+      : [
+        '- insert:',
+        '    - id: tool-ask-user',
+        '      name: "@deepseek-ai/dsh-tool-ask-user"',
+        '      config:',
+        '        mode: timed',
+        '        timeout: -1',
+      ]),
     ...extraBlocks,
     '- id: headless-runner',
     `  disabled: !!js ${JSON.stringify(runnerJs)}`,

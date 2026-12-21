@@ -220,7 +220,7 @@ export function computeSingleTaskSig(t) {
   const pte = Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : []
   const lastPte = pte.at(-1)
   const pteSig = `${pte.length}:${lastPte?.at || ''}:${lastPte?.tool || ''}:${lastPte?.result?.status || ''}:${Array.isArray(lastPte?.result?.items) ? lastPte.result.items.length : 0}:${lastPte?.result?.topic?.status || ''}:${lastPte?.result?.topic?.current_round ?? ''}:${lastPte?.result?.verdict || ''}:${lastPte?.result?.video?.ok ? 1 : 0}:${lastPte?.result?.screenshot_count || 0}`
-  return `${t.id}:${t.ownerMemberId || ''}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pteSig}:${t.model || ''}:${t.pendingApproval?.code || ''}`
+  return `${t.id}:${t.ownerMemberId || ''}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pteSig}:${t.model || ''}:${t.pendingApproval?.code || ''}:${t.pendingApproval?.kind || ''}:${Array.isArray(t.pendingApproval?.questions) ? t.pendingApproval.questions.length : 0}`
 }
 
 export function computeBridgeMetaSig(bridgeState = {}) {
@@ -1031,11 +1031,15 @@ export class HubAgent {
       this.cachedDiskSessions = diskRes.status === 'fulfilled' && Array.isArray(diskRes.value) ? diskRes.value : []
       for (const ds of this.cachedDiskSessions) {
         if (this.dshHeadlessRunner?.isRunning(ds.id)) {
-          ds.status = 'running'
-          ds.turnState = 'thinking'
-          ds.statusLabel = '🟢 运行中'
           ds.controlMode = 'managed'
-          ds.runningSummary = '💭 正在后台思考与执行...'
+          const diskAppCode = String(ds.pendingApproval?.code || '').toUpperCase()
+          const hasUnsettledDiskApproval = Boolean(diskAppCode && !this.settledDshApprovals?.has(diskAppCode))
+          if (!hasUnsettledDiskApproval) {
+            ds.status = 'running'
+            ds.turnState = 'thinking'
+            ds.statusLabel = '🟢 运行中'
+            ds.runningSummary = '💭 正在后台思考与执行...'
+          }
         } else if (this.recentDshTurnErrors?.has(ds.id)) {
           const errEntry = this.recentDshTurnErrors.get(ds.id)
           const expired = !errEntry || now - errEntry.at > 10 * 60_000
@@ -2024,7 +2028,9 @@ export class HubAgent {
       ? bridgeState.tasks.map(computeSingleTaskSig).join('|')
       : ''
     const appSig = Array.isArray(bridgeState.approvals)
-      ? bridgeState.approvals.map(a => `${a.code}:${a.promptTitle || ''}:${a.reason || ''}`).join('|')
+      ? bridgeState.approvals
+        .map(a => `${a.code}:${a.kind || ''}:${Array.isArray(a.questions) ? a.questions.length : 0}:${a.promptTitle || ''}:${a.reason || ''}`)
+        .join('|')
       : ''
     const wsCount = Array.isArray(bridgeState.workspaces) ? bridgeState.workspaces.length : 0
     const pluginsSig = Array.isArray(bridgeState.antigravityPlugins)
@@ -2247,6 +2253,9 @@ export class HubAgent {
                 ds.statusLabel = '🟢 运行中'
               }
             } else {
+              ds.status = 'approval'
+              ds.turnState = 'approval'
+              ds.statusLabel = diskApp.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
               this.recentDshApprovals.set(upperCode, {
                 session: ds,
                 approval: diskApp,
@@ -3791,15 +3800,14 @@ export class HubAgent {
             }
           }
 
-          // Channel 1: Live DSH ACP native `session/request_permission` (official ACP v1 JSON-RPC)
-          if (
-            !isQuestionInteraction &&
-            this.dshAcpRunner?.hasPendingApproval?.(code, targetDshAgentId, targetCallId)
-          ) {
+          // Channel 1: Live DSH ACP native `session/request_permission` & `user-questions/request` bridge
+          if (this.dshAcpRunner?.hasPendingApproval?.(code, targetDshAgentId, targetCallId)) {
             const acpRes = this.dshAcpRunner.resolveApproval({
               code,
               allow: effectiveType === 'approve',
               optionIndex: cmd.optionIndex,
+              answers: normalizedAnswers,
+              questions: targetQuestions,
               agentId: targetDshAgentId,
               callId: targetCallId,
             })

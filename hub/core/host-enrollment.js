@@ -20,7 +20,9 @@ export const hostEnrollmentMethods = {
         .join('|')
       : ''
     const appSig = Array.isArray(b.approvals)
-      ? b.approvals.map(a => `${a.code}:${a.promptTitle || ''}:${Boolean(a.settling)}:${a.lastError || ''}`).join('|')
+      ? b.approvals
+        .map(a => `${a.code}:${a.kind || ''}:${Array.isArray(a.questions) ? a.questions.length : 0}:${a.promptTitle || ''}:${Boolean(a.settling)}:${a.lastError || ''}`)
+        .join('|')
       : ''
     const fsSig = `${record?.lastFsListing?.at || 0}:${record?.lastFilePreview?.at || 0}:${record?.lastShareResult?.at || 0}`
     const pluginsSig = Array.isArray(b.antigravityPlugins)
