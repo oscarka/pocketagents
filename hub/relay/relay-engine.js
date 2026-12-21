@@ -15,10 +15,11 @@ import {
   sanitizeSlug,
 } from './relay-store.js'
 
-const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes inactivity stall watchdog
-const TURN_HARD_CEILING_MS = 25 * 60 * 1000 // 25 minutes absolute ceiling even when running
+const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes genuine inactivity stall watchdog (when zero session progress)
 const STREAM_ERR_GRACE_MS = 30 * 1000 // 30s grace for upstream stream error self-retry before fast-pausing
+const IDLE_NO_HANDOFF_GRACE_MS = 45 * 1000 // 45s grace after running->idle without handoff block before hydrating/checking
 const CATCHUP_SETTLE_MS = 20 * 1000 // 20s settle window after dispatch so stale idle heartbeats never re-fire
+const ACTIVITY_PERSIST_INTERVAL_MS = 30 * 1000 // throttle persisting live running progress into relay.lastActivityAt
 const GIT_CHECK_CACHE_TTL_MS = 15 * 1000
 
 function makeReplyFingerprint(text = '') {
@@ -715,9 +716,26 @@ export class NativeRelayEngine {
         if (activeSlot?.hostId === hostId && activeSlot.sessionId) {
           const activeTask = tasks.find(t => t && String(t.id) === String(activeSlot.sessionId))
           if (activeTask) {
+            const taskStatus = String(activeTask.status || '').toLowerCase()
+            const turnState = String(activeTask.turnState || '').toLowerCase()
+            const isWaitingApproval = taskStatus === 'approval' || Boolean(activeTask.pendingApproval)
+            const isRunning = taskStatus === 'running'
+            const isIdle = taskStatus === 'idle' || taskStatus === 'completed'
             const tailOut = String(activeTask.lastOutput || '').slice(-220)
             const msgLen = Array.isArray(activeTask.transcript) ? activeTask.transcript.length : 0
-            const sig = `${activeTask.status || ''}:${msgLen}:${tailOut}`
+            const subSig = Array.isArray(activeTask.activeSubagents)
+              ? activeTask.activeSubagents.map(s => `${s?.convId || ''}:${s?.status || ''}:${s?.stepCount || ''}`).join(',')
+              : ''
+            const sig = [
+              taskStatus,
+              turnState,
+              activeTask.sessionRev || '',
+              String(activeTask.runningSummary || '').slice(-120),
+              activeTask.pendingApproval?.code || '',
+              subSig,
+              msgLen,
+              tailOut,
+            ].join('|')
             const turnEpoch = Number(relay.activeTurnStartedAt || 0)
             const existingAct = this._turnActivityMap.get(relay.id)
             const prev = existingAct && existingAct.turnEpoch === turnEpoch
@@ -726,10 +744,34 @@ export class NativeRelayEngine {
                 turnEpoch,
                 sig: '',
                 lastChangedAt: turnEpoch || now,
+                lastStatus: '',
+                waitingApproval: false,
+                idleWithoutBlockSince: 0,
                 errorSeenAt: 0,
                 sawRunning: false,
+                lastPersistedActivityAt: 0,
               }
-            const errHit = detectQuotaOrAuthFailureText(activeTask.lastOutput || '')
+            prev.lastStatus = taskStatus
+            prev.waitingApproval = isWaitingApproval
+
+            const latestText = isIdle
+              ? this._extractFullAssistantReply(hostId, activeTask.id, { task: activeTask })
+              : ''
+            const hasFreshRelayBlock = Boolean(
+              isIdle &&
+              /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(latestText) &&
+              !isReplyAlreadyConsumed(relay, activeRole, latestText),
+            )
+
+            // Only treat error text as an upstream interruption if the task has NOT already produced
+            // a valid new relay block (avoid false-pausing summaries that mention "429"/"EOF").
+            const errSourceText = isIdle
+              ? `${activeTask.lastError || ''}\n${activeTask.lastOutput || ''}`
+              : (activeTask.lastOutput || '')
+            const errHit = !hasFreshRelayBlock && !isWaitingApproval
+              ? detectQuotaOrAuthFailureText(errSourceText)
+              : null
+
             if (errHit) {
               if (!prev.errorSeenAt) prev.errorSeenAt = now
               prev.sig = sig
@@ -751,33 +793,47 @@ export class NativeRelayEngine {
               }
             } else {
               prev.errorSeenAt = 0
-              if (activeTask.status === 'running') {
+              if (isWaitingApproval) {
+                // Waiting for human approval on phone: never treat as stalled or idle-finished!
                 prev.sawRunning = true
+                prev.sig = sig
+                prev.lastChangedAt = now
+                prev.idleWithoutBlockSince = 0
+              } else if (isRunning) {
+                prev.sawRunning = true
+                prev.idleWithoutBlockSince = 0
                 if (sig !== prev.sig) {
                   prev.sig = sig
                   prev.lastChangedAt = now
+                  if (now - (prev.lastPersistedActivityAt || 0) >= ACTIVITY_PERSIST_INTERVAL_MS) {
+                    prev.lastPersistedActivityAt = now
+                    this.store.update(relay.id, r => { r.lastActivityAt = now })
+                  }
                 }
               }
               this._turnActivityMap.set(relay.id, prev)
             }
 
-            // Belt-and-suspenders catch-up: ONLY trigger if the reply is genuinely NEW (not already
-            // consumed in an earlier round) AND either we observed running->idle in this turn OR
-            // at least CATCHUP_SETTLE_MS (20s) has elapsed since dispatch (eliminates 477ms stale-idle race!).
-            const taskStatus = String(activeTask.status || '').toLowerCase()
+            // Session-state-driven completion & fast-interruption catch-up:
+            // ONLY trigger if either we observed running->idle in this turn OR at least
+            // CATCHUP_SETTLE_MS (20s) has elapsed since dispatch (eliminates stale-idle race!).
             const settledForCatchup = prev.sawRunning || (turnEpoch > 0 && now - turnEpoch >= CATCHUP_SETTLE_MS)
-            if (
-              (taskStatus === 'idle' || taskStatus === 'completed') &&
-              settledForCatchup &&
-              !this._completingRelays.has(relay.id) &&
-              !errHit
-            ) {
-              const latestText = this._extractFullAssistantReply(hostId, activeTask.id, { task: activeTask })
-              if (
-                /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(latestText) &&
-                !isReplyAlreadyConsumed(relay, activeRole, latestText)
-              ) {
+            if (isIdle && settledForCatchup && !this._completingRelays.has(relay.id) && !errHit) {
+              if (hasFreshRelayBlock) {
+                prev.idleWithoutBlockSince = 0
                 void this.handleTaskCompleted({ hostId, task: activeTask })
+              } else if (prev.sawRunning) {
+                // PocketAgents confirmed the session ran and genuinely stopped (idle/interrupted)
+                // without surfacing a relay block in the heartbeat summary. Wait IDLE_NO_HANDOFF_GRACE_MS
+                // for transcript flush / brief retry, then hydrate full transcript and either consume
+                // a truncated handoff block or pause cleanly with the real reason instead of waiting 8 min!
+                if (!prev.idleWithoutBlockSince) prev.idleWithoutBlockSince = now
+                this._turnActivityMap.set(relay.id, prev)
+                if (now - prev.idleWithoutBlockSince >= IDLE_NO_HANDOFF_GRACE_MS) {
+                  prev.idleWithoutBlockSince = 0
+                  this._turnActivityMap.set(relay.id, prev)
+                  void this.handleTaskCompleted({ hostId, task: activeTask })
+                }
               }
             }
           }
@@ -1144,24 +1200,46 @@ export class NativeRelayEngine {
     let changed = this.store.autoSettleExpired(now)
     for (const r of this.store.listAll()) {
       if (r.status !== RELAY_STATUS.ACTIVE && r.status !== RELAY_STATUS.SCOPING) continue
-      const turnStartedAt = Number(r.activeTurnStartedAt || r.lastActivityAt || r.updatedAt || 0)
+      const activeRole = r.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+      const activeSlot = r[activeRole]
+      const hostRec = activeSlot?.hostId ? this.hub?.hosts?.get?.(activeSlot.hostId) : null
+      const liveTasks = Array.isArray(hostRec?.bridgeState?.tasks) ? hostRec.bridgeState.tasks : []
+      const liveTask = activeSlot?.sessionId
+        ? liveTasks.find(t => t && !t.ownerMemberId && String(t.id) === String(activeSlot.sessionId))
+        : null
+      const liveStatus = String(liveTask?.status || '').toLowerCase()
       const act = this._turnActivityMap.get(r.id)
+
+      // 1. If PocketAgents reports the session is waiting for human approval on phone, NEVER false-timeout!
+      if (liveStatus === 'approval' || Boolean(liveTask?.pendingApproval) || act?.waitingApproval) {
+        if (act) act.lastChangedAt = now
+        continue
+      }
+
+      // 2. Session-state-driven stall detection (NO arbitrary 25-min hard ceiling while actively running!):
+      //    Only pause if there has been ZERO real progress (no sessionRev / runningSummary / output / subagent
+      //    advancement) for >= turnTimeoutMs (default 8 min), or the host went offline / session never started.
+      const turnStartedAt = Number(r.activeTurnStartedAt || r.lastActivityAt || r.updatedAt || 0)
       const lastProgress = Math.max(turnStartedAt, Number(act?.lastChangedAt || 0))
       const stalledTooLong = lastProgress > 0 && now - lastProgress >= this.turnTimeoutMs
-      const hitHardCeiling = turnStartedAt > 0 && now - turnStartedAt >= TURN_HARD_CEILING_MS
-      if (stalledTooLong || hitHardCeiling) {
-        const roleLabel = r.nextTurnRole === 'verifier' ? '验收机' : '开发机'
+      if (stalledTooLong) {
+        const roleLabel = activeRole === 'verifier' ? '验收机' : '开发机'
+        const hostOffline = Boolean(hostRec && !this._isHostOnline(hostRec))
+        const idleMins = Math.round(this.turnTimeoutMs / 60_000)
         this.store.pause(r.id, {
-          status: RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
-          code: 'TURN_TIMEOUT',
-          reason: hitHardCeiling
-            ? `${roleLabel} 单轮执行已超过 ${Math.round(TURN_HARD_CEILING_MS / 60_000)} 分钟上限，已自动暂停防失控；可点「重试本轮」继续。`
-            : `${roleLabel} 超过 ${Math.round(this.turnTimeoutMs / 60_000)} 分钟无新进展，已自动暂停防止空等；可一键重试或切换模型。`,
+          status: hostOffline ? RELAY_STATUS.WAITING_HOST_ONLINE : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+          code: hostOffline ? 'HOST_OFFLINE' : 'TURN_TIMEOUT',
+          waitingForHostId: hostOffline ? (activeSlot?.hostId || '') : '',
+          reason: hostOffline
+            ? `${roleLabel}（${activeSlot?.hostName || activeSlot?.hostId}）已离线，待其上线后将自动续跑。`
+            : `${roleLabel} 连续 ${idleMins} 分钟无新步骤进展，已自动暂停防止空等；可一键重试或切换模型。`,
         })
         this._turnActivityMap.delete(r.id)
         this._pushPhoneAlert({
-          title: `⏱ 单轮响应超时 · ${r.title}`,
-          body: `${roleLabel} 长时间无进展，已暂停，点开可一键重试或换模型。`,
+          title: hostOffline ? `🔌 ${roleLabel}已离线 · ${r.title}` : `⏱ 本轮无进展暂停 · ${r.title}`,
+          body: hostOffline
+            ? `${activeSlot?.hostName || roleLabel} 上线后将自动继续接力。`
+            : `${roleLabel} 连续 ${idleMins} 分钟无新进展，已暂停，点开可一键重试或换模型。`,
           relayId: r.id,
         })
         changed = true

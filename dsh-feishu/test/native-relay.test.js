@@ -1111,3 +1111,177 @@ test('v1.2.6 Boss Final Delivery Report: getRelayDetail emits videoHlsUrl, video
   assert.match(ntSrc, /function selectBrowsedNewTaskDir[\s\S]*?syncRelayPairIfActive\(\)/)
   assert.match(ntSrc, /function confirmCreateNewWorkspace[\s\S]*?syncRelayPairIfActive\(\)/)
 })
+
+test('v1.2.10 Session-state-driven Relay: never kills active 35-min builder or phone approval wait, fast-detects idle-without-handoff, and pauses only on true stall', async () => {
+  let fakeNow = Date.now()
+  const hub = new HubCore({ tokenSecret: 'relay-v1210-state', now: () => fakeNow, completionPushDebounceMs: 0 })
+  createHubServer({ hub, token: 'relay-v1210-state', requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  hub.nativeRelay.now = () => fakeNow
+  hub.nativeRelay.store.now = () => fakeNow
+  hub.nativeRelay._sendHostCommandAndWait = async () => ({ ok: true, queued: true })
+
+  const relay = hub.nativeRelay.store.createRelay({
+    title: 'Long Pet-Med Build',
+    goal: 'Full-stack warmth & stickiness upgrade',
+    project: 'pet-med',
+    mode: 'dual_host',
+    maxRounds: 10,
+    builder: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/pet-med', sessionId: 'agy-ide:long-b1' },
+    verifier: { hostId: 'mac-mini', hostName: 'Mini', harness: 'antigravity-ide', cwd: '/Users/cc/pet-med' },
+  })
+  hub.nativeRelay.store.update(relay.id, r => { r.activeTurnStartedAt = fakeNow })
+
+  // 1. Builder runs for 35 minutes with steady step progress every 5 minutes -> MUST stay ACTIVE (no 25-min hard cut!)
+  for (let step = 1; step <= 7; step += 1) {
+    fakeNow += 5 * 60_000
+    hub.handleHeartbeat({
+      hostId: 'mac-air',
+      hostName: 'Air',
+      bridgeState: {
+        tasks: [{
+          id: 'agy-ide:long-b1',
+          harness: 'antigravity-ide',
+          status: 'running',
+          turnState: 'running',
+          sessionRev: `10:${step * 25}:running:running:`,
+          runningSummary: `🔧 正在执行第 ${step * 25} 步构建与截图验证`,
+          lastOutput: 'working',
+          transcript: [{ role: 'assistant', text: 'working' }],
+        }],
+        approvals: [],
+      },
+    })
+    hub.nativeRelay.runWatchdog(fakeNow)
+    assert.equal(
+      hub.nativeRelay.store.get(relay.id).status,
+      RELAY_STATUS.ACTIVE,
+      `Must stay ACTIVE at ${step * 5} min while sessionRev is advancing`,
+    )
+  }
+
+  // 2. Session enters phone approval wait for 12 minutes -> MUST NOT timeout while waiting for boss approval!
+  fakeNow += 2 * 60_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'approval',
+        turnState: 'approval',
+        sessionRev: '10:176:approval:approval:AGY-1',
+        pendingApproval: { code: 'AGY-1', commandLine: 'git push' },
+        lastOutput: 'waiting approval',
+        transcript: [{ role: 'assistant', text: 'waiting' }],
+      }],
+      approvals: [],
+    },
+  })
+  fakeNow += 12 * 60_000
+  hub.nativeRelay.runWatchdog(fakeNow)
+  assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.ACTIVE, 'Approval wait must never false-timeout')
+
+  // 3. Session resumes running, then stops idle WITHOUT handoff block -> pauses after 45s grace (not 8 min!)
+  fakeNow += 10_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'running',
+        turnState: 'running',
+        sessionRev: '10:177:running:running:',
+        lastOutput: 'finishing',
+        transcript: [{ role: 'assistant', text: 'finishing' }],
+      }],
+      approvals: [],
+    },
+  })
+  fakeNow += 5_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'idle',
+        turnState: 'concluded',
+        sessionRev: '11:178:idle:concluded:',
+        lastOutput: '已经改完了，但我忘了写交棒区块',
+        transcript: [{ role: 'assistant', text: '已经改完了，但我忘了写交棒区块' }],
+      }],
+      approvals: [],
+    },
+  })
+  assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.ACTIVE, 'Still within 45s idle flush grace')
+  fakeNow += 50_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'idle',
+        turnState: 'concluded',
+        sessionRev: '11:178:idle:concluded:',
+        lastOutput: '已经改完了，但我忘了写交棒区块',
+        transcript: [{ role: 'assistant', text: '已经改完了，但我忘了写交棒区块' }],
+      }],
+      approvals: [],
+    },
+  })
+  await new Promise(r => setTimeout(r, 20))
+  const afterIdle = hub.nativeRelay.store.get(relay.id)
+  assert.equal(afterIdle.status, RELAY_STATUS.PAUSED_MANUAL)
+  assert.equal(afterIdle.pauseCode, 'MISSING_HANDOFF')
+
+  // 4. Genuine frozen running session while host stays ONLINE (zero sessionRev/output movement for 9 min) -> pauses as TURN_TIMEOUT!
+  hub.nativeRelay.store.update(relay.id, r => {
+    r.status = RELAY_STATUS.ACTIVE
+    r.pauseCode = ''
+    r.pauseReason = ''
+    r.activeTurnStartedAt = fakeNow
+  })
+  const frozenPayload = {
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'running',
+        turnState: 'running',
+        sessionRev: '12:180:running:running:',
+        lastOutput: 'frozen step',
+        transcript: [{ role: 'assistant', text: 'frozen step' }],
+      }],
+      approvals: [],
+    },
+  }
+  hub.handleHeartbeat(frozenPayload)
+  fakeNow += 9 * 60_000
+  // Host is still online and heartbeating, but sessionRev & output never moved
+  hub.handleHeartbeat(frozenPayload)
+  hub.nativeRelay.runWatchdog(fakeNow)
+  const afterFreeze = hub.nativeRelay.store.get(relay.id)
+  assert.equal(afterFreeze.status, RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA)
+  assert.equal(afterFreeze.pauseCode, 'TURN_TIMEOUT')
+
+  // 5. Host genuinely goes offline (no heartbeats for 9 min) -> transitions to WAITING_HOST_ONLINE for auto-resume!
+  hub.nativeRelay.store.update(relay.id, r => {
+    r.status = RELAY_STATUS.ACTIVE
+    r.pauseCode = ''
+    r.pauseReason = ''
+    r.activeTurnStartedAt = fakeNow
+  })
+  fakeNow += 9 * 60_000
+  hub.nativeRelay.runWatchdog(fakeNow)
+  const afterOffline = hub.nativeRelay.store.get(relay.id)
+  assert.equal(afterOffline.status, RELAY_STATUS.WAITING_HOST_ONLINE)
+  assert.equal(afterOffline.pauseCode, 'HOST_OFFLINE')
+})
