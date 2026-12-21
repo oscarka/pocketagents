@@ -739,3 +739,104 @@ test('Real Hub heartbeat -> push-service -> onTaskCompleted({ hostId, task }) ad
   assert.equal(afterB.turns[0].commitSha, 'deadbeef')
   assert.ok(dispatchedPrompts.some(d => d.type === 'load_full_transcript' && d.agentId === 'agy-ide:real-b2'))
 })
+
+test('477ms stale-idle heartbeat never re-consumes Round 1 reply as Round 3 DUPLICATE_COMMIT, and ACTIVE+human auto-heals to consume real Round 3', async () => {
+  let fakeNow = Date.now()
+  const token = 'race-guard-token-777'
+  const hub = new HubCore({ tokenSecret: token, now: () => fakeNow, completionPushDebounceMs: 0 })
+  createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  hub.nativeRelay.now = () => fakeNow
+  hub.nativeRelay.store.now = () => fakeNow
+
+  const sentPrompts = []
+  hub.nativeRelay._sendHostCommandAndWait = async (hostId, payload) => {
+    sentPrompts.push({ hostId, type: payload?.type, agentId: payload?.agentId })
+    return { ok: true, queued: true }
+  }
+
+  hub.handleHeartbeat({ hostId: 'mac-air', hostName: 'Air', bridgeState: { tasks: [], approvals: [] } })
+
+  const relay = hub.nativeRelay.store.createRelay({
+    title: 'Race Guard Test',
+    goal: 'Prevent stale Round 1 replay on Round 3 dispatch',
+    project: 'tax-calculate',
+    mode: 'same_host',
+    maxRounds: 10,
+    builder: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate', sessionId: 'agy-ide:b-race' },
+    verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate', sessionId: 'agy-ide:v-race' },
+  })
+
+  const r1Reply = '<<<RELAY_HANDOFF {"summary":"初版计算器已完成并提交","changed_files":["src/taxEngine.js"],"commit_sha":"bf53598","build_status":"passed"} >>>'
+  const r2Review = '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"发现3处P1问题需要修复","issues":[{"severity":"P1","title":"养老金退税不动","evidence":"node --test + 390x844 检查: 养老金填12000后退税额仍为0"}],"passed_items":[]} >>>'
+  const r3Reply = '<<<RELAY_HANDOFF {"summary":"已修复3项P1：养老金与微调与语音条","changed_files":["src/taxEngine.js"],"commit_sha":"c998877","build_status":"passed"} >>>'
+
+  // Round 1 Builder finishes
+  await hub.nativeRelay.handleTaskCompleted({ hostId: 'mac-air', agentId: 'agy-ide:b-race', lastOutput: r1Reply })
+  assert.equal(hub.nativeRelay.store.get(relay.id).currentRound, 1)
+  assert.equal(hub.nativeRelay.store.get(relay.id).nextTurnRole, 'verifier')
+
+  // Round 2 Verifier requests changes -> dispatches Round 3 to Builder at fakeNow
+  await hub.nativeRelay.handleTaskCompleted({ hostId: 'mac-air', agentId: 'agy-ide:v-race', lastOutput: r2Review })
+  assert.equal(hub.nativeRelay.store.get(relay.id).currentRound, 2)
+  assert.equal(hub.nativeRelay.store.get(relay.id).nextTurnRole, 'builder')
+
+  // 477ms later: Air heartbeat arrives BEFORE Builder starts running, still carrying Round 1's idle reply!
+  fakeNow += 477
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [
+        { id: 'agy-ide:b-race', harness: 'antigravity-ide', status: 'idle', cwd: '/Users/cc/tax-calculate', lastOutput: r1Reply.slice(0, 110), transcript: [{ role: 'assistant', text: r1Reply }] },
+        { id: 'agy-ide:v-race', harness: 'antigravity-ide', status: 'idle', cwd: '/Users/cc/tax-calculate', lastOutput: r2Review.slice(0, 110), transcript: [{ role: 'assistant', text: r2Review }] },
+      ],
+      approvals: [],
+    },
+  })
+  await new Promise(r => setTimeout(r, 40))
+
+  // MUST stay ACTIVE on Round 2 waiting for Builder (ZERO false DUPLICATE_COMMIT escalation!)
+  const afterRace = hub.nativeRelay.store.get(relay.id)
+  assert.equal(afterRace.status, RELAY_STATUS.ACTIVE)
+  assert.equal(afterRace.pauseCode, '')
+  assert.equal(afterRace.currentRound, 2)
+  assert.equal(afterRace.nextTurnRole, 'builder')
+
+  // Even 30 seconds later, stale Round 1 reply STILL must NEVER be re-consumed!
+  fakeNow += 30_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [
+        { id: 'agy-ide:b-race', harness: 'antigravity-ide', status: 'idle', cwd: '/Users/cc/tax-calculate', lastOutput: r1Reply.slice(0, 110), transcript: [{ role: 'assistant', text: r1Reply }] },
+      ],
+      approvals: [],
+    },
+  })
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.ACTIVE)
+  assert.equal(hub.nativeRelay.store.get(relay.id).currentRound, 2)
+
+  // Now simulate legacy stuck state (ACTIVE + nextTurnRole='human') with genuinely NEW Round 3 reply!
+  hub.nativeRelay.store.update(relay.id, r => { r.nextTurnRole = 'human' })
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [
+        { id: 'agy-ide:b-race', harness: 'antigravity-ide', status: 'idle', cwd: '/Users/cc/tax-calculate', lastOutput: r3Reply.slice(0, 110), transcript: [{ role: 'assistant', text: r3Reply }] },
+      ],
+      approvals: [],
+    },
+  })
+  await new Promise(r => setTimeout(r, 60))
+
+  const healed = hub.nativeRelay.store.get(relay.id)
+  assert.equal(healed.status, RELAY_STATUS.ACTIVE)
+  assert.equal(healed.currentRound, 3)
+  assert.equal(healed.nextTurnRole, 'verifier')
+  assert.equal(healed.turns[2].commitSha, 'c998877')
+  const queuedOnAir = hub.hosts.get('mac-air')?.commands || []
+  assert.ok(queuedOnAir.some(c => c.type === 'prompt' && c.agentId === 'agy-ide:v-race'))
+})

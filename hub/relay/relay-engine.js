@@ -18,7 +18,45 @@ import {
 const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes inactivity stall watchdog
 const TURN_HARD_CEILING_MS = 25 * 60 * 1000 // 25 minutes absolute ceiling even when running
 const STREAM_ERR_GRACE_MS = 30 * 1000 // 30s grace for upstream stream error self-retry before fast-pausing
+const CATCHUP_SETTLE_MS = 20 * 1000 // 20s settle window after dispatch so stale idle heartbeats never re-fire
 const GIT_CHECK_CACHE_TTL_MS = 15 * 1000
+
+function makeReplyFingerprint(text = '') {
+  const clean = String(text || '').trim()
+  if (!clean) return ''
+  return `${clean.slice(0, 120)}::${clean.slice(-60)}::${clean.length}`
+}
+
+function makeReplyPrefix(text = '') {
+  return String(text || '').trim().slice(0, 100)
+}
+
+function isReplyAlreadyConsumed(relay, role, text = '') {
+  const clean = String(text || '').trim()
+  if (!clean) return false
+  const entry = relay?.lastConsumedReplyByRole?.[role]
+  if (entry) {
+    if (entry.full && makeReplyFingerprint(clean) === entry.full) return true
+    if (entry.prefix && clean.length >= 60 && makeReplyPrefix(clean) === entry.prefix) return true
+  }
+  // Backward-compat guard for relays persisted before lastConsumedReplyByRole existed:
+  // also check summary of the latest recorded turn for this role!
+  const lastRoleTurn = [...(relay?.turns || [])].reverse().find(t => t && t.role === role)
+  if (lastRoleTurn?.summary && lastRoleTurn.summary.length >= 16) {
+    const sumMatch = /"summary"\s*:\s*"((?:\\.|[^"\\])+)/i.exec(clean)
+    if (sumMatch?.[1]) {
+      const candidateSum = sumMatch[1].replace(/\\"/g, '"').trim()
+      if (candidateSum === lastRoleTurn.summary) return true
+    }
+  }
+  return false
+}
+
+function inferNextRoleFromTurns(relay) {
+  const turns = Array.isArray(relay?.turns) ? relay.turns : []
+  const lastTurn = turns[turns.length - 1]
+  return lastTurn?.role === 'builder' ? 'verifier' : 'builder'
+}
 
 function normalizeProjectKey(nameOrCwd = '') {
   const raw = String(nameOrCwd || '').trim().replace(/[\\/]+$/, '')
@@ -649,7 +687,15 @@ export class NativeRelayEngine {
 
       // 1.5 Track active live coding/verification progress & fast-detect upstream stream interruption!
       if (relay.status === RELAY_STATUS.ACTIVE || relay.status === RELAY_STATUS.SCOPING) {
-        const activeRole = relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+        // Auto-heal legacy/resumed relays whose nextTurnRole was stuck on 'human' while ACTIVE
+        let effectiveNextRole = relay.nextTurnRole
+        if (relay.status === RELAY_STATUS.ACTIVE && effectiveNextRole !== 'builder' && effectiveNextRole !== 'verifier') {
+          effectiveNextRole = inferNextRoleFromTurns(relay)
+          this.store.update(relay.id, r => {
+            r.nextTurnRole = effectiveNextRole
+          })
+        }
+        const activeRole = effectiveNextRole === 'verifier' ? 'verifier' : 'builder'
         const activeSlot = relay[activeRole]
         if (activeSlot?.hostId === hostId && activeSlot.sessionId) {
           const activeTask = tasks.find(t => t && String(t.id) === String(activeSlot.sessionId))
@@ -657,11 +703,17 @@ export class NativeRelayEngine {
             const tailOut = String(activeTask.lastOutput || '').slice(-220)
             const msgLen = Array.isArray(activeTask.transcript) ? activeTask.transcript.length : 0
             const sig = `${activeTask.status || ''}:${msgLen}:${tailOut}`
-            const prev = this._turnActivityMap.get(relay.id) || {
-              sig: '',
-              lastChangedAt: Number(relay.activeTurnStartedAt || now),
-              errorSeenAt: 0,
-            }
+            const turnEpoch = Number(relay.activeTurnStartedAt || 0)
+            const existingAct = this._turnActivityMap.get(relay.id)
+            const prev = existingAct && existingAct.turnEpoch === turnEpoch
+              ? existingAct
+              : {
+                turnEpoch,
+                sig: '',
+                lastChangedAt: turnEpoch || now,
+                errorSeenAt: 0,
+                sawRunning: false,
+              }
             const errHit = detectQuotaOrAuthFailureText(activeTask.lastOutput || '')
             if (errHit) {
               if (!prev.errorSeenAt) prev.errorSeenAt = now
@@ -684,27 +736,33 @@ export class NativeRelayEngine {
               }
             } else {
               prev.errorSeenAt = 0
-              if (activeTask.status === 'running' && sig !== prev.sig) {
-                prev.sig = sig
-                prev.lastChangedAt = now
+              if (activeTask.status === 'running') {
+                prev.sawRunning = true
+                if (sig !== prev.sig) {
+                  prev.sig = sig
+                  prev.lastChangedAt = now
+                }
               }
               this._turnActivityMap.set(relay.id, prev)
             }
 
-            // Belt-and-suspenders catch-up: if the active bound task is already idle with an unprocessed
-            // <<<RELAY_*>>> block (e.g. completion push was debounced/suppressed or Hub restarted), consume it!
+            // Belt-and-suspenders catch-up: ONLY trigger if the reply is genuinely NEW (not already
+            // consumed in an earlier round) AND either we observed running->idle in this turn OR
+            // at least CATCHUP_SETTLE_MS (20s) has elapsed since dispatch (eliminates 477ms stale-idle race!).
             const taskStatus = String(activeTask.status || '').toLowerCase()
+            const settledForCatchup = prev.sawRunning || (turnEpoch > 0 && now - turnEpoch >= CATCHUP_SETTLE_MS)
             if (
               (taskStatus === 'idle' || taskStatus === 'completed') &&
+              settledForCatchup &&
               !this._completingRelays.has(relay.id) &&
               !errHit
             ) {
               const latestText = this._extractFullAssistantReply(hostId, activeTask.id, { task: activeTask })
-              if (/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(latestText)) {
-                const candidateSig = `${relay.currentRound}:${activeRole}:${latestText.slice(0, 120)}:${latestText.length}`
-                if (relay.lastTurnSignature !== candidateSig) {
-                  void this.handleTaskCompleted({ hostId, task: activeTask })
-                }
+              if (
+                /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(latestText) &&
+                !isReplyAlreadyConsumed(relay, activeRole, latestText)
+              ) {
+                void this.handleTaskCompleted({ hostId, task: activeTask })
               }
             }
           }
@@ -802,13 +860,29 @@ export class NativeRelayEngine {
       if (!freshRelay || (freshRelay.status !== RELAY_STATUS.ACTIVE && freshRelay.status !== RELAY_STATUS.SCOPING)) {
         return { handled: false, ignored: `status=${freshRelay?.status || 'gone'}` }
       }
+      if (freshRelay.status === RELAY_STATUS.ACTIVE && freshRelay.nextTurnRole !== role) {
+        return { handled: false, ignored: `wrong_turn_role:${freshRelay.nextTurnRole}` }
+      }
 
-      // Deduplicate repeated completion callbacks for the exact same reply
+      // Deduplicate by content fingerprint (independent of currentRound!) so an earlier round's
+      // stale reply can NEVER be re-consumed in a later round.
+      if (isReplyAlreadyConsumed(freshRelay, role, lastOutput)) {
+        return { handled: false, ignored: 'already_consumed_reply' }
+      }
       const sig = `${freshRelay.currentRound}:${role}:${lastOutput.slice(0, 120)}:${lastOutput.length}`
       if (freshRelay.lastTurnSignature === sig) {
         return { handled: false, ignored: 'duplicate_sig' }
       }
-      this.store.update(freshRelay.id, r => { r.lastTurnSignature = sig })
+      this.store.update(freshRelay.id, r => {
+        r.lastTurnSignature = sig
+        if (!r.lastConsumedReplyByRole || typeof r.lastConsumedReplyByRole !== 'object') {
+          r.lastConsumedReplyByRole = { builder: null, verifier: null }
+        }
+        r.lastConsumedReplyByRole[role] = {
+          full: makeReplyFingerprint(lastOutput),
+          prefix: makeReplyPrefix(lastOutput),
+        }
+      })
 
       return await this._processCompletedTurn(freshRelay, role, lastOutput)
     } finally {
@@ -1166,6 +1240,10 @@ export class NativeRelayEngine {
       return { ok: false, error: `当前已满 ${relay.maxRounds} 轮，请先点击「＋ 续轮」追加轮数` }
     }
     this.store.update(id, r => {
+      // Restore proper builder/verifier role when resuming from ESCALATED_TO_HUMAN or PAUSED_MAX_ROUNDS
+      if (r.nextTurnRole !== 'builder' && r.nextTurnRole !== 'verifier') {
+        r.nextTurnRole = inferNextRoleFromTurns(r)
+      }
       if (verifyMode === 'code_only' || verifyMode === 'auto' || verifyMode === 'ui_video') {
         r.verifier.verifyMode = verifyMode
       }
@@ -1188,7 +1266,7 @@ export class NativeRelayEngine {
     const activeSlot = fresh[targetRole]
 
     // Smart catch-up on resume: if the active role's session ALREADY finished and emitted an
-    // unprocessed <<<RELAY_*>>> block while paused (e.g. after timeout), consume it directly
+    // unprocessed <<<RELAY_*>>> block while paused (e.g. after timeout/escalation), consume it directly
     // instead of forcing the agent to redo finished work!
     if (!note && !switchModel && activeSlot?.hostId && activeSlot?.sessionId) {
       const hostRec = this.hub?.hosts?.get?.(activeSlot.hostId)
@@ -1196,10 +1274,13 @@ export class NativeRelayEngine {
       const stLower = String(existingTask?.status || '').toLowerCase()
       if (existingTask && (stLower === 'idle' || stLower === 'completed')) {
         let existingReply = this._extractFullAssistantReply(activeSlot.hostId, activeSlot.sessionId, { task: existingTask })
-        if (/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(existingReply)) {
+        if (
+          /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(existingReply) &&
+          !isReplyAlreadyConsumed(fresh, targetRole, existingReply)
+        ) {
           existingReply = await this._hydrateFullReplyIfTruncated(activeSlot.hostId, activeSlot.sessionId, existingReply, existingTask)
           const parsedCheck = extractRelayBlock(existingReply)
-          if (parsedCheck.ok) {
+          if (parsedCheck.ok && !isReplyAlreadyConsumed(fresh, targetRole, existingReply)) {
             const consumed = await this.handleTaskCompleted({
               hostId: activeSlot.hostId,
               agentId: activeSlot.sessionId,

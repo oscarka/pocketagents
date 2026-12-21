@@ -263,6 +263,7 @@ export class NativeRelayStore {
       lastBlockingCount: null,
       staleRejectStreak: 0,
       lastTurnSignature: '',
+      lastConsumedReplyByRole: { builder: null, verifier: null },
       turns: [],
       humanNotes: [],
       cleanupStatus: {
