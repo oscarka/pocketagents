@@ -346,6 +346,7 @@ export function createNewTaskController(deps = {}) {
     newTaskCustomIsNew = false;
     renderNewTaskForm();
     closeSheet('newTaskProjectPickerSheet');
+    syncRelayPairIfActive();
   }
 
   function openCreateUnderCurrentBrowseDir() {
@@ -385,6 +386,7 @@ export function createNewTaskController(deps = {}) {
     newTaskCreateFolderName = '';
     renderNewTaskForm();
     closeSheet('newTaskProjectPickerSheet');
+    syncRelayPairIfActive();
   }
 
   function renderNewTaskProjectPickerList() {

@@ -1105,4 +1105,9 @@ test('v1.2.6 Boss Final Delivery Report: getRelayDetail emits videoHlsUrl, video
   // Verify relay-recorder.mjs enforces iOS-safe yuv420p + tv range + bt709 + main profile
   const recSrc = fs.readFileSync(path.resolve('dsh-feishu/lib/relay-recorder.mjs'), 'utf8')
   assert.ok(recSrc.includes('format=yuv420p') && recSrc.includes("'-color_range'") && recSrc.includes("'tv'") && recSrc.includes("'main'"))
+
+  // v1.2.8 regression: picking a directory or creating a workspace inside newTaskProjectPickerSheet MUST re-trigger relay Git check
+  const ntSrc = fs.readFileSync(path.resolve('hub/web/src/features/new-task-controller.js'), 'utf8')
+  assert.match(ntSrc, /function selectBrowsedNewTaskDir[\s\S]*?syncRelayPairIfActive\(\)/)
+  assert.match(ntSrc, /function confirmCreateNewWorkspace[\s\S]*?syncRelayPairIfActive\(\)/)
 })

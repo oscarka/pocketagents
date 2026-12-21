@@ -208,8 +208,15 @@ export function createNativeRelayController(deps = {}) {
   async function refreshPairPlan({ builderHostId = '', cwd = '', project = '', harness = 'antigravity-ide' } = {}) {
     const key = `${builderHostId}|${cwd}|${project}|${harness}`;
     if (pairPlanLoading && key === lastPairPlanKey) return;
+    const keyChanged = key !== lastPairPlanKey;
     lastPairPlanKey = key;
+    if (keyChanged) {
+      lastPairPlan = null;
+    }
     pairPlanLoading = true;
+    if (keyChanged) {
+      updateNewTaskRelayDom();
+    }
     try {
       const qs = new URLSearchParams({
         builderHostId: String(builderHostId || ''),
@@ -218,14 +225,16 @@ export function createNativeRelayController(deps = {}) {
         harness: String(harness || 'antigravity-ide'),
       });
       const res = await apiJson(`/api/relay/pair-plan?${qs.toString()}`);
-      if (res?.ok) {
+      if (res?.ok && lastPairPlanKey === key) {
         lastPairPlan = res;
       }
     } catch {
       // ignore
     } finally {
-      pairPlanLoading = false;
-      updateNewTaskRelayDom();
+      if (lastPairPlanKey === key) {
+        pairPlanLoading = false;
+        updateNewTaskRelayDom();
+      }
     }
   }
 
