@@ -542,6 +542,7 @@ function updateWechatOverlayUI(): void {
   if (overlay) {
     const visible = Boolean(holdActive || holdStopping);
     overlay.style.display = visible ? 'flex' : 'none';
+    document.body?.classList?.toggle?.('wechat-voice-active', visible);
     if (visible) {
       const isPreparingMic = Boolean(byokHoldMode && !byokHoldMicReady && !holdStopping);
       const isLiveByokAudio = Boolean(byokHoldMode && byokHoldMicReady && !holdStopping);
@@ -1056,6 +1057,19 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
         if (!cleanLive) return;
         holdSpokenText = cleanLive;
         updateWechatOverlayUI();
+      },
+      onModeSwitch: (info: any) => {
+        if (activeByokHoldSession !== session || !holdActive) return;
+        if (typeof info?.isStreaming === 'boolean') {
+          byokHoldIsStreaming = info.isStreaming;
+          updateWechatOverlayUI();
+        }
+      },
+      onError: (errMsg: string) => {
+        if (activeByokHoldSession !== session || !holdActive || byokHoldMicReady) return;
+        holdHadFatalError = true;
+        stopVoiceInput();
+        showToast(errMsg || '🎙️ 麦克风暂无声音信号，请重试');
       },
     });
     if (typeof session?.isStreaming === 'boolean') {

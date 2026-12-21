@@ -1491,6 +1491,11 @@
       transform: scale(0.96);
     }
 
+    body.wechat-voice-active #scrollBottomBtn {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+
     .bubble {
       max-width: 85%;
       padding: 11px 16px;

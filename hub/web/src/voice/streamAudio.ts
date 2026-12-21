@@ -1866,6 +1866,8 @@ export interface StreamDictationOptions {
   keepWarmMic?: boolean;
   onWarmMicReleased?: () => void;
   beforeMicStart?: () => Promise<boolean | void>;
+  onStallResetNativeSession?: () => Promise<boolean | void>;
+  onMicCaptureUnavailable?: (reason: string) => void;
   onLevel?: (level: number) => void;
   onMicReady?: (info: { micMs: number }) => void;
   onPartial?: (fullText: string) => void;
@@ -2201,11 +2203,19 @@ export class WalkStreamDictationSession {
       }
       this.micStream = null;
     }
-    if (this.opts.beforeMicStart) {
+    if (this.opts.onStallResetNativeSession) {
+      try { await this.opts.onStallResetNativeSession(); } catch {}
+    } else if (this.opts.beforeMicStart) {
       try { await this.opts.beforeMicStart(); } catch {}
     }
-    await new Promise(resolve => setTimeout(resolve, nativeIos ? 100 : 40));
+    await new Promise(resolve => setTimeout(resolve, nativeIos ? 120 : 40));
     if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0) return;
+    const notifyUnavailable = (reason: string) => {
+      if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0) return;
+      this.opts.onDiag?.('dictation_mic_still_dead', `reason=${reason} ctxState=${this.inputCtx?.state || 'none'}`);
+      this._teardownAll({ keepWarm: false });
+      try { this.opts.onMicCaptureUnavailable?.(reason); } catch {}
+    };
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
@@ -2223,13 +2233,24 @@ export class WalkStreamDictationSession {
       this.micStream = stream;
     } catch (err: any) {
       this.opts.onDiag?.('dictation_mic_recover_fail', String(err?.message || err || 'getUserMedia_failed'));
+      notifyUnavailable('getUserMedia_failed');
       return;
     }
     try {
       await this._attachCaptureGraph(stream, null, false, true);
       this.opts.onDiag?.('dictation_mic_recovered', `freshMic=1 ctxState=${this.inputCtx?.state || 'none'} mode=scriptProcessor`);
+      // Stage-2 final watchdog: if WKWebView WebAudio GPUProcess is truly wedged and STILL delivers
+      // 0 PCM frames after fresh getUserMedia + AudioContext, hand off cleanly to native Swift AVAudioEngine
+      // (or surface an actionable error) instead of freezing forever on "正在打开麦克风".
+      this._clearDeadMicWatchdog();
+      this.deadMicWatchdogTimer = setTimeout(() => {
+        this.deadMicWatchdogTimer = null;
+        if (!this.active || this.cancelled || this.stopped || this.capturedPcmFrames > 0) return;
+        notifyUnavailable('webaudio_wedged');
+      }, nativeIos ? 1000 : 1200);
     } catch (err: any) {
       this.opts.onDiag?.('dictation_mic_recover_fail', String(err?.message || err || 'attach_failed'));
+      notifyUnavailable('attach_failed');
     }
   }
 

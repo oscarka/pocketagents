@@ -43,6 +43,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   const { walkOpen, walkExpanded, aiTabActive, config, walkPhase, activePin } = bag.state;
   const { setWalkOpen, setWalkExpanded, setAiTabActive, setChatScreenOpen, setLabOpen, setLabInitialView, setLabEditCredId, setConfig, setLoadingCfg, setSoundCheckMsg, setWalkPhase, setWakeLocked, setLastReplyText, setLastActionBadge, setActiveDraft, setTriageState, setActivePin, setPinSecLeft, setWalkPrefsOpen, setHubSummary, setBenchText, setLangTick } = bag.setters;
   const { recorderRef, streamClientRef, bargeInMonitorRef, playerRef, wakeRef, voiceSessionIdRef, seenApprovalsRef, seenCompletedRef, recentPushAgentsRef, focusedApprovalRef, focusedSessionRef, coordinatorRef, coordinatorTickTimerRef, activeBriefingItemRef, drainingBriefingRef, walkOpenRef, walkPhaseRef, aiTabActiveRef, walkTextInputOpenRef, userPausedHandsFreeRef, lastKeepAliveSigRef, keepAliveEpochRef, keepAlivePromiseRef, configRef, configLoadedRef } = bag.refs;
+  const iosWebAudioWedgedUntilRef = useRef<number>(0);
 
   useEffect(() => {
     const onLang = (ev: any) => {
@@ -784,14 +785,20 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         onLevel,
         onMicReady,
         onPartial,
+        onModeSwitch,
+        onError,
       }: {
         onLevel?: (lvl: number) => void;
         onMicReady?: (info: { micMs: number }) => void;
         onPartial?: (text: string) => void;
+        onModeSwitch?: (info: { isStreaming: boolean }) => void;
+        onError?: (err: string) => void;
       } = {}) => {
         const stageOverride = resolveChatSttStageOverride();
+        const webAudioWedgedOnIos = isNativeIosShell() && Date.now() < iosWebAudioWedgedUntilRef.current;
         const useStreaming = Boolean(
           stageOverride
+          && !webAudioWedgedOnIos
           && isChatSttStreamingModel(stageOverride)
           && (typeof document === 'undefined' || document.visibilityState !== 'hidden'),
         );
@@ -821,6 +828,13 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
               rearmWalkKeepAliveIfIdle('chat_stt_done');
             }
           };
+
+          let sessionCancelled = false;
+          let sessionStopped = false;
+          let nativeFallbackRec: WalkWavRecorder | null = null;
+          let nativeFallbackReady = false;
+          let nativeFallbackStartP: Promise<void> | null = null;
+
           const streamSess = new WalkStreamDictationSession({
             authToken: getVoiceAuthToken(),
             profileId: cfg?.activeProfile?.id || '',
@@ -834,6 +848,41 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
             beforeMicStart: needsNativeKeepAliveRelease
               ? async () => syncNativeWalkKeepAlive(false, 'chat_stt_start')
               : undefined,
+            onStallResetNativeSession: isNativeIosShell()
+              ? async () => syncNativeWalkKeepAlive(false, 'chat_stt_stall_recover', { force: true })
+              : undefined,
+            onMicCaptureUnavailable: reason => {
+              if (sessionCancelled || sessionStopped) return;
+              if (isNativeIosShell()) {
+                // WKWebView WebAudio GPUProcess wedged with 0 PCM frames: bypass WebKit audio completely
+                // and record natively via Swift AVAudioEngine (`WalkWavRecorder` -> `/api/voice/stt`)!
+                iosWebAudioWedgedUntilRef.current = Date.now() + 180_000;
+                postNativeVoiceDiag('dictation_fallback_native_rec', `reason=${reason}`);
+                try { onModeSwitch?.({ isStreaming: false }); } catch {}
+                const rec = new WalkWavRecorder();
+                nativeFallbackRec = rec;
+                const tFallback = Date.now();
+                nativeFallbackStartP = rec
+                  .start({ autoVad: false, maxDurationMs: 60000, onLevel })
+                  .then(() => {
+                    if (sessionCancelled || sessionStopped) {
+                      try { rec.stop(); } catch {}
+                      return;
+                    }
+                    nativeFallbackReady = true;
+                    try { onMicReady?.({ micMs: Math.max(0, Date.now() - tFallback) }); } catch {}
+                  })
+                  .catch((err: any) => {
+                    nativeFallbackRec = null;
+                    postNativeVoiceDiag('dictation_fallback_native_fail', String(err?.message || err || 'native_rec_failed'));
+                    if (!sessionCancelled && !sessionStopped) {
+                      try { onError?.('🎙️ 麦克风启动受阻，请划掉重开 App 后再试'); } catch {}
+                    }
+                  });
+              } else {
+                try { onError?.('🎙️ 麦克风暂无声音信号，请重开页面或检查麦克风占用'); } catch {}
+              }
+            },
             onLevel,
             onMicReady,
             onPartial,
@@ -846,10 +895,38 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
               await streamSess.start();
             },
             cancel: () => {
+              sessionCancelled = true;
+              sessionStopped = true;
               streamSess.cancel();
+              if (nativeFallbackRec) {
+                try { nativeFallbackRec.stop(); } catch {}
+                nativeFallbackRec = null;
+              }
               restoreAmbientAndKeepAlive(false);
             },
             stopAndTranscribe: async ({ tailGraceMs = 180 }: { tailGraceMs?: number } = {}) => {
+              sessionStopped = true;
+              if (nativeFallbackRec || nativeFallbackStartP) {
+                if (nativeFallbackStartP) {
+                  await nativeFallbackStartP.catch(() => {});
+                }
+                const rec = nativeFallbackRec;
+                nativeFallbackRec = null;
+                if (sessionCancelled || !rec || !nativeFallbackReady) {
+                  try { rec?.stop(); } catch {}
+                  restoreAmbientAndKeepAlive(false);
+                  return { ok: true, text: '', silence: true, tooShort: true };
+                }
+                if (tailGraceMs > 0) {
+                  await new Promise(resolve => setTimeout(resolve, Math.min(tailGraceMs, 150)));
+                }
+                const wav = await rec.stopAsync().catch(() => null);
+                restoreAmbientAndKeepAlive(false);
+                if (!wav || wav.byteLength < 1200) {
+                  return { ok: true, text: '', silence: true, tooShort: true };
+                }
+                return postCloudSttWithRetry(wav.wavBase64, stageOverride);
+              }
               const res = await streamSess.stopAndTranscribe({ tailGraceMs });
               restoreAmbientAndKeepAlive(keepWarmMicAfterTurn);
               return res;

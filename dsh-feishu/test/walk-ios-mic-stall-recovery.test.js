@@ -76,3 +76,20 @@ test('iOS foreground resume & push-reply auto-listen wait 650ms for UIApplicatio
   assert.match(bridgeSrc, /const settleMs = isNativeIosShell\(\) \? 650 : 260/)
   assert.match(bridgeSrc, /clearFgResumeTimer\(\);\s*if \(typeof document !== 'undefined'\)/)
 })
+
+test('v1.2.13 Chat hold-to-talk force-resets Swift audio session on stall, falls back to native AVAudioEngine when WKWebView WebAudio wedges, and hides scrollBottomBtn under voice overlay', () => {
+  assert.match(streamSrc, /onStallResetNativeSession/)
+  assert.match(streamSrc, /dictation_mic_still_dead/)
+  assert.match(streamSrc, /onMicCaptureUnavailable\?\.\(reason\)/)
+  assert.match(bridgeSrc, /syncNativeWalkKeepAlive\(false,\s*'chat_stt_stall_recover',\s*\{\s*force:\s*true\s*\}\)/)
+  assert.match(bridgeSrc, /dictation_fallback_native_rec/)
+  assert.match(bridgeSrc, /iosWebAudioWedgedUntilRef\.current = Date\.now\(\) \+ 180_000/)
+
+  const voiceHookSrc = readFileSync(resolve(ROOT, 'hub/web/src/hooks/useVoiceInput.ts'), 'utf8')
+  assert.match(voiceHookSrc, /classList\?\.toggle\?\.\('wechat-voice-active',\s*visible\)/)
+  assert.match(voiceHookSrc, /onModeSwitch:/)
+  assert.match(voiceHookSrc, /onError:/)
+
+  const cssSrc = readFileSync(resolve(ROOT, 'hub/web/src/styles/app.css'), 'utf8')
+  assert.match(cssSrc, /body\.wechat-voice-active\s+#scrollBottomBtn\s*\{[\s\S]*?opacity:\s*0\s*!important;/)
+})
