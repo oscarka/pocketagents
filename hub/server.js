@@ -595,6 +595,8 @@ export function createHubServer({
   const activeHostSseCounts = new Map()
   const voiceDiagEvents = []
   const VOICE_DIAG_MAX_EVENTS = 120
+  const perfDiagEvents = []
+  const PERF_DIAG_MAX_EVENTS = 120
 
   // Short-lived bounded ring of recently served canonical state digests (keyed by stateSeq).
   // Allows mobile SSE reconnects (`?seq=N`) to catch up via a single ~2KB `state_delta` even when
@@ -3389,6 +3391,53 @@ export function createHubServer({
         if (method === 'POST' && pathname === '/api/voice/draft/action') {
           const outcome = voiceCopilot.resolveDraftAction(body || {})
           return { status: outcome.ok ? 200 : 400, json: outcome }
+        }
+      }
+
+      // Lightweight anomaly-only mobile performance & unexpected reload telemetry (Admin only; zero traffic when smooth)
+      if (pathname === '/api/perf/diag') {
+        if (callerAuth.isMember) {
+          return { status: 403, json: { ok: false, code: 'ADMIN_ONLY', error: '该操作仅限管理员执行' } }
+        }
+        if (method === 'POST') {
+          const nowMs = hub.now ? hub.now() : Date.now()
+          const rawEvents = Array.isArray(body?.events) ? body.events.slice(-10) : [body || {}]
+          let recorded = 0
+          for (const item of rawEvents) {
+            if (!item || typeof item !== 'object') continue
+            const entry = {
+              at: Number(item.at) || nowMs,
+              receivedAt: nowMs,
+              source: String(item.source || 'web').slice(0, 32),
+              event: String(item.event || 'perf').slice(0, 64),
+              detail: String(item.detail || '').slice(0, 320),
+              ...(item.navType ? { navType: String(item.navType).slice(0, 24) } : {}),
+              ...(item.maxFrameMs !== undefined && item.maxFrameMs !== null ? { maxFrameMs: Math.max(0, Math.round(Number(item.maxFrameMs) || 0)) } : {}),
+              ...(item.drops50 !== undefined && item.drops50 !== null ? { drops50: Math.max(0, Math.round(Number(item.drops50) || 0)) } : {}),
+              ...(item.drops80 !== undefined && item.drops80 !== null ? { drops80: Math.max(0, Math.round(Number(item.drops80) || 0)) } : {}),
+              ...(item.version ? { version: String(item.version).slice(0, 24) } : {}),
+            }
+            perfDiagEvents.push(entry)
+            recorded += 1
+            logger?.info?.(
+              `[perf-diag] src=${entry.source} ev=${entry.event} maxMs=${entry.maxFrameMs ?? '-'} d50=${entry.drops50 ?? '-'} d80=${entry.drops80 ?? '-'} build=${entry.version || '-'} ${entry.detail}`,
+            )
+          }
+          while (perfDiagEvents.length > PERF_DIAG_MAX_EVENTS) {
+            perfDiagEvents.shift()
+          }
+          return { status: 200, json: { ok: true, recorded, total: perfDiagEvents.length } }
+        }
+        if (method === 'GET') {
+          const limit = Math.max(1, Math.min(PERF_DIAG_MAX_EVENTS, Number(urlObj.searchParams.get('limit')) || 60))
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              total: perfDiagEvents.length,
+              events: perfDiagEvents.slice(-limit),
+            },
+          }
         }
       }
 

@@ -49,6 +49,22 @@ export function createOverlayRouter(deps = {}) {
   let pendingPostPopOverlays = [];
   let lastSheetDragEndAt = 0;
 
+  function detectIosNavigator(nav) {
+    if (!nav) return false;
+    const ua = String(nav.userAgent || '');
+    if (/iPad|iPhone|iPod/i.test(ua)) return true;
+    return String(nav.platform || '') === 'MacIntel' && Number(nav.maxTouchPoints || 0) > 1;
+  }
+
+  // On iOS (Safari, Add-to-Home-Screen PWA, and WKWebView), there is no hardware Back button,
+  // and pushing overlay entries onto `window.history` activates iOS's system left-edge swipe-back
+  // gesture which collides with our interactive swipe-back and double-pops into a full `GET /` reload.
+  // Keep overlays in-memory on iOS while retaining full `history.pushState` / `popstate` on Android & Desktop.
+  const useBrowserHistoryForOverlays =
+    typeof deps.useBrowserHistory === 'boolean'
+      ? deps.useBrowserHistory
+      : !detectIosNavigator(navigatorRef);
+
   function cancelActiveSwipes() {
     for (const fn of activeSwipeCleanups) {
       try { fn(); } catch { }
@@ -103,6 +119,10 @@ export function createOverlayRouter(deps = {}) {
 
   function trackOverlay(kind, closeFn) {
     if (overlayStack.some(item => item.kind === kind)) return;
+    if (!useBrowserHistoryForOverlays) {
+      overlayStack.push({ kind, closeFn, pushed: false });
+      return;
+    }
     if (suppressPopstateCount > 0) {
       overlayStack.push({ kind, closeFn, pushed: false });
       pendingPostPopOverlays.push({ kind });
@@ -135,6 +155,9 @@ export function createOverlayRouter(deps = {}) {
     if (entry && entry.pushed === false) {
       return;
     }
+    if (!useBrowserHistoryForOverlays) {
+      return;
+    }
     if (entry && historyRef?.state && historyRef.state.__dshOverlay) {
       suppressPopstateCount += 1;
       try { historyRef.back(); } catch { suppressPopstateCount = Math.max(0, suppressPopstateCount - 1); }
@@ -153,13 +176,16 @@ export function createOverlayRouter(deps = {}) {
     try { navigateFn?.(); } catch { }
     const hasNext = Boolean(nextKind && typeof nextCloseFn === 'function');
     const canGoBack = Boolean(
+      useBrowserHistoryForOverlays &&
       pushedPoppedCount > 0 &&
       historyRef?.state &&
       historyRef.state.__dshOverlay &&
       typeof historyRef.go === 'function'
     );
     if (hasNext) {
-      if (canGoBack || suppressPopstateCount > 0) {
+      if (!useBrowserHistoryForOverlays) {
+        overlayStack.push({ kind: nextKind, closeFn: nextCloseFn, pushed: false });
+      } else if (canGoBack || suppressPopstateCount > 0) {
         overlayStack.push({ kind: nextKind, closeFn: nextCloseFn, pushed: false });
         pendingPostPopOverlays.push({ kind: nextKind });
       } else {
@@ -391,7 +417,7 @@ export function createOverlayRouter(deps = {}) {
     };
 
     chat.addEventListener('touchstart', event => {
-      if (event.touches.length !== 1) return;
+      if (!event.touches || event.touches.length !== 1) return;
       if (!documentRef.body.classList.contains('mobile-chat-open')) return;
       if (isDesktopSplitLayout()) return;
       if (documentRef.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return;
@@ -606,7 +632,7 @@ export function createOverlayRouter(deps = {}) {
     };
 
     vp.addEventListener('touchstart', event => {
-      if (event.touches.length !== 1) return;
+      if (!event.touches || event.touches.length !== 1) return;
       if (getCurrentTab() !== 'settings' || getSettingsActiveSubpage() === 'home') return;
       if (documentRef.body.classList.contains('mobile-chat-open')) return;
       if (documentRef.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return;
@@ -1179,7 +1205,7 @@ export function createOverlayRouter(deps = {}) {
     };
 
     vp.addEventListener('touchstart', event => {
-      if (event.touches.length !== 1) return;
+      if (!event.touches || event.touches.length !== 1) return;
       if (vp.scrollTop > 0.5) return;
       if (documentRef.body.classList.contains('mobile-chat-open')) return;
       if (documentRef.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open')) return;
@@ -1270,6 +1296,7 @@ export function createOverlayRouter(deps = {}) {
 
   return {
     overlayStack,
+    usesBrowserHistoryForOverlays: () => useBrowserHistoryForOverlays,
     cancelActiveSwipes,
     attachHistoryListeners,
     setFileSheetExpanded,

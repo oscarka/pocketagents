@@ -111,6 +111,7 @@ import { createSessionActionsController } from './features/session-actions';
 import { createHostManagementController } from './features/host-management-controller';
 import { createPushAndSecurityController } from './features/push-and-security-controller';
 import { createOverlayRouter } from './ui/overlay-router';
+import { createPerfDiagReporter } from './ui/perf-diag';
 import {
   getLastAssistantTextLen,
   isLikelyTruncatedReplyText,
@@ -227,6 +228,7 @@ export function initHubController() {
   let memberMgmtCtrl = null;
   let pushSecCtrl = null;
   let overlayRouter = null;
+  let perfDiag = null;
   let goalCopilotUi = null;
   let settingsPanel = null;
   let triageCtrl = null;
@@ -265,6 +267,7 @@ export function initHubController() {
       searchQuery = '';
       nativeRelayCtrl?.closeRelayStage?.();
       nativeRelayCtrl?.resetNewTaskRelayDraft?.();
+      perfDiag?.cancelActiveMonitor?.();
       settingsPanel?.closeSubpage?.();
       lastRenderedSettingsKey = '';
       sessionListRenderer?.invalidate?.();
@@ -689,6 +692,7 @@ export function initHubController() {
     trackOverlay: (k, fn) => trackOverlay(k, fn),
     dismissOverlay: (k, fn) => dismissOverlay(k, fn),
     onBeforeCloseChat: () => overlayRouter?.cancelActiveSwipes?.(),
+    onAfterCloseChat: info => perfDiag?.onChatExited?.(info),
     onUserNavigate: () => markUserNavigated(),
     closeSheet: id => closeSheet(id),
     maybeShowSwipeHint: () => maybeShowSwipeHint(),
@@ -3172,6 +3176,15 @@ export function initHubController() {
     },
   });
 
+  perfDiag = createPerfDiagReporter({
+    apiFetch,
+    isEnabled: () => !isDemoMode && !authClient.isAuthLockConfirmed() && sessionStore.getHubState()?.role !== 'member',
+    isDesktopSplitLayout,
+    isChatOpen: () => Boolean(activeSessionId),
+    usesBrowserHistoryForOverlays: () => Boolean(overlayRouter?.usesBrowserHistoryForOverlays?.()),
+    getUiBuild: () => sessionStore.getHubState()?.uiBuild || '',
+  });
+
   overlayRouter.attachHistoryListeners();
   setupOverlayGestures();
   setupChatScrollWatcher();
@@ -3272,6 +3285,7 @@ export function initHubController() {
       await fetchState();
       if (getToken() && !authClient.isAuthLockConfirmed()) {
         connectSSE();
+        perfDiag?.checkBootReload?.({ hadRecoveryParam: hasRecoveryParam });
       }
       // Defer background copilot health probe until after first state & SSE settle (Admin only)
       setTimeout(() => {
@@ -3291,6 +3305,7 @@ export function initHubController() {
         document.getElementById('authOverlay')?.classList.remove('show');
         await fetchState();
         connectSSE();
+        perfDiag?.checkBootReload?.({ hadRecoveryParam: hasRecoveryParam });
       }
     })();
   }

@@ -6,6 +6,10 @@ import { resolve } from 'node:path'
 import { createSessionListRenderer } from '../../hub/web/src/features/session-list-renderer.js'
 import { createOverlayRouter } from '../../hub/web/src/ui/overlay-router.js'
 import { createChatReadingAndNavController } from '../../hub/web/src/chat/chat-reading-and-nav.js'
+import { createAuthClient } from '../../hub/web/src/state/auth-client.js'
+import { createPerfDiagReporter } from '../../hub/web/src/ui/perf-diag.js'
+import { HubCore } from '../../hub/hub-core.js'
+import { createHubServer } from '../../hub/server.js'
 
 test('Relay progress ticks update ONLY .list-relay-top-slot via Fast Path 1 without touching banners or session rows', () => {
   let clock = 1_775_000_000_000
@@ -415,4 +419,302 @@ test('SMART_RELAYS top filter pill surfaces both active and settled relays right
   assert.match(vpHtml, /SETTLED_MERGED_AC56C18/)
   assert.doesNotMatch(vpHtml, /普通对话/, 'SMART_RELAYS view must not bury settled relays underneath ordinary chats')
   assert.doesNotMatch(vpHtml, /暂无匹配的对话记录/, 'SMART_RELAYS view must not show empty-state noise when relays exist')
+})
+
+test('iOS overlay router skips history.pushState/back to prevent Safari/PWA swipe-back double-pop reload while keeping LIFO overlay stack', () => {
+  let pushCalls = 0
+  let backCalls = 0
+  let goCalls = 0
+  const historyRef = {
+    state: null,
+    pushState() { pushCalls += 1 },
+    back() { backCalls += 1 },
+    go() { goCalls += 1 },
+  }
+  const windowRef = {
+    location: { href: 'https://harness.agentrun.vip/' },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const iosRouter = createOverlayRouter({
+    windowRef,
+    historyRef,
+    documentRef: null,
+    navigatorRef: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6.1 Mobile/15E148 Safari/604.1', maxTouchPoints: 5 },
+  })
+  assert.equal(iosRouter.usesBrowserHistoryForOverlays(), false)
+  const closed = []
+  iosRouter.trackOverlay('chat', () => closed.push('chat'))
+  iosRouter.trackOverlay('file', () => closed.push('file'))
+  assert.equal(iosRouter.overlayStack.length, 2)
+  assert.equal(pushCalls, 0, 'iOS must never pushState on overlay open')
+
+  iosRouter.dismissOverlay('file')
+  assert.deepEqual(closed, ['file'])
+  assert.equal(iosRouter.overlayStack.length, 1)
+  assert.equal(backCalls, 0, 'iOS must never call history.back() on overlay dismiss')
+
+  iosRouter.clearOverlaysForNavigation()
+  assert.deepEqual(closed, ['file', 'chat'])
+  assert.equal(iosRouter.overlayStack.length, 0)
+  assert.equal(goCalls, 0, 'iOS must never call history.go() on clearOverlaysForNavigation')
+
+  const androidRouter = createOverlayRouter({
+    windowRef,
+    historyRef,
+    documentRef: null,
+    navigatorRef: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/135.0.0.0 Mobile Safari/537.36', maxTouchPoints: 5 },
+  })
+  assert.equal(androidRouter.usesBrowserHistoryForOverlays(), true)
+  androidRouter.trackOverlay('chat', () => {})
+  assert.equal(pushCalls, 1, 'Android keeps full browser history pushState for hardware back button')
+})
+
+test('rawCloseChat applies chat-dormant at 260ms even during active list scrolling while deferring innerHTML teardown until idle', () => {
+  let activeSid = ''
+  let scrolling = true
+  const chatClasses = new Set()
+  const bodyClasses = new Set()
+  const timers = new Map()
+  let nextTimerId = 1
+  const chatBox = { innerHTML: '<div>heavy-chat-with-13-pngs</div>', scrollTop: 500, scrollHeight: 500, clientHeight: 500 }
+  const afterCloseCalls = []
+  const sessionA = { id: 'agy-ide:heavy-1', hostId: 'h1', title: 'Heavy', project: 'demo', status: 'idle', updatedAt: 1000, transcript: [] }
+  const doc = {
+    body: {
+      classList: {
+        add: c => bodyClasses.add(c),
+        remove: c => bodyClasses.delete(c),
+        contains: c => bodyClasses.has(c),
+      },
+    },
+    getElementById: id => {
+      if (id === 'chatFullscreen') {
+        return {
+          style: {},
+          offsetWidth: 390,
+          classList: {
+            add: c => chatClasses.add(c),
+            remove: c => chatClasses.delete(c),
+            contains: c => chatClasses.has(c),
+          },
+        }
+      }
+      if (id === 'chatMessages') return chatBox
+      if (id === 'mainViewport') return { querySelector: sel => (sel === '.session-list' ? {} : null) }
+      return null
+    },
+  }
+  const win = {
+    innerWidth: 390,
+    requestAnimationFrame: () => {},
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++
+      timers.set(id, { fn, delay })
+      return id
+    },
+    clearTimeout: id => { timers.delete(id) },
+  }
+  const nav = createChatReadingAndNavController({
+    isDemoMode: true,
+    getActiveSessionId: () => activeSid,
+    setActiveSession: sid => { activeSid = sid },
+    findSessionGlobal: id => (id === sessionA.id ? { session: sessionA, host: { hostId: 'h1' } } : null),
+    getNormalizedSessions: () => [sessionA],
+    renderSessionList: () => {},
+    renderProjectStrip: () => {},
+    isListUserScrolling: () => scrolling,
+    onAfterCloseChat: info => afterCloseCalls.push(info),
+    documentRef: doc,
+    windowRef: win,
+    storage: null,
+  })
+
+  nav.openChat(sessionA.id)
+  nav.rawCloseChat()
+  assert.equal(afterCloseCalls.length, 1)
+  assert.equal(afterCloseCalls[0].sessionId, sessionA.id)
+
+  // Fire 260ms dormant timer WHILE user is actively scrolling
+  const dormantEntry = [...timers.entries()].find(([, t]) => t.delay === 260)
+  assert.ok(dormantEntry, 'must schedule 260ms chatDormantTimer')
+  timers.delete(dormantEntry[0])
+  dormantEntry[1].fn()
+  assert.equal(chatClasses.has('chat-dormant'), true, 'chat-dormant (display:none) must apply immediately at 260ms even while scrolling')
+  assert.notEqual(chatBox.innerHTML, '', 'heavy innerHTML teardown must still wait for scroll settle')
+
+  // Fire 420ms DOM release timer while STILL scrolling -> reschedules at 950ms instead of janking mid-scroll
+  const releaseEntry = [...timers.entries()].find(([, t]) => t.delay === 420)
+  assert.ok(releaseEntry, 'must schedule 420ms chatDomReleaseTimer')
+  timers.delete(releaseEntry[0])
+  releaseEntry[1].fn()
+  assert.notEqual(chatBox.innerHTML, '', 'must not clear innerHTML while scrolling')
+  const retryEntry = [...timers.entries()].find(([, t]) => t.delay === 950)
+  assert.ok(retryEntry, 'must reschedule innerHTML release at 950ms stagger')
+
+  // Once scrolling stops, retry clears innerHTML cleanly
+  scrolling = false
+  timers.delete(retryEntry[0])
+  retryEntry[1].fn()
+  assert.equal(chatBox.innerHTML, '', 'innerHTML must be released once scroll settles')
+})
+
+test('authClient toggleAuthOverlay avoids no-op classList.remove mutations on repeated 200 OK polls', async () => {
+  let removeCalls = 0
+  let addCalls = 0
+  const classes = new Set()
+  const overlayEl = {
+    classList: {
+      contains: c => classes.has(c),
+      add: c => { addCalls += 1; classes.add(c) },
+      remove: c => { removeCalls += 1; classes.delete(c) },
+    },
+  }
+  const storageMap = new Map([['dsh_hub_token', 'tok-test']])
+  const client = createAuthClient({
+    documentRef: { getElementById: id => (id === 'authOverlay' ? overlayEl : null) },
+    storage: {
+      getItem: k => storageMap.get(k) || null,
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: k => storageMap.delete(k),
+    },
+    fetchImpl: async () => ({ status: 200, ok: true, json: async () => ({ ok: true }) }),
+  })
+  await client.apiFetch('/api/commands/cmd1')
+  await client.apiFetch('/api/commands/cmd1')
+  await client.apiFetch('/api/commands/cmd1')
+  assert.equal(removeCalls, 0, '200 OK API responses must not mutate #authOverlay when .show is already absent')
+  assert.equal(addCalls, 0)
+})
+
+test('createPerfDiagReporter stays silent when smooth and reports only real reload/jank anomalies; /api/perf/diag logs & guards access', async () => {
+  const sent = []
+  const store = new Map()
+  const storageRef = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, String(v)),
+  }
+  let clock = 1_700_000_000_000
+  let pNow = 0
+  const rafQueue = []
+  const winRef = {
+    requestAnimationFrame: fn => { rafQueue.push(fn); return rafQueue.length },
+    cancelAnimationFrame: () => {},
+  }
+  const docRef = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+    getElementById: id => {
+      if (id === 'mainViewport') return { scrollTop: pNow }
+      if (id === 'chatFullscreen') return { classList: { contains: c => c === 'chat-dormant' && pNow >= 260 } }
+      if (id === 'chatMessages') return { childElementCount: pNow >= 500 ? 0 : 120 }
+      return null
+    },
+  }
+
+  // 1. Normal cold boot + smooth 60fps post-exit scroll -> ZERO network calls
+  const reporter = createPerfDiagReporter({
+    windowRef: winRef,
+    documentRef: docRef,
+    navigatorRef: { userAgent: 'iPhone', maxTouchPoints: 5, standalone: true },
+    historyRef: { length: 1 },
+    performanceRef: { getEntriesByType: () => [{ type: 'navigate' }], now: () => pNow },
+    sessionStorageRef: storageRef,
+    apiFetch: async (url, init) => { sent.push({ url, body: JSON.parse(init.body) }) },
+    usesBrowserHistoryForOverlays: () => false,
+    getUiBuild: () => 'v1.2.14',
+    now: () => clock,
+    perfNow: () => pNow,
+  })
+  assert.equal(reporter.checkBootReload({ hadRecoveryParam: false }), false)
+  reporter.onChatExited({ sessionId: 'chat-smooth' })
+  while (rafQueue.length && pNow <= 4100) {
+    const fn = rafQueue.shift()
+    pNow += 16.6
+    fn()
+  }
+  assert.equal(sent.length, 0, 'smooth boot & scroll must send ZERO perf diag requests')
+
+  // 2. Severe frame stall (110ms) post-exit -> reports exactly 1 post_exit_scroll_jank
+  pNow = 10_000
+  clock += 5000
+  reporter.onChatExited({ sessionId: 'chat-jank' })
+  let step = 0
+  while (rafQueue.length && pNow <= 14_500) {
+    const fn = rafQueue.shift()
+    step += 1
+    pNow += step === 5 ? 110 : 16.6
+    fn()
+  }
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].url, '/api/perf/diag')
+  assert.equal(sent[0].body.event, 'post_exit_scroll_jank')
+  assert.equal(sent[0].body.source, 'ios-pwa')
+  assert.ok(sent[0].body.maxFrameMs >= 110)
+
+  // 3. Reload occurring 1.5s after chat exit -> reports unexpected_reload
+  clock += 1500
+  const reloadReporter = createPerfDiagReporter({
+    windowRef: winRef,
+    documentRef: docRef,
+    navigatorRef: { userAgent: 'iPhone', maxTouchPoints: 5, standalone: true },
+    historyRef: { length: 1 },
+    performanceRef: { getEntriesByType: () => [{ type: 'navigate' }], now: () => 0 },
+    sessionStorageRef: storageRef,
+    apiFetch: async (url, init) => { sent.push({ url, body: JSON.parse(init.body) }) },
+    usesBrowserHistoryForOverlays: () => false,
+    getUiBuild: () => 'v1.2.14',
+    now: () => clock,
+  })
+  assert.equal(reloadReporter.checkBootReload({ hadRecoveryParam: false }), true)
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].body.event, 'unexpected_reload')
+  assert.match(sent[1].body.detail, /reason=post_exit_reload/)
+
+  // 4. Hub /api/perf/diag endpoint: auth-guarded, logs [perf-diag], blocks member (403)
+  const logs = []
+  const hub = new HubCore()
+  const createdMember = hub.createMember({ name: 'Family', allowedHostIds: ['h1'] })
+  assert.equal(createdMember.ok, true)
+  const token = 'admin-perf-secret-1234'
+  const app = createHubServer({
+    hub,
+    token,
+    requireToken: true,
+    logger: { info: m => logs.push(String(m)), warn() {}, error() {} },
+  })
+  const memAuth = await app.dispatchRequest({
+    method: 'POST',
+    url: '/api/auth/verify',
+    headers: { authorization: `Bearer ${createdMember.member.accessPassword}` },
+    body: { deviceId: 'family-phone' },
+  })
+  assert.equal(memAuth.status, 200)
+  const memToken = memAuth.json.deviceToken
+  const unauth = await app.dispatchRequest({ method: 'POST', url: '/api/perf/diag', body: sent[0].body })
+  assert.equal(unauth.status, 401)
+  const memForbidden = await app.dispatchRequest({
+    method: 'POST',
+    url: '/api/perf/diag',
+    headers: { authorization: `Bearer ${memToken}` },
+    body: sent[0].body,
+  })
+  assert.equal(memForbidden.status, 403)
+  const okPost = await app.dispatchRequest({
+    method: 'POST',
+    url: '/api/perf/diag',
+    headers: { authorization: `Bearer ${token}` },
+    body: sent[0].body,
+  })
+  assert.equal(okPost.status, 200)
+  assert.equal(okPost.json.recorded, 1)
+  assert.ok(logs.some(l => l.includes('[perf-diag]') && l.includes('post_exit_scroll_jank')))
+  const okGet = await app.dispatchRequest({
+    method: 'GET',
+    url: '/api/perf/diag?limit=5',
+    headers: { authorization: `Bearer ${token}` },
+  })
+  assert.equal(okGet.status, 200)
+  assert.equal(okGet.json.events.length, 1)
 })

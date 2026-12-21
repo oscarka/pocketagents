@@ -52,6 +52,7 @@ export function createChatReadingAndNavController(deps = {}) {
     trackOverlay = () => { },
     dismissOverlay = (_k, fn) => fn?.(),
     onBeforeCloseChat = () => { },
+    onAfterCloseChat = () => { },
     onUserNavigate = () => { },
     closeSheet = () => { },
     maybeShowSwipeHint = () => { },
@@ -72,6 +73,7 @@ export function createChatReadingAndNavController(deps = {}) {
   const pendingRestoreMetaBySession = new Map();
 
   let chatPaintSyncTimer = null;
+  let chatDormantTimer = null;
   let chatDomReleaseTimer = null;
   let readingPersistTimer = null;
   let readingBookmarksDirty = false;
@@ -741,6 +743,14 @@ export function createChatReadingAndNavController(deps = {}) {
       );
     }
     clearHomeScreenAppBadge();
+    if (chatDormantTimer) {
+      clearTimeout(chatDormantTimer);
+      chatDormantTimer = null;
+    }
+    if (chatDomReleaseTimer) {
+      clearTimeout(chatDomReleaseTimer);
+      chatDomReleaseTimer = null;
+    }
     const chatEl = documentRef?.getElementById('chatFullscreen');
     if (chatEl) {
       if (chatEl.classList?.contains?.('chat-dormant')) {
@@ -914,18 +924,40 @@ export function createChatReadingAndNavController(deps = {}) {
     if (hasExistingMobileList) {
       freezeListForExitTransition(290);
     }
-    // Release heavy chat DOM nodes and put `#chatFullscreen` into `display: none` (`chat-dormant`)
-    // ONLY once the 240ms slide-out finishes AND the user is NOT actively scrolling the session list,
-    // so clearing hundreds of nodes NEVER triggers iOS WebShell MutationObserver or GC mid-scroll.
-    if (chatDomReleaseTimer) clearTimeout(chatDomReleaseTimer);
+    // Step 1: Put `#chatFullscreen` into `display: none` (`chat-dormant`) right after the 240ms
+    // slide-out completes (260ms) EVEN if the user has already started scrolling `#mainViewport`.
+    // Because `#chatFullscreen` is `position: absolute; visibility: hidden; transform: translateX(100%)`,
+    // toggling `display: none` causes zero list layout shift while immediately releasing `.chat-messages`
+    // (`transform: translateZ(0)`) GPU layers and tens of MB of decoded image bitmaps on iOS!
+    // Step 2: Keep heavy `box.innerHTML = ''` DOM teardown deferred until idle and staggered past
+    // the 600ms post-scroll `renderAll()` window so DOM teardown never collides with list rendering.
+    if (chatDormantTimer) {
+      clearTimeout(chatDormantTimer);
+      chatDormantTimer = null;
+    }
+    if (chatDomReleaseTimer) {
+      clearTimeout(chatDomReleaseTimer);
+      chatDomReleaseTimer = null;
+    }
     if (!isDesktopSplitLayout()) {
       const setT = windowRef?.setTimeout || setTimeout;
+      chatDormantTimer = setT(() => {
+        chatDormantTimer = null;
+        if (isChatStageCurrentlyOpen()) return;
+        const chatEl = documentRef?.getElementById?.('chatFullscreen');
+        if (chatEl && !chatEl.classList?.contains?.('open')) {
+          chatEl.classList?.add?.('chat-dormant');
+        }
+      }, 260);
+      if (typeof chatDormantTimer?.unref === 'function') {
+        chatDormantTimer.unref();
+      }
       const scheduleChatDomRelease = delayMs => {
         chatDomReleaseTimer = setT(() => {
           chatDomReleaseTimer = null;
           if (isChatStageCurrentlyOpen()) return;
           if (isListUserScrolling()) {
-            scheduleChatDomRelease(450);
+            scheduleChatDomRelease(950);
             return;
           }
           const chatEl = documentRef?.getElementById?.('chatFullscreen');
@@ -942,8 +974,9 @@ export function createChatReadingAndNavController(deps = {}) {
           chatDomReleaseTimer.unref();
         }
       };
-      scheduleChatDomRelease(320);
+      scheduleChatDomRelease(420);
     }
+    try { onAfterCloseChat?.({ sessionId: activeSessionId }); } catch { }
   }
 
   function closeMobileChat() {

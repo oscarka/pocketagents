@@ -151,10 +151,10 @@ export function createSyncEngine(deps = {}) {
     if (ts - lastSavedStateCacheAt < 15000) return;
     pendingIdleSnapshotState = state;
     if (pendingIdleSnapshotHandle != null) return;
-    const scheduleIdleSave = (delayMs = 350) => {
-      if (windowRef && typeof windowRef.requestIdleCallback === 'function' && delayMs <= 350) {
+    const scheduleIdleSave = (delayMs = 1100) => {
+      if (windowRef && typeof windowRef.requestIdleCallback === 'function' && delayMs <= 1100) {
         pendingIdleSnapshotUsesRic = true;
-        pendingIdleSnapshotHandle = windowRef.requestIdleCallback(runIdleSave, { timeout: 1500 });
+        pendingIdleSnapshotHandle = windowRef.requestIdleCallback(runIdleSave, { timeout: 2200 });
       } else if (windowRef && typeof windowRef.setTimeout === 'function') {
         pendingIdleSnapshotUsesRic = false;
         pendingIdleSnapshotHandle = windowRef.setTimeout(runIdleSave, delayMs);
@@ -167,15 +167,16 @@ export function createSyncEngine(deps = {}) {
       pendingIdleSnapshotUsesRic = false;
       const latest = pendingIdleSnapshotState;
       if (!latest) return;
-      // Avoid synchronous localStorage.setItem while user is actively scrolling on iOS WKWebView
+      // Avoid synchronous localStorage.setItem while user is actively scrolling on iOS Safari / WKWebView,
+      // and stagger well past the 600ms post-scroll list flush window so they never collide in one frame.
       if (isUserInteracting()) {
-        scheduleIdleSave(800);
+        scheduleIdleSave(1250);
         return;
       }
       pendingIdleSnapshotState = null;
       flushCachedHubStateSnapshot(latest, now());
     };
-    scheduleIdleSave(350);
+    scheduleIdleSave(1100);
   }
 
   function scheduleDeltaRender() {
@@ -311,12 +312,18 @@ export function createSyncEngine(deps = {}) {
           if (preRes?.__status === 401) {
             setAuthLockConfirmed(true);
             closeSSE();
-            documentRef?.getElementById?.('authOverlay')?.classList?.add('show');
+            const authEl = documentRef?.getElementById?.('authOverlay');
+            if (authEl?.classList && (!authEl.classList.contains || !authEl.classList.contains('show'))) {
+              authEl.classList.add('show');
+            }
             throw new Error('Unauthorized');
           }
           if (preRes?.__status === 200 && preRes.data) {
             setAuthLockConfirmed(false);
-            documentRef?.getElementById?.('authOverlay')?.classList?.remove('show');
+            const authEl = documentRef?.getElementById?.('authOverlay');
+            if (authEl?.classList && (!authEl.classList.contains || authEl.classList.contains('show'))) {
+              authEl.classList.remove('show');
+            }
             return preRes.data;
           }
         }

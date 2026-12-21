@@ -33,8 +33,12 @@ export function createAuthClient(deps = {}) {
   function toggleAuthOverlay(show) {
     const el = documentRef?.getElementById?.('authOverlay');
     if (!el || !el.classList) return;
-    if (show) el.classList.add('show');
-    else el.classList.remove('show');
+    const hasContains = typeof el.classList.contains === 'function';
+    if (show) {
+      if (!hasContains || !el.classList.contains('show')) el.classList.add('show');
+    } else if (!hasContains || el.classList.contains('show')) {
+      el.classList.remove('show');
+    }
   }
 
   function getToken() {
