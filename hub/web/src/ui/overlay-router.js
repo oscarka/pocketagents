@@ -46,7 +46,7 @@ export function createOverlayRouter(deps = {}) {
   const overlayStack = [];
   const activeSwipeCleanups = new Set();
   let suppressPopstateCount = 0;
-  let pendingPostPopOverlay = null;
+  let pendingPostPopOverlays = [];
   let lastSheetDragEndAt = 0;
 
   function cancelActiveSwipes() {
@@ -88,9 +88,27 @@ export function createOverlayRouter(deps = {}) {
     }
   }
 
+  function flushPendingPostPopOverlays() {
+    if (pendingPostPopOverlays.length === 0) return;
+    const queued = pendingPostPopOverlays.splice(0, pendingPostPopOverlays.length);
+    for (const pending of queued) {
+      const idx = overlayStack.findIndex(item => item.kind === pending.kind && !item.pushed);
+      if (idx < 0) continue;
+      overlayStack[idx].pushed = true;
+      try {
+        historyRef?.pushState?.({ __dshOverlay: pending.kind, __dshDepth: idx + 1 }, '');
+      } catch { }
+    }
+  }
+
   function trackOverlay(kind, closeFn) {
     if (overlayStack.some(item => item.kind === kind)) return;
-    overlayStack.push({ kind, closeFn });
+    if (suppressPopstateCount > 0) {
+      overlayStack.push({ kind, closeFn, pushed: false });
+      pendingPostPopOverlays.push({ kind });
+      return;
+    }
+    overlayStack.push({ kind, closeFn, pushed: true });
     try {
       historyRef?.pushState?.({ __dshOverlay: kind, __dshDepth: overlayStack.length }, '');
     } catch { }
@@ -110,8 +128,11 @@ export function createOverlayRouter(deps = {}) {
     const entry = index >= 0 ? overlayStack.splice(index, 1)[0] : null;
     if (entry) entry.closeFn();
     else if (typeof fallbackClose === 'function') fallbackClose();
-    if (pendingPostPopOverlay && pendingPostPopOverlay.kind === kind) {
-      pendingPostPopOverlay = null;
+    const pendingIdx = pendingPostPopOverlays.map(item => item.kind).lastIndexOf(kind);
+    if (pendingIdx >= 0) {
+      pendingPostPopOverlays.splice(pendingIdx, 1);
+    }
+    if (entry && entry.pushed === false) {
       return;
     }
     if (entry && historyRef?.state && historyRef.state.__dshOverlay) {
@@ -122,34 +143,38 @@ export function createOverlayRouter(deps = {}) {
 
   function clearOverlaysForNavigation(navigateFn, nextKind = '', nextCloseFn = null) {
     cancelActiveSwipes();
-    pendingPostPopOverlay = null;
-    let poppedCount = 0;
+    pendingPostPopOverlays = [];
+    let pushedPoppedCount = 0;
     while (overlayStack.length > 0) {
       const entry = overlayStack.pop();
-      poppedCount += 1;
+      if (entry?.pushed !== false) pushedPoppedCount += 1;
       try { entry?.closeFn?.(); } catch { }
     }
     try { navigateFn?.(); } catch { }
     const hasNext = Boolean(nextKind && typeof nextCloseFn === 'function');
+    const canGoBack = Boolean(
+      pushedPoppedCount > 0 &&
+      historyRef?.state &&
+      historyRef.state.__dshOverlay &&
+      typeof historyRef.go === 'function'
+    );
     if (hasNext) {
-      overlayStack.push({ kind: nextKind, closeFn: nextCloseFn });
-    }
-    if (poppedCount > 0 && historyRef?.state && historyRef.state.__dshOverlay && typeof historyRef.go === 'function') {
-      if (hasNext) {
-        pendingPostPopOverlay = { kind: nextKind, depth: overlayStack.length };
+      if (canGoBack || suppressPopstateCount > 0) {
+        overlayStack.push({ kind: nextKind, closeFn: nextCloseFn, pushed: false });
+        pendingPostPopOverlays.push({ kind: nextKind });
+      } else {
+        overlayStack.push({ kind: nextKind, closeFn: nextCloseFn, pushed: true });
+        try { historyRef?.pushState?.({ __dshOverlay: nextKind, __dshDepth: overlayStack.length }, ''); } catch { }
       }
+    }
+    if (canGoBack) {
       suppressPopstateCount += 1;
       try {
-        historyRef.go(-poppedCount);
+        historyRef.go(-pushedPoppedCount);
       } catch {
         suppressPopstateCount = Math.max(0, suppressPopstateCount - 1);
-        pendingPostPopOverlay = null;
-        if (hasNext) {
-          try { historyRef?.pushState?.({ __dshOverlay: nextKind, __dshDepth: overlayStack.length }, ''); } catch { }
-        }
+        flushPendingPostPopOverlays();
       }
-    } else if (hasNext) {
-      try { historyRef?.pushState?.({ __dshOverlay: nextKind, __dshDepth: overlayStack.length }, ''); } catch { }
     }
   }
 
@@ -163,14 +188,8 @@ export function createOverlayRouter(deps = {}) {
         cancelActiveSwipes();
         if (suppressPopstateCount > 0) {
           suppressPopstateCount -= 1;
-          if (suppressPopstateCount === 0 && pendingPostPopOverlay) {
-            const pending = pendingPostPopOverlay;
-            pendingPostPopOverlay = null;
-            if (overlayStack.some(item => item.kind === pending.kind)) {
-              try {
-                historyRef?.pushState?.({ __dshOverlay: pending.kind, __dshDepth: pending.depth }, '');
-              } catch { }
-            }
+          if (suppressPopstateCount === 0) {
+            flushPendingPostPopOverlays();
           }
           return;
         }

@@ -173,6 +173,14 @@ export function initHubController() {
   let pendingDeepLinkTaskId = (urlParams.get('task') || urlParams.get('session') || '').trim();
   let pendingDeepLinkFromApprovalJump = false;
   let pendingApprovalPushSync = { agentId: '', at: 0 };
+  let userNavigationEpoch = 0;
+  let latestPushSyncSeq = 0;
+  function markUserNavigated() {
+    userNavigationEpoch += 1;
+    pendingDeepLinkHostId = '';
+    pendingDeepLinkTaskId = '';
+    pendingDeepLinkFromApprovalJump = false;
+  }
   function isApprovalPushSyncingForSession(sessionId) {
     if (!sessionId || !pendingApprovalPushSync.agentId) return false;
     if (pendingApprovalPushSync.agentId !== String(sessionId)) return false;
@@ -681,6 +689,7 @@ export function initHubController() {
     trackOverlay: (k, fn) => trackOverlay(k, fn),
     dismissOverlay: (k, fn) => dismissOverlay(k, fn),
     onBeforeCloseChat: () => overlayRouter?.cancelActiveSwipes?.(),
+    onUserNavigate: () => markUserNavigated(),
     closeSheet: id => closeSheet(id),
     maybeShowSwipeHint: () => maybeShowSwipeHint(),
     stopVoiceInput,
@@ -2180,9 +2189,12 @@ export function initHubController() {
     renderAll();
   }
 
-  function switchTab(tab) {
+  function switchTab(tab, opts = {}) {
     if (tab === 'ai' && hubState?.role === 'member') {
       tab = 'files';
+    }
+    if (!opts?.fromPushSync && tab !== currentTab) {
+      markUserNavigated();
     }
     if (tab === 'settings' && currentTab === 'settings' && settingsPanel?.getActiveSubpage?.() !== 'home') {
       closeSettingsSubpage();
@@ -2335,7 +2347,7 @@ export function initHubController() {
     if (targetTaskId) {
       const found = findSessionGlobal(targetTaskId);
       if (found) {
-        if (currentTab !== 'chats') switchTab('chats');
+        if (currentTab !== 'chats') switchTab('chats', { fromPushSync: Boolean(fromPushSync) });
         openChat(found.session.id, {
           fromApprovalJump: Boolean(fromApprovalJump),
           fromPushSync: Boolean(fromPushSync),
@@ -2371,6 +2383,7 @@ export function initHubController() {
     const targetAgentId = String(payload?.agentId || '').trim();
     const isApprovalPush = payload?.type === 'approval' || payload?.type === 'question';
     const syncToken = Date.now();
+    const pushSyncSeq = ++latestPushSyncSeq;
     const beforeSess = targetAgentId ? findSessionGlobal(targetAgentId)?.session : null;
     const beforeMsgCount = Array.isArray(beforeSess?.transcript) ? beforeSess.transcript.length : 0;
     const beforeLastText = String(beforeSess?.rawLastPreview || beforeSess?.lastPreview || '');
@@ -2412,6 +2425,7 @@ export function initHubController() {
         pendingDeepLinkFromApprovalJump = isApprovalPush;
       }
     }
+    const pushNavEpoch = userNavigationEpoch;
     syncEngine.handlePushNotificationSync({
       forceReconnect: true,
       preferFull: true,
@@ -2422,7 +2436,10 @@ export function initHubController() {
         if (pendingApprovalPushSync.at === syncToken) {
           pendingApprovalPushSync = { agentId: '', at: 0 };
         }
-        if (targetAgentId && activeSessionId !== targetAgentId) {
+        if (pushSyncSeq !== latestPushSyncSeq || userNavigationEpoch !== pushNavEpoch) {
+          return;
+        }
+        if (targetAgentId && (activeSessionId !== targetAgentId || !chatNavCtrl.isChatStageCurrentlyOpen())) {
           tryOpenDeepLinkTarget({
             hostId: targetHostId,
             agentId: targetAgentId,
@@ -2431,7 +2448,7 @@ export function initHubController() {
           });
           return;
         }
-        if (targetAgentId && activeSessionId === targetAgentId) {
+        if (targetAgentId && activeSessionId === targetAgentId && chatNavCtrl.isChatStageCurrentlyOpen()) {
           const afterSess = findSessionGlobal(targetAgentId)?.session;
           const afterMsgCount = Array.isArray(afterSess?.transcript) ? afterSess.transcript.length : 0;
           const afterLastText = String(afterSess?.rawLastPreview || afterSess?.lastPreview || '');

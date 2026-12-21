@@ -45,6 +45,9 @@ export function createSessionListRenderer(deps = {}) {
   let lastRenderedFilterKey = '';
   let lastRenderedStructureKey = '';
   let lastRenderedBannersKey = '';
+  let lastRenderedRelayTopSig = '';
+  let lastRenderedRelaySettledSig = '';
+  let lastRenderedRowsSig = '';
   let lastRenderedRowSigById = new Map();
   let listScrollWatcherAttachedEl = null;
   let listTouchActive = false;
@@ -146,6 +149,9 @@ export function createSessionListRenderer(deps = {}) {
     lastRenderedFilterKey = '';
     lastRenderedStructureKey = '';
     lastRenderedBannersKey = '';
+    lastRenderedRelayTopSig = '';
+    lastRenderedRelaySettledSig = '';
+    lastRenderedRowsSig = '';
     lastRenderedRowSigById = new Map();
   }
 
@@ -228,6 +234,10 @@ export function createSessionListRenderer(deps = {}) {
 
   function renderSessionList(sessionsArg) {
     if (documentRef?.body?.classList?.contains?.('mobile-chat-open')) {
+      listTouchActive = false;
+      listTouchStartedAt = 0;
+      lastListScrollAt = 0;
+      exitTransitionFreezeUntil = 0;
       return;
     }
     const viewport = documentRef?.getElementById('mainViewport');
@@ -328,13 +338,14 @@ export function createSessionListRenderer(deps = {}) {
     for (const s of allSessions) {
       if (s?.id) sessionByIdMap.set(String(s.id), s);
     }
-    const relaysSig = `${relayReady ? 'R1' : 'R0'}:` + relaysList
-      .map(r => {
-        const bSess = r?.builder?.sessionId ? sessionByIdMap.get(String(r.builder.sessionId)) : null;
-        const vSess = r?.verifier?.sessionId ? sessionByIdMap.get(String(r.verifier.sessionId)) : null;
-        return `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.pauseCode || ''}:${r.builder?.sessionId || ''}:${bSess?.status || ''}:${(bSess?.lastPreview || '').slice(0, 32)}:${r.verifier?.sessionId || ''}:${vSess?.status || ''}:${(vSess?.lastPreview || '').slice(0, 32)}:${r.updatedAt || 0}`;
-      })
-      .join(',');
+    const formatRelaySigEntry = r => {
+      const bSess = r?.builder?.sessionId ? sessionByIdMap.get(String(r.builder.sessionId)) : null;
+      const vSess = r?.verifier?.sessionId ? sessionByIdMap.get(String(r.verifier.sessionId)) : null;
+      return `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.pauseCode || ''}:${r.builder?.sessionId || ''}:${bSess?.status || ''}:${(bSess?.lastPreview || '').slice(0, 32)}:${r.verifier?.sessionId || ''}:${vSess?.status || ''}:${(vSess?.lastPreview || '').slice(0, 32)}:${r.updatedAt || 0}`;
+    };
+    const relayTopSig = `${relayReady ? 'R1' : 'R0'}:` + relaysList.filter(r => r?.isTopPinned).map(formatRelaySigEntry).join(',');
+    const relaySettledSig = `${relayReady ? 'R1' : 'R0'}:` + relaysList.filter(r => !r?.isTopPinned).map(formatRelaySigEntry).join(',');
+    const relaysSig = `${relayTopSig}@@${relaySettledSig}`;
     const filterKey = `${currentHostId}:${currentProject}:${q}`;
     const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}:${relaysSig}#${rowsSig}`;
     const existingListEl = viewport.querySelector?.('.session-list') || null;
@@ -350,7 +361,9 @@ export function createSessionListRenderer(deps = {}) {
     pendingDeferredFlushFn = null;
     clearPendingListFlush();
     const pinnedCount = filtered.reduce((acc, item) => acc + (item.pinned ? 1 : 0), 0);
-    const bannersKey = `${hostsSig}:${showStep6Banner ? 1 : 0}:${bannerKey}:${relaysSig}`;
+    // Keep Relay cards in their own isolated slots so high-frequency Relay progress ticks NEVER
+    // invalidate `structureKey` or force 90-row reconciliation / banner wipes.
+    const bannersKey = `${hostsSig}:${showStep6Banner ? 1 : 0}:${bannerKey}`;
     const structureKey = `${todayKey}:${bannersKey}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${enrollSig}:${pinnedCount}#${filtered.map(s => `${s.id}:${s.pinned ? 1 : 0}`).join(',')}`;
     const renderSingleRowHtml = (s, idx, { includeGroupHeader = true } = {}) => {
       let groupHeaderHtml = '';
@@ -523,8 +536,26 @@ export function createSessionListRenderer(deps = {}) {
         </div>
       ` : '';
 
-      const relayTopHtml = renderHomeTopRelaysHtml();
-      return `${liveBannerHtml}${hostOfflineBannerHtml}${step6BannerHtml}${relayTopHtml}`;
+      return `${liveBannerHtml}${hostOfflineBannerHtml}${step6BannerHtml}`;
+    };
+
+    const patchRelaySlots = langEn => {
+      if (relayTopSig !== lastRenderedRelayTopSig) {
+        const existingRelayTopSlot = viewport.querySelector?.('.list-relay-top-slot') || null;
+        if (existingRelayTopSlot) {
+          existingRelayTopSlot.innerHTML = renderHomeTopRelaysHtml();
+          if (langEn) applyLangToDom(existingRelayTopSlot, 'en');
+        }
+        lastRenderedRelayTopSig = relayTopSig;
+      }
+      if (relaySettledSig !== lastRenderedRelaySettledSig) {
+        const existingSettledSlot = viewport.querySelector?.('.list-settled-relays-slot') || null;
+        if (existingSettledSlot) {
+          existingSettledSlot.innerHTML = renderHomeSettledRelaysHtml();
+          if (langEn) applyLangToDom(existingSettledSlot, 'en');
+        }
+        lastRenderedRelaySettledSig = relaySettledSig;
+      }
     };
 
     const createElementFromHtml = html => {
@@ -533,7 +564,7 @@ export function createSessionListRenderer(deps = {}) {
       return tpl.content?.firstElementChild || null;
     };
 
-    // Fast Path 1: identical order & banners — patch ONLY mutated `.session-row` element(s) in place.
+    // Fast Path 1: identical order & banners — patch ONLY mutated relay slot(s) & `.session-row` element(s) in place.
     if (
       existingListEl &&
       filtered.length > 0 &&
@@ -541,10 +572,16 @@ export function createSessionListRenderer(deps = {}) {
       typeof existingListEl.querySelectorAll === 'function' &&
       typeof documentRef?.createElement === 'function'
     ) {
+      const langEn = getLangPref() === 'en' && typeof applyLangToDom === 'function';
+      if (rowsSig === lastRenderedRowsSig) {
+        patchRelaySlots(langEn);
+        lastRenderedListKey = listKey;
+        lastRenderedFilterKey = filterKey;
+        return;
+      }
       const existingRowNodes = existingListEl.querySelectorAll('.session-row');
       if (existingRowNodes && existingRowNodes.length === filtered.length) {
         let patchedAllOk = true;
-        const langEn = getLangPref() === 'en' && typeof applyLangToDom === 'function';
         for (let i = 0; i < filtered.length; i += 1) {
           const s = filtered[i];
           const nextRowSig = rowSigsByIndex[i];
@@ -564,8 +601,10 @@ export function createSessionListRenderer(deps = {}) {
           lastRenderedRowSigById.set(s.id, nextRowSig);
         }
         if (patchedAllOk) {
+          patchRelaySlots(langEn);
           lastRenderedListKey = listKey;
           lastRenderedFilterKey = filterKey;
+          lastRenderedRowsSig = rowsSig;
           return;
         }
       }
@@ -584,16 +623,12 @@ export function createSessionListRenderer(deps = {}) {
       typeof documentRef?.createElement === 'function'
     ) {
       const langEn = getLangPref() === 'en' && typeof applyLangToDom === 'function';
-      const existingSettledSlot = viewport.querySelector?.('.list-settled-relays-slot') || null;
       if (existingBannersSlot && bannersKey !== lastRenderedBannersKey) {
         existingBannersSlot.innerHTML = buildBannersHtml();
         if (langEn) applyLangToDom(existingBannersSlot, 'en');
-        if (existingSettledSlot) {
-          existingSettledSlot.innerHTML = renderHomeSettledRelaysHtml();
-          if (langEn) applyLangToDom(existingSettledSlot, 'en');
-        }
         lastRenderedBannersKey = bannersKey;
       }
+      patchRelaySlots(langEn);
       const existingRowMap = new Map();
       for (const rowNode of existingListEl.querySelectorAll('.session-row')) {
         const sid = rowNode.getAttribute?.('data-session-id') || rowNode.dataset?.sessionId || '';
@@ -681,6 +716,9 @@ export function createSessionListRenderer(deps = {}) {
         lastRenderedFilterKey = filterKey;
         lastRenderedStructureKey = structureKey;
         lastRenderedBannersKey = bannersKey;
+        lastRenderedRelayTopSig = relayTopSig;
+        lastRenderedRelaySettledSig = relaySettledSig;
+        lastRenderedRowsSig = rowsSig;
         lastRenderedRowSigById = new Map(filtered.map((s, i) => [s.id, rowSigsByIndex[i]]));
         return;
       }
@@ -690,9 +728,13 @@ export function createSessionListRenderer(deps = {}) {
     lastRenderedFilterKey = filterKey;
     lastRenderedStructureKey = structureKey;
     lastRenderedBannersKey = bannersKey;
+    lastRenderedRelayTopSig = relayTopSig;
+    lastRenderedRelaySettledSig = relaySettledSig;
+    lastRenderedRowsSig = rowsSig;
     lastRenderedRowSigById = new Map(filtered.map((s, i) => [s.id, rowSigsByIndex[i]]));
     const prevScrollTop = viewport.scrollTop || 0;
     const bannersHtml = buildBannersHtml();
+    const relayTopHtml = renderHomeTopRelaysHtml();
 
     const rowsHtml = filtered.map((s, idx) => renderSingleRowHtml(s, idx, { includeGroupHeader: true })).join('');
 
@@ -753,6 +795,7 @@ export function createSessionListRenderer(deps = {}) {
     const settledRelaysHtml = renderHomeSettledRelaysHtml();
     viewport.innerHTML = `
         <div class="list-banners-slot">${bannersHtml}</div>
+        <div class="list-relay-top-slot">${relayTopHtml}</div>
         <div class="session-list">
           ${rowsHtml || emptyStateHtml}
         </div>

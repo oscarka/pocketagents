@@ -52,6 +52,7 @@ export function createChatReadingAndNavController(deps = {}) {
     trackOverlay = () => { },
     dismissOverlay = (_k, fn) => fn?.(),
     onBeforeCloseChat = () => { },
+    onUserNavigate = () => { },
     closeSheet = () => { },
     maybeShowSwipeHint = () => { },
     stopVoiceInput = () => { },
@@ -72,7 +73,6 @@ export function createChatReadingAndNavController(deps = {}) {
 
   let chatPaintSyncTimer = null;
   let chatDomReleaseTimer = null;
-  let postExitListSyncTimer = null;
   let readingPersistTimer = null;
   let readingBookmarksDirty = false;
   let completedReadingDirty = false;
@@ -637,9 +637,8 @@ export function createChatReadingAndNavController(deps = {}) {
       clearTimeout(chatDomReleaseTimer);
       chatDomReleaseTimer = null;
     }
-    if (postExitListSyncTimer) {
-      clearTimeout(postExitListSyncTimer);
-      postExitListSyncTimer = null;
+    if (!opts.fromPushSync) {
+      try { onUserNavigate(); } catch { }
     }
     const found = findSessionGlobal(sessionId);
     if (!found) return;
@@ -868,6 +867,7 @@ export function createChatReadingAndNavController(deps = {}) {
   }
 
   function rawCloseChat() {
+    try { onUserNavigate(); } catch { }
     try { onBeforeCloseChat?.(); } catch { }
     if (chatPaintSyncTimer) {
       clearTimeout(chatPaintSyncTimer);
@@ -895,7 +895,9 @@ export function createChatReadingAndNavController(deps = {}) {
     teardownMediaElementsIn(documentRef?.getElementById?.('chatMessages'));
     artifactsExpandedSessionIds.clear();
     filesExpandedSessionIds.clear();
-    documentRef?.getElementById('chatFullscreen')?.classList.remove('open');
+    // Reconcile the session list BEFORE removing `.open` (while `#chatFullscreen` still covers the
+    // viewport prior to the first slide-out paint frame), so rows NEVER jump 300ms later right
+    // underneath the user's thumb! Then freeze incoming SSE list mutations during the 240ms slide-out.
     documentRef?.body?.classList?.remove('mobile-chat-open');
     setScrollBottomVisible(false);
     const hasExistingMobileList = Boolean(
@@ -904,41 +906,13 @@ export function createChatReadingAndNavController(deps = {}) {
       typeof windowRef.requestAnimationFrame === 'function' &&
       documentRef?.getElementById?.('mainViewport')?.querySelector?.('.session-list')
     );
-    const syncListAfterExit = () => {
-      if (isChatStageCurrentlyOpen()) return;
-      if (!isDesktopSplitLayout() && isListUserScrolling()) {
-        deferListRenderWhileScrolling(() => {
-          if (isChatStageCurrentlyOpen()) return;
-          const settled = getNormalizedSessions();
-          renderProjectStrip(settled);
-          renderSessionList(settled);
-          getTriageCtrl()?.onStateUpdated?.();
-        });
-        return;
-      }
-      const nextSessions = getNormalizedSessions();
-      renderProjectStrip(nextSessions);
-      renderSessionList(nextSessions);
-      getTriageCtrl()?.onStateUpdated?.();
-    };
-    if (postExitListSyncTimer) {
-      clearTimeout(postExitListSyncTimer);
-      postExitListSyncTimer = null;
-    }
+    const nextSessions = getNormalizedSessions();
+    renderProjectStrip(nextSessions);
+    renderSessionList(nextSessions);
+    getTriageCtrl()?.onStateUpdated?.();
+    documentRef?.getElementById('chatFullscreen')?.classList.remove('open');
     if (hasExistingMobileList) {
-      // Keep the entire 240ms slide-out animation 100% immune to incoming SSE list/chrome DOM mutations;
-      // reconcile cleanly once the slide-out completes (or wait until scrolling stops if thumb already landed).
       freezeListForExitTransition(290);
-      const setT = windowRef.setTimeout || setTimeout;
-      postExitListSyncTimer = setT(() => {
-        postExitListSyncTimer = null;
-        syncListAfterExit();
-      }, 300);
-      if (typeof postExitListSyncTimer?.unref === 'function') {
-        postExitListSyncTimer.unref();
-      }
-    } else {
-      syncListAfterExit();
     }
     // Release heavy chat DOM nodes and put `#chatFullscreen` into `display: none` (`chat-dormant`)
     // ONLY once the 240ms slide-out finishes AND the user is NOT actively scrolling the session list,

@@ -1,0 +1,353 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync, existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+import { createSessionListRenderer } from '../../hub/web/src/features/session-list-renderer.js'
+import { createOverlayRouter } from '../../hub/web/src/ui/overlay-router.js'
+import { createChatReadingAndNavController } from '../../hub/web/src/chat/chat-reading-and-nav.js'
+
+test('Relay progress ticks update ONLY .list-relay-top-slot via Fast Path 1 without touching banners or session rows', () => {
+  let clock = 1_775_000_000_000
+  const hostObj = { hostId: 'mac-air', hostName: 'MacAir', online: true, lastSeen: clock }
+  const sessions = [
+    {
+      id: 'agy-ide:builder-1',
+      hostId: 'mac-air',
+      hostName: 'MacAir',
+      hostOnline: true,
+      harness: 'antigravity-ide',
+      harnessLabel: 'IDE',
+      title: 'pet-med 开发机',
+      project: 'pet-med',
+      status: 'running',
+      lastRole: 'assistant',
+      lastPreview: '第1步构建中',
+      timeLabel: '刚刚',
+      updatedAt: clock,
+      pinned: false,
+    },
+    {
+      id: 'agy-ide:other-2',
+      hostId: 'mac-air',
+      hostName: 'MacAir',
+      hostOnline: true,
+      harness: 'antigravity-ide',
+      harnessLabel: 'IDE',
+      title: '其他对话',
+      project: 'demo',
+      status: 'idle',
+      lastRole: 'assistant',
+      lastPreview: '已完成',
+      timeLabel: '5分钟前',
+      updatedAt: clock - 300_000,
+      pinned: false,
+    },
+  ]
+
+  let relayState = {
+    id: 'rly-1',
+    status: 'ACTIVE',
+    isTopPinned: true,
+    currentRound: 1,
+    maxRounds: 10,
+    nextTurnRole: 'verifier',
+    pendingApprovalCount: 0,
+    builder: { sessionId: 'agy-ide:builder-1' },
+    verifier: { sessionId: '' },
+    updatedAt: clock,
+  }
+
+  let viewportRebuilds = 0
+  let bannerWrites = 0
+  let relayTopWrites = 0
+  let relaySettledWrites = 0
+  let rowQueryCalls = 0
+  let rowReplaces = 0
+
+  const makeSlot = onWrite => {
+    let val = ''
+    return {
+      get innerHTML() { return val },
+      set innerHTML(v) { val = String(v); onWrite(val) },
+    }
+  }
+  const bannersSlot = makeSlot(() => { bannerWrites += 1 })
+  const relayTopSlot = makeSlot(() => { relayTopWrites += 1 })
+  const relaySettledSlot = makeSlot(() => { relaySettledWrites += 1 })
+
+  let listEl = null
+  const makeRowNode = sid => ({
+    dataset: { sessionId: sid },
+    getAttribute: k => (k === 'data-session-id' ? sid : ''),
+    replaceWith() { rowReplaces += 1 },
+  })
+  const vp = {
+    scrollTop: 0,
+    set innerHTML(v) {
+      viewportRebuilds += 1
+      const rows = [...String(v).matchAll(/<div class="session-row[\s\S]*?data-session-id="([^"]+)"/g)].map(m => makeRowNode(m[1]))
+      listEl = {
+        children: rows,
+        querySelectorAll(sel) {
+          if (sel === '.session-row') {
+            rowQueryCalls += 1
+            return this.children
+          }
+          return []
+        },
+        querySelector() { return null },
+        insertBefore() {},
+        removeChild() {},
+      }
+    },
+    get innerHTML() { return '' },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === '.session-list') return listEl
+      if (sel === '.list-banners-slot') return bannersSlot
+      if (sel === '.list-relay-top-slot') return relayTopSlot
+      if (sel === '.list-settled-relays-slot') return relaySettledSlot
+      return null
+    },
+  }
+
+  const doc = {
+    body: { classList: { contains: () => false } },
+    getElementById: id => (id === 'mainViewport' ? vp : null),
+    createElement: () => ({
+      set innerHTML(v) { this.content = { firstElementChild: makeRowNode('patched') } },
+    }),
+  }
+
+  const renderer = createSessionListRenderer({
+    getHubState: () => ({ hosts: [hostObj], relays: [relayState], sessionReadState: {} }),
+    getNormalizedSessions: () => sessions,
+    renderHomeTopRelaysHtml: () => (relayState.isTopPinned ? `<div class="nr-home-section">R${relayState.currentRound}@${relayState.updatedAt}</div>` : ''),
+    renderHomeSettledRelaysHtml: () => (!relayState.isTopPinned ? `<div class="nr-home-section">DONE@${relayState.updatedAt}</div>` : ''),
+    documentRef: doc,
+    windowRef: { setTimeout: fn => { fn(); return 1 } },
+    now: () => clock,
+  })
+
+  // Initial full render
+  renderer.renderSessionList(sessions)
+  assert.equal(viewportRebuilds, 1)
+  assert.equal(bannerWrites, 0)
+  assert.equal(relayTopWrites, 0)
+  assert.equal(relaySettledWrites, 0)
+  assert.equal(rowQueryCalls, 0)
+
+  // Tick 1: Active Relay updates timestamp & round without changing session rows
+  clock += 2000
+  relayState = { ...relayState, currentRound: 2, updatedAt: clock }
+  renderer.renderSessionList(sessions)
+  assert.equal(viewportRebuilds, 1, 'Relay tick must NEVER rebuild viewport.innerHTML')
+  assert.equal(bannerWrites, 0, 'Relay tick must NEVER rewrite .list-banners-slot')
+  assert.equal(relaySettledWrites, 0, 'Active relay tick must NEVER rewrite .list-settled-relays-slot')
+  assert.equal(rowQueryCalls, 0, 'When no session row changed, Relay tick must skip querySelectorAll(.session-row)')
+  assert.equal(relayTopWrites, 1, 'ONLY .list-relay-top-slot should patch')
+  assert.match(relayTopSlot.innerHTML, /R2@/)
+
+  // Tick 2: Hidden relay builder preview updates -> ONLY .list-relay-top-slot patches, 0 row queries!
+  clock += 2000
+  sessions[0] = { ...sessions[0], lastPreview: '第2步验收中' }
+  renderer.renderSessionList(sessions)
+  assert.equal(viewportRebuilds, 1)
+  assert.equal(bannerWrites, 0)
+  assert.equal(relayTopWrites, 2)
+  assert.equal(rowQueryCalls, 0, 'Hidden relay sub-session preview update must not query .session-row')
+
+  // Tick 3: Relay ticks AND 1 visible session row preview changes -> patches ONLY that 1 row + relay top slot
+  clock += 2000
+  relayState = { ...relayState, updatedAt: clock }
+  sessions[1] = { ...sessions[1], lastPreview: '新的普通对话回复' }
+  renderer.renderSessionList(sessions)
+  assert.equal(viewportRebuilds, 1)
+  assert.equal(bannerWrites, 0)
+  assert.equal(relayTopWrites, 3)
+  assert.equal(rowReplaces, 1, 'Only the single mutated visible session row should be replaced')
+
+  // Tick 4: Relay transitions from active top-pinned -> settled bottom archive
+  clock += 2000
+  relayState = { ...relayState, status: 'SETTLED', isTopPinned: false, updatedAt: clock }
+  renderer.renderSessionList(sessions)
+  assert.equal(viewportRebuilds, 1)
+  assert.equal(bannerWrites, 0)
+  assert.equal(relayTopWrites, 4)
+  assert.equal(relayTopSlot.innerHTML, '')
+  assert.equal(relaySettledWrites, 1)
+  assert.match(relaySettledSlot.innerHTML, /DONE@/)
+})
+
+test('overlay-router handles fast close -> immediate reopen before async history.back() popstate lands without history desync', () => {
+  const listeners = new Map()
+  const historyStack = [{ __base: true }]
+  let histIdx = 0
+  const pendingPopTasks = []
+  let pushCalls = 0
+  let backCalls = 0
+
+  const mockWin = {
+    addEventListener: (evt, fn) => {
+      if (!listeners.has(evt)) listeners.set(evt, [])
+      listeners.get(evt).push(fn)
+    },
+  }
+  const mockHistory = {
+    get state() { return historyStack[histIdx] },
+    pushState: state => {
+      pushCalls += 1
+      historyStack.splice(histIdx + 1)
+      historyStack.push(state)
+      histIdx = historyStack.length - 1
+    },
+    go: delta => {
+      backCalls += 1
+      // Queue popstate ASYNCHRONOUSLY like real Safari / WKWebView / Chrome!
+      pendingPopTasks.push(() => {
+        histIdx = Math.max(0, Math.min(historyStack.length - 1, histIdx + delta))
+        for (const fn of listeners.get('popstate') || []) fn()
+      })
+    },
+    back() { this.go(-1) },
+  }
+  const flushPopstate = () => {
+    while (pendingPopTasks.length > 0) {
+      const task = pendingPopTasks.shift()
+      task()
+    }
+  }
+
+  const router = createOverlayRouter({ windowRef: mockWin, historyRef: mockHistory, documentRef: null })
+  router.attachHistoryListeners()
+
+  const events = []
+  // 1. Open Chat A
+  router.trackOverlay('chat', () => events.push('close:A'))
+  assert.equal(histIdx, 1)
+  assert.equal(pushCalls, 1)
+
+  // 2. User exits Chat A (async history.back() is now in flight!)
+  router.dismissOverlay('chat')
+  assert.deepEqual(events, ['close:A'])
+  assert.equal(backCalls, 1)
+  assert.equal(pendingPopTasks.length, 1)
+
+  // 3. BEFORE popstate fires, user immediately taps Chat B
+  router.trackOverlay('chat', () => events.push('close:B'))
+  assert.equal(pushCalls, 1, 'must NOT call pushState while prior history.back() is still in flight')
+  assert.equal(router.overlayStack.length, 1)
+
+  // 4. Async popstate from Chat A's back() finally arrives -> replays Chat B pushState cleanly!
+  flushPopstate()
+  assert.equal(pushCalls, 2)
+  assert.equal(histIdx, 1)
+  assert.equal(historyStack.length, 2, 'must leave ZERO stale forward entries in browser history')
+  assert.equal(mockHistory.state.__dshOverlay, 'chat')
+  assert.equal(mockHistory.state.__dshDepth, 1)
+  assert.deepEqual(events, ['close:A'], 'popstate from Chat A must NEVER prematurely close Chat B')
+
+  // 5. Fast close B -> open C -> immediately close C all BEFORE popstate lands -> zero extra back()
+  router.dismissOverlay('chat')
+  assert.deepEqual(events, ['close:A', 'close:B'])
+  assert.equal(backCalls, 2)
+  router.trackOverlay('chat', () => events.push('close:C'))
+  router.dismissOverlay('chat')
+  assert.deepEqual(events, ['close:A', 'close:B', 'close:C'])
+  assert.equal(backCalls, 2, 'dismissing an unpushed queued overlay must NOT trigger an extra history.back()')
+  flushPopstate()
+  assert.equal(histIdx, 0)
+  assert.equal(router.overlayStack.length, 0)
+})
+
+test('rawCloseChat reconciles session list immediately BEFORE removing .open (eliminates 300ms post-exit row jump) and signals onUserNavigate', () => {
+  const order = []
+  let activeSid = ''
+  const bodyClasses = new Set()
+  const chatClasses = new Set()
+  const navEvents = []
+  let freezeMs = 0
+
+  const sessionA = {
+    id: 'agy-ide:chat-a',
+    hostId: 'h1',
+    title: 'Chat A',
+    project: 'demo',
+    status: 'idle',
+    updatedAt: 1000,
+    transcript: [],
+  }
+
+  const doc = {
+    body: {
+      classList: {
+        add: c => bodyClasses.add(c),
+        remove: c => { bodyClasses.delete(c); if (c === 'mobile-chat-open') order.push('remove:mobile-chat-open') },
+        contains: c => bodyClasses.has(c),
+      },
+    },
+    getElementById: id => {
+      if (id === 'chatFullscreen') {
+        return {
+          style: {},
+          offsetWidth: 390,
+          classList: {
+            add: c => chatClasses.add(c),
+            remove: c => { chatClasses.delete(c); if (c === 'open') order.push('remove:chat.open') },
+            contains: c => chatClasses.has(c),
+          },
+        }
+      }
+      if (id === 'mainViewport') {
+        return { querySelector: sel => (sel === '.session-list' ? {} : null) }
+      }
+      return null
+    },
+  }
+
+  const nav = createChatReadingAndNavController({
+    isDemoMode: true,
+    getActiveSessionId: () => activeSid,
+    setActiveSession: sid => { activeSid = sid },
+    findSessionGlobal: id => (id === sessionA.id ? { session: sessionA, host: { hostId: 'h1' } } : null),
+    getNormalizedSessions: () => [sessionA],
+    renderSessionList: () => order.push('renderSessionList'),
+    renderProjectStrip: () => order.push('renderProjectStrip'),
+    freezeListForExitTransition: ms => { freezeMs = ms; order.push(`freeze:${ms}`) },
+    onUserNavigate: () => navEvents.push('nav'),
+    documentRef: doc,
+    windowRef: { innerWidth: 390, requestAnimationFrame: () => {}, setTimeout: () => 1 },
+    storage: null,
+  })
+
+  // Push-triggered open does NOT count as manual user navigation
+  nav.openChat(sessionA.id, { fromPushSync: true })
+  assert.equal(navEvents.length, 0, 'fromPushSync open must not invalidate its own push sync epoch')
+
+  // Manual open DOES count as user navigation
+  nav.openChat(sessionA.id)
+  assert.equal(navEvents.length, 1)
+
+  order.length = 0
+  nav.rawCloseChat()
+  assert.equal(navEvents.length, 2, 'rawCloseChat must signal onUserNavigate to cancel stale push callbacks')
+  assert.equal(freezeMs, 290, 'exit animation freeze must still protect 240ms slide-out from SSE')
+  const listIdx = order.indexOf('renderSessionList')
+  const closeOpenIdx = order.indexOf('remove:chat.open')
+  assert.ok(listIdx >= 0 && closeOpenIdx > listIdx, `list must reconcile BEFORE chatFullscreen.open is removed, got: ${order.join(' -> ')}`)
+})
+
+test('controller push sync epoch guards against stale onAfterFetch hijack and iOS shell disables conflicting native back/forward swipe', () => {
+  const ctrlSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  assert.match(ctrlSrc, /let userNavigationEpoch = 0;/)
+  assert.match(ctrlSrc, /let latestPushSyncSeq = 0;/)
+  assert.match(ctrlSrc, /onUserNavigate:\s*\(\)\s*=>\s*markUserNavigated\(\)/)
+  assert.match(ctrlSrc, /if \(pushSyncSeq !== latestPushSyncSeq \|\| userNavigationEpoch !== pushNavEpoch\) \{\s*return;\s*\}/)
+
+  const swiftPath = resolve(process.cwd(), 'ios-local-shell/PocketAgentsShell/WebShellView.swift')
+  if (existsSync(swiftPath)) {
+    const swiftSrc = readFileSync(swiftPath, 'utf8')
+    assert.match(swiftSrc, /webView\.allowsBackForwardNavigationGestures = false/)
+  }
+})
