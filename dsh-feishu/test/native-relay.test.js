@@ -385,12 +385,35 @@ test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guard
     const videoUrl = detailRes.data.relay.turns.find(t => t.videoStreamUrl)?.videoStreamUrl
     assert.ok(videoUrl && !videoUrl.includes('mediaTicket='), `Expected &mt= query param, got ${videoUrl}`)
 
-    // 13. Boss settles (merge) -> leaves top section immediately (isTopPinned: false, status: SETTLED)!
-    const settleRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/settle`, { action: 'merge' })
+    // 13. Boss clicks "合并到 main" -> stays top-pinned while merging, captures merge commit SHA when builder finishes, then archives cleanly!
+    const mergeRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/settle`, { action: 'merge' })
+    assert.equal(mergeRes.status, 200)
+    assert.equal(mergeRes.data.relay.status, RELAY_STATUS.APPROVED)
+    assert.equal(mergeRes.data.relay.isTopPinned, true, 'card must stay visible at top while merging')
+    assert.equal(mergeRes.data.relay.cleanupStatus.mergeState, 'merging')
+
+    // Builder finishes git merge and reports merge commit SHA ac56c18
+    const mergeDone = await srv.hub.nativeRelay.handleTaskCompleted({
+      hostId: 'mac-air',
+      agentId: builderSessionId,
+      lastOutput: '已将独立分支安全合并回 main，最终合并 Commit：`ac56c18`。',
+    })
+    assert.equal(mergeDone.handled, true)
+    assert.equal(mergeDone.action, 'merged_to_main')
+    assert.equal(mergeDone.commitSha, 'ac56c18')
+    const mergedDetail = await apiJson(baseUrl, token, 'GET', `/api/relay/tasks/${relayId}`)
+    assert.equal(mergedDetail.data.relay.isTopPinned, true, 'merged confirmation card stays pinned until boss archives or 24h auto-sink')
+    assert.equal(mergedDetail.data.relay.cleanupStatus.mergeState, 'merged')
+    assert.equal(mergedDetail.data.relay.cleanupStatus.mergedToMain, true)
+    assert.equal(mergedDetail.data.relay.cleanupStatus.mergedCommitSha, 'ac56c18')
+
+    // Boss clicks archive -> leaves top section cleanly (isTopPinned: false, status: SETTLED)
+    const settleRes = await apiJson(baseUrl, token, 'POST', `/api/relay/tasks/${relayId}/settle`, { action: 'archive' })
     assert.equal(settleRes.status, 200)
     assert.equal(settleRes.data.relay.status, RELAY_STATUS.SETTLED)
     assert.equal(settleRes.data.relay.isTopPinned, false)
     assert.equal(settleRes.data.relay.cleanupStatus.mergedToMain, true)
+    assert.equal(settleRes.data.relay.cleanupStatus.mergedCommitSha, 'ac56c18')
 
     // 14. Verify 24h auto-settle & 8-min timeout watchdog on another task
     const r2 = srv.hub.nativeRelay.store.createRelay({
@@ -577,25 +600,62 @@ test('Pre-launch Git remote verification refuses silent downgrade, activity-awar
   hub.nativeRelay.runWatchdog(fakeNow)
   assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.ACTIVE)
 
-  // 4. Stream EOF interruption pauses fast after 30s grace with STREAM_INTERRUPTED instead of waiting 8 min
+  // 4. Transient running API error (attempt 1) NEVER false-pauses while steps keep advancing,
+  //    genuinely frozen running stream error pauses after 90s, and auto-heals if builder later finishes with <<<RELAY_HANDOFF>>>!
   hub.nativeRelay.handleHostHeartbeat('mac-air', {
     hostId: 'mac-air',
     lastSeen: fakeNow,
     bridgeState: {
-      tasks: [{ id: 'agy-ide:builder-live', status: 'running', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
+      tasks: [{ id: 'agy-ide:builder-live', status: 'running', sessionRev: '10:running', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
     },
   })
-  assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.ACTIVE) // still in 30s grace
-  fakeNow += 35_000
+  assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.ACTIVE)
+  // 40s later, sessionRev advanced (auto-retry succeeded and kept working!) -> MUST STAY ACTIVE!
+  fakeNow += 40_000
   hub.nativeRelay.handleHostHeartbeat('mac-air', {
     hostId: 'mac-air',
     lastSeen: fakeNow,
     bridgeState: {
-      tasks: [{ id: 'agy-ide:builder-live', status: 'running', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
+      tasks: [{ id: 'agy-ide:builder-live', status: 'running', sessionRev: '14:running', runningSummary: 'Editing petPlanEngine.cjs', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
+    },
+  })
+  assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.ACTIVE, 'advancing running session must NEVER false-pause on stale attempt-1 error text')
+
+  // Truly frozen on stream error with ZERO progress for 95s -> pauses with STREAM_INTERRUPTED
+  fakeNow += 95_000
+  hub.nativeRelay.handleHostHeartbeat('mac-air', {
+    hostId: 'mac-air',
+    lastSeen: fakeNow,
+    bridgeState: {
+      tasks: [{ id: 'agy-ide:builder-live', status: 'running', sessionRev: '14:running', runningSummary: 'Editing petPlanEngine.cjs', lastOutput: '⚠️ 执行中断：API error (attempt 1): stream reading error: unexpected EOF', transcript: [] }],
     },
   })
   assert.equal(hub.nativeRelay.store.get(rId).status, RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA)
   assert.equal(hub.nativeRelay.store.get(rId).pauseCode, 'STREAM_INTERRUPTED')
+
+  // Auto-heal: builder later finishes on its own and emits fresh <<<RELAY_HANDOFF>>> -> auto-resumes & dispatches Verifier!
+  fakeNow += 5_000
+  if (hub.hosts.get('mac-air')) hub.hosts.get('mac-air').lastSeen = fakeNow
+  hub.nativeRelay.handleHostHeartbeat('mac-air', {
+    hostId: 'mac-air',
+    lastSeen: fakeNow,
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:builder-live',
+        status: 'idle',
+        turnState: 'conclusion',
+        lastOutput: '<<<RELAY_HANDOFF\n{"summary":"自愈完成修复","changed_files":["a.js"],"commit_sha":"healed123","build_status":"passed"}\n>>>',
+        transcript: [{ role: 'assistant', text: '<<<RELAY_HANDOFF\n{"summary":"自愈完成修复","changed_files":["a.js"],"commit_sha":"healed123","build_status":"passed"}\n>>>' }],
+      }],
+    },
+  })
+  await new Promise(r => setTimeout(r, 40))
+  const healedRelay = hub.nativeRelay.store.get(rId)
+  assert.equal(healedRelay.status, RELAY_STATUS.ACTIVE, 'PAUSED_TIMEOUT_OR_QUOTA must auto-heal to ACTIVE when fresh handoff arrives')
+  assert.equal(healedRelay.nextTurnRole, 'verifier', 'auto-healed handoff must advance turn to verifier')
+  assert.equal(healedRelay.currentRound, 1)
+  assert.equal(healedRelay.lastCommitSha, 'healed123')
+  assert.ok(healedRelay.silentGuards.some(g => g.code === 'AUTO_HEAL_AFTER_RETRY'))
 
   // 5. snapshot-cache preserves relays across cold-boot restore (admin) and omits for member
   const snap = buildCachedHubStateSnapshot({
@@ -711,9 +771,9 @@ test('Real Hub heartbeat -> push-service -> onTaskCompleted({ hostId, task }) ad
     verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate' },
   })
   hub.nativeRelay.store.pause(relayB.id, {
-    status: RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
-    code: 'TURN_TIMEOUT',
-    reason: '超时暂停',
+    status: RELAY_STATUS.PAUSED_MANUAL,
+    code: 'MANUAL_PAUSE',
+    reason: '手动暂停',
   })
   hub.handleHeartbeat({
     hostId: 'mac-air',

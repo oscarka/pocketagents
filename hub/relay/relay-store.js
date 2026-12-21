@@ -271,6 +271,10 @@ export class NativeRelayStore {
         verifierCloneCleaned: false,
         subSessionsArchived: false,
         mergedToMain: false,
+        mergeState: '',
+        mergedCommitSha: '',
+        mergeRequestedAt: 0,
+        mergeSummary: '',
         discarded: false,
       },
       createdAt: ts,
@@ -729,11 +733,50 @@ export class NativeRelayStore {
     return relay
   }
 
+  markMerging(id) {
+    const relay = this.get(id)
+    if (!relay) throw new RelayGuardError('NOT_FOUND', '找不到对应接力任务')
+    const now = this.now()
+    if (!relay.cleanupStatus || typeof relay.cleanupStatus !== 'object') {
+      relay.cleanupStatus = {}
+    }
+    relay.cleanupStatus.mergeState = 'merging'
+    relay.cleanupStatus.mergeRequestedAt = now
+    relay.cleanupStatus.mergeSummary = ''
+    if (relay.status === RELAY_STATUS.SETTLED) {
+      relay.status = RELAY_STATUS.APPROVED
+      relay.settledAt = 0
+    }
+    relay.updatedAt = now
+    this.persist()
+    return relay
+  }
+
+  markMerged(id, { commitSha = '', summary = '' } = {}) {
+    const relay = this.get(id)
+    if (!relay) throw new RelayGuardError('NOT_FOUND', '找不到对应接力任务')
+    const now = this.now()
+    if (!relay.cleanupStatus || typeof relay.cleanupStatus !== 'object') {
+      relay.cleanupStatus = {}
+    }
+    relay.cleanupStatus.mergedToMain = true
+    relay.cleanupStatus.mergeState = 'merged'
+    if (commitSha) relay.cleanupStatus.mergedCommitSha = String(commitSha).trim().slice(0, 40)
+    if (summary) relay.cleanupStatus.mergeSummary = String(summary).trim().slice(0, 240)
+    relay.completedAt = now
+    relay.updatedAt = now
+    this.persist()
+    return relay
+  }
+
   settle(id, { action = 'archive', cleanupResult = null } = {}) {
     const relay = this.get(id)
     if (!relay) throw new RelayGuardError('NOT_FOUND', '找不到对应接力任务')
     const now = this.now()
-    if (action === 'merge') relay.cleanupStatus.mergedToMain = true
+    if (action === 'merge') {
+      relay.cleanupStatus.mergedToMain = true
+      relay.cleanupStatus.mergeState = 'merged'
+    }
     if (action === 'discard') relay.cleanupStatus.discarded = true
     if (action === 'cleanup') {
       relay.cleanupStatus.subSessionsArchived = true
@@ -759,7 +802,12 @@ export class NativeRelayStore {
   autoSettleExpired(now = this.now()) {
     let changed = false
     for (const r of this.relays.values()) {
-      if (r.status === RELAY_STATUS.APPROVED && r.completedAt > 0 && now - r.completedAt >= AUTO_SETTLE_AFTER_MS) {
+      if (
+        r.status === RELAY_STATUS.APPROVED &&
+        r.cleanupStatus?.mergeState !== 'merging' &&
+        r.completedAt > 0 &&
+        now - r.completedAt >= AUTO_SETTLE_AFTER_MS
+      ) {
         r.status = RELAY_STATUS.SETTLED
         r.settledAt = now
         r.updatedAt = now

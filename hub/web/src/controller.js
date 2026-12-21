@@ -1296,10 +1296,13 @@ export function initHubController() {
       }
       return '';
     },
-    renderHomeSettledRelaysHtml: () => {
+    renderHomeSettledRelaysHtml: opts => {
       const st = sessionStore.getHubState();
       if (st?.role === 'member') return '';
-      if (nativeRelayCtrl) return nativeRelayCtrl.renderHomeSettledRelaysHtml();
+      if (nativeRelayCtrl) return nativeRelayCtrl.renderHomeSettledRelaysHtml(opts);
+      if (Array.isArray(st?.relays) && st.relays.length > 0) {
+        void ensureNativeRelayCtrl().then(() => renderAll());
+      }
       return '';
     },
     clearSearch: () => clearSearch(),

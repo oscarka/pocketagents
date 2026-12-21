@@ -351,3 +351,68 @@ test('controller push sync epoch guards against stale onAfterFetch hijack and iO
     assert.match(swiftSrc, /webView\.allowsBackForwardNavigationGestures = false/)
   }
 })
+
+test('SMART_RELAYS top filter pill surfaces both active and settled relays right at the top with zero empty-state noise', () => {
+  const clock = 1_775_000_000_000
+  const hostObj = { hostId: 'mac-air', hostName: 'MacAir', online: true, lastSeen: clock }
+  const sessions = [{
+    id: 'agy-ide:normal-1',
+    hostId: 'mac-air',
+    hostName: 'MacAir',
+    hostOnline: true,
+    harness: 'antigravity-ide',
+    harnessLabel: 'IDE',
+    title: '普通对话',
+    project: 'demo',
+    status: 'idle',
+    lastRole: 'assistant',
+    lastPreview: 'hello',
+    timeLabel: '刚刚',
+    updatedAt: clock,
+    pinned: false,
+  }]
+  const relays = [
+    { id: 'rly-active', status: 'ACTIVE', isTopPinned: true, currentRound: 2, maxRounds: 10, nextTurnRole: 'builder', updatedAt: clock },
+    { id: 'rly-merged', status: 'SETTLED', isTopPinned: false, currentRound: 4, maxRounds: 10, cleanupStatus: { mergedToMain: true, mergedCommitSha: 'ac56c18' }, updatedAt: clock - 1000 },
+  ]
+  let currentProject = 'ALL'
+  const stripEl = { innerHTML: '', scrollLeft: 0, children: [] }
+  let vpHtml = ''
+  const vpEl = {
+    scrollTop: 0,
+    get innerHTML() { return vpHtml },
+    set innerHTML(v) { vpHtml = String(v) },
+    addEventListener() {},
+    querySelector() { return null },
+  }
+  const doc = {
+    body: { classList: { contains: () => false } },
+    getElementById: id => (id === 'projectStrip' ? stripEl : id === 'mainViewport' ? vpEl : null),
+  }
+  let settledLimitSeen = 0
+  const renderer = createSessionListRenderer({
+    getHubState: () => ({ hosts: [hostObj], relays, sessionReadState: {} }),
+    getCurrentProject: () => currentProject,
+    getNormalizedSessions: () => sessions,
+    renderHomeTopRelaysHtml: () => '<div class="nr-home-section">ACTIVE_CARD</div>',
+    renderHomeSettledRelaysHtml: opts => {
+      settledLimitSeen = opts?.limit || 6
+      return '<div class="nr-home-section">SETTLED_MERGED_AC56C18</div>'
+    },
+    documentRef: doc,
+    windowRef: { setTimeout: fn => { fn(); return 1 } },
+    now: () => clock,
+  })
+
+  renderer.renderProjectStrip(sessions)
+  assert.match(stripEl.innerHTML, /SMART_RELAYS/, 'projectStrip must show 🔁 闭环 filter pill when relays exist')
+  assert.match(stripEl.innerHTML, /🔁 闭环 <span class="count">2<\/span>/)
+
+  currentProject = 'SMART_RELAYS'
+  renderer.renderSessionList(sessions)
+  assert.equal(settledLimitSeen, 30, 'SMART_RELAYS tab must show up to 30 settled relays instead of truncating at 6')
+  assert.match(vpHtml, /ACTIVE_CARD/)
+  assert.match(vpHtml, /SETTLED_MERGED_AC56C18/)
+  assert.doesNotMatch(vpHtml, /普通对话/, 'SMART_RELAYS view must not bury settled relays underneath ordinary chats')
+  assert.doesNotMatch(vpHtml, /暂无匹配的对话记录/, 'SMART_RELAYS view must not show empty-state noise when relays exist')
+})

@@ -166,6 +166,10 @@ export function createSessionListRenderer(deps = {}) {
     const readingBookmarks = getReadingBookmarks();
     const completedReadingSigs = getCompletedReadingSigs();
     const sessionReadState = getHubState()?.sessionReadState || null;
+    const hubStateForStrip = getHubState();
+    const relayCount = hubStateForStrip?.role === 'member'
+      ? 0
+      : (Array.isArray(hubStateForStrip?.relays) ? hubStateForStrip.relays.length : 0);
     const currentProject = getCurrentProject();
     const triageCount = sessions.filter(isTriageEligibleSession).length;
     const activeCount = sessions.filter(s => s.hostOnline !== false && (s.status === 'running' || s.status === 'approval')).length;
@@ -187,7 +191,7 @@ export function createSessionListRenderer(deps = {}) {
     if (!strip) return;
     const nowDate = new Date(now());
     const todayKey = `${nowDate.getFullYear()}-${nowDate.getMonth() + 1}-${nowDate.getDate()}`;
-    const stripKey = `${todayKey}:${currentProject}:${sessions.length}:${triageCount}:${activeCount}:${unreadCount}:${readingCount}:${agyCount}:${codexCount}:${workbuddyCount}:${doubaoCount}:${claudeCount}:${dshCount}:${projects.map(p => `${p}:${counts[p]}`).join(',')}`;
+    const stripKey = `${todayKey}:${currentProject}:${sessions.length}:${relayCount}:${triageCount}:${activeCount}:${unreadCount}:${readingCount}:${agyCount}:${codexCount}:${workbuddyCount}:${doubaoCount}:${claudeCount}:${dshCount}:${projects.map(p => `${p}:${counts[p]}`).join(',')}`;
     if (stripKey === lastRenderedStripKey && strip.children && strip.children.length > 0) return;
     lastRenderedStripKey = stripKey;
     const prevScrollLeft = strip.scrollLeft || 0;
@@ -196,6 +200,9 @@ export function createSessionListRenderer(deps = {}) {
       `<button class="filter-pill smart-pill ${currentProject === 'SMART_ACTIVE' ? 'active' : ''}" onclick="selectProject('SMART_ACTIVE')">🟢 运行中 <span class="count">${activeCount}</span></button>`,
       `<button class="filter-pill smart-pill ${currentProject === 'SMART_UNREAD' ? 'active' : ''}" onclick="selectProject('SMART_UNREAD')">🔵 已出结论 <span class="count">${unreadCount}</span></button>`,
     ];
+    if (relayCount > 0 || currentProject === 'SMART_RELAYS') {
+      smartPills.push(`<button class="filter-pill smart-pill ${currentProject === 'SMART_RELAYS' ? 'active' : ''}" onclick="selectProject('SMART_RELAYS')">🔁 闭环 <span class="count">${relayCount}</span></button>`);
+    }
     if (readingCount > 0 || currentProject === 'SMART_READING') {
       smartPills.push(`<button class="filter-pill smart-pill reading-smart-pill ${currentProject === 'SMART_READING' ? 'active' : ''}" onclick="selectProject('SMART_READING')">📖 待读 <span class="count">${readingCount}</span></button>`);
     }
@@ -290,22 +297,25 @@ export function createSessionListRenderer(deps = {}) {
         if (r?.verifier?.sessionId) relayOwnedSessionIds.add(String(r.verifier.sessionId));
       }
     }
-    const filtered = allSessions.filter(s => {
-      if (relayOwnedSessionIds.size > 0 && relayOwnedSessionIds.has(String(s.id))) return false;
-      if (currentProject === 'SMART_ACTIVE' && (s.hostOnline === false || (s.status !== 'running' && s.status !== 'approval'))) return false;
-      if (currentProject === 'SMART_UNREAD' && !s.hasUnreadConclusion && !s.isUnreadInterrupted) return false;
-      if (currentProject === 'SMART_READING' && !effectiveBmOf(s)) return false;
-      if (currentProject === 'HARNESS_DSH' && s.harness !== 'dsh') return false;
-      if (currentProject === 'HARNESS_AGY_IDE' && s.harness !== 'antigravity-ide') return false;
-      if (currentProject === 'HARNESS_CODEX' && s.harness !== 'codex') return false;
-      if (currentProject === 'HARNESS_WORKBUDDY' && s.harness !== 'workbuddy') return false;
-      if (currentProject === 'HARNESS_DOUBAO' && s.harness !== 'doubao') return false;
-      if (currentProject === 'HARNESS_CLAUDE' && s.harness !== 'claude') return false;
-      if (!['ALL', 'SMART_ACTIVE', 'SMART_UNREAD', 'SMART_READING', 'HARNESS_DSH', 'HARNESS_AGY_IDE', 'HARNESS_CODEX', 'HARNESS_WORKBUDDY', 'HARNESS_DOUBAO', 'HARNESS_CLAUDE'].includes(currentProject) && s.project !== currentProject) return false;
-      if (!q) return true;
-      const compactProj = formatCompactProjectLabel(s.project, nowDate).toLowerCase();
-      return s.title.toLowerCase().includes(q) || s.project.toLowerCase().includes(q) || compactProj.includes(q) || s.lastPreview.toLowerCase().includes(q);
-    });
+    const isRelayTabMode = currentProject === 'SMART_RELAYS';
+    const filtered = isRelayTabMode
+      ? []
+      : allSessions.filter(s => {
+        if (relayOwnedSessionIds.size > 0 && relayOwnedSessionIds.has(String(s.id))) return false;
+        if (currentProject === 'SMART_ACTIVE' && (s.hostOnline === false || (s.status !== 'running' && s.status !== 'approval'))) return false;
+        if (currentProject === 'SMART_UNREAD' && !s.hasUnreadConclusion && !s.isUnreadInterrupted) return false;
+        if (currentProject === 'SMART_READING' && !effectiveBmOf(s)) return false;
+        if (currentProject === 'HARNESS_DSH' && s.harness !== 'dsh') return false;
+        if (currentProject === 'HARNESS_AGY_IDE' && s.harness !== 'antigravity-ide') return false;
+        if (currentProject === 'HARNESS_CODEX' && s.harness !== 'codex') return false;
+        if (currentProject === 'HARNESS_WORKBUDDY' && s.harness !== 'workbuddy') return false;
+        if (currentProject === 'HARNESS_DOUBAO' && s.harness !== 'doubao') return false;
+        if (currentProject === 'HARNESS_CLAUDE' && s.harness !== 'claude') return false;
+        if (!['ALL', 'SMART_ACTIVE', 'SMART_UNREAD', 'SMART_READING', 'SMART_RELAYS', 'HARNESS_DSH', 'HARNESS_AGY_IDE', 'HARNESS_CODEX', 'HARNESS_WORKBUDDY', 'HARNESS_DOUBAO', 'HARNESS_CLAUDE'].includes(currentProject) && s.project !== currentProject) return false;
+        if (!q) return true;
+        const compactProj = formatCompactProjectLabel(s.project, nowDate).toLowerCase();
+        return s.title.toLowerCase().includes(q) || s.project.toLowerCase().includes(q) || compactProj.includes(q) || s.lastPreview.toLowerCase().includes(q);
+      });
 
     const showHostTag = currentHostId === 'ALL_HOSTS' && (hubState.hosts || []).length > 1;
     const shortHostMap = showHostTag ? buildShortHostNameMap(hubState.hosts || []) : {};
@@ -341,10 +351,10 @@ export function createSessionListRenderer(deps = {}) {
     const formatRelaySigEntry = r => {
       const bSess = r?.builder?.sessionId ? sessionByIdMap.get(String(r.builder.sessionId)) : null;
       const vSess = r?.verifier?.sessionId ? sessionByIdMap.get(String(r.verifier.sessionId)) : null;
-      return `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.pauseCode || ''}:${r.builder?.sessionId || ''}:${bSess?.status || ''}:${(bSess?.lastPreview || '').slice(0, 32)}:${r.verifier?.sessionId || ''}:${vSess?.status || ''}:${(vSess?.lastPreview || '').slice(0, 32)}:${r.updatedAt || 0}`;
+      return `${r.id}:${r.status}:${r.isTopPinned ? 1 : 0}:${r.cleanupStatus?.mergeState || ''}:${r.cleanupStatus?.mergedToMain ? 1 : 0}:${r.cleanupStatus?.mergedCommitSha || ''}:${r.currentRound}/${r.maxRounds}:${r.nextTurnRole}:${r.pendingApprovalCount || 0}:${r.pauseCode || ''}:${r.builder?.sessionId || ''}:${bSess?.status || ''}:${(bSess?.lastPreview || '').slice(0, 32)}:${r.verifier?.sessionId || ''}:${vSess?.status || ''}:${(vSess?.lastPreview || '').slice(0, 32)}:${r.updatedAt || 0}`;
     };
     const relayTopSig = `${relayReady ? 'R1' : 'R0'}:` + relaysList.filter(r => r?.isTopPinned).map(formatRelaySigEntry).join(',');
-    const relaySettledSig = `${relayReady ? 'R1' : 'R0'}:` + relaysList.filter(r => !r?.isTopPinned).map(formatRelaySigEntry).join(',');
+    const relaySettledSig = `${relayReady ? 'R1' : 'R0'}:${isRelayTabMode ? 'ALL' : '6'}:` + relaysList.filter(r => !r?.isTopPinned).map(formatRelaySigEntry).join(',');
     const relaysSig = `${relayTopSig}@@${relaySettledSig}`;
     const filterKey = `${currentHostId}:${currentProject}:${q}`;
     const listKey = `${todayKey}:${hostsSig}:${allSessions.length}:${currentProject}:${q}:${showHostTag ? 1 : 0}:${showStep6Banner ? 1 : 0}:${enrollSig}:${bannerKey}:${relaysSig}#${rowsSig}`;
@@ -551,7 +561,7 @@ export function createSessionListRenderer(deps = {}) {
       if (relaySettledSig !== lastRenderedRelaySettledSig) {
         const existingSettledSlot = viewport.querySelector?.('.list-settled-relays-slot') || null;
         if (existingSettledSlot) {
-          existingSettledSlot.innerHTML = renderHomeSettledRelaysHtml();
+          existingSettledSlot.innerHTML = renderHomeSettledRelaysHtml({ limit: isRelayTabMode ? 30 : 6 });
           if (langEn) applyLangToDom(existingSettledSlot, 'en');
         }
         lastRenderedRelaySettledSig = relaySettledSig;
@@ -741,7 +751,18 @@ export function createSessionListRenderer(deps = {}) {
     let emptyStateHtml = '';
     if (!rowsHtml) {
       const hostsCount = (hubState.hosts || []).length;
-      if (isInitialSyncPending) {
+      if (isRelayTabMode && relaysList.length > 0) {
+        emptyStateHtml = '';
+      } else if (isRelayTabMode && relaysList.length === 0) {
+        emptyStateHtml = `
+            <div style="padding:44px 20px;text-align:center;">
+              <div style="font-size:28px;margin-bottom:8px;">🔁</div>
+              <div style="font-size:14.5px;font-weight:700;color:var(--text);margin-bottom:6px;">还没有双机闭环任务</div>
+              <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">点右上角「＋ 新建对话」切换到「双机自动闭环」即可发起</div>
+              <button class="pill-action-btn primary" onclick="openNewTaskSheet()">＋ 发起双机闭环</button>
+            </div>
+          `;
+      } else if (isInitialSyncPending) {
         emptyStateHtml = `
             <div style="padding:48px 20px;text-align:center;">
               <div style="font-size:28px;margin-bottom:10px;">⚡</div>
@@ -792,7 +813,7 @@ export function createSessionListRenderer(deps = {}) {
       }
     }
 
-    const settledRelaysHtml = renderHomeSettledRelaysHtml();
+    const settledRelaysHtml = renderHomeSettledRelaysHtml({ limit: isRelayTabMode ? 30 : 6 });
     viewport.innerHTML = `
         <div class="list-banners-slot">${bannersHtml}</div>
         <div class="list-relay-top-slot">${relayTopHtml}</div>

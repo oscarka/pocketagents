@@ -9,7 +9,16 @@
 import { esc, escJsStr, formatTime } from '../utils/format.ts';
 import { buildShortHostNameMap } from '../utils/session-labels.js';
 
-function getRelayStatusLabel(status = '') {
+function getRelayStatusLabel(status = '', cleanupStatus = null) {
+  if (status === 'APPROVED') {
+    if (cleanupStatus?.mergeState === 'merging') {
+      return { text: '合并中…', tone: 'teal' };
+    }
+    if (cleanupStatus?.mergeState === 'merged' || cleanupStatus?.mergedToMain) {
+      return { text: '已合并到主干', tone: 'green' };
+    }
+    return { text: '已通过 · 待收尾', tone: 'green' };
+  }
   switch (status) {
     case 'SCOPING': return { text: '起草范围中', tone: 'teal' };
     case 'WAITING_SCOPE_CONFIRM': return { text: '待确认范围', tone: 'amber' };
@@ -22,8 +31,7 @@ function getRelayStatusLabel(status = '') {
     case 'PAUSED_MANUAL': return { text: '已暂停', tone: 'amber' };
     case 'PAUSED_MAX_ROUNDS': return { text: '已满轮待续', tone: 'amber' };
     case 'ESCALATED_TO_HUMAN': return { text: '防空转已熔断', tone: 'amber' };
-    case 'APPROVED': return { text: '已通过 · 待收尾', tone: 'green' };
-    case 'SETTLED': return { text: '已完成', tone: 'green' };
+    case 'SETTLED': return { text: cleanupStatus?.mergedToMain ? '已合并归档' : '已完成', tone: 'green' };
     case 'CANCELLED': return { text: '已放弃', tone: 'gray' };
     default: return { text: status || '就绪', tone: 'teal' };
   }
@@ -515,20 +523,26 @@ export function createNativeRelayController(deps = {}) {
     const shortOf = (hostId, hostName, fb) => shortHostMap[hostId] || hostName || fb;
 
     const cardsHtml = active.map(r => {
-      const st = getRelayStatusLabel(r.status);
+      const st = getRelayStatusLabel(r.status, r.cleanupStatus);
+      const isMerging = r.status === 'APPROVED' && r.cleanupStatus?.mergeState === 'merging';
+      const isMergedTop = r.status === 'APPROVED' && (r.cleanupStatus?.mergeState === 'merged' || r.cleanupStatus?.mergedToMain);
       const isPaused = String(r.status || '').startsWith('PAUSED_') || r.status === 'ESCALATED_TO_HUMAN';
       const cardStateCls = st.tone === 'amber' ? 'is-paused' : st.tone === 'green' ? 'is-approved' : '';
       const badgeCls = st.tone === 'amber' ? 'amber' : st.tone === 'green' ? 'green' : '';
-      const bActive = r.status === 'ACTIVE' && r.nextTurnRole === 'builder';
+      const bActive = (r.status === 'ACTIVE' && r.nextTurnRole === 'builder') || isMerging;
       const vActive = r.status === 'ACTIVE' && r.nextTurnRole === 'verifier';
       const bTask = findBoundLiveTask(r.builder?.hostId, r.builder?.sessionId);
       const vTask = findBoundLiveTask(r.verifier?.hostId, r.verifier?.sessionId);
 
-      const bFallback = bActive
-        ? '● 正在独立分支改代码与自测…'
-        : r.builder?.sessionId
-          ? (r.currentRound > 0 ? `已完成第 ${r.currentRound} 轮交棒` : '已就绪 · 独立开发会话')
-          : '正在自动新建干净开发对话…';
+      const bFallback = isMerging
+        ? `● 正在合并到 ${r.baseBranch || 'main'}…`
+        : isMergedTop
+          ? `✅ 已合并到 ${r.baseBranch || 'main'}${r.cleanupStatus?.mergedCommitSha ? ` (${r.cleanupStatus.mergedCommitSha})` : ''}`
+          : bActive
+            ? '● 正在独立分支改代码与自测…'
+            : r.builder?.sessionId
+              ? (r.currentRound > 0 ? `已完成第 ${r.currentRound} 轮交棒` : '已就绪 · 独立开发会话')
+              : '正在自动新建干净开发对话…';
       const vFallback = vActive
         ? '● 正在拉分支并执行验收…'
         : r.verifier?.sessionId
@@ -604,8 +618,9 @@ export function createNativeRelayController(deps = {}) {
     `;
   }
 
-  function renderHomeSettledRelaysHtml() {
-    const settled = getSettledRelays().slice(0, 6);
+  function renderHomeSettledRelaysHtml(opts = {}) {
+    const limit = Math.max(1, Number(opts?.limit) || 6);
+    const settled = getSettledRelays().slice(0, limit);
     if (settled.length === 0) return '';
     const hosts = Array.isArray(getHubState()?.hosts) ? getHubState().hosts : [];
     const shortHostMap = buildShortHostNameMap(hosts);
@@ -619,8 +634,9 @@ export function createNativeRelayController(deps = {}) {
         <div class="nr-home-cards-wrap">
         ${settled.map(r => {
           const isCancelled = r.status === 'CANCELLED';
+          const shaSuffix = r.cleanupStatus?.mergedCommitSha ? ` · ${r.cleanupStatus.mergedCommitSha}` : '';
           const badgeText = r.cleanupStatus?.mergedToMain
-            ? `✓ 已合并 · ${r.currentRound}轮`
+            ? `✓ 已合并${shaSuffix} · ${r.currentRound}轮`
             : isCancelled
               ? `已放弃 · ${r.currentRound}轮`
               : `✓ 已收尾 · ${r.currentRound}轮`;
@@ -657,6 +673,8 @@ export function createNativeRelayController(deps = {}) {
       r.updatedAt || 0,
       r.pendingApprovalCount || 0,
       r.pauseCode || '',
+      r.cleanupStatus?.mergeState || '',
+      r.cleanupStatus?.mergedCommitSha || '',
     ].join('|');
   }
 
@@ -955,7 +973,7 @@ export function createNativeRelayController(deps = {}) {
       return;
     }
 
-    const st = getRelayStatusLabel(r.status);
+    const st = getRelayStatusLabel(r.status, r.cleanupStatus);
     if (titleEl) titleEl.textContent = r.title;
     if (subEl) subEl.textContent = `🌿 ${r.gitBranch} · 第 ${r.currentRound}/${r.maxRounds} 轮 · ${st.text}`;
     if (navActEl) {
@@ -990,6 +1008,8 @@ export function createNativeRelayController(deps = {}) {
       latestVideoObj?.videoPath || '',
       reportShots.length,
       r.cleanupStatus?.mergedToMain ? 1 : 0,
+      r.cleanupStatus?.mergeState || '',
+      r.cleanupStatus?.mergedCommitSha || '',
     ].join('|');
 
     // Never wipe & recreate DOM (and destroy active <video> playback!) when nothing changed
@@ -1206,15 +1226,36 @@ export function createNativeRelayController(deps = {}) {
 
           <div style="background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:11.5px;color:var(--text-secondary);line-height:1.55;">
             🌿 独立分支：<strong>${esc(r.gitBranch)}</strong><br>
-            🔒 主干状态：<strong>${esc(r.baseBranch || 'main')} 零改动</strong>${r.cleanupStatus?.mergedToMain ? '（已通知合并）' : '（等你确认再合）'}<br>
+            🔒 主干状态：${
+              r.cleanupStatus?.mergeState === 'merging'
+                ? `<strong style="color:#0d7a71;">🔀 正在合并到 ${esc(r.baseBranch || 'main')}…（卡片保留在首页顶部实时跟踪）</strong>`
+                : (r.cleanupStatus?.mergeState === 'merged' || r.cleanupStatus?.mergedToMain)
+                  ? `<strong style="color:#059669;">✅ 已安全合并到 ${esc(r.baseBranch || 'main')}${r.cleanupStatus?.mergedCommitSha ? `（commit <code>${esc(r.cleanupStatus.mergedCommitSha)}</code>）` : ''}</strong>`
+                  : `<strong>${esc(r.baseBranch || 'main')} 零改动</strong>（等你确认再合）`
+            }<br>
             💻 协作双机：${esc(r.builder?.hostName || '')} ⇄ ${esc(r.verifier?.hostName || '')}
           </div>
-          <div class="nr-btn-row">
-            <button type="button" class="nr-btn primary" onclick="settleActiveRelay('merge')">🔀 满意，合并到 ${esc(r.baseBranch || 'main')} / 提 PR</button>
-          </div>
+          ${r.cleanupStatus?.mergeState === 'merging' ? `
+            <div class="nr-btn-row">
+              <button type="button" class="nr-btn primary" disabled style="opacity:0.72;cursor:wait;">⏳ 正在合并到 ${esc(r.baseBranch || 'main')}…</button>
+              <button type="button" class="nr-btn teal" onclick="openRelaySubChat('builder')">🔵 看合并进度 ›</button>
+            </div>
+          ` : (r.cleanupStatus?.mergeState === 'merged' || r.cleanupStatus?.mergedToMain) ? `
+            ${r.status !== 'SETTLED' ? `
+              <div class="nr-btn-row">
+                <button type="button" class="nr-btn primary" onclick="settleActiveRelay('archive')">✓ 收起归档（可在顶部「🔁 闭环」随时回看）</button>
+              </div>
+            ` : ''}
+          ` : `
+            <div class="nr-btn-row">
+              <button type="button" class="nr-btn primary" onclick="settleActiveRelay('merge')">🔀 满意，合并到 ${esc(r.baseBranch || 'main')} / 提 PR</button>
+            </div>
+          `}
           <div class="nr-btn-row">
             <button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 还有想改的（续轮）</button>
-            <button type="button" class="nr-btn" onclick="settleActiveRelay('cleanup')">🧹 归档并清理临时副本</button>
+            ${r.status !== 'SETTLED'
+              ? `<button type="button" class="nr-btn" onclick="settleActiveRelay('cleanup')">🧹 归档并清理临时副本</button>`
+              : ''}
           </div>
         </div>
       `);

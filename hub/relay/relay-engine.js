@@ -16,11 +16,28 @@ import {
 } from './relay-store.js'
 
 const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes genuine inactivity stall watchdog (when zero session progress)
-const STREAM_ERR_GRACE_MS = 30 * 1000 // 30s grace for upstream stream error self-retry before fast-pausing
+const STREAM_ERR_GRACE_MS = 30 * 1000 // 30s grace when idle on upstream stream error before fast-pausing
+const RUNNING_STREAM_ERR_FREEZE_MS = 90 * 1000 // 90s frozen-with-zero-progress threshold when status is still running (allows Antigravity built-in attempt 1/2 retries!)
 const IDLE_NO_HANDOFF_GRACE_MS = 45 * 1000 // 45s grace after running->idle without handoff block before hydrating/checking
 const CATCHUP_SETTLE_MS = 20 * 1000 // 20s settle window after dispatch so stale idle heartbeats never re-fire
 const ACTIVITY_PERSIST_INTERVAL_MS = 30 * 1000 // throttle persisting live running progress into relay.lastActivityAt
 const GIT_CHECK_CACHE_TTL_MS = 15 * 1000
+
+function extractMergeCommitSha(text = '', prevCommitSha = '') {
+  const raw = String(text || '')
+  if (!raw) return ''
+  const prev = String(prevCommitSha || '').trim().toLowerCase()
+  const labeled = /(?:最终合并\s*commit|合并\s*commit|merge\s+commit|commit(?:\s+sha)?|sha)\s*[：:=]?\s*`?([0-9a-f]{7,12})`?/i.exec(raw)
+  if (labeled && labeled[1] && !/^\d+$/.test(labeled[1])) {
+    return labeled[1]
+  }
+  const backticked = [...raw.matchAll(/`([0-9a-f]{7,12})`/gi)]
+    .map(m => m[1])
+    .filter(h => !/^\d+$/.test(h))
+  const fresh = backticked.find(h => h.toLowerCase() !== prev)
+  if (fresh) return fresh
+  return backticked[0] || ''
+}
 
 function makeReplyFingerprint(text = '') {
   const clean = String(text || '').trim()
@@ -773,23 +790,36 @@ export class NativeRelayEngine {
               : null
 
             if (errHit) {
-              if (!prev.errorSeenAt) prev.errorSeenAt = now
-              prev.sig = sig
-              this._turnActivityMap.set(relay.id, prev)
-              if (now - prev.errorSeenAt >= STREAM_ERR_GRACE_MS) {
-                const isAuth = errHit.code === 'GIT_AUTH_REQUIRED'
-                this.store.pause(relay.id, {
-                  status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
-                  code: errHit.code,
-                  reason: errHit.message,
-                })
-                this._turnActivityMap.delete(relay.id)
-                this._pushPhoneAlert({
-                  title: `⚠️ 本轮执行中断 · ${relay.title}`,
-                  body: errHit.message,
-                  relayId: relay.id,
-                })
-                this._notifyStateChanged('relay_stream_error')
+              const sigChanged = Boolean(prev.sig && sig !== prev.sig)
+              if (isRunning && sigChanged) {
+                // Antigravity is still running and steps/output moved (e.g. attempt 1 retry succeeded!):
+                // NEVER false-pause while the session is actively making progress!
+                prev.sawRunning = true
+                prev.errorSeenAt = now
+                prev.lastChangedAt = now
+                prev.sig = sig
+                this._turnActivityMap.set(relay.id, prev)
+              } else {
+                if (!prev.errorSeenAt) prev.errorSeenAt = now
+                prev.sig = sig
+                if (isRunning) prev.sawRunning = true
+                this._turnActivityMap.set(relay.id, prev)
+                const errGraceMs = isRunning ? RUNNING_STREAM_ERR_FREEZE_MS : STREAM_ERR_GRACE_MS
+                if (now - prev.errorSeenAt >= errGraceMs) {
+                  const isAuth = errHit.code === 'GIT_AUTH_REQUIRED'
+                  this.store.pause(relay.id, {
+                    status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+                    code: errHit.code,
+                    reason: errHit.message,
+                  })
+                  this._turnActivityMap.delete(relay.id)
+                  this._pushPhoneAlert({
+                    title: `⚠️ 本轮执行中断 · ${relay.title}`,
+                    body: errHit.message,
+                    relayId: relay.id,
+                  })
+                  this._notifyStateChanged('relay_stream_error')
+                }
               }
             } else {
               prev.errorSeenAt = 0
@@ -835,6 +865,86 @@ export class NativeRelayEngine {
                   void this.handleTaskCompleted({ hostId, task: activeTask })
                 }
               }
+            }
+          }
+        }
+      }
+
+      // 1b. Auto-heal PAUSED_TIMEOUT_OR_QUOTA if the bound role's session recovered on its own
+      // and emitted a fresh, unconsumed structured relay block! (Never overrides manual/max/dispute pauses.)
+      if (
+        relay.status === RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA &&
+        (relay.nextTurnRole === 'builder' || relay.nextTurnRole === 'verifier') &&
+        !this._completingRelays.has(relay.id)
+      ) {
+        const healRole = relay.nextTurnRole
+        const healSlot = relay[healRole]
+        if (healSlot?.hostId === hostId && healSlot?.sessionId) {
+          const healTask = tasks.find(t => t && !t.ownerMemberId && String(t.id) === healSlot.sessionId)
+          const healStatus = String(healTask?.status || '').toLowerCase()
+          const healIdle = healStatus === 'idle' || healStatus === 'completed'
+          if (healTask && healIdle) {
+            const latestText = this._extractFullAssistantReply(hostId, healTask.id, { task: healTask })
+            const expectedMarker = healRole === 'verifier'
+              ? /<<<(?:RELAY|AGENT_BOARD)_(?:REVIEW|DISPUTE|BLOCKER)\b/i
+              : /<<<(?:RELAY|AGENT_BOARD)_(?:HANDOFF|DISPUTE|BLOCKER)\b/i
+            if (expectedMarker.test(latestText) && !isReplyAlreadyConsumed(relay, healRole, latestText)) {
+              this.store.update(relay.id, r => {
+                r.status = RELAY_STATUS.ACTIVE
+                r.pauseCode = ''
+                r.pauseReason = ''
+                r.pauseDetail = ''
+                r.silentGuards.push({
+                  code: 'AUTO_HEAL_AFTER_RETRY',
+                  message: '上游自动重试已恢复并交出完整结果，已自动解冻继续接力',
+                  at: now,
+                })
+                r.lastActivityAt = now
+                r.updatedAt = now
+              })
+              this._notifyStateChanged('relay_auto_healed')
+              void this.handleTaskCompleted({ hostId, task: healTask })
+            }
+          }
+        }
+      }
+
+      // 1c. Live merge-to-main tracking: once builder completes merging, record commit SHA and mark merged
+      if (
+        relay.status === RELAY_STATUS.APPROVED &&
+        relay.cleanupStatus?.mergeState === 'merging' &&
+        relay.builder?.hostId === hostId &&
+        relay.builder?.sessionId
+      ) {
+        const mergeTask = tasks.find(t => t && !t.ownerMemberId && String(t.id) === relay.builder.sessionId)
+        if (mergeTask) {
+          const mStatus = String(mergeTask.status || '').toLowerCase()
+          const mergeReqAt = Number(relay.cleanupStatus.mergeRequestedAt || 0)
+          const mergeTrackKey = `${relay.id}:merge`
+          const prevM = this._turnActivityMap.get(mergeTrackKey) || { sawRunning: false, mergeReqAt }
+          if (prevM.mergeReqAt !== mergeReqAt) {
+            prevM.sawRunning = false
+            prevM.mergeReqAt = mergeReqAt
+          }
+          if (mStatus === 'running') {
+            prevM.sawRunning = true
+            this._turnActivityMap.set(mergeTrackKey, prevM)
+          } else if (
+            (mStatus === 'idle' || mStatus === 'completed') &&
+            (prevM.sawRunning || (Number(mergeTask.updatedAt || 0) > mergeReqAt + 1000))
+          ) {
+            const replyText = this._extractFullAssistantReply(hostId, mergeTask.id, { task: mergeTask })
+            if (/(?:合并|merge|merged|pull\s+request|\bPR\b)/i.test(replyText)) {
+              const sha = extractMergeCommitSha(replyText, relay.lastCommitSha)
+              const firstLine = replyText.split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+              this.store.markMerged(relay.id, { commitSha: sha, summary: firstLine.slice(0, 180) })
+              this._turnActivityMap.delete(mergeTrackKey)
+              this._pushPhoneAlert({
+                title: `✅ 已合并到 ${relay.baseBranch || 'main'}${sha ? ` (${sha})` : ''} · ${relay.title}`,
+                body: firstLine.slice(0, 140) || '分支已安全合并完成，可随时在首页「🔁 闭环」查看报告。',
+                relayId: relay.id,
+              })
+              this._notifyStateChanged('relay_merged')
             }
           }
         }
@@ -914,8 +1024,60 @@ export class NativeRelayEngine {
     if (!match) return { handled: false }
 
     const { relay, role } = match
-    if (relay.status !== RELAY_STATUS.ACTIVE && relay.status !== RELAY_STATUS.SCOPING) {
-      return { handled: false, ignored: `status=${relay.status}` }
+    // Live merge completion hook: if boss clicked "合并到 main" and builder just finished merging
+    if (
+      relay.status === RELAY_STATUS.APPROVED &&
+      relay.cleanupStatus?.mergeState === 'merging' &&
+      role === 'builder'
+    ) {
+      const hydratedMergeText = await this._hydrateFullReplyIfTruncated(hostId, agentId, lastOutput, task)
+      if (/(?:合并|merge|merged|pull\s+request|\bPR\b)/i.test(hydratedMergeText)) {
+        const sha = extractMergeCommitSha(hydratedMergeText, relay.lastCommitSha)
+        const firstLine = hydratedMergeText.split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+        this.store.markMerged(relay.id, { commitSha: sha, summary: firstLine.slice(0, 180) })
+        this._turnActivityMap.delete(`${relay.id}:merge`)
+        this._pushPhoneAlert({
+          title: `✅ 已合并到 ${relay.baseBranch || 'main'}${sha ? ` (${sha})` : ''} · ${relay.title}`,
+          body: firstLine.slice(0, 140) || '分支已安全合并完成，可随时在首页「🔁 闭环」查看报告。',
+          relayId: relay.id,
+        })
+        this._notifyStateChanged('relay_merged')
+        return { handled: true, action: 'merged_to_main', commitSha: sha }
+      }
+      return { handled: false, ignored: 'status=APPROVED_MERGING' }
+    }
+
+    // Auto-heal PAUSED_TIMEOUT_OR_QUOTA if active role recovered & emitted a fresh unconsumed relay block
+    if (
+      relay.status === RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA &&
+      role === relay.nextTurnRole &&
+      !this._completingRelays.has(relay.id)
+    ) {
+      const expectedMarker = role === 'verifier'
+        ? /<<<(?:RELAY|AGENT_BOARD)_(?:REVIEW|DISPUTE|BLOCKER)\b/i
+        : /<<<(?:RELAY|AGENT_BOARD)_(?:HANDOFF|DISPUTE|BLOCKER)\b/i
+      if (expectedMarker.test(lastOutput) && !isReplyAlreadyConsumed(relay, role, lastOutput)) {
+        const now = this.now()
+        this.store.update(relay.id, r => {
+          r.status = RELAY_STATUS.ACTIVE
+          r.pauseCode = ''
+          r.pauseReason = ''
+          r.pauseDetail = ''
+          r.silentGuards.push({
+            code: 'AUTO_HEAL_AFTER_RETRY',
+            message: '上游自动重试已恢复并交出完整结果，已自动解冻继续接力',
+            at: now,
+          })
+          r.lastActivityAt = now
+          r.updatedAt = now
+        })
+        this._notifyStateChanged('relay_auto_healed')
+      }
+    }
+
+    const activeRelay = this.store.get(relay.id)
+    if (!activeRelay || (activeRelay.status !== RELAY_STATUS.ACTIVE && activeRelay.status !== RELAY_STATUS.SCOPING)) {
+      return { handled: false, ignored: `status=${activeRelay?.status || relay.status}` }
     }
     if (this._completingRelays.has(relay.id)) {
       return { handled: false, ignored: 'in_flight' }
@@ -1341,6 +1503,13 @@ export class NativeRelayEngine {
     if (relay.currentRound >= relay.maxRounds) {
       return { ok: false, error: `当前已满 ${relay.maxRounds} 轮，请先点击「＋ 续轮」追加轮数` }
     }
+    if (!note && !switchModel && this._completingRelays.has(id)) {
+      return {
+        ok: true,
+        relay: this.getRelayDetail(id),
+        toast: '✅ 正在自动接住刚完成的交棒，无需重复触发！',
+      }
+    }
     this.store.update(id, r => {
       // Restore proper builder/verifier role when resuming from ESCALATED_TO_HUMAN or PAUSED_MAX_ROUNDS
       if (r.nextTurnRole !== 'builder' && r.nextTurnRole !== 'verifier') {
@@ -1446,6 +1615,15 @@ export class NativeRelayEngine {
         fromCopilot: true,
         relayId: relay.id,
       })
+      // Keep the card visible at the top while merging so the boss sees live progress -> merged commit SHA
+      // instead of the card vanishing the instant they click "合并到 main"!
+      const merging = this.store.markMerging(id)
+      this._notifyStateChanged('relay_merging')
+      return {
+        ok: true,
+        relay: this.getRelayDetail(merging.id),
+        toast: `🔀 已通知开发机合并到 ${relay.baseBranch || 'main'}，卡片将留在顶部实时显示合并进度`,
+      }
     }
 
     if (action === 'cleanup' || cleanupWorkspaces) {
