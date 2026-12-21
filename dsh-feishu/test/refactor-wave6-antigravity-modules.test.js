@@ -90,6 +90,66 @@ test('Wave 6 approval-and-tools: pure approval builder, question normalization, 
   assert.equal(runCmdApproval.harness, 'antigravity-ide')
   assert.equal(runCmdApproval.commandLine, 'npm test')
   assert.equal(runCmdApproval.stepIndex, 7)
+  assert.equal(runCmdApproval.options.length, 4)
+
+  // Parallel MCP tool waiting step without suggestedPersistPattern MUST still expose Always-allow options
+  const mcpApproval = buildPendingApprovalFromWaitingStep({
+    stepIndex: 12,
+    step: {
+      requestedInteraction: {
+        permission: {
+          resource: {
+            action: 'mcp',
+            target: 'tapnow_api/create_video',
+          },
+        },
+      },
+    },
+  }, { targetConvId: 'conv-mcp', now: 1_700_000_000_000 })
+  assert.equal(mcpApproval.commandLine, 'tapnow_api/create_video')
+  assert.equal(mcpApproval.promptTitle, 'Allow MCP tool execution?')
+  assert.equal(mcpApproval.options.length, 4)
+  assert.match(mcpApproval.options[1].label, /always allow 'tapnow_api\/create_video' in this conversation/i)
+  assert.match(mcpApproval.options[2].label, /always allow 'tapnow_api\/create_video'$/i)
+
+  // Parallel tool batch where an earlier tool already wrote GENERIC output after PLANNER_RESPONSE
+  const parallelLines = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Generate video</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        { name: 'read_file', args: { Path: '/tmp/get_production_result.json' } },
+        { name: 'call_mcp_tool', args: { ServerName: 'tapnow_api', ToolName: 'create_video' } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: '{"ok":true}' }),
+  ].join('\n')
+  const parsedParallelMcp = barrel.parseAntigravityTranscript(parallelLines, {
+    conversationId: 'conv-mcp-parallel',
+    mtimeMs: Date.now(),
+    hasLiveSummary: true,
+    liveWaitingSteps: [
+      {
+        stepIndex: 3,
+        step: {
+          status: 'CORTEX_STEP_STATUS_WAITING',
+          requestedInteraction: {
+            permission: {
+              resource: {
+                action: 'mcp',
+                target: 'tapnow_api/create_video',
+              },
+            },
+          },
+        },
+      },
+    ],
+  })
+  assert.ok(parsedParallelMcp.pendingApproval)
+  assert.equal(parsedParallelMcp.pendingApproval.commandLine, 'tapnow_api/create_video')
+  assert.equal(parsedParallelMcp.pendingApproval.options.length, 4)
+  assert.match(parsedParallelMcp.pendingApproval.options[1].label, /always allow 'tapnow_api\/create_video'/i)
 
   const parsedUser = parseAntigravityUserInput('<USER_REQUEST>\n帮我拆 Wave 6\n</USER_REQUEST>')
   assert.equal(parsedUser.userText, '帮我拆 Wave 6')

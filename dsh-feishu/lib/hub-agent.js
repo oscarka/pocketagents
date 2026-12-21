@@ -87,6 +87,7 @@ import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
 import { discoverWorkBuddyModels, WorkBuddyAdapter } from './harnesses/workbuddy-adapter.js'
 import {
   buildEnhancedApprovalOptions,
+  extractAlwaysAllowCandidate,
   hasNativeAlwaysAllowOption,
   HostPermissionPolicyStore,
 } from './permission-policy.js'
@@ -2336,7 +2337,13 @@ export class HubAgent {
             && !this.settledAgyApprovals.has(agySess.pendingApproval.code)
           ) {
             // Antigravity Desktop Connect-RPC approval: evaluate real 3-layer permission policy + Always-Allow
-            const pendingObj = agySess.pendingApproval
+            const pendingObj = {
+              ...agySess.pendingApproval,
+              ...(Array.isArray(agySess.pendingApproval.options)
+                ? { options: agySess.pendingApproval.options.map(o => (o && typeof o === 'object' ? { ...o } : o)) }
+                : {}),
+            }
+            agySess.pendingApproval = pendingObj
             const upperCode = String(pendingObj.code).toUpperCase()
             const policyDecision = this.permissionPolicyStore.evaluateApproval({
               harness: 'antigravity-ide',
@@ -2388,7 +2395,9 @@ export class HubAgent {
               if (policyDecision?.isHighRisk) {
                 pendingObj.isHighRisk = true
                 if (Array.isArray(pendingObj.options)) {
-                  const safeOpts = pendingObj.options.filter(o => !/always|始终允许/i.test(String(o?.label || '')))
+                  const safeOpts = pendingObj.options
+                    .filter(o => !/always|始终允许/i.test(String(o?.label || '')))
+                    .map((o, idx) => (o && typeof o === 'object' ? { ...o, index: idx + 1 } : { index: idx + 1, label: String(o || '') }))
                   if (safeOpts.length > 0) pendingObj.options = safeOpts
                 }
               } else if (policyDecision?.alwaysAllowCandidate && !hasNativeAlwaysAllowOption(pendingObj.options)) {
@@ -3588,17 +3597,39 @@ export class HubAgent {
               && !this.agyAcpClient?.hasPendingPermission?.(code, matchedSession?.id || matchedApproval?.agentId || cmd.agentId)
               && Array.isArray(matchedApproval?.options)
             ) {
+              const targetConvId = matchedSession?.id || matchedApproval?.agentId || cmd.agentId
               const pickedOpt = matchedApproval.options.find(
-                o => Number(o?.index) === Number(cmd.optionIndex) && o?.isSyntheticAlways && o?.familyKey,
+                o => Number(o?.index) === Number(cmd.optionIndex),
               )
-              if (pickedOpt) {
+              if (pickedOpt?.isSyntheticAlways && pickedOpt?.familyKey) {
                 const added = this.permissionPolicyStore.addConversationAlwaysAllow({
                   harness: 'antigravity-ide',
-                  conversationId: matchedSession?.id || matchedApproval?.agentId || cmd.agentId,
+                  conversationId: targetConvId,
                   familyKey: pickedOpt.familyKey,
                 })
                 if (added?.ok) rememberedConnectRpcFamily = pickedOpt.displayLabel || pickedOpt.familyKey
                 effectiveOptionIndex = 1
+              } else if (
+                (Number(cmd.optionIndex) === 2 || Number(cmd.optionIndex) === 3)
+                && !matchedApproval?.isHighRisk
+                && /always|始终允许/i.test(String(pickedOpt?.label || ''))
+              ) {
+                // Also persist safe conversation-level fallback when user clicks native Always (2 or 3)
+                // so MCP tools / commands remain auto-approved even if Antigravity LS ignores persistGrants.
+                const candidate = matchedApproval?.alwaysAllowSuggestion || extractAlwaysAllowCandidate({
+                  kind: matchedApproval?.kind || 'permission',
+                  toolName: matchedApproval?.toolName || 'tool',
+                  commandLine: matchedApproval?.commandLine || matchedApproval?.permissionTarget || '',
+                  cwd: matchedSession?.cwd || cmd.cwd || '',
+                })
+                if (candidate?.familyKey) {
+                  const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+                    harness: 'antigravity-ide',
+                    conversationId: targetConvId,
+                    familyKey: candidate.familyKey,
+                  })
+                  if (added?.ok) rememberedConnectRpcFamily = candidate.displayLabel || candidate.familyKey
+                }
               }
             }
             const res = await executeAntigravityIdeAction(

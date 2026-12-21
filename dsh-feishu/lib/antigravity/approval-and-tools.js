@@ -81,9 +81,21 @@ export function buildPendingApprovalFromWaitingStep(
     }
   }
 
-  // Extract generic / browser upload / filePermission / runCommand / permission metadata cleanly
+  // Extract generic / browser upload / filePermission / runCommand / MCP / permission metadata cleanly
   const rawInteractionVal = reqInt?.interaction?.value || null
   const rawInteractionCase = String(reqInt?.interaction?.case || '').trim()
+  const liveMcpSpec =
+    reqInt?.mcp
+    || reqInt?.mcpTool
+    || reqInt?.callMcpTool
+    || (/mcp/i.test(rawInteractionCase) ? rawInteractionVal : null)
+  const mcpSpecTarget = liveMcpSpec
+    ? (
+      liveMcpSpec.serverName && liveMcpSpec.toolName
+        ? `${liveMcpSpec.serverName}/${liveMcpSpec.toolName}`
+        : String(liveMcpSpec.toolName || liveMcpSpec.target || liveMcpSpec.name || '').trim()
+    )
+    : ''
   const browserUploadSpec =
     activeLiveWaiting?.step?.browserFileUpload ||
     reqInt?.browserFileUpload ||
@@ -100,6 +112,7 @@ export function buildPendingApprovalFromWaitingStep(
       livePermSpec?.resource?.target
       || liveRunCmdSpec?.proposedCommandLine
       || liveFilePermSpec?.absolutePathUri
+      || mcpSpecTarget
       || browserTarget
       || rawInteractionVal?.url
       || rawInteractionVal?.target
@@ -112,26 +125,53 @@ export function buildPendingApprovalFromWaitingStep(
     livePermSpec?.resource?.action
     || (liveFilePermSpec ? 'file_permission' : '')
     || (liveRunCmdSpec ? 'run_command' : '')
+    || (liveMcpSpec ? 'mcp' : '')
     || (browserUploadSpec ? 'browser_upload' : '')
     || rawInteractionCase
     || 'unsandboxed',
   ).trim()
+  const looksLikeMcpTarget = Boolean(
+    targetCmd
+    && /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(targetCmd)
+    && !targetCmd.includes('://')
+    && !/\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|exe|bat|cmd|bin|app|dmg|pkg)$/i.test(targetCmd),
+  )
+  const isMcpLike = Boolean(
+    liveMcpSpec
+    || /mcp/i.test(permAction)
+    || (looksLikeMcpTarget && !liveFilePermSpec && !liveRunCmdSpec && !browserUploadSpec),
+  )
   const actDesc = String(
     livePermSpec?.actionDescription
     || browserUploadSpec?.promptTitle
     || rawInteractionVal?.actionDescription
     || rawInteractionVal?.title
-    || (liveFilePermSpec ? 'file access' : browserUploadSpec ? 'browser upload' : 'command execution'),
+    || (liveFilePermSpec
+      ? 'file access'
+      : browserUploadSpec
+        ? 'browser upload'
+        : isMcpLike
+          ? 'MCP tool execution'
+          : 'command execution'),
   ).trim()
-  const lowerAct = actDesc ? actDesc.charAt(0).toLowerCase() + actDesc.slice(1) : 'command execution'
+  const lowerAct = actDesc
+    ? (/^[A-Z]{2}/.test(actDesc) ? actDesc : actDesc.charAt(0).toLowerCase() + actDesc.slice(1))
+    : 'command execution'
   const firstSub = (targetCmd.split(/\s*(?:&&|\|\||;|\n)\s*/)[0] || targetCmd).trim()
   const persistLabel = String(livePermSpec?.suggestedPersistPattern || firstSub || targetCmd).trim()
   const isBrowserLike = /browser|upload|url|navigate|click/i.test(`${permAction} ${actDesc} ${cleanSubRole}`)
   const hasPersistOption = Boolean(
-    livePermSpec?.suggestedPersistPattern
-    || livePermSpec?.persistSuggestionType
-    || liveFilePermSpec
-    || (!isBrowserLike && (permAction === 'unsandboxed' || permAction === 'run_command')),
+    !isBrowserLike && (
+      livePermSpec?.suggestedPersistPattern
+      || livePermSpec?.persistSuggestionType
+      || liveFilePermSpec
+      || livePermSpec
+      || liveMcpSpec
+      || isMcpLike
+      || permAction === 'unsandboxed'
+      || permAction === 'run_command'
+      || Boolean(targetCmd)
+    ),
   )
   const options = hasPersistOption
     ? [
@@ -162,7 +202,9 @@ export function buildPendingApprovalFromWaitingStep(
       ? `permission (${livePermSpec.resource.action})`
       : liveFilePermSpec
         ? 'file_permission'
-        : 'run_command (BypassSandbox)',
+        : isMcpLike
+          ? `mcp (${targetCmd || 'tool'})`
+          : 'run_command (BypassSandbox)',
     promptTitle: `${subPrefix}${basePromptTitle}`,
     subtitle: redactText(
       String(

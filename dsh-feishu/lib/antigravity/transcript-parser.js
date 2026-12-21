@@ -881,22 +881,45 @@ export function parseAntigravityTranscript(jsonlText, {
           }
         } else {
           const targetCmd = String(livePermSpec?.resource?.target || tools[0]?.commandLine || '').trim()
-          const actDesc = String(livePermSpec?.actionDescription || tools[0]?.summary || 'command execution').trim()
-          const lowerAct = actDesc ? actDesc.charAt(0).toLowerCase() + actDesc.slice(1) : 'command execution'
+          const permAction = String(livePermSpec?.resource?.action || '').trim()
+          const looksLikeMcpTarget = Boolean(
+            targetCmd
+            && /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(targetCmd)
+            && !targetCmd.includes('://')
+            && !/\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|exe|bat|cmd|bin|app|dmg|pkg)$/i.test(targetCmd),
+          )
+          const isMcpPerm = Boolean(/mcp/i.test(permAction) || looksLikeMcpTarget)
+          const actDesc = String(
+            livePermSpec?.actionDescription
+            || (isMcpPerm ? 'MCP tool execution' : (tools[0]?.summary || 'command execution')),
+          ).trim()
+          const lowerAct = actDesc
+            ? (/^[A-Z]{2}/.test(actDesc) ? actDesc : actDesc.charAt(0).toLowerCase() + actDesc.slice(1))
+            : 'command execution'
           const firstSub = (targetCmd.split(/\s*(?:&&|\|\||;|\n)\s*/)[0] || targetCmd).trim()
           const persistLabel = String(livePermSpec?.suggestedPersistPattern || firstSub || targetCmd).trim()
+          const isBrowserLike = /browser|upload|url|navigate|click/i.test(`${permAction} ${actDesc}`)
           effectiveApprovalRequest = {
-            toolName: livePermSpec?.resource?.action ? `permission (${livePermSpec.resource.action})` : 'run_command (BypassSandbox)',
-            promptTitle: `Allow ${lowerAct}?`,
+            toolName: permAction
+              ? `permission (${permAction})`
+              : isMcpPerm
+                ? `mcp (${targetCmd || 'tool'})`
+                : 'run_command (BypassSandbox)',
+            promptTitle: /^allow\b/i.test(actDesc) ? (actDesc.endsWith('?') ? actDesc : `${actDesc}?`) : `Allow ${lowerAct}?`,
             subtitle: String(livePermSpec?.reason || 'the auto-run safety check did not reach a decision'),
             commandLine: targetCmd || '请求宿主机终端执行权限',
             firstSubcommand: firstSub,
-            options: [
-              { index: 1, label: 'Yes, allow this time' },
-              { index: 2, label: persistLabel ? `Yes, and always allow '${persistLabel}' in this conversation` : 'Yes, and always allow in this conversation' },
-              { index: 3, label: persistLabel ? `Yes, and always allow '${persistLabel}'` : 'Yes, and always allow' },
-              { index: 4, label: 'No (tell the agent what to do instead)' },
-            ],
+            options: isBrowserLike
+              ? [
+                { index: 1, label: 'Yes, allow this time' },
+                { index: 2, label: 'No (tell the agent what to do instead)' },
+              ]
+              : [
+                { index: 1, label: 'Yes, allow this time' },
+                { index: 2, label: persistLabel ? `Yes, and always allow '${persistLabel}' in this conversation` : 'Yes, and always allow in this conversation' },
+                { index: 3, label: persistLabel ? `Yes, and always allow '${persistLabel}'` : 'Yes, and always allow' },
+                { index: 4, label: 'No (tell the agent what to do instead)' },
+              ],
             reason: `${actDesc ? `${actDesc}: ` : ''}${targetCmd || '请求宿主机终端执行权限'}`.slice(0, 2000),
           }
         }

@@ -24,6 +24,7 @@ import { HubCore } from '../../hub/hub-core.js'
 import { translateZhStringToEn } from '../../hub/web/src/utils/i18n.js'
 import {
   applyOptimisticPermissionPolicy,
+  formatAlwaysAllowFamilyLabel,
   resolveWebEffectivePermissionPolicy,
 } from '../../hub/web/src/utils/permission-policy-ui.js'
 
@@ -602,4 +603,56 @@ test('Web UI permission helpers & bilingual EN translations stay in exact parity
   assert.equal(translateZhStringToEn('本对话始终允许「npm test」同类命令'), 'Always allow "npm test" commands in this chat')
   assert.equal(translateZhStringToEn('已改 2 项'), '2 custom')
   assert.equal(translateZhStringToEn('默认：沙箱自动'), 'Default: Sandbox Auto')
+  assert.equal(formatAlwaysAllowFamilyLabel('mcp:tapnow_api/create_video'), 'tapnow_api/create_video')
+})
+
+test('MCP tools support per-conversation Always-Allow without relaxing sandbox_auto or destructive guardrails', () => {
+  const mcpCand = extractAlwaysAllowCandidate({
+    toolName: 'permission (mcp)',
+    commandLine: 'tapnow_api/create_video',
+  })
+  assert.deepEqual(mcpCand, {
+    familyKey: 'mcp:tapnow_api/create_video',
+    displayLabel: 'tapnow_api/create_video',
+    category: 'mcp',
+  })
+
+  // MCP tools still require first-time user confirmation in sandbox_auto
+  assert.equal(
+    isSafeForSandboxAuto({ toolName: 'permission (mcp)', commandLine: 'tapnow_api/create_video' }),
+    false,
+  )
+
+  // Destructive MCP tools & local script paths must NEVER become Always-Allow MCP candidates
+  assert.equal(
+    extractAlwaysAllowCandidate({ toolName: 'permission (mcp)', commandLine: 'supabase/delete_project' }),
+    null,
+  )
+  assert.equal(
+    extractAlwaysAllowCandidate({ toolName: 'permission (mcp)', commandLine: 'supabase/execute_sql' }),
+    null,
+  )
+  assert.equal(
+    extractAlwaysAllowCandidate({ toolName: 'Bash', commandLine: 'scripts/deploy.sh' }),
+    null,
+  )
+
+  // Once remembered in conversation policy, subsequent calls auto-approve via conversation_always_allow
+  const store = new HostPermissionPolicyStore({ persist: false })
+  assert.equal(
+    store.addConversationAlwaysAllow({
+      harness: 'antigravity-ide',
+      conversationId: 'agy-ide:conv-mcp',
+      familyKey: mcpCand.familyKey,
+    }).ok,
+    true,
+  )
+  const decision = store.evaluateApproval({
+    harness: 'antigravity-ide',
+    conversationId: 'agy-ide:conv-mcp',
+    toolName: 'permission (mcp)',
+    commandLine: 'tapnow_api/create_video',
+  })
+  assert.equal(decision.autoApprove, true)
+  assert.equal(decision.autoReason, 'conversation_always_allow')
 })

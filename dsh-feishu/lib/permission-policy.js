@@ -448,6 +448,52 @@ function isCommandTool({ toolName = '', acpKind = '', commandLine = '' } = {}) {
   return false
 }
 
+const MCP_PATH_DIR_EXCLUSIONS = new Set([
+  'bin', 'usr', 'etc', 'tmp', 'var', 'opt', 'home', 'users', 'src', 'scripts', 'dist', 'build', 'node_modules',
+])
+
+const DESTRUCTIVE_MCP_TOOL_RE = /(?:^|[_-])(?:delete|remove|rm|drop|destroy|truncate|purge|wipe|revoke|kill|terminate|reset|uninstall|exec|shell|bash|run_command|execute_sql)(?:$|[_-])/i
+
+function extractSafeMcpToolCandidate({ toolName = '', commandLine = '' } = {}) {
+  const cleanTool = String(toolName || '').trim()
+  const cleanCmd = String(commandLine || '').trim()
+  let mcpId = ''
+
+  // Case 1: Explicit `server/tool` target (e.g. `tapnow_api/create_video`)
+  if (
+    cleanCmd
+    && cleanCmd.length <= 72
+    && /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(cleanCmd)
+    && !cleanCmd.includes('://')
+    && !/\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|exe|bat|cmd|bin|app|dmg|pkg)$/i.test(cleanCmd)
+  ) {
+    const [serverSeg, toolSeg] = cleanCmd.split('/')
+    if (!MCP_PATH_DIR_EXCLUSIONS.has(serverSeg.toLowerCase()) && !DESTRUCTIVE_MCP_TOOL_RE.test(toolSeg)) {
+      mcpId = cleanCmd
+    }
+  }
+
+  // Case 2: `mcp (server/tool)` or `mcp_<server>_<tool>` toolName
+  if (!mcpId && cleanTool) {
+    const wrapped = /^mcp\s*\(\s*([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)\s*\)$/i.exec(cleanTool)
+    if (wrapped && wrapped[1] && wrapped[1].length <= 72) {
+      const toolSeg = wrapped[1].split('/')[1] || ''
+      if (!DESTRUCTIVE_MCP_TOOL_RE.test(toolSeg)) {
+        mcpId = wrapped[1]
+      }
+    } else if (/^mcp_[A-Za-z0-9_.-]{3,68}$/i.test(cleanTool) && !DESTRUCTIVE_MCP_TOOL_RE.test(cleanTool.slice(4))) {
+      mcpId = cleanTool
+    }
+  }
+
+  if (!mcpId) return null
+  return {
+    familyKey: `mcp:${mcpId.toLowerCase()}`,
+    displayLabel: mcpId,
+    category: 'mcp',
+  }
+}
+
 /**
  * Extract a narrow, safe command-family candidate for per-conversation "Always Allow Similar Commands".
  * Returns `null` if the operation is a question, high-risk, uses shell chaining/redirection,
@@ -467,6 +513,9 @@ export function extractAlwaysAllowCandidate({
   const cleanTool = String(toolName || '').trim()
   const lowerTool = cleanTool.toLowerCase()
   const cleanKind = String(acpKind || '').trim().toLowerCase()
+
+  const mcpCandidate = extractSafeMcpToolCandidate({ toolName: cleanTool, commandLine })
+  if (mcpCandidate) return mcpCandidate
 
   if (!isCommandTool({ toolName: cleanTool, acpKind: cleanKind, commandLine })) {
     if (cleanKind === 'delete') return null

@@ -88,6 +88,7 @@ export function formatAlwaysAllowFamilyLabel(familyKey = '') {
   const raw = String(familyKey || '').trim();
   if (raw.startsWith('cmd:')) return raw.slice(4);
   if (raw.startsWith('tool:')) return raw.slice(5);
+  if (raw.startsWith('mcp:')) return raw.slice(4);
   return raw;
 }
 
