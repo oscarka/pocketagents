@@ -446,11 +446,35 @@ export function createNativeRelayController(deps = {}) {
 
   function formatLiveSubSnippet(task, fallback = '') {
     if (!task) return fallback;
-    const raw = String(task.lastOutput || '').replace(/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/g, '').trim();
+    const tr = Array.isArray(task.transcript) ? task.transcript : [];
+    let raw = String(task.lastOutput || '').trim();
+    if (!raw || /^<<<(?:RELAY|AGENT_BOARD)_/i.test(raw)) {
+      for (let i = tr.length - 1; i >= 0; i -= 1) {
+        if (tr[i]?.role === 'assistant' && typeof tr[i].text === 'string' && tr[i].text.trim()) {
+          if (tr[i].text.trim().length > raw.length) raw = tr[i].text.trim();
+          break;
+        }
+      }
+    }
+    // Extract human-readable summary if the reply contains a (possibly 240-char truncated) protocol block
+    if (/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(raw)) {
+      const sumMatch = /"summary"\s*:\s*"((?:\\.|[^"\\])+)/i.exec(raw);
+      if (sumMatch && sumMatch[1]) {
+        const cleanSum = sumMatch[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim().slice(0, 52);
+        if (cleanSum) {
+          const isRev = /<<<(?:RELAY|AGENT_BOARD)_REVIEW/i.test(raw);
+          return `${isRev ? '📋 已验收：' : '✅ 已交棒：'}${cleanSum}`;
+        }
+      }
+      raw = raw
+        .replace(/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/gi, '')
+        .replace(/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*$/gi, '')
+        .trim();
+    }
     const firstLine = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
     const clean = firstLine.replace(/\s+/g, ' ').slice(0, 56);
     if (clean) {
-      if (task.status === 'running' && !/^[⚠️✅🔧●]/.test(clean)) return `● ${clean}`;
+      if (task.status === 'running' && !/^[⚠️✅🔧●📋]/.test(clean)) return `● ${clean}`;
       return clean;
     }
     if (task.status === 'running') return '● 正在执行中…';

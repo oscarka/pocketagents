@@ -95,6 +95,71 @@ export class NativeRelayEngine {
     this.store = new NativeRelayStore({ filePath: relayStateFile, now })
     this._gitCheckCache = new Map()
     this._turnActivityMap = new Map()
+    this._completingRelays = new Set()
+  }
+
+  _extractLatestAssistantFromTranscript(transcript) {
+    if (!Array.isArray(transcript) || transcript.length === 0) return ''
+    for (let i = transcript.length - 1; i >= 0; i -= 1) {
+      const m = transcript[i]
+      if (m && m.role === 'assistant' && typeof m.text === 'string' && m.text.trim()) {
+        return m.text.trim()
+      }
+    }
+    return ''
+  }
+
+  _extractFullAssistantReply(hostId = '', agentId = '', { task = null, fallbackOutput = '' } = {}) {
+    const candidates = []
+    const cleanFallback = String(fallbackOutput || '').trim()
+    if (cleanFallback) candidates.push(cleanFallback)
+    const fromTaskTr = this._extractLatestAssistantFromTranscript(task?.transcript)
+    if (fromTaskTr) candidates.push(fromTaskTr)
+    const cached = hostId && agentId
+      ? this.hub?.fullTranscriptCache?.get?.(`${hostId}:${agentId}`)
+      : null
+    const fromCacheTr = this._extractLatestAssistantFromTranscript(cached?.transcript)
+    if (fromCacheTr) candidates.push(fromCacheTr)
+    const fromTaskLast = String(task?.lastOutput || task?.summary || '').trim()
+    if (fromTaskLast) candidates.push(fromTaskLast)
+
+    if (candidates.length === 0) return ''
+    const completeBlockRe = /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/i
+    const completeHits = candidates.filter(c => completeBlockRe.test(c))
+    if (completeHits.length > 0) {
+      completeHits.sort((a, b) => b.length - a.length)
+      return completeHits[0]
+    }
+    candidates.sort((a, b) => b.length - a.length)
+    return candidates[0]
+  }
+
+  async _hydrateFullReplyIfTruncated(hostId = '', agentId = '', currentText = '', task = null) {
+    const completeBlockRe = /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/i
+    if (completeBlockRe.test(currentText)) return currentText
+    const looksTruncatedProtocol =
+      /<<<(?:RELAY|AGENT_BOARD)_/i.test(currentText) ||
+      Boolean(task?.wireTruncated) ||
+      (currentText.length > 0 && currentText.length <= 360)
+    if (!looksTruncatedProtocol || !hostId || !agentId) return currentText
+    const host = this.hub?.hosts?.get?.(hostId)
+    if (!host || !this._isHostOnline(host)) return currentText
+    try {
+      const res = await this._sendHostCommandAndWait(
+        hostId,
+        { type: 'load_full_transcript', agentId, maxMessages: 16 },
+        6000,
+      )
+      if (res?.ok && Array.isArray(res.transcript)) {
+        const hydratedText = this._extractLatestAssistantFromTranscript(res.transcript)
+        if (hydratedText && (completeBlockRe.test(hydratedText) || hydratedText.length > currentText.length)) {
+          return hydratedText
+        }
+      }
+    } catch {
+      // ignore hydration timeout
+    }
+    return currentText
   }
 
   async checkBuilderGit(hostId = '', cwd = '', { forceFresh = false } = {}) {
@@ -625,6 +690,23 @@ export class NativeRelayEngine {
               }
               this._turnActivityMap.set(relay.id, prev)
             }
+
+            // Belt-and-suspenders catch-up: if the active bound task is already idle with an unprocessed
+            // <<<RELAY_*>>> block (e.g. completion push was debounced/suppressed or Hub restarted), consume it!
+            const taskStatus = String(activeTask.status || '').toLowerCase()
+            if (
+              (taskStatus === 'idle' || taskStatus === 'completed') &&
+              !this._completingRelays.has(relay.id) &&
+              !errHit
+            ) {
+              const latestText = this._extractFullAssistantReply(hostId, activeTask.id, { task: activeTask })
+              if (/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(latestText)) {
+                const candidateSig = `${relay.currentRound}:${activeRole}:${latestText.slice(0, 120)}:${latestText.length}`
+                if (relay.lastTurnSignature !== candidateSig) {
+                  void this.handleTaskCompleted({ hostId, task: activeTask })
+                }
+              }
+            }
           }
         }
       }
@@ -670,21 +752,30 @@ export class NativeRelayEngine {
   }
 
   async handleTaskCompleted(payload = {}) {
+    const task = payload?.task && typeof payload.task === 'object' ? payload.task : null
     const hostId = String(payload?.hostId || '').trim()
-    const agentId = String(payload?.agentId || '').trim()
-    const lastOutput = String(payload?.lastOutput || payload?.summary || '').trim()
-    if (!hostId || !agentId || !lastOutput) return { handled: false }
+    const agentId = String(payload?.agentId || task?.id || '').trim()
+    if (!hostId || !agentId) return { handled: false }
 
-    // Try direct match first; if not bound yet, try resolving pendingTag from payload/heartbeat
+    let lastOutput = this._extractFullAssistantReply(hostId, agentId, {
+      task,
+      fallbackOutput: payload?.lastOutput || payload?.summary || '',
+    })
+    const fullTranscriptText = Array.isArray(task?.transcript)
+      ? task.transcript.map(m => m?.text || '').join('\n')
+      : ''
+
+    // Try direct match first; if not bound yet, try resolving pendingTag from payload/transcript
     let match = this.store.findBySession(hostId, agentId)
     if (!match) {
+      const searchCorpus = `${fullTranscriptText}\n${lastOutput}`
       for (const r of this.store.listAll()) {
-        if (r.builder?.hostId === hostId && !r.builder.sessionId && lastOutput.includes(r.builder.pendingTag)) {
+        if (r.builder?.hostId === hostId && !r.builder.sessionId && r.builder.pendingTag && searchCorpus.includes(r.builder.pendingTag)) {
           this.store.update(r.id, x => { x.builder.sessionId = agentId })
           match = { relay: this.store.get(r.id), role: 'builder' }
           break
         }
-        if (r.verifier?.hostId === hostId && !r.verifier.sessionId && lastOutput.includes(r.verifier.pendingTag)) {
+        if (r.verifier?.hostId === hostId && !r.verifier.sessionId && r.verifier.pendingTag && searchCorpus.includes(r.verifier.pendingTag)) {
           this.store.update(r.id, x => { x.verifier.sessionId = agentId })
           match = { relay: this.store.get(r.id), role: 'verifier' }
           break
@@ -697,14 +788,35 @@ export class NativeRelayEngine {
     if (relay.status !== RELAY_STATUS.ACTIVE && relay.status !== RELAY_STATUS.SCOPING) {
       return { handled: false, ignored: `status=${relay.status}` }
     }
-
-    // Deduplicate repeated completion callbacks for the exact same reply
-    const sig = `${relay.currentRound}:${role}:${lastOutput.slice(0, 120)}:${lastOutput.length}`
-    if (relay.lastTurnSignature === sig) {
-      return { handled: false, ignored: 'duplicate_sig' }
+    if (this._completingRelays.has(relay.id)) {
+      return { handled: false, ignored: 'in_flight' }
     }
-    this.store.update(relay.id, r => { r.lastTurnSignature = sig })
 
+    this._completingRelays.add(relay.id)
+    try {
+      lastOutput = await this._hydrateFullReplyIfTruncated(hostId, agentId, lastOutput, task)
+      if (!lastOutput) return { handled: false }
+
+      // Re-fetch fresh state after optional async hydration
+      const freshRelay = this.store.get(relay.id)
+      if (!freshRelay || (freshRelay.status !== RELAY_STATUS.ACTIVE && freshRelay.status !== RELAY_STATUS.SCOPING)) {
+        return { handled: false, ignored: `status=${freshRelay?.status || 'gone'}` }
+      }
+
+      // Deduplicate repeated completion callbacks for the exact same reply
+      const sig = `${freshRelay.currentRound}:${role}:${lastOutput.slice(0, 120)}:${lastOutput.length}`
+      if (freshRelay.lastTurnSignature === sig) {
+        return { handled: false, ignored: 'duplicate_sig' }
+      }
+      this.store.update(freshRelay.id, r => { r.lastTurnSignature = sig })
+
+      return await this._processCompletedTurn(freshRelay, role, lastOutput)
+    } finally {
+      this._completingRelays.delete(relay.id)
+    }
+  }
+
+  async _processCompletedTurn(relay, role, lastOutput) {
     // Check quota / rate-limit / auth errors first
     const infraErr = detectQuotaOrAuthFailureText(lastOutput)
     if (infraErr) {
@@ -1073,6 +1185,41 @@ export class NativeRelayEngine {
     })
     const fresh = this.store.get(id)
     const targetRole = fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+    const activeSlot = fresh[targetRole]
+
+    // Smart catch-up on resume: if the active role's session ALREADY finished and emitted an
+    // unprocessed <<<RELAY_*>>> block while paused (e.g. after timeout), consume it directly
+    // instead of forcing the agent to redo finished work!
+    if (!note && !switchModel && activeSlot?.hostId && activeSlot?.sessionId) {
+      const hostRec = this.hub?.hosts?.get?.(activeSlot.hostId)
+      const existingTask = (hostRec?.bridgeState?.tasks || []).find(t => t && String(t.id) === String(activeSlot.sessionId))
+      const stLower = String(existingTask?.status || '').toLowerCase()
+      if (existingTask && (stLower === 'idle' || stLower === 'completed')) {
+        let existingReply = this._extractFullAssistantReply(activeSlot.hostId, activeSlot.sessionId, { task: existingTask })
+        if (/<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(existingReply)) {
+          existingReply = await this._hydrateFullReplyIfTruncated(activeSlot.hostId, activeSlot.sessionId, existingReply, existingTask)
+          const parsedCheck = extractRelayBlock(existingReply)
+          if (parsedCheck.ok) {
+            const consumed = await this.handleTaskCompleted({
+              hostId: activeSlot.hostId,
+              agentId: activeSlot.sessionId,
+              task: existingTask,
+              lastOutput: existingReply,
+            })
+            if (consumed?.handled) {
+              return {
+                ok: true,
+                relay: this.getRelayDetail(id),
+                toast: targetRole === 'builder'
+                  ? '✅ 已接住开发机刚完成的交棒，直接唤醒验收机！'
+                  : '✅ 已接住验收机刚提交的结论，继续推进！',
+              }
+            }
+          }
+        }
+      }
+    }
+
     const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
     const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
     const prompt = targetRole === 'verifier'

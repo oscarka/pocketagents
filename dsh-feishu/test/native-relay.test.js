@@ -609,3 +609,133 @@ test('Pre-launch Git remote verification refuses silent downgrade, activity-awar
   const memRestored = restoreCachedHubStateSnapshot(memSnap, fakeNow)
   assert.deepEqual(memRestored.relays, [])
 })
+
+test('Real Hub heartbeat -> push-service -> onTaskCompleted({ hostId, task }) advances relay to Verifier, and resumeRelay catches up truncated finished handoff via load_full_transcript', async () => {
+  const token = 'real-chain-relay-token-555'
+  const hub = new HubCore({ tokenSecret: token, completionPushDebounceMs: 0 })
+  createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+
+  const dispatchedPrompts = []
+  hub.nativeRelay._sendHostCommandAndWait = async (hostId, payload) => {
+    dispatchedPrompts.push({ hostId, type: payload?.type, agentId: payload?.agentId })
+    if (payload?.type === 'load_full_transcript') {
+      return {
+        ok: true,
+        agentId: payload.agentId,
+        transcript: [
+          { role: 'user', text: 'do round 1' },
+          {
+            role: 'assistant',
+            text: '已完成开发\n<<<RELAY_HANDOFF {"summary":"完成语音税费计算器核心引擎","changed_files":["src/aiEngine.js"],"commit_sha":"deadbeef","build_status":"passed"} >>>',
+          },
+        ],
+      }
+    }
+    return { ok: true, queued: true }
+  }
+
+  // Case A: Real running -> idle heartbeat triggers push-service onTaskCompleted({ hostId, task })
+  // with 240-char truncated task.lastOutput while full JSON lives in task.transcript!
+  const relayA = hub.nativeRelay.store.createRelay({
+    title: 'Real Heartbeat Chain Test',
+    goal: 'Verify real push-service onTaskCompleted payload',
+    project: 'tax-calculate',
+    mode: 'same_host',
+    maxRounds: 6,
+    builder: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate', sessionId: 'agy-ide:real-b1' },
+    verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate' },
+  })
+  const fullHandoff = '已完成优化\n<<<RELAY_HANDOFF {"summary":"实时语音编排计算器开发完成","changed_files":["src/aiEngine.js","index.html"],"commit_sha":"a1b2c3d","build_status":"passed"} >>>'
+  const truncated240 = fullHandoff.slice(0, 75) // truncated mid-JSON just like live lastOutput!
+
+  // Heartbeat 1: running
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:real-b1',
+        harness: 'antigravity-ide',
+        status: 'running',
+        title: 'AI Voice Tax Calculator',
+        cwd: '/Users/cc/tax-calculate',
+        lastOutput: 'Editing src/aiEngine.js',
+        transcript: [{ role: 'user', text: 'build it' }],
+      }],
+      approvals: [],
+    },
+  })
+  // Heartbeat 2: idle with truncated lastOutput but complete transcript
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:real-b1',
+        harness: 'antigravity-ide',
+        status: 'idle',
+        title: 'AI Voice Tax Calculator',
+        cwd: '/Users/cc/tax-calculate',
+        lastOutput: truncated240,
+        transcript: [
+          { role: 'user', text: 'build it' },
+          { role: 'assistant', text: fullHandoff },
+        ],
+      }],
+      approvals: [],
+    },
+  })
+  await new Promise(r => setTimeout(r, 80))
+
+  const afterA = hub.nativeRelay.store.get(relayA.id)
+  assert.equal(afterA.currentRound, 1, 'Real onTaskCompleted({ hostId, task }) must advance round to 1')
+  assert.equal(afterA.nextTurnRole, 'verifier', 'Must hand off directly to Verifier')
+  assert.equal(afterA.turns.length, 1)
+  assert.equal(afterA.turns[0].commitSha, 'a1b2c3d')
+  assert.ok(dispatchedPrompts.some(d => d.type === 'new_session'), 'Must automatically spawn Verifier session')
+
+  // Case B: Paused relay whose Builder ALREADY finished with a disk-truncated 320-char transcript
+  // -> resumeRelay hydrates via load_full_transcript and advances straight to Verifier!
+  const relayB = hub.nativeRelay.store.createRelay({
+    title: 'Paused Catch-Up Test',
+    goal: 'Catch up finished handoff on resume',
+    project: 'tax-calculate',
+    mode: 'same_host',
+    maxRounds: 6,
+    builder: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate', sessionId: 'agy-ide:real-b2' },
+    verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'antigravity-ide', cwd: '/Users/cc/tax-calculate' },
+  })
+  hub.nativeRelay.store.pause(relayB.id, {
+    status: RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+    code: 'TURN_TIMEOUT',
+    reason: '超时暂停',
+  })
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:real-b2',
+        harness: 'antigravity-ide',
+        status: 'idle',
+        title: 'Finished Builder',
+        cwd: '/Users/cc/tax-calculate',
+        wireTruncated: true,
+        lastOutput: '<<<RELAY_HANDOFF\n{"summary":"完成语音税费计算器',
+        transcript: [
+          { role: 'user', text: 'do round 1' },
+          { role: 'assistant', text: '<<<RELAY_HANDOFF\n{"summary":"完成语音税费计算器核心引擎","changed_files":["src/aiE' },
+        ],
+      }],
+      approvals: [],
+    },
+  })
+  const resumeOut = await hub.nativeRelay.resumeRelay(relayB.id)
+  assert.equal(resumeOut.ok, true)
+  assert.ok(resumeOut.toast.includes('已接住开发机刚完成的交棒'))
+  const afterB = hub.nativeRelay.store.get(relayB.id)
+  assert.equal(afterB.currentRound, 1)
+  assert.equal(afterB.nextTurnRole, 'verifier')
+  assert.equal(afterB.turns[0].commitSha, 'deadbeef')
+  assert.ok(dispatchedPrompts.some(d => d.type === 'load_full_transcript' && d.agentId === 'agy-ide:real-b2'))
+})
