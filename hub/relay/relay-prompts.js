@@ -133,8 +133,15 @@ ${humanNote ? `\n## 老板最新插话（最高优先级）\n${humanNote}\n` : '
 4. 若因**私有仓缺 GitHub 授权**或**缺少本地 \`.env\` 私密密钥**导致无法拉取/运行，请勿强行打回，直接在第 1 行输出：
    \`<<<RELAY_BLOCKER {"code":"GIT_AUTH_REQUIRED或ENV_MISSING","message":"清晰说明缺少什么"} >>>\`
 
-## 必须在回复第 1 行用单行紧凑 JSON 输出验收区块（< 500 字）
+## 必须在回复第 1 行用单行紧凑 JSON 输出验收区块（打回 < 600 字；通过时可含 \`boss_report\` < 1400 字）
+- **重要（仅当 \`"verdict": "approve"\` 时必填 \`boss_report\`）**：用**100% 面向非技术老板的大白话中文**撰写（禁止出现变量名、函数名、文件路径、\`P1\` 等术语），包含：
+  - \`headline\`：1 句人话总评（说清改成了什么样、能不能直接用）
+  - \`highlights\`：3～5 条人话亮点（新做了什么、怎么方便用户）
+  - \`how_to_use\`：2～3 步手机上手指引
+  - \`fixed_plain\`：过程中拦下并修好的真坑对照 \`[{"title":"原本的问题(人话)","fix":"现在改好的效果(人话)"}]\`
+  - \`screenshot_notes\`：每张截图文件名对应的 1 句中文解说 \`{"01_home.png":"首页：手机一句话配好整套功能"}\`
+  - \`preview_html\`：若为网页/H5 项目，填可打开试玩的入口 HTML 相对路径（如 \`"index.html"\`）
 <<<RELAY_REVIEW
-{"verdict":"approve或request_changes","summary":"1句话验收结论","issues":[{"severity":"P0/P1/P2","title":"问题","evidence":"客观证据","location":"位置"}],"screenshots":["/abs/path/01_home.png","/abs/path/02_result.png"],"video_path":"/abs/path/recording.mp4","passed_items":["已达标项"],"telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0}}
+{"verdict":"approve或request_changes","summary":"1句话验收结论","issues":[{"severity":"P0/P1/P2","title":"问题","evidence":"客观证据","location":"位置"}],"screenshots":["/abs/path/01_home.png","/abs/path/02_result.png"],"video_path":"/abs/path/recording.mp4","passed_items":["已达标项"],"telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0},"boss_report":{"headline":"人话总评","highlights":["亮点1","亮点2"],"how_to_use":["步骤1","步骤2"],"fixed_plain":[{"title":"原本问题","fix":"现在效果"}],"screenshot_notes":{"01_home.png":"中文画面说明"},"preview_html":"index.html"}}
 >>>`
 }

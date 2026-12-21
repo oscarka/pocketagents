@@ -1070,11 +1070,11 @@ test('v1.2.6 Boss Final Delivery Report: getRelayDetail emits videoHlsUrl, video
     agentId: 'dsh-b-126',
     lastOutput: '<<<RELAY_HANDOFF {"summary":"修复退税更新逻辑","changed_files":["src/tax.js","src/app.js"],"commit_sha":"sha126b","build_status":"passed"} >>>',
   })
-  // Round 4 Verifier approves with PNG screenshots + MP4 video
+  // Round 4 Verifier approves with PNG screenshots + MP4 video + plain-Chinese boss_report
   await hub.nativeRelay.handleTaskCompleted({
     hostId: 'mac-air',
     agentId: 'dsh-v-126',
-    lastOutput: '<<<RELAY_REVIEW {"verdict":"approve","summary":"全部 P1 已修完，实测达标","issues":[],"passed_items":["退税实时递增"],"screenshots":["/Users/cc/Documents/deepseek-harness/relay-media/r4/01_home.png","/Users/cc/Documents/deepseek-harness/relay-media/r4/02_fixed.png","/Users/cc/Documents/deepseek-harness/relay-media/r4/recording_r4.mp4"],"video_path":"/Users/cc/Documents/deepseek-harness/relay-media/r4/recording_r4.mp4","telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0}} >>>',
+    lastOutput: '<<<RELAY_REVIEW {"verdict":"approve","summary":"全部 P1 已修完，实测达标","issues":[],"passed_items":["退税实时递增","手机零溢出"],"screenshots":["/Users/cc/Documents/deepseek-harness/relay-media/r4/01_home.png","/Users/cc/Documents/deepseek-harness/relay-media/r4/02_fixed.png","/Users/cc/Documents/deepseek-harness/relay-media/r4/recording_r4.mp4"],"video_path":"/Users/cc/Documents/deepseek-harness/relay-media/r4/recording_r4.mp4","telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0},"boss_report":{"headline":"手机说一句话就能配好整套计算器，已可直接体验","highlights":["语音/文字一句话重配","底部常驻随时微调"],"how_to_use":["打开页面直接说收入情况","点右下角按钮随时微调"],"fixed_plain":[{"title":"买养老金后退税没涨","fix":"已改为年度汇算单独扣除，买 1.2 万真实多退 ¥1,200"}],"screenshot_notes":{"01_home.png":"首页：一句话配好整套计算器","02_fixed.png":"养老金实测：退税逐档递增"},"preview_html":"index.html"}} >>>',
   })
 
   const raw = hub.nativeRelay.store.get(relay.id)
@@ -1088,11 +1088,19 @@ test('v1.2.6 Boss Final Delivery Report: getRelayDetail emits videoHlsUrl, video
   assert.equal(detail.deliveryReport.fixedIssues.length, 1)
   assert.equal(detail.deliveryReport.fixedIssues[0].title, '退税未更新')
   assert.equal(detail.deliveryReport.fixedIssues[0].fixed, true)
-  // MP4 paths inside screenshots[] MUST be filtered out; only PNG/JPG images remain with signed thumbUrl & fullUrl!
+  assert.equal(detail.deliveryReport.headline, '手机说一句话就能配好整套计算器，已可直接体验')
+  assert.equal(detail.deliveryReport.highlights.length, 2)
+  assert.equal(detail.deliveryReport.howToUse.length, 2)
+  assert.equal(detail.deliveryReport.fixedPlain.length, 1)
+  assert.equal(detail.deliveryReport.passedItems.length, 2) // deduplicated to final round's clean list!
+  assert.equal(detail.deliveryReport.previewHtml?.relPath, 'index.html')
+  // MP4 paths inside screenshots[] MUST be filtered out; PNG images carry plain-Chinese labels + signed URLs!
   assert.ok(detail.deliveryReport.screenshots.length >= 2)
+  assert.equal(detail.deliveryReport.screenshots[0].label, '首页：一句话配好整套计算器')
   assert.ok(detail.deliveryReport.screenshots.every(s => s.path.endsWith('.png') && s.thumbUrl.includes('thumb=1') && s.thumbUrl.includes('&mt=') && s.fullUrl.includes('&mt=')))
   assert.ok(detail.deliveryReport.latestVideo.videoHlsUrl.includes('/fs/hls/master.m3u8?') && detail.deliveryReport.latestVideo.videoHlsUrl.includes('&mt='))
   assert.ok(detail.deliveryReport.latestVideo.videoTranscodeUrl.includes('transcode=1') && detail.deliveryReport.latestVideo.videoTranscodeUrl.includes('&mt='))
+  assert.ok(detail.deliveryReport.latestVideo.posterUrl.includes('thumb=1') && detail.deliveryReport.latestVideo.posterUrl.includes('&mt='))
 
   // Verify relay-recorder.mjs enforces iOS-safe yuv420p + tv range + bt709 + main profile
   const recSrc = fs.readFileSync(path.resolve('dsh-feishu/lib/relay-recorder.mjs'), 'utf8')

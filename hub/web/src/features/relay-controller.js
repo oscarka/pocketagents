@@ -46,6 +46,7 @@ export function createNativeRelayController(deps = {}) {
     mountSmartVideoElement = null,
     onVideoContainerClosed = null,
     openImageLightbox = null,
+    openFullscreenHtmlOverlay = null,
     showToast = () => {},
     dispatchHostCommand = async () => ({ ok: false }),
     renderAll = () => {},
@@ -826,24 +827,54 @@ export function createNativeRelayController(deps = {}) {
     }
   }
 
-  function formatRelayDurationLabel(ms = 0) {
-    const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
-    if (sec < 60) return `${sec || 1} 秒`;
-    const min = Math.round(sec / 60);
-    if (min < 60) return `${min} 分钟`;
-    const hr = Math.floor(min / 60);
-    const rem = min % 60;
-    return rem > 0 ? `${hr} 小时 ${rem} 分` : `${hr} 小时`;
+  async function openRelayLivePreview() {
+    const pv = activeRelayDetail?.deliveryReport?.previewHtml;
+    if (!pv || !pv.hostId || !pv.relPath) {
+      showToast('当前项目暂无可直接预览的网页入口');
+      return;
+    }
+    if (typeof openFullscreenHtmlOverlay !== 'function') {
+      showToast('当前环境不支持网页沙箱预览');
+      return;
+    }
+    showToast('🔍 正在加载手机在线试玩页面…');
+    try {
+      const qs = new URLSearchParams({
+        path: pv.relPath,
+        ...(pv.cwd ? { cwd: pv.cwd } : {}),
+        ...(pv.agentId ? { agentId: pv.agentId } : {}),
+      }).toString();
+      const resp = await apiFetch(`/api/hosts/${encodeURIComponent(pv.hostId)}/fs/stream?${qs}`);
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        showToast('❌ 无法打开试玩页面：' + (errData?.error || `HTTP ${resp.status}`));
+        return;
+      }
+      const rawHtml = await resp.text();
+      const sandboxMt = resp.headers?.get?.('x-dsh-sandbox-mt') || '';
+      openFullscreenHtmlOverlay({
+        title: pv.title || pv.relPath,
+        rawHtml,
+        hostId: pv.hostId,
+        relPath: pv.relPath,
+        cwd: pv.cwd || '',
+        agentId: pv.agentId || '',
+        sandboxMediaTicket: sandboxMt,
+      });
+    } catch (err) {
+      showToast('❌ 加载试玩页面失败：' + (err?.message || err));
+    }
   }
 
   function renderSmartVideoSectionHtml(vid, headingText) {
     if (!vid || (!vid.videoHlsUrl && !vid.videoStreamUrl)) return '';
     const tel = vid.telemetry || {};
     const telText = tel.overflowX !== undefined
-      ? `溢出 ${tel.overflowX} · 报错 ${tel.consoleErrors || 0}`
-      : '无头 Chrome 实操录屏';
+      ? (Number(tel.overflowX) === 0 ? '390px 零溢出' : `溢出 ${tel.overflowX}`)
+      : '手机实操录屏';
     const fallbackUrl = vid.videoTranscodeUrl || vid.videoStreamUrl || '';
     const downloadUrl = vid.videoStreamUrl || fallbackUrl;
+    const posterAttr = vid.posterUrl ? `poster="${esc(vid.posterUrl)}"` : '';
     return `
       <div class="nr-report-subblock">
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:6px;">
@@ -857,6 +888,7 @@ export function createNativeRelayController(deps = {}) {
             data-hls-src="${esc(vid.videoHlsUrl || '')}"
             data-fallback-src="${esc(fallbackUrl)}"
             data-video-quality="480p"
+            ${posterAttr}
             controls
             playsinline
             webkit-playsinline
@@ -868,7 +900,7 @@ export function createNativeRelayController(deps = {}) {
             onerror="onSmartVideoError(this)"
           ></video>
           <div class="nr-video-caption">
-            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(vid.summary || '录屏复核')}</span>
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(vid.summary || '点击播放完整实操录屏')}</span>
             ${downloadUrl ? `<a href="${esc(downloadUrl)}" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:700;flex-shrink:0;margin-left:8px;">原片 ↗</a>` : ''}
           </div>
         </div>
@@ -881,8 +913,8 @@ export function createNativeRelayController(deps = {}) {
     return `
       <div class="nr-report-subblock">
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:6px;">
-          <span>📸 关键画面实测截图（${shots.length} 张）</span>
-          <span style="font-size:11px;color:var(--muted,#64748b);">点击可放大滑动</span>
+          <span>📸 关键画面图文走查（${shots.length} 张）</span>
+          <span style="font-size:11px;color:var(--muted,#64748b);">点击可放大滑看</span>
         </div>
         <div class="nr-shot-strip">
           ${shots.map((s, idx) => `
@@ -1043,16 +1075,26 @@ export function createNativeRelayController(deps = {}) {
     }
 
     const isFinished = r.status === 'APPROVED' || r.status === 'SETTLED';
+    const interveneInput = documentRef?.getElementById('relayInterveneInput');
+    if (interveneInput) {
+      interveneInput.placeholder = isFinished
+        ? '💬 试玩后还有哪里想微调？直接说一句，自动安排修改…'
+        : '随时插话纠偏（最高优先级发给两台电脑）...';
+    }
 
-    // 4. Boss Final Delivery Report Card (plain-Chinese summary + fixed bugs + screenshot gallery + HLS smart video)
+    // 4. Boss Final Delivery Report Card (100% plain-Chinese summary + live web preview + poster video + annotated shots + plain fixed bugs)
     if (isFinished) {
       const savedRounds = Math.max(0, r.maxRounds - r.currentRound);
+      const fixedPlain = Array.isArray(report?.fixedPlain) ? report.fixedPlain : [];
       const fixedIssues = Array.isArray(report?.fixedIssues) ? report.fixedIssues : [];
+      const fixedCount = fixedPlain.length > 0 ? fixedPlain.length : fixedIssues.length;
+      const highlights = Array.isArray(report?.highlights) ? report.highlights : [];
+      const howToUse = Array.isArray(report?.howToUse) ? report.howToUse : [];
       const changedFiles = Array.isArray(report?.changedFiles) ? report.changedFiles : [];
       const passedList = Array.isArray(report?.passedItems) && report.passedItems.length > 0
         ? report.passedItems
         : lockedPasses.map(p => p.title);
-      const durationText = report?.durationMs ? formatRelayDurationLabel(report.durationMs) : '';
+      const completedLabel = report?.completedAt ? `完成于 ${formatTime(report.completedAt)}` : '';
 
       blocks.push(`
         <div class="nr-card success">
@@ -1060,7 +1102,7 @@ export function createNativeRelayController(deps = {}) {
             <div style="font-size:15px;font-weight:900;color:#10b981;">
               📋 终验交付报告 · ${r.status === 'SETTLED' ? '已归档' : `全部达标${savedRounds > 0 ? `（省 ${savedRounds} 轮）` : ''}`}
             </div>
-            ${durationText ? `<span style="font-size:11px;color:var(--muted,#64748b);white-space:nowrap;">⏱ ${esc(durationText)}</span>` : ''}
+            ${completedLabel ? `<span style="font-size:11px;color:var(--muted,#64748b);white-space:nowrap;">${esc(completedLabel)}</span>` : ''}
           </div>
 
           <div class="nr-report-metrics">
@@ -1069,8 +1111,8 @@ export function createNativeRelayController(deps = {}) {
               <span>闭环轮次</span>
             </div>
             <div class="nr-metric-box">
-              <strong>${fixedIssues.length} 项</strong>
-              <span>拦下并修复</span>
+              <strong>${fixedCount} 个</strong>
+              <span>排掉的真坑</span>
             </div>
             <div class="nr-metric-box">
               <strong>${changedFiles.length} 个</strong>
@@ -1078,35 +1120,63 @@ export function createNativeRelayController(deps = {}) {
             </div>
           </div>
 
-          <div style="font-size:12.5px;color:var(--text,#0f172a);line-height:1.55;background:var(--subtle,#f8fafc);border:1px solid var(--border,#e2e8f0);border-radius:10px;padding:9px 11px;">
-            <div style="font-weight:800;margin-bottom:3px;">✨ 最终结论</div>
-            <div style="color:var(--text-secondary,#475569);">${esc(r.pauseReason || report?.headline || latestTurn?.summary || '所有 P0/P1 验收项已通过，无遗留阻塞问题。')}</div>
+          <div style="font-size:12.5px;color:var(--text,#0f172a);line-height:1.58;background:var(--subtle,#f8fafc);border:1px solid var(--border,#e2e8f0);border-radius:11px;padding:10px 11px;">
+            <div style="font-weight:800;margin-bottom:4px;">✨ 这次帮你做成了什么</div>
+            <div style="color:var(--text-secondary,#334155);">${esc(r.pauseReason || report?.headline || latestTurn?.summary || '所有验收项已全部达标，可以直接体验成品。')}</div>
+            ${highlights.length > 0 ? `
+              <ul class="nr-highlights-list">
+                ${highlights.map(item => `<li>${esc(item)}</li>`).join('')}
+              </ul>
+            ` : ''}
+            ${howToUse.length > 0 ? `
+              <div class="nr-howto-box">
+                <div style="font-weight:800;margin-bottom:3px;color:var(--text,#0f172a);">📱 手机上怎么用</div>
+                ${howToUse.map((step, i) => `<div>${i + 1}. ${esc(step)}</div>`).join('')}
+              </div>
+            ` : ''}
           </div>
+
+          ${report?.previewHtml ? `
+            <button type="button" class="nr-preview-cta" onclick="openRelayLivePreview()">
+              <span>🔍 手机在线试玩成品（直接点开体验）</span>
+              <span style="font-weight:900;">试玩 ›</span>
+            </button>
+          ` : ''}
 
           ${latestVideoObj ? renderSmartVideoSectionHtml(latestVideoObj, `🎬 第 ${latestVideoObj.round || r.currentRound} 轮全流程实操录屏`) : ''}
 
           ${renderScreenshotsGalleryHtml(reportShots)}
 
-          ${fixedIssues.length > 0 ? `
+          ${fixedCount > 0 ? `
             <div class="nr-report-subblock">
-              <div style="font-size:12.5px;font-weight:800;margin-bottom:6px;">🛡 过程中帮你拦下的问题（已全部修完）</div>
+              <div style="font-size:12.5px;font-weight:800;margin-bottom:6px;">🛡 过程中帮你排掉的真坑（已全部修完）</div>
               <div class="nr-fixed-list">
-                ${fixedIssues.map(iss => `
-                  <div class="nr-fixed-item">
-                    <div class="nr-fixed-head">
-                      <span class="nr-fixed-badge">✓ 已修</span>
-                      <strong>${esc(iss.title)}</strong>
-                    </div>
-                    ${iss.evidence ? `<div class="nr-fixed-ev">第 ${iss.round} 轮检出：${esc(iss.evidence)}</div>` : ''}
-                  </div>
-                `).join('')}
+                ${fixedPlain.length > 0
+                  ? fixedPlain.map(item => `
+                      <div class="nr-fixed-item">
+                        <div class="nr-fixed-head">
+                          <span class="nr-fixed-badge">✓ 已修</span>
+                          <strong>${esc(item.title)}</strong>
+                        </div>
+                        ${item.fix ? `<div class="nr-fixed-ev">现在效果：${esc(item.fix)}</div>` : ''}
+                      </div>
+                    `).join('')
+                  : fixedIssues.map(iss => `
+                      <div class="nr-fixed-item">
+                        <div class="nr-fixed-head">
+                          <span class="nr-fixed-badge">✓ 已修</span>
+                          <strong>${esc(iss.title)}</strong>
+                        </div>
+                        ${iss.evidence ? `<div class="nr-fixed-ev">第 ${iss.round} 轮检出：${esc(iss.evidence)}</div>` : ''}
+                      </div>
+                    `).join('')}
               </div>
             </div>
           ` : ''}
 
           ${passedList.length > 0 ? `
             <div class="nr-report-subblock">
-              <div style="font-size:12px;font-weight:800;margin-bottom:5px;">✅ 已通过的达标项</div>
+              <div style="font-size:12px;font-weight:800;margin-bottom:5px;">✅ 最终达标项</div>
               <div class="nr-pills">
                 ${passedList.map(title => `<span class="nr-lock-pill">✓ ${esc(title)}</span>`).join('')}
               </div>
@@ -1350,6 +1420,26 @@ export function createNativeRelayController(deps = {}) {
       return;
     }
     if (input) input.value = '';
+    const cur = activeRelayDetail?.id === activeRelayId ? activeRelayDetail : null;
+    const isFinished = cur && (cur.status === 'APPROVED' || cur.status === 'SETTLED');
+    if (isFinished) {
+      const endpoint = (cur.currentRound >= cur.maxRounds)
+        ? `/api/relay/tasks/${encodeURIComponent(activeRelayId)}/extend`
+        : `/api/relay/tasks/${encodeURIComponent(activeRelayId)}/resume`;
+      const payload = (cur.currentRound >= cur.maxRounds)
+        ? { extraRounds: 2, note: message }
+        : { note: message };
+      const res = await apiJson(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      if (res?.ok) {
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast('✨ 已按你的微调意见重新唤醒开发机');
+        renderRelayStage({ force: true });
+        void fetchState();
+      } else {
+        showToast('❌ ' + (res?.error || '发送失败'));
+      }
+      return;
+    }
     const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/intervene`, {
       method: 'POST',
       body: JSON.stringify({ message }),
@@ -1357,7 +1447,7 @@ export function createNativeRelayController(deps = {}) {
     if (res?.ok) {
       if (res.relay) activeRelayDetail = res.relay;
       showToast(res.toast || '💬 已下发老板插话');
-      renderRelayStage();
+      renderRelayStage({ force: true });
       void fetchState();
     } else {
       showToast('❌ ' + (res?.error || '发送失败'));
@@ -1475,6 +1565,7 @@ export function createNativeRelayController(deps = {}) {
     toggleGuardDetails,
     toggleChangedFiles,
     openRelayScreenshot,
+    openRelayLivePreview,
     openRelayExtendSheet,
     selectRelayExtendPreset,
     submitRelayExtend,

@@ -1078,6 +1078,7 @@ export class NativeRelayEngine {
         screenshots: parsed.data.screenshots || [],
         videoPath: parsed.data.video_path || parsed.data.videoPath || '',
         telemetry: parsed.data.telemetry || null,
+        bossReport: parsed.data.boss_report || parsed.data.bossReport || null,
       })
 
       if (revRes.action === 'retry_evidence') {
@@ -1513,9 +1514,18 @@ export class NativeRelayEngine {
       return `/api/hosts/${encodeURIComponent(hostId)}/fs/hls/master.m3u8?${qs}`
     }
     const isImageFile = p => /\.(png|jpe?g|webp|gif|avif)$/i.test(String(p || '').trim())
+    const latestBossReport = [...relay.turns].reverse().find(t => t?.bossReport)?.bossReport || null
+    const shotNotesMap = latestBossReport?.screenshotNotes || {}
     const friendlyShotLabel = p => {
-      const base = path.basename(String(p || '').trim()).replace(/\.[^.]+$/, '')
-      return base.replace(/[_-]+/g, ' ').trim().slice(0, 40) || '实测截图'
+      const fileName = path.basename(String(p || '').trim())
+      if (fileName && shotNotesMap[fileName]) return shotNotesMap[fileName]
+      const base = fileName.replace(/\.[^.]+$/, '')
+      if (base && shotNotesMap[base]) return shotNotesMap[base]
+      const mNum = /^0*(\d+)[_-]+(.+)$/.exec(base)
+      if (mNum) {
+        return `图 ${mNum[1]} · ${mNum[2].replace(/[_-]+/g, ' ').trim()}`.slice(0, 44)
+      }
+      return base.replace(/[_-]+/g, ' ').trim().slice(0, 44) || '实测截图'
     }
 
     const turns = relay.turns.map(t => {
@@ -1598,18 +1608,50 @@ export class NativeRelayEngine {
     const latestVideoTurn = [...turns].reverse().find(t => t.videoStreamUrl) || null
     const latestReview = [...turns].reverse().find(t => t.kind === 'review') || null
     const latestHandoff = [...turns].reverse().find(t => t.kind === 'handoff') || null
+    const allChangedFiles = [...changedFileSet]
+    // Prefer the final approved round's clean passedItems so Round 2 & Round 4 don't stack near-duplicate pills
+    const cleanPassedItems =
+      isFinished && Array.isArray(latestReview?.passedItems) && latestReview.passedItems.length > 0
+        ? latestReview.passedItems
+        : (relay.lockedPasses || []).map(p => p.title)
+    // Auto-detect interactive HTML preview entry for web projects
+    const explicitPreviewHtml = String(latestBossReport?.previewHtml || '').trim()
+    const detectedHtmlFile =
+      explicitPreviewHtml ||
+      allChangedFiles.find(f => /(?:^|\/)index\.html?$/i.test(String(f || '').trim())) ||
+      allChangedFiles.find(f => /\.html?$/i.test(String(f || '').trim())) ||
+      ''
+    const previewCwd = String(relay.builder?.worktreePath || relay.builder?.cwd || '').trim()
+    const previewHtml =
+      detectedHtmlFile && relay.builder?.hostId && previewCwd
+        ? {
+            hostId: relay.builder.hostId,
+            cwd: previewCwd,
+            relPath: detectedHtmlFile,
+            agentId: String(relay.builder?.sessionId || relay.verifier?.sessionId || '').trim(),
+            title: `${relay.project || '成品'} · 手机在线试玩`,
+          }
+        : null
+
     const deliveryReport = {
       ready: isFinished,
       totalRounds: relay.currentRound,
       maxRounds: relay.maxRounds,
+      completedAt: relay.completedAt || relay.updatedAt || 0,
       durationMs: Math.max(0, (relay.completedAt || relay.updatedAt || this.now()) - (relay.createdAt || this.now())),
-      headline: latestReview?.summary || latestHandoff?.summary || relay.goal,
+      headline: latestBossReport?.headline || latestReview?.summary || latestHandoff?.summary || relay.goal,
+      highlights: Array.isArray(latestBossReport?.highlights) && latestBossReport.highlights.length > 0
+        ? latestBossReport.highlights
+        : commits.map(c => c.summary).filter(Boolean),
+      howToUse: Array.isArray(latestBossReport?.howToUse) ? latestBossReport.howToUse : [],
+      fixedPlain: Array.isArray(latestBossReport?.fixedPlain) ? latestBossReport.fixedPlain : [],
       builderSummary: latestHandoff?.summary || '',
       commits,
-      changedFiles: [...changedFileSet],
+      changedFiles: allChangedFiles,
       fixedIssues,
-      passedItems: (relay.lockedPasses || []).map(p => p.title),
+      passedItems: cleanPassedItems,
       screenshots: reportShots,
+      previewHtml,
       latestVideo: latestVideoTurn
         ? {
             round: latestVideoTurn.round,
@@ -1618,6 +1660,7 @@ export class NativeRelayEngine {
             videoStreamUrl: latestVideoTurn.videoStreamUrl,
             videoTranscodeUrl: latestVideoTurn.videoTranscodeUrl,
             videoHlsUrl: latestVideoTurn.videoHlsUrl,
+            posterUrl: reportShots[0]?.thumbUrl || reportShots[0]?.fullUrl || '',
             telemetry: latestVideoTurn.telemetry || null,
           }
         : null,

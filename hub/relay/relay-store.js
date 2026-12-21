@@ -455,6 +455,7 @@ export class NativeRelayStore {
     screenshots = [],
     videoPath = '',
     telemetry = null,
+    bossReport = null,
   } = {}) {
     const relay = this.get(id)
     if (!relay) throw new RelayGuardError('NOT_FOUND', '找不到对应接力任务')
@@ -530,6 +531,35 @@ export class NativeRelayStore {
       })
     }
 
+    const normBossReport = bossReport && typeof bossReport === 'object'
+      ? {
+          headline: String(bossReport.headline || '').trim().slice(0, 260),
+          highlights: normalizeStringList(bossReport.highlights || [], 8, 160),
+          howToUse: normalizeStringList(bossReport.howToUse || bossReport.how_to_use || [], 6, 160),
+          fixedPlain: Array.isArray(bossReport.fixedPlain || bossReport.fixed_plain)
+            ? (bossReport.fixedPlain || bossReport.fixed_plain)
+                .filter(it => it && typeof it === 'object' && String(it.title || '').trim())
+                .slice(0, 10)
+                .map(it => ({
+                  title: String(it.title || '').trim().slice(0, 140),
+                  fix: String(it.fix || it.result || '').trim().slice(0, 200),
+                }))
+            : [],
+          screenshotNotes: (() => {
+            const rawNotes = bossReport.screenshotNotes || bossReport.screenshot_notes
+            if (!rawNotes || typeof rawNotes !== 'object' || Array.isArray(rawNotes)) return {}
+            const out = {}
+            for (const [k, v] of Object.entries(rawNotes).slice(0, 20)) {
+              const ck = String(k || '').trim().slice(0, 120)
+              const cv = String(v || '').trim().slice(0, 160)
+              if (ck && cv) out[ck] = cv
+            }
+            return out
+          })(),
+          previewHtml: String(bossReport.previewHtml || bossReport.preview_html || '').trim().slice(0, 160),
+        }
+      : null
+
     relay.turns.push({
       id: `trn-${this.now().toString(36)}-${randomBytes(2).toString('hex')}`,
       round: relay.currentRound,
@@ -546,6 +576,7 @@ export class NativeRelayStore {
       videoPath: cleanVideo,
       videoHostId: cleanVideo ? relay.verifier.hostId : '',
       telemetry: telemetry && typeof telemetry === 'object' ? telemetry : null,
+      ...(normBossReport ? { bossReport: normBossReport } : {}),
       at: this.now(),
     })
     if (relay.turns.length > MAX_TURNS_PER_RELAY) {
