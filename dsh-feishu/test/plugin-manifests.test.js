@@ -121,11 +121,26 @@ describe('Multi-platform Native Plugin Manifests (Antigravity, Claude Code, Code
     assert.equal(existsSync(join(pluginRoot, nestedCodex.interface.logo)), true)
     assert.equal(existsSync(join(pluginRoot, nestedCodex.interface.composerIcon)), true)
 
-    // Nested Codex plugin assets & skill stay byte-identical to root shared copies
+    // Nested Codex plugin assets & skill (including tiered references/) stay byte-identical to root shared copies
     assert.equal(
       readFileSync(join(pluginRoot, 'skills/pocketagents/SKILL.md'), 'utf8'),
       readFileSync(join(REPO_ROOT, 'skills/pocketagents/SKILL.md'), 'utf8'),
     )
+    const refFiles = [
+      'voice-and-models.md',
+      'cloud-and-multihost.md',
+      'advanced-features.md',
+      'security-and-sharing.md',
+    ]
+    const rootSkillText = readFileSync(join(REPO_ROOT, 'skills/pocketagents/SKILL.md'), 'utf8')
+    for (const refFile of refFiles) {
+      assert.ok(rootSkillText.includes(`references/${refFile}`), `SKILL.md must route to references/${refFile}`)
+      assert.equal(
+        readFileSync(join(pluginRoot, 'skills/pocketagents/references', refFile), 'utf8'),
+        readFileSync(join(REPO_ROOT, 'skills/pocketagents/references', refFile), 'utf8'),
+        `Codex plugin reference ${refFile} must stay byte-identical to root copy`,
+      )
+    }
     assert.equal(
       readFileSync(join(pluginRoot, 'assets/logo.svg'), 'utf8'),
       readFileSync(join(REPO_ROOT, 'assets/logo.svg'), 'utf8'),

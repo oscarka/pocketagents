@@ -31,6 +31,11 @@ import {
   isClaudePermissionHookInstalled,
   uninstallClaudePermissionHook,
 } from '../dsh-feishu/lib/claude-permission-hook.js'
+import {
+  runFeishuCommand,
+  runStatusCommand,
+  runVoiceCommand,
+} from '../dsh-feishu/lib/cli-setup.js'
 import { listWorkspaceFiles, readWorkspaceFile } from '../dsh-feishu/lib/workspace-ops.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -111,7 +116,9 @@ Control Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness & WorkBuddy
 
 Usage:
   npx pocketagents [options]
-  pocketagents [options]
+  npx pocketagents status [--json]
+  npx pocketagents voice <status|setup> [options]
+  npx pocketagents feishu setup [options]
 
 Options:
   -p, --port <number>         Preferred Hub port (default: 8788, auto-fallback if busy)
@@ -125,10 +132,18 @@ Options:
   -v, --version               Print version
   -h, --help                  Show this help
 
+Subcommands:
+  status                      Inspect active local/cloud Hub, daemon, hooks & voice summary (read-only)
+  voice status                Show configured voice providers & active Chat/Walk targets
+  voice setup                 Secret-safe BYOK voice setup (--api-key-env / --api-key-stdin / --secrets-stdin)
+  feishu setup                Write Feishu Bot App ID & Secret safely into ~/.dsh/feishu.env (chmod 0600)
+
 Examples:
-  npx pocketagents              # Start local Hub + auto-watch local AI sessions + print QR
-  npx pocketagents --port 9000  # Use a custom port
-  npx pocketagents --hub-only   # Run Hub only (for VPS / server)
+  npx pocketagents                                         # Start local Hub + watch AI sessions + print QR
+  npx pocketagents status                                  # Check local vs cloud Hub & voice readiness
+  npx pocketagents voice setup --provider volcengine_voice --api-key-env VOLC_KEY
+  npx pocketagents --port 9000                             # Use a custom port
+  npx pocketagents --hub-only                              # Run Hub only (for VPS / server)
 
 Want 24/7 cellular (4G/5G) access away from home Wi-Fi?
   Deploy on Railway (1-click) or Docker: https://github.com/oscarka/pocketagents
@@ -159,6 +174,17 @@ function summarizeDiscoveredSessions(hubAgent) {
 }
 
 export async function runCli(argv = process.argv.slice(2)) {
+  const firstCmd = String(argv[0] || '').trim().toLowerCase()
+  if (firstCmd === 'status') {
+    return await runStatusCommand(argv.slice(1))
+  }
+  if (firstCmd === 'voice') {
+    return await runVoiceCommand(argv.slice(1))
+  }
+  if (firstCmd === 'feishu') {
+    return await runFeishuCommand(argv.slice(1))
+  }
+
   const opts = parseCliArgs(argv)
   if (opts.version) {
     console.log(PKG_VERSION)

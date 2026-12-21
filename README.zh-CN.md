@@ -128,6 +128,7 @@ npx pocketagents
 >   dsh plugin --profile desktop add github:oscarka/pocketagents
 >   # 若使用 dsh web，可将 desktop 换成 web
 >   ```
+> - **🤖 装完插件可直接“动嘴让 AI 帮你配”**：内置 `pocketagents` 技能支持 DSH / Claude Code / Codex / Antigravity 直接查环境（`npx pocketagents status`）并用防泄露命令安全配置语音与飞书（`npx pocketagents voice setup --provider volcengine_voice --api-key-env VOLC_KEY`、`npx pocketagents feishu setup`），严格遵循三档安全红线（命令行明文密钥参数硬拦截；成员共享、改主密码、关闭手机审批门禁等高危操作仅指引不静默代操）。
 > 想出门在外用 **4G/5G 跨网 24 小时随时遥控多台电脑**？按下面 3 步部署你自己的云端总控台：
 
 ### 第 1 步：启动你的控制台（4 种方式任选其一）

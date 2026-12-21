@@ -128,6 +128,7 @@ Before starting, it helps to understand the two lightweight pieces and how data 
 >   dsh plugin --profile desktop add github:oscarka/pocketagents
 >   # Or use --profile web if you run `dsh web`
 >   ```
+> - **🤖 Ask Your AI to Configure &amp; Diagnose**: The bundled `pocketagents` skill lets DSH, Claude Code, Codex, and Antigravity run read-only diagnostics (`npx pocketagents status`) and secret-safe setup (`npx pocketagents voice setup --provider volcengine_voice --api-key-env VOLC_KEY`, `npx pocketagents feishu setup`) with strict 3-tier safety boundaries (raw secret flags are blocked, and high-risk actions like family sharing or disabling the phone approval gate stay confirmation-only).
 > Ready for **24/7 cellular (4G/5G) access across multiple computers**? Follow the 3 steps below:
 
 ### Step 1: Start Your Control Hub (Pick 1 of 4 Ways)
