@@ -38,8 +38,11 @@ export function createNativeRelayController(deps = {}) {
     closeSheet = () => {},
     openChat = () => {},
     closeMobileChat = () => {},
+    rawCloseChat = null,
+    isDesktopSplitLayout = () => false,
     trackOverlay = null,
     dismissOverlay = null,
+    clearOverlaysForNavigation = null,
     showToast = () => {},
     dispatchHostCommand = async () => ({ ok: false }),
     renderAll = () => {},
@@ -650,7 +653,7 @@ export function createNativeRelayController(deps = {}) {
     }
   }
 
-  async function openRelayStage(relayId) {
+  async function openRelayStage(relayId, { skipOverlayTrack = false } = {}) {
     const cleanId = String(relayId || '').trim();
     if (!cleanId) return;
     activeRelayId = cleanId;
@@ -662,7 +665,7 @@ export function createNativeRelayController(deps = {}) {
       stage.classList.add('open');
       stage.setAttribute('aria-hidden', 'false');
     }
-    if (typeof trackOverlay === 'function') {
+    if (!skipOverlayTrack && typeof trackOverlay === 'function') {
       trackOverlay('relay-stage', rawCloseRelayStage);
     }
     renderRelayStage();
@@ -747,9 +750,17 @@ export function createNativeRelayController(deps = {}) {
       return;
     }
     activeSubChatRelayId = relayId;
-    closeRelayStage();
-    openChat(targetSid);
-    updateChatReturnBanner();
+    if (typeof clearOverlaysForNavigation === 'function' && typeof rawCloseChat === 'function' && !isDesktopSplitLayout()) {
+      clearOverlaysForNavigation(() => {
+        rawCloseRelayStage();
+        openChat(targetSid, { skipOverlayTrack: true });
+        updateChatReturnBanner();
+      }, 'chat', rawCloseChat);
+    } else {
+      closeRelayStage();
+      openChat(targetSid);
+      updateChatReturnBanner();
+    }
   }
 
   function openRelaySubChat(role) {
@@ -761,8 +772,15 @@ export function createNativeRelayController(deps = {}) {
     const rid = activeSubChatRelayId;
     activeSubChatRelayId = '';
     updateChatReturnBanner();
-    closeMobileChat();
-    if (rid) void openRelayStage(rid);
+    if (rid && typeof clearOverlaysForNavigation === 'function' && typeof rawCloseChat === 'function') {
+      clearOverlaysForNavigation(() => {
+        rawCloseChat();
+        void openRelayStage(rid, { skipOverlayTrack: true });
+      }, 'relay-stage', rawCloseRelayStage);
+    } else {
+      closeMobileChat();
+      if (rid) void openRelayStage(rid);
+    }
   }
 
   function toggleGuardDetails() {

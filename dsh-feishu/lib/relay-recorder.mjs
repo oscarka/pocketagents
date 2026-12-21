@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const DEFAULT_MEDIA_DIR = process.env.POCKETAGENTS_RELAY_MEDIA_DIR
   ? path.resolve(process.env.POCKETAGENTS_RELAY_MEDIA_DIR)
-  : path.join(os.homedir(), '.dsh', 'relay-media');
+  : path.join(os.homedir(), 'Documents', 'deepseek-harness', 'relay-media');
 
 const BLOCKED_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal', 'metadata.goog']);
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);

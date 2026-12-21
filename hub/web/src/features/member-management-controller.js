@@ -82,6 +82,7 @@ function ensureMemberI18nRegistered() {
     [/^🔄 已更换「(.+)」的新密码并复制到剪贴板（旧设备已全部下线）$/, '🔄 Rotated password for "$1" & copied (old devices signed out)'],
     [/^🗑 已删除成员「(.+)」并回收全部权限$/, '🗑 Deleted member "$1" and revoked access'],
     [/^📋 已复制 (.+) 的专属登录密码$/, '📋 Copied password for $1'],
+    [/^📋 已复制免密邀请链接，直接发微信即可！$/, '📋 Copied passwordless invite link — ready to share!'],
     [/^📋 已复制访问网址与专属密码，直接发微信即可！$/, '📋 Copied URL & password — ready to share!'],
     [/^⏳ 有效期剩余 (\d+) 分 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1m $2s (one-time scan)'],
     [/^⏳ 有效期剩余 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1s (one-time scan)'],

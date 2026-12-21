@@ -5,7 +5,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { HubCore } from '../../hub/hub-core.js'
-import { createHubServer } from '../../hub/server.js'
+import { createHubServer, isBlockedHubFsPath } from '../../hub/server.js'
+import { getBuiltinAgentTempRoots } from '../lib/workspace-ops.js'
+import { resolveSafeOutDir } from '../lib/relay-recorder.mjs'
 import { extractRelayBlock, detectQuotaOrAuthFailureText } from '../../hub/relay/protocol-parser.js'
 import { RELAY_STATUS } from '../../hub/relay/relay-store.js'
 import {
@@ -301,7 +303,7 @@ test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guard
     await srv.hub.nativeRelay.handleTaskCompleted({
       hostId: 'mac-mini',
       agentId: verifierSessionId,
-      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"溢出已过，还差负数校验","issues":[{"severity":"P1","title":"负数未拦截","evidence":"输入 -100 后显示 ¥-50，见 recording.mp4 00:08"}],"passed_items":["390px 零溢出"],"video_path":"/Users/cc/.dsh/relay-media/r2/recording.mp4","telemetry":{"overflowX":0,"consoleErrors":0}} >>>',
+      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"溢出已过，还差负数校验","issues":[{"severity":"P1","title":"负数未拦截","evidence":"输入 -100 后显示 ¥-50，见 recording.mp4 00:08"}],"passed_items":["390px 零溢出"],"video_path":"/Users/cc/Documents/deepseek-harness/relay-media/r2/recording.mp4","telemetry":{"overflowX":0,"consoleErrors":0}} >>>',
     })
     assert.equal(srv.hub.nativeRelay.store.get(relayId).currentRound, 2)
     assert.equal(srv.hub.nativeRelay.store.get(relayId).lockedPasses.length, 1)
@@ -372,7 +374,7 @@ test('Full Native Multi-Host Relay lifecycle: smart pairing -> 10 rounds + guard
     const finalRev = await srv.hub.nativeRelay.handleTaskCompleted({
       hostId: 'mac-mini',
       agentId: verifierSessionId,
-      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"核心功能已全部通过","issues":[{"severity":"P2","title":"阴影略深","evidence":"04.png 卡片阴影可调淡"}],"passed_items":["负数输入拦截"],"video_path":"/Users/cc/.dsh/relay-media/r6/recording.mp4"} >>>',
+      lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"核心功能已全部通过","issues":[{"severity":"P2","title":"阴影略深","evidence":"04.png 卡片阴影可调淡"}],"passed_items":["负数输入拦截"],"video_path":"/Users/cc/Documents/deepseek-harness/relay-media/r6/recording.mp4"} >>>',
     })
     assert.equal(finalRev.action, 'approved')
     const detailRes = await apiJson(baseUrl, token, 'GET', `/api/relay/tasks/${relayId}`)
@@ -903,4 +905,122 @@ test('v1.2.4 audit regression: relay pairing & heartbeat binding strictly ignore
   hub.nativeRelay.store.update(r.id, x => { x.builder.sessionId = 'dsh-admin-1' })
   const liveApprovals = hub.nativeRelay._collectLiveApprovals(hub.nativeRelay.store.get(r.id))
   assert.equal(liveApprovals.length, 0)
+})
+
+test('v1.2.5 audit regressions: relay-media escapes .dsh 403, dedup allows same-prefix new rounds, 429 inside valid handoff is not paused, resumeRelay resets staleRejectStreak', async () => {
+  // 1. Default relay-media dir is outside ~/.dsh, unblocked by Hub isBlockedHubFsPath, and whitelisted in getBuiltinAgentTempRoots
+  const outDir = resolveSafeOutDir('r-v125-check')
+  try {
+    assert.ok(!/\/\.dsh(\/|$)/i.test(outDir), `Expected default relay media dir outside ~/.dsh, got ${outDir}`)
+    const sampleMp4 = path.join(outDir, 'recording.mp4')
+    assert.equal(isBlockedHubFsPath({ path: sampleMp4, op: 'stream', isAdmin: false }), false)
+    const builtinRoots = getBuiltinAgentTempRoots(os.homedir())
+    assert.ok(
+      builtinRoots.some(r => sampleMp4.startsWith(r + path.sep)),
+      `Expected ${sampleMp4} inside getBuiltinAgentTempRoots`,
+    )
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true })
+  }
+
+  // 2. Dedup: shared 100-char prefix + shorter length + identical short summary on a GENUINELY NEW round MUST NOT be dropped,
+  //    while a truncated stale preview (no >>>) MUST STILL be dropped!
+  const token = 'relay-v125-regressions'
+  let fakeNow = Date.now()
+  const hub = new HubCore({ tokenSecret: token })
+  createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  hub.nativeRelay.now = () => fakeNow
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [
+        { id: 'dsh-b-125', harness: 'dsh', status: 'idle', cwd: '/Users/cc/app' },
+        { id: 'dsh-v-125', harness: 'dsh', status: 'idle', cwd: '/Users/cc/app' },
+      ],
+      approvals: [],
+    },
+  })
+  const relay = hub.nativeRelay.store.createRelay({
+    goal: '修复 429 rate-limit 重试与多轮去重验证',
+    project: 'app',
+    maxRounds: 10,
+    builder: { hostId: 'mac-air', hostName: 'Air', harness: 'dsh', cwd: '/Users/cc/app', sessionId: 'dsh-b-125' },
+    verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'dsh', cwd: '/Users/cc/app', sessionId: 'dsh-v-125' },
+  })
+  hub.nativeRelay.store.update(relay.id, r => {
+    r.status = RELAY_STATUS.ACTIVE
+    r.nextTurnRole = 'builder'
+  })
+
+  // 3. Valid handoff mentioning "429" / "rate-limit" / "ECONNRESET" in summary MUST advance to Verifier (NOT falsely pause!)
+  const handoffWith429Text = '<<<RELAY_HANDOFF {"summary":"修复了 429 rate-limit 重试与 ECONNRESET 断线重连逻辑","changed_files":["api.js"],"commit_sha":"fix42901","build_status":"passed"} >>>'
+  const h1 = await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-b-125',
+    lastOutput: handoffWith429Text,
+  })
+  assert.equal(h1.action, 'dispatched_verifier')
+  assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.ACTIVE)
+  assert.equal(hub.nativeRelay.store.get(relay.id).nextTurnRole, 'verifier')
+
+  // Round 2 Verifier reply (long, >240 chars)
+  const sharedOpening = '<<<RELAY_REVIEW\n{"verdict":"request_changes","summary":"核心功能仍有边界问题待修复，请继续排查以下列表中的阻塞项"'
+  const revRound2 = `${sharedOpening},"issues":[{"severity":"P1","title":"问题A很长很长的描述文字用于撑大第一轮回复长度","evidence":"screenshot-r2.png 00:05 复现报错 details details details"}],"passed_items":["基础渲染"]} >>>`
+  const r2Res = await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-v-125',
+    lastOutput: revRound2,
+  })
+  assert.equal(r2Res.action, 'dispatched_builder')
+  assert.equal(hub.nativeRelay.store.get(relay.id).currentRound, 2)
+
+  // Round 3 Builder fixes Issue A
+  const h3 = await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-b-125',
+    lastOutput: '<<<RELAY_HANDOFF {"summary":"已修复问题A","changed_files":["api.js"],"commit_sha":"fix00003","build_status":"passed"} >>>',
+  })
+  assert.equal(h3.action, 'dispatched_verifier')
+
+  // Stale truncated preview of Round 2 (110 chars, no >>>) MUST STILL be ignored!
+  const staleTruncated = await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-v-125',
+    lastOutput: revRound2.slice(0, 110),
+  })
+  assert.equal(staleTruncated.ignored, 'already_consumed_reply')
+
+  // Round 4 Verifier reply shares the EXACT same 100-char prefix AND identical summary AND is SHORTER than Round 2,
+  // but reports a brand-new Issue B -> MUST be consumed (NOT dropped)!
+  const revRound4 = `${sharedOpening},"issues":[{"severity":"P1","title":"新问题B","evidence":"screenshot-r4.png 00:09 复现新问题B"}]} >>>`
+  assert.equal(revRound4.slice(0, 100), revRound2.slice(0, 100))
+  assert.ok(revRound4.length < revRound2.length)
+  const r4Res = await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-v-125',
+    lastOutput: revRound4,
+  })
+  assert.equal(r4Res.action, 'dispatched_builder')
+  assert.equal(hub.nativeRelay.store.get(relay.id).currentRound, 4)
+
+  // Bare quota error WITHOUT any <<<RELAY_*>>> block MUST STILL pause with PAUSED_TIMEOUT_OR_QUOTA!
+  const bareQuotaRes = await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-b-125',
+    lastOutput: 'Error: HTTP 429 Too Many Requests - quota exceeded / rate limit reached, please retry later.',
+  })
+  assert.equal(bareQuotaRes.paused, 'QUOTA_EXCEEDED')
+  assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA)
+
+  // 4. resumeRelay MUST reset staleRejectStreak = 0 so boss doesn't immediately re-escalate on the first reject!
+  hub.nativeRelay.store.update(relay.id, r => {
+    r.status = RELAY_STATUS.ESCALATED_TO_HUMAN
+    r.staleRejectStreak = 3
+    r.nextTurnRole = 'human'
+  })
+  const resumed = await hub.nativeRelay.resumeRelay(relay.id, { note: '换个思路修' })
+  assert.equal(resumed.ok, true)
+  assert.equal(hub.nativeRelay.store.get(relay.id).staleRejectStreak, 0)
+  assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.ACTIVE)
 })

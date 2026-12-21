@@ -31,16 +31,27 @@ function makeReplyPrefix(text = '') {
   return String(text || '').trim().slice(0, 100)
 }
 
+function extractRawRelayBlockText(text = '') {
+  const m = /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/i.exec(String(text || ''))
+  return m ? m[0].replace(/\s+/g, ' ').trim() : ''
+}
+
 function isReplyAlreadyConsumed(relay, role, text = '') {
   const clean = String(text || '').trim()
   if (!clean) return false
   const entry = relay?.lastConsumedReplyByRole?.[role]
   if (entry) {
     if (entry.full && makeReplyFingerprint(clean) === entry.full) return true
+    const blockFp = extractRawRelayBlockText(clean)
+    if (blockFp) {
+      // Complete structured block present: compare exact block content (never false-match another round by 100-char prefix!)
+      return Boolean(entry.blockFp && blockFp === entry.blockFp)
+    }
+    // Truncated preview without closing `>>>`: fall back to prefix match
     if (entry.prefix && clean.length >= 60 && makeReplyPrefix(clean) === entry.prefix) return true
+    return false
   }
-  // Backward-compat guard for relays persisted before lastConsumedReplyByRole existed:
-  // also check summary of the latest recorded turn for this role!
+  // Backward-compat guard ONLY for legacy persisted relays without lastConsumedReplyByRole:
   const lastRoleTurn = [...(relay?.turns || [])].reverse().find(t => t && t.role === role)
   if (lastRoleTurn?.summary && lastRoleTurn.summary.length >= 16) {
     const sumMatch = /"summary"\s*:\s*"((?:\\.|[^"\\])+)/i.exec(clean)
@@ -885,6 +896,8 @@ export class NativeRelayEngine {
         r.lastConsumedReplyByRole[role] = {
           full: makeReplyFingerprint(lastOutput),
           prefix: makeReplyPrefix(lastOutput),
+          blockFp: extractRawRelayBlockText(lastOutput),
+          len: String(lastOutput || '').trim().length,
         }
       })
 
@@ -894,29 +907,31 @@ export class NativeRelayEngine {
     }
   }
 
-  async _processCompletedTurn(relay, role, lastOutput) {
-    // Check quota / rate-limit / auth errors first
+  _pauseIfQuotaOrAuthError(relay, lastOutput) {
     const infraErr = detectQuotaOrAuthFailureText(lastOutput)
-    if (infraErr) {
-      const isAuth = infraErr.code === 'GIT_AUTH_REQUIRED'
-      this.store.pause(relay.id, {
-        status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
-        code: infraErr.code,
-        reason: infraErr.message,
-      })
-      this._pushPhoneAlert({
-        title: `${isAuth ? '🔑 缺拉取权限' : '⚠️ 模型额度/限流'} · ${relay.title}`,
-        body: infraErr.message,
-        relayId: relay.id,
-      })
-      this._notifyStateChanged('relay_paused')
-      return { handled: true, paused: infraErr.code }
-    }
+    if (!infraErr) return null
+    const isAuth = infraErr.code === 'GIT_AUTH_REQUIRED'
+    this.store.pause(relay.id, {
+      status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+      code: infraErr.code,
+      reason: infraErr.message,
+    })
+    this._pushPhoneAlert({
+      title: `${isAuth ? '🔑 缺拉取权限' : '⚠️ 模型额度/限流'} · ${relay.title}`,
+      body: infraErr.message,
+      relayId: relay.id,
+    })
+    this._notifyStateChanged('relay_paused')
+    return { handled: true, paused: infraErr.code }
+  }
 
+  async _processCompletedTurn(relay, role, lastOutput) {
     // ---------- Phase 0: Scoping ----------
     if (relay.status === RELAY_STATUS.SCOPING && role === 'builder') {
       const parsed = extractRelayBlock(lastOutput, ['contract', 'blocker'])
       if (!parsed.ok) {
+        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput)
+        if (infraPaused) return infraPaused
         this.store.pause(relay.id, {
           status: RELAY_STATUS.PAUSED_MANUAL,
           code: 'MISSING_CONTRACT',
@@ -960,6 +975,8 @@ export class NativeRelayEngine {
       }
       const parsed = extractRelayBlock(lastOutput, ['handoff', 'dispute', 'blocker'])
       if (!parsed.ok) {
+        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput)
+        if (infraPaused) return infraPaused
         this.store.pause(relay.id, {
           status: RELAY_STATUS.PAUSED_MANUAL,
           code: 'MISSING_HANDOFF',
@@ -1025,6 +1042,8 @@ export class NativeRelayEngine {
       }
       const parsed = extractRelayBlock(lastOutput, ['review', 'dispute', 'blocker'])
       if (!parsed.ok) {
+        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput)
+        if (infraPaused) return infraPaused
         this.store.pause(relay.id, {
           status: RELAY_STATUS.PAUSED_MANUAL,
           code: 'MISSING_REVIEW',
@@ -1263,6 +1282,7 @@ export class NativeRelayEngine {
       r.pauseReason = ''
       r.pauseDetail = ''
       r.waitingForHostId = ''
+      r.staleRejectStreak = 0
       r.activeTurnStartedAt = this.now()
     })
     const fresh = this.store.get(id)
@@ -1474,10 +1494,11 @@ export class NativeRelayEngine {
     if (!relay) return null
     const summary = this._buildSummary(relay)
     const mediaTicket = typeof this.hub?.issueMediaTicket === 'function' ? this.hub.issueMediaTicket(this.now()) : ''
+    const verifierSid = String(relay.verifier?.sessionId || '').trim()
     const turns = relay.turns.map(t => ({
       ...t,
       videoStreamUrl: t.videoPath && t.videoHostId
-        ? `/api/hosts/${encodeURIComponent(t.videoHostId)}/fs/stream?path=${encodeURIComponent(t.videoPath)}${mediaTicket ? `&mt=${encodeURIComponent(mediaTicket)}` : ''}`
+        ? `/api/hosts/${encodeURIComponent(t.videoHostId)}/fs/stream?path=${encodeURIComponent(t.videoPath)}${verifierSid ? `&agentId=${encodeURIComponent(verifierSid)}` : ''}${mediaTicket ? `&mt=${encodeURIComponent(mediaTicket)}` : ''}`
         : '',
     }))
     return {

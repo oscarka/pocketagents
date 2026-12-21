@@ -929,7 +929,9 @@ export function initHubController() {
                 if (settingsPanel) {
                   settingsPanel.openSubpage('copilot');
                 } else {
-                  void loadSettingsPanel().then(panel => panel?.openSubpage?.('copilot'));
+                  void loadSettingsPanel().then(panel => {
+                    if (currentTab === 'settings') panel?.openSubpage?.('copilot');
+                  });
                 }
               }, 'settings-subpage', rawCloseSettingsSubpage);
             },
@@ -1239,8 +1241,11 @@ export function initHubController() {
           closeSheet,
           openChat,
           closeMobileChat,
+          rawCloseChat,
+          isDesktopSplitLayout,
           trackOverlay: (k, fn) => trackOverlay(k, fn),
           dismissOverlay: (k, fn) => dismissOverlay(k, fn),
+          clearOverlaysForNavigation: (fn, nextKind, nextCloseFn) => clearOverlaysForNavigation(fn, nextKind, nextCloseFn),
           showToast: msg => showToast(msg),
           dispatchHostCommand,
           renderAll: () => renderAll(),

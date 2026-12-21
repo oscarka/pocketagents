@@ -2582,6 +2582,7 @@ export function getBuiltinAgentTempRoots(home = homedir()) {
     join(baseHome, '.gemini', 'antigravity', 'browser_recordings'),
     join(baseHome, '.gemini', 'antigravity', 'html_artifacts'),
     join(baseHome, 'Documents', 'deepseek-harness', 'default-workspace'),
+    join(baseHome, 'Documents', 'deepseek-harness', 'relay-media'),
     join(baseHome, 'WorkBuddy'),
   ]
 }

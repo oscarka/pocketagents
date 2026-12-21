@@ -846,7 +846,9 @@ export function createChatReadingAndNavController(deps = {}) {
       setScrollBottomVisible(true);
     }
     if (!isDesktopSplitLayout()) {
-      trackOverlay('chat', rawCloseChat);
+      if (!opts.skipOverlayTrack) {
+        trackOverlay('chat', rawCloseChat);
+      }
       maybeShowSwipeHint();
     }
     if (isDesktopSplitLayout()) {

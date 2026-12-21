@@ -1047,6 +1047,8 @@ test('Group 6: Bundle size budget (<1050KB / <340KB gz), lazy chunks, snapshot-c
     '✏️ 配置电脑/权限',
     '🔄 换密码',
     '📋 复制免密邀请链接（推荐发微信）',
+    '📋 已复制免密邀请链接，直接发微信即可！',
+    '📋 已复制访问网址与专属密码，直接发微信即可！',
     '3 位成员',
   ]
   for (const zh of mustTranslateToEn) {
