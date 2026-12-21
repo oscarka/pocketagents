@@ -492,13 +492,31 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
   const cspOriginSrc = originPrefixForCsp ? ` ${originPrefixForCsp}` : '';
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'${cspOriginSrc} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src 'self'${cspOriginSrc} data: blob:; font-src 'self'${cspOriginSrc} data: blob:; connect-src 'none'; form-action 'none';">`;
   const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">';
+  const needsLocalRewrite = Boolean(opts.hostId && opts.mediaTicket);
+  const originPrefix = cleanOrigin || String(opts.origin || '').replace(/\/+$/, '');
+  const encodedHost = encodeURIComponent(opts.hostId || '');
+  let runtimeAssetRewriteSnippet = '';
+  if (needsLocalRewrite) {
+    const baseDir = resolveRelativeAssetPath(opts.relPath || '', '.');
+    const fixedQp = new URLSearchParams();
+    if (opts.cwd) fixedQp.set('cwd', opts.cwd);
+    if (opts.agentId) fixedQp.set('agentId', opts.agentId);
+    fixedQp.set('mt', opts.mediaTicket);
+    const safeJson = s => JSON.stringify(String(s || '')).replace(/<\//g, '<\\/');
+    runtimeAssetRewriteSnippet =
+      `try{var __bd=${safeJson(baseDir)},__sb=${safeJson(`${originPrefix}/api/hosts/${encodedHost}/fs/stream?`)},__fp=${safeJson(`&${fixedQp.toString()}`)};` +
+      `var __rw=function(u){if(typeof u!=="string")return u;var t=u.trim();if(!t||t[0]!=="/"||t[1]==="/"||/^\\/(?:api|sandbox-vendor)\\//i.test(t))return u;var c=t.split("#")[0].split("?")[0].replace(/^\\/+/, "");if(!c||c.indexOf("..")!==-1)return u;return __sb+"path="+encodeURIComponent(__bd?(__bd+"/"+c):c)+__fp;};` +
+      `var __sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){try{var tn=(this.tagName||"").toUpperCase();if(typeof k==="string"&&typeof v==="string"&&((/^(?:src|poster)$/i.test(k)&&/^(?:IMG|SOURCE|SCRIPT|VIDEO|AUDIO)$/.test(tn))||(/^href$/i.test(k)&&tn==="LINK"))){v=__rw(v);}}catch(_){}return __sa.call(this,k,v);};` +
+      `[HTMLImageElement,HTMLSourceElement,HTMLScriptElement,HTMLLinkElement,HTMLVideoElement,HTMLAudioElement].forEach(function(C){try{var p=C===HTMLLinkElement?"href":"src";var d=Object.getOwnPropertyDescriptor(C.prototype,p);if(d&&d.set){Object.defineProperty(C.prototype,p,{configurable:true,get:d.get,set:function(v){return d.set.call(this,__rw(v));}});}}catch(_){}});}catch(e){}`;
+  }
   const historyGuardScript = opts.disableMobileAdapter === true
     ? ''
-    : '<script data-dsh-sandbox-shim="1">(function(){try{var h=window.history;if(!h)return;["replaceState","pushState"].forEach(function(k){var fn=h[k];if(typeof fn!=="function")return;h[k]=function(){try{return fn.apply(h,arguments);}catch(e){return undefined;}};});}catch(e){}})();</script>';
+    : `<script data-dsh-sandbox-shim="1">(function(){try{var h=window.history;if(h){["replaceState","pushState"].forEach(function(k){var fn=h[k];if(typeof fn!=="function")return;h[k]=function(){try{return fn.apply(h,arguments);}catch(e){return undefined;}};});}}catch(e){}try{window.localStorage.getItem("__dsh_probe__");}catch(e){var mk=function(){var m=Object.create(null);return{get length(){return Object.keys(m).length;},key:function(i){return Object.keys(m)[i]||null;},getItem:function(k){return Object.prototype.hasOwnProperty.call(m,String(k))?m[String(k)]:null;},setItem:function(k,v){m[String(k)]=String(v);},removeItem:function(k){delete m[String(k)];},clear:function(){for(var k in m)delete m[k];}};};try{Object.defineProperty(window,"localStorage",{value:mk(),configurable:true});}catch(_){}try{Object.defineProperty(window,"sessionStorage",{value:mk(),configurable:true});}catch(_){}}${runtimeAssetRewriteSnippet}})();</script>`;
   const agyThemeHead = isAgyUi
     ? `${buildAntigravityThemeStyleBlock({ inlineEmbed: isInlineEmbed })}${buildAntigravityThemeSyncScript(effectiveTheme)}`
     : '';
-  const injectedHead = `${cspMeta}${/<meta[^>]+name=["']viewport["']/i.test(html) ? '' : viewportMeta}${agyThemeHead}${historyGuardScript}`;
+  const importMapPlaceholder = '<!--__DSH_IMPORTMAP__-->';
+  const injectedHead = `${cspMeta}${/<meta[^>]+name=["']viewport["']/i.test(html) ? '' : viewportMeta}${agyThemeHead}${historyGuardScript}${importMapPlaceholder}`;
   if (/<head[^>]*>/i.test(html)) {
     html = html.replace(/<head([^>]*)>/i, `<head$1>${injectedHead}`);
   } else if (/<html[^>]*>/i.test(html)) {
@@ -522,9 +540,8 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
   // Preserve <script> and <style> inner bodies verbatim so JS template literals like `<img src="${A.hero}">`
   // or string concatenations are NEVER corrupted into bogus `/fs/stream?path=.../%24%7BA.hero%7D` requests,
   // while still rewriting external `<script src="./app.js">` attributes on the opening tag itself.
-  const needsLocalRewrite = Boolean(opts.hostId && opts.mediaTicket);
+  const importMapEntries = Object.create(null);
   if (needsLocalRewrite || hasAllowlistedTailwind) {
-    const originPrefix = cleanOrigin || String(opts.origin || '').replace(/\/+$/, '');
     const rewriteAttrsInHtml = segment =>
       segment.replace(
         /\b(src|href)\s*=\s*(["'])([^"']+)\2/gi,
@@ -538,20 +555,36 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
             return `${attrName}=${quote}${originPrefix}/sandbox-vendor/tailwindcss.min.js${quote}`;
           }
           if (!needsLocalRewrite) return fullMatch;
+          const isRootRelativeLocal =
+            trimmed.startsWith('/') &&
+            !trimmed.startsWith('//') &&
+            !/^\/(?:api|sandbox-vendor)\//i.test(trimmed);
           if (
             !trimmed ||
-            /^(?:https?:|\/\/|data:|blob:|mailto:|tel:|javascript:|about:|#|\/)/i.test(trimmed) ||
+            (!isRootRelativeLocal && /^(?:https?:|\/\/|data:|blob:|mailto:|tel:|javascript:|about:|#|\/)/i.test(trimmed)) ||
             /\$\{|\{\{|<%/.test(trimmed)
           ) {
             return fullMatch;
           }
-          const resolvedPath = resolveRelativeAssetPath(opts.relPath || '', trimmed);
+          const relTarget = isRootRelativeLocal ? trimmed.slice(1) : trimmed;
+          const resolvedPath = resolveRelativeAssetPath(opts.relPath || '', relTarget);
           if (!resolvedPath) return fullMatch;
           const qp = new URLSearchParams({ path: resolvedPath });
           if (opts.cwd) qp.set('cwd', opts.cwd);
           if (opts.agentId) qp.set('agentId', opts.agentId);
           qp.set('mt', opts.mediaTicket);
-          const streamHref = `${originPrefix}/api/hosts/${encodeURIComponent(opts.hostId)}/fs/stream?${qp.toString()}`;
+          const streamHref = `${originPrefix}/api/hosts/${encodedHost}/fs/stream?${qp.toString()}`;
+          if (/\.(?:m?js)(?:[?#]|$)/i.test(relTarget)) {
+            const cleanNoQuery = relTarget.split('#')[0].split('?')[0];
+            const baseName = cleanNoQuery.split('/').filter(Boolean).pop() || '';
+            if (baseName) {
+              importMapEntries[`${originPrefix}/api/hosts/${encodedHost}/fs/${baseName}`] = streamHref;
+              importMapEntries[`./${baseName}`] = streamHref;
+            }
+            if (isRootRelativeLocal) {
+              importMapEntries[trimmed.split('#')[0].split('?')[0]] = streamHref;
+            }
+          }
           return `${attrName}=${quote}${streamHref}${quote}`;
         }
       );
@@ -572,6 +605,11 @@ export function buildSandboxedHtmlSrcdoc(rawHtml, opts = {}) {
     }
     html = rebuilt;
   }
+
+  const importMapTag = Object.keys(importMapEntries).length > 0
+    ? `<script type="importmap" data-dsh-importmap="1">${JSON.stringify({ imports: importMapEntries }).replace(/<\/script/gi, '<\\/script')}</script>`
+    : '';
+  html = html.replace(importMapPlaceholder, importMapTag);
 
   // Inject zero-dependency mobile auto-fit scaling + touch slide navigation adapter
   // (runs after asset rewriting so adapter code is untouched and keeps full sandbox/CSP isolation).

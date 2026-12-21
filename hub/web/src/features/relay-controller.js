@@ -55,6 +55,7 @@ export function createNativeRelayController(deps = {}) {
     onVideoContainerClosed = null,
     openImageLightbox = null,
     openFullscreenHtmlOverlay = null,
+    onStageMounted = null,
     showToast = () => {},
     dispatchHostCommand = async () => ({ ok: false }),
     renderAll = () => {},
@@ -126,6 +127,9 @@ export function createNativeRelayController(deps = {}) {
         </div>
       `;
       hostRoot.appendChild(stage);
+      if (typeof onStageMounted === 'function') {
+        try { onStageMounted(stage); } catch { }
+      }
     }
     if (!documentRef.getElementById('relayExtendSheet')) {
       const sheet = documentRef.createElement('div');
@@ -705,6 +709,9 @@ export function createNativeRelayController(deps = {}) {
     updateChatReturnBanner();
     const stage = documentRef?.getElementById('relayFullscreen');
     if (stage) {
+      if (typeof onStageMounted === 'function') {
+        try { onStageMounted(stage); } catch { }
+      }
       stage.classList.add('open');
       stage.setAttribute('aria-hidden', 'false');
     }
@@ -865,32 +872,47 @@ export function createNativeRelayController(deps = {}) {
       return;
     }
     showToast('🔍 正在加载手机在线试玩页面…');
-    try {
-      const qs = new URLSearchParams({
-        path: pv.relPath,
-        ...(pv.cwd ? { cwd: pv.cwd } : {}),
-        ...(pv.agentId ? { agentId: pv.agentId } : {}),
-      }).toString();
-      const resp = await apiFetch(`/api/hosts/${encodeURIComponent(pv.hostId)}/fs/stream?${qs}`);
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}));
-        showToast('❌ 无法打开试玩页面：' + (errData?.error || `HTTP ${resp.status}`));
+    const tryTargets = [
+      { hostId: pv.hostId, cwd: pv.cwd || '', agentId: pv.agentId || '' },
+      ...(pv.fallbackHostId && pv.fallbackCwd
+        ? [{ hostId: pv.fallbackHostId, cwd: pv.fallbackCwd, agentId: pv.fallbackAgentId || '' }]
+        : []),
+    ];
+    let lastErr = '';
+    for (const target of tryTargets) {
+      try {
+        const qs = new URLSearchParams({
+          path: pv.relPath,
+          ...(target.cwd ? { cwd: target.cwd } : {}),
+          ...(target.agentId ? { agentId: target.agentId } : {}),
+        }).toString();
+        const resp = await apiFetch(`/api/hosts/${encodeURIComponent(target.hostId)}/fs/stream?${qs}`);
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          lastErr = errData?.error || `HTTP ${resp.status}`;
+          continue;
+        }
+        const rawHtml = await resp.text();
+        if (/<script\b[^>]*\bsrc\s*=\s*["'][^"']+\.(?:tsx|ts|jsx)(?:[?#][^"']*)?["']/i.test(rawHtml)) {
+          showToast('⚠️ 这是未编译的源码入口（含 .tsx/.ts），需先构建 dist/index.html 后才能在手机直接试玩');
+          return;
+        }
+        const sandboxMt = resp.headers?.get?.('x-dsh-sandbox-mt') || '';
+        openFullscreenHtmlOverlay({
+          title: pv.title || pv.relPath,
+          rawHtml,
+          hostId: target.hostId,
+          relPath: pv.relPath,
+          cwd: target.cwd,
+          agentId: target.agentId,
+          sandboxMediaTicket: sandboxMt,
+        });
         return;
+      } catch (err) {
+        lastErr = err?.message || String(err);
       }
-      const rawHtml = await resp.text();
-      const sandboxMt = resp.headers?.get?.('x-dsh-sandbox-mt') || '';
-      openFullscreenHtmlOverlay({
-        title: pv.title || pv.relPath,
-        rawHtml,
-        hostId: pv.hostId,
-        relPath: pv.relPath,
-        cwd: pv.cwd || '',
-        agentId: pv.agentId || '',
-        sandboxMediaTicket: sandboxMt,
-      });
-    } catch (err) {
-      showToast('❌ 加载试玩页面失败：' + (err?.message || err));
     }
+    showToast('❌ 无法打开试玩页面：' + (lastErr || '文件不存在或宿主机离线'));
   }
 
   function renderSmartVideoSectionHtml(vid, headingText) {
@@ -899,40 +921,106 @@ export function createNativeRelayController(deps = {}) {
     const telText = tel.overflowX !== undefined
       ? (Number(tel.overflowX) === 0 ? '390px 零溢出' : `溢出 ${tel.overflowX}`)
       : '手机实操录屏';
-    const fallbackUrl = vid.videoTranscodeUrl || vid.videoStreamUrl || '';
+    // Relay recordings are compact faststart H.264 MP4s (typically <2 MB): stream directly via HTTP Range
+    // so iOS plays immediately without firing heavy ffmpeg HLS transcoding while screenshots are loading,
+    // keeping transcode/HLS cleanly as fallback on playback error.
+    const primaryStreamUrl = vid.videoStreamUrl || vid.videoTranscodeUrl || '';
+    const fallbackUrl = vid.videoTranscodeUrl || vid.videoHlsUrl || primaryStreamUrl;
     const downloadUrl = vid.videoStreamUrl || fallbackUrl;
-    const posterAttr = vid.posterUrl ? `poster="${esc(vid.posterUrl)}"` : '';
+    const useDirectFirst = Boolean(vid.videoStreamUrl);
     return `
       <div class="nr-report-subblock">
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:6px;">
           <span>${esc(headingText)}</span>
           <span style="font-size:11px;color:#059669;">${esc(telText)}</span>
         </div>
-        <div class="nr-video-wrap">
-          <video
-            class="nr-smart-video"
-            data-video-path="${esc(vid.videoPath || '')}"
-            data-hls-src="${esc(vid.videoHlsUrl || '')}"
-            data-fallback-src="${esc(fallbackUrl)}"
-            data-video-quality="480p"
-            ${posterAttr}
-            controls
-            playsinline
-            webkit-playsinline
-            preload="metadata"
-            onplay="onSmartVideoPlay(this)"
-            onpause="onSmartVideoPauseOrEnd(this)"
-            onended="onSmartVideoPauseOrEnd(this)"
-            onloadedmetadata="onSmartVideoLoadedMeta(this)"
-            onerror="onSmartVideoError(this)"
-          ></video>
-          <div class="nr-video-caption">
-            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(vid.summary || '点击播放完整实操录屏')}</span>
-            ${downloadUrl ? `<a href="${esc(downloadUrl)}" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:700;flex-shrink:0;margin-left:8px;">原片 ↗</a>` : ''}
+        <div class="nr-video-slot" data-nr-video-slot="${esc(vid.videoPath || '')}">
+          <div class="nr-video-wrap">
+            <video
+              class="nr-smart-video"
+              data-video-path="${esc(vid.videoPath || '')}"
+              data-hls-src="${useDirectFirst ? '' : esc(vid.videoHlsUrl || '')}"
+              data-fallback-src="${esc(useDirectFirst ? primaryStreamUrl : fallbackUrl)}"
+              data-video-quality="480p"
+              controls
+              playsinline
+              webkit-playsinline
+              preload="metadata"
+              onplay="onSmartVideoPlay(this)"
+              onpause="onSmartVideoPauseOrEnd(this)"
+              onended="onSmartVideoPauseOrEnd(this)"
+              onloadedmetadata="onSmartVideoLoadedMeta(this)"
+              onerror="onSmartVideoError(this)"
+            ></video>
+            <div class="nr-video-caption">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(vid.summary || '点击播放完整实操录屏')}</span>
+              ${downloadUrl ? `<a href="${esc(downloadUrl)}" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:700;flex-shrink:0;margin-left:8px;">原片 ↗</a>` : ''}
+            </div>
           </div>
         </div>
       </div>
     `;
+  }
+
+  function hydrateRelayThumbnailsStaggered(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
+    const imgs = Array.from(rootEl.querySelectorAll('img[data-shot-src]'));
+    if (imgs.length === 0) return;
+    let cursor = 0;
+    const MAX_CONCURRENT = 2;
+
+    const loadOne = img => new Promise(resolve => {
+      const baseUrl = img.dataset?.shotSrc || '';
+      if (!baseUrl || !img.isConnected) {
+        resolve();
+        return;
+      }
+      let attempt = 0;
+      const runAttempt = () => {
+        if (!img.isConnected) {
+          resolve();
+          return;
+        }
+        attempt += 1;
+        const url = attempt === 1
+          ? baseUrl
+          : `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}_rt=${attempt}_${Date.now()}`;
+        img.classList.add('is-loading');
+        img.classList.remove('is-failed');
+        const done = () => {
+          img.onload = null;
+          img.onerror = null;
+          resolve();
+        };
+        img.onload = () => {
+          img.classList.remove('is-loading', 'is-failed');
+          done();
+        };
+        img.onerror = () => {
+          if (attempt < 3 && img.isConnected) {
+            setTimeout(runAttempt, 650 * attempt);
+            return;
+          }
+          img.classList.remove('is-loading');
+          img.classList.add('is-failed');
+          done();
+        };
+        img.src = url;
+      };
+      runAttempt();
+    });
+
+    const worker = async () => {
+      while (cursor < imgs.length) {
+        const idx = cursor;
+        cursor += 1;
+        await loadOne(imgs[idx]);
+      }
+    };
+    const count = Math.min(MAX_CONCURRENT, imgs.length);
+    for (let i = 0; i < count; i += 1) {
+      void worker();
+    }
   }
 
   function renderScreenshotsGalleryHtml(shots = []) {
@@ -946,7 +1034,7 @@ export function createNativeRelayController(deps = {}) {
         <div class="nr-shot-strip">
           ${shots.map((s, idx) => `
             <button type="button" class="nr-shot-card" onclick="openRelayScreenshot(${idx})">
-              <img src="${esc(s.thumbUrl || s.fullUrl)}" alt="${esc(s.label || s.name || '截图')}" loading="lazy" />
+              <img class="is-loading" data-shot-src="${esc(s.thumbUrl || s.fullUrl)}" alt="${esc(s.label || s.name || '截图')}" decoding="async" />
               <span>${esc(s.label || s.name || `截图 ${idx + 1}`)}</span>
             </button>
           `).join('')}
@@ -1017,15 +1105,28 @@ export function createNativeRelayController(deps = {}) {
       return;
     }
 
-    // If user is actively playing the embedded recording, defer DOM rebuild until paused/ended!
-    const existingVid = bodyEl.querySelector('video.nr-smart-video');
+    // Preserve live/loading <video> node across status refreshes when videoPath is unchanged,
+    // preventing HTTP 499 mid-buffer aborts and playback restarts!
+    const existingVid = bodyEl.querySelector?.('video.nr-smart-video') || null;
+    const sameVideoPath = Boolean(
+      existingVid &&
+      existingVid.dataset?.videoPath &&
+      existingVid.dataset.videoPath === (latestVideoObj?.videoPath || '')
+    );
+    const existingVideoWrap = sameVideoPath && !existingVid.error && (
+      !existingVid.paused ||
+      existingVid.readyState > 0 ||
+      existingVid.networkState === 2
+    )
+      ? existingVid.closest?.('.nr-video-wrap') || null
+      : null;
+
     if (
       !force &&
       existingVid &&
       !existingVid.paused &&
       !existingVid.ended &&
-      existingVid.dataset?.videoPath &&
-      existingVid.dataset.videoPath === (latestVideoObj?.videoPath || '')
+      sameVideoPath
     ) {
       if (!deferredStageRefresh) {
         deferredStageRefresh = true;
@@ -1043,7 +1144,9 @@ export function createNativeRelayController(deps = {}) {
     lastRenderedStageSig = stageSig;
     lastStageShots = reportShots;
     deferredStageRefresh = false;
-    if (existingVid && typeof onVideoContainerClosed === 'function') {
+    if (existingVideoWrap && typeof existingVideoWrap.remove === 'function') {
+      existingVideoWrap.remove();
+    } else if (existingVid && typeof onVideoContainerClosed === 'function') {
       onVideoContainerClosed(bodyEl);
     }
 
@@ -1353,11 +1456,23 @@ export function createNativeRelayController(deps = {}) {
 
     bodyEl.innerHTML = blocks.join('');
 
-    // Mount PocketAgents HLS / auto-transcode smart video player immediately
-    const vidEl = bodyEl.querySelector('video.nr-smart-video');
-    if (vidEl && typeof mountSmartVideoElement === 'function') {
-      void mountSmartVideoElement(vidEl);
+    // Re-attach preserved video wrap seamlessly (zero HTTP 499 abort!) or mount fresh video element
+    const vidSlot = bodyEl.querySelector?.('.nr-video-slot');
+    if (existingVideoWrap && vidSlot) {
+      vidSlot.innerHTML = '';
+      vidSlot.appendChild(existingVideoWrap);
+    } else {
+      if (existingVideoWrap && typeof onVideoContainerClosed === 'function') {
+        onVideoContainerClosed(existingVideoWrap);
+      }
+      const vidEl = bodyEl.querySelector?.('video.nr-smart-video');
+      if (vidEl && typeof mountSmartVideoElement === 'function') {
+        void mountSmartVideoElement(vidEl);
+      }
     }
+
+    // Stagger thumbnail fetches (2 at a time + auto-retry) to eliminate 504 dark boxes
+    hydrateRelayThumbnailsStaggered(bodyEl);
   }
 
   // ---------- Extend (+2 / +5 / +10 / custom) Sheet ----------

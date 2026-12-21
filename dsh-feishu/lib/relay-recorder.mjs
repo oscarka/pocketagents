@@ -304,13 +304,15 @@ async function launchHeadlessChrome(chromeBin, width, height) {
   return { proc, wsUrl, userDataDir, cleanup };
 }
 
-function encodeFramesToMp4({ ffmpegBin, frames, outMp4Path, workDir }) {
+function encodeFramesToMp4({ ffmpegBin, frames, outMp4Path, workDir, targetWidth = 780, targetHeight = 1688 }) {
   if (!ffmpegBin) {
     return { ok: false, reason: 'ffmpeg not found on PATH' };
   }
   if (!frames || frames.length === 0) {
     return { ok: false, reason: 'No screencast frames captured' };
   }
+  const evenW = Math.max(2, Math.floor(Number(targetWidth || 780) / 2) * 2);
+  const evenH = Math.max(2, Math.floor(Number(targetHeight || 1688) / 2) * 2);
   const realWorkDir = fs.realpathSync(workDir);
   const concatFile = path.join(realWorkDir, 'concat.txt');
   const SAFE_BASENAME_RE = /^[A-Za-z0-9._-]+$/;
@@ -352,7 +354,7 @@ function encodeFramesToMp4({ ffmpegBin, frames, outMp4Path, workDir }) {
       '-i',
       'concat.txt',
       '-vf',
-      'fps=15,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p',
+      `fps=15,scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease,pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p`,
       '-c:v',
       'libx264',
       '-profile:v',
@@ -796,22 +798,25 @@ export async function recordUiSession({
       return entry;
     }
 
-    // Start screencast BEFORE navigation so initial load & first paint are captured in video
-    if (recordVideo) {
-      await send('Page.startScreencast', {
-        format: 'jpeg',
-        quality: 88,
-        maxWidth: Math.min(1280, Math.round(width * dpr)),
-        maxHeight: Math.min(1800, Math.round(height * dpr)),
-        everyNthFrame: 1,
-      });
-    }
-
     const startedAt = Date.now();
     await send('Page.navigate', { url: safeUrl });
     await waitNetworkIdle(450, 10000);
     await injectTapRingHelper();
     await sleep(300);
+
+    // Start screencast AFTER initial navigation & layout settle so frame 1 is the real rendered UI
+    // (never `about:blank` or a mismatched-dimension pre-emulation frame that corrupts concat MP4!)
+    const castW = Math.min(1280, Math.round(width * dpr));
+    const castH = Math.min(1800, Math.round(height * dpr));
+    if (recordVideo) {
+      await send('Page.startScreencast', {
+        format: 'jpeg',
+        quality: 88,
+        maxWidth: castW,
+        maxHeight: castH,
+        everyNthFrame: 1,
+      });
+    }
 
     // Always capture an initial keyframe screenshot unless user steps immediately start with one
     if (steps.length === 0 || steps[0].action !== 'screenshot') {
@@ -971,7 +976,7 @@ export async function recordUiSession({
     const finalAudit = await collectDomAudit();
     const mp4Path = path.join(safeOutDir, 'recording.mp4');
     const videoResult = recordVideo
-      ? encodeFramesToMp4({ ffmpegBin, frames, outMp4Path: mp4Path, workDir: framesDir })
+      ? encodeFramesToMp4({ ffmpegBin, frames, outMp4Path: mp4Path, workDir: framesDir, targetWidth: castW, targetHeight: castH })
       : { ok: false, reason: 'recordVideo=false' };
 
     const report = {

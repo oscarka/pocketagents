@@ -1847,14 +1847,18 @@ export class NativeRelayEngine {
     }
     const reportShots = []
     const seenShotPaths = new Set()
-    for (const t of [...turns].reverse()) {
+    // Prefer ONLY the latest round that produced screenshots so finished reports never mix stale
+    // earlier rounds with the latest round (and cut concurrent thumbnail tunnel traffic in half!).
+    const latestTurnWithShots = [...turns].reverse().find(t => Array.isArray(t.screenshotItems) && t.screenshotItems.length > 0) || null
+    const shotSourceTurns = latestTurnWithShots ? [latestTurnWithShots] : [...turns].reverse()
+    for (const t of shotSourceTurns) {
       for (const item of t.screenshotItems || []) {
         if (!item?.path || seenShotPaths.has(item.path)) continue
         seenShotPaths.add(item.path)
         reportShots.push(item)
-        if (reportShots.length >= 12) break
+        if (reportShots.length >= 8) break
       }
-      if (reportShots.length >= 12) break
+      if (reportShots.length >= 8) break
     }
     // Keep chronological order inside the latest round if shots have numbered prefixes like 01_, 02_
     reportShots.sort((a, b) => {
@@ -1870,14 +1874,16 @@ export class NativeRelayEngine {
       isFinished && Array.isArray(latestReview?.passedItems) && latestReview.passedItems.length > 0
         ? latestReview.passedItems
         : (relay.lockedPasses || []).map(p => p.title)
-    // Auto-detect interactive HTML preview entry for web projects
+    // Auto-detect interactive HTML preview entry for web projects (prefer built dist/build HTML first)
     const explicitPreviewHtml = String(latestBossReport?.previewHtml || '').trim()
     const detectedHtmlFile =
       explicitPreviewHtml ||
+      allChangedFiles.find(f => /(?:^|\/)(?:dist|build|public)\/index\.html?$/i.test(String(f || '').trim())) ||
       allChangedFiles.find(f => /(?:^|\/)index\.html?$/i.test(String(f || '').trim())) ||
       allChangedFiles.find(f => /\.html?$/i.test(String(f || '').trim())) ||
       ''
     const previewCwd = String(relay.builder?.worktreePath || relay.builder?.cwd || '').trim()
+    const verifierPreviewCwd = String(relay.verifier?.clonedPath || relay.verifier?.cwd || '').trim()
     const previewHtml =
       detectedHtmlFile && relay.builder?.hostId && previewCwd
         ? {
@@ -1885,6 +1891,13 @@ export class NativeRelayEngine {
             cwd: previewCwd,
             relPath: detectedHtmlFile,
             agentId: String(relay.builder?.sessionId || relay.verifier?.sessionId || '').trim(),
+            ...(relay.verifier?.hostId && verifierPreviewCwd && relay.verifier.hostId !== relay.builder.hostId
+              ? {
+                  fallbackHostId: relay.verifier.hostId,
+                  fallbackCwd: verifierPreviewCwd,
+                  fallbackAgentId: String(relay.verifier?.sessionId || '').trim(),
+                }
+              : {}),
             title: `${relay.project || '成品'} · 手机在线试玩`,
           }
         : null

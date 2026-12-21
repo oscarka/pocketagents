@@ -24,6 +24,7 @@ export function createOverlayRouter(deps = {}) {
     stopVoiceInput = () => {},
     isDesktopSplitLayout = () => false,
     closeMobileChat = () => {},
+    closeRelayStage = () => {},
     getChatTouchDownAt = () => 0,
     setChatTouchDownAt = () => {},
     getPendingChatRenderAfterTouch = () => false,
@@ -445,6 +446,211 @@ export function createOverlayRouter(deps = {}) {
         originTarget &&
         originTarget !== windowRef &&
         originTarget !== chat &&
+        typeof originTarget.addEventListener === 'function'
+      ) {
+        try {
+          originTarget.addEventListener('touchmove', onMove, { passive: false });
+          originTarget.addEventListener('touchend', finishSwipe);
+          originTarget.addEventListener('touchcancel', finishSwipe);
+        } catch { }
+      }
+    }, { passive: true });
+
+    windowRef.addEventListener('touchend', finishSwipe, { passive: true });
+    windowRef.addEventListener('touchcancel', finishSwipe, { passive: true });
+  }
+
+  function setupRelaySwipeBack() {
+    const stage = documentRef?.getElementById('relayFullscreen');
+    if (!stage || !windowRef) return;
+    if (stage.dataset?.dshSwipeWired === '1') return;
+    if (stage.dataset) stage.dataset.dshSwipeWired = '1';
+    let tracking = false;
+    let decided = null;
+    let startX = 0;
+    let startY = 0;
+    let startRelX = 0;
+    let lastX = 0;
+    let lastY = 0;
+    let startedAt = 0;
+    let width = 0;
+    let originTarget = null;
+    let windowMoveAttached = false;
+    let lastHandledMoveEvt = null;
+    let lastHandledEndEvt = null;
+
+    const resetStageStyle = () => {
+      stage.style.transition = '';
+      stage.style.transform = '';
+      stage.style.willChange = '';
+      stage.style.boxShadow = '';
+    };
+
+    const isInteractiveExcluded = target => {
+      if (!target || typeof target.closest !== 'function') return false;
+      return Boolean(
+        target.closest(
+          '.back-btn, .nr-stage-nav button, textarea, input, select, video, audio, [data-no-back-swipe]'
+        )
+      );
+    };
+
+    const canScrollHorizontally = (target, dx) => {
+      if (startRelX <= 28) return false;
+      let node = target;
+      while (node && node !== stage && node.id !== 'relayStageBody' && node.nodeType === 1) {
+        const overflowX = windowRef.getComputedStyle(node).overflowX;
+        if (/(auto|scroll)/.test(overflowX) && node.scrollWidth > node.clientWidth + 8) {
+          if (dx > 0 && node.scrollLeft > 2) return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+
+    const detachOriginListeners = () => {
+      if (windowMoveAttached) {
+        try { windowRef.removeEventListener('touchmove', onMove); } catch { }
+        windowMoveAttached = false;
+      }
+      if (!originTarget || originTarget === windowRef || typeof originTarget.removeEventListener !== 'function') {
+        originTarget = null;
+        return;
+      }
+      try {
+        originTarget.removeEventListener('touchmove', onMove);
+        originTarget.removeEventListener('touchend', finishSwipe);
+        originTarget.removeEventListener('touchcancel', finishSwipe);
+      } catch { }
+      originTarget = null;
+    };
+
+    const cancelRelaySwipe = () => {
+      tracking = false;
+      decided = null;
+      detachOriginListeners();
+      resetStageStyle();
+    };
+    activeSwipeCleanups.add(cancelRelaySwipe);
+
+    const onMove = event => {
+      if (!tracking || !stage.classList.contains('open')) {
+        cancelRelaySwipe();
+        return;
+      }
+      if (event === lastHandledMoveEvt) return;
+      lastHandledMoveEvt = event;
+      if (!event.touches || event.touches.length !== 1) {
+        cancelRelaySwipe();
+        return;
+      }
+      const touch = event.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+      lastX = touch.clientX;
+      lastY = touch.clientY;
+      if (decided === null) {
+        if (Math.abs(dx) < 9 && Math.abs(dy) < 9) return;
+        if (now() - startedAt > 400) {
+          tracking = false;
+          detachOriginListeners();
+          return;
+        }
+        if (dx <= -8 || (Math.abs(dy) >= 12 && Math.abs(dy) > Math.abs(dx) * 1.12)) {
+          tracking = false;
+          detachOriginListeners();
+          return;
+        }
+        if (dx >= 10 && dx >= Math.abs(dy) * 1.1) {
+          if (canScrollHorizontally(originTarget || event.target, dx)) {
+            tracking = false;
+            detachOriginListeners();
+            return;
+          }
+          decided = true;
+          stage.style.transition = 'none';
+          stage.style.willChange = 'transform';
+        } else if (Math.hypot(dx, dy) > 26) {
+          tracking = false;
+          detachOriginListeners();
+          return;
+        } else {
+          return;
+        }
+      }
+      const clampedX = Math.max(0, Math.min(dx, width));
+      if (event.cancelable) event.preventDefault();
+      stage.style.transform = `translate3d(${clampedX}px, 0, 0)`;
+      stage.style.boxShadow = clampedX > 0 ? '-10px 0 30px rgba(15, 23, 42, 0.16)' : '';
+    };
+
+    const finishSwipe = event => {
+      if (event && event === lastHandledEndEvt) return;
+      lastHandledEndEvt = event || null;
+      if (!tracking) return;
+      tracking = false;
+      detachOriginListeners();
+      const wasDecided = decided === true;
+      decided = null;
+      if (!wasDecided) return;
+      const effDx = Math.max(0, lastX - startX);
+      const absDy = Math.abs(lastY - startY);
+      const durationMs = Math.max(1, now() - startedAt);
+      const velocity = effDx / durationMs;
+      const distThreshold = Math.min(Math.max(60, width * 0.17), 115);
+      const dismiss =
+        absDy <= effDx * 1.15 &&
+        (effDx >= distThreshold ||
+          (effDx >= 30 && velocity >= 0.3) ||
+          shouldDismissHorizontalSwipe({ dx: effDx, dy: absDy, width, durationMs }));
+      if (dismiss) {
+        stage.style.transition = 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1)';
+        stage.style.transform = `translate3d(${width}px, 0, 0)`;
+        setTimeout(() => {
+          resetStageStyle();
+          closeRelayStage();
+        }, 185);
+      } else {
+        stage.style.transition = 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)';
+        stage.style.transform = 'translate3d(0px, 0, 0)';
+        setTimeout(() => {
+          resetStageStyle();
+        }, 230);
+      }
+    };
+
+    stage.addEventListener('touchstart', event => {
+      if (!event.touches || event.touches.length !== 1) return;
+      if (!stage.classList.contains('open')) return;
+      if (isDesktopSplitLayout()) return;
+      if (documentRef.querySelector('.sheet-backdrop.open, #triageDeckOverlay.open, #imgLightbox.show')) return;
+      const htmlOv = documentRef.getElementById('htmlPreviewOverlay');
+      if (htmlOv && htmlOv.style.display && htmlOv.style.display !== 'none') return;
+      const imgLb = documentRef.getElementById('imageLightboxOverlay');
+      if (imgLb && imgLb.style.display && imgLb.style.display !== 'none') return;
+      startedAt = now();
+      if (isInteractiveExcluded(event.target)) return;
+      detachOriginListeners();
+      const touch = event.touches[0];
+      const rect = stage.getBoundingClientRect();
+      width = stage.offsetWidth || rect.width || windowRef.innerWidth || 375;
+      startRelX = touch.clientX - rect.left;
+      if (!isWithinLeftSwipeBackZone(startRelX, width)) return;
+      tracking = true;
+      decided = null;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      lastX = startX;
+      lastY = startY;
+      originTarget = event.target;
+      if (!windowMoveAttached) {
+        windowRef.addEventListener('touchmove', onMove, { passive: false });
+        windowMoveAttached = true;
+      }
+      if (
+        originTarget &&
+        originTarget !== windowRef &&
+        originTarget !== stage &&
         typeof originTarget.addEventListener === 'function'
       ) {
         try {
@@ -1261,6 +1467,7 @@ export function createOverlayRouter(deps = {}) {
 
   function setupOverlayGestures() {
     setupChatSwipeBack();
+    setupRelaySwipeBack();
     setupSettingsSubpageSwipeBack();
     setupSheetSwipeDismiss();
     setupStandaloneImageLongPressSave();
@@ -1308,6 +1515,7 @@ export function createOverlayRouter(deps = {}) {
     clearOverlaysForNavigation,
     closeSheet,
     setupChatSwipeBack,
+    setupRelaySwipeBack,
     setupSettingsSubpageSwipeBack,
     setupSheetSwipeDismiss,
     setupStandaloneImageLongPressSave,

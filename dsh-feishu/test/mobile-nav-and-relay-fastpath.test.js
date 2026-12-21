@@ -8,6 +8,7 @@ import { createOverlayRouter } from '../../hub/web/src/ui/overlay-router.js'
 import { createChatReadingAndNavController } from '../../hub/web/src/chat/chat-reading-and-nav.js'
 import { createAuthClient } from '../../hub/web/src/state/auth-client.js'
 import { createPerfDiagReporter } from '../../hub/web/src/ui/perf-diag.js'
+import { buildSandboxedHtmlSrcdoc } from '../../hub/web/src/utils/html-sandbox.js'
 import { HubCore } from '../../hub/hub-core.js'
 import { createHubServer } from '../../hub/server.js'
 
@@ -717,4 +718,132 @@ test('createPerfDiagReporter stays silent when smooth and reports only real relo
   })
   assert.equal(okGet.status, 200)
   assert.equal(okGet.json.events.length, 1)
+})
+
+test('v1.2.16 Antigravity Connect-RPC preserves native Always-Allow options on git push while keeping isHighRisk guard', () => {
+  const agentSrc = readFileSync(resolve(process.cwd(), 'dsh-feishu/lib/hub-agent.js'), 'utf8')
+  const highRiskBlockMatch = /if\s*\(policyDecision\?\.isHighRisk\)\s*\{[\s\S]{0,600}?\}\s*else if\s*\(policyDecision\?\.alwaysAllowCandidate/.exec(agentSrc)
+  assert.ok(highRiskBlockMatch, 'expected isHighRisk policy branch in hub-agent.js')
+  assert.doesNotMatch(
+    highRiskBlockMatch[0],
+    /\.filter\s*\(\s*o\s*=>\s*!\/always/,
+    'hub-agent must NOT strip Antigravity native Always-Allow options or re-index option 4 -> 2',
+  )
+  assert.match(highRiskBlockMatch[0], /pendingObj\.isHighRisk\s*=\s*true/)
+})
+
+test('v1.2.16 buildSandboxedHtmlSrcdoc rewrites Vite dist root-relative /assets/*, injects importmap & localStorage shim, and keeps strict CSP', () => {
+  const viteDistHtml = `<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <script type="module" crossorigin src="/assets/index-DI7UGID8.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-react-DDwC_z6H.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-D28wGpxo.css">
+  </head>
+  <body><div id="root"></div></body>
+</html>`
+  const built = buildSandboxedHtmlSrcdoc(viteDistHtml, {
+    hostId: 'ccdemacbook-air',
+    relPath: 'stack/repos/mini-health/dist/index.html',
+    cwd: '/Users/cc/relay-worktrees/pet-med-c-6c5b',
+    mediaTicket: 'mt2.test.sig',
+    origin: 'https://harness.agentrun.vip',
+  })
+  assert.match(built, /connect-src 'none'/, 'CSP exfiltration lock must remain intact')
+  assert.match(
+    built,
+    /src="https:\/\/harness\.agentrun\.vip\/api\/hosts\/ccdemacbook-air\/fs\/stream\?path=stack%2Frepos%2Fmini-health%2Fdist%2Fassets%2Findex-DI7UGID8\.js/,
+    'root-relative /assets/index-*.js must rewrite relative to dist/ directory',
+  )
+  assert.match(
+    built,
+    /href="https:\/\/harness\.agentrun\.vip\/api\/hosts\/ccdemacbook-air\/fs\/stream\?path=stack%2Frepos%2Fmini-health%2Fdist%2Fassets%2Findex-D28wGpxo\.css/,
+    'root-relative /assets/index-*.css must rewrite relative to dist/ directory',
+  )
+  assert.match(built, /<script type="importmap" data-dsh-importmap="1">/)
+  assert.ok(
+    built.indexOf('type="importmap"') < built.indexOf('type="module"'),
+    'importmap MUST precede module scripts in <head>',
+  )
+  assert.match(
+    built,
+    /https:\/\/harness\.agentrun\.vip\/api\/hosts\/ccdemacbook-air\/fs\/vendor-react-DDwC_z6H\.js/,
+    'importmap must map sibling ESM chunk URLs to their /fs/stream URLs',
+  )
+  assert.match(built, /localStorage/, 'opaque-origin srcdoc must include localStorage fallback shim')
+})
+
+test('v1.2.16 setupRelaySwipeBack dismisses #relayFullscreen via left-edge right swipe cleanly', async () => {
+  let closedCount = 0
+  let clock = 1000
+  const listeners = new Map()
+  const winListeners = new Map()
+  const stageClasses = new Set(['open'])
+  const stage = {
+    id: 'relayFullscreen',
+    dataset: {},
+    style: {},
+    offsetWidth: 390,
+    classList: { contains: c => stageClasses.has(c) },
+    getBoundingClientRect: () => ({ left: 0, width: 390 }),
+    addEventListener: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, [])
+      listeners.get(ev).push(fn)
+    },
+    removeEventListener: () => {},
+  }
+  const winRef = {
+    innerWidth: 390,
+    getComputedStyle: () => ({ overflowX: 'visible' }),
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, [])
+      winListeners.get(ev).push(fn)
+    },
+    removeEventListener: (ev, fn) => {
+      const arr = winListeners.get(ev) || []
+      winListeners.set(ev, arr.filter(x => x !== fn))
+    },
+  }
+  const docRef = {
+    getElementById: id => (id === 'relayFullscreen' ? stage : null),
+    querySelector: () => null,
+  }
+  const router = createOverlayRouter({
+    documentRef: docRef,
+    windowRef: winRef,
+    historyRef: null,
+    navigatorRef: { userAgent: 'iPhone', maxTouchPoints: 5 },
+    closeRelayStage: () => { closedCount += 1; stageClasses.delete('open') },
+    now: () => clock,
+  })
+  router.setupRelaySwipeBack()
+  assert.equal(stage.dataset.dshSwipeWired, '1')
+
+  // Simulate left-edge swipe right (x=14 -> x=160 over 120ms)
+  const startEv = { touches: [{ clientX: 14, clientY: 320 }], target: stage }
+  for (const fn of listeners.get('touchstart') || []) fn(startEv)
+  clock += 60
+  const moveEv = { touches: [{ clientX: 160, clientY: 324 }], target: stage, cancelable: true, preventDefault() {} }
+  for (const fn of [...(winListeners.get('touchmove') || [])]) fn(moveEv)
+  assert.match(stage.style.transform, /translate3d\(146px, 0, 0\)/)
+  clock += 60
+  for (const fn of [...(winListeners.get('touchend') || [])]) fn({})
+
+  await new Promise(r => setTimeout(r, 220))
+  assert.equal(closedCount, 1, 'left-edge swipe right on #relayFullscreen must dismiss relay stage')
+})
+
+test('v1.2.16 relay video preservation, staggered thumbnail loader, direct MP4 preference & fixed-size ffmpeg padding contracts', () => {
+  const rcSrc = readFileSync(resolve(process.cwd(), 'hub/web/src/features/relay-controller.js'), 'utf8')
+  assert.match(rcSrc, /existingVideoWrap/, 'relay-controller must preserve live/loading video node across refreshes')
+  assert.match(rcSrc, /hydrateRelayThumbnailsStaggered/, 'relay-controller must stagger thumbnail fetches to avoid 504 dark boxes')
+  assert.match(rcSrc, /fallbackHostId/, 'openRelayLivePreview must support verifier fallback host')
+  assert.match(rcSrc, /useDirectFirst/, 'relay-controller should prefer direct faststart MP4 before heavy HLS transcode')
+
+  const recSrc = readFileSync(resolve(process.cwd(), 'dsh-feishu/lib/relay-recorder.mjs'), 'utf8')
+  assert.match(recSrc, /force_original_aspect_ratio=decrease,pad=/, 'relay-recorder must normalize frame dimensions to avoid grey-half concat corruption')
+
+  const engSrc = readFileSync(resolve(process.cwd(), 'hub/relay/relay-engine.js'), 'utf8')
+  assert.match(engSrc, /latestTurnWithShots/, 'relay-engine deliveryReport should prefer latest round screenshots instead of mixing stale rounds')
 })

@@ -2393,13 +2393,11 @@ export class HubAgent {
               agySess.runningSummary = `⚡ 已自动放行: ${String(pendingObj.promptTitle || pendingObj.toolName || '').slice(0, 80)}`
             } else if (!policyDecision?.isQuestion) {
               if (policyDecision?.isHighRisk) {
+                // Keep `isHighRisk = true` so `sandbox_auto` NEVER auto-approves this command and
+                // PocketAgents NEVER injects a broad synthetic wildcard Always-Allow family, while
+                // preserving Antigravity IDE's own native options (e.g. exact-command Always Allow on
+                // `git push origin main`) and original option indices intact for manual mobile approval.
                 pendingObj.isHighRisk = true
-                if (Array.isArray(pendingObj.options)) {
-                  const safeOpts = pendingObj.options
-                    .filter(o => !/always|始终允许/i.test(String(o?.label || '')))
-                    .map((o, idx) => (o && typeof o === 'object' ? { ...o, index: idx + 1 } : { index: idx + 1, label: String(o || '') }))
-                  if (safeOpts.length > 0) pendingObj.options = safeOpts
-                }
               } else if (policyDecision?.alwaysAllowCandidate && !hasNativeAlwaysAllowOption(pendingObj.options)) {
                 const baseOpts = Array.isArray(pendingObj.options) && pendingObj.options.length > 0
                   ? pendingObj.options

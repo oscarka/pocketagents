@@ -471,9 +471,12 @@
 }
 .nr-video-wrap video {
   width: 100%;
-  max-height: 360px;
+  max-height: 440px;
+  min-height: 220px;
   display: block;
-  background: #000;
+  margin: 0 auto;
+  object-fit: contain;
+  background: #0f172a;
 }
 .nr-report-metrics {
   display: grid;
@@ -528,8 +531,21 @@
   object-fit: cover;
   object-position: top;
   border-radius: 7px;
-  background: #0f172a;
+  background: #1e293b;
   display: block;
+}
+.nr-shot-card img.is-loading {
+  background: linear-gradient(110deg, #1e293b 25%, #334155 50%, #1e293b 75%);
+  background-size: 200% 100%;
+  animation: nrShotShimmer 1.3s ease-in-out infinite;
+}
+.nr-shot-card img.is-failed {
+  background: #1e293b;
+  opacity: 0.55;
+}
+@keyframes nrShotShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 .nr-shot-card span {
   font-size: 11px;
