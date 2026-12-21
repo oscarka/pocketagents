@@ -96,7 +96,7 @@ export function buildVerifierPrompt(relay, { latestHandoff = null, humanNote = '
 
   const verifyStrategy = relay.verifier.verifyMode === 'code_only'
     ? '当前已切换为「纯代码 + 单测验收模式」：无需启动完整后端/数据库服务，重点审查 diff、边界条件并运行全部自动化测试。'
-    : '请自动识别项目类型：\n   - **若是网页/移动端 UI 项目**：启动本地开发预览（若默认端口被占用请自动换空闲端口，若缺依赖自动安装），优先运行无人值守无头 Chrome 录屏（`390×844` 手机视口产出 `recording.mp4` 与关键帧 `.png`），再用 `read_file` 亲自查看视频与截图验证体验；严禁打开桌面交互 Chrome 窗口。\n   - **若是纯后端/CLI/脚本库**：直接运行真实单测与核心命令实测，核对退出码与输出日志。'
+    : '请自动识别项目类型：\n   - **若是网页/移动端 UI 项目**：启动本地开发预览（若默认端口被占用请自动换空闲端口，若缺依赖自动安装），优先运行无人值守无头 Chrome 录屏（`390×844` 手机视口产出 `recording.mp4` 与 3～6 张关键帧 `.png` 截图），再用 `read_file` 亲自查看视频与截图验证体验；严禁打开桌面交互 Chrome 窗口。\n   - **iOS 视频兼容硬要求**：若自建 `ffmpeg` 合成 `.mp4`，务必加 `-vf "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p" -c:v libx264 -profile:v main -pix_fmt yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart`（避免 `yuvj420p` 在 iPhone 播放黑屏），并把关键帧 `.png` 路径填入 `screenshots`、把 `.mp4` 路径填入 `video_path`。\n   - **若是纯后端/CLI/脚本库**：直接运行真实单测与核心命令实测，核对退出码与输出日志。'
 
   const retryNotice = evidenceRetry
     ? `\n## ⚠️ 上一次打回被黑板静默拒收（未扣轮次）\n原因：以下 P0/P1 问题缺少可核验的客观证据（${evidenceRetry.join('、')}）。请补齐真实截图路径、录屏时间点、控制台报错或复现步骤后重新提交！\n`
@@ -135,6 +135,6 @@ ${humanNote ? `\n## 老板最新插话（最高优先级）\n${humanNote}\n` : '
 
 ## 必须在回复第 1 行用单行紧凑 JSON 输出验收区块（< 500 字）
 <<<RELAY_REVIEW
-{"verdict":"approve或request_changes","summary":"1句话验收结论","issues":[{"severity":"P0/P1/P2","title":"问题","evidence":"客观证据","location":"位置"}],"screenshots":["/abs/path/recording.mp4"],"video_path":"/abs/path/recording.mp4","passed_items":["已达标项"],"telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0}}
+{"verdict":"approve或request_changes","summary":"1句话验收结论","issues":[{"severity":"P0/P1/P2","title":"问题","evidence":"客观证据","location":"位置"}],"screenshots":["/abs/path/01_home.png","/abs/path/02_result.png"],"video_path":"/abs/path/recording.mp4","passed_items":["已达标项"],"telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0}}
 >>>`
 }

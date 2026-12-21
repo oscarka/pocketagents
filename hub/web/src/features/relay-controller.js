@@ -43,6 +43,9 @@ export function createNativeRelayController(deps = {}) {
     trackOverlay = null,
     dismissOverlay = null,
     clearOverlaysForNavigation = null,
+    mountSmartVideoElement = null,
+    onVideoContainerClosed = null,
+    openImageLightbox = null,
     showToast = () => {},
     dispatchHostCommand = async () => ({ ok: false }),
     renderAll = () => {},
@@ -68,9 +71,13 @@ export function createNativeRelayController(deps = {}) {
   let extendTargetRelayId = '';
   let extendPreset = 10;
   let showGuardDetails = false;
+  let showChangedFiles = false;
   let refreshInFlight = false;
   let lastRefreshAt = 0;
   let lastRefreshedSig = '';
+  let lastRenderedStageSig = '';
+  let lastStageShots = [];
+  let deferredStageRefresh = false;
 
   function ensureRelayStageDom() {
     if (!documentRef) return;
@@ -646,8 +653,13 @@ export function createNativeRelayController(deps = {}) {
   function rawCloseRelayStage() {
     activeRelayId = '';
     lastRefreshedSig = '';
+    lastRenderedStageSig = '';
+    deferredStageRefresh = false;
     const stage = documentRef?.getElementById('relayFullscreen');
     if (stage) {
+      if (typeof onVideoContainerClosed === 'function') {
+        onVideoContainerClosed(stage);
+      }
       stage.classList.remove('open');
       stage.setAttribute('aria-hidden', 'true');
     }
@@ -659,6 +671,9 @@ export function createNativeRelayController(deps = {}) {
     activeRelayId = cleanId;
     activeSubChatRelayId = '';
     lastRefreshedSig = '';
+    lastRenderedStageSig = '';
+    showChangedFiles = false;
+    deferredStageRefresh = false;
     updateChatReturnBanner();
     const stage = documentRef?.getElementById('relayFullscreen');
     if (stage) {
@@ -668,7 +683,7 @@ export function createNativeRelayController(deps = {}) {
     if (!skipOverlayTrack && typeof trackOverlay === 'function') {
       trackOverlay('relay-stage', rawCloseRelayStage);
     }
-    renderRelayStage();
+    renderRelayStage({ force: true });
     await refreshActiveRelay({ force: true });
   }
 
@@ -785,10 +800,103 @@ export function createNativeRelayController(deps = {}) {
 
   function toggleGuardDetails() {
     showGuardDetails = !showGuardDetails;
-    renderRelayStage();
+    renderRelayStage({ force: true });
   }
 
-  function renderRelayStage() {
+  function toggleChangedFiles() {
+    showChangedFiles = !showChangedFiles;
+    renderRelayStage({ force: true });
+  }
+
+  function openRelayScreenshot(index = 0) {
+    if (!Array.isArray(lastStageShots) || lastStageShots.length === 0) return;
+    const safeIdx = Math.max(0, Math.min(lastStageShots.length - 1, Number(index) || 0));
+    if (typeof openImageLightbox === 'function') {
+      openImageLightbox({
+        items: lastStageShots.map(s => ({
+          src: s.thumbUrl || s.fullUrl,
+          origSrc: s.fullUrl || s.thumbUrl,
+          title: s.label || s.name || '实测截图',
+          downloadUrl: s.fullUrl || s.thumbUrl,
+        })),
+        index: safeIdx,
+      });
+    } else if (lastStageShots[safeIdx]?.fullUrl && typeof window !== 'undefined') {
+      window.open(lastStageShots[safeIdx].fullUrl, '_blank', 'noopener');
+    }
+  }
+
+  function formatRelayDurationLabel(ms = 0) {
+    const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+    if (sec < 60) return `${sec || 1} 秒`;
+    const min = Math.round(sec / 60);
+    if (min < 60) return `${min} 分钟`;
+    const hr = Math.floor(min / 60);
+    const rem = min % 60;
+    return rem > 0 ? `${hr} 小时 ${rem} 分` : `${hr} 小时`;
+  }
+
+  function renderSmartVideoSectionHtml(vid, headingText) {
+    if (!vid || (!vid.videoHlsUrl && !vid.videoStreamUrl)) return '';
+    const tel = vid.telemetry || {};
+    const telText = tel.overflowX !== undefined
+      ? `溢出 ${tel.overflowX} · 报错 ${tel.consoleErrors || 0}`
+      : '无头 Chrome 实操录屏';
+    const fallbackUrl = vid.videoTranscodeUrl || vid.videoStreamUrl || '';
+    const downloadUrl = vid.videoStreamUrl || fallbackUrl;
+    return `
+      <div class="nr-report-subblock">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:6px;">
+          <span>${esc(headingText)}</span>
+          <span style="font-size:11px;color:#059669;">${esc(telText)}</span>
+        </div>
+        <div class="nr-video-wrap">
+          <video
+            class="nr-smart-video"
+            data-video-path="${esc(vid.videoPath || '')}"
+            data-hls-src="${esc(vid.videoHlsUrl || '')}"
+            data-fallback-src="${esc(fallbackUrl)}"
+            data-video-quality="480p"
+            controls
+            playsinline
+            webkit-playsinline
+            preload="metadata"
+            onplay="onSmartVideoPlay(this)"
+            onpause="onSmartVideoPauseOrEnd(this)"
+            onended="onSmartVideoPauseOrEnd(this)"
+            onloadedmetadata="onSmartVideoLoadedMeta(this)"
+            onerror="onSmartVideoError(this)"
+          ></video>
+          <div class="nr-video-caption">
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(vid.summary || '录屏复核')}</span>
+            ${downloadUrl ? `<a href="${esc(downloadUrl)}" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:700;flex-shrink:0;margin-left:8px;">原片 ↗</a>` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderScreenshotsGalleryHtml(shots = []) {
+    if (!Array.isArray(shots) || shots.length === 0) return '';
+    return `
+      <div class="nr-report-subblock">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:6px;">
+          <span>📸 关键画面实测截图（${shots.length} 张）</span>
+          <span style="font-size:11px;color:var(--muted,#64748b);">点击可放大滑动</span>
+        </div>
+        <div class="nr-shot-strip">
+          ${shots.map((s, idx) => `
+            <button type="button" class="nr-shot-card" onclick="openRelayScreenshot(${idx})">
+              <img src="${esc(s.thumbUrl || s.fullUrl)}" alt="${esc(s.label || s.name || '截图')}" loading="lazy" />
+              <span>${esc(s.label || s.name || `截图 ${idx + 1}`)}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderRelayStage({ force = false } = {}) {
     const r = activeRelayDetail && activeRelayDetail.id === activeRelayId
       ? activeRelayDetail
       : (getHubState()?.relays || []).find(x => x.id === activeRelayId) || null;
@@ -802,6 +910,7 @@ export function createNativeRelayController(deps = {}) {
       if (titleEl) titleEl.textContent = '双机自动闭环';
       if (subEl) subEl.textContent = '正在加载详情...';
       bodyEl.innerHTML = `<div class="nr-card">正在同步双机闭环进度...</div>`;
+      lastRenderedStageSig = '';
       return;
     }
 
@@ -820,9 +929,62 @@ export function createNativeRelayController(deps = {}) {
     const silentGuards = Array.isArray(r.silentGuards) ? r.silentGuards : [];
     const turns = Array.isArray(r.turns) ? r.turns : [];
     const latestTurn = turns[turns.length - 1] || null;
-    const latestVideoTurn = [...turns].reverse().find(t => t.videoStreamUrl || t.videoPath) || null;
+    const report = r.deliveryReport || null;
+    const reportShots = Array.isArray(report?.screenshots) ? report.screenshots : [];
+    const latestVideoObj = report?.latestVideo || [...turns].reverse().find(t => t.videoHlsUrl || t.videoStreamUrl || t.videoPath) || null;
     const liveApprovals = Array.isArray(r.liveApprovals) ? r.liveApprovals : [];
     const pct = Math.min(100, Math.round((r.currentRound / Math.max(1, r.maxRounds)) * 100));
+
+    const stageSig = [
+      r.id,
+      r.status,
+      r.currentRound,
+      r.maxRounds,
+      r.updatedAt || 0,
+      r.pauseCode || '',
+      turns.length,
+      liveApprovals.length,
+      showGuardDetails ? 1 : 0,
+      showChangedFiles ? 1 : 0,
+      latestVideoObj?.videoPath || '',
+      reportShots.length,
+      r.cleanupStatus?.mergedToMain ? 1 : 0,
+    ].join('|');
+
+    // Never wipe & recreate DOM (and destroy active <video> playback!) when nothing changed
+    if (!force && stageSig === lastRenderedStageSig) {
+      return;
+    }
+
+    // If user is actively playing the embedded recording, defer DOM rebuild until paused/ended!
+    const existingVid = bodyEl.querySelector('video.nr-smart-video');
+    if (
+      !force &&
+      existingVid &&
+      !existingVid.paused &&
+      !existingVid.ended &&
+      existingVid.dataset?.videoPath &&
+      existingVid.dataset.videoPath === (latestVideoObj?.videoPath || '')
+    ) {
+      if (!deferredStageRefresh) {
+        deferredStageRefresh = true;
+        const flushDeferred = () => {
+          if (!deferredStageRefresh) return;
+          deferredStageRefresh = false;
+          renderRelayStage({ force: true });
+        };
+        existingVid.addEventListener('pause', flushDeferred, { once: true });
+        existingVid.addEventListener('ended', flushDeferred, { once: true });
+      }
+      return;
+    }
+
+    lastRenderedStageSig = stageSig;
+    lastStageShots = reportShots;
+    deferredStageRefresh = false;
+    if (existingVid && typeof onVideoContainerClosed === 'function') {
+      onVideoContainerClosed(bodyEl);
+    }
 
     const blocks = [];
 
@@ -880,28 +1042,100 @@ export function createNativeRelayController(deps = {}) {
       `);
     }
 
-    // 4. Approved / Settled delivery card
-    if (r.status === 'APPROVED' || r.status === 'SETTLED') {
+    const isFinished = r.status === 'APPROVED' || r.status === 'SETTLED';
+
+    // 4. Boss Final Delivery Report Card (plain-Chinese summary + fixed bugs + screenshot gallery + HLS smart video)
+    if (isFinished) {
       const savedRounds = Math.max(0, r.maxRounds - r.currentRound);
+      const fixedIssues = Array.isArray(report?.fixedIssues) ? report.fixedIssues : [];
+      const changedFiles = Array.isArray(report?.changedFiles) ? report.changedFiles : [];
+      const passedList = Array.isArray(report?.passedItems) && report.passedItems.length > 0
+        ? report.passedItems
+        : lockedPasses.map(p => p.title);
+      const durationText = report?.durationMs ? formatRelayDurationLabel(report.durationMs) : '';
+
       blocks.push(`
         <div class="nr-card success">
-          <div style="font-size:15px;font-weight:900;color:#10b981;">
-            ✅ ${r.status === 'SETTLED' ? '闭环已收尾归档' : `全部达标${savedRounds > 0 ? `，提前 ${savedRounds} 轮完成` : ''}`}
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div style="font-size:15px;font-weight:900;color:#10b981;">
+              📋 终验交付报告 · ${r.status === 'SETTLED' ? '已归档' : `全部达标${savedRounds > 0 ? `（省 ${savedRounds} 轮）` : ''}`}
+            </div>
+            ${durationText ? `<span style="font-size:11px;color:var(--muted,#64748b);white-space:nowrap;">⏱ ${esc(durationText)}</span>` : ''}
           </div>
-          <div style="font-size:12.2px;color:var(--text-secondary);line-height:1.5;">
-            ${esc(r.pauseReason || latestTurn?.summary || '所有 P0/P1 验收项已通过，无遗留阻塞问题。')}
+
+          <div class="nr-report-metrics">
+            <div class="nr-metric-box">
+              <strong>${r.currentRound}/${r.maxRounds} 轮</strong>
+              <span>闭环轮次</span>
+            </div>
+            <div class="nr-metric-box">
+              <strong>${fixedIssues.length} 项</strong>
+              <span>拦下并修复</span>
+            </div>
+            <div class="nr-metric-box">
+              <strong>${changedFiles.length} 个</strong>
+              <span>改动文件</span>
+            </div>
           </div>
+
+          <div style="font-size:12.5px;color:var(--text,#0f172a);line-height:1.55;background:var(--subtle,#f8fafc);border:1px solid var(--border,#e2e8f0);border-radius:10px;padding:9px 11px;">
+            <div style="font-weight:800;margin-bottom:3px;">✨ 最终结论</div>
+            <div style="color:var(--text-secondary,#475569);">${esc(r.pauseReason || report?.headline || latestTurn?.summary || '所有 P0/P1 验收项已通过，无遗留阻塞问题。')}</div>
+          </div>
+
+          ${latestVideoObj ? renderSmartVideoSectionHtml(latestVideoObj, `🎬 第 ${latestVideoObj.round || r.currentRound} 轮全流程实操录屏`) : ''}
+
+          ${renderScreenshotsGalleryHtml(reportShots)}
+
+          ${fixedIssues.length > 0 ? `
+            <div class="nr-report-subblock">
+              <div style="font-size:12.5px;font-weight:800;margin-bottom:6px;">🛡 过程中帮你拦下的问题（已全部修完）</div>
+              <div class="nr-fixed-list">
+                ${fixedIssues.map(iss => `
+                  <div class="nr-fixed-item">
+                    <div class="nr-fixed-head">
+                      <span class="nr-fixed-badge">✓ 已修</span>
+                      <strong>${esc(iss.title)}</strong>
+                    </div>
+                    ${iss.evidence ? `<div class="nr-fixed-ev">第 ${iss.round} 轮检出：${esc(iss.evidence)}</div>` : ''}
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${passedList.length > 0 ? `
+            <div class="nr-report-subblock">
+              <div style="font-size:12px;font-weight:800;margin-bottom:5px;">✅ 已通过的达标项</div>
+              <div class="nr-pills">
+                ${passedList.map(title => `<span class="nr-lock-pill">✓ ${esc(title)}</span>`).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${changedFiles.length > 0 ? `
+            <div class="nr-quiet-guard" onclick="toggleRelayChangedFiles()" style="cursor:pointer;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📂 本次共改动 ${changedFiles.length} 个文件（分支 <code>${esc(r.gitBranch)}</code>）</span>
+                <span style="color:#2563eb;font-weight:700;white-space:nowrap;flex-shrink:0;">${showChangedFiles ? '收起' : '展开'}</span>
+              </div>
+              ${showChangedFiles
+                ? `<div class="nr-files-list">${changedFiles.map(f => `<div>• <code>${esc(f)}</code></div>`).join('')}</div>`
+                : ''}
+            </div>
+          ` : ''}
+
           <div style="background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:11.5px;color:var(--text-secondary);line-height:1.55;">
             🌿 独立分支：<strong>${esc(r.gitBranch)}</strong><br>
             🔒 主干状态：<strong>${esc(r.baseBranch || 'main')} 零改动</strong>${r.cleanupStatus?.mergedToMain ? '（已通知合并）' : '（等你确认再合）'}<br>
             💻 协作双机：${esc(r.builder?.hostName || '')} ⇄ ${esc(r.verifier?.hostName || '')}
           </div>
           <div class="nr-btn-row">
-            <button type="button" class="nr-btn primary" onclick="settleActiveRelay('merge')">🔀 合并到 ${esc(r.baseBranch || 'main')} / 提 PR</button>
+            <button type="button" class="nr-btn primary" onclick="settleActiveRelay('merge')">🔀 满意，合并到 ${esc(r.baseBranch || 'main')} / 提 PR</button>
           </div>
           <div class="nr-btn-row">
-            <button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 再续 10 轮返工</button>
-            <button type="button" class="nr-btn" onclick="settleActiveRelay('cleanup')">🧹 清理临时副本与对话</button>
+            <button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 还有想改的（续轮）</button>
+            <button type="button" class="nr-btn" onclick="settleActiveRelay('cleanup')">🧹 归档并清理临时副本</button>
           </div>
         </div>
       `);
@@ -937,42 +1171,30 @@ export function createNativeRelayController(deps = {}) {
       `);
     }
 
-    // 6. Progress & locked passes card
-    blocks.push(`
-      <div class="nr-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;">
-          <span>达标进度（已过项自动锁定防改坏）</span>
-          <span style="color:#0d7a71;">${r.currentRound} / ${r.maxRounds} 轮</span>
-        </div>
-        <div class="nr-bar-track"><div class="nr-bar-fill" style="width:${pct}%;"></div></div>
-        <div class="nr-pills">
-          ${lockedPasses.length > 0
-            ? lockedPasses.map(p => `<span class="nr-lock-pill">✓ ${esc(p.title)}</span>`).join('')
-            : '<span class="nr-todo-pill">⏳ 等待验收机锁定第一项达标结果</span>'}
-        </div>
-      </div>
-    `);
-
-    // 7. Embedded Chrome recording video player (via Hub signed mediaTicket streaming!)
-    if (latestVideoTurn && latestVideoTurn.videoStreamUrl) {
-      const tel = latestVideoTurn.telemetry || {};
-      const telText = tel.overflowX !== undefined
-        ? `溢出 ${tel.overflowX} · 报错 ${tel.consoleErrors || 0}`
-        : '手机端无头 Chrome 实操录屏';
+    // 6. Progress & locked passes card (shown while in progress / paused; already folded cleanly into Delivery Report when finished)
+    if (!isFinished) {
       blocks.push(`
         <div class="nr-card">
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;">
-            <span>🎬 第 ${latestVideoTurn.round} 轮操作录屏</span>
-            <span style="font-size:11px;color:#047857;">${esc(telText)}</span>
+            <span>达标进度（已过项自动锁定防改坏）</span>
+            <span style="color:#0d7a71;">${r.currentRound} / ${r.maxRounds} 轮</span>
           </div>
-          <div class="nr-video-wrap">
-            <video controls playsinline preload="metadata" src="${esc(latestVideoTurn.videoStreamUrl)}"></video>
-            <div class="nr-video-caption">
-              <span>${esc(latestVideoTurn.summary || '录屏复核')}</span>
-            </div>
+          <div class="nr-bar-track"><div class="nr-bar-fill" style="width:${pct}%;"></div></div>
+          <div class="nr-pills">
+            ${lockedPasses.length > 0
+              ? lockedPasses.map(p => `<span class="nr-lock-pill">✓ ${esc(p.title)}</span>`).join('')
+              : '<span class="nr-todo-pill">⏳ 等待验收机锁定第一项达标结果</span>'}
           </div>
         </div>
       `);
+
+      // 7. Embedded smart video + screenshots while running/paused
+      if (latestVideoObj && (latestVideoObj.videoHlsUrl || latestVideoObj.videoStreamUrl)) {
+        blocks.push(`<div class="nr-card">${renderSmartVideoSectionHtml(latestVideoObj, `🎬 第 ${latestVideoObj.round || r.currentRound} 轮操作录屏`)}</div>`);
+      }
+      if (reportShots.length > 0) {
+        blocks.push(`<div class="nr-card">${renderScreenshotsGalleryHtml(reportShots)}</div>`);
+      }
     }
 
     // 8. Quiet collapsible guard log
@@ -1010,6 +1232,12 @@ export function createNativeRelayController(deps = {}) {
     }
 
     bodyEl.innerHTML = blocks.join('');
+
+    // Mount PocketAgents HLS / auto-transcode smart video player immediately
+    const vidEl = bodyEl.querySelector('video.nr-smart-video');
+    if (vidEl && typeof mountSmartVideoElement === 'function') {
+      void mountSmartVideoElement(vidEl);
+    }
   }
 
   // ---------- Extend (+2 / +5 / +10 / custom) Sheet ----------
@@ -1245,6 +1473,8 @@ export function createNativeRelayController(deps = {}) {
     openRelaySubChat,
     returnToRelayOverview,
     toggleGuardDetails,
+    toggleChangedFiles,
+    openRelayScreenshot,
     openRelayExtendSheet,
     selectRelayExtendPreset,
     submitRelayExtend,

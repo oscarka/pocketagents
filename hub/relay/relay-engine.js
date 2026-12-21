@@ -1495,12 +1495,134 @@ export class NativeRelayEngine {
     const summary = this._buildSummary(relay)
     const mediaTicket = typeof this.hub?.issueMediaTicket === 'function' ? this.hub.issueMediaTicket(this.now()) : ''
     const verifierSid = String(relay.verifier?.sessionId || '').trim()
-    const turns = relay.turns.map(t => ({
-      ...t,
-      videoStreamUrl: t.videoPath && t.videoHostId
-        ? `/api/hosts/${encodeURIComponent(t.videoHostId)}/fs/stream?path=${encodeURIComponent(t.videoPath)}${verifierSid ? `&agentId=${encodeURIComponent(verifierSid)}` : ''}${mediaTicket ? `&mt=${encodeURIComponent(mediaTicket)}` : ''}`
-        : '',
-    }))
+    const buildStreamUrl = (hostId, filePath, extra = {}) => {
+      const qs = new URLSearchParams({
+        path: filePath,
+        ...(verifierSid ? { agentId: verifierSid } : {}),
+        ...extra,
+        ...(mediaTicket ? { mt: mediaTicket } : {}),
+      }).toString()
+      return `/api/hosts/${encodeURIComponent(hostId)}/fs/stream?${qs}`
+    }
+    const buildHlsUrl = (hostId, filePath) => {
+      const qs = new URLSearchParams({
+        path: filePath,
+        ...(verifierSid ? { agentId: verifierSid } : {}),
+        ...(mediaTicket ? { mt: mediaTicket } : {}),
+      }).toString()
+      return `/api/hosts/${encodeURIComponent(hostId)}/fs/hls/master.m3u8?${qs}`
+    }
+    const isImageFile = p => /\.(png|jpe?g|webp|gif|avif)$/i.test(String(p || '').trim())
+    const friendlyShotLabel = p => {
+      const base = path.basename(String(p || '').trim()).replace(/\.[^.]+$/, '')
+      return base.replace(/[_-]+/g, ' ').trim().slice(0, 40) || '实测截图'
+    }
+
+    const turns = relay.turns.map(t => {
+      const shotHostId = t.videoHostId || t.hostId || relay.verifier?.hostId || ''
+      const rawShots = Array.isArray(t.screenshots) ? t.screenshots : []
+      const screenshotItems = shotHostId
+        ? rawShots
+            .filter(isImageFile)
+            .map(sp => ({
+              path: sp,
+              name: path.basename(sp),
+              label: friendlyShotLabel(sp),
+              round: t.round,
+              thumbUrl: buildStreamUrl(shotHostId, sp, { thumb: '1' }),
+              fullUrl: buildStreamUrl(shotHostId, sp),
+            }))
+        : []
+      const hasVid = Boolean(t.videoPath && t.videoHostId)
+      return {
+        ...t,
+        screenshotItems,
+        videoStreamUrl: hasVid ? buildStreamUrl(t.videoHostId, t.videoPath) : '',
+        videoTranscodeUrl: hasVid ? buildStreamUrl(t.videoHostId, t.videoPath, { transcode: '1' }) : '',
+        videoHlsUrl: hasVid ? buildHlsUrl(t.videoHostId, t.videoPath) : '',
+      }
+    })
+
+    // Build structured Boss Final Delivery Report aggregated across all turns
+    const isFinished = relay.status === RELAY_STATUS.APPROVED || relay.status === RELAY_STATUS.SETTLED
+    const changedFileSet = new Set()
+    const commits = []
+    for (const t of turns) {
+      if (t.kind === 'handoff') {
+        for (const f of t.changedFiles || []) {
+          if (f) changedFileSet.add(f)
+        }
+        commits.push({
+          round: t.round,
+          sha: t.commitSha || '',
+          summary: t.summary || '',
+          changedFiles: t.changedFiles || [],
+        })
+      }
+    }
+    const fixedIssues = []
+    const seenIssueKeys = new Set()
+    for (const t of turns) {
+      if (t.kind !== 'review') continue
+      for (const iss of t.issues || []) {
+        if (!iss || (iss.severity !== 'P0' && iss.severity !== 'P1')) continue
+        const key = `${iss.severity}:${String(iss.title || '').trim().toLowerCase()}`
+        if (seenIssueKeys.has(key)) continue
+        seenIssueKeys.add(key)
+        fixedIssues.push({
+          round: t.round,
+          severity: iss.severity,
+          title: iss.title,
+          evidence: iss.evidence || '',
+          location: iss.location || '',
+          fixed: isFinished,
+        })
+      }
+    }
+    const reportShots = []
+    const seenShotPaths = new Set()
+    for (const t of [...turns].reverse()) {
+      for (const item of t.screenshotItems || []) {
+        if (!item?.path || seenShotPaths.has(item.path)) continue
+        seenShotPaths.add(item.path)
+        reportShots.push(item)
+        if (reportShots.length >= 12) break
+      }
+      if (reportShots.length >= 12) break
+    }
+    // Keep chronological order inside the latest round if shots have numbered prefixes like 01_, 02_
+    reportShots.sort((a, b) => {
+      if (b.round !== a.round) return b.round - a.round
+      return String(a.name || '').localeCompare(String(b.name || ''))
+    })
+    const latestVideoTurn = [...turns].reverse().find(t => t.videoStreamUrl) || null
+    const latestReview = [...turns].reverse().find(t => t.kind === 'review') || null
+    const latestHandoff = [...turns].reverse().find(t => t.kind === 'handoff') || null
+    const deliveryReport = {
+      ready: isFinished,
+      totalRounds: relay.currentRound,
+      maxRounds: relay.maxRounds,
+      durationMs: Math.max(0, (relay.completedAt || relay.updatedAt || this.now()) - (relay.createdAt || this.now())),
+      headline: latestReview?.summary || latestHandoff?.summary || relay.goal,
+      builderSummary: latestHandoff?.summary || '',
+      commits,
+      changedFiles: [...changedFileSet],
+      fixedIssues,
+      passedItems: (relay.lockedPasses || []).map(p => p.title),
+      screenshots: reportShots,
+      latestVideo: latestVideoTurn
+        ? {
+            round: latestVideoTurn.round,
+            summary: latestVideoTurn.summary || '',
+            videoPath: latestVideoTurn.videoPath || '',
+            videoStreamUrl: latestVideoTurn.videoStreamUrl,
+            videoTranscodeUrl: latestVideoTurn.videoTranscodeUrl,
+            videoHlsUrl: latestVideoTurn.videoHlsUrl,
+            telemetry: latestVideoTurn.telemetry || null,
+          }
+        : null,
+    }
+
     return {
       ...summary,
       gitRepoUrl: relay.gitRepoUrl,
@@ -1515,6 +1637,7 @@ export class NativeRelayEngine {
       humanNotes: relay.humanNotes,
       liveApprovals: this._collectLiveApprovals(relay),
       turns,
+      deliveryReport,
     }
   }
 }

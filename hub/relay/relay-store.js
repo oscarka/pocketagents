@@ -558,6 +558,7 @@ export class NativeRelayStore {
       relay.completedAt = this.now()
       relay.pauseCode = ''
       relay.pauseReason = autoApprovedReason
+      relay.lastBlockingCount = 0
       relay.staleRejectStreak = 0
       relay.updatedAt = this.now()
       this.persist()

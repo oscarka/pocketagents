@@ -471,9 +471,114 @@
 }
 .nr-video-wrap video {
   width: 100%;
-  max-height: 260px;
+  max-height: 360px;
   display: block;
   background: #000;
+}
+.nr-report-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.nr-metric-box {
+  background: var(--subtle, #f8fafc);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 10px;
+  padding: 7px 6px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nr-metric-box strong {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text, #0f172a);
+}
+.nr-metric-box span {
+  font-size: 10.5px;
+  color: var(--muted, #64748b);
+}
+.nr-report-subblock {
+  display: flex;
+  flex-direction: column;
+}
+.nr-shot-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 4px;
+}
+.nr-shot-card {
+  flex: 0 0 112px;
+  border: 1px solid var(--border, #e2e8f0);
+  background: var(--subtle, #f8fafc);
+  border-radius: 10px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+.nr-shot-card img {
+  width: 100%;
+  height: 148px;
+  object-fit: cover;
+  object-position: top;
+  border-radius: 7px;
+  background: #0f172a;
+  display: block;
+}
+.nr-shot-card span {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary, #475569);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nr-fixed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nr-fixed-item {
+  background: var(--subtle, #f8fafc);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 10px;
+  padding: 7px 9px;
+}
+.nr-fixed-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text, #0f172a);
+}
+.nr-fixed-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+  flex-shrink: 0;
+}
+.nr-fixed-ev {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--muted, #64748b);
+  line-height: 1.45;
+}
+.nr-files-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  word-break: break-all;
 }
 .nr-video-caption {
   padding: 7px 10px;

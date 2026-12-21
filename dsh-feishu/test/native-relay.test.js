@@ -1024,3 +1024,77 @@ test('v1.2.5 audit regressions: relay-media escapes .dsh 403, dedup allows same-
   assert.equal(hub.nativeRelay.store.get(relay.id).staleRejectStreak, 0)
   assert.equal(hub.nativeRelay.store.get(relay.id).status, RELAY_STATUS.ACTIVE)
 })
+
+test('v1.2.6 Boss Final Delivery Report: getRelayDetail emits videoHlsUrl, videoTranscodeUrl, filtered image screenshotItems, fixedIssues, and resets lastBlockingCount on approve', async () => {
+  const token = 'relay-v126-report'
+  const hub = new HubCore({ tokenSecret: token })
+  createHubServer({ hub, token, requireToken: true, logger: { info() {}, warn() {}, error() {} } })
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [
+        { id: 'dsh-b-126', harness: 'dsh', status: 'idle', cwd: '/Users/cc/app' },
+        { id: 'dsh-v-126', harness: 'dsh', status: 'idle', cwd: '/Users/cc/app' },
+      ],
+      approvals: [],
+    },
+  })
+  const relay = hub.nativeRelay.store.createRelay({
+    goal: '手机端终验报告与防黑屏 HLS 播放验证',
+    project: 'app',
+    maxRounds: 10,
+    builder: { hostId: 'mac-air', hostName: 'Air', harness: 'dsh', cwd: '/Users/cc/app', sessionId: 'dsh-b-126' },
+    verifier: { hostId: 'mac-air', hostName: 'Air', harness: 'dsh', cwd: '/Users/cc/app', sessionId: 'dsh-v-126' },
+  })
+  hub.nativeRelay.store.update(relay.id, r => {
+    r.status = RELAY_STATUS.ACTIVE
+    r.nextTurnRole = 'builder'
+  })
+
+  // Round 1 Builder handoff
+  await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-b-126',
+    lastOutput: '<<<RELAY_HANDOFF {"summary":"首版上线","changed_files":["index.html","src/app.js"],"commit_sha":"sha126a","build_status":"passed"} >>>',
+  })
+  // Round 2 Verifier catches 1 P1 bug
+  await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-v-126',
+    lastOutput: '<<<RELAY_REVIEW {"verdict":"request_changes","summary":"发现 1 项 P1 问题","issues":[{"severity":"P1","title":"退税未更新","evidence":"04_matrix.png 退税固定不动"}],"passed_items":["390px 零溢出"],"screenshots":["/Users/cc/Documents/deepseek-harness/relay-media/r2/01_home.png","/Users/cc/Documents/deepseek-harness/relay-media/r2/rec.mp4"],"video_path":"/Users/cc/Documents/deepseek-harness/relay-media/r2/rec.mp4"} >>>',
+  })
+  // Round 3 Builder fixes
+  await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-b-126',
+    lastOutput: '<<<RELAY_HANDOFF {"summary":"修复退税更新逻辑","changed_files":["src/tax.js","src/app.js"],"commit_sha":"sha126b","build_status":"passed"} >>>',
+  })
+  // Round 4 Verifier approves with PNG screenshots + MP4 video
+  await hub.nativeRelay.handleTaskCompleted({
+    hostId: 'mac-air',
+    agentId: 'dsh-v-126',
+    lastOutput: '<<<RELAY_REVIEW {"verdict":"approve","summary":"全部 P1 已修完，实测达标","issues":[],"passed_items":["退税实时递增"],"screenshots":["/Users/cc/Documents/deepseek-harness/relay-media/r4/01_home.png","/Users/cc/Documents/deepseek-harness/relay-media/r4/02_fixed.png","/Users/cc/Documents/deepseek-harness/relay-media/r4/recording_r4.mp4"],"video_path":"/Users/cc/Documents/deepseek-harness/relay-media/r4/recording_r4.mp4","telemetry":{"overflowX":0,"consoleErrors":0,"httpErrors":0}} >>>',
+  })
+
+  const raw = hub.nativeRelay.store.get(relay.id)
+  assert.equal(raw.status, RELAY_STATUS.APPROVED)
+  assert.equal(raw.lastBlockingCount, 0)
+
+  const detail = hub.nativeRelay.getRelayDetail(relay.id)
+  assert.ok(detail.deliveryReport?.ready === true)
+  assert.equal(detail.deliveryReport.totalRounds, 4)
+  assert.equal(detail.deliveryReport.changedFiles.length, 3)
+  assert.equal(detail.deliveryReport.fixedIssues.length, 1)
+  assert.equal(detail.deliveryReport.fixedIssues[0].title, '退税未更新')
+  assert.equal(detail.deliveryReport.fixedIssues[0].fixed, true)
+  // MP4 paths inside screenshots[] MUST be filtered out; only PNG/JPG images remain with signed thumbUrl & fullUrl!
+  assert.ok(detail.deliveryReport.screenshots.length >= 2)
+  assert.ok(detail.deliveryReport.screenshots.every(s => s.path.endsWith('.png') && s.thumbUrl.includes('thumb=1') && s.thumbUrl.includes('&mt=') && s.fullUrl.includes('&mt=')))
+  assert.ok(detail.deliveryReport.latestVideo.videoHlsUrl.includes('/fs/hls/master.m3u8?') && detail.deliveryReport.latestVideo.videoHlsUrl.includes('&mt='))
+  assert.ok(detail.deliveryReport.latestVideo.videoTranscodeUrl.includes('transcode=1') && detail.deliveryReport.latestVideo.videoTranscodeUrl.includes('&mt='))
+
+  // Verify relay-recorder.mjs enforces iOS-safe yuv420p + tv range + bt709 + main profile
+  const recSrc = fs.readFileSync(path.resolve('dsh-feishu/lib/relay-recorder.mjs'), 'utf8')
+  assert.ok(recSrc.includes('format=yuv420p') && recSrc.includes("'-color_range'") && recSrc.includes("'tv'") && recSrc.includes("'main'"))
+})
