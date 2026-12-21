@@ -277,6 +277,21 @@ HUB_TOKEN="自定义一个安全密码" \
 > 💡 按**自然日**折叠汇总，每条内保留完整子版本号；逐版本详细变更请见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 <details open>
+<summary><strong><code>2026-12-20 – 2026-12-21 · v1.2.0 – v1.2.15</code> — 原生内置双机闭环（开发↔验收自动接力）、家人/团队成员安全共享隔离、iOS 列表零重载顺滑修复，以及防泄露语音/状态 CLI 与分层 AI 技能</strong></summary>
+
+- **原生内置「双机闭环」与可视化验收报告（`v1.2.0 – v1.2.12`）**：
+  - 无需手动拼黑板插件，在新建任务页一键发起、顶部 **`🔁 闭环`** 筛选胶囊集中追踪：自动调度单机双会话或双机「开发 ↔ 验收」接力循环，内置防空转护栏、无头 Chrome 真实 H.264 录屏验收报告，以及一键合并回 `main`。
+- **家人 / 团队共享成员与严格沙箱隔离（`v1.2.0 – v1.2.4`）**：
+  - 在 **设置 → 共享成员管理** 一键生成免密邀请链接或网址+密码，按成员严格隔离可用电脑、可用 AI 工具与独立工作区目录（`strictWorkspaceOnly` + `mt4.` 隔离预览票据），成员完全看不到管理员对话、文件、双机闭环与语音密钥配置。
+- **iOS Safari / 主屏幕 PWA 零重载滑屏与语音恢复加固（`v1.2.11 – v1.2.14`）**：
+  - 根治 iOS Safari 与添加到主屏幕 PWA 退回列表时触发 `history.back` 撞车导致的反复整页重刷，退回 260ms 立即释放隐藏聊天页显存，消除发消息后 `#authOverlay` 空操作抖动，新增顺畅零流量的 `/api/perf/diag` 异常诊断，并加固 iOS 按住说话静音卡死自愈。
+- **防泄露配置 CLI 与三档安全 AI 技能手册（`v1.2.15`）**：
+  - 新增 `npx pocketagents status`、`npx pocketagents voice status|setup` 与 `npx pocketagents feishu setup`（硬拦截命令行明文密钥参数，仅支持环境变量 / `stdin` 管道与 `0600` 合并写入，自动识别本机与云端 Hub，一步完成写入、实测与聊天/随行自动绑定）。
+  - 升级全端共享的 `pocketagents` 技能（`SKILL.md` + 4 份按需读取 `references/*.md` 手册并同步至 Codex），明确绿/黄/红三档权限边界，让 DSH、Claude Code、Codex、Antigravity 装完就能安全帮你配环境。
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-19 – 2026-12-20 · v1.1.0</code> — IM 级增量同步与 iOS 顺滑列表、零信任 GitHub 插件包与多机一键同步、统一多插件工具箱/标签页，以及 iOS 真 Markdown 转 PDF 导出</strong></summary>
 
 - **IM 级聊天流畅度与 iOS 列表顺滑升级（`v1.1.0`）**：

@@ -277,6 +277,21 @@ Install any official plugin right from your phone under **Settings → Extension
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-20 – 2026-12-21 · v1.2.0 – v1.2.15</code> — Built-In Dual-Host Relay (Builder ↔ Verifier Auto-Loop), Family/Team Member Sharing &amp; Strict Workspace Isolation, iOS Safari/PWA Zero-Reload Scroll Fix &amp; Secret-Safe CLI / AI Skill</strong></summary>
+
+- **Built-In Dual-Host Auto-Relay &amp; Visual Verification Stage (`v1.2.0 – v1.2.12`)**:
+  - Replaced manual blackboard setup with native **Dual-Host Relay** right inside New Task and the top **`🔁 Relays`** filter pill: automatically pairs Builder + Verifier sessions across 1 or 2 computers with git branch/worktree sync, anti-spin guards, interactive summary reports + real H.264 headless Chrome verification recordings, and 1-tap Merge-to-Main.
+- **Family &amp; Team Member Sharing with Strict Sandbox Isolation (`v1.2.0 – v1.2.4`)**:
+  - Invite family or teammates from **Settings → Shared Members** with 1-tap passwordless links or URL + password, scoped strictly to selected computers, allowed harnesses, and isolated member workspaces (`strictWorkspaceOnly` + `mt4.` HTML sandbox tickets; zero visibility into admin sessions, files, relays, or voice settings).
+- **iOS Safari / PWA Zero-Reload Scroll &amp; Voice Reliability (`v1.2.11 – v1.2.14`)**:
+  - Eliminated iOS Safari &amp; Add-to-Home-Screen PWA swipe-back double-pop `GET /` reloads (`overlay-router.js` in-memory iOS overlay stack), released hidden chat GPU layers at `260ms` while keeping DOM teardown staggered past scroll settle, removed no-op `#authOverlay` poll mutations, added anomaly-only `/api/perf/diag`, and hardened iOS hold-to-talk audio session stall recovery.
+- **Secret-Safe Setup CLI &amp; Tiered AI Agent Skill (`v1.2.15`)**:
+  - Added `npx pocketagents status`, `npx pocketagents voice status|setup`, and `npx pocketagents feishu setup` (strictly blocking raw secret argv flags; supporting `--api-key-env` / `--secrets-stdin` / `0600` file merge, auto-detecting local vs Cloud Hub, live testing, and auto-binding Chat Voice &amp; Walk Mode).
+  - Upgraded the shared `pocketagents` skill (`skills/pocketagents/SKILL.md` + 4 on-demand `references/*.md` guides mirrored to Codex) with explicit Green/Yellow/Red security boundaries for DSH, Claude Code, Codex, and Antigravity.
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-19 – 2026-12-20 · v1.1.0</code> — IM-Grade Delta Sync &amp; Butter-Smooth iOS Scroll, Zero-Trust GitHub Plugin Packages, Unified Multi-Plugin Toolbox &amp; Real iOS PWA Markdown-to-PDF Export</strong></summary>
 
 - **IM-Grade Chat Performance &amp; Butter-Smooth iOS Scrolling (`v1.1.0`)**:
