@@ -4439,7 +4439,7 @@ export function createHubServer({
       const routeMaxBodyBytes = getRouteMaxBodyBytes(urlObj.pathname)
       let body = {}
       let rawBuffer = null
-      if (req.method === 'POST') {
+      if (req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' || req.method === 'DELETE') {
         const reqContentType = String(req.headers?.['content-type'] ?? req.headers?.['Content-Type'] ?? '').toLowerCase()
         const isBinaryVoiceTurn =
           urlObj.pathname === '/api/device/voice-turn' &&

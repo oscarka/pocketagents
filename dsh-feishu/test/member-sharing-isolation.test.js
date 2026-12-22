@@ -1459,4 +1459,46 @@ test('v1.2.24 family sharing: shared cloud voice + AI Orb readiness + strict mem
   assert.equal(draftTurn.json.draftCard?.createDir, false)
   assert.equal(voiceCopilot.getActiveDraft('default'), null, 'Member voice draft must be namespaced and never pollute Admin default voiceSessionId')
   assert.ok(voiceCopilot.getActiveDraft('default', { member: wife }), 'Member scoped draft must exist under member namespace')
+
+  // 7. Real loopback HTTP PATCH /api/members/:id must parse JSON body (v1.2.25 regression!)
+  const { server } = makeHubHarness()
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const httpPort = server.address().port
+    const base = `http://127.0.0.1:${httpPort}`
+    const createdHttp = await fetch(`${base}/api/members`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({ name: 'CC', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh'] }),
+    }).then(r => r.json())
+    assert.equal(createdHttp.ok, true)
+    const cid = createdHttp.member.id
+
+    const patchedHttp = await fetch(`${base}/api/members/${encodeURIComponent(cid)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({
+        name: 'CC',
+        allowedHostIds: ['mac-mini'],
+        allowedHarnesses: ['antigravity-ide', 'workbuddy', 'dsh', 'claude', 'codex'],
+        permissionMode: 'sandbox_auto',
+      }),
+    }).then(r => r.json())
+    assert.equal(patchedHttp.ok, true)
+    assert.deepEqual(
+      patchedHttp.member.allowedHarnesses,
+      ['antigravity-ide', 'workbuddy', 'dsh', 'claude', 'codex'],
+      'Real HTTP PATCH /api/members/:id must parse JSON body and persist allowedHarnesses',
+    )
+
+    const pausedHttp = await fetch(`${base}/api/members/${encodeURIComponent(cid)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({ enabled: false }),
+    }).then(r => r.json())
+    assert.equal(pausedHttp.ok, true)
+    assert.equal(pausedHttp.member.enabled, false, 'Real HTTP PATCH enabled:false must actually pause member')
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
 })

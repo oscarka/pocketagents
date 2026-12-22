@@ -2,6 +2,12 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.25] - 2026-12-23
+
+### Fixed
+
+- **修复编辑共享成员点保存后配置不生效的问题**：`hub/server.js` 真实 HTTP 监听器此前仅对 `POST` 读取请求体，导致 `PATCH /api/members/:id`（修改允许使用的 AI 工具、共享电脑、审批档位及暂停/恢复成员）均以空对象 `{}` 进入路由并静默返回成功；现已补全 `PATCH` / `PUT` / `DELETE` 的 JSON 请求体读取，并补充真实 loopback HTTP `PATCH` 回归测试。
+
 ## [1.2.24] - 2026-12-23
 
 ### Added
