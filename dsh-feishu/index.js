@@ -204,7 +204,12 @@ export function apply(ctx, rawConfig) {
               const upperCode = String(resp.code || '').trim().toUpperCase()
               const targetEngine = String(resp.targetEngine || '').trim()
               // Never steal responses belonging to external dsh-acp / dsh-headless child processes
-              if (upperCode.startsWith('DSHACP-') || targetEngine === 'dsh-acp' || targetEngine === 'dsh-headless') {
+              if (
+                upperCode.startsWith('DSHACP-') ||
+                upperCode.startsWith('DSHHL-') ||
+                targetEngine === 'dsh-acp' ||
+                targetEngine === 'dsh-headless'
+              ) {
                 continue
               }
               if (resp.allow === false) continue

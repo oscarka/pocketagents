@@ -9,7 +9,9 @@ import {
 } from '../permission-policy.js'
 import { syncDshWorkspaceStorage } from '../workspace-ops.js'
 import {
+  buildDshApprovalBridgeJs,
   buildDshUserQuestionBridgeJs,
+  DSH_SAFE_PROFILE_PATCH_IDS,
   DshHeadlessRunner,
   findDshBinary,
   isDshSessionActivelyWriting,
@@ -79,13 +81,7 @@ export function buildDshAcpPatchFile(dshHome) {
         const m = block.match(/^- id:\s*(\S+)/m)
         if (!m) continue
         const id = m[1].replace(/['"]/g, '')
-        if (
-          id.startsWith('ui-') ||
-          id === 'acp' ||
-          id === 'headless-runner' ||
-          id === 'user-questions' ||
-          id === 'tool-ask-user'
-        ) continue
+        if (!DSH_SAFE_PROFILE_PATCH_IDS.has(id)) continue
         if (id === 'agent-default-model' && !defaultModel) {
           const provM = block.match(/^\s*provider:\s*(\S+)/m)
           const modM = block.match(/^\s*model:\s*(\S+)/m)
@@ -99,6 +95,7 @@ export function buildDshAcpPatchFile(dshHome) {
   }
 
   const questionBridgeJs = buildDshUserQuestionBridgeJs('dsh-acp')
+  const approvalFallbackJs = buildDshApprovalBridgeJs('dsh-acp', { onlyWhenCallIdMissing: true })
   const yamlLines = [
     '- id: credentials',
     '  disabled: false',
@@ -108,6 +105,9 @@ export function buildDshAcpPatchFile(dshHome) {
     '  disabled: false',
     '  config:',
     `    desktopPlatform: ${process.platform}`,
+    ...extraBlocks,
+    '- id: approval',
+    `  disabled: !!js ${JSON.stringify(approvalFallbackJs)}`,
     '- id: user-questions',
     `  disabled: !!js ${JSON.stringify(questionBridgeJs)}`,
     '- insert:',
@@ -117,7 +117,6 @@ export function buildDshAcpPatchFile(dshHome) {
     '      config:',
     '        mode: timed',
     '        timeout: -1',
-    ...extraBlocks,
   ]
 
   if (defaultProvider && defaultModel) {
@@ -215,6 +214,7 @@ export class DshAcpRunner {
         dshHome: this.dshHome,
         binaryPath: this.binaryPath,
         onTurnSettled,
+        onApprovalRequested,
       })
 
     this.proc = null
@@ -324,6 +324,49 @@ export class DshAcpRunner {
   _handleStderrLine(line) {
     const trimmed = String(line || '').trim()
     if (!trimmed) return
+    if (trimmed.startsWith('[dsh-acp-approval]')) {
+      try {
+        const parsed = JSON.parse(trimmed.slice('[dsh-acp-approval]'.length))
+        const code = String(parsed?.code || '').trim().toUpperCase()
+        const sessionId = String(parsed?.agentId || '').trim()
+        if (!code || !sessionId) return
+        const sessMeta = this.loadedSessions.get(sessionId) || this.activeTurns.get(sessionId) || {}
+        const cwd = parsed.cwd || sessMeta.cwd || ''
+        const approval = {
+          ...parsed,
+          code,
+          kind: 'approval',
+          harness: 'dsh',
+          engine: 'dsh-acp',
+          ipcOnly: true,
+          bridgeLive: true,
+          agentId: sessionId,
+          title: sessMeta.title || parsed.title || parsed.toolName || '等待你确认工具调用',
+          project: parsed.project || (cwd ? basename(cwd) : 'dsh'),
+          cwd,
+        }
+        this.pendingApprovals.set(code, {
+          code,
+          kind: 'approval',
+          ipcOnly: true,
+          sessionId,
+          callId: String(parsed.callId || ''),
+          approval,
+        })
+        try {
+          this.onApprovalRequested?.(approval)
+        } catch { }
+      } catch { }
+      return
+    }
+    if (trimmed.startsWith('[dsh-acp-approval-settled]')) {
+      try {
+        const parsed = JSON.parse(trimmed.slice('[dsh-acp-approval-settled]'.length))
+        const code = String(parsed?.code || '').trim().toUpperCase()
+        if (code) this.pendingApprovals.delete(code)
+      } catch { }
+      return
+    }
     if (trimmed.startsWith('[dsh-acp-question]')) {
       try {
         const parsed = JSON.parse(trimmed.slice('[dsh-acp-question]'.length))
@@ -373,6 +416,40 @@ export class DshAcpRunner {
     const entry = this._findPendingApprovalEntry({ code, agentId, callId })
     if (!entry) {
       return { ok: false, notFound: true, error: '未找到对应的 DSH ACP 待审批请求' }
+    }
+    if (entry.ipcOnly) {
+      const decision = allow ? 'allowed-once' : 'rejected'
+      const written = this._writeQuestionResponseSync({
+        code: entry.code,
+        targetEngine: 'dsh-acp',
+        callId: entry.callId || callId || '',
+        agentId: entry.sessionId || agentId || '',
+        toolName: entry.approval?.toolName || 'tool',
+        allow: Boolean(allow),
+        decision,
+        optionIndex,
+      })
+      if (!written) {
+        return {
+          ok: false,
+          code: entry.code,
+          error: '写入 DSH ACP 审批回复失败，请重试',
+        }
+      }
+      this.pendingApprovals.delete(entry.code)
+      this._removePendingQuestionFromDiskSync({
+        code: entry.code,
+        callId: entry.callId,
+        agentId: entry.sessionId,
+      })
+      return {
+        ok: true,
+        code: entry.code,
+        agentId: entry.sessionId,
+        decision,
+        engine: 'dsh-acp',
+        message: allow ? '✅ 已通过 DSH ACP 批准执行' : '已拒绝该工具调用',
+      }
     }
     if (entry.kind === 'question' || entry.approval?.kind === 'question') {
       const qList = Array.isArray(questions) && questions.length > 0

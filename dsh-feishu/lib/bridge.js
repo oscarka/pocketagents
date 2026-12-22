@@ -1795,6 +1795,11 @@ export class FeishuBridge {
       void this.notifyApproval(request, chatId)
     }
     const code = this.newCode()
+    const effectiveApprovalTtlSec = this.desktopBridgeMode
+      ? Math.max(Number(this.config.approvalTtlSeconds) || 3600, 86400)
+      : Math.max(Number(this.config.approvalTtlSeconds) || 3600, 30)
+    const effectiveApprovalTtlMs = effectiveApprovalTtlSec * 1000
+    const createdAt = this.now()
     const entry = {
       code,
       kind: 'approval',
@@ -1807,7 +1812,8 @@ export class FeishuBridge {
       title: this.taskTitle(request.agent),
       promptTitle: `等待你确认工具调用：${request.toolName ?? 'unknown'}`,
       reason: reasonText(request.displayReason || request.reason) || '未提供原因',
-      createdAt: this.now(),
+      createdAt,
+      expiresAt: createdAt + effectiveApprovalTtlMs,
       settled: false,
       resolve: undefined,
       timer: undefined,
@@ -1821,7 +1827,7 @@ export class FeishuBridge {
     entry.timer = setTimeout(() => {
       this.settle(entry, 'rejected', 'timeout')
       if (chatId) void this.safeSend(chatId, `审批 ${code} 已超时，按拒绝处理。`)
-    }, this.config.approvalTtlSeconds * 1000)
+    }, effectiveApprovalTtlMs)
     entry.timer.unref?.()
     this.pending.set(code, entry)
     if (this.config?.dshHome) {
@@ -1839,7 +1845,7 @@ export class FeishuBridge {
         promptTitle: entry.promptTitle,
         reason: cleanForChat(entry.reason, 400),
         createdAt: entry.createdAt,
-        expiresAt: entry.createdAt + this.config.approvalTtlSeconds * 1000,
+        expiresAt: entry.expiresAt,
       })
       entry.ipcPollTimer = setInterval(async () => {
         if (entry.settled) return
@@ -1881,7 +1887,7 @@ export class FeishuBridge {
         `原因：${cleanForChat(reason, 500)}`,
         '',
         `回复 /approve ${code} 批准一次，或 /deny ${code} 拒绝。`,
-        `${this.config.approvalTtlSeconds} 秒内有效，仅对这一次调用有效。`,
+        `${effectiveApprovalTtlSec} 秒内有效，仅对这一次调用有效。`,
       ].join('\n')
       this.safeSendCard(chatId, this.approvalCard(entry, request), text).then(ok => {
         if (!ok && !webHubEnabled) this.settle(entry, 'unavailable', 'send_failed')
@@ -1933,16 +1939,48 @@ export class FeishuBridge {
     const firstQ = questions[0]
     const isPlanReview =
       firstQ?.id === 'plan-review' || request?.questions?.[0]?.intent?.kind === 'plan-review'
-    const toolName = isPlanReview ? 'exit_plan_mode' : 'ask_user_question'
+    const isCuaApproval =
+      firstQ?.intentKind === 'approval' ||
+      firstQ?.id === 'cua-app-access' ||
+      firstQ?.id === 'cua-system-input' ||
+      request?.questions?.[0]?.intent?.kind === 'approval'
+    const cuaIntent = isCuaApproval
+      ? {
+        approve:
+          firstQ?.approveValue ||
+          String(request?.questions?.[0]?.intent?.approve || '').trim() ||
+          firstQ?.options?.[0]?.label ||
+          'Allow',
+        reject:
+          firstQ?.rejectValue ||
+          String(request?.questions?.[0]?.intent?.reject || '').trim() ||
+          'Deny',
+        rememberApprove:
+          firstQ?.rememberApproveValue ||
+          String(request?.questions?.[0]?.intent?.remember?.approve || '').trim() ||
+          '',
+        rememberReject:
+          firstQ?.rememberRejectValue ||
+          String(request?.questions?.[0]?.intent?.remember?.reject || '').trim() ||
+          '',
+      }
+      : null
+    const toolName = isPlanReview
+      ? 'exit_plan_mode'
+      : isCuaApproval
+        ? (firstQ?.id === 'cua-system-input' ? 'cua_system_input' : 'cua_app_access')
+        : 'ask_user_question'
     const promptTitle = isPlanReview
       ? '📋 计划审批：是否批准该方案并退出计划模式？'
-      : firstQ?.question || '请做出选择以继续'
+      : isCuaApproval
+        ? `🖥 电脑操作授权：${firstQ?.question || '请确认操作权限'}`
+        : firstQ?.question || '请做出选择以继续'
     const reason = questions
       .map(
         q =>
           `${q.header ? `[${q.header}] ` : ''}${q.question}${
-            q.options?.length ? ` (${q.options.map(o => o.label).join(' / ')})` : ''
-          }`,
+            q.detail ? ` — ${q.detail}` : ''
+          }${q.options?.length ? ` (${q.options.map(o => o.label).join(' / ')})` : ''}`,
       )
       .join('；')
 
@@ -1952,6 +1990,8 @@ export class FeishuBridge {
       code,
       kind: 'question',
       isPlanReview,
+      isCuaApproval,
+      cuaIntent,
       chatId: this.controlChatId,
       agentId,
       project: projectName(cwdOf(resolvedAgent) || request?.cwd),
@@ -2026,6 +2066,12 @@ export class FeishuBridge {
                 makeQuestionErr('ASK_CANCELLED', 'the user cancelled ask_user_question'),
                 'web-ipc',
               )
+            } else if (entry.cuaIntent?.reject && entry.questions[0]?.id) {
+              this.settle(
+                entry,
+                { answers: [{ id: entry.questions[0].id, selected: [entry.cuaIntent.reject] }] },
+                'web-ipc',
+              )
             } else {
               this.settle(
                 entry,
@@ -2066,6 +2112,29 @@ export class FeishuBridge {
         return promise
       }
       request.signal.addEventListener('abort', entry.abort, { once: true })
+    }
+
+    // Surface DSH v0.3.0+ CUA application/system-input approvals to Feishu as well
+    if (entry.isCuaApproval && entry.chatId && this.transport) {
+      const synthReq = {
+        agent: resolvedAgent || { id: entry.agentId, cwd: entry.cwd },
+        toolName: entry.toolName,
+        callId: entry.callId,
+        reason: entry.reason,
+      }
+      if (this.isRemoteActive()) {
+        const text = [
+          `需要电脑操作授权：${entry.title}`,
+          `工具：${entry.toolName}`,
+          `项目：${entry.project} · ${shortId(entry.agentId)}`,
+          `说明：${cleanForChat(entry.reason, 500)}`,
+          '',
+          `回复 /approve ${code} 批准本次，或 /deny ${code} 拒绝。`,
+        ].join('\n')
+        void this.safeSendCard(entry.chatId, this.approvalCard(entry, synthReq), text)
+      } else if (this.config.notify && this.config.notifyApprovals) {
+        void this.notifyApproval(synthReq, entry.chatId)
+      }
     }
 
     if (typeof next === 'function') {
@@ -2125,7 +2194,12 @@ export class FeishuBridge {
       return
     }
     const before = entry.settled
-    this.settle(entry, decision, 'user')
+    if (entry.kind === 'question' && entry.cuaIntent && entry.questions?.[0]?.id) {
+      const val = decision === 'allowed-once' ? entry.cuaIntent.approve : entry.cuaIntent.reject
+      this.settle(entry, { answers: [{ id: entry.questions[0].id, selected: [val] }] }, 'user')
+    } else {
+      this.settle(entry, decision, 'user')
+    }
     if (before) {
       await this.safeSend(chatId, '这个审批已经处理过了。')
       return
@@ -2592,6 +2666,12 @@ export class FeishuBridge {
                 err.name = 'UserQuestionError'
                 err.code = 'ASK_CANCELLED'
                 this.settle(entry, err, 'web-admin')
+              } else if (entry.cuaIntent?.reject && entry.questions?.[0]?.id) {
+                this.settle(
+                  entry,
+                  { answers: [{ id: entry.questions[0].id, selected: [entry.cuaIntent.reject] }] },
+                  'web-admin',
+                )
               } else {
                 this.settle(
                   entry,

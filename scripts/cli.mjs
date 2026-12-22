@@ -31,6 +31,11 @@ import {
   isClaudePermissionHookInstalled,
   uninstallClaudePermissionHook,
 } from '../dsh-feishu/lib/claude-permission-hook.js'
+import { findDshBinary } from '../dsh-feishu/lib/harnesses/dsh-headless-adapter.js'
+import {
+  isDshDesktopBridgeRegistered,
+  registerDshDesktopBridge,
+} from './register-dsh-desktop-bridge.mjs'
 import {
   runFeishuCommand,
   runStatusCommand,
@@ -57,6 +62,8 @@ export function parseCliArgs(argv = []) {
     noClaudeHook: false,
     installClaudeHook: false,
     uninstallClaudeHook: false,
+    noDshBridge: false,
+    installDshBridge: false,
     once: false,
     help: false,
     version: false,
@@ -77,6 +84,10 @@ export function parseCliArgs(argv = []) {
       opts.installClaudeHook = true
     } else if (arg === '--uninstall-claude-hook') {
       opts.uninstallClaudeHook = true
+    } else if (arg === '--no-dsh-bridge') {
+      opts.noDshBridge = true
+    } else if (arg === '--install-dsh-bridge') {
+      opts.installDshBridge = true
     } else if (arg === '--once') {
       opts.once = true
     } else if (arg === '-p' || arg === '--port') {
@@ -129,6 +140,8 @@ Options:
       --install-claude-hook   Install Claude Code PermissionRequest hook into ~/.claude/settings.json
       --uninstall-claude-hook Remove Claude Code PermissionRequest hook from ~/.claude/settings.json
       --no-claude-hook        Skip auto-installing the Claude Code approval hook on startup
+      --install-dsh-bridge    Register DeepSeek Harness Desktop bidirectional approval bridge
+      --no-dsh-bridge         Skip auto-registering the DeepSeek Harness Desktop approval bridge on startup
   -v, --version               Print version
   -h, --help                  Show this help
 
@@ -223,6 +236,21 @@ export async function runCli(argv = process.argv.slice(2)) {
     return 0
   }
 
+  if (opts.installDshBridge) {
+    try {
+      const res = registerDshDesktopBridge({
+        dshHome: baseConfig.dshHome,
+        pluginDir: join(__dirname, '..', 'dsh-feishu'),
+      })
+      console.log(`✅ DeepSeek Harness desktop approval bridge registered (${res.profileDir})`)
+      console.log('   Restart DeepSeek Harness Desktop once to enable live mobile & Feishu approvals.')
+      return 0
+    } catch (err) {
+      console.error(`❌ Failed to register DeepSeek Harness desktop bridge: ${err?.message || err}`)
+      return 1
+    }
+  }
+
   let claudeHookStatusNote = ''
   if (!opts.hubOnly && !opts.noClaudeHook && existsSync(claudeHome)) {
     if (!isClaudePermissionHookInstalled({ claudeHome })) {
@@ -232,6 +260,32 @@ export async function runCli(argv = process.argv.slice(2)) {
       }
     } else {
       claudeHookStatusNote = '✅ Claude Code mobile approvals active (~/.claude/settings.json)'
+    }
+  }
+
+  let dshBridgeStatusNote = ''
+  const dshPluginDir = join(__dirname, '..', 'dsh-feishu')
+  const hasLocalDshProfileOrBin =
+    Boolean(baseConfig.dshHome) &&
+    existsSync(join(dshPluginDir, 'package.json')) &&
+    (existsSync(join(baseConfig.dshHome, 'profiles', 'desktop')) || Boolean(findDshBinary()))
+  if (!opts.hubOnly && !opts.noDshBridge && hasLocalDshProfileOrBin) {
+    try {
+      if (!isDshDesktopBridgeRegistered({ dshHome: baseConfig.dshHome, pluginDir: dshPluginDir })) {
+        const dshRes = registerDshDesktopBridge({
+          dshHome: baseConfig.dshHome,
+          pluginDir: dshPluginDir,
+        })
+        if (dshRes.ok) {
+          dshBridgeStatusNote = dshRes.alreadyProvidedByPocketAgents
+            ? '✅ DeepSeek Harness desktop approval bridge active (via pocketagents plugin)'
+            : '✅ Auto-enabled DeepSeek Harness desktop approvals (restart DSH Desktop once if currently open)'
+        }
+      } else {
+        dshBridgeStatusNote = '✅ DeepSeek Harness desktop approvals active'
+      }
+    } catch {
+      // non-fatal: keep CLI startup resilient
     }
   }
 
@@ -319,6 +373,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (claudeHookStatusNote) {
     console.log(`   ${claudeHookStatusNote}`)
+  }
+  if (dshBridgeStatusNote) {
+    console.log(`   ${dshBridgeStatusNote}`)
   }
   console.log('')
 

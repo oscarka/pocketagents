@@ -10,7 +10,7 @@
         hubUrl: ''
         allowGroup: false
         allowedOpenIds: []
-        approvalTtlSeconds: 120
+        approvalTtlSeconds: 3600
         notifyDigestMs: 5000
         maxReplyChars: 4000
         appSecretFile: '~/.dsh/feishu.env'

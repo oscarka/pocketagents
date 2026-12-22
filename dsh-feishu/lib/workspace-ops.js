@@ -920,31 +920,83 @@ export async function setHostPinnedSession(dshHome, sessionId, pinned = true) {
  */
 const dshSessionParseCache = new Map()
 
+function resolveLocalizedDisplayText(val) {
+  if (typeof val === 'string') return val.trim()
+  if (val && typeof val === 'object') {
+    for (const k of ['zh', 'zh-CN', 'en']) {
+      if (typeof val[k] === 'string' && val[k].trim()) return val[k].trim()
+    }
+    for (const v of Object.values(val)) {
+      if (typeof v === 'string' && v.trim()) return v.trim()
+    }
+  }
+  return ''
+}
+
 export function normalizeUserQuestionsList(rawQuestions) {
   if (!Array.isArray(rawQuestions)) return []
   return rawQuestions
     .map((q, idx) => {
       if (!q || typeof q !== 'object') return null
-      const question = String(q.question || q.title || '').trim()
-      if (!question) return null
       const id = String(q.id || `q-${idx + 1}`).trim()
-      const header = String(q.header || '').trim()
-      const detail = String(q.detail || '').trim()
+      const intent = q.intent && typeof q.intent === 'object' ? q.intent : null
+      const isCuaApproval =
+        intent?.kind === 'approval' || id === 'cua-app-access' || id === 'cua-system-input'
+      const localizedQ = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.question) : ''
+      const question = String(localizedQ || q.question || q.title || '').trim()
+      if (!question) return null
+      const header = String(
+        q.header || (isCuaApproval ? (id === 'cua-system-input' ? '系统键鼠授权' : '应用操作授权') : ''),
+      ).trim()
+      const localizedDetail = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.detail) : ''
+      const detail = String(localizedDetail || q.detail || '').trim()
       const multiSelect = Boolean(q.multi_select ?? q.multiSelect)
-      const options = Array.isArray(q.options)
+
+      const approveVal = isCuaApproval ? String(intent?.approve || '').trim() : ''
+      const rejectVal = isCuaApproval ? String(intent?.reject || '').trim() : ''
+      const remApproveVal = isCuaApproval ? String(intent?.remember?.approve || '').trim() : ''
+      const remRejectVal = isCuaApproval ? String(intent?.remember?.reject || '').trim() : ''
+      const localizedApproveHint = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.approve) : ''
+
+      let options = Array.isArray(q.options)
         ? q.options
           .map(o => {
             if (typeof o === 'string') return { label: o.trim(), description: '' }
             if (!o || typeof o !== 'object') return null
             const label = String(o.label || o.title || '').trim()
             if (!label) return null
-            return {
-              label,
-              description: String(o.description || o.desc || '').trim(),
+            let description = String(o.description || o.desc || '').trim()
+            if (isCuaApproval && !description) {
+              if (approveVal && label === approveVal) {
+                description = localizedApproveHint && localizedApproveHint !== label
+                  ? localizedApproveHint
+                  : '允许本次/本会话操作'
+              } else if (remApproveVal && label === remApproveVal) {
+                description = '记住选择，以后自动允许此应用'
+              } else if (rejectVal && label === rejectVal) {
+                description = '拒绝本次操作'
+              } else if (remRejectVal && label === remRejectVal) {
+                description = '记住选择，以后自动拒绝此应用'
+              }
             }
+            return { label, description }
           })
           .filter(Boolean)
         : []
+
+      if (isCuaApproval) {
+        const seenLabels = new Set(options.map(o => o.label))
+        const ensureOpt = (val, desc) => {
+          if (!val || seenLabels.has(val)) return
+          seenLabels.add(val)
+          options.push({ label: val, description: desc })
+        }
+        ensureOpt(approveVal, localizedApproveHint && localizedApproveHint !== approveVal ? localizedApproveHint : '允许本次/本会话操作')
+        ensureOpt(remApproveVal, '记住选择，以后自动允许此应用')
+        ensureOpt(rejectVal, '拒绝本次操作')
+        ensureOpt(remRejectVal, '记住选择，以后自动拒绝此应用')
+      }
+
       return {
         id,
         header,
@@ -952,6 +1004,15 @@ export function normalizeUserQuestionsList(rawQuestions) {
         ...(detail ? { detail } : {}),
         multiSelect,
         options,
+        ...(isCuaApproval
+          ? {
+            intentKind: 'approval',
+            ...(approveVal ? { approveValue: approveVal } : {}),
+            ...(rejectVal ? { rejectValue: rejectVal } : {}),
+            ...(remApproveVal ? { rememberApproveValue: remApproveVal } : {}),
+            ...(remRejectVal ? { rememberRejectValue: remRejectVal } : {}),
+          }
+          : {}),
       }
     })
     .filter(Boolean)
@@ -1183,6 +1244,9 @@ function materializePendingDshInteraction(
   if (!rawPending) return null
   const cleanSid = String(sessionId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
   const q = rawPending.latestQuestion
+  const app = rawPending.latestApproval
+
+  let freshQuestion = null
   if (q) {
     const qAgeMs =
       Number(q.time) > 1_000_000_000_000
@@ -1191,54 +1255,81 @@ function materializePendingDshInteraction(
     const isFreshContinued = q.state === 'continued' && qAgeMs <= 24 * 60 * 60_000
     const isFreshOpen = q.state === 'open' && (hasLock || qAgeMs <= 4 * 60 * 60_000)
     if (isFreshContinued || isFreshOpen) {
-      const cleanCid = String(q.callId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
-      const firstQ = q.questions[0]
-      const promptTitle =
-        q.toolName === 'exit_plan_mode'
-          ? '📋 计划审批：是否批准该方案并退出计划模式？'
-          : firstQ?.question || '请做出选择以继续'
-      const reason = q.questions
-        .map(
-          item =>
-            `${item.header ? `[${item.header}] ` : ''}${item.question}${item.options?.length ? ` (${item.options.map(o => o.label).join(' / ')})` : ''
-            }`,
-        )
-        .join('；')
-      return {
-        code: `DSHQ-${cleanSid}-${cleanCid}`,
-        kind: 'question',
-        harness: 'dsh',
-        agentId: sessionId,
-        title: title || '等待你做出选择',
-        project,
-        cwd,
-        toolName: q.toolName,
-        callId: q.callId,
-        questionState: q.state,
-        promptTitle,
-        reason: cleanForChat(reason, 400),
-        questions: q.questions,
-        createdAt: q.time || Date.now(),
-      }
+      freshQuestion = q
     }
   }
-  const app = rawPending.latestApproval
-  if (app && (hasLock || ageMs <= 5 * 60_000) && ageMs <= 15 * 60_000) {
-    const cleanAid = String(app.approvalId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'APPR'
+
+  let freshApproval = null
+  if (app) {
+    const appAgeMs =
+      Number(app.time) > 1_000_000_000_000
+        ? Math.max(ageMs, Math.max(0, now - Number(app.time)))
+        : ageMs
+    // While DSH holds `session.lock`, keep pending approvals visible up to 24h (matching open questions)
+    // instead of dropping them after 15 minutes while the user is away from their desk.
+    const isFreshApp = hasLock ? appAgeMs <= 24 * 60 * 60_000 : ageMs <= 5 * 60_000
+    if (isFreshApp) {
+      freshApproval = app
+    }
+  }
+
+  // An active blocking `approval/asked` MUST NEVER be hidden behind a historical non-blocking `continued`
+  // question (or an older question); only let a strictly newer `open` blocking question take precedence.
+  const preferApproval = Boolean(
+    freshApproval &&
+      (!freshQuestion ||
+        freshQuestion.state === 'continued' ||
+        Number(freshApproval.time || 0) >= Number(freshQuestion.time || 0)),
+  )
+
+  if (preferApproval && freshApproval) {
+    const cleanAid = String(freshApproval.approvalId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'APPR'
     return {
       code: `DSHA-${cleanSid}-${cleanAid}`,
       kind: 'approval',
       harness: 'dsh',
       agentId: sessionId,
-      title: title || app.toolName,
+      title: title || freshApproval.toolName,
       project,
       cwd,
-      toolName: app.toolName,
-      callId: app.callId,
-      approvalId: app.approvalId,
-      promptTitle: `等待你确认工具调用：${app.toolName}`,
-      reason: cleanForChat(app.reason || '请求执行权限', 400),
-      createdAt: app.time || Date.now(),
+      toolName: freshApproval.toolName,
+      callId: freshApproval.callId,
+      approvalId: freshApproval.approvalId,
+      promptTitle: `等待你确认工具调用：${freshApproval.toolName}`,
+      reason: cleanForChat(freshApproval.reason || '请求执行权限', 400),
+      createdAt: freshApproval.time || Date.now(),
+    }
+  }
+
+  if (freshQuestion) {
+    const cleanCid = String(freshQuestion.callId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
+    const firstQ = freshQuestion.questions[0]
+    const promptTitle =
+      freshQuestion.toolName === 'exit_plan_mode'
+        ? '📋 计划审批：是否批准该方案并退出计划模式？'
+        : firstQ?.question || '请做出选择以继续'
+    const reason = freshQuestion.questions
+      .map(
+        item =>
+          `${item.header ? `[${item.header}] ` : ''}${item.question}${item.options?.length ? ` (${item.options.map(o => o.label).join(' / ')})` : ''
+          }`,
+      )
+      .join('；')
+    return {
+      code: `DSHQ-${cleanSid}-${cleanCid}`,
+      kind: 'question',
+      harness: 'dsh',
+      agentId: sessionId,
+      title: title || '等待你做出选择',
+      project,
+      cwd,
+      toolName: freshQuestion.toolName,
+      callId: freshQuestion.callId,
+      questionState: freshQuestion.state,
+      promptTitle,
+      reason: cleanForChat(reason, 400),
+      questions: freshQuestion.questions,
+      createdAt: freshQuestion.time || Date.now(),
     }
   }
   return null

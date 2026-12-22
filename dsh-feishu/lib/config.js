@@ -9,7 +9,7 @@ const DEFAULTS = {
   appSecretFile: '~/.dsh/feishu.env',
   allowGroup: false,
   allowedOpenIds: [],
-  approvalTtlSeconds: 120,
+  approvalTtlSeconds: 3600,
   maxReplyChars: 4000,
   auditFile: '~/.dsh/feishu-audit.jsonl',
   controlChatFile: '~/.dsh/feishu-control-chat',
@@ -56,7 +56,7 @@ export function resolveConfig(raw = {}) {
     ? config.allowedOpenIds.map(value => String(value).trim()).filter(Boolean)
     : []
   config.allowGroup = config.allowGroup === true
-  config.approvalTtlSeconds = clampInt(config.approvalTtlSeconds, 30, 900, 120)
+  config.approvalTtlSeconds = clampInt(config.approvalTtlSeconds, 30, 86400, 3600)
   config.maxReplyChars = clampInt(config.maxReplyChars, 500, 12000, 4000)
   config.dedupeLimit = clampInt(config.dedupeLimit, 100, 10000, 2000)
   config.debugEvents = config.debugEvents === true || process.env.FEISHU_DEBUG_EVENTS === 'true'

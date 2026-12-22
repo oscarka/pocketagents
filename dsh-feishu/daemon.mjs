@@ -30,13 +30,22 @@ try {
 try {
   setDefaultAutoSelectFamilyAttemptTimeout?.(1500)
 } catch {}
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { resolveConfig, loadSettings } from './lib/config.js'
 import { acquireDaemonLock } from './lib/daemon-lock.js'
 import { FeishuBridge } from './lib/bridge.js'
 import { HubAgent } from './lib/hub-agent.js'
 import { listWorkspaceFiles, readWorkspaceFile } from './lib/workspace-ops.js'
-
+import { findDshBinary } from './lib/harnesses/dsh-headless-adapter.js'
 import { WorkBuddyAdapter } from './lib/harnesses/workbuddy-adapter.js'
+import {
+  isDshDesktopBridgeRegistered,
+  registerDshDesktopBridge,
+} from '../scripts/register-dsh-desktop-bridge.mjs'
+
+const DAEMON_DIR = dirname(fileURLToPath(import.meta.url))
 
 const once = process.argv.includes('--once')
 const replace = process.argv.includes('--replace')
@@ -120,6 +129,28 @@ if (!once) {
     cleanupLock()
     process.exit(0)
   })
+}
+
+if (!once && config.dshHome && existsSync(join(DAEMON_DIR, 'package.json'))) {
+  const hasLocalDsh =
+    existsSync(join(config.dshHome, 'profiles', 'desktop')) || Boolean(findDshBinary())
+  if (hasLocalDsh) {
+    try {
+      if (!isDshDesktopBridgeRegistered({ dshHome: config.dshHome, pluginDir: DAEMON_DIR })) {
+        const regRes = registerDshDesktopBridge({
+          dshHome: config.dshHome,
+          pluginDir: DAEMON_DIR,
+        })
+        if (regRes?.ok && !regRes.alreadyProvidedByPocketAgents) {
+          console.log(
+            `🔌 已自动注册 DeepSeek Harness 桌面审批桥接 (${regRes.profileDir})；若桌面端正在运行，重启一次桌面端即可生效。`,
+          )
+        }
+      }
+    } catch {
+      // non-fatal: keep daemon startup resilient
+    }
+  }
 }
 
 const bridge = new FeishuBridge({

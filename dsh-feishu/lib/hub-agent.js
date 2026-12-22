@@ -3780,6 +3780,7 @@ export class HubAgent {
             matchedDshApproval?.kind === 'question' ||
             code.startsWith('DSHQ-') ||
             code.startsWith('DSHACP-Q-') ||
+            code.startsWith('DSHHL-Q-') ||
             Array.isArray(cmd.answers) ||
             hasObjectAnswers ||
             targetQuestions.length > 0
@@ -3794,7 +3795,13 @@ export class HubAgent {
             if (targetDshAgentId && targetCallId) {
               const cleanSid = String(targetDshAgentId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
               const cleanCid = String(targetCallId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
-              siblingCodes.push(`DSHQ-${cleanSid}-${cleanCid}`, `DSHACP-Q-${cleanSid}-${cleanCid}`)
+              siblingCodes.push(
+                `DSHQ-${cleanSid}-${cleanCid}`,
+                `DSHACP-Q-${cleanSid}-${cleanCid}`,
+                `DSHHL-Q-${cleanSid}-${cleanCid}`,
+                `DSHACP-A-${cleanSid}-${cleanCid}`,
+                `DSHHL-A-${cleanSid}-${cleanCid}`,
+              )
               this.settledDshCallKeys.add(`${targetDshAgentId}:${targetCallId}`)
               while (this.settledDshCallKeys.size > 300) {
                 const oldestKey = this.settledDshCallKeys.values().next().value
@@ -3876,6 +3883,11 @@ export class HubAgent {
             const writeStartedAt = Date.now()
             await writePendingDshInteractionResponse(this.config.dshHome, {
               code,
+              ...(code.startsWith('DSHHL-')
+                ? { targetEngine: 'dsh-headless' }
+                : code.startsWith('DSHACP-')
+                  ? { targetEngine: 'dsh-acp' }
+                  : {}),
               callId: targetCallId,
               agentId: targetDshAgentId,
               toolName: targetToolName,
@@ -3909,13 +3921,14 @@ export class HubAgent {
 
           if (desktopBridgeAck) {
             await markDshInteractionSettled([desktopBridgeAck.code, desktopBridgeAck.bridgeCode])
+            const ackEngine = desktopBridgeAck.appliedBy || 'dsh-desktop-bridge'
             if (isQuestionInteraction) {
               return {
                 ok: true,
                 code,
                 decision: effectiveType === 'approve' ? 'answered' : 'rejected',
                 answers: normalizedAnswers || [],
-                engine: 'dsh-desktop-bridge',
+                engine: ackEngine,
                 message: effectiveType === 'approve' ? '✅ 电脑端 DSH 已收到选择并继续执行' : '已跳过该选择弹窗',
               }
             }
@@ -3923,7 +3936,7 @@ export class HubAgent {
               ok: true,
               code,
               decision: effectiveType === 'approve' ? 'allowed-once' : 'rejected',
-              engine: 'dsh-desktop-bridge',
+              engine: ackEngine,
               message:
                 effectiveType === 'approve'
                   ? '✅ 电脑端 DSH 已收到并放行本次操作'
@@ -4008,7 +4021,7 @@ export class HubAgent {
               toolName: targetToolName,
             })
           }
-          if (code.startsWith('DSHA-') || code.startsWith('DSHACP-') || matchedDshApproval) {
+          if (code.startsWith('DSHA-') || code.startsWith('DSHACP-') || code.startsWith('DSHHL-') || matchedDshApproval) {
             const bridgeStatus = this.config?.dshHome
               ? await readDesktopBridgeStatus(this.config.dshHome)
               : { active: false }
@@ -4533,6 +4546,21 @@ export class HubAgent {
           } catch { }
           try {
             await runExec(join(REPO_ROOT, 'dsh-turbo', 'enable-turbo.sh'), [], { timeout: 10_000 })
+          } catch { }
+          try {
+            const regScript = join(REPO_ROOT, 'scripts', 'register-dsh-desktop-bridge.mjs')
+            const dshHomeDir = this.config?.dshHome || join(homedir(), '.dsh')
+            if (
+              !this.execImpl &&
+              existsSync(regScript) &&
+              (existsSync(join(dshHomeDir, 'profiles', 'desktop')) || existsSync('/Applications/DeepSeek Harness.app'))
+            ) {
+              await runExec(
+                process.execPath,
+                [regScript, '--dsh-home', dshHomeDir, '--plugin-dir', join(REPO_ROOT, 'dsh-feishu')],
+                { timeout: 10_000 },
+              )
+            }
           } catch { }
           if (this.turbo) {
             await this.turbo.refreshAccessibilityState(true)

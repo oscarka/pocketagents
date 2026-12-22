@@ -10,10 +10,39 @@ const REPO_ROOT = resolve(__dirname, '..')
 const BUNDLE_NAME = '@local/dsh-feishu'
 const DEFAULT_DESKTOP_BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
 
+export function isDshDesktopBridgeRegistered({
+  dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
+  pluginDir = join(REPO_ROOT, 'dsh-feishu'),
+  profileName = 'desktop',
+} = {}) {
+  try {
+    const resolvedHome = resolve(dshHome)
+    const profileDir = join(resolvedHome, 'profiles', profileName)
+    const manifestPath = join(profileDir, 'package.json')
+    if (!existsSync(manifestPath)) return false
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    const bundles = Array.isArray(manifest?.dsh?.profile?.bundles) ? manifest.dsh.profile.bundles : []
+    if (bundles.includes('pocketagents')) return true
+    if (!bundles.includes(BUNDLE_NAME)) return false
+    const linkPath = join(profileDir, 'node_modules', '@local', 'dsh-feishu')
+    if (!existsSync(linkPath)) return false
+    if (pluginDir) {
+      const desiredDep = `link:${resolve(pluginDir)}`
+      if (manifest?.dependencies?.[BUNDLE_NAME] && manifest.dependencies[BUNDLE_NAME] !== desiredDep) {
+        return false
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function registerDshDesktopBridge({
   dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
   pluginDir = join(REPO_ROOT, 'dsh-feishu'),
   profileName = 'desktop',
+  forceLocal = false,
 } = {}) {
   const resolvedHome = resolve(dshHome)
   const resolvedPluginDir = resolve(pluginDir)
@@ -47,6 +76,19 @@ export function registerDshDesktopBridge({
   const existingBundles = Array.isArray(manifest.dsh.profile.bundles)
     ? [...manifest.dsh.profile.bundles]
     : [...DEFAULT_DESKTOP_BUNDLES]
+  if (!forceLocal && existingBundles.includes('pocketagents')) {
+    return {
+      ok: true,
+      profileDir,
+      manifestPath,
+      linkPath: '',
+      pluginDir: resolvedPluginDir,
+      bundleAdded: false,
+      depUpdated: false,
+      alreadyProvidedByPocketAgents: true,
+      bundles: existingBundles,
+    }
+  }
   const hadBundle = existingBundles.includes(BUNDLE_NAME)
   if (!hadBundle) {
     existingBundles.push(BUNDLE_NAME)
