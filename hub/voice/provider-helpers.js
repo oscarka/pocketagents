@@ -118,9 +118,27 @@ function sendKeepAliveHttpRequest(urlStr, options = {}, timeoutMs = DEFAULT_HTTP
           finishErr(new Error(`Unexpected redirect (${status}) blocked by SSRF policy`))
           return
         }
+        const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : 16 * 1024 * 1024
+        const contentLen = Number(res.headers?.['content-length'] || 0)
+        if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+          res.resume()
+          req.destroy()
+          finishErr(new Error(`Voice API response exceeds ${maxBytes} bytes limit`))
+          return
+        }
         const chunks = []
+        let totalBytes = 0
         res.on('data', chunk => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          totalBytes += buf.length
+          if (totalBytes > maxBytes) {
+            chunks.length = 0
+            res.destroy()
+            req.destroy()
+            finishErr(new Error(`Voice API response exceeds ${maxBytes} bytes limit`))
+            return
+          }
+          chunks.push(buf)
         })
         res.on('error', err => finishErr(err))
         res.on('end', () => {
@@ -282,7 +300,11 @@ export function formatFetchError(err) {
 
 export async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
   const isLiveFetch = fetchImpl === globalThis.fetch
-  await assertSafeVoiceTargetUrl(url, { resolveDns: isLiveFetch })
+  const ssrfOpts = {
+    resolveDns: isLiveFetch,
+    ...(options?.allowLocal !== undefined ? { allowLocal: Boolean(options.allowLocal) } : {}),
+  }
+  await assertSafeVoiceTargetUrl(url, ssrfOpts)
   const isFormDataBody = typeof FormData !== 'undefined' && options?.body instanceof FormData
   if (isLiveFetch && !isFormDataBody && /^https?:\/\//i.test(String(url || ''))) {
     return sendKeepAliveHttpRequest(url, options, timeoutMs)
@@ -291,7 +313,8 @@ export async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs =
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   timer.unref?.()
   try {
-    return await fetchImpl(url, { ...options, redirect: 'error', signal: ctrl.signal })
+    const { allowLocal: _al, maxBytes: _mb, ...fetchOpts } = options || {}
+    return await fetchImpl(url, { ...fetchOpts, redirect: 'error', signal: ctrl.signal })
   } finally {
     clearTimeout(timer)
   }

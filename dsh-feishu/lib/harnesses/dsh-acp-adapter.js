@@ -16,7 +16,35 @@ import {
   DshHeadlessRunner,
   findDshBinary,
   isDshSessionActivelyWriting,
+  killProcessTree,
 } from './dsh-headless-adapter.js'
+
+export function writeJsonAtomicSyncResilient(targetFile, payload, { renameSyncImpl = renameSync } = {}) {
+  const serialized = JSON.stringify(payload, null, 2)
+  const tmpFile = `${targetFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
+  writeFileSync(tmpFile, serialized, { mode: 0o600 })
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      renameSyncImpl(tmpFile, targetFile)
+      return true
+    } catch (err) {
+      const transientLock = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')
+      if (!transientLock) {
+        try { unlinkSync(tmpFile) } catch { }
+        throw err
+      }
+      if (attempt < 4) {
+        const endAt = Date.now() + 15 * (attempt + 1)
+        while (Date.now() < endAt) { /* brief backoff for Windows reader lock */ }
+      } else {
+        writeFileSync(targetFile, serialized, { mode: 0o600 })
+        try { unlinkSync(tmpFile) } catch { }
+        return true
+      }
+    }
+  }
+  return true
+}
 
 const ACP_PROTOCOL_VERSION = 1
 
@@ -287,11 +315,7 @@ export class DshAcpRunner {
         code: cleanCode,
         at: Date.now(),
       })
-      const tmpFile = `${respFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
-      writeFileSync(tmpFile, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
-        mode: 0o600,
-      })
-      renameSync(tmpFile, respFile)
+      writeJsonAtomicSyncResilient(respFile, { updatedAt: Date.now(), items: filtered })
       return true
     } catch {
       return false
@@ -313,11 +337,7 @@ export class DshAcpRunner {
         return true
       })
       if (filtered.length !== existing.length) {
-        const tmpFile = `${pendingFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
-        writeFileSync(tmpFile, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
-          mode: 0o600,
-        })
-        renameSync(tmpFile, pendingFile)
+        writeJsonAtomicSyncResilient(pendingFile, { updatedAt: Date.now(), items: filtered })
       }
     } catch { }
   }
@@ -648,9 +668,7 @@ export class DshAcpRunner {
       try {
         proc.stdin?.end?.()
       } catch { }
-      try {
-        proc.kill('SIGTERM')
-      } catch { }
+      killProcessTree(proc)
     }
   }
 

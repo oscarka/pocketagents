@@ -49,6 +49,64 @@ function resolveDashScopeTtsUrl(rawBaseUrl = '') {
   return 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
 }
 
+const DASHSCOPE_AUDIO_HOST_RE = /(?:^|\.)(?:oss-[a-z0-9-]+\.aliyuncs\.com|dashscope[a-z0-9-]*\.aliyuncs\.com)$/i
+
+export function validateAndUpgradeDashScopeAudioUrl(rawUrl = '') {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    return { ok: false, error: '安全策略拦截：阿里云百炼返回了非法音频地址' }
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host || !DASHSCOPE_AUDIO_HOST_RE.test(host)) {
+    return { ok: false, error: '安全策略拦截：阿里云百炼音频下载地址不在官方 OSS 白名单域名内' }
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: '安全策略拦截：阿里云百炼音频下载地址协议不支持' }
+  }
+  // DashScope qwen3-tts-flash returns temporary OSS URLs with http://; upgrade to https:// safely
+  // (OSS query signatures cover canonical resource + expiry, not the transport scheme).
+  if (parsed.protocol === 'http:') {
+    parsed.protocol = 'https:'
+    if (parsed.port === '80') parsed.port = ''
+  }
+  return { ok: true, url: parsed.toString() }
+}
+
+export function splitDashScopeTtsText(text = '', maxChars = 540) {
+  const clean = String(text || '').trim()
+  if (!clean) return []
+  if (clean.length <= maxChars) return [clean]
+  const chunks = []
+  let rest = clean
+  while (rest.length > maxChars) {
+    const windowStr = rest.slice(0, maxChars)
+    let cut = -1
+    for (const sep of ['\n', '。', '！', '？', '；', '. ', '! ', '? ', '，', ', ', ' ']) {
+      const idx = windowStr.lastIndexOf(sep)
+      if (idx >= Math.floor(maxChars * 0.45)) {
+        cut = idx + sep.length
+        break
+      }
+    }
+    if (cut <= 0) cut = maxChars
+    chunks.push(rest.slice(0, cut).trim())
+    rest = rest.slice(cut).trim()
+  }
+  if (rest) chunks.push(rest)
+  return chunks.filter(Boolean)
+}
+
+function normalizeDashScopeTtsVoice(rawVoice = '') {
+  const v = String(rawVoice || '').trim()
+  // Tina is Qwen-Omni Realtime only; qwen3-tts-flash rejects Tina / system-default / alloy with HTTP 400
+  if (!v || /^tina$/i.test(v) || /^system-default$/i.test(v) || /^alloy$/i.test(v)) {
+    return 'Cherry'
+  }
+  return v
+}
+
 const TTS_CACHE_MAX_TEXT_CHARS = 48
 const TTS_CACHE_MAX_BYTES = 160 * 1024
 const TTS_CACHE_MAX_ENTRIES = 64
@@ -591,122 +649,94 @@ async function synthesizeCloudTts({
       const catalogTts = Array.isArray(cred.models)
         ? cred.models.find(m => m && m.kind === 'tts' && m.model) || null
         : null
-      const model = String(stageCfg.model || catalogTts?.model || 'qwen3-tts-flash').trim() || 'qwen3-tts-flash'
-      const chosenVoice = String(voice || stageCfg.voice || catalogTts?.voice || cred.defaultVoice || 'Cherry').trim() || 'Cherry'
+      const rawStageModel = String(stageCfg.model || catalogTts?.model || '').trim()
+      const model = rawStageModel && /tts/i.test(rawStageModel) ? rawStageModel : 'qwen3-tts-flash'
+      const chosenVoice = normalizeDashScopeTtsVoice(voice || stageCfg.voice || catalogTts?.voice || cred.defaultVoice || 'Cherry')
       const ttsUrl = resolveDashScopeTtsUrl(cred.baseUrl)
-      let resp
-      try {
-        resp = await fetchWithTimeout(this.fetch, ttsUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${cred.apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            input: {
-              text: cleanText,
-              voice: chosenVoice,
-              language_type: 'Auto',
-            },
-          }),
-        })
-      } catch (err) {
-        return {
-          ok: false,
-          provider,
-          model,
-          voice: chosenVoice,
-          credId: cred.id,
-          latencyMs: this.now() - t0,
-          error: this._explainVoiceError(formatFetchError(err), 'dashscope'),
-        }
-      }
-      if (!resp.ok) {
-        const errText = await resp.text().catch(() => '')
-        return {
-          ok: false,
-          provider,
-          model,
-          voice: chosenVoice,
-          credId: cred.id,
-          latencyMs: this.now() - t0,
-          error: this._explainVoiceError(`DashScope TTS HTTP ${resp.status}: ${errText.slice(0, 220)}`, 'dashscope'),
-        }
-      }
-      const data = await resp.json().catch(() => ({}))
-      const errCode = data?.code || ''
-      if (errCode && errCode !== '200' && errCode !== '0') {
-        return {
-          ok: false,
-          provider,
-          model,
-          voice: chosenVoice,
-          credId: cred.id,
-          latencyMs: this.now() - t0,
-          error: this._explainVoiceError(`DashScope TTS ${errCode}: ${data?.message || ''}`.trim(), 'dashscope'),
-        }
-      }
-      let rawBuf = null
-      let detectedMime = 'audio/wav'
-      const inlineB64 = String(data?.output?.audio?.data || '').trim()
-      const audioUrl = String(data?.output?.audio?.url || data?.output?.audio_url || '').trim()
-      if (inlineB64) {
-        rawBuf = Buffer.from(inlineB64, 'base64')
-      } else if (audioUrl) {
+      const textSegments = splitDashScopeTtsText(cleanText, 540)
+
+      const fetchSingleDashScopeSegment = async segText => {
+        let resp
         try {
-          let parsedAudioUrl
-          try {
-            parsedAudioUrl = new URL(audioUrl)
-          } catch {
-            return {
-              ok: false,
-              provider,
+          resp = await fetchWithTimeout(this.fetch, ttsUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${cred.apiKey}`,
+            },
+            body: JSON.stringify({
               model,
-              voice: chosenVoice,
-              credId: cred.id,
-              latencyMs: this.now() - t0,
-              error: '安全策略拦截：阿里云百炼返回了非法音频地址',
-            }
-          }
-          const h = parsedAudioUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-          const isPrivateOrLocal =
-            h === 'localhost' ||
-            h === '::1' ||
-            h.endsWith('.local') ||
-            h.endsWith('.internal') ||
-            /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/.test(h)
-          if (parsedAudioUrl.protocol !== 'https:' || isPrivateOrLocal) {
-            return {
-              ok: false,
-              provider,
-              model,
-              voice: chosenVoice,
-              credId: cred.id,
-              latencyMs: this.now() - t0,
-              error: '安全策略拦截：阿里云百炼音频下载地址必须为公网 HTTPS 地址',
-            }
-          }
-          if (this.fetch === globalThis.fetch) {
-            await assertSafeVoiceTargetUrl(audioUrl, { resolveDns: true })
-          }
-          const audioResp = await fetchWithTimeout(this.fetch, audioUrl, { method: 'GET' })
-          if (!audioResp.ok) {
-            return {
-              ok: false,
-              provider,
-              model,
-              voice: chosenVoice,
-              credId: cred.id,
-              latencyMs: this.now() - t0,
-              error: `阿里云百炼音频文件拉取失败 (HTTP ${audioResp.status})`,
-            }
-          }
-          const ct = String(audioResp.headers?.get?.('content-type') || '').toLowerCase()
-          if (ct.startsWith('audio/')) detectedMime = ct.split(';')[0]
-          else if (/\.mp3(?:\?|$)/i.test(audioUrl)) detectedMime = 'audio/mpeg'
-          rawBuf = Buffer.from(await audioResp.arrayBuffer())
+              input: {
+                text: segText,
+                voice: chosenVoice,
+                language_type: 'Auto',
+              },
+            }),
+          })
         } catch (err) {
+          return { ok: false, error: this._explainVoiceError(formatFetchError(err), 'dashscope') }
+        }
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '')
+          return { ok: false, error: this._explainVoiceError(`DashScope TTS HTTP ${resp.status}: ${errText.slice(0, 220)}`, 'dashscope') }
+        }
+        const data = await resp.json().catch(() => ({}))
+        const errCode = data?.code || ''
+        if (errCode && errCode !== '200' && errCode !== '0') {
+          return { ok: false, error: this._explainVoiceError(`DashScope TTS ${errCode}: ${data?.message || ''}`.trim(), 'dashscope') }
+        }
+        let rawBuf = null
+        let detectedMime = 'audio/wav'
+        const inlineB64 = String(data?.output?.audio?.data || '').trim()
+        const audioUrl = String(data?.output?.audio?.url || data?.output?.audio_url || '').trim()
+        if (inlineB64) {
+          rawBuf = Buffer.from(inlineB64, 'base64')
+        } else if (audioUrl) {
+          const check = validateAndUpgradeDashScopeAudioUrl(audioUrl)
+          if (!check.ok) {
+            return { ok: false, error: check.error }
+          }
+          const safeAudioUrl = check.url
+          try {
+            if (this.fetch === globalThis.fetch) {
+              await assertSafeVoiceTargetUrl(safeAudioUrl, { allowLocal: false, resolveDns: true })
+            }
+            const audioResp = await fetchWithTimeout(this.fetch, safeAudioUrl, {
+              method: 'GET',
+              allowLocal: false,
+              maxBytes: MAX_TTS_AUDIO_BYTES,
+            })
+            if (!audioResp.ok) {
+              return { ok: false, error: `阿里云百炼音频文件拉取失败 (HTTP ${audioResp.status})` }
+            }
+            const ct = String(audioResp.headers?.get?.('content-type') || '').toLowerCase()
+            if (ct && !ct.startsWith('audio/') && !ct.startsWith('application/octet-stream')) {
+              return { ok: false, error: `阿里云百炼音频地址返回非音频内容 (${ct.split(';')[0]})` }
+            }
+            if (ct.startsWith('audio/')) detectedMime = ct.split(';')[0]
+            else if (/\.mp3(?:\?|$)/i.test(safeAudioUrl)) detectedMime = 'audio/mpeg'
+            rawBuf = Buffer.from(await audioResp.arrayBuffer())
+          } catch (err) {
+            return { ok: false, error: this._explainVoiceError(formatFetchError(err), 'dashscope') }
+          }
+        }
+        if (!rawBuf || rawBuf.length === 0) {
+          return { ok: false, error: '阿里云百炼语音合成未返回音频数据' }
+        }
+        if (rawBuf.length > MAX_TTS_AUDIO_BYTES) {
+          return { ok: false, error: 'TTS 音频响应体积超限' }
+        }
+        const headAscii = rawBuf.subarray(0, 16).toString('utf8').trimStart()
+        if (/^(?:<!doctype|<html|<\?xml|\{)/i.test(headAscii)) {
+          return { ok: false, error: '阿里云百炼音频下载返回了错误页而非音频数据' }
+        }
+        return { ok: true, buf: rawBuf, mimeType: detectedMime }
+      }
+
+      const segResults = []
+      for (const segText of textSegments) {
+        const segRes = await fetchSingleDashScopeSegment(segText)
+        if (!segRes.ok) {
           return {
             ok: false,
             provider,
@@ -714,38 +744,34 @@ async function synthesizeCloudTts({
             voice: chosenVoice,
             credId: cred.id,
             latencyMs: this.now() - t0,
-            error: this._explainVoiceError(formatFetchError(err), 'dashscope'),
+            error: segRes.error,
           }
         }
+        segResults.push(segRes)
       }
+
       const latencyMs = this.now() - t0
-      if (!rawBuf || rawBuf.length === 0) {
-        return {
-          ok: false,
-          provider,
-          model,
-          voice: chosenVoice,
-          credId: cred.id,
-          latencyMs,
-          error: '阿里云百炼语音合成未返回音频数据',
-        }
-      }
-      if (rawBuf.length > MAX_TTS_AUDIO_BYTES) {
-        return {
-          ok: false,
-          provider,
-          model,
-          voice: chosenVoice,
-          credId: cred.id,
-          latencyMs,
-          error: 'TTS 音频响应体积超限',
-        }
-      }
       if (wantPcm16) {
-        const wav = extractWavPcm16(rawBuf)
-        const srcPcm = wav ? wav.pcm : rawBuf
-        const srcRate = wav ? wav.sampleRate : 24000
-        const pcmBuf = resamplePcm16Mono(srcPcm, srcRate, targetSampleRate)
+        const pcmParts = []
+        for (const seg of segResults) {
+          const wav = extractWavPcm16(seg.buf)
+          if (!wav) {
+            return {
+              ok: false,
+              provider,
+              model,
+              voice: chosenVoice,
+              credId: cred.id,
+              latencyMs,
+              error: `阿里云百炼实时 PCM 播报要求 WAV 格式，但收到 ${seg.mimeType || '非 WAV 音频'}`,
+            }
+          }
+          pcmParts.push(resamplePcm16Mono(wav.pcm, wav.sampleRate, targetSampleRate))
+        }
+        const pcmBuf = pcmParts.length === 1 ? pcmParts[0] : Buffer.concat(pcmParts)
+        if (pcmBuf.length > MAX_TTS_AUDIO_BYTES) {
+          return { ok: false, provider, model, voice: chosenVoice, credId: cred.id, latencyMs, error: 'TTS 音频响应体积超限' }
+        }
         return {
           ok: true,
           provider,
@@ -758,6 +784,24 @@ async function synthesizeCloudTts({
           audioBase64: pcmBuf.toString('base64'),
           byteLength: pcmBuf.length,
           latencyMs,
+          appliedSpeed: 1.0,
+        }
+      }
+
+      let finalBuf = segResults[0].buf
+      let finalMime = segResults[0].mimeType || 'audio/wav'
+      if (segResults.length > 1) {
+        const wavParts = segResults.map(s => extractWavPcm16(s.buf))
+        if (wavParts.every(Boolean)) {
+          const baseRate = wavParts[0].sampleRate
+          const stitchedPcm = Buffer.concat(wavParts.map(w => resamplePcm16Mono(w.pcm, w.sampleRate, baseRate)))
+          finalBuf = encodePcm16ToWav(stitchedPcm, baseRate, 1)
+          finalMime = 'audio/wav'
+        } else {
+          finalBuf = Buffer.concat(segResults.map(s => s.buf))
+        }
+        if (finalBuf.length > MAX_TTS_AUDIO_BYTES) {
+          return { ok: false, provider, model, voice: chosenVoice, credId: cred.id, latencyMs, error: 'TTS 音频响应体积超限' }
         }
       }
       return {
@@ -766,10 +810,11 @@ async function synthesizeCloudTts({
         model,
         voice: chosenVoice,
         credId: cred.id,
-        mimeType: detectedMime,
-        audioBase64: rawBuf.toString('base64'),
-        byteLength: rawBuf.length,
+        mimeType: finalMime,
+        audioBase64: finalBuf.toString('base64'),
+        byteLength: finalBuf.length,
         latencyMs,
+        appliedSpeed: 1.0,
       }
     }
 

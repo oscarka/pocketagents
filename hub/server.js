@@ -1344,7 +1344,10 @@ export function createHubServer({
 
     // One-line Host Install Script served directly from the Hub (pre-fills this Hub's origin URL)
     if (method === 'GET' && (pathname === '/install.sh' || pathname === '/connect-host.sh')) {
-      const configuredPublicUrl = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '')
+      const rawPub = String(process.env.PUBLIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN || '').trim().replace(/\/+$/, '')
+      const configuredPublicUrl = rawPub
+        ? (/^https?:\/\//i.test(rawPub) ? rawPub : `https://${rawPub}`)
+        : ''
       const safeHost = /^[a-zA-Z0-9._:-]+$/.test(urlObj.host) ? urlObj.host : 'localhost:8080'
       const originUrl = /^https?:\/\/[a-zA-Z0-9._:/-]+$/.test(configuredPublicUrl)
         ? configuredPublicUrl
@@ -1365,9 +1368,12 @@ export function createHubServer({
       }
     }
 
-    // One-line Windows PowerShell Host Install Script (supports optional ?code=ABCD-1234 for `irm ... | iex`)
+    // One-line Windows PowerShell Host Install Script (supports both `-Code` scriptblock & legacy `?code=`)
     if (method === 'GET' && (pathname === '/install.ps1' || pathname === '/connect-host.ps1')) {
-      const configuredPublicUrl = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '')
+      const rawPub = String(process.env.PUBLIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN || '').trim().replace(/\/+$/, '')
+      const configuredPublicUrl = rawPub
+        ? (/^https?:\/\//i.test(rawPub) ? rawPub : `https://${rawPub}`)
+        : ''
       const safeHost = /^[a-zA-Z0-9._:-]+$/.test(urlObj.host) ? urlObj.host : 'localhost:8080'
       const originUrl = /^https?:\/\/[a-zA-Z0-9._:/-]+$/.test(configuredPublicUrl)
         ? configuredPublicUrl
@@ -1375,7 +1381,7 @@ export function createHubServer({
       const rawCode = String(urlObj.searchParams.get('code') || '').trim().toUpperCase()
       const safeCode = /^[A-Z0-9-]{4,32}$/.test(rawCode) ? rawCode : ''
       try {
-        const rawScript = await readFile(CONNECT_PS1_SCRIPT_PATH, 'utf8')
+        const rawScript = (await readFile(CONNECT_PS1_SCRIPT_PATH, 'utf8')).replace(/^\uFEFF/, '')
         const injected = rawScript
           .replace('$DEFAULT_HUB_URL = ""', `$DEFAULT_HUB_URL = "${originUrl}"`)
           .replace('$DEFAULT_JOIN_CODE = ""', `$DEFAULT_JOIN_CODE = "${safeCode}"`)

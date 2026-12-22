@@ -46,15 +46,28 @@ EXISTING_APP_ID=""
 EXISTING_APP_SECRET=""
 EXISTING_OPEN_IDS=""
 EXISTING_HARNESSES=""
+read_env_val() {
+  local key="$1"
+  local raw
+  raw="$(grep -E "^(export[[:space:]]+)?${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+  raw="${raw%$'\r'}"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+  fi
+  printf '%s' "$raw"
+}
+
 if [ -f "$ENV_FILE" ]; then
-  EXISTING_HUB_URL="$(grep -E '^FEISHU_HUB_URL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_TOKEN="$(grep -E '^FEISHU_HUB_TOKEN=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_HOST_ID="$(grep -E '^FEISHU_HOST_ID=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_HOST_NAME="$(grep -E '^FEISHU_HOST_NAME=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_APP_ID="$(grep -E '^FEISHU_APP_ID=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_APP_SECRET="$(grep -E '^FEISHU_APP_SECRET=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_OPEN_IDS="$(grep -E '^FEISHU_ALLOWED_OPEN_IDS=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
-  EXISTING_HARNESSES="$(grep -E '^FEISHU_ENABLED_HARNESSES=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+  EXISTING_HUB_URL="$(read_env_val FEISHU_HUB_URL)"
+  EXISTING_TOKEN="$(read_env_val FEISHU_HUB_TOKEN)"
+  EXISTING_HOST_ID="$(read_env_val FEISHU_HOST_ID)"
+  EXISTING_HOST_NAME="$(read_env_val FEISHU_HOST_NAME)"
+  EXISTING_APP_ID="$(read_env_val FEISHU_APP_ID)"
+  EXISTING_APP_SECRET="$(read_env_val FEISHU_APP_SECRET)"
+  EXISTING_OPEN_IDS="$(read_env_val FEISHU_ALLOWED_OPEN_IDS)"
+  EXISTING_HARNESSES="$(read_env_val FEISHU_ENABLED_HARNESSES)"
 fi
 
 # 支持 --url / --code / --name / --token / --id / --dry-run / --no-service 具名参数与位置参数

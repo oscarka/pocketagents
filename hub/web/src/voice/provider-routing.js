@@ -374,7 +374,6 @@ export const TTS_VOICE_OPTIONS = {
     { label: '涛诚 稳重男声', value: 'zh_male_taocheng_uranus_bigtts' },
   ],
   dashscope: [
-    { label: 'Tina (自然女声)', value: 'Tina' },
     { label: 'Cherry (清甜女声)', value: 'Cherry' },
     { label: 'Serena (知性女声)', value: 'Serena' },
     { label: 'Ethan (温和男声)', value: 'Ethan' },
@@ -455,8 +454,9 @@ export function getCredentialModels(cred) {
     const m = String(cred.defaultModel || 'qwen3-asr-flash-realtime').trim();
     const list = [
       { id: 'legacy_ds_stt', model: /asr/i.test(m) ? m : 'qwen3-asr-flash-realtime', label: '千问实时听写', kind: 'stt', voice: '' },
+      { id: 'legacy_ds_tts', model: 'qwen3-tts-flash', label: '千问语音播报', kind: 'tts', voice: 'Cherry' },
       { id: 'legacy_ds_rt', model: /omni/i.test(m) ? m : 'qwen3.8-omni-flash-realtime', label: '千问 Omni 实时', kind: 'realtime', voice: String(cred.defaultVoice || 'Tina') },
-      { id: 'legacy_ds_llm', model: !/asr|omni|realtime/i.test(m) ? m : 'qwen-flash', label: '千问 Flash', kind: 'brain', voice: '' },
+      { id: 'legacy_ds_llm', model: !/asr|omni|realtime|tts/i.test(m) ? m : 'qwen-flash', label: '千问 Flash', kind: 'brain', voice: '' },
     ];
     return list;
   }
@@ -957,8 +957,10 @@ export function computeSmartDefaultSelection(cred, currentSelection, extraPaired
     return next;
   }
   if (cred.provider === 'dashscope') {
-    next.sttVal = val;
-    if (next.brainVal === 'native') {
+    const caps = getCredentialCapabilities(cred);
+    if (caps.includes('stt')) next.sttVal = val;
+    if (caps.includes('tts')) next.ttsVal = val;
+    if (next.brainVal === 'native' && caps.includes('brain')) {
       next.brainVal = val;
     }
     return next;

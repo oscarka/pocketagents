@@ -25,6 +25,7 @@ export function createHostManagementController(deps = {}) {
     openSheet = () => {},
     closeSheet = () => {},
     invalidateSettingsKey = () => {},
+    invalidateSessionList = () => {},
     renderSettingsTab = () => {},
     renderActiveChatStage = () => {},
     renderAll = () => {},
@@ -52,8 +53,12 @@ export function createHostManagementController(deps = {}) {
   function setAddHostOsTab(tab) {
     addHostOsTab = tab === 'win' ? 'win' : 'unix';
     invalidateSettingsKey();
-    renderSettingsTab();
-    if ((getHubState().hosts || []).length === 0) renderAll();
+    invalidateSessionList();
+    if (getCurrentTab() === 'settings') {
+      renderSettingsTab();
+    } else if ((getHubState().hosts || []).length === 0) {
+      renderAll();
+    }
   }
 
   function toggleAddHostPanel() {
@@ -79,11 +84,11 @@ export function createHostManagementController(deps = {}) {
     const originUrl = locationRef.origin;
     const isWinTab = addHostOsTab === 'win';
     const unixOneLineCmd = `curl -fsSL ${originUrl}/install.sh | bash -s -- --code ${code}`;
-    const winOneLineCmd = `irm "${originUrl}/install.ps1?code=${encodeURIComponent(code)}" | iex`;
+    const winOneLineCmd = `& ([scriptblock]::Create((irm '${originUrl}/install.ps1'))) -Code '${code}'`;
     const oneLineCmd = isWinTab ? winOneLineCmd : unixOneLineCmd;
     const npxSetupCmd = `npx pocketagents setup --url ${originUrl} --code ${code}`;
     const localRepoCmd = isWinTab
-      ? `.\\connect-host.ps1 -Url "${originUrl}" -Code "${code}"`
+      ? `powershell -ExecutionPolicy Bypass -File .\\connect-host.ps1 -Url "${originUrl}" -Code "${code}"`
       : `./connect-host.sh --url ${originUrl} --code ${code}`;
     const hasHosts = (hubState.hosts || []).length > 0;
     const isExpanded = forceExpanded || isEmptyState || !hasHosts || addHostPanelExpanded;

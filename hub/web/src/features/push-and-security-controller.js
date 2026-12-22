@@ -205,10 +205,15 @@ export function createPushAndSecurityController(deps = {}) {
     }
 
     if (!navigatorRef || !('serviceWorker' in navigatorRef) || !windowRef || !('PushManager' in windowRef) || typeof Notification === 'undefined') {
+      const isMember = hubState?.role === 'member';
       if (isPlainHttpLanOrigin()) {
-        cachedPushStatusText = '本机：局域网 http:// 地址不支持网页推送（升级 Railway https:// 公网，或华为/安卓用飞书机器人接提醒）';
+        cachedPushStatusText = isMember
+          ? '本机：当前为局域网 http:// 地址，浏览器暂不支持网页推送'
+          : '本机：局域网 http:// 地址不支持网页推送（升级 Railway https:// 公网，或华为/安卓用飞书机器人接提醒）';
       } else if (isHuaweiOrAndroidDevice()) {
-        cachedPushStatusText = '本机：华为/安卓浏览器无谷歌推送服务，强烈推荐配飞书机器人（终端跑 npx pocketagents feishu bootstrap 一键扫码搞定）';
+        cachedPushStatusText = isMember
+          ? '本机：华为/安卓浏览器暂不支持标准网页锁屏推送'
+          : '本机：华为/安卓浏览器无谷歌推送服务，强烈推荐配飞书机器人（终端跑 npx pocketagents feishu bootstrap 一键扫码搞定）';
       } else {
         cachedPushStatusText = '本机：当前浏览器不支持锁屏推送（iPhone 需从主屏幕 App 打开）';
       }
@@ -336,11 +341,16 @@ export function createPushAndSecurityController(deps = {}) {
       }
       return;
     }
+    const isMember = getHubState()?.role === 'member';
     if (!windowRef || !('Notification' in windowRef) || !navigatorRef || !('serviceWorker' in navigatorRef) || !('PushManager' in windowRef)) {
       if (isPlainHttpLanOrigin()) {
-        showToast('局域网 http:// 不支持锁屏推送：请升级 Railway https://，华为/安卓推荐配飞书机器人');
+        showToast(isMember
+          ? '当前为局域网 http:// 地址，浏览器暂不支持锁屏推送'
+          : '局域网 http:// 不支持锁屏推送：请升级 Railway https://，华为/安卓推荐配飞书机器人');
       } else if (isHuaweiOrAndroidDevice()) {
-        showToast('华为/安卓浏览器不支持标准 Web Push：推荐在电脑跑 npx pocketagents feishu bootstrap 扫 1 次码开启飞书双向提醒');
+        showToast(isMember
+          ? '当前华为/安卓浏览器暂不支持标准 Web Push 锁屏推送'
+          : '华为/安卓浏览器不支持标准 Web Push：推荐在电脑跑 npx pocketagents feishu bootstrap 扫 1 次码开启飞书双向提醒');
       } else {
         showToast('当前浏览器不支持 Web Push：iPhone 请用 Safari「添加到主屏幕」后从桌面图标打开');
       }
@@ -357,7 +367,9 @@ export function createPushAndSecurityController(deps = {}) {
       }
       if (perm !== 'granted') {
         showToast(perm === 'denied'
-          ? '通知权限已被拒绝：请到 iPhone「设置 → 通知 → DSH 远控」中改为允许'
+          ? (isHuaweiOrAndroidDevice()
+            ? '通知权限已被拒绝：请在手机「设置 → 应用 → 浏览器 → 通知」中改为允许'
+            : '通知权限已被拒绝：请到 iPhone「设置 → 通知 → DSH 远控」中改为允许')
           : '未获得通知权限，请重试并在弹窗中点「允许」');
         return;
       }
@@ -391,7 +403,9 @@ export function createPushAndSecurityController(deps = {}) {
       let hint = '';
       if (/push service|Registration failed|AbortError|network|Failed to fetch/i.test(detail)) {
         hint = isHuaweiOrAndroidDevice()
-          ? '（华为/安卓国内连不上谷歌 FCM 推送，推荐改用飞书机器人：终端跑 npx pocketagents feishu bootstrap）'
+          ? (isMember
+            ? '（华为/安卓国内连不上谷歌 FCM 推送服务）'
+            : '（华为/安卓国内连不上谷歌 FCM 推送，推荐改用飞书机器人：终端跑 npx pocketagents feishu bootstrap）')
           : '（连不上推送服务：桌面 Chrome 需能访问 Google FCM，iPhone 请从主屏幕 App 打开）';
       }
       showToast('❌ 开启失败: ' + detail + hint);

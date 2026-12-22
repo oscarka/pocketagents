@@ -82,6 +82,12 @@ export function computePushBadgeMeta(statusText = '') {
   if (s.includes('被拒绝')) {
     return { text: '权限被拒', tone: 'red' };
   }
+  if (s.includes('局域网')) {
+    return { text: '需公网', tone: 'amber' };
+  }
+  if (s.includes('飞书')) {
+    return { text: '飞书提醒', tone: 'amber' };
+  }
   if (s.includes('不支持')) {
     return { text: '需主屏幕', tone: 'amber' };
   }
@@ -1174,7 +1180,8 @@ export function createSettingsPanel(deps) {
 
   function renderPushSubpageHtml(state) {
     const { cachedPushStatusText, cachedPushStatusColor, cachedPushDeviceListText, hubState } = state;
-    const backLabel = hubState?.role === 'member' ? '我的' : '设置';
+    const isMember = hubState?.role === 'member';
+    const backLabel = isMember ? '我的' : '设置';
     const isHuaweiOrAndroid =
       typeof navigator !== 'undefined' &&
       /OpenHarmony|HarmonyOS|HUAWEI|HONOR|HuaweiBrowser|Android/i.test(navigator.userAgent || '');
@@ -1200,8 +1207,12 @@ export function createSettingsPanel(deps) {
               ${typeof window !== 'undefined' && window.__dshNativePush?.supported
                 ? '当前运行在 PocketAgents iOS 原生 App 中，使用独立 Apple APNs 通道，与 Safari 网页推送完全隔离互不影响。'
                 : isHuaweiOrAndroid
-                  ? '华为 / 鸿蒙 / 安卓手机无需依赖 Google 推送：在电脑终端运行 npx pocketagents feishu bootstrap（扫码 1 次自动建好双向飞书机器人），锁屏弹窗秒达并可直接审批回复。'
-                  : 'iPhone 需先在 Safari 点击「分享 → 添加到主屏幕」，再从桌面图标打开本页并开启推送；华为 / 安卓手机推荐在电脑运行 npx pocketagents feishu bootstrap 接入双向飞书锁屏提醒。'}
+                  ? (isMember
+                    ? '华为 / 鸿蒙 / 安卓浏览器暂不支持标准网页锁屏推送，可保持浏览器前台查看或联系管理员了解推送配置。'
+                    : '华为 / 鸿蒙 / 安卓手机无需依赖 Google 推送：在电脑终端运行 npx pocketagents feishu bootstrap（扫码 1 次自动建好双向飞书机器人），锁屏弹窗秒达并可直接审批回复。')
+                  : (isMember
+                    ? 'iPhone 需先在 Safari 点击「分享 → 添加到主屏幕」，再从桌面图标打开本页并开启推送，才能收到锁屏通知。'
+                    : 'iPhone 需先在 Safari 点击「分享 → 添加到主屏幕」，再从桌面图标打开本页并开启推送；华为 / 安卓手机推荐在电脑运行 npx pocketagents feishu bootstrap 接入双向飞书锁屏提醒。')}
             </div>
           </div>
         </div>

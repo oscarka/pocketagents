@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir, hostname, networkInterfaces } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -1160,25 +1160,58 @@ Options:
 
   let daemonStarted = false
   let daemonPid = 0
+  let daemonFromEphemeralNpx = false
+  let daemonLogFile = ''
   if (!flags['--no-start']) {
-    const daemonEntry = join(CLI_REPO_ROOT, 'dsh-feishu', 'daemon.mjs')
+    const persistentDaemon = join(resolvedDshHome, 'remotecontrol', 'dsh-feishu', 'daemon.mjs')
+    const currentDaemon = join(CLI_REPO_ROOT, 'dsh-feishu', 'daemon.mjs')
+    const isEphemeralNpx = /[\\/]_npx[\\/]/i.test(currentDaemon)
+    const daemonEntry = isEphemeralNpx && existsSync(persistentDaemon)
+      ? persistentDaemon
+      : currentDaemon
+    const daemonCwd = daemonEntry === persistentDaemon
+      ? join(resolvedDshHome, 'remotecontrol')
+      : CLI_REPO_ROOT
+    daemonFromEphemeralNpx = /[\\/]_npx[\\/]/i.test(daemonEntry)
     if (existsSync(daemonEntry)) {
+      let logFd = null
       try {
+        daemonLogFile = join(resolvedDshHome, 'hub-daemon.log')
+        try {
+          logFd = openSync(daemonLogFile, 'a')
+        } catch {
+          logFd = null
+        }
+        // Strip stale terminal FEISHU_* overrides so newly saved feishu.env takes effect cleanly
+        const childEnv = { ...env }
+        for (const staleKey of [
+          'FEISHU_HUB_URL',
+          'FEISHU_HUB_TOKEN',
+          'FEISHU_HOST_ID',
+          'FEISHU_HOST_NAME',
+          'FEISHU_JOIN_CODE',
+        ]) {
+          delete childEnv[staleKey]
+        }
+        childEnv.DSH_HOME = resolvedDshHome
+        childEnv.FEISHU_APP_SECRET_FILE = envFile
+
         const child = spawnImpl(process.execPath, [daemonEntry, '--replace'], {
-          cwd: CLI_REPO_ROOT,
+          cwd: daemonCwd,
           detached: true,
-          stdio: 'ignore',
+          stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
           ...(platform === 'win32' ? { windowsHide: true } : {}),
-          env: {
-            ...env,
-            DSH_HOME: resolvedDshHome,
-            FEISHU_APP_SECRET_FILE: envFile,
-          },
+          env: childEnv,
         })
         child.unref?.()
         daemonStarted = true
         daemonPid = Number(child.pid || 0)
-      } catch { }
+      } catch {
+      } finally {
+        if (logFd !== null) {
+          try { closeSync(logFd) } catch {}
+        }
+      }
     }
   }
 
@@ -1194,6 +1227,8 @@ Options:
     dshBridgeOk,
     daemonStarted,
     daemonPid,
+    daemonFromEphemeralNpx,
+    daemonLogFile,
     tokenPreview: `${hostToken.slice(0, 10)}…`,
   }
 
@@ -1210,6 +1245,10 @@ Options:
   if (claudeHookOk) stdout('   Claude 审批:  ✅ 已自动启用')
   if (dshBridgeOk) stdout('   DSH 桌面桥接: ✅ 已自动注册（若 DSH 桌面端正开着，重启一次生效）')
   stdout(`   后台守护:     ${daemonStarted ? `✅ 已在后台启动 (PID ${daemonPid || 'running'})` : 'ℹ️ 已按 --no-start 跳过启动'}`)
+  if (daemonLogFile && daemonStarted) stdout(`   运行日志:     ${daemonLogFile}`)
+  if (daemonFromEphemeralNpx) {
+    stdout('   ⚠️ 提示：当前守护进程运行在 npx 临时目录中且未配置开机自启；如需长期稳定常驻，推荐在网页「添加电脑」复制一键安装脚本运行一次。')
+  }
   stdout(`   下一步:       打开 ${rawUrl} 点「📱 手机扫码登录」（华为手机请用系统相机或浏览器扫码，勿用微信扫一扫）`)
   return 0
 }
@@ -1325,12 +1364,13 @@ Subcommands:
       ? flags['--app-name'].trim()
       : 'PocketAgents 助手'
     const waitWhoamiSec = flags['--wait-sec'] !== undefined ? Number(flags['--wait-sec']) || 0 : 90
+    const asJsonBoot = Boolean(flags['--json'])
     const res = await runFeishuBootstrap({
       appName,
       dshHome: resolvedHome,
       env,
-      stdout,
-      stderr,
+      stdout: asJsonBoot ? () => {} : stdout,
+      stderr: asJsonBoot ? () => {} : stderr,
       headless: Boolean(flags['--headless']),
       noWait: Boolean(flags['--no-wait']),
       waitWhoamiSec,
@@ -1341,7 +1381,7 @@ Subcommands:
       fetchImpl,
       browserStepRunner,
     })
-    if (flags['--json']) {
+    if (asJsonBoot) {
       stdout(JSON.stringify(res, null, 2))
     }
     return res.ok ? 0 : 1

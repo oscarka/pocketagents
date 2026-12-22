@@ -49,7 +49,8 @@ const workbuddyLogin = process.argv.includes('--workbuddy-login')
 const baseConfig = resolveConfig()
 let config = baseConfig
 try {
-  config = await loadSettings(baseConfig)
+  const loadedSettings = await loadSettings(baseConfig)
+  config = { ...baseConfig, ...loadedSettings }
 } catch (cfgErr) {
   if (!workbuddyLogin || replace) {
     throw cfgErr
@@ -112,6 +113,9 @@ if (!once) {
   const cleanupLock = () => {
     try {
       hubAgent?.stop?.()
+    } catch {}
+    try {
+      void bridge?.dispose?.()
     } catch {}
     try {
       void feishuTransport?.stop?.()
@@ -241,6 +245,7 @@ hubAgent = new HubAgent({
   bootId: daemonLock?.bootId,
   bootEpochMs: daemonLock?.startedAt,
 })
+bridge.setHubAgent(hubAgent)
 
 if (workbuddyLogin) {
   const wbAdapter = hubAgent.harnessRouter?.getAdapter?.('workbuddy')

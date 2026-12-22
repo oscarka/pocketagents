@@ -322,7 +322,14 @@ export function buildClaudeHookDecisionOutput(descriptor = {}, decision = {}) {
   }
 }
 
-export function buildClaudeHookCommand(hookScriptPath = fileURLToPath(import.meta.url)) {
+export function buildClaudeHookCommand(
+  hookScriptPath = fileURLToPath(import.meta.url),
+  { platform = process.platform } = {},
+) {
+  if (platform === 'win32') {
+    const escapedWin = String(hookScriptPath).replace(/"/g, '\\"')
+    return `node "${escapedWin}"`
+  }
   const escapedScript = String(hookScriptPath).replace(/'/g, "'\\''")
   return `node '${escapedScript}'`
 }
@@ -389,9 +396,20 @@ export function installClaudePermissionHook({
   hooks.PermissionRequest = filtered
   settings.hooks = hooks
 
+  const serializedSettings = JSON.stringify(settings, null, 2) + '\n'
   const tmpPath = `${settingsPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-  writeFileSync(tmpPath, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 })
-  renameSync(tmpPath, settingsPath)
+  writeFileSync(tmpPath, serializedSettings, { mode: 0o600 })
+  try {
+    renameSync(tmpPath, settingsPath)
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+      writeFileSync(settingsPath, serializedSettings, { mode: 0o600 })
+      try { unlinkSync(tmpPath) } catch {}
+    } else {
+      try { unlinkSync(tmpPath) } catch {}
+      throw err
+    }
+  }
   ensurePrivateDir(getClaudeApprovalDir(claudeHome))
 
   return { ok: true, settingsPath, command }
@@ -428,9 +446,20 @@ export function uninstallClaudePermissionHook({ claudeHome = join(homedir(), '.c
     settings.hooks.PermissionRequest = next
   }
 
+  const serializedSettings = JSON.stringify(settings, null, 2) + '\n'
   const tmpPath = `${settingsPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-  writeFileSync(tmpPath, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 })
-  renameSync(tmpPath, settingsPath)
+  writeFileSync(tmpPath, serializedSettings, { mode: 0o600 })
+  try {
+    renameSync(tmpPath, settingsPath)
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+      writeFileSync(settingsPath, serializedSettings, { mode: 0o600 })
+      try { unlinkSync(tmpPath) } catch {}
+    } else {
+      try { unlinkSync(tmpPath) } catch {}
+      throw err
+    }
+  }
   return { ok: true, removed: true, settingsPath }
 }
 

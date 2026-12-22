@@ -1113,6 +1113,7 @@ export function initHubController() {
     openSheet,
     closeSheet,
     invalidateSettingsKey: () => { lastRenderedSettingsKey = ''; },
+    invalidateSessionList: () => { sessionListRenderer?.invalidate?.(); },
     renderSettingsTab: () => renderSettingsTab(),
     renderActiveChatStage,
     renderAll: () => renderAll(),

@@ -88,7 +88,7 @@ npx pocketagents feishu verify
 
 ## 5. Rapid Platform Diagnostics (Windows + Huawei / HarmonyOS + iOS)
 
-1. **Windows host cannot run `curl | bash`**: Always use Windows PowerShell `irm "https://<hub>/install.ps1?code=<CODE>" | iex` or cross-platform `npx pocketagents setup --url https://<hub> --code <CODE>`.
+1. **Windows host cannot run `curl | bash`**: Always use Windows PowerShell `& ([scriptblock]::Create((irm "https://<hub>/install.ps1"))) -Code "<CODE>"` or cross-platform `npx pocketagents setup --url https://<hub> --code <CODE>`.
 2. **Huawei / Android phone cannot open local LAN URL**: Check Windows Defender Firewall (allow Node.js or switch Wi-Fi to Private network) and ensure QR uses physical Wi-Fi `192.168.x.x` (virtual WSL/Clash/VMware adapters are auto-filtered).
 3. **Huawei phone scanned with WeChat**: Never scan in WeChat (blocks LAN/voice & drops SSE in background); use Huawei Camera or Huawei Browser / Chrome.
 4. **Huawei / Android lock-screen notifications**: Standard Web Push relies on Google FCM (unavailable on Huawei/HarmonyOS). Run `npx pocketagents feishu bootstrap` for instant bidirectional Feishu lock-screen alerts & approvals.

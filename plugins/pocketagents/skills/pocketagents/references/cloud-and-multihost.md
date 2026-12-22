@@ -48,7 +48,7 @@ This single command exchanges the enrollment code for a host-scoped `hst_...` to
 ### Native OS 1-Line Installers (with Login Auto-Start)
 - **Windows (PowerShell)** — registers silent background launcher (`wscript.exe`) + Task Scheduler / Startup auto-start (zero black console window, zero Admin needed):
   ```powershell
-  irm "https://<your-hub>/install.ps1?code=<ABCD-1234>" | iex
+  & ([scriptblock]::Create((irm "https://<your-hub>/install.ps1"))) -Code "<ABCD-1234>"
   ```
   Uninstall on Windows: `.\connect-host.ps1 -Uninstall`
 - **macOS / Linux (bash)** — registers `launchd` / `systemd --user` service:

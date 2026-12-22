@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   accessSync,
@@ -197,11 +197,38 @@ function isExecutableBinaryFile(filePath) {
 }
 
 export function quoteWindowsCmdArg(arg = '') {
-  const s = String(arg ?? '')
+  const s = String(arg ?? '').replace(/[\r\n]+/g, ' ')
   if (!s) return '""'
   // Escape double quotes and neutralize cmd.exe meta-characters & env expansion
   const safe = s.replace(/"/g, '""').replace(/%/g, '%%')
   return /[ \t"&|<>^()!%]/.test(s) ? `"${safe}"` : safe
+}
+
+/**
+ * Terminate a spawned child process cleanly across platforms.
+ * On Windows, `.cmd`/`.bat` invocations run under `cmd.exe`, so `proc.kill()` only kills
+ * the wrapper shell and leaves the nested `node.exe` holding `session.lock` and burning API tokens.
+ * Use `taskkill /F /T /PID` on win32 to terminate the full process tree cleanly.
+ */
+export function killProcessTree(proc, { platform = process.platform, spawnSyncImpl = spawnSync } = {}) {
+  if (!proc) return false
+  const pid = Number(proc.pid)
+  if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
+    try {
+      spawnSyncImpl('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore',
+        timeout: 4000,
+        windowsHide: true,
+      })
+      return true
+    } catch { }
+  }
+  try {
+    proc.kill('SIGTERM')
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1091,9 +1118,7 @@ export class DshHeadlessRunner {
     const id = String(sessionId || '')
     const entry = this.activeProcs.get(id)
     if (!entry) return { ok: false, error: '该 DSH 会话当前没有正在运行的后台进程' }
-    try {
-      entry.proc.kill('SIGTERM')
-    } catch { }
+    killProcessTree(entry.proc)
     this.activeProcs.delete(id)
     void removePendingDshInteraction(this.dshHome, { agentId: id }).catch(() => {})
     return {

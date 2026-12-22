@@ -7,6 +7,9 @@ export function TopBar() {
     active: Boolean((window as any).__dshWalkModeOpen),
     phase: 'idle',
   });
+  const [hubStateLoaded, setHubStateLoaded] = useState<boolean>(() =>
+    Boolean((window as any).__dshLastHubState),
+  );
   const [isMemberRole, setIsMemberRole] = useState<boolean>(() =>
     (window as any).__dshLastHubState?.role === 'member',
   );
@@ -33,6 +36,7 @@ export function TopBar() {
     };
     const onHubState = (ev: any) => {
       const st = ev?.detail || (window as any).__dshLastHubState;
+      if (st) setHubStateLoaded(true);
       setIsMemberRole(st?.role === 'member');
       setMemberHostCount(Array.isArray(st?.hosts) ? st.hosts.length : 0);
     };
@@ -164,8 +168,8 @@ export function TopBar() {
         </div>
       )}
 
-      {/* 仅局域网模式红绿灯状态条（非 HTTPS 局域网 IP 时清晰提示边界） */}
-      {isPlainHttpLan && !lanBannerDismissed && !isMemberRole && (
+      {/* 仅局域网模式红绿灯状态条（确认非共享成员后显示，不向成员闪出管理员提示） */}
+      {isPlainHttpLan && !lanBannerDismissed && hubStateLoaded && !isMemberRole && (
         <div id="lanModeBanner" class="lan-mode-banner">
           <span class="lan-mode-text">
             🏠 <strong>仅局域网模式</strong>（同 Wi-Fi 看任务与审批 · 手机语音与锁屏推送需升级 Railway 固定公网）

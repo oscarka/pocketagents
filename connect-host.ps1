@@ -1,8 +1,8 @@
-# PocketAgents — Windows Native Host Enrollment & Background Daemon Setup
-# Usage (1-line PowerShell from Control Hub):
-#   irm "https://<your-hub>/install.ps1?code=ABCD-1234" | iex
+﻿﻿# PocketAgents — Windows Native Host Enrollment & Background Daemon Setup
+# Recommended 1-line PowerShell (keeps pairing code out of URL access logs):
+#   & ([scriptblock]::Create((irm "https://<your-hub>/install.ps1"))) -Code "ABCD-1234"
 # Or local execution:
-#   .\connect-host.ps1 -Url "https://<your-hub>" -Code "ABCD-1234"
+#   powershell -ExecutionPolicy Bypass -File .\connect-host.ps1 -Url "https://<your-hub>" -Code "ABCD-1234"
 
 param(
   [string]$Url = "",
@@ -51,6 +51,11 @@ function Strip-Newlines([string]$s) {
   return ($s -replace "[\r\n]", "").Trim()
 }
 
+function Escape-CmdLiteral([string]$s) {
+  if ($null -eq $s) { return "" }
+  return ((Strip-Newlines $s) -replace "%", "%%")
+}
+
 function Protect-PrivateFile([string]$Path) {
   try {
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -81,6 +86,7 @@ function Stop-ExistingPocketAgentsDaemon {
 if ($Uninstall) {
   Write-Host "🛑 正在停止并卸载 PocketAgents Windows 后台守护服务..."
   Stop-ExistingPocketAgentsDaemon
+  try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
   try { & schtasks /Delete /TN $TaskName /F 2>$null | Out-Null } catch {}
   Remove-Item $StartupShortcut -Force -ErrorAction SilentlyContinue
   Remove-Item $VbsLauncher -Force -ErrorAction SilentlyContinue
@@ -89,10 +95,12 @@ if ($Uninstall) {
   return
 }
 
-# Read existing feishu.env values so Feishu Bot & custom settings are preserved
+# Read existing feishu.env preserving ALL existing custom lines and keys
 $Existing = @{}
+$ExistingLines = New-Object System.Collections.Generic.List[string]
 if (Test-Path $EnvFile) {
   foreach ($rawLine in (Get-Content $EnvFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+    $ExistingLines.Add($rawLine)
     $line = $rawLine.Trim()
     if (-not $line -or $line.StartsWith("#")) { continue }
     if ($line -match '^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
@@ -136,7 +144,7 @@ $HubUrl = (Strip-Newlines $(
 if (-not $HubUrl) {
   Write-Host "❌ 未指定总控台地址 (FEISHU_HUB_URL)。" -ForegroundColor Red
   Write-Host "   请打开总控台网页 →「添加电脑」→ 切换到「Windows (PowerShell)」复制一键安装命令。"
-  return
+  exit 1
 }
 
 $JoinCode = Strip-Newlines $(
@@ -168,14 +176,14 @@ if ($JoinCode) {
     $joinResp = Invoke-RestMethod -Uri "$HubUrl/api/hosts/join" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($joinPayload)) -TimeoutSec 20
   } catch {
     Write-Host "❌ 配对码接入失败：$($_.Exception.Message)" -ForegroundColor Red
-    return
+    exit 1
   }
 
   $extracted = Strip-Newlines ([string]$joinResp.hostToken)
   if (-not $extracted -or ($extracted -notmatch '^hst_[0-9a-f]{48}$')) {
     $errDetail = if ($joinResp.error) { $joinResp.error } else { "返回凭证格式异常" }
     Write-Host "❌ 配对码接入失败：$errDetail" -ForegroundColor Red
-    return
+    exit 1
   }
   $HubToken = $extracted
   Write-Host "✅ 配对成功！已获取本机专属独立凭证 ($($HubToken.Substring(0, 10))...)" -ForegroundColor Green
@@ -183,13 +191,12 @@ if ($JoinCode) {
 
 if (-not $HubToken) {
   Write-Host "❌ 未提供配对码 (-Code) 或访问凭证 (-Token)。" -ForegroundColor Red
-  Write-Host "   推荐用法: .\connect-host.ps1 -Url $HubUrl -Code 网页上的配对码"
-  return
+  Write-Host "   推荐用法: powershell -ExecutionPolicy Bypass -File .\connect-host.ps1 -Url $HubUrl -Code 网页上的配对码"
+  exit 1
 }
 
 # Detect installed AI coding harnesses on Windows
 $Detected = New-Object System.Collections.Generic.List[string]
-$HasDsh = $false
 $DshCandidates = @(
   (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"),
   (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.exe"),
@@ -197,7 +204,6 @@ $DshCandidates = @(
   (Join-Path $env:PROGRAMFILES "DeepSeek Harness\resources\runtime\cli\bin\dsh.exe")
 )
 if ((Get-Command dsh -ErrorAction SilentlyContinue) -or ($DshCandidates | Where-Object { $_ -and (Test-Path $_) })) {
-  $HasDsh = $true
   $Detected.Add("DSH")
 }
 if ((Test-Path (Join-Path $env:USERPROFILE ".gemini\antigravity")) -or (Get-Command agy -ErrorAction SilentlyContinue)) {
@@ -221,21 +227,38 @@ $EnabledHarnesses = if ($env:FEISHU_ENABLED_HARNESSES) {
   "dsh,antigravity-ide,codex,workbuddy,claude,doubao"
 }
 
-$AppIdVal = if ($env:FEISHU_APP_ID) { $env:FEISHU_APP_ID } else { [string]$Existing["FEISHU_APP_ID"] }
-$AppSecretVal = if ($env:FEISHU_APP_SECRET) { $env:FEISHU_APP_SECRET } else { [string]$Existing["FEISHU_APP_SECRET"] }
-$OpenIdsVal = if ($env:FEISHU_ALLOWED_OPEN_IDS) { $env:FEISHU_ALLOWED_OPEN_IDS } else { [string]$Existing["FEISHU_ALLOWED_OPEN_IDS"] }
+# Merge updates in-place so ALL unrelated custom keys (e.g. FEISHU_APP_ID, FEISHU_CODEX_HOME, FEISHU_EXTRA_MEDIA_DIRS) stay intact
+$Updates = [ordered]@{
+  "FEISHU_HOST_ID" = $HostId
+  "FEISHU_HOST_NAME" = $HostName
+  "FEISHU_HUB_URL" = $HubUrl
+  "FEISHU_HUB_TOKEN" = $HubToken
+  "FEISHU_ENABLED_HARNESSES" = $EnabledHarnesses
+}
+if ($env:FEISHU_APP_ID) { $Updates["FEISHU_APP_ID"] = Strip-Newlines $env:FEISHU_APP_ID }
+if ($env:FEISHU_APP_SECRET) { $Updates["FEISHU_APP_SECRET"] = Strip-Newlines $env:FEISHU_APP_SECRET }
+if ($env:FEISHU_ALLOWED_OPEN_IDS) { $Updates["FEISHU_ALLOWED_OPEN_IDS"] = Strip-Newlines $env:FEISHU_ALLOWED_OPEN_IDS }
 
-$EnvContent = @(
-  "FEISHU_HOST_ID=$HostId",
-  "FEISHU_HOST_NAME=$HostName",
-  "FEISHU_HUB_URL=$HubUrl",
-  "FEISHU_HUB_TOKEN=$HubToken",
-  "FEISHU_APP_ID=$AppIdVal",
-  "FEISHU_APP_SECRET=$AppSecretVal",
-  "FEISHU_ALLOWED_OPEN_IDS=$OpenIdsVal",
-  "FEISHU_ENABLED_HARNESSES=$EnabledHarnesses"
-) -join "`n"
-
+$MergedLines = New-Object System.Collections.Generic.List[string]
+$WrittenKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($origLine in $ExistingLines) {
+  if ($origLine.Trim() -match '^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=') {
+    $keyName = $Matches[1]
+    if ($Updates.Contains($keyName)) {
+      if ($WrittenKeys.Add($keyName)) {
+        $MergedLines.Add("$keyName=$($Updates[$keyName])")
+      }
+      continue
+    }
+  }
+  $MergedLines.Add($origLine)
+}
+foreach ($keyName in $Updates.Keys) {
+  if ($WrittenKeys.Add($keyName)) {
+    $MergedLines.Add("$keyName=$($Updates[$keyName])")
+  }
+}
+$EnvContent = ($MergedLines -join "`n").TrimEnd("`r", "`n")
 [System.IO.File]::WriteAllText($EnvFile, "$EnvContent`n", (New-Object System.Text.UTF8Encoding($false)))
 Protect-PrivateFile $EnvFile
 
@@ -277,17 +300,36 @@ if (-not $ScriptDir) {
   $GitCmd = Get-Command git -ErrorAction SilentlyContinue
   if (-not $GitCmd) {
     Write-Host "❌ 未找到 git，请先安装 Git for Windows 或运行 winget install Git.Git" -ForegroundColor Red
-    return
+    exit 1
   }
   if (Test-Path (Join-Path $RepoDir ".git")) {
     Write-Host "📦 正在更新本地客户端仓库 ($RepoDir)..."
-    & git -C $RepoDir pull --ff-only origin main 2>$null | Out-Null
+    & git -C $RepoDir pull --ff-only origin main
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "⚠️ git pull 未更新（exit $LASTEXITCODE），继续使用现有本地代码..." -ForegroundColor Yellow
+    }
   } else {
     Write-Host "📦 正在下载客户端代码到 $RepoDir ..."
     if (Test-Path $RepoDir) { Remove-Item $RepoDir -Recurse -Force }
     & git clone --depth 1 $RepoUrl $RepoDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $RepoDir "dsh-feishu\daemon.mjs"))) {
+      Write-Host "❌ 下载 PocketAgents 代码失败（git clone exit $LASTEXITCODE）。请检查网络或代理设置后重试。" -ForegroundColor Red
+      exit 1
+    }
   }
   $ScriptDir = $RepoDir
+}
+
+# Install optional Feishu SDK if missing so `npx pocketagents feishu bootstrap` works immediately on this host
+$LarkSdkDir = Join-Path $ScriptDir "node_modules\@larksuiteoapi\node-sdk"
+if (-not (Test-Path $LarkSdkDir)) {
+  $NpmCmd = Get-Command npm -ErrorAction SilentlyContinue
+  if ($NpmCmd) {
+    Write-Host "📦 正在安装飞书双向通道依赖 (@larksuiteoapi/node-sdk)..."
+    try {
+      & $NpmCmd.Source --prefix $ScriptDir install --no-save --omit=dev --no-audit --no-fund @larksuiteoapi/node-sdk 2>$null | Out-Null
+    } catch {}
+  }
 }
 
 # Detect Node.js runtime (system node.exe first, then DeepSeek Harness Electron runtime fallback)
@@ -325,7 +367,7 @@ if (-not $NodeBin) {
 }
 if (-not $NodeBin) {
   Write-Host "❌ 未找到 Node.js 或 DeepSeek Harness 桌面端。请先安装 Node.js (>=20)：winget install OpenJS.NodeJS.LTS" -ForegroundColor Red
-  return
+  exit 1
 }
 
 # Register DSH Desktop bidirectional bridge (uses NTFS junction on Windows — zero Admin required)
@@ -348,13 +390,23 @@ if (-not $NoService) {
   Start-Sleep -Milliseconds 400
 }
 
-# Verify one-shot sync before backgrounding
+# Clear stale FEISHU_* overrides in current shell before validating feishu.env
+foreach ($staleVar in @("FEISHU_HUB_URL", "FEISHU_HUB_TOKEN", "FEISHU_HOST_ID", "FEISHU_HOST_NAME")) {
+  Remove-Item "Env:$staleVar" -ErrorAction SilentlyContinue
+}
+
+# Verify one-shot sync before backgrounding (must succeed before reporting victory)
 Write-Host "🔄 正在验证与总控台的首次状态同步..."
 try {
   if ($UseElectronNode) { $env:ELECTRON_RUN_AS_NODE = "1" }
   & $NodeBin $DaemonScript --once
+  $onceExit = $LASTEXITCODE
 } finally {
   if ($UseElectronNode) { Remove-Item "Env:ELECTRON_RUN_AS_NODE" -ErrorAction SilentlyContinue }
+}
+if ($onceExit -ne 0) {
+  Write-Host "❌ 首次连接总控台失败 (exit $onceExit)，请检查上方日志与网络连通性。" -ForegroundColor Red
+  exit $onceExit
 }
 
 if ($NoService) {
@@ -363,34 +415,47 @@ if ($NoService) {
   return
 }
 
-# Build silent Windows background launcher (no black console window flashing on login)
-$ElectronEnvLine = if ($UseElectronNode) { "set ELECTRON_RUN_AS_NODE=1" } else { "" }
-$CmdContent = @(
+# Build silent Windows background launcher (safe quoting + escaped % + UTF-16LE BOM for VBS Chinese paths)
+$SafeDshDir = Escape-CmdLiteral $DshDir
+$SafeScriptDir = Escape-CmdLiteral $ScriptDir
+$SafeNodeBin = Escape-CmdLiteral $NodeBin
+$SafeDaemonScript = Escape-CmdLiteral $DaemonScript
+$SafeLogFile = Escape-CmdLiteral $LogFile
+$ElectronEnvLine = if ($UseElectronNode) { 'set "ELECTRON_RUN_AS_NODE=1"' } else { "" }
+$CmdLines = @(
   "@echo off",
   "chcp 65001 >nul",
   $ElectronEnvLine,
-  "set DSH_HOME=$DshDir",
-  "cd /d `"$ScriptDir`"",
-  "`"$NodeBin`" `"$DaemonScript`" --replace >> `"$LogFile`" 2>&1"
-) -join "`r`n"
+  "set `"DSH_HOME=$SafeDshDir`"",
+  "cd /d `"$SafeScriptDir`"",
+  "`"$SafeNodeBin`" `"$SafeDaemonScript`" --replace >> `"$SafeLogFile`" 2>&1"
+) | Where-Object { $_ -ne "" }
+$CmdContent = $CmdLines -join "`r`n"
 [System.IO.File]::WriteAllText($CmdLauncher, "$CmdContent`r`n", (New-Object System.Text.UTF8Encoding($false)))
 
+# VBS MUST be written in UTF-16LE with BOM so wscript.exe handles Chinese Windows usernames cleanly
+$SafeVbsCmd = $CmdLauncher -replace '"', '""'
 $VbsContent = @"
 Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run """$CmdLauncher""", 0, False
+WshShell.Run """$SafeVbsCmd""", 0, False
 "@
-[System.IO.File]::WriteAllText($VbsLauncher, $VbsContent, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($VbsLauncher, $VbsContent, [System.Text.Encoding]::Unicode)
 
-# Register login auto-start (try Task Scheduler with LIMITED privileges first; fallback to user Startup folder)
+# Register login auto-start: prefer Register-ScheduledTask (native space/Unicode-safe), fallback to Startup folder
 $AutoStartMode = "Startup 文件夹"
+$TaskRegistered = $false
 try {
-  & schtasks /Create /TN $TaskName /TR "wscript.exe `"$VbsLauncher`"" /SC ONLOGON /RL LIMITED /F 2>$null | Out-Null
-  if ($LASTEXITCODE -eq 0) {
+  if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
+    $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$VbsLauncher`""
+    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force -ErrorAction Stop | Out-Null
+    $TaskRegistered = $true
     $AutoStartMode = "Windows 计划任务 ($TaskName)"
-  } else {
-    Copy-Item $VbsLauncher $StartupShortcut -Force
   }
-} catch {
+} catch {}
+
+if (-not $TaskRegistered) {
   Copy-Item $VbsLauncher $StartupShortcut -Force
 }
 
@@ -401,7 +466,7 @@ Start-Sleep -Milliseconds 1000
 Write-Host ""
 Write-Host "🎉 Windows 接入成功！后台守护服务已静默常驻（开机自启：$AutoStartMode）" -ForegroundColor Green
 Write-Host "   📄 运行日志：$LogFile"
-Write-Host "   🛑 如需停止/卸载：在终端运行 .\connect-host.ps1 -Uninstall"
+Write-Host "   🛑 如需停止/卸载：powershell -ExecutionPolicy Bypass -File .\connect-host.ps1 -Uninstall"
 Write-Host "   👉 打开总控台网页 ($HubUrl) 即可看到【$HostName】在线，点「📱 手机扫码登录」用华为相机/浏览器扫码即可！"
 if ($HubUrl -match '^http://(192\.168\.|10\.|172\.)') {
   Write-Host "   ⚠️ 提示：你接入的是局域网 http:// 地址，若华为手机连不上请检查 Windows 防火墙是否放行 Node.js，且手机网页语音/推送需要升级为 Railway 固定 https:// 公网。" -ForegroundColor Yellow

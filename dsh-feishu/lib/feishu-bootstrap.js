@@ -3,16 +3,28 @@
 // long-connection BEFORE saving "Long Connection" event subscription in open.feishu.cn.
 
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { expandHome, parseEnvFile } from './config.js'
 
 const execFileAsync = promisify(execFile)
 
 export const FEISHU_APP_ID_RE = /^cli_[0-9a-fA-F]{16}$/
+
+export function generateFeishuVerifyCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const bytes = randomBytes(6)
+  let code = ''
+  for (let i = 0; i < 6; i += 1) {
+    code += alphabet[bytes[i] % alphabet.length]
+  }
+  return code
+}
 
 /**
  * Minimal tenant permissions required by PocketAgents bidirectional Feishu bot
@@ -331,11 +343,42 @@ export function buildFeishuTestApprovalCard(botName = 'PocketAgents 助手') {
   }
 }
 
+function extractFeishuMessageText(msg = {}) {
+  const raw = msg?.content
+  if (typeof raw !== 'string') return ''
+  try {
+    const parsed = JSON.parse(raw)
+    if (typeof parsed?.text === 'string') return parsed.text.trim()
+  } catch { }
+  return raw.trim()
+}
+
+export function isAuthorizedWhoamiEvent(data = {}, verifyCode = '') {
+  const sender = data?.sender || data?.event?.sender || {}
+  const msg = data?.message || data?.event?.message || {}
+  const senderType = String(sender?.sender_type || '').trim().toLowerCase()
+  if (senderType === 'app' || senderType === 'bot') return { ok: false }
+  const openId = String(sender?.sender_id?.open_id || '').trim()
+  const chatId = String(msg?.chat_id || '').trim()
+  const chatType = String(msg?.chat_type || '').trim().toLowerCase()
+  // Strictly allow only 1-on-1 private DM (`p2p`) to prevent enterprise group hijacking
+  if (!openId || !chatId || chatType !== 'p2p') return { ok: false }
+  const text = extractFeishuMessageText(msg).replace(/\s+/g, ' ').trim()
+  const cleanCode = String(verifyCode || '').trim().toUpperCase()
+  if (!cleanCode) return { ok: false }
+  const match = /^\/whoami(?:\s+([A-Za-z0-9_-]{4,24}))?$/i.exec(text)
+  if (!match || String(match[1] || '').toUpperCase() !== cleanCode) {
+    return { ok: false }
+  }
+  return { ok: true, openId, chatId }
+}
+
 async function tryStartLiveFeishuConnection({
   appId,
   appSecret,
   transportFactory = null,
   onIncomingWhoami = null,
+  verifyCode = '',
   timeoutMs = 15_000,
 } = {}) {
   const createTransport = transportFactory || (async opts => {
@@ -360,18 +403,9 @@ async function tryStartLiveFeishuConnection({
         logger: { info: () => { }, warn: () => { }, error: () => { } },
         onEvent: async data => {
           try {
-            const openId = String(
-              data?.sender?.sender_id?.open_id ||
-              data?.event?.sender?.sender_id?.open_id ||
-              '',
-            ).trim()
-            const chatId = String(
-              data?.message?.chat_id ||
-              data?.event?.message?.chat_id ||
-              '',
-            ).trim()
-            if (openId && onIncomingWhoami) {
-              await onIncomingWhoami({ openId, chatId, transport })
+            const authCheck = isAuthorizedWhoamiEvent(data, verifyCode)
+            if (authCheck.ok && onIncomingWhoami) {
+              await onIncomingWhoami({ openId: authCheck.openId, chatId: authCheck.chatId, transport })
             }
           } catch { }
         },
@@ -389,7 +423,7 @@ async function tryStartLiveFeishuConnection({
   return { ready, transport }
 }
 
-async function loadPlaywrightDriver(playwrightLoader = null) {
+export async function loadPlaywrightDriver(playwrightLoader = null, { env = process.env, execImpl = execFileAsync, existsSyncImpl = existsSync } = {}) {
   if (typeof playwrightLoader === 'function') {
     return await playwrightLoader()
   }
@@ -398,6 +432,36 @@ async function loadPlaywrightDriver(playwrightLoader = null) {
       const mod = await import(modName)
       if (mod?.chromium) return mod
     } catch { }
+  }
+  // Resolve globally installed playwright-core / playwright (ESM import() does not search npm global root)
+  const searchRoots = []
+  if (env.NODE_PATH) {
+    for (const part of String(env.NODE_PATH).split(delimiter).filter(Boolean)) {
+      searchRoots.push(part)
+    }
+  }
+  try {
+    const { stdout } = await execImpl('npm', ['root', '-g'], { timeout: 4000 })
+    const globalRoot = String(stdout || '').trim()
+    if (globalRoot) searchRoots.push(globalRoot)
+  } catch { }
+  if (process.platform === 'win32' && env.APPDATA) {
+    searchRoots.push(join(env.APPDATA, 'npm', 'node_modules'))
+  } else {
+    searchRoots.push('/opt/homebrew/lib/node_modules', '/usr/local/lib/node_modules')
+  }
+  for (const rootDir of [...new Set(searchRoots.filter(Boolean))]) {
+    for (const pkgName of ['playwright', 'playwright-core']) {
+      for (const entryName of ['index.mjs', 'index.js']) {
+        const entryPath = join(rootDir, pkgName, entryName)
+        if (!existsSyncImpl(entryPath)) continue
+        try {
+          const mod = await import(pathToFileURL(entryPath).href)
+          const resolved = mod?.chromium ? mod : mod?.default
+          if (resolved?.chromium) return resolved
+        } catch { }
+      }
+    }
   }
   return null
 }
@@ -435,6 +499,7 @@ export async function runFeishuBootstrap({
   let liveTransport = null
   let autoConfiguredStages = []
   let manualFallbackSteps = []
+  const whoamiVerifyCode = generateFeishuVerifyCode()
   let incomingWhoamiHandler = null
   let bufferedWhoamiPayload = null
   const dispatchIncomingWhoami = async payload => {
@@ -458,6 +523,7 @@ export async function runFeishuBootstrap({
       const res = await browserStepRunner({
         appName,
         appDesc,
+        verifyCode: whoamiVerifyCode,
         permissionsJson: JSON.stringify(FEISHU_REQUIRED_PERMISSIONS, null, 2),
         onCredentialsReady: async ({ appId: cid, appSecret: csec }) => {
           appId = String(cid || '').trim()
@@ -467,6 +533,7 @@ export async function runFeishuBootstrap({
             appId,
             appSecret,
             transportFactory,
+            verifyCode: whoamiVerifyCode,
             onIncomingWhoami: dispatchIncomingWhoami,
           })
           liveTransport = conn.transport
@@ -478,18 +545,21 @@ export async function runFeishuBootstrap({
       if (Array.isArray(res?.completedStages)) autoConfiguredStages = res.completedStages
       if (Array.isArray(res?.manualSteps)) manualFallbackSteps = res.manualSteps
     } else if (!appId || !appSecret) {
-      const pw = await loadPlaywrightDriver(playwrightLoader)
+      const pw = await loadPlaywrightDriver(playwrightLoader, { env })
       const sysBrowser = detectSystemBrowserExecutable({ env })
       if (!pw) {
         stdout('ℹ️ 未检测到本地 Playwright 浏览器驱动，切换到「精准直达 + 一键权限 JSON」极速引导模式。')
         stdout('   （若希望完全自动点击飞书后台，可先安装：npm install -g playwright-core）')
         stdout('')
-        stdout('👉 请按以下 4 步极速完成（约 60 秒）：')
+        stdout('👉 请按以下 5 步极速完成（约 60 秒）：')
         stdout('   1. 打开飞书开放平台并手机飞书扫码登录：https://open.feishu.cn/app')
-        stdout(`   2. 点「创建企业自建应用」(名称填：${appName}) → 在「凭证与基础信息」复制 App ID 和 App Secret`)
+        stdout(`   2. 点「创建企业自建应用」(名称填：${appName}) → 添加「机器人」能力 → 在「凭证与基础信息」复制 App ID 和 App Secret`)
         stdout('   3. 回到终端执行（安全写入并自动拉起长连接）：')
         stdout('      npx pocketagents feishu setup --app-id <cli_xxx> --secret-stdin')
-        stdout('   4. 再点「权限管理 → 批量导入权限」粘贴以下 JSON，并到「事件与回调」选「使用长连接接收事件」保存后发布版本：')
+        stdout('   4. 在「权限管理 → 批量导入权限」粘贴以下 JSON，并到「事件与回调」完成两项长连接配置：')
+        stdout('      • 事件配置：选「使用长连接接收事件」→ 保存 → 点「添加事件」勾选 im.message.receive_v1')
+        stdout('      • 回调配置：选「使用长连接接收回调」→ 保存 → 点「添加回调」勾选 card.action.trigger')
+        stdout('   5. 到「版本管理与发布」创建 1.0.0 版本并确认发布，然后手机飞书私聊机器人发 /whoami 即可！')
         stdout(JSON.stringify(FEISHU_REQUIRED_PERMISSIONS, null, 2))
         return {
           ok: false,
@@ -501,7 +571,7 @@ export async function runFeishuBootstrap({
       }
 
       stdout('🚀 正在启动飞书机器人一键自动配置流程...')
-      stdout('📱 浏览器即将打开飞书开放平台，请用华为/手机飞书【扫 1 次码登录】，之后脚本将自动完成建应用、导权限、拉起长连接与发布！')
+      stdout('📱 浏览器即将打开飞书开放平台，请用华为/手机飞书【扫 1 次码登录】，之后脚本将自动完成建应用、导权限、拉起长连接、订阅事件/回调与发布！')
 
       const launchOpts = {
         headless: Boolean(headless),
@@ -513,21 +583,19 @@ export async function runFeishuBootstrap({
 
       try {
         await page.goto('https://open.feishu.cn/app', { waitUntil: 'domcontentloaded', timeout: 30_000 })
+        // Give Feishu SPA time to perform its client-side redirect to accounts.feishu.cn / passport
+        await page.waitForTimeout(2500)
 
-        // Wait up to 3 minutes for the user to scan QR code and land on the developer console
+        // Wait up to 3 minutes for the user to scan QR code and reach an authenticated developer console DOM
         stdout('⏳ 等待手机飞书扫码登录（最多等待 180 秒）...')
-        await page.waitForFunction(
-          () => location.hostname === 'open.feishu.cn' && /\/app(?:\/|$)/.test(location.pathname) && !/login|passport/i.test(location.href),
-          null,
-          { timeout: 180_000 },
-        )
-        await page.waitForTimeout(1500)
+        const createBtn = page.locator('button:has-text("创建企业自建应用"), button:has-text("Create Custom App")').first()
+        await createBtn.waitFor({ state: 'visible', timeout: 180_000 })
+        await page.waitForTimeout(600)
         autoConfiguredStages.push('login')
         stdout('✅ 飞书扫码登录成功！正在自动创建企业自建应用...')
 
         // Step A: Create enterprise custom app
-        const createBtn = page.locator('button:has-text("创建企业自建应用"), button:has-text("Create Custom App")').first()
-        if (await createBtn.isVisible({ timeout: 8000 }).catch(() => false)) {
+        if (await createBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
           await createBtn.click()
           await page.waitForTimeout(800)
           const nameInput = page.locator('input[placeholder*="名称"], input[placeholder*="name" i]').first()
@@ -619,18 +687,20 @@ export async function runFeishuBootstrap({
             appId,
             appSecret,
             transportFactory,
+            verifyCode: whoamiVerifyCode,
             onIncomingWhoami: dispatchIncomingWhoami,
           })
           liveTransport = conn.transport
           if (conn.ready) {
             autoConfiguredStages.push('long_connection_online')
-            stdout('✅ 飞书长连接握手成功！正在后台保存「使用长连接接收事件」...')
+            stdout('✅ 飞书长连接握手成功！正在后台保存「使用长连接接收事件/回调」并订阅消息与审批卡片...')
           }
         }
 
-        // Step F: Switch Event Subscription to Long Connection & add im.message.receive_v1
+        // Step F: Switch Event Subscription to Long Connection + subscribe `im.message.receive_v1`
+        // AND Callback Configuration to Long Connection + subscribe `card.action.trigger`
         await page.goto(urls.event, { waitUntil: 'domcontentloaded', timeout: 25_000 })
-        await page.waitForTimeout(1200)
+        await page.waitForTimeout(1500)
         const editSubBtn = page.locator('button:has-text("编辑"), span:has-text("使用长连接接收事件")').first()
         if (await editSubBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
           await editSubBtn.click().catch(() => { })
@@ -643,6 +713,72 @@ export async function runFeishuBootstrap({
               await saveWsBtn.click().catch(() => { })
               await page.waitForTimeout(1200)
               autoConfiguredStages.push('event_long_connection')
+            }
+          }
+        }
+        // Subscribe `im.message.receive_v1`
+        const addEventBtn = page.locator('button:has-text("添加事件"), button:has-text("Add Events")').first()
+        if (await addEventBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+          await addEventBtn.click().catch(() => { })
+          await page.waitForTimeout(800)
+          const searchEvent = page.locator('[role="dialog"] input[placeholder*="搜索"], [role="dialog"] input[type="text"]').first()
+          if (await searchEvent.isVisible({ timeout: 4000 }).catch(() => false)) {
+            await searchEvent.fill('im.message.receive_v1')
+            await page.waitForTimeout(900)
+            const evCheck = page.locator('[role="dialog"] tr:has-text("im.message.receive_v1") input[type="checkbox"], [role="dialog"] label:has-text("im.message.receive_v1")').first()
+            if (await evCheck.isVisible({ timeout: 4000 }).catch(() => false)) {
+              await evCheck.click().catch(() => { })
+              await page.waitForTimeout(400)
+              const confirmEvBtn = page.locator('[role="dialog"] button:has-text("确认添加"), [role="dialog"] button:has-text("确认"), [role="dialog"] button:has-text("Confirm")').last()
+              if (await confirmEvBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+                await confirmEvBtn.click().catch(() => { })
+                await page.waitForTimeout(1000)
+                autoConfiguredStages.push('event_im_message_receive_v1')
+                stdout('✅ 已自动订阅事件：im.message.receive_v1（接收消息）')
+              }
+            }
+          }
+        }
+        // Configure Callback Configuration -> Long Connection + `card.action.trigger`
+        const callbackTab = page.locator('text=回调配置, text=Callback').first()
+        if (await callbackTab.isVisible({ timeout: 4000 }).catch(() => false)) {
+          await callbackTab.click().catch(() => { })
+          await page.waitForTimeout(1000)
+          const editCbBtn = page.locator('button:has-text("编辑"), span:has-text("使用长连接接收回调")').first()
+          if (await editCbBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+            await editCbBtn.click().catch(() => { })
+            await page.waitForTimeout(600)
+            const cbWsOpt = page.locator('text=使用长连接接收回调').first()
+            if (await cbWsOpt.isVisible({ timeout: 4000 }).catch(() => false)) {
+              await cbWsOpt.click().catch(() => { })
+              const saveCbBtn = page.locator('button:has-text("保存")').first()
+              if (await saveCbBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+                await saveCbBtn.click().catch(() => { })
+                await page.waitForTimeout(1000)
+                autoConfiguredStages.push('callback_long_connection')
+              }
+            }
+          }
+          const addCbBtn = page.locator('button:has-text("添加回调"), button:has-text("Add Callbacks")').first()
+          if (await addCbBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+            await addCbBtn.click().catch(() => { })
+            await page.waitForTimeout(700)
+            const searchCb = page.locator('[role="dialog"] input[placeholder*="搜索"], [role="dialog"] input[type="text"]').first()
+            if (await searchCb.isVisible({ timeout: 4000 }).catch(() => false)) {
+              await searchCb.fill('card.action.trigger')
+              await page.waitForTimeout(800)
+              const cbCheck = page.locator('[role="dialog"] tr:has-text("card.action.trigger") input[type="checkbox"], [role="dialog"] label:has-text("card.action.trigger")').first()
+              if (await cbCheck.isVisible({ timeout: 4000 }).catch(() => false)) {
+                await cbCheck.click().catch(() => { })
+                await page.waitForTimeout(400)
+                const confirmCbBtn = page.locator('[role="dialog"] button:has-text("确认添加"), [role="dialog"] button:has-text("确认"), [role="dialog"] button:has-text("Confirm")').last()
+                if (await confirmCbBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+                  await confirmCbBtn.click().catch(() => { })
+                  await page.waitForTimeout(1000)
+                  autoConfiguredStages.push('callback_card_action_trigger')
+                  stdout('✅ 已自动订阅卡片回传：card.action.trigger（点按审批按钮生效）')
+                }
+              }
             }
           }
         }
@@ -708,12 +844,14 @@ export async function runFeishuBootstrap({
       transportFactory,
     })
 
-    // Step H: Optionally wait for first DM /whoami from user's phone to lock whitelist & send test card
+    // Step H: Optionally wait for authenticated 1-on-1 DM `/whoami <CODE>` to prevent enterprise hijack
     let boundOpenId = ''
     let testCardSent = false
     if (!noWait && waitWhoamiSec > 0 && (liveTransport || verifyRes.tokenOk)) {
       stdout('')
-      stdout(`📱 最后一步验收：请在华为/手机飞书里搜索「${verifyRes.botName || appName}」并发送一句 /whoami（等待 ${waitWhoamiSec} 秒，按 Ctrl+C 可跳过）...`)
+      stdout(`📱 最后一步安全验收：请在华为/手机飞书里私聊「${verifyRes.botName || appName}」发送：`)
+      stdout(`   /whoami ${whoamiVerifyCode}`)
+      stdout(`   （6 位一次性核验码防他人抢绑，等待 ${waitWhoamiSec} 秒，按 Ctrl+C 可跳过）...`)
       let whoamiResolver = null
       const whoamiPromise = new Promise(resolvePromise => {
         whoamiResolver = resolvePromise
@@ -741,6 +879,7 @@ export async function runFeishuBootstrap({
           appId,
           appSecret,
           transportFactory,
+          verifyCode: whoamiVerifyCode,
           onIncomingWhoami: dispatchIncomingWhoami,
         })
         liveTransport = conn.transport

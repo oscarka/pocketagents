@@ -993,11 +993,20 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
     !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(win?.location?.hostname || '')
   );
   const isIosUa = Boolean(win?.navigator?.userAgent && /iPhone|iPad|iPod/i.test(win.navigator.userAgent));
+  const isMemberRole = Boolean(win?.__dshLastHubState?.role === 'member');
+  if (isPlainHttpLan) {
+    const lanMsg = isMemberRole
+      ? '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风，请先点输入框用系统键盘「🎤」语音输入'
+      : '🎙️ 局域网 http:// 地址被浏览器禁用麦克风：升级 Railway https:// 公网后可用按住说话，或先用键盘语音输入';
+    setWechatVoiceMode(false, false, true);
+    focusInputWithVisualPulse(input, 'globalPromptInput', lanMsg, showToast);
+    return false;
+  }
   if (!useByokHold && (!SpeechRecognitionCtor || webSpeechServiceBlocked)) {
-    const fallbackMsg = isPlainHttpLan
-      ? '🎙️ 局域网 http:// 地址被浏览器禁用麦克风：升级 Railway https:// 公网后可用按住说话，或先用键盘语音输入'
-      : (webSpeechServiceBlocked && isIosUa)
-        ? '🎙️ 桌面图标模式受苹果限制无法按住说话：请用 Safari 打开，或点键盘右下角「🎤」说话'
+    const fallbackMsg = (webSpeechServiceBlocked && isIosUa)
+      ? '🎙️ 桌面图标模式受苹果限制无法按住说话：请用 Safari 打开，或点键盘右下角「🎤」说话'
+      : isMemberRole
+        ? '🎙️ 当前浏览器不支持原生语音识别，请点输入框用系统键盘「🎤」说话'
         : '🎙️ 当前浏览器不支持原生语音识别（可在设置配置阿里云百炼/Gemini/火山语音，或用系统键盘「🎤」说话）';
     setWechatVoiceMode(false, false, true);
     focusInputWithVisualPulse(input, 'globalPromptInput', fallbackMsg, showToast);
@@ -1214,12 +1223,17 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
         if (errCode === 'service-not-allowed') {
           webSpeechServiceBlocked = true;
           setWechatVoiceMode(false, false, true);
-          focusInputWithVisualPulse(
-            input,
-            'globalPromptInput',
-            '🎙️ 桌面图标模式受苹果限制无法按住说话：请用 Safari 打开，或点键盘右下角「🎤」说话',
-            showToast
-          );
+          const blockedMsg = isIosUa
+            ? '🎙️ 桌面图标模式受苹果限制无法按住说话：请用 Safari 打开，或点键盘右下角「🎤」说话'
+            : isMemberRole
+              ? '🎙️ 当前浏览器禁止网页语音服务，请点输入框用系统键盘「🎤」说话'
+              : '🎙️ 当前浏览器禁止原生语音服务（可在设置配置百炼/火山/Gemini 语音，或用系统键盘「🎤」说话）';
+          focusInputWithVisualPulse(input, 'globalPromptInput', blockedMsg, showToast);
+        } else if (errCode === 'network') {
+          const netMsg = isMemberRole
+            ? '⚠️ 浏览器自带语音识别网络不可达，请改用系统键盘「🎤」语音输入'
+            : '⚠️ 浏览器自带语音识别在国内网络常不可达：建议在设置配置百炼/火山/Gemini 语音，或用键盘「🎤」';
+          showToast(netMsg);
         } else if (errCode === 'not-allowed') {
           if (!isAutoRestart) {
             showToast('🎙️ 请在浏览器地址栏允许麦克风权限后再按住说话');
@@ -1545,14 +1559,23 @@ export function toggleVoiceInput(
     !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(window?.location?.hostname || '')
   );
   const isIosUa = Boolean(navigator?.userAgent && /iPhone|iPad|iPod/i.test(navigator.userAgent));
+  const isMemberRole = Boolean((window as any).__dshLastHubState?.role === 'member');
+
+  if (isPlainHttpLan) {
+    const lanMsg = isMemberRole
+      ? '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风，请先用系统键盘语音输入'
+      : '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风：升级 Railway https:// 公网后可用，或先用系统键盘语音输入';
+    focusInputWithVisualPulse(inputEl, targetInputId, lanMsg, showToast);
+    return;
+  }
 
   // 优先直接调用手机 / 电脑系统自带的原生语音识别（不弹软键盘，直接说话上屏）；
   // 仅当浏览器无此接口或被 iOS 主屏幕全屏沙盒拦截（webSpeechServiceBlocked）时，才回退聚焦输入框。
   if (!SpeechRecognitionCtor || webSpeechServiceBlocked) {
-    const fallbackMsg = isPlainHttpLan
-      ? '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风：升级 Railway https:// 公网后可用，或先用系统键盘语音输入'
-      : (webSpeechServiceBlocked && isIosUa)
-        ? '🎙️ 桌面图标模式受苹果限制无法直接识别：请用 Safari 打开，或点输入框用键盘右下角「🎤」说话'
+    const fallbackMsg = (webSpeechServiceBlocked && isIosUa)
+      ? '🎙️ 桌面图标模式受苹果限制无法直接识别：请用 Safari 打开，或点输入框用键盘右下角「🎤」说话'
+      : isMemberRole
+        ? '🎙️ 当前浏览器不支持直接语音识别，请点输入框用系统键盘「🎤」说话'
         : '🎙️ 当前浏览器不支持直接语音识别，请配置百炼/Gemini/火山语音，或点输入框用系统键盘「🎤」说话';
     focusInputWithVisualPulse(inputEl, targetInputId, fallbackMsg, showToast);
     return;

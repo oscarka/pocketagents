@@ -2656,6 +2656,11 @@ export class HubAgent {
           execImpl: this.execImpl,
         })
       } catch { }
+      // Forward external-harness tasks & approvals to standalone FeishuBridge when FeishuTransport is active
+      void this.bridge?.notifyExternalHostState?.({
+        tasks: bridgeState.tasks || [],
+        approvals: bridgeState.approvals || [],
+      })
       // Fast pre-check BEFORE compacting + 19-regex redaction: if nothing in raw bridgeState changed
       // within the 5-min safety resync window, skip compaction & redaction completely (saves ~90% idle CPU).
       const rawBridgeSig = this.computeBridgeStateSig(bridgeState)

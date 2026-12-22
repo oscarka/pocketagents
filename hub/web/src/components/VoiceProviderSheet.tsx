@@ -467,7 +467,7 @@ function deriveLegacyFieldsFromModels(draft: ProviderDraft) {
     defaultModel = firstStt?.model || cleanModels[0]?.model || 'nova-3';
   } else if (draft.provider === 'dashscope') {
     defaultModel = firstStt?.model || firstRt?.model || firstBrain?.model || 'qwen3-asr-flash-realtime';
-    defaultVoice = firstRt?.voice || firstTts?.voice || 'Tina';
+    defaultVoice = (firstTts?.voice && !/^tina$/i.test(firstTts.voice)) ? firstTts.voice : 'Cherry';
   } else {
     defaultModel = firstBrain?.model || firstStt?.model || firstTts?.model || firstRt?.model || '';
     defaultVoice = firstTts?.voice || firstRt?.voice || '';
@@ -1479,7 +1479,8 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
             {typeof location !== 'undefined'
               && location.protocol === 'http:'
               && !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname || '')
-              && new URLSearchParams(location.search || '').get('demo') !== '1' && (
+              && new URLSearchParams(location.search || '').get('demo') !== '1'
+              && (window as any).__dshLastHubState?.role !== 'member' && (
               <div class="vp-inline-notice warn" id="vpLanHttpWarning" style="margin-bottom:12px;font-size:12px;line-height:1.5;">
                 <strong>⚠️ 当前为局域网 http:// 地址：</strong>
                 手机浏览器会拦截麦克风导致无法按住说话，且本地密钥不会自动同步到云端。建议先通过{' '}
@@ -1678,21 +1679,21 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                         ?
                       </button>
                     </label>
-                    {(quickHelpOpen || Boolean((activePresetMeta as any).consoleUrl)) && (
+                    {(activePresetMeta as any).consoleUrl && (
+                      <div style="margin-bottom:6px;font-size:12px;">
+                        <a
+                          href={(activePresetMeta as any).consoleUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style="color:var(--primary);font-weight:700;text-decoration:underline;"
+                        >
+                          {`👉 直达官方获取页面：${(activePresetMeta as any).consoleUrl}`}
+                        </a>
+                      </div>
+                    )}
+                    {quickHelpOpen && (
                       <div class="vp-inline-notice ok" style="margin-bottom:6px;font-size:12px;line-height:1.45;">
-                        <div>{activePresetMeta.keyHelp}</div>
-                        {(activePresetMeta as any).consoleUrl && (
-                          <div style="margin-top:4px;">
-                            <a
-                              href={(activePresetMeta as any).consoleUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              style="color:var(--primary);font-weight:700;text-decoration:underline;"
-                            >
-                              👉 直达官方获取页面：{(activePresetMeta as any).consoleUrl}
-                            </a>
-                          </div>
-                        )}
+                        {activePresetMeta.keyHelp}
                       </div>
                     )}
                     <input
@@ -2496,6 +2497,18 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   </button>
                 </label>
 
+                {draft.entryTab === 'builtin' && (activePresetMeta as any).consoleUrl && (
+                  <div style="margin-bottom:6px;font-size:12px;">
+                    <a
+                      href={(activePresetMeta as any).consoleUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style="color:var(--primary);font-weight:700;text-decoration:underline;"
+                    >
+                      {`👉 直达官方获取页面：${(activePresetMeta as any).consoleUrl}`}
+                    </a>
+                  </div>
+                )}
                 {editorHelpOpen && (
                   <div class="vp-inline-notice ok" style="margin-bottom:6px;font-size:12px;">
                     {draft.entryTab === 'builtin'

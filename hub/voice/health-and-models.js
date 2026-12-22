@@ -149,6 +149,7 @@ export const healthAndModelMethods = {
 
     if (provider === 'dashscope') {
       const models = Array.isArray(cred.models) ? cred.models : []
+      const sttEntry = models.find(m => m && m.kind === 'stt' && m.model) || null
       const ttsEntry = models.find(m => m && m.kind === 'tts' && m.model) || null
       const testStt = stage !== 'tts'
       const testTts = stage === 'tts' || (!stage && Boolean(ttsEntry))
@@ -157,14 +158,17 @@ export const healthAndModelMethods = {
 
       if (testStt) {
         const { probeStreamingCredential } = await import('../voice-stream-gateway.js')
+        const sttModel = String(sttEntry?.model || 'qwen3-asr-flash-realtime').trim() || 'qwen3-asr-flash-realtime'
         sttRes = await probeStreamingCredential(cred, {
+          modelOverride: sttModel,
           ...(this.connectWs ? { connectWs: this.connectWs } : {}),
           now: this.now,
         })
       }
       if (testTts) {
         const ttsModel = String(ttsEntry?.model || 'qwen3-tts-flash').trim() || 'qwen3-tts-flash'
-        const ttsVoice = String(ttsEntry?.voice || cred.defaultVoice || 'Cherry').trim() || 'Cherry'
+        const rawTtsVoice = String(ttsEntry?.voice || cred.defaultVoice || '').trim()
+        const ttsVoice = !rawTtsVoice || /^tina$/i.test(rawTtsVoice) ? 'Cherry' : rawTtsVoice
         ttsRes = await this.runTts({
           text: '测试成功',
           stageOverride: {
@@ -537,7 +541,11 @@ export const healthAndModelMethods = {
           model: id,
           label: id,
           kind,
-          voice: kind === 'tts' ? 'alloy' : kind === 'realtime' ? (provider === 'dashscope' ? 'Tina' : 'shimmer') : '',
+          voice: kind === 'tts'
+            ? (provider === 'dashscope' ? 'Cherry' : 'alloy')
+            : kind === 'realtime'
+              ? (provider === 'dashscope' ? 'Tina' : 'shimmer')
+              : '',
         })
         if (out.length >= 40) break
       }

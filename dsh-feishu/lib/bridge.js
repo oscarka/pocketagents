@@ -60,6 +60,9 @@ export class FeishuBridge {
     this.agentWatch = new Map()
     this.bridgeBusy = new Map()
     this.notifiedApprovals = new Map()
+    this.notifiedExternalApprovals = new Map()
+    this.externalTaskStatuses = new Map()
+    this.externalTasksSnapshot = []
     this.notifyTimer = null
     this.digestTimer = null
     this.digestFlushing = false
@@ -1051,9 +1054,115 @@ export class FeishuBridge {
   }
 
   async sendSessions(chatId, showAll = false, page = 0) {
+    const liveCount = typeof this.agents?.list === 'function' ? this.agents.list().length : 0
+    if (liveCount === 0 && Array.isArray(this.externalTasksSnapshot) && this.externalTasksSnapshot.length > 0) {
+      const items = this.externalTasksSnapshot.slice(0, showAll ? 12 : 6)
+      const running = items.filter(t => t?.status === 'running').length
+      const lines = items.map((t, i) => {
+        const mark = t?.status === 'running' ? '🟢 运行中' : t?.status === 'waiting_approval' ? '🔔 待审批' : '⚪ 空闲'
+        const harness = t?.harness ? `[${t.harness}] ` : ''
+        return `${i + 1}. ${mark} · ${harness}${cleanForChat(t?.title || t?.id || '未命名会话', 40)}`
+      })
+      const text = `当前电脑（${this.config?.hostName || '本机'}）检测到 ${this.externalTasksSnapshot.length} 个会话（${running} 个运行中）：\n\n${lines.join('\n')}\n\n有待审批或任务完成时，这里会自动推送提醒与一键审批卡片。`
+      return this.safeSend(chatId, text)
+    }
     const text = this.formatSessions(chatId, showAll)
     const card = this.sessionsCard(chatId, showAll, page)
     return this.safeSendCard(chatId, card, text)
+  }
+
+  /**
+   * Forward approvals & task completions discovered by HubAgent across external harnesses
+   * (Claude Code, Codex, Antigravity IDE, WorkBuddy, standalone DSH) to Feishu when
+   * running in standalone daemon mode with an active FeishuTransport.
+   */
+  async notifyExternalHostState({ tasks = [], approvals = [] } = {}) {
+    if (this.disposed) return
+    const safeTasks = Array.isArray(tasks) ? tasks : []
+    const safeApprovals = Array.isArray(approvals) ? approvals : []
+    this.externalTasksSnapshot = safeTasks
+
+    if (!this.transport || this.feishuStandby || !this.controlChatId) return
+    const chatId = this.controlChatId
+    const nowTs = this.now()
+    const shouldNotifyApprovals = this.isRemoteActive() || Boolean(this.config?.notify && this.config?.notifyApprovals !== false)
+    const shouldNotifyCompletions = this.isRemoteActive() || Boolean(this.config?.notify && this.config?.notifyCompletions !== false)
+
+    const liveApprovalCodes = new Set()
+    for (const appr of safeApprovals) {
+      const code = String(appr?.code || '').trim().toUpperCase()
+      if (!code) continue
+      liveApprovalCodes.add(code)
+      if (this.pending.has(code) || this.notifiedExternalApprovals.has(code)) continue
+      this.notifiedExternalApprovals.set(code, {
+        code,
+        chatId,
+        agentId: String(appr.agentId || ''),
+        toolName: String(appr.toolName || 'tool'),
+        title: String(appr.title || appr.project || appr.harness || '外部任务'),
+        harness: String(appr.harness || 'external'),
+        at: nowTs,
+      })
+      if (shouldNotifyApprovals) {
+        const entry = {
+          code,
+          agentId: String(appr.agentId || ''),
+          callId: String(appr.callId || ''),
+          toolName: String(appr.toolName || 'tool'),
+          title: String(appr.title || appr.project || '等待授权'),
+          project: String(appr.project || appr.harness || 'workspace'),
+          reason: String(appr.reason || appr.command || appr.promptTitle || '请求执行工具操作'),
+          kind: String(appr.kind || 'approval'),
+          chatId,
+          createdAt: Number(appr.createdAt) || nowTs,
+          expiresAt: Number(appr.expiresAt) || (nowTs + 24 * 60 * 60 * 1000),
+        }
+        const synthReq = {
+          agent: { id: entry.agentId, cwd: appr.cwd || '' },
+          toolName: entry.toolName,
+          callId: entry.callId,
+          reason: entry.reason,
+        }
+        const fallbackText = [
+          `🔔 [${appr.harness || 'AI'}] 需要你审批：${entry.title}`,
+          `工具：${entry.toolName}`,
+          `说明：${cleanForChat(entry.reason, 400)}`,
+          `回复 /approve ${code} 批准，或 /deny ${code} 拒绝。`,
+        ].join('\n')
+        void this.safeSendCard(chatId, this.approvalCard(entry, synthReq), fallbackText)
+      }
+    }
+    for (const [oldCode, meta] of this.notifiedExternalApprovals.entries()) {
+      if (!liveApprovalCodes.has(oldCode) && nowTs - (meta?.at || 0) > 60_000) {
+        this.notifiedExternalApprovals.delete(oldCode)
+      }
+    }
+
+    const inProcessIds = new Set(
+      (typeof this.agents?.list === 'function' ? this.agents.list() : []).map(a => a?.id).filter(Boolean),
+    )
+    for (const task of safeTasks) {
+      const id = String(task?.id || '').trim()
+      if (!id || inProcessIds.has(id)) continue
+      const nextStatus = String(task?.status || 'idle')
+      const prevStatus = this.externalTaskStatuses.get(id)
+      this.externalTaskStatuses.set(id, nextStatus)
+      if (prevStatus === 'running' && (nextStatus === 'idle' || nextStatus === 'completed' || nextStatus === 'error')) {
+        if (shouldNotifyCompletions) {
+          const summary = cleanForChat(task?.lastOutput || task?.preview || '', 260)
+          const prefix = nextStatus === 'error' ? '⚠️ 任务异常结束' : '✅ 任务已完成'
+          const harnessTag = task?.harness ? `[${task.harness}] ` : ''
+          const msg = `${prefix}：${harnessTag}${cleanForChat(task?.title || id, 48)}${summary ? `\n\n${summary}` : ''}`
+          void this.safeSend(chatId, msg)
+        }
+      }
+    }
+    if (this.externalTaskStatuses.size > 300) {
+      const liveIds = new Set(safeTasks.map(t => String(t?.id || '')))
+      for (const key of this.externalTaskStatuses.keys()) {
+        if (!liveIds.has(key)) this.externalTaskStatuses.delete(key)
+      }
+    }
   }
 
   async sendStatus(chatId) {
@@ -2217,6 +2326,36 @@ export class FeishuBridge {
     }
     const entry = this.pending.get(code)
     if (!entry) {
+      const extEntry = this.notifiedExternalApprovals.get(code)
+      if (extEntry && this.hubAgent && typeof this.hubAgent.handleHubCommand === 'function') {
+        if (extEntry.chatId && extEntry.chatId !== chatId) {
+          await this.audit?.write('approval_wrong_chat', { eventId, openId, chatId, code })
+          await this.safeSend(chatId, '这个审批不属于当前聊天。')
+          return
+        }
+        const hubRes = await this.hubAgent.handleHubCommand({
+          type: decision === 'rejected' ? 'deny' : 'approve',
+          code,
+          agentId: extEntry.agentId,
+          allow: decision !== 'rejected',
+          always: decision === 'allowed-always',
+          decision,
+        })
+        if (hubRes?.ok) {
+          this.notifiedExternalApprovals.delete(code)
+          await this.safeSend(
+            chatId,
+            decision === 'allowed-always'
+              ? `已设为总是允许 ${code}。`
+              : decision === 'allowed-once'
+                ? `已批准 ${code}（仅这一次）。`
+                : `已拒绝 ${code}。`,
+          )
+        } else {
+          await this.safeSend(chatId, `处理审批 ${code} 失败：${hubRes?.error || '该审批可能已结束或过期'}`)
+        }
+        return
+      }
       await this.safeSend(chatId, '这个审批码不存在或已过期。')
       return
     }

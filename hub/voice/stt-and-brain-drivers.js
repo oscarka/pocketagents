@@ -355,6 +355,83 @@ export const sttAndBrainDriverMethods = {
       return { ok: true, text, silence: !text, provider, model, credId: cred.id, latencyMs }
     }
 
+    if (provider === 'dashscope') {
+      const catalogStt = Array.isArray(cred.models)
+        ? cred.models.find(m => m && m.kind === 'stt' && m.model)?.model || ''
+        : ''
+      const rawModel = String(stageCfg?.model || catalogStt || 'qwen3-asr-flash').trim()
+      // Non-streaming REST endpoint expects qwen3-asr-flash (strip -realtime suffix if configured for WS)
+      const model = rawModel && !/realtime|omni/i.test(rawModel)
+        ? rawModel
+        : 'qwen3-asr-flash'
+      const rawBase = String(cred.baseUrl || '').trim().replace(/\/+$/, '')
+      const url = /dashscope-intl\.aliyuncs\.com/i.test(rawBase)
+        ? 'https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+        : 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+      const audioMime = String(mimeType || 'audio/wav').split(';')[0].trim() || 'audio/wav'
+      const langCode = /^en/i.test(String(language || '')) ? 'en' : 'zh'
+      let resp
+      try {
+        resp = await fetchWithTimeout(this.fetch, url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cred.apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            input: {
+              messages: [
+                ...(hotwords.length > 0
+                  ? [{ role: 'system', content: [{ text: hotwords.slice(0, 20).join(', ') }] }]
+                  : []),
+                {
+                  role: 'user',
+                  content: [{ audio: `data:${audioMime};base64,${cleanB64}` }],
+                },
+              ],
+            },
+            parameters: {
+              asr_options: {
+                enable_itn: true,
+                language: langCode,
+              },
+            },
+          }),
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          provider,
+          model,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(formatFetchError(err), 'dashscope'),
+        }
+      }
+      const latencyMs = this.now() - t0
+      const data = await resp.json().catch(() => ({}))
+      const errCode = data?.code || ''
+      if (!resp.ok || (errCode && errCode !== '200' && errCode !== '0')) {
+        return {
+          ok: false,
+          provider,
+          model,
+          credId: cred.id,
+          latencyMs,
+          error: this._explainVoiceError(
+            data?.message || data?.error?.message || `DashScope STT HTTP ${resp.status}`,
+            'dashscope',
+          ),
+        }
+      }
+      const content = data?.output?.choices?.[0]?.message?.content
+      const text = Array.isArray(content)
+        ? content.map(p => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
+        : String(typeof content === 'string' ? content : (data?.output?.text || '')).trim()
+      return { ok: true, text, silence: !text, provider, model, credId: cred.id, latencyMs }
+    }
+
     if (provider === 'deepgram') {
       const model = stageCfg?.model || cred.defaultModel || 'nova-3'
       const base = (cred.baseUrl || 'https://api.deepgram.com/v1').replace(/\/+$/, '')
