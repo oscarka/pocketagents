@@ -137,9 +137,14 @@ export function inferWorkspaceFromPath(rawPath) {
 
   const parts = norm.split('/').filter(Boolean)
   // Match /Users/<user>/<project>, /home/<user>/<project>, or C:/Users/<user>/<project>
+  // Preserve 4th segment under PocketAgents-Shared/<memberSlug> so member workspaces are never truncated to the shared parent folder!
   if ((parts[0] === 'Users' || parts[0] === 'home') && parts.length >= 3) {
     const userDir = parts[1]
     const topFolder = parts[2]
+    if (topFolder === 'PocketAgents-Shared' && parts.length >= 4) {
+      const slugDir = parts[3]
+      return { cwd: `/${parts[0]}/${userDir}/${topFolder}/${slugDir}`, project: slugDir }
+    }
     if (!SYSTEM_DIRS.has(topFolder)) {
       const cwd = `/${parts[0]}/${userDir}/${topFolder}`
       return { cwd, project: topFolder }
@@ -149,6 +154,10 @@ export function inferWorkspaceFromPath(rawPath) {
     }
   } else if (/^[A-Za-z]:$/.test(parts[0] || '') && /^Users$/i.test(parts[1] || '') && parts.length >= 4) {
     const topFolder = parts[3]
+    if (topFolder === 'PocketAgents-Shared' && parts.length >= 5) {
+      const slugDir = parts[4]
+      return { cwd: `${parts[0]}/${parts[1]}/${parts[2]}/${topFolder}/${slugDir}`, project: slugDir }
+    }
     if (!SYSTEM_DIRS.has(topFolder)) {
       const cwd = `${parts[0]}/${parts[1]}/${parts[2]}/${topFolder}`
       return { cwd, project: topFolder }

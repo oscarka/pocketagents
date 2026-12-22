@@ -1886,22 +1886,23 @@ export class VoiceStreamGateway {
     }
   }
 
-  handleUpgrade(req, socket, head, { member = null } = {}) {
+  handleUpgrade(req, socket, head, { member = null, device = null } = {}) {
     if (this.sessions.size >= MAX_ACTIVE_STREAM_SESSIONS) {
       rejectUpgradeSocket(socket, 429, 'Too many concurrent voice stream sessions')
       return false
     }
     const clientWs = acceptWebSocketUpgrade(req, socket, head)
     if (!clientWs) return false
-    this._attachClient(clientWs, { member })
+    this._attachClient(clientWs, { member, device })
     return true
   }
 
-  _attachClient(clientWs, { member = null } = {}) {
+  _attachClient(clientWs, { member = null, device = null } = {}) {
     const session = {
       id: `vs_${randomUUID().slice(0, 8)}`,
       ws: clientWs,
       memberId: member?.id ? String(member.id) : '',
+      deviceId: device?.id ? String(device.id) : '',
       adapter: null,
       plan: null,
       voiceSessionId: `walk_${randomUUID().slice(0, 8)}`,
@@ -1910,6 +1911,7 @@ export class VoiceStreamGateway {
       focusedApproval: null,
       profileId: '',
       lang: 'zh',
+      speechRate: 0,
       triagePending: false,
       epoch: 1,
       isSpeaking: false,
@@ -1943,9 +1945,13 @@ export class VoiceStreamGateway {
       const live = typeof this.hub?.getActiveMember === 'function'
         ? this.hub.getActiveMember(session.memberId)
         : null
-      if (!live) {
+      const deviceStillValid = !session.deviceId
+        || !this.hub?.trustedDevices
+        || this.hub.trustedDevices.has(session.deviceId)
+      if (!live || !deviceStillValid) {
         sendClient({ type: 'error', code: 'member_revoked', message: '该共享访问权限已暂停或失效', fatal: true })
         try { clientWs.close(4003, 'member_revoked') } catch { }
+        cleanup()
         return { ok: false, member: null }
       }
       return { ok: true, member: live }
@@ -1957,8 +1963,13 @@ export class VoiceStreamGateway {
       return false
     }
 
+    let unregisterMemberDisconnect = null
     const cleanup = () => {
       if (session.closed) return
+      if (unregisterMemberDisconnect) {
+        try { unregisterMemberDisconnect() } catch { }
+        unregisterMemberDisconnect = null
+      }
       if (session.plan?.mode === 'stt_only' && !session.sttDoneLogged) {
         session.sttDoneLogged = true
         const firstPartialMs = (session.sttFirstAudioAt > 0 && session.sttFirstPartialAt > 0)
@@ -1980,6 +1991,7 @@ export class VoiceStreamGateway {
         cleanup()
         return
       }
+      if (!resolveLiveMemberOrAbort().ok) return
       if (this.now() - session.lastActivityAt > STREAM_IDLE_TIMEOUT_MS) {
         sendClient({ type: 'error', code: 'idle_timeout', message: '长时间未说话，实时连接已自动待命', fatal: true })
         clientWs.close(1000, 'idle_timeout')
@@ -1991,6 +2003,17 @@ export class VoiceStreamGateway {
       this._prewarmProfileUpstreams(session.profileId)
     }, PING_INTERVAL_MS)
     heartbeat.unref?.()
+    if (session.memberId && typeof this.hub?.registerMemberSseDisconnector === 'function') {
+      unregisterMemberDisconnect = this.hub.registerMemberSseDisconnector(session.memberId, reason => {
+        if (session.closed) return
+        if (reason === 'device_revoked' && session.deviceId && this.hub?.trustedDevices?.has(session.deviceId)) {
+          return
+        }
+        sendClient({ type: 'error', code: 'member_revoked', message: '该共享访问权限已暂停或失效', fatal: true })
+        try { clientWs.close(4003, reason || 'member_revoked') } catch { }
+        cleanup()
+      })
+    }
 
     const bumpOutputEpoch = (reason = 'barge_in') => {
       const wasSpeaking = isAiSpeakingNow()
@@ -2125,11 +2148,15 @@ export class VoiceStreamGateway {
           focusedApproval: session.focusedApproval,
           profileId: session.profileId,
           lang: session.lang,
+          ...(session.speechRate > 0 ? { speechRate: session.speechRate } : {}),
           dryRun: false,
           member: memCheck.member,
         })
         if (session.closed || session.epoch !== turnEpoch) return
         session.isThinking = false
+        if (turnRes?.playbackControl?.kind === 'set_speed' && Number(turnRes.playbackControl.speechRate) > 0) {
+          session.speechRate = Number(turnRes.playbackControl.speechRate)
+        }
 
         if (turnRes?.nextFocusedApproval !== undefined) {
           session.focusedApproval = turnRes.nextFocusedApproval || null
@@ -2188,6 +2215,9 @@ export class VoiceStreamGateway {
       session.focusedApproval = startMsg?.focusedApproval || null
       session.lang = normalizeVoiceLang(startMsg?.lang || session.lang)
       session.triagePending = Boolean(startMsg?.triagePending)
+      if (Number(startMsg?.speechRate) > 0) {
+        session.speechRate = Number(startMsg.speechRate)
+      }
       this._prewarmProfileUpstreams(session.profileId)
 
       const memCheck = resolveLiveMemberOrAbort()
@@ -2203,8 +2233,16 @@ export class VoiceStreamGateway {
           }
           : startMsg.sttOverride)
         : null
+      let effectiveRequestedMode = String(startMsg?.mode || 'auto').trim().toLowerCase() || 'auto'
+      if (
+        session.memberId
+        && effectiveRequestedMode === 'realtime'
+        && String(this.vault?.state?.prefs?.voiceMode || 'pipeline').toLowerCase() !== 'realtime'
+      ) {
+        effectiveRequestedMode = 'pipeline'
+      }
       const plan = resolveVoiceStreamPlan(this.vault, {
-        requestedMode: startMsg?.mode || 'auto',
+        requestedMode: effectiveRequestedMode,
         profileId: session.profileId,
         sttOverride: safeSttOverride,
         lang: session.lang,
@@ -2322,9 +2360,13 @@ export class VoiceStreamGateway {
                   focusedApproval: session.focusedApproval,
                   profileId: session.profileId,
                   lang: session.lang,
+                  ...(session.speechRate > 0 ? { speechRate: session.speechRate } : {}),
                   dryRun: false,
                   member: toolMemCheck.member,
                 })
+                if (turnRes?.playbackControl?.kind === 'set_speed' && Number(turnRes.playbackControl.speechRate) > 0) {
+                  session.speechRate = Number(turnRes.playbackControl.speechRate)
+                }
                 if (turnRes?.nextFocusedApproval !== undefined) {
                   session.focusedApproval = turnRes.nextFocusedApproval || null
                 } else if (turnRes?.execution?.executed) {
@@ -2552,6 +2594,7 @@ export class VoiceStreamGateway {
 
     clientWs.on('message', (data, isBinary) => {
       session.lastActivityAt = this.now()
+      if (!resolveLiveMemberOrAbort().ok) return
       if (isBinary) {
         if (session.plan?.mode === 'stt_only') {
           session.sttRxFrames += 1
@@ -2618,9 +2661,11 @@ export class VoiceStreamGateway {
         if (msg.focusedApproval !== undefined) session.focusedApproval = msg.focusedApproval || null
         if (msg.lang !== undefined) session.lang = normalizeVoiceLang(msg.lang)
         if (msg.triagePending !== undefined) session.triagePending = Boolean(msg.triagePending)
+        if (Number(msg.speechRate) > 0) session.speechRate = Number(msg.speechRate)
         return
       }
       if (msg.type === 'speak_chunks' && (Array.isArray(msg.chunks) || msg.spokenReply)) {
+        if (!resolveLiveMemberOrAbort().ok) return
         const chunks = Array.isArray(msg.chunks) && msg.chunks.length > 0
           ? msg.chunks
           : (msg.spokenReply ? [String(msg.spokenReply)] : [])

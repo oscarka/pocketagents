@@ -900,6 +900,7 @@ export function createHubServer({
       pathname === '/api/voice/tts' ||
       pathname === '/api/voice/turn' ||
       pathname === '/api/voice/briefing' ||
+      pathname === '/api/voice/siri-action' ||
       pathname === '/api/voice/pin/clear' ||
       pathname === '/api/voice/draft/action'
     )) return true
@@ -3324,6 +3325,7 @@ export function createHubServer({
             ...(rawOverride.resourceId ? { resourceId: String(rawOverride.resourceId) } : {}),
             ...(rawOverride.voice ? { voice: String(rawOverride.voice) } : {}),
             ...(rawOverride.language ? { language: String(rawOverride.language) } : {}),
+            ...(Array.isArray(rawOverride.fallbackChain) ? { fallbackChain: [] } : {}),
           }
         }
 
@@ -3427,8 +3429,9 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/turn') {
+          const { stageOverride: _dropMemberStage, credOverride: _dropMemberCred, ...safeBaseTurn } = body || {}
           const turnBody = voiceMember
-            ? { ...(body || {}), stageOverride: sanitizeMemberStageOverride(body?.stageOverride), member: voiceMember }
+            ? { ...safeBaseTurn, stageOverride: null, skipTaskConfirm: false, member: voiceMember }
             : (body || {})
           const outcome = await voiceCopilot.runBrainTurn(turnBody)
           if (!outcome.ok) {
@@ -3444,9 +3447,11 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/tts') {
+          // Never allow HTTP callers to bypass VoiceVault via internal `credOverride` (SSRF protection)
+          const { credOverride: _dropCredOverride, ...cleanTtsReq } = body || {}
           const ttsBody = voiceMember
-            ? { ...(body || {}), stageOverride: sanitizeMemberStageOverride(body?.stageOverride) }
-            : (body || {})
+            ? { ...cleanTtsReq, stageOverride: sanitizeMemberStageOverride(cleanTtsReq.stageOverride) }
+            : cleanTtsReq
           const outcome = await voiceCopilot.runTts(ttsBody)
           if (!outcome.ok) {
             logger?.warn?.(
@@ -3463,7 +3468,8 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/siri-action') {
-          const outcome = await voiceCopilot.handleSiriAction(body || {})
+          const siriBody = voiceMember ? { ...(body || {}), member: voiceMember } : (body || {})
+          const outcome = await voiceCopilot.handleSiriAction(siriBody)
           logger?.info?.(
             `[voice-siri] action=${String(body?.action || 'reply')} text=${JSON.stringify(String(body?.text || '').slice(0, 60))} code=${outcome?.code || String(body?.code || '-')} exec=${outcome?.executed ? 1 : 0} ok=${outcome?.ok ? 1 : 0} ms=${outcome?.latencyMs ?? 0}`,
           )
@@ -4767,6 +4773,7 @@ export function createHubServer({
     }
     const isAdminWs = checkAuth(req.headers, urlObj)
     const wsMember = !isAdminWs ? getAuthenticatedMember(req.headers, urlObj) : null
+    const wsDevice = !isAdminWs && wsMember ? getAuthenticatedDevice(req.headers, urlObj) : null
     if (!isAdminWs && !wsMember) {
       const wsClientIp = resolveClientIp(req.headers, req.socket?.remoteAddress || '', {
         ...(trustProxy !== undefined ? { trustProxy } : {}),
@@ -4779,7 +4786,7 @@ export function createHubServer({
       rejectUpgradeSocket(socket, 401, 'Unauthorized: valid HUB_TOKEN required')
       return
     }
-    voiceStreamGateway.handleUpgrade(req, socket, head, { member: wsMember })
+    voiceStreamGateway.handleUpgrade(req, socket, head, { member: wsMember, device: wsDevice })
   })
 
   return { server, hub, voiceVault, voiceCopilot, voiceStreamGateway, dispatchRequest, fetchAdapter }

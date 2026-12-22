@@ -942,6 +942,7 @@ export function createChatStageRenderer(deps = {}) {
         isLegacyDegraded && (!hostVer || compareSemver(hostVer, '0.9.34') < 0)
       );
       const showAgyBanner = Boolean(
+        hubState?.role !== 'member' &&
         hostOnline &&
         s.harness === 'antigravity-ide' &&
         (needsCliInstall || needsCliLogin) &&
@@ -1293,6 +1294,7 @@ export function createChatStageRenderer(deps = {}) {
     }
 
     const isAntigravityRevertEligibleSession = Boolean(
+      hubState?.role !== 'member' &&
       (s.harness === 'antigravity-ide' || String(s.id || '').startsWith('agy-ide:')) &&
       hostOnline &&
       !isObserveOnly &&

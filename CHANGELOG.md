@@ -2,6 +2,25 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.26] - 2026-12-23
+
+### Security & Isolation
+
+- **全面封堵家人共享 Antigravity / WorkBuddy 审计缺陷**：
+  - `hub-agent.js` 严格禁止 `list_files` / `read_file` 进入桌面共享通道，始终在 `memberIsolation`（`strictWorkspaceOnly: true`）内执行。
+  - `AntigravityAcpClient`、`WorkBuddyAdapter` 与 Connect-RPC 审批接入按会话归属动态解析的 `resolvePolicyStoreForSession`，彻底隔离成员策略与管理员「极速」策略；成员手动审批补齐 `hardDenied` 高危拦截、禁止全局授权（`optionIndex: 3`），并剥离结果中的管理员 `permissionPolicy` 快照。
+  - `actions.js` 新增 `disableGuiFallback`，成员请求遇到 RPC 不可用时绝不回退 AppleScript / 全局按键误触管理员桌面窗口，并补全 `onSessionCreated` 提前登记归属、消除新建会话首条审批漏窗。
+  - `shared-utils.js` `inferWorkspaceFromPath` 保留 `PocketAgents-Shared/<slug>` 四层成员路径，修复成员 Antigravity `sandbox_auto` 越界误判；`member-isolation.js` 持久化标记 `deleted: true`，杜绝成员已删对话在电脑重启后复活进入管理员列表；暂停/删除成员立即禁止自动放行与后续指令。
+  - `member-access.js` 对成员脱敏 `antigravityStatus.cliPath`，删除成员时同步清理 `sessionPinState`，并在主机离线时按 ID 前缀直接拦截已关闭的工具；成员附件保存失败兜底改走成员自己的 `ctx.dshHome`。
+- **全面加固共享云端语音与实时流式通道**：
+  - `hub/server.js` 在 `POST /api/voice/tts` 强制剥除 `credOverride`（封堵 SSRF），并在 `/api/voice/turn` 阻止成员覆盖模型与跳过确认；`/api/voice/stream` 绑定 `deviceId` 并挂载成员断连钩子，踢设备/换密码/暂停/删除成员时毫秒级强断实时语音 WebSocket，且在管理员仅配管道模式时禁止成员强开实时通话。
+
+### Fixed
+
+- **支持共享成员 iOS 锁屏快捷审批与 Siri 回复**：`briefing-and-device.js` `handleSiriAction` 补齐 `member` 上下文与命名空间隔离，`POST /api/voice/siri-action` 向成员放行，并给审批翻译缓存键补上 `memberId`。
+- **修复成员语音调速与火山路径型配置识别**：前后端全链路同步成员本机 `speechRate` 并持久化至 `localStorage`，连说「再快一点」正常递增且不改管理员全局语速；`voice-vault.js` `toMemberPublicCredential` 保留官方域名白名单路径（涵盖火山 `/sauc/` 与 `voice.cn-beijing.volces.com` Seed-TTS 3.0）。
+- **隐藏成员 Antigravity 聊天中的管理员按钮**：`chat-stage-renderer.js` 对成员隐藏 `↩ 撤回到此处`、`一键装 CLI`、`去登录` 等仅限管理员的按钮，避免误点 403。
+
 ## [1.2.25] - 2026-12-23
 
 ### Fixed

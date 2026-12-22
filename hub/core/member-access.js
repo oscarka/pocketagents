@@ -607,9 +607,38 @@ export const memberAccessMethods = {
     for (const [tok, dev] of this.apnsDevices?.entries() || []) {
       if (dev?.ownerMemberId === cleanId) this.apnsDevices.delete(tok)
     }
-    // Purge historical session ownership pointers for the deleted member
+    // Purge historical session ownership pointers & pin states for the deleted member
+    const deletedSessionIds = new Set()
     for (const [sessKey, owner] of this.sessionOwners?.entries() || []) {
-      if (owner === cleanId) this.sessionOwners.delete(sessKey)
+      if (owner === cleanId) {
+        this.sessionOwners.delete(sessKey)
+        const dblIdx = sessKey.indexOf('::')
+        const sglIdx = sessKey.indexOf(':')
+        const rawSid = dblIdx >= 0
+          ? sessKey.slice(dblIdx + 2)
+          : sglIdx >= 0
+            ? sessKey.slice(sglIdx + 1)
+            : sessKey
+        if (rawSid) deletedSessionIds.add(rawSid)
+      }
+    }
+    for (const host of this.hosts?.values() || []) {
+      for (const t of host?.bridgeState?.tasks || []) {
+        if (t?.id && String(t.ownerMemberId || '').trim() === cleanId) {
+          deletedSessionIds.add(String(t.id))
+        }
+      }
+    }
+    const memPrefix = `m_${cleanId}__`
+    for (const sid of [...(this.sessionPinState?.keys() || [])]) {
+      if (deletedSessionIds.has(sid) || String(sid).startsWith(memPrefix)) {
+        this.sessionPinState.delete(sid)
+      }
+    }
+    for (const sid of [...(this.lastObservedHarnessPin?.keys() || [])]) {
+      if (deletedSessionIds.has(sid) || String(sid).startsWith(memPrefix)) {
+        this.lastObservedHarnessPin.delete(sid)
+      }
     }
     for (const hId of affectedHosts) {
       if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
@@ -843,19 +872,25 @@ export const memberAccessMethods = {
         }
       }
       // Enforce allowedHarnesses even on existing sessions for prompt/steer when admin removes a harness
+      // (inferring harness from ID prefix when host is offline or session aged out of bridgeState.tasks)
       if (cmdType === 'prompt' || cmdType === 'steer') {
         const host = this.hosts?.get(cleanHost)
         const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
         const task = tasks.find(t => t && String(t.id || '') === targetAgentId)
-        if (task?.harness) {
-          const normTaskHarness = canonicalizeMemberHarness(task.harness)
-          if (!allowedHarnesses.includes(normTaskHarness)) {
-            return {
-              ok: false,
-              statusCode: 403,
-              code: 'MEMBER_HARNESS_FORBIDDEN',
-              error: `管理员已关闭该 AI 工具（当前允许：${allowedHarnesses.join(', ')}）`,
-            }
+        let inferredHarness = task?.harness ? canonicalizeMemberHarness(task.harness) : ''
+        if (!inferredHarness) {
+          const strippedId = targetAgentId.replace(/^m_[^_]+__/, '')
+          if (strippedId.startsWith('agy-ide:')) inferredHarness = 'antigravity-ide'
+          else if (strippedId.startsWith('workbuddy:')) inferredHarness = 'workbuddy'
+          else if (strippedId.startsWith('codex:')) inferredHarness = 'codex'
+          else if (strippedId.startsWith('claude:')) inferredHarness = 'claude'
+        }
+        if (inferredHarness && !allowedHarnesses.includes(inferredHarness)) {
+          return {
+            ok: false,
+            statusCode: 403,
+            code: 'MEMBER_HARNESS_FORBIDDEN',
+            error: `管理员已关闭该 AI 工具（当前允许：${allowedHarnesses.join(', ')}）`,
           }
         }
       }
@@ -1023,7 +1058,12 @@ export const memberAccessMethods = {
         ...(filteredCatalog ? { modelCatalog: filteredCatalog } : {}),
         ...(filteredHarnesses ? { harnesses: filteredHarnesses } : {}),
         ...(allowedHarnessSet.has('antigravity-ide') && rawBridge.antigravityStatus
-          ? { antigravityStatus: rawBridge.antigravityStatus }
+          ? {
+            antigravityStatus: (() => {
+              const { cliPath: _dropCliPath, ...safeAgySt } = rawBridge.antigravityStatus
+              return safeAgySt
+            })(),
+          }
           : {}),
       }
 

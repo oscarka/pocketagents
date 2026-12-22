@@ -321,6 +321,7 @@ export class AntigravityAcpClient {
     onStateChange = null,
     modelSlugResolver = null,
     permissionPolicyStore = null,
+    resolvePolicyContext = null,
   } = {}) {
     this.cliPath = String(cliPath || '').trim()
     this.appDataDir = String(appDataDir || 'antigravity').trim()
@@ -331,6 +332,7 @@ export class AntigravityAcpClient {
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
     this.modelSlugResolver = typeof modelSlugResolver === 'function' ? modelSlugResolver : (m => String(m || '').trim())
     this.permissionPolicyStore = permissionPolicyStore || null
+    this.resolvePolicyContext = typeof resolvePolicyContext === 'function' ? resolvePolicyContext : null
 
     this.proc = null
     this.stdoutBuffer = ''
@@ -608,7 +610,12 @@ export class AntigravityAcpClient {
 
       const turn = this.activeTurns.get(sessionId)
       const agentId = sessionId ? `agy-ide:${sessionId}` : ''
-      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+      const policyCtx = this.resolvePolicyContext
+        ? this.resolvePolicyContext(agentId, turn?.cwd || '')
+        : { isMember: false, disabled: false, policyStore: this.permissionPolicyStore, confinedWorkspaceRoot: '' }
+      const activePolicyStore = policyCtx?.policyStore || null
+      const effectiveCwd = policyCtx?.confinedWorkspaceRoot || turn?.cwd || ''
+      const policyDecision = activePolicyStore?.evaluateApproval?.({
         harness: 'antigravity-ide',
         conversationId: agentId || sessionId,
         kind: 'permission',
@@ -616,10 +623,11 @@ export class AntigravityAcpClient {
         acpKind: toolInfo.acpKind,
         commandLine: toolInfo.commandLine,
         targetPath: toolInfo.targetPath,
-        cwd: turn?.cwd || '',
+        cwd: effectiveCwd,
+        ...(policyCtx?.confinedWorkspaceRoot ? { confinedWorkspaceRoot: policyCtx.confinedWorkspaceRoot } : {}),
       }) || null
 
-      if (policyDecision?.autoApprove) {
+      if (policyDecision?.autoApprove && !policyCtx?.disabled) {
         const allowOpt =
           baseOptions.find(o => /allow_once|allow/i.test(o.kind || o.optionId) && !/reject|deny/i.test(o.kind || o.optionId))
           || baseOptions[0]
@@ -630,7 +638,7 @@ export class AntigravityAcpClient {
             id,
             result: { outcome: { outcome: 'selected', optionId: allowOpt.optionId } },
           })
-          this.permissionPolicyStore?.recordAutoApproval?.({
+          activePolicyStore?.recordAutoApproval?.({
             harness: 'antigravity-ide',
             conversationId: agentId || sessionId,
             toolName: toolInfo.toolName,
@@ -1055,6 +1063,7 @@ export class AntigravityAcpClient {
     cwd = '',
     model = '',
     imagePaths = [],
+    onSessionCreated = null,
   } = {}) {
     const started = await this.ensureStarted()
     if (!started) {
@@ -1075,6 +1084,9 @@ export class AntigravityAcpClient {
       }
       this.loadedSessions.add(newSessionId)
       this._captureModelsFromSessionResult(res)
+      try {
+        onSessionCreated?.(`agy-ide:${newSessionId}`)
+      } catch { }
     } catch (err) {
       const msg = err?.message || '创建新会话失败'
       if (/sign in|not logged in|auth|unauthenticated/i.test(msg)) {
@@ -1192,14 +1204,18 @@ export class AntigravityAcpClient {
     const nativeOptions = rawOptions.filter(o => !o?.isSyntheticAlways && o?.optionId !== SYNTHETIC_ALWAYS_OPTION_ID)
     let chosen = null
     let rememberedFamily = null
+    const permPolicyCtx = this.resolvePolicyContext
+      ? this.resolvePolicyContext(perm.agentId || `agy-ide:${perm.rawSessionId}`, this.activeTurns.get(perm.rawSessionId)?.cwd || '')
+      : { isMember: false, disabled: false, policyStore: this.permissionPolicyStore, confinedWorkspaceRoot: '' }
+    const activePermPolicyStore = permPolicyCtx?.policyStore || null
     if (!allow) {
       chosen = nativeOptions.find(o => /reject|deny/i.test(o.kind || o.optionId)) || null
     } else {
       const idx = Math.max(0, Number(optionIndex || 1) - 1)
       const picked = rawOptions[idx] || null
       if (picked && (picked.isSyntheticAlways || picked.optionId === SYNTHETIC_ALWAYS_OPTION_ID)) {
-        if (picked.familyKey && this.permissionPolicyStore) {
-          const added = this.permissionPolicyStore.addConversationAlwaysAllow({
+        if (picked.familyKey && activePermPolicyStore && !permPolicyCtx?.disabled) {
+          const added = activePermPolicyStore.addConversationAlwaysAllow({
             harness: 'antigravity-ide',
             conversationId: perm.agentId || perm.rawSessionId,
             familyKey: picked.familyKey,
@@ -1249,7 +1265,7 @@ export class AntigravityAcpClient {
         ? {
           decision: 'allowed-session-family',
           familyKey: rememberedFamily,
-          ...(this.permissionPolicyStore ? { permissionPolicy: this.permissionPolicyStore.getPublicSnapshot() } : {}),
+          ...(!permPolicyCtx?.isMember && activePermPolicyStore ? { permissionPolicy: activePermPolicyStore.getPublicSnapshot() } : {}),
         }
         : {}),
       message: !allow

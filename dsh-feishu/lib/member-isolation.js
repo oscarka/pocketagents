@@ -344,6 +344,7 @@ export class MemberIsolationManager {
             workspaceRoot: String(meta?.workspaceRoot || '').trim(),
             harness: canonicalizeHostMemberHarness(meta?.harness || ''),
             createdAt: Number(meta?.createdAt) || Date.now(),
+            ...(meta?.deleted ? { deleted: true } : {}),
           })
         }
       }
@@ -389,12 +390,22 @@ export class MemberIsolationManager {
     return true
   }
 
-  unregisterSharedSessionOwner(sessionId = '') {
+  markSharedSessionDeleted(sessionId = '') {
     const cleanSid = String(sessionId || '').trim()
-    if (!cleanSid || !this.sharedSessionOwners.has(cleanSid)) return false
-    this.sharedSessionOwners.delete(cleanSid)
+    if (!cleanSid) return false
+    const existing = this.sharedSessionOwners.get(cleanSid)
+    if (!existing) return false
+    this.sharedSessionOwners.set(cleanSid, {
+      ...existing,
+      deleted: true,
+      deletedAt: Date.now(),
+    })
     this._persistSharedSessionOwners()
     return true
+  }
+
+  unregisterSharedSessionOwner(sessionId = '') {
+    return this.markSharedSessionDeleted(sessionId)
   }
 
   getSharedSessionOwner(sessionId = '', sessionCwd = '') {

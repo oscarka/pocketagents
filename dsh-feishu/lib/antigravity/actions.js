@@ -28,6 +28,8 @@ export async function executeAntigravityIdeAction(action, {
   execImpl = execFileAsync,
   fetchImpl = globalThis.fetch,
   acpClient = null,
+  disableGuiFallback = false,
+  onSessionCreated = null,
 } = {}) {
   const type = String(action?.type ?? '').trim()
   const rawConvId = toRawConversationId(action?.agentId || action?.conversationId || '')
@@ -442,6 +444,12 @@ export async function executeAntigravityIdeAction(action, {
   }
 
   if (type === 'approve') {
+    if (disableGuiFallback) {
+      return {
+        ok: false,
+        error: 'Antigravity 后台 RPC 服务暂不可用，请确认电脑端 Antigravity 已运行或已登录 agy CLI',
+      }
+    }
     if (execImpl === execFileAsync) {
       const nativeAction = optionIndex === 2 ? 'approve-2' : optionIndex === 3 ? 'approve-3' : 'opt-enter'
       const nativeRes = await sendNativeKeystroke(nativeAction)
@@ -475,6 +483,12 @@ export async function executeAntigravityIdeAction(action, {
   }
 
   if (type === 'deny') {
+    if (disableGuiFallback) {
+      return {
+        ok: false,
+        error: 'Antigravity 后台 RPC 服务暂不可用，无法执行拒绝操作',
+      }
+    }
     if (execImpl === execFileAsync) {
       const nativeRes = await sendNativeKeystroke('deny-4')
       if (nativeRes.ok) {
@@ -574,6 +588,12 @@ export async function executeAntigravityIdeAction(action, {
             ? `⏹️ 已通过 Antigravity RPC 停止当前任务及 ${cancelledChildCount} 个后台子智能体`
             : '⏹️ 已通过 Antigravity RPC 停止当前任务',
         }
+      }
+    }
+    if (disableGuiFallback) {
+      return {
+        ok: false,
+        error: 'Antigravity 后台 RPC 服务暂不可用，无法发送停止指令',
       }
     }
     if (execImpl === execFileAsync) {
@@ -729,6 +749,12 @@ export async function executeAntigravityIdeAction(action, {
       }
     }
 
+    if (disableGuiFallback) {
+      return {
+        ok: false,
+        error: 'Antigravity 后台 RPC 服务暂不可用，请确认电脑端 Antigravity 已运行或已登录 agy CLI',
+      }
+    }
     // Strategy 2: Focus Antigravity IDE chat panel and paste prompt (zero shell invocation)
     await copyTextToClipboardSafe(text, execImpl)
     const script = `
@@ -788,6 +814,10 @@ export async function executeAntigravityIdeAction(action, {
             const startData = await startResp.json().catch(() => ({}))
             const newCascadeId = startData?.cascadeId
             if (newCascadeId) {
+              const fullAgentId = `${AGY_IDE_PREFIX}${newCascadeId}`
+              try {
+                onSessionCreated?.(fullAgentId)
+              } catch { }
               if (promptText) {
                 const { cascadeConfig, customAgentSpec } = await resolveCascadeConfigForHub(
                   hub,
@@ -812,7 +842,7 @@ export async function executeAntigravityIdeAction(action, {
               }
               return {
                 ok: true,
-                agentId: `${AGY_IDE_PREFIX}${newCascadeId}`,
+                agentId: fullAgentId,
                 title,
                 method: 'connect-rpc',
                 message: `⚡ 已在 Antigravity IDE 创建新对话「${title}」`,
@@ -834,6 +864,7 @@ export async function executeAntigravityIdeAction(action, {
           cwd: preferredCwd,
           model: action?.model,
           imagePaths: action?.imagePaths,
+          onSessionCreated,
         })
         if (acpNewRes?.ok) return acpNewRes
         if (acpNewRes?.needsLogin) return acpNewRes
@@ -882,6 +913,12 @@ export async function executeAntigravityIdeAction(action, {
       }
     }
 
+    if (disableGuiFallback) {
+      return {
+        ok: false,
+        error: 'Antigravity 后台 RPC / ACP 服务暂不可用，请确认电脑端 Antigravity 已运行或已登录 agy CLI',
+      }
+    }
     if (promptText) {
       await copyTextToClipboardSafe(promptText, execImpl)
     }

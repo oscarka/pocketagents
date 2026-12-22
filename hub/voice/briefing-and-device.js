@@ -31,7 +31,8 @@ export const briefingAndDeviceMethods = {
     }
 
     const fullCmd = String(approval.fullCommand || approval.command || '').trim()
-    const cacheKey = `${effectiveLang}:${approval.hostId || ''}:${approval.code || ''}:${approval.riskLevel || ''}:${fullCmd.slice(0, 400)}`
+    const cacheOwner = String(approval.ownerMemberId || '').trim()
+    const cacheKey = `${cacheOwner}:${effectiveLang}:${approval.hostId || ''}:${approval.code || ''}:${approval.riskLevel || ''}:${fullCmd.slice(0, 400)}`
     const cached = this.approvalExplanationCache.get(cacheKey)
     const now = this.now()
     if (cached && now - cached.at < 5 * 60_000) {
@@ -167,10 +168,11 @@ export const briefingAndDeviceMethods = {
         }
       }
       const focused = this.setFocusedApproval(scopedSid, approval)
-      // Also mirror into shared 'siri-bg' focus for Admin so Siri AppIntents / Siri Reply Extension
-      // invoked right after a background briefing always know the exact announced approval.
-      if (!member && scopedSid !== 'siri-bg') {
-        this.setFocusedApproval('siri-bg', approval)
+      // Mirror into scoped 'siri-bg' focus so Siri AppIntents / Lock-Screen Quick Actions
+      // invoked right after a background briefing know the exact announced approval without cross-tenant mixing.
+      const siriBgSid = this._scopeVoiceSessionId('siri-bg', member)
+      if (scopedSid !== siriBgSid) {
+        this.setFocusedApproval(siriBgSid, approval)
       }
       const explained = await this.explainApprovalForVoice(approval, { profileId, lang: effectiveLang })
       const spokenReply = formatApprovalBriefingSpeech(approval, {
@@ -459,8 +461,10 @@ export const briefingAndDeviceMethods = {
     profileId = '',
     voiceSessionId = 'siri-bg',
     lang = '',
+    member = null,
   } = {}) {
     const t0 = this.now()
+    const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
     const cleanAction = String(action || 'reply').trim().toLowerCase()
     const cleanText = String(text || '').trim()
     const cleanHostId = String(hostId || '').trim()
@@ -468,15 +472,15 @@ export const briefingAndDeviceMethods = {
     const cleanAgentId = String(agentId || '').trim()
     const effectiveLang = normalizeVoiceLang(lang || (/[\u3400-\u9fff]/.test(cleanText) ? 'zh' : 'zh'))
     const isEn = effectiveLang === 'en'
-    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: cleanHostId, activeSessionId: cleanAgentId })
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: cleanHostId, activeSessionId: cleanAgentId, member })
 
     const explicitFocus = cleanCode
       ? ctx.pendingApprovals.find(a => a.code === cleanCode && (!cleanHostId || a.hostId === cleanHostId)) || null
       : null
     const freshFocus = explicitFocus
-      || this.getFreshFocusedApproval(voiceSessionId)
-      || this.getFreshFocusedApproval('siri-bg')
-      || this.getFreshFocusedApproval('native-bg')
+      || this.getFreshFocusedApproval(scopedSid)
+      || this.getFreshFocusedApproval(this._scopeVoiceSessionId('siri-bg', member))
+      || this.getFreshFocusedApproval(this._scopeVoiceSessionId('native-bg', member))
       || null
 
     if (cleanAction === 'approve' || cleanAction === 'reject') {
@@ -529,10 +533,11 @@ export const briefingAndDeviceMethods = {
         },
         ctx,
         {
-          voiceSessionId,
+          voiceSessionId: scopedSid,
           focusedApproval: approval,
           l2Policy,
           lang: effectiveLang,
+          member,
         },
       )
 
@@ -609,12 +614,13 @@ export const briefingAndDeviceMethods = {
 
     const turn = await this.runBrainTurn({
       text: cleanText,
-      voiceSessionId,
+      voiceSessionId: scopedSid,
       activeHostId: cleanHostId || freshFocus?.hostId || '',
       activeSessionId: cleanAgentId || freshFocus?.agentId || '',
       focusedApproval: freshFocus,
       profileId,
       lang: effectiveLang,
+      member,
     })
     const turnOk = Boolean(turn?.ok)
     const fallbackErrReply = isEn

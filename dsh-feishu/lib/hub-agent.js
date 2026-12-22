@@ -512,6 +512,7 @@ export class HubAgent {
         logger: this.logger,
         modelSlugResolver: resolveAntigravityModelSlug,
         permissionPolicyStore: this.permissionPolicyStore,
+        resolvePolicyContext: (agentId, cwd) => this.resolvePolicyStoreForSession(agentId, cwd),
         onStateChange: () => {
           this.scheduleFollowUpTick?.(250)
         },
@@ -565,6 +566,7 @@ export class HubAgent {
             fetchImpl: this.fetch,
             logger: this.logger,
             permissionPolicyStore: this.permissionPolicyStore,
+            resolvePolicyContext: (agentId, cwd) => this.resolvePolicyStoreForSession(agentId, cwd),
             onStateChange: () => {
               this.scheduleFollowUpTick(250)
             },
@@ -2325,12 +2327,18 @@ export class HubAgent {
         const acpApprovalByRawId = new Map()
         for (const rawAcpApp of acpOverlays.approvals || []) {
           const acpAgentId = rawAcpApp.agentId || (rawAcpApp.rawSessionId ? `agy-ide:${rawAcpApp.rawSessionId}` : '')
-          const acpSharedOwner = acpAgentId ? this.memberIsolation.getSharedSessionOwner(acpAgentId, rawAcpApp.cwd || '') : null
+          const matchedCachedAgy = acpAgentId
+            ? (this.cachedAgySessions || []).find(s => s && s.id === acpAgentId)
+            : null
+          const acpSharedOwner = acpAgentId
+            ? this.memberIsolation.getSharedSessionOwner(acpAgentId, rawAcpApp.cwd || matchedCachedAgy?.cwd || '')
+            : null
+          if (acpSharedOwner?.deleted) continue
           const acpApp = acpSharedOwner ? { ...rawAcpApp, ownerMemberId: acpSharedOwner.ownerMemberId } : rawAcpApp
           if (acpApp.rawSessionId) acpApprovalByRawId.set(acpApp.rawSessionId, acpApp)
           if (acpApp.code) {
             this.recentAgyApprovals.set(acpApp.code.toUpperCase(), {
-              session: null,
+              session: matchedCachedAgy || null,
               approval: acpApp,
             })
             if (!existingCodes.has(acpApp.code) && !this.settledAgyApprovals.has(acpApp.code)) {
@@ -2342,6 +2350,7 @@ export class HubAgent {
         for (const rawAgySess of this.cachedAgySessions) {
           let agySess = { ...rawAgySess }
           const agySharedOwner = this.memberIsolation.getSharedSessionOwner(agySess.id, agySess.cwd)
+          if (agySharedOwner?.deleted) continue
           if (agySharedOwner) {
             agySess.ownerMemberId = agySharedOwner.ownerMemberId
             agySess.memberWorkspaceRoot = agySharedOwner.workspaceRoot
@@ -2385,14 +2394,8 @@ export class HubAgent {
             }
             agySess.pendingApproval = pendingObj
             const upperCode = String(pendingObj.code).toUpperCase()
-            const activePolicyStore = agySharedOwner
-              ? this.memberIsolation.ensureMemberContext(
-                agySharedOwner.ownerMemberId,
-                agySharedOwner.memberSlug,
-                undefined,
-                { instantiateRunners: false },
-              )?.permissionPolicyStore || null
-              : this.permissionPolicyStore
+            const policyCtx = this.resolvePolicyStoreForSession(agySess.id, agySess.cwd)
+            const activePolicyStore = policyCtx?.policyStore || null
             const policyDecision = activePolicyStore
               ? activePolicyStore.evaluateApproval({
                 harness: 'antigravity-ide',
@@ -2400,11 +2403,11 @@ export class HubAgent {
                 kind: pendingObj.kind || 'permission',
                 toolName: pendingObj.toolName || 'tool',
                 commandLine: pendingObj.commandLine || pendingObj.reason || '',
-                cwd: agySess.cwd || '',
-                ...(agySharedOwner?.workspaceRoot ? { confinedWorkspaceRoot: agySharedOwner.workspaceRoot } : {}),
+                cwd: policyCtx?.confinedWorkspaceRoot || agySess.cwd || '',
+                ...(policyCtx?.confinedWorkspaceRoot ? { confinedWorkspaceRoot: policyCtx.confinedWorkspaceRoot } : {}),
               })
               : null
-            if (policyDecision?.autoApprove) {
+            if (policyDecision?.autoApprove && !policyCtx?.disabled) {
               if (!this.autoApprovingAgyCodes.has(upperCode)) {
                 this.autoApprovingAgyCodes.add(upperCode)
                 void executeAntigravityIdeAction(
@@ -2413,14 +2416,19 @@ export class HubAgent {
                     code: upperCode,
                     optionIndex: 1,
                     agentId: agySess.id,
-                    cwd: agySess.cwd,
+                    cwd: policyCtx?.confinedWorkspaceRoot || agySess.cwd,
                     pendingApproval: pendingObj,
                   },
-                  { execImpl: this.execImpl, fetchImpl: this.fetch, acpClient: this.agyAcpClient },
+                  {
+                    execImpl: this.execImpl,
+                    fetchImpl: this.fetch,
+                    acpClient: this.agyAcpClient,
+                    disableGuiFallback: Boolean(policyCtx?.isMember),
+                  },
                 ).then(res => {
                   if (res?.ok) {
                     this.settledAgyApprovals.add(upperCode)
-                    this.permissionPolicyStore.recordAutoApproval({
+                    activePolicyStore?.recordAutoApproval?.({
                       harness: 'antigravity-ide',
                       conversationId: agySess.id,
                       toolName: pendingObj.toolName || 'tool',
@@ -2506,6 +2514,7 @@ export class HubAgent {
           const wbSharedOwner = isWorkBuddySessionId(extSess.id)
             ? this.memberIsolation.getSharedSessionOwner(extSess.id, extSess.cwd)
             : null
+          if (wbSharedOwner?.deleted) continue
           if (wbSharedOwner) {
             extSess.ownerMemberId = wbSharedOwner.ownerMemberId
             extSess.memberWorkspaceRoot = wbSharedOwner.workspaceRoot
@@ -3204,8 +3213,45 @@ export class HubAgent {
     }
   }
 
+  resolvePolicyStoreForSession(agentId = '', cwd = '') {
+    const sharedOwner = this.memberIsolation?.getSharedSessionOwner?.(agentId, cwd) || null
+    if (!sharedOwner) {
+      return {
+        isMember: false,
+        disabled: false,
+        policyStore: this.permissionPolicyStore,
+        confinedWorkspaceRoot: '',
+      }
+    }
+    const spec = this.memberIsolation?.assignedMembers?.get?.(sharedOwner.ownerMemberId) || null
+    if (!spec || !spec.enabled || sharedOwner.deleted) {
+      return {
+        isMember: true,
+        disabled: true,
+        policyStore: null,
+        confinedWorkspaceRoot: sharedOwner.workspaceRoot || '',
+      }
+    }
+    const ctx = this.memberIsolation.ensureMemberContext(
+      sharedOwner.ownerMemberId,
+      spec.slug || sharedOwner.memberSlug,
+      spec.permissionMode,
+      { instantiateRunners: false },
+    )
+    return {
+      isMember: true,
+      disabled: false,
+      policyStore: ctx?.permissionPolicyStore || null,
+      confinedWorkspaceRoot: ctx?.workspaceRoot || sharedOwner.workspaceRoot || '',
+    }
+  }
+
   _isSharedDesktopMemberCommand(cmd = {}) {
     const type = String(cmd?.type ?? '').trim()
+    // File listing/reading MUST always run inside memberIsolation.executeMemberCommand (strictWorkspaceOnly: true)!
+    if (type === 'list_files' || type === 'read_file') {
+      return false
+    }
     if (type === 'new_session') {
       const h = String(cmd?.harness ?? '').trim().toLowerCase()
       return h === 'antigravity-ide' || h === 'antigravity' || h === 'workbuddy' || h === 'codebuddy'
@@ -3216,7 +3262,7 @@ export class HubAgent {
     }
     if (type === 'approve' || type === 'deny' || type === 'approval') {
       const code = String(cmd?.code ?? '').trim().toUpperCase()
-      if (code.startsWith('AGY-') || code.startsWith('WB-')) return true
+      if (code.startsWith('AGY-') || code.startsWith('WB-') || code.startsWith('WBQ-')) return true
       const matchedAgy = code ? this.recentAgyApprovals?.get(code) : null
       if (matchedAgy) return true
       const matchedExt = code ? this.recentExtApprovals?.get(code) : null
@@ -3232,17 +3278,27 @@ export class HubAgent {
     const memberSlug = String(cmd?.memberSlug ?? '').trim()
     const memberPermMode = String(cmd?.memberPermissionMode ?? 'sandbox_auto').trim()
     const type = String(cmd?.type ?? '').trim()
-    const ctx = this.memberIsolation.ensureMemberContext(memberId, memberSlug, memberPermMode, {
+    const spec = this.memberIsolation?.assignedMembers?.get?.(memberId) || null
+    if (!spec || !spec.enabled) {
+      return { ok: false, statusCode: 403, ownerMemberId: memberId, error: '该共享访问权限已暂停或未分配到此电脑' }
+    }
+    const ctx = this.memberIsolation.ensureMemberContext(memberId, spec.slug || memberSlug, spec.permissionMode || memberPermMode, {
       instantiateRunners: false,
     })
     if (!ctx) {
       return { ok: false, ownerMemberId: memberId, error: '无效的成员隔离环境' }
     }
-    const cwdCheck = this.memberIsolation.resolveConfinedWorkspaceCwd(memberId, '', memberSlug)
+    const cwdCheck = this.memberIsolation.resolveConfinedWorkspaceCwd(memberId, '', spec.slug || memberSlug)
     if (!cwdCheck.ok) {
       return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
     }
     const memberCwd = cwdCheck.rootCwd
+    const stripAdminPolicy = rawRes => {
+      if (!rawRes || typeof rawRes !== 'object') return rawRes
+      if (!('permissionPolicy' in rawRes)) return rawRes
+      const { permissionPolicy: _dropPolicy, ...clean } = rawRes
+      return clean
+    }
 
     if (type === 'new_session') {
       const rawH = String(cmd.harness || '').trim().toLowerCase()
@@ -3256,6 +3312,16 @@ export class HubAgent {
           return { ok: false, ownerMemberId: memberId, error: '安全策略拦截：上传目录异常（禁止符号链接）' }
         }
       }
+      const registerEarly = createdAgentId => {
+        if (createdAgentId) {
+          this.memberIsolation.registerSharedSessionOwner(createdAgentId, {
+            ownerMemberId: memberId,
+            memberSlug: ctx.slug,
+            workspaceRoot: memberCwd,
+            harness: normH,
+          })
+        }
+      }
       const res = await this.handleHubCommand({
         ...cmd,
         harness: normH,
@@ -3265,22 +3331,24 @@ export class HubAgent {
         memberSlug: '',
         memberPermissionMode: '',
         _sharedDesktopBypass: true,
+        _memberDshHome: ctx.dshHome,
+        _onSessionCreated: registerEarly,
       })
       if (res?.agentId) {
-        this.memberIsolation.registerSharedSessionOwner(res.agentId, {
-          ownerMemberId: memberId,
-          memberSlug: ctx.slug,
-          workspaceRoot: memberCwd,
-          harness: normH,
-        })
+        registerEarly(res.agentId)
       }
-      return { ...res, ownerMemberId: memberId }
+      return { ...stripAdminPolicy(res), ownerMemberId: memberId }
     }
 
     if (type === 'approve' || type === 'deny' || type === 'approval') {
       const code = String(cmd.code ?? '').trim().toUpperCase()
       const matchedRec = (code ? (this.recentAgyApprovals?.get(code) || this.recentExtApprovals?.get(code)) : null) || null
-      const targetId = String(cmd.agentId || matchedRec?.approval?.agentId || matchedRec?.session?.id || '').trim()
+      const recAgentId = String(matchedRec?.approval?.agentId || matchedRec?.session?.id || '').trim()
+      const callerAgentId = String(cmd.agentId || '').trim()
+      if (recAgentId && callerAgentId && recAgentId !== callerAgentId) {
+        return { ok: false, statusCode: 403, ownerMemberId: memberId, error: '审批请求与目标会话不匹配' }
+      }
+      const targetId = recAgentId || callerAgentId
       const matchedSess =
         matchedRec?.session ||
         (this.cachedAgySessions || []).find(s => s.id === targetId) ||
@@ -3289,18 +3357,62 @@ export class HubAgent {
       const ownerInfo = targetId
         ? this.memberIsolation.getSharedSessionOwner(targetId, matchedSess?.cwd || matchedRec?.approval?.cwd || '')
         : null
-      if (!ownerInfo || ownerInfo.ownerMemberId !== memberId) {
+      if (!ownerInfo || ownerInfo.ownerMemberId !== memberId || ownerInfo.deleted) {
         return { ok: false, statusCode: 403, ownerMemberId: memberId, error: '无权处理该审批请求' }
       }
+      const matchedApp = matchedRec?.approval || matchedSess?.pendingApproval || null
+      let effectiveType = type === 'approval' ? (cmd.allow !== false ? 'approve' : 'deny') : type
+      const isHostQuestion =
+        matchedApp?.kind === 'question' ||
+        code.startsWith('WBQ-') ||
+        (Array.isArray(matchedApp?.questions) && matchedApp.questions.length > 0)
+      let blockedByConfinement = false
+      if (effectiveType === 'approve' && !isHostQuestion && ctx.permissionPolicyStore?.evaluateApproval) {
+        const evalRes = ctx.permissionPolicyStore.evaluateApproval({
+          harness: isWorkBuddySessionId(targetId) ? 'workbuddy' : 'antigravity-ide',
+          conversationId: targetId,
+          kind: 'approval',
+          toolName: matchedApp?.toolName || cmd.toolName || 'tool',
+          commandLine: matchedApp?.commandLine || matchedApp?.command || matchedApp?.reason || cmd.commandLine || cmd.command || '',
+          targetPath: matchedApp?.targetPath || matchedApp?.filePath || matchedApp?.permissionTarget || cmd.targetPath || '',
+          cwd: memberCwd,
+          confinedWorkspaceRoot: memberCwd,
+        })
+        if (evalRes?.hardDenied) {
+          effectiveType = 'deny'
+          blockedByConfinement = true
+        }
+      }
+      // Never allow member approval to send PERMISSION_SCOPE_GLOBAL (optionIndex 3) or mutate Admin's policy store
+      const safeOptionIndex = isHostQuestion
+        ? cmd.optionIndex
+        : effectiveType === 'approve'
+          ? 1
+          : (blockedByConfinement ? 2 : (Number(cmd.optionIndex) || 2))
       const res = await this.handleHubCommand({
         ...cmd,
+        type: effectiveType,
+        allow: effectiveType === 'approve',
+        optionIndex: safeOptionIndex,
         agentId: targetId,
+        cwd: memberCwd,
         ownerMemberId: '',
         memberSlug: '',
         memberPermissionMode: '',
         _sharedDesktopBypass: true,
+        _sharedDesktopMemberApproval: true,
       })
-      return { ...res, ...(targetId ? { agentId: targetId } : {}), ownerMemberId: memberId }
+      if (blockedByConfinement) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'MEMBER_CONFINEMENT_DENIED',
+          agentId: targetId,
+          ownerMemberId: memberId,
+          error: '安全策略拦截：共享成员禁止批准越界路径或高危系统命令（已自动拒绝）',
+        }
+      }
+      return { ...stripAdminPolicy(res), ...(targetId ? { agentId: targetId } : {}), ownerMemberId: memberId }
     }
 
     const targetId = String(cmd.agentId ?? '').trim()
@@ -3315,7 +3427,7 @@ export class HubAgent {
       (this.cachedExternalSessions || []).find(s => s.id === targetId) ||
       null
     const ownerInfo = this.memberIsolation.getSharedSessionOwner(targetId, matchedSess?.cwd || '')
-    if (!ownerInfo || ownerInfo.ownerMemberId !== memberId) {
+    if (!ownerInfo || ownerInfo.ownerMemberId !== memberId || ownerInfo.deleted) {
       return { ok: false, statusCode: 403, ownerMemberId: memberId, error: '无权操作该对话会话' }
     }
     if ((type === 'prompt' || type === 'steer') && targetHarness) {
@@ -3335,11 +3447,12 @@ export class HubAgent {
       memberSlug: '',
       memberPermissionMode: '',
       _sharedDesktopBypass: true,
+      _memberDshHome: ctx.dshHome,
     })
     if (type === 'delete_session' && res?.ok) {
-      this.memberIsolation.unregisterSharedSessionOwner(targetId)
+      this.memberIsolation.markSharedSessionDeleted(targetId)
     }
-    return { ...res, ...(targetId ? { agentId: targetId } : {}), ownerMemberId: memberId }
+    return { ...stripAdminPolicy(res), ...(targetId ? { agentId: targetId } : {}), ownerMemberId: memberId }
   }
 
   async handleHubCommand(cmd) {
@@ -3809,6 +3922,7 @@ export class HubAgent {
             let rememberedConnectRpcFamily = null
             if (
               effectiveType === 'approve'
+              && !cmd._sharedDesktopMemberApproval
               && !this.agyAcpClient?.hasPendingPermission?.(code, matchedSession?.id || matchedApproval?.agentId || cmd.agentId)
               && Array.isArray(matchedApproval?.options)
             ) {
@@ -3856,10 +3970,15 @@ export class HubAgent {
                 answers: cmd.answers,
                 questions: cmd.questions,
                 agentId: matchedSession?.id || matchedApproval?.agentId || cmd.agentId,
-                cwd: matchedSession?.cwd || cmd.cwd,
+                cwd: (cmd._sharedDesktopBypass && cmd.cwd) ? cmd.cwd : (matchedSession?.cwd || cmd.cwd),
                 pendingApproval: matchedApproval,
               },
-              { execImpl: this.execImpl, fetchImpl: this.fetch, acpClient: this.agyAcpClient },
+              {
+                execImpl: this.execImpl,
+                fetchImpl: this.fetch,
+                acpClient: this.agyAcpClient,
+                disableGuiFallback: Boolean(cmd._sharedDesktopBypass),
+              },
             )
             if (res?.ok && code) {
               this.settledAgyApprovals.add(code)
@@ -4283,7 +4402,7 @@ export class HubAgent {
           if ((type === 'prompt' || type === 'steer') && Array.isArray(cmd.attachments) && cmd.attachments.length > 0) {
             const persisted = await persistCommandAttachments(cmd.attachments, {
               cwd: effectiveCwd,
-              dshHome: this.config.dshHome,
+              dshHome: cmd._memberDshHome || this.config.dshHome,
               agentId: targetId,
             })
             if (!persisted.ok || persisted.savedFiles.length === 0 || persisted.rejectedCount > 0) {
@@ -4314,12 +4433,17 @@ export class HubAgent {
                 type,
                 agentId: targetId,
                 text: effectiveText,
-                cwd: sess?.cwd || cmd.cwd,
+                cwd: (cmd._sharedDesktopBypass && cmd.cwd) ? cmd.cwd : (sess?.cwd || cmd.cwd),
                 model: requestedModel,
                 modelLabel: requestedModel || sess?.model || '',
                 imagePaths,
               },
-              { execImpl: this.execImpl, fetchImpl: this.fetch, acpClient: this.agyAcpClient },
+              {
+                execImpl: this.execImpl,
+                fetchImpl: this.fetch,
+                acpClient: this.agyAcpClient,
+                disableGuiFallback: Boolean(cmd._sharedDesktopBypass),
+              },
             )
             if (res.ok && (type === 'prompt' || type === 'steer')) {
               const trimmedText = effectiveText
@@ -4481,7 +4605,7 @@ export class HubAgent {
           if (Array.isArray(cmd.attachments) && cmd.attachments.length > 0) {
             const persisted = await persistCommandAttachments(cmd.attachments, {
               cwd: newCwd,
-              dshHome: this.config.dshHome,
+              dshHome: cmd._memberDshHome || this.config.dshHome,
             })
             if (!persisted.ok || persisted.savedFiles.length === 0 || persisted.rejectedCount > 0) {
               return {
@@ -4506,7 +4630,13 @@ export class HubAgent {
                 model: requestedNewModel,
                 imagePaths,
               },
-              { execImpl: this.execImpl, fetchImpl: this.fetch, acpClient: this.agyAcpClient },
+              {
+                execImpl: this.execImpl,
+                fetchImpl: this.fetch,
+                acpClient: this.agyAcpClient,
+                disableGuiFallback: Boolean(cmd._sharedDesktopBypass),
+                onSessionCreated: cmd._onSessionCreated || null,
+              },
             )
             if (agyRes?.agentId && requestedNewModel) {
               this.sessionModelOverrides.set(agyRes.agentId, requestedNewModel)
@@ -4528,6 +4658,7 @@ export class HubAgent {
               model: requestedNewModel,
               imagePaths,
               execImpl: this.execImpl,
+              ...(cmd._onSessionCreated ? { onSessionCreated: cmd._onSessionCreated } : {}),
             })
             this.logger?.log?.(
               `[dsh-feishu] ${extNewRes?.ok ? '✅' : '⚠️'} ${extAdapter.label || extAdapter.id} new_session result -> ok=${extNewRes?.ok} id=${extNewRes?.agentId || ''} msg=${extNewRes?.message || extNewRes?.error || ''}`,

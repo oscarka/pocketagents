@@ -110,6 +110,12 @@ export function useWalkBriefingAndQueue(bag: WalkSessionBag) {
     if (ctrl.kind === 'set_speed' && typeof ctrl.speechRate === 'number') {
       const rate = playerRef.current?.setPlaybackRate(ctrl.speechRate) ?? ctrl.speechRate;
       streamClientRef.current?.setPlaybackRate(rate);
+      if ((window as any).__dshLastHubState?.role === 'member') {
+        try {
+          const prevLocal = JSON.parse(localStorage.getItem('dsh_member_voice_prefs') || '{}') || {};
+          localStorage.setItem('dsh_member_voice_prefs', JSON.stringify({ ...prevLocal, speechRate: rate }));
+        } catch { }
+      }
       setConfig(prev => {
         const next = { ...prev, prefs: { ...prev.prefs, speechRate: rate } };
         configRef.current = next;

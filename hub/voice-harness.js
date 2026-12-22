@@ -712,13 +712,21 @@ export class VoiceNewTaskDraftManager {
     }
 
     // Shared members always run inside their dedicated member workspace folder (never create/browse arbitrary admin dirs)
-    if (isMemberCtx && hostObj) {
-      const memCwd = String(hostWorkspaces[0] || '').trim()
-      draft.workspaceMode = 'existing'
-      draft.createDir = false
-      draft.newWorkspaceName = ''
-      draft.cwd = memCwd || 'member-workspace'
-      draft.workspaceLabel = memCwd ? (basename(memCwd) || memCwd) : (draft.lang === 'en' ? 'My Workspace' : '专属空间')
+    if (isMemberCtx) {
+      if (hostObj) {
+        const memCwd = String(hostWorkspaces[0] || '').trim()
+        draft.workspaceMode = 'existing'
+        draft.createDir = false
+        draft.newWorkspaceName = ''
+        draft.cwd = memCwd || 'member-workspace'
+        draft.workspaceLabel = memCwd ? (basename(memCwd) || memCwd) : (draft.lang === 'en' ? 'My Workspace' : '专属空间')
+      } else {
+        draft.workspaceMode = ''
+        draft.createDir = false
+        draft.newWorkspaceName = ''
+        draft.cwd = ''
+        draft.workspaceLabel = ''
+      }
     } else {
       const newWsReq = extractNewWorkspaceRequest(utter)
       if (newWsReq) {
@@ -819,14 +827,18 @@ export class VoiceNewTaskDraftManager {
       if (isEn) {
         const hostChoices = draft.presentedHosts.map(h => `#${h.slot} ${h.hostName}`).join(', ')
         return {
-          spokenReply: `Sure — which computer should run this new task? Online now: ${hostChoices}. You can also mention an existing workspace or a new one.`,
+          spokenReply: ctx?.isMember
+            ? `Sure — which computer should run this new task? Online now: ${hostChoices}.`
+            : `Sure — which computer should run this new task? Online now: ${hostChoices}. You can also mention an existing workspace or a new one.`,
           expectReply: true,
           draftCard: this.toPublicCard(draft),
         }
       }
       const hostChoices = draft.presentedHosts.map(h => `${h.slot}号 ${h.hostName}`).join('、')
       return {
-        spokenReply: `好的，新建任务需要确认一下：要发到哪台电脑？现在在线的有 ${hostChoices}。你也可以顺便说用已有项目还是新建工作区。`,
+        spokenReply: ctx?.isMember
+          ? `好的，新建任务需要确认一下：要发到哪台电脑？现在在线的有 ${hostChoices}。`
+          : `好的，新建任务需要确认一下：要发到哪台电脑？现在在线的有 ${hostChoices}。你也可以顺便说用已有项目还是新建工作区。`,
         expectReply: true,
         draftCard: this.toPublicCard(draft),
       }
@@ -1147,12 +1159,19 @@ export class VoiceNewTaskDraftManager {
         draftCard: this.toPublicCard(draft),
       }
     }
+    const isMemberCard = Boolean(opts?.isMember)
+    const allowedHarnesses = Array.isArray(opts?.allowedHarnesses) && opts.allowedHarnesses.length > 0
+      ? opts.allowedHarnesses
+      : null
+    const resolvedHarness = draft.harness && (!allowedHarnesses || allowedHarnesses.includes(draft.harness))
+      ? draft.harness
+      : (allowedHarnesses ? (allowedHarnesses.includes('antigravity-ide') ? 'antigravity-ide' : allowedHarnesses[0]) : 'antigravity-ide')
     const payload = {
       type: 'new_session',
       prompt: draft.prompt,
-      cwd: draft.cwd,
-      createDir: Boolean(draft.createDir),
-      harness: draft.harness || 'antigravity-ide',
+      cwd: isMemberCard ? '' : draft.cwd,
+      createDir: isMemberCard ? false : Boolean(draft.createDir),
+      harness: resolvedHarness,
     }
     const hostId = draft.hostId
     const hostName = draft.hostName

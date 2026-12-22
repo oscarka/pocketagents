@@ -279,6 +279,7 @@ export function useWalkAudioPipeline(bag: WalkSessionBag) {
           focusedApproval: focusedApprovalRef.current,
           profileId: configRef.current.activeProfile.id,
           lang: activeLang,
+          speechRate: configRef.current?.prefs?.speechRate || 1.0,
           dryRun: false,
         }),
       });

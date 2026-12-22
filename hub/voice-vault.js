@@ -809,16 +809,19 @@ export class VoiceVault {
     const hasAccessToken = Boolean(cred.accessToken)
     let safePublicBaseUrl = ''
     try {
-      const host = new URL(String(cred.baseUrl || '').trim()).hostname.toLowerCase()
+      const parsed = new URL(String(cred.baseUrl || '').trim())
+      const host = parsed.hostname.toLowerCase()
       if (
         host === 'api.openai.com' ||
         host === 'dashscope.aliyuncs.com' ||
         host === 'dashscope-intl.aliyuncs.com' ||
         host === 'api.deepgram.com' ||
         host === 'openspeech.bytedance.com' ||
+        host === 'voice.cn-beijing.volces.com' ||
         host === 'generativelanguage.googleapis.com'
       ) {
-        safePublicBaseUrl = `https://${host}`
+        const cleanPath = String(parsed.pathname || '').replace(/\/+$/, '')
+        safePublicBaseUrl = cleanPath && cleanPath !== '/' ? `https://${host}${cleanPath}` : `https://${host}`
       }
     } catch { }
     return {

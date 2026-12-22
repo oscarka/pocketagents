@@ -907,6 +907,7 @@ export class WorkBuddyAdapter {
     this.logger = options.logger || null
     this.onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null
     this.permissionPolicyStore = options.permissionPolicyStore || null
+    this.resolvePolicyContext = typeof options.resolvePolicyContext === 'function' ? options.resolvePolicyContext : null
     this.runtimeSessions = new Map()
     this.clientsByEndpoint = new Map()
     this.pendingApprovalsByCode = new Map()
@@ -1615,22 +1616,28 @@ export class WorkBuddyAdapter {
             ]
         const toolName = toolCall.title || toolCall.kind || 'WorkBuddy Permission'
         const cmdText = toolCall.rawInput?.command || toolCall.title || 'Approve tool execution'
-        const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+        const policyCtx = this.resolvePolicyContext
+          ? this.resolvePolicyContext(entry.id, entry.cwd)
+          : { isMember: false, disabled: false, policyStore: this.permissionPolicyStore, confinedWorkspaceRoot: '' }
+        const activePolicyStore = policyCtx?.policyStore || null
+        const effectiveEvalCwd = policyCtx?.confinedWorkspaceRoot || entry.cwd
+        const policyDecision = activePolicyStore?.evaluateApproval?.({
           harness: 'workbuddy',
           conversationId: entry.id,
           kind: 'permission',
           toolName,
           acpKind: String(toolCall.kind || ''),
           commandLine: cmdText,
-          cwd: entry.cwd,
+          cwd: effectiveEvalCwd,
+          ...(policyCtx?.confinedWorkspaceRoot ? { confinedWorkspaceRoot: policyCtx.confinedWorkspaceRoot } : {}),
         }) || null
-        if (policyDecision?.autoApprove) {
+        if (policyDecision?.autoApprove && !policyCtx?.disabled) {
           const allowOpt = rawOptions.find(o => String(o.kind || o.optionId || '').includes('allow') && !String(o.kind || o.optionId || '').includes('reject'))
           const allowOptId = allowOpt?.optionId || 'allow_once'
           void client.respond(rpcId, {
             outcome: { outcome: 'selected', optionId: allowOptId },
           }).catch(() => {})
-          this.permissionPolicyStore?.recordAutoApproval?.({
+          activePolicyStore?.recordAutoApproval?.({
             harness: 'workbuddy',
             conversationId: entry.id,
             toolName,
@@ -2433,7 +2440,7 @@ export class WorkBuddyAdapter {
     }
   }
 
-  async startSession({ title = '', prompt = '', text = '', cwd = '', model = '' } = {}) {
+  async startSession({ title = '', prompt = '', text = '', cwd = '', model = '', onSessionCreated = null } = {}) {
     const cleanPrompt = String(prompt || text || title || '').trim()
     if (!cleanPrompt) {
       return { ok: false, error: 'Prompt is required to start a WorkBuddy session.' }
@@ -2475,6 +2482,9 @@ export class WorkBuddyAdapter {
         acpEndpoint: client.acpEndpoint,
       })
       entry.acpEndpoint = client.acpEndpoint
+      try {
+        onSessionCreated?.(entry.id)
+      } catch { }
 
       await this._syncSessionToWorkBuddyDb({
         rawId,

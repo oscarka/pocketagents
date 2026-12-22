@@ -6,7 +6,11 @@ export const actionExecutorMethods = {
   resolveDraftAction({ voiceSessionId = 'default', action = 'confirm', dryRun = false, lang = '', member = null } = {}) {
     const isEn = normalizeVoiceLang(lang) === 'en'
     const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
-    const res = this.draftManager.resolveCardAction(scopedSid, action, { lang })
+    const res = this.draftManager.resolveCardAction(scopedSid, action, {
+      lang,
+      isMember: Boolean(member),
+      allowedHarnesses: Array.isArray(member?.allowedHarnesses) ? member.allowedHarnesses : null,
+    })
     if (!res.ok) return res
     if (res.cancelled) {
       return {
@@ -323,7 +327,7 @@ export const actionExecutorMethods = {
             : '删除会话属于高危操作，当前策略仅允许在手机屏幕上手动删除。',
         }
       }
-      const challenge = this.pinStore.issue(voiceSessionId, {
+      const challenge = this.pinStore.issue(scopedSid, {
         hostId: task.hostId,
         code: `DEL:${task.agentId}`,
         agentId: task.agentId,

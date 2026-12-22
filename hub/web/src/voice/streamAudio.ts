@@ -985,6 +985,11 @@ export class WalkVoiceStreamClient {
     this.speechRate = Math.max(0.75, Math.min(3.0, Number(rate) || 1.0));
     this.outputPlayer?.setPlaybackRate(this.speechRate);
     this.speechPlayer?.setPlaybackRate(this.speechRate);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'context', speechRate: this.speechRate }));
+      } catch { }
+    }
   }
 
   private _syncSpeakingState(speaking: boolean): void {
@@ -1038,6 +1043,7 @@ export class WalkVoiceStreamClient {
       focusedApproval,
       lang,
       triagePending,
+      ...(Number(opts.speechRate) > 0 ? { speechRate: Number(opts.speechRate) } : {}),
     });
   }
 

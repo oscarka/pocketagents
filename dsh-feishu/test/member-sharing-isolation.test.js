@@ -25,6 +25,8 @@ import { MemberIsolationManager, prefixMemberSessionId } from '../lib/member-iso
 import { ClaudeAdapter } from '../lib/harnesses/claude-adapter.js'
 import { WorkBuddyAdapter } from '../lib/harnesses/workbuddy-adapter.js'
 import { evaluateApprovalWithPolicy, HostPermissionPolicyStore } from '../lib/permission-policy.js'
+import { inferWorkspaceFromPath } from '../lib/antigravity/shared-utils.js'
+import { executeAntigravityIdeAction } from '../lib/antigravity/actions.js'
 import { buildCachedHubStateSnapshot, restoreCachedHubStateSnapshot } from '../../hub/web/src/state/snapshot-cache.js'
 import { translateZhStringToEn } from '../../hub/web/src/utils/i18n.js'
 import { createMemberManagementController } from '../../hub/web/src/features/member-management-controller.js'
@@ -1501,4 +1503,261 @@ test('v1.2.24 family sharing: shared cloud voice + AI Orb readiness + strict mem
   } finally {
     await new Promise(resolve => server.close(resolve))
   }
+})
+
+test('v1.2.26 audit hardening: read_file isolation, desktop policy scoping, depth-4 workspace, deleted non-resurrection, no GUI fallback, TTS SSRF strip, Siri scoping, speed & Volcengine URLs', async () => {
+  // 1. inferWorkspaceFromPath preserves PocketAgents-Shared/<slug> (Unix & Windows)
+  assert.deepEqual(
+    inferWorkspaceFromPath('/Users/cc/PocketAgents-Shared/wife/notes/plan.md'),
+    { cwd: '/Users/cc/PocketAgents-Shared/wife', project: 'wife' },
+  )
+  assert.deepEqual(
+    inferWorkspaceFromPath('C:\\Users\\cc\\PocketAgents-Shared\\wife\\plan.md'),
+    { cwd: 'C:/Users/cc/PocketAgents-Shared/wife', project: 'wife' },
+  )
+
+  // 2. disableGuiFallback prevents AppleScript execution when Antigravity RPC is unavailable
+  let osascriptCalled = false
+  const noGuiRes = await executeAntigravityIdeAction(
+    { type: 'new_session', prompt: 'hello' },
+    {
+      fetchImpl: async () => { throw new Error('rpc down') },
+      execImpl: async bin => {
+        if (bin === 'osascript') osascriptCalled = true
+        throw new Error('no cli')
+      },
+      disableGuiFallback: true,
+    },
+  )
+  assert.equal(noGuiRes.ok, false)
+  assert.equal(osascriptCalled, false, 'disableGuiFallback MUST never invoke osascript on desktop')
+
+  // 3. Host-side shared desktop guards (read_file blocked, policy store isolated from Admin turbo, deleted non-resurrection, paused rejected)
+  const rootTmp = mkdtempSync(join(tmpdir(), 'pa-v1226-audit-'))
+  try {
+    const baseDshHome = join(rootTmp, 'dsh-home')
+    const sharedRoot = join(rootTmp, 'shared-ws')
+    const adminSecretFile = join(rootTmp, 'admin-secret.txt')
+    mkdirSync(baseDshHome, { recursive: true })
+    mkdirSync(sharedRoot, { recursive: true })
+    writeFileSync(adminSecretFile, 'TOP_SECRET_ADMIN_FILE')
+
+    const agent = new HubAgent({
+      bridge: { executeHubCommand: async () => ({ ok: true }) },
+      config: {
+        hubUrl: 'http://127.0.0.1:9999',
+        hostId: 'mac-mini',
+        hostName: '客厅 Mac mini',
+        dshHome: baseDshHome,
+        sharedWorkspacesRoot: sharedRoot,
+        enableAntigravityIde: false,
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    })
+    // Admin is on TURBO; member is on STRICT!
+    agent.permissionPolicyStore.setHostDefaultMode('turbo')
+    agent.memberIsolation.syncAssignedMembers([
+      { id: 'mem_wife', name: 'Wife', slug: 'wife', enabled: true, allowedHarnesses: ['antigravity-ide', 'workbuddy', 'dsh'], permissionMode: 'strict' },
+    ])
+    const wifeRoot = agent.memberIsolation.getMemberWorkspaceRoot('mem_wife', 'wife')
+    agent.memberIsolation.registerSharedSessionOwner('agy-ide:wife-conv-1', {
+      ownerMemberId: 'mem_wife',
+      memberSlug: 'wife',
+      workspaceRoot: wifeRoot,
+      harness: 'antigravity-ide',
+    })
+
+    // #1: read_file MUST NOT route into shared desktop bypass!
+    assert.equal(agent._isSharedDesktopMemberCommand({ type: 'read_file', agentId: 'agy-ide:wife-conv-1' }), false)
+    assert.equal(agent._isSharedDesktopMemberCommand({ type: 'list_files', agentId: 'workbuddy:wb-1' }), false)
+    assert.equal(agent._isSharedDesktopMemberCommand({ type: 'approve', code: 'WBQ-1234' }), true)
+    const escapeRead = await agent.handleHubCommand({
+      type: 'read_file',
+      agentId: 'agy-ide:wife-conv-1',
+      relPath: adminSecretFile,
+      ownerMemberId: 'mem_wife',
+      memberSlug: 'wife',
+    })
+    assert.equal(escapeRead.ok, false, 'Member read_file via shared desktop agentId must be confined to member workspace')
+
+    // #2: resolvePolicyStoreForSession uses member STRICT store, NOT Admin TURBO!
+    const memPolicyCtx = agent.resolvePolicyStoreForSession('agy-ide:wife-conv-1', wifeRoot)
+    assert.equal(memPolicyCtx.isMember, true)
+    assert.equal(memPolicyCtx.disabled, false)
+    assert.notEqual(memPolicyCtx.policyStore, agent.permissionPolicyStore)
+    assert.equal(memPolicyCtx.policyStore.getPolicy().defaultMode, 'strict')
+
+    // #7: markSharedSessionDeleted persists deleted:true across reloads (never resurrects to Admin!)
+    agent.memberIsolation.markSharedSessionDeleted('agy-ide:wife-conv-1')
+    const reloaded = new MemberIsolationManager({ baseDshHome, sharedWorkspacesRoot: sharedRoot })
+    assert.equal(reloaded.getSharedSessionOwner('agy-ide:wife-conv-1')?.deleted, true)
+
+    // #8: Paused member gets disabled policy context & 403 on shared desktop commands
+    agent.memberIsolation.syncAssignedMembers([
+      { id: 'mem_wife', name: 'Wife', slug: 'wife', enabled: false, allowedHarnesses: ['antigravity-ide', 'workbuddy'], permissionMode: 'strict' },
+    ])
+    agent.memberIsolation.registerSharedSessionOwner('workbuddy:wb-paused-1', {
+      ownerMemberId: 'mem_wife',
+      memberSlug: 'wife',
+      workspaceRoot: wifeRoot,
+      harness: 'workbuddy',
+    })
+    const pausedCtx = agent.resolvePolicyStoreForSession('workbuddy:wb-paused-1', wifeRoot)
+    assert.equal(pausedCtx.disabled, true)
+    assert.equal(pausedCtx.policyStore, null)
+    const pausedRes = await agent.handleHubCommand({
+      type: 'stop',
+      agentId: 'workbuddy:wb-paused-1',
+      ownerMemberId: 'mem_wife',
+      memberSlug: 'wife',
+    })
+    assert.equal(pausedRes.ok, false)
+    assert.equal(pausedRes.statusCode, 403)
+    agent.memberIsolation.shutdown()
+  } finally {
+    rmSync(rootTmp, { recursive: true, force: true })
+  }
+
+  // 4. Hub-side audit checks: cliPath redaction, deleteMember pin cleanup, offline prefix harness block, TTS credOverride strip, Siri member scoping, voice speed & Volcengine URLs
+  const { hub, voiceVault, req } = makeHubHarness()
+  await voiceVault.init()
+  const volcAsr = await voiceVault.upsertCredential({
+    provider: 'volcengine_asr',
+    label: '火山路径型 ASR',
+    baseUrl: 'https://openspeech.bytedance.com/api/v3/sauc/bigmodel_async',
+    appId: 'app-123456',
+    accessToken: 'tok-secret-asr',
+  })
+  const volcTts = await voiceVault.upsertCredential({
+    provider: 'volcengine_tts',
+    label: '火山 3.0 TTS',
+    baseUrl: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+    appId: 'app-123456',
+    accessToken: 'tok-secret-tts',
+  })
+  await voiceVault.upsertProfile({
+    name: '火山家庭语音',
+    activate: true,
+    stt: { provider: 'volcengine_asr', credId: volcAsr.credential.id },
+    brain: { provider: 'native', model: 'rule-router' },
+    tts: { provider: 'volcengine_tts', credId: volcTts.credential.id },
+  })
+  await voiceVault.updatePrefs({ speechRate: 1.0 })
+
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: '客厅 Mac mini',
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      agentVersion: '1.2.26',
+      supportsMemberIsolation: true,
+      antigravityStatus: { installed: true, authenticated: true, cliPath: '/Users/secretadmin/.gemini/bin/agy' },
+      tasks: [
+        {
+          id: 'agy-ide:admin-only',
+          harness: 'antigravity-ide',
+          title: '管理员机密',
+          status: 'approval',
+          pendingApproval: { code: 'ADM-999', agentId: 'agy-ide:admin-only', toolName: 'run_command', commandLine: 'echo secret' },
+        },
+      ],
+      approvals: [
+        { code: 'ADM-999', agentId: 'agy-ide:admin-only', toolName: 'run_command', commandLine: 'echo secret' },
+      ],
+    },
+  })
+
+  const createRes = await req('POST', '/api/members', {
+    body: { name: '老爸', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh', 'antigravity-ide'] },
+  })
+  const dad = createRes.json.member
+  const dadAuth = await req('POST', '/api/auth/verify', { token: dad.accessPassword, body: { deviceId: 'dad-iphone-1' } })
+  const dadToken = dadAuth.json.deviceToken
+
+  // #11: antigravityStatus.cliPath redacted from member /api/state
+  const dadState = await req('GET', '/api/state', { token: dadToken })
+  assert.equal(dadState.json.hosts[0].bridgeState.antigravityStatus.installed, true)
+  assert.equal(dadState.json.hosts[0].bridgeState.antigravityStatus.cliPath, undefined, 'cliPath must be redacted from member state')
+
+  // #10: Volcengine path-based SAUC & Seed-TTS 3.0 baseUrl preserved in toMemberPublicState
+  const dadVoiceCfg = await req('GET', '/api/voice/config', { token: dadToken })
+  const cfgStr = JSON.stringify(dadVoiceCfg.json)
+  assert.ok(cfgStr.includes('https://openspeech.bytedance.com/api/v3/sauc/bigmodel_async'))
+  assert.ok(cfgStr.includes('https://voice.cn-beijing.volces.com/api/v3/text-to-speech'))
+  assert.ok(!cfgStr.includes('tok-secret-asr'))
+
+  // #10: Consecutive member voice speed-up increments cleanly using member's current speechRate
+  const speed1 = await req('POST', '/api/voice/turn', { token: dadToken, body: { text: '说快一点', speechRate: 1.0 } })
+  assert.equal(speed1.json.playbackControl.speechRate, 1.25)
+  const speed2 = await req('POST', '/api/voice/turn', { token: dadToken, body: { text: '再快一点', speechRate: 1.25 } })
+  assert.equal(speed2.json.playbackControl.speechRate, 1.5)
+  assert.equal(voiceVault.state.prefs.speechRate, 1.0, 'Admin global speechRate stays untouched')
+
+  // #4: POST /api/voice/tts strips credOverride so member cannot trigger SSRF
+  const ssrfTts = await req('POST', '/api/voice/tts', {
+    token: dadToken,
+    body: {
+      text: 'hi',
+      stageOverride: { provider: 'openai_compat', model: 'tts-1' },
+      credOverride: { provider: 'openai_compat', baseUrl: 'http://127.0.0.1:1/ssrf', apiKey: 'fake' },
+    },
+  })
+  assert.equal(ssrfTts.json.ok, false)
+  assert.ok(!String(ssrfTts.json.error || '').includes('127.0.0.1'), 'credOverride must be stripped before reaching runTts')
+
+  // #9: POST /api/voice/siri-action is member-scoped (cannot approve Admin's ADM-999, CAN approve own DAD-101!)
+  const dadSessId = 'agy-ide:dad-own-1'
+  hub.setSessionOwner('mac-mini', dadSessId, dad.id)
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: '客厅 Mac mini',
+    bridgeState: {
+      agentVersion: '1.2.26',
+      supportsMemberIsolation: true,
+      tasks: [
+        {
+          id: 'agy-ide:admin-only',
+          harness: 'antigravity-ide',
+          title: '管理员机密',
+          status: 'approval',
+          pendingApproval: { code: 'ADM-999', agentId: 'agy-ide:admin-only', toolName: 'run_command', commandLine: 'echo secret' },
+        },
+        {
+          id: dadSessId,
+          harness: 'antigravity-ide',
+          title: '老爸养生食谱',
+          status: 'approval',
+          ownerMemberId: dad.id,
+          pendingApproval: { code: 'DAD-101', agentId: dadSessId, ownerMemberId: dad.id, toolName: 'run_command', commandLine: 'ls .' },
+        },
+      ],
+      approvals: [
+        { code: 'ADM-999', agentId: 'agy-ide:admin-only', toolName: 'run_command', commandLine: 'echo secret' },
+        { code: 'DAD-101', agentId: dadSessId, ownerMemberId: dad.id, toolName: 'run_command', commandLine: 'ls .' },
+      ],
+    },
+  })
+  const siriSteal = await req('POST', '/api/voice/siri-action', {
+    token: dadToken,
+    body: { action: 'approve', hostId: 'mac-mini', code: 'ADM-999' },
+  })
+  assert.equal(siriSteal.status, 200)
+  // Because ADM-999 is invisible to dad, dad only has 1 own approval (DAD-101); verify ADM-999 is NEVER queued!
+  assert.equal(hub.hosts.get('mac-mini').commands.some(c => c.code === 'ADM-999'), false)
+
+  // #13: Offline harness enforcement by ID prefix (dad does NOT have workbuddy!)
+  hub.setSessionOwner('mac-mini', 'workbuddy:dad-old-wb', dad.id)
+  const offlineBlocked = await req('POST', '/api/hosts/mac-mini/command', {
+    token: dadToken,
+    body: { type: 'prompt', agentId: 'workbuddy:dad-old-wb', text: 'bypass' },
+  })
+  assert.equal(offlineBlocked.status, 403)
+  assert.equal(offlineBlocked.json.code, 'MEMBER_HARNESS_FORBIDDEN')
+
+  // #13: deleteMember purges shared desktop sessionPinState cleanly
+  hub.sessionPinState.set(dadSessId, { pinned: true, at: Date.now() })
+  const delMem = await req('DELETE', `/api/members/${dad.id}`)
+  assert.equal(delMem.status, 200)
+  assert.equal(hub.sessionPinState.has(dadSessId), false, 'deleteMember must clean shared desktop pins from sessionPinState')
 })

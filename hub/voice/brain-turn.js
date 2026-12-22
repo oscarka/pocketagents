@@ -30,6 +30,7 @@ export const brainTurnMethods = {
     dryRun = false,
     skipTaskConfirm = false,
     lang = '',
+    speechRate = 0,
     member = null,
   } = {}) {
     const t0 = this.now()
@@ -43,7 +44,8 @@ export const brainTurnMethods = {
     const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { brain: stageOverride } : null)
 
     // 0. 0ms Deterministic Playback & Queue Control Fast-Path (speed up/down, next/prev/repeat/pause)
-    const playbackCtrl = parsePlaybackControlFastPath(userText, prefs.speechRate || 1.0, effectiveLang)
+    const currentSpeechRate = Number(speechRate) > 0 ? Number(speechRate) : (prefs.speechRate || 1.0)
+    const playbackCtrl = parsePlaybackControlFastPath(userText, currentSpeechRate, effectiveLang)
     if (playbackCtrl) {
       if (playbackCtrl.kind === 'set_speed' && !dryRun && !member) {
         await this.vault.updatePrefs({ speechRate: playbackCtrl.speechRate }).catch(() => { })
