@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { buildNormalizedQuestionAnswers } from './bridge.js'
 import { decorateTaskMetadata } from './harness-router.js'
 import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
+import { DSH_SAFE_PROFILE_PATCH_IDS } from './harnesses/dsh-headless-adapter.js'
 import { ClaudeAdapter, isClaudeSessionId } from './harnesses/claude-adapter.js'
 import { CodexAdapter, isCodexSessionId } from './harnesses/codex-adapter.js'
 import { installClaudePermissionHook } from './claude-permission-hook.js'
@@ -113,8 +114,9 @@ function syncFileIfNewer(srcPath, dstPath, { mode = 0o600 } = {}) {
 }
 
 /**
- * Strip admin private MCP servers, Feishu/remote bridges, and custom shell hooks from
- * `cordis.patch.yml` so shared members inherit ONLY model/provider configuration.
+ * Allowlist ONLY safe model/provider config blocks from `cordis.patch.yml` so shared members
+ * inherit model credentials while stripping all `- insert:` blocks, MCP servers, Feishu bridges,
+ * custom hooks, CUA, and private plugins.
  */
 function syncSanitizedDshPatch(srcPath, dstPath) {
   try {
@@ -126,29 +128,27 @@ function syncSanitizedDshPatch(srcPath, dstPath) {
       if (dstStat.mtimeMs >= srcStat.mtimeMs) return false
     }
     const raw = readFileSync(srcPath, 'utf8')
-    const lines = raw.split(/\r?\n/)
+    const blocks = raw.split(/\n(?=- (?:id|insert|delete|remove|update):\s*)/)
     const kept = []
-    let skippingBlock = false
-    for (const line of lines) {
-      if (/^-\s+id:\s*/.test(line)) {
-        const idVal = line.replace(/^-\s+id:\s*/, '').trim().toLowerCase()
-        skippingBlock =
-          idVal.includes('mcp') ||
-          idVal.includes('feishu') ||
-          idVal.includes('pocketagent') ||
-          idVal.includes('hook') ||
-          idVal.includes('remote') ||
-          idVal.includes('relay')
-      }
-      if (!skippingBlock) kept.push(line)
+    for (const block of blocks) {
+      const m = block.match(/^- id:\s*(\S+)/m)
+      if (!m) continue
+      const id = m[1].replace(/['"]/g, '')
+      if (!DSH_SAFE_PROFILE_PATCH_IDS.has(id)) continue
+      kept.push(block.trimEnd())
     }
     mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
-    writeFileSync(dstPath, kept.join('\n'), { mode: 0o600 })
+    writeFileSync(dstPath, kept.length > 0 ? `${kept.join('\n')}\n` : '', { mode: 0o600 })
     tightenFileMode(dstPath, 0o600)
     return true
   } catch {
     return false
   }
+}
+
+function clampMemberPermissionMode(rawMode, fallback = 'sandbox_auto') {
+  const norm = normalizePermissionMode(rawMode, { fallback })
+  return norm === 'strict' ? 'strict' : 'sandbox_auto'
 }
 
 /**
@@ -333,7 +333,7 @@ export class MemberIsolationManager {
         ? raw.allowedHarnesses.map(h => String(h || '').trim().toLowerCase()).filter(h => SUPPORTED_ISOLATED_HARNESSES.has(h))
         : ['dsh']
       const allowedHarnesses = rawHarnesses.length > 0 ? [...new Set(rawHarnesses)] : ['dsh']
-      const permissionMode = normalizePermissionMode(raw.permissionMode, { fallback: 'sandbox_auto' })
+      const permissionMode = clampMemberPermissionMode(raw.permissionMode, 'sandbox_auto')
       const spec = {
         id,
         name: String(raw.name || id).trim().slice(0, 40) || id,
@@ -438,12 +438,12 @@ export class MemberIsolationManager {
         slug: sanitizeSafeSlug(fallbackSlug || memberId, memberId),
         enabled: true,
         allowedHarnesses: ['dsh'],
-        permissionMode: normalizePermissionMode(fallbackPermMode, { fallback: 'sandbox_auto' }),
+        permissionMode: clampMemberPermissionMode(fallbackPermMode, 'sandbox_auto'),
       }
     if (existing) {
       existing.spec = spec
       if (existing.permissionPolicyStore) {
-        const desiredMode = normalizePermissionMode(spec.permissionMode, { fallback: 'sandbox_auto' })
+        const desiredMode = clampMemberPermissionMode(spec.permissionMode, 'sandbox_auto')
         if (existing.permissionPolicyStore.getPolicy?.()?.defaultMode !== desiredMode) {
           existing.permissionPolicyStore.setHostDefaultMode?.(desiredMode)
         }
@@ -466,7 +466,7 @@ export class MemberIsolationManager {
       confinedWorkspaceRoot: workspaceRoot,
       logger: this.logger,
     })
-    const desiredMode = normalizePermissionMode(spec.permissionMode, { fallback: 'sandbox_auto' })
+    const desiredMode = clampMemberPermissionMode(spec.permissionMode, 'sandbox_auto')
     if (permissionPolicyStore.getPolicy?.()?.defaultMode !== desiredMode) {
       permissionPolicyStore.setHostDefaultMode?.(desiredMode)
     }
@@ -971,23 +971,9 @@ export class MemberIsolationManager {
       case 'deny':
       case 'approval': {
         const code = String(cmd.code ?? '').trim().toUpperCase()
-        const allow = type === 'approval' ? cmd.allow !== false : type === 'approve'
+        let allow = type === 'approval' ? cmd.allow !== false : type === 'approve'
         const targetId = String(cmd.agentId ?? '').trim()
         const rawId = stripMemberSessionId(memberId, targetId)
-        const adapter = this._getAdapterForMemberSession(ctx, rawId)
-        if (adapter && typeof adapter.resolveApproval === 'function') {
-          const res = await adapter.resolveApproval({
-            code,
-            allow,
-            optionIndex: cmd.optionIndex,
-            sessionId: rawId,
-            agentId: rawId,
-            answers: cmd.answers,
-            questions: cmd.questions,
-            answerText: cmd.answerText,
-          })
-          return { ...res, ownerMemberId: memberId }
-        }
         const cachedMatch =
           (ctx.cachedApprovals || []).find(
             a =>
@@ -1011,6 +997,50 @@ export class MemberIsolationManager {
           Array.isArray(cmd.answers) ||
           hasObjectAnswers ||
           targetQuestions.length > 0
+
+        // Host-side confinement guard: a shared member can NEVER self-approve out-of-workspace escapes
+        // or high-risk host commands even in `strict` mode! Convert to hard-deny on the host.
+        let blockedByConfinement = false
+        if (allow && !isQuestionInteraction && ctx.permissionPolicyStore?.evaluateApproval) {
+          const evalRes = ctx.permissionPolicyStore.evaluateApproval({
+            harness: cachedMatch?.harness || (isClaudeSessionId(targetRawId) ? 'claude' : isCodexSessionId(targetRawId) ? 'codex' : 'dsh'),
+            conversationId: targetRawId,
+            kind: 'approval',
+            toolName: cachedMatch?.toolName || cmd.toolName || 'tool',
+            commandLine: cachedMatch?.commandLine || cachedMatch?.command || cmd.commandLine || cmd.command || '',
+            targetPath: cachedMatch?.targetPath || cachedMatch?.filePath || cmd.targetPath || '',
+            cwd: cachedMatch?.cwd || ctx.workspaceRoot,
+            confinedWorkspaceRoot: ctx.workspaceRoot,
+          })
+          if (evalRes?.hardDenied) {
+            allow = false
+            blockedByConfinement = true
+          }
+        }
+
+        const adapter = this._getAdapterForMemberSession(ctx, rawId)
+        if (adapter && typeof adapter.resolveApproval === 'function') {
+          const res = await adapter.resolveApproval({
+            code,
+            allow,
+            optionIndex: blockedByConfinement ? 0 : cmd.optionIndex,
+            sessionId: rawId,
+            agentId: rawId,
+            answers: cmd.answers,
+            questions: cmd.questions,
+            answerText: cmd.answerText,
+          })
+          if (blockedByConfinement) {
+            return {
+              ok: false,
+              statusCode: 403,
+              code: 'MEMBER_CONFINEMENT_DENIED',
+              ownerMemberId: memberId,
+              error: '安全策略拦截：共享成员禁止批准越界路径或高危系统命令（已自动拒绝）',
+            }
+          }
+          return { ...res, ownerMemberId: memberId }
+        }
         const isHeadlessIpcApproval =
           !isQuestionInteraction &&
           (code.startsWith('DSHHL-') ||
@@ -1055,13 +1085,22 @@ export class MemberIsolationManager {
           const acpRes = ctx.dshAcpRunner.resolveApproval({
             code,
             allow,
-            optionIndex: cmd.optionIndex,
+            optionIndex: blockedByConfinement ? 0 : cmd.optionIndex,
             answers: normalizedAnswers,
             questions: targetQuestions,
             agentId: targetRawId,
             callId: targetCallId,
           })
           if (acpRes?.ok) await markMemberDshSettled([acpRes.code])
+          if (blockedByConfinement) {
+            return {
+              ok: false,
+              statusCode: 403,
+              code: 'MEMBER_CONFINEMENT_DENIED',
+              ownerMemberId: memberId,
+              error: '安全策略拦截：共享成员禁止批准越界路径或高危系统命令（已自动拒绝）',
+            }
+          }
           return {
             ...acpRes,
             ownerMemberId: memberId,
@@ -1297,14 +1336,14 @@ export class MemberIsolationManager {
       case 'list_files': {
         const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, cmd.cwd || '', memberSlug)
         if (!cwdCheck.ok) return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
-        const out = await listWorkspaceFiles(cwdCheck.rootCwd, String(cmd.path || ''))
+        const out = await listWorkspaceFiles(cwdCheck.rootCwd, String(cmd.subDir ?? cmd.path ?? ''))
         return { ...out, ownerMemberId: memberId }
       }
 
       case 'read_file': {
         const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, cmd.cwd || '', memberSlug)
         if (!cwdCheck.ok) return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
-        const out = await readWorkspaceFile(cwdCheck.rootCwd, String(cmd.path || ''), {
+        const out = await readWorkspaceFile(cwdCheck.rootCwd, String(cmd.relPath ?? cmd.path ?? ''), {
           extraRoots: [],
           sessionReferencedFiles: new Set(),
           strictRootDenied: true,

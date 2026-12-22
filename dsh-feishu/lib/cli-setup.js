@@ -1129,7 +1129,8 @@ Options:
   if (platform === 'win32') {
     const userName = env.USERNAME || env.USER || ''
     if (userName) {
-      await execImpl('icacls', [envFile, '/inheritance:r', '/grant:r', `${userName}:(R,W)`], { timeout: 4000 }).catch(() => { })
+      const principal = env.USERDOMAIN ? `${env.USERDOMAIN}\\${userName}` : userName
+      await execImpl('icacls', [envFile, '/inheritance:r', '/grant:r', `${principal}:(R,W)`], { timeout: 4000 }).catch(() => { })
     }
   }
 

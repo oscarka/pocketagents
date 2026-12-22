@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { dirname } from 'node:path'
 import { Readable } from 'node:stream'
 import { assertSafeVoiceTargetUrl, isBlockedVoiceBaseUrl, maskSecret } from './voice-vault.js'
+import { fetchWithTimeout } from './voice/provider-helpers.js'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const MAX_CACHED_PANELS = 240
@@ -769,16 +770,19 @@ export class GoalCopilotBridge {
       } catch {
         return { ok: false, error: '已拦截不安全的插件地址（SSRF 防护）' }
       }
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs)
       try {
-        const resp = await this.fetch(targetUrl, {
-          method,
-          redirect: 'error',
-          headers: this._buildPluginHeaders(plugin, body ? { 'Content-Type': 'application/json' } : {}),
-          body: body ? JSON.stringify(body) : undefined,
-          signal: ctrl.signal,
-        })
+        const resp = await fetchWithTimeout(
+          this.fetch,
+          targetUrl,
+          {
+            method,
+            allowLocal: true,
+            maxBytes: 2 * 1024 * 1024,
+            headers: this._buildPluginHeaders(plugin, body ? { 'Content-Type': 'application/json' } : {}),
+            body: body ? JSON.stringify(body) : undefined,
+          },
+          timeoutMs,
+        )
         const data = await resp.json().catch(() => ({}))
         if (resp.ok) {
           return { ok: true, status: resp.status, data }
@@ -795,8 +799,6 @@ export class GoalCopilotBridge {
           offline: true,
           error: err?.name === 'AbortError' ? '连接插件超时' : (err?.message || '无法连接外挂插件'),
         }
-      } finally {
-        clearTimeout(timer)
       }
     }
     return lastFailure || { ok: false, offline: true, error: '无法连接外挂插件' }
@@ -826,15 +828,27 @@ export class GoalCopilotBridge {
         error: '已拦截不安全的地址（SSRF 防护）',
       }
     }
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), 2200)
+    // Never transmit a stored plugin's Authorization authToken to a different origin when testing an overrideUrl
+    let allowSavedAuth = !rawCandidate
+    if (rawCandidate && plugin?.pluginUrl) {
+      try {
+        allowSavedAuth = new URL(targetUrl).origin === new URL(plugin.pluginUrl).origin
+      } catch {
+        allowSavedAuth = false
+      }
+    }
     try {
-      const resp = await this.fetch(`${targetUrl}/health`, {
-        method: 'GET',
-        redirect: 'error',
-        headers: this._buildPluginHeaders(plugin),
-        signal: ctrl.signal,
-      })
+      const resp = await fetchWithTimeout(
+        this.fetch,
+        `${targetUrl}/health`,
+        {
+          method: 'GET',
+          allowLocal: true,
+          maxBytes: 512 * 1024,
+          headers: allowSavedAuth ? this._buildPluginHeaders(plugin) : { Accept: 'application/json' },
+        },
+        2200,
+      )
       const data = await resp.json().catch(() => ({}))
       const connected = Boolean(resp.ok && data?.ok)
       const detail = connected
@@ -864,8 +878,6 @@ export class GoalCopilotBridge {
         detail: null,
         error: err?.name === 'AbortError' ? '连接超时（请确认外挂服务已启动）' : '外挂服务未启动或不可达',
       }
-    } finally {
-      clearTimeout(timer)
     }
   }
 

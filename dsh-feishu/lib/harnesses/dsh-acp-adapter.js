@@ -161,6 +161,15 @@ export function buildDshAcpPatchFile(dshHome) {
   return patchPath
 }
 
+function extractTargetPathFromRawInput(rawInput) {
+  if (!rawInput || typeof rawInput !== 'object') return ''
+  for (const key of ['file_path', 'filePath', 'target_path', 'targetPath', 'notebook_path', 'path', 'directory', 'dir']) {
+    const val = rawInput[key]
+    if (typeof val === 'string' && val.trim()) return val.trim().slice(0, 800)
+  }
+  return ''
+}
+
 function extractCommandFromRawInput(rawInput) {
   if (!rawInput) return ''
   if (typeof rawInput === 'string') return rawInput.trim().slice(0, 800)
@@ -353,14 +362,36 @@ export class DshAcpRunner {
         if (!code || !sessionId) return
         const sessMeta = this.loadedSessions.get(sessionId) || this.activeTurns.get(sessionId) || {}
         const cwd = parsed.cwd || sessMeta.cwd || ''
+        const targetPath = String(
+          parsed.targetPath || parsed.filePath || parsed.file_path || parsed.path || '',
+        ).trim()
         const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
           harness: 'dsh',
           conversationId: sessionId,
           kind: 'approval',
           toolName: parsed.toolName || 'tool',
-          commandLine: parsed.reason || '',
+          commandLine: parsed.commandLine || parsed.reason || '',
+          targetPath,
           cwd,
         }) || null
+        if (policyDecision?.hardDenied) {
+          this._writeQuestionResponseSync({
+            code,
+            targetEngine: 'dsh-acp',
+            callId: String(parsed.callId || ''),
+            agentId: sessionId,
+            toolName: parsed.toolName || 'tool',
+            allow: false,
+            decision: 'rejected',
+            optionIndex: 0,
+          })
+          this._removePendingQuestionFromDiskSync({
+            code,
+            callId: String(parsed.callId || ''),
+            agentId: sessionId,
+          })
+          return
+        }
         if (policyDecision?.autoApprove) {
           const written = this._writeQuestionResponseSync({
             code,
@@ -670,6 +701,9 @@ export class DshAcpRunner {
       } catch { }
       killProcessTree(proc)
     }
+    try {
+      this.fallbackRunner?.shutdown?.()
+    } catch { }
   }
 
   _sendMessage(obj) {
@@ -771,6 +805,7 @@ export class DshAcpRunner {
             toolName: String(update.title || 'tool'),
             rawInput: update.rawInput,
             commandLine: extractCommandFromRawInput(update.rawInput),
+            targetPath: extractTargetPathFromRawInput(update.rawInput),
             reason: extractReasonFromRawInput(update.rawInput, update.title),
           })
           while (this.toolCallsByKey.size > 200) {
@@ -799,6 +834,7 @@ export class DshAcpRunner {
       const code = `DSHACP-${cleanSid}-${cleanCid}`
       const toolName = toolInfo?.toolName || 'tool'
       const commandLine = toolInfo?.commandLine || ''
+      const targetPath = toolInfo?.targetPath || extractTargetPathFromRawInput(msg.params?.toolCall?.rawInput)
       const reason = toolInfo?.reason || commandLine || '请求执行越权工具操作'
       const cwd = sessMeta.cwd || ''
       const project = cwd ? basename(cwd) : 'dsh'
@@ -809,8 +845,21 @@ export class DshAcpRunner {
         kind: 'approval',
         toolName,
         commandLine,
+        targetPath,
         cwd,
       }) || null
+
+      if (policyDecision?.hardDenied) {
+        const rejectOptId =
+          options.find(o => o?.kind === 'reject_once' || o?.optionId === 'reject-once' || /reject|deny/i.test(o?.kind || o?.optionId || ''))?.optionId
+          || 'reject-once'
+        this._sendMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { outcome: { outcome: 'selected', optionId: rejectOptId } },
+        })
+        return
+      }
 
       if (policyDecision?.autoApprove) {
         const allowOptId =

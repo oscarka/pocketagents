@@ -54,7 +54,7 @@ export function TopBar() {
         if (el) applyLangToDom(el, lang);
       }
     }
-  }, [hubRole, memberHostCount, lanBannerDismissed]);
+  }, [hubRole, memberHostCount, lanBannerDismissed, walkState.active]);
 
   return (
     <Fragment>

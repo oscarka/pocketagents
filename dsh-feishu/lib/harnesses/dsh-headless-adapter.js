@@ -92,8 +92,8 @@ export function isDshSessionActivelyWriting(
       return false
     }
 
-    // Even when mtime is minutes or hours old (e.g. a long `sleep 300`, `npm test`, or build tool call),
-    // always inspect the tail events of the session log before considering the session idle.
+    // Within the mid-turn window (45s), inspect the tail events of the session log
+    // before considering the session idle; beyond midTurnWindowMs, treat stale locks as reclaimable.
     const rawText = hasZstd ? decompressZstdTailText(readFileSync(zstdPath), 8) : readFileSync(jsonlPath, 'utf8')
     if (!rawText) {
       // If file is compressed/unreadable mid-flush, treat as active if session.lock exists or recently modified
@@ -1363,6 +1363,14 @@ export class DshHeadlessRunner {
         }
       }, 650)
     })
+  }
+
+  shutdown() {
+    for (const [id, entry] of this.activeProcs.entries()) {
+      const proc = entry?.proc || entry
+      try { killProcessTree(proc) } catch { }
+      this.activeProcs.delete(id)
+    }
   }
 }
 

@@ -488,9 +488,12 @@ export const healthAndModelMethods = {
 
     if (provider === 'gemini') {
       const base = String(cred.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '')
-      const url = `${base}/models?key=${encodeURIComponent(cred.apiKey)}`
+      const url = `${base}/models`
       try {
-        const resp = await fetchWithTimeout(this.fetch, url, { method: 'GET' }, 12_000)
+        const resp = await fetchWithTimeout(this.fetch, url, {
+          method: 'GET',
+          headers: { 'x-goog-api-key': cred.apiKey },
+        }, 12_000)
         const data = await resp.json().catch(() => null)
         if (!resp.ok || !Array.isArray(data?.models)) {
           return { ok: false, error: `拉取失败 (HTTP ${resp.status})`, models: [] }

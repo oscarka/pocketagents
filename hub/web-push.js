@@ -10,6 +10,7 @@ import {
   sign,
   verify,
 } from 'node:crypto'
+import { assertSafeVoiceTargetUrl } from './voice-vault.js'
 
 /**
  * Generate or restore VAPID ECDSA P-256 keypair for W3C Web Push (RFC 8292).
@@ -242,6 +243,47 @@ export function decryptWebPushPayload(encryptedBody, clientEcdh, authSecretBuf) 
   return unpadded.toString('utf8')
 }
 
+const KNOWN_PUSH_ERROR_REASONS = new Set([
+  'Unregistered',
+  'BadDeviceToken',
+  'VapidPkHashMismatch',
+  'PayloadTooLarge',
+  'ExpiredSubscription',
+  'NotRegistered',
+])
+
+async function readBoundedText(res, maxBytes = 4096) {
+  if (!res) return ''
+  try {
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader()
+      const chunks = []
+      let total = 0
+      try {
+        while (total < maxBytes) {
+          const { done, value } = await reader.read()
+          if (done) break
+          const buf = Buffer.from(value)
+          const remaining = maxBytes - total
+          chunks.push(buf.length > remaining ? buf.subarray(0, remaining) : buf)
+          total += Math.min(buf.length, remaining)
+          if (total >= maxBytes) {
+            await reader.cancel().catch(() => {})
+            break
+          }
+        }
+      } finally {
+        reader.releaseLock?.()
+      }
+      return Buffer.concat(chunks).toString('utf8')
+    }
+    if (typeof res.text === 'function') {
+      return String(await res.text()).slice(0, maxBytes)
+    }
+  } catch {}
+  return ''
+}
+
 /**
  * Send an encrypted Web Push notification to a subscriber endpoint (e.g. web.push.apple.com).
  */
@@ -249,42 +291,61 @@ export async function sendWebPushNotification(
   subscription,
   payloadObj,
   vapidKeys,
-  { fetchImpl = globalThis.fetch, urgency = 'high', ttl = 3600 } = {},
+  { fetchImpl = globalThis.fetch, urgency = 'high', ttl = 3600, timeoutMs = 8000 } = {},
 ) {
   if (!subscription?.endpoint || !subscription?.keys) {
     return { ok: false, status: 400, error: 'Invalid push subscription object' }
+  }
+  if (fetchImpl === globalThis.fetch) {
+    try {
+      await assertSafeVoiceTargetUrl(subscription.endpoint, { allowLocal: false, resolveDns: true })
+    } catch {
+      return { ok: false, status: 403, expired: false, reason: '', error: 'Blocked unsafe push endpoint' }
+    }
   }
   const payloadStr = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj)
   const { body } = encryptWebPushPayload(payloadStr, subscription.keys)
   const { authorization } = createVapidHeaders(subscription.endpoint, vapidKeys)
 
-  const res = await fetchImpl(subscription.endpoint, {
-    method: 'POST',
-    headers: {
-      authorization,
-      'content-encoding': 'aes128gcm',
-      'content-type': 'application/octet-stream',
-      'content-length': String(body.length),
-      ttl: String(ttl),
-      urgency,
-    },
-    body,
-  })
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, Number(timeoutMs) || 8000))
+  timer.unref?.()
+  let res
+  try {
+    res = await fetchImpl(subscription.endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      signal: ctrl.signal,
+      headers: {
+        authorization,
+        'content-encoding': 'aes128gcm',
+        'content-type': 'application/octet-stream',
+        'content-length': String(body.length),
+        ttl: String(ttl),
+        urgency,
+      },
+      body,
+    })
+  } finally {
+    clearTimeout(timer)
+  }
 
   const ok = res.status >= 200 && res.status < 300
   let reason = ''
-  if (!ok && typeof res.text === 'function') {
-    try {
-      const raw = await res.text()
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw)
-          reason = String(parsed?.reason || parsed?.message || parsed?.error || '').trim()
-        } catch {
-          reason = String(raw).trim().slice(0, 120)
-        }
+  if (!ok) {
+    const raw = await readBoundedText(res, 4096)
+    if (raw) {
+      let candidate = ''
+      try {
+        const parsed = JSON.parse(raw)
+        candidate = String(parsed?.reason || parsed?.message || parsed?.error || '').trim()
+      } catch {
+        candidate = String(raw).trim().slice(0, 64)
       }
-    } catch {}
+      if (KNOWN_PUSH_ERROR_REASONS.has(candidate)) {
+        reason = candidate
+      }
+    }
   }
 
   const expired =
@@ -292,7 +353,9 @@ export async function sendWebPushNotification(
     res.status === 410 ||
     reason === 'Unregistered' ||
     reason === 'BadDeviceToken' ||
-    reason === 'VapidPkHashMismatch'
+    reason === 'VapidPkHashMismatch' ||
+    reason === 'NotRegistered' ||
+    reason === 'ExpiredSubscription'
 
   return {
     ok,

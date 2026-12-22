@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   appendFileSync,
@@ -17,6 +17,10 @@ import { promisify } from 'node:util'
 import {
   extractAlwaysAllowCandidate,
 } from '../permission-policy.js'
+import {
+  buildPlatformSpawnSpec,
+  killProcessTree,
+} from './dsh-headless-adapter.js'
 import {
   capSessionsPreservingImportant,
   getSessionSyncHarnessLimit,
@@ -93,16 +97,50 @@ export function toRawClaudeId(id = '') {
 
 export function findClaudeBinary(customPath = '') {
   const home = homedir()
+  const isWin = process.platform === 'win32'
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming')
+  const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')
   const candidates = [
     customPath,
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude',
-    join(home, '.local/bin/claude'),
-    join(home, '.claude/local/claude'),
+    process.env.CLAUDE_BIN,
+    process.env.CLAUDE_CLI_PATH,
+    ...(isWin
+      ? [
+          join(home, '.local', 'bin', 'claude.exe'),
+          join(localAppData, 'Programs', 'claude', 'claude.exe'),
+          join(localAppData, 'AnthropicClaude', 'claude.exe'),
+          join(appData, 'npm', 'claude.cmd'),
+          join(localAppData, 'pnpm', 'claude.cmd'),
+          join(home, '.volta', 'bin', 'claude.exe'),
+          join(home, '.bun', 'bin', 'claude.exe'),
+          join(home, '.claude', 'local', 'claude.exe'),
+          join(home, '.claude', 'local', 'claude.cmd'),
+        ]
+      : [
+          '/opt/homebrew/bin/claude',
+          '/usr/local/bin/claude',
+          join(home, '.local/bin/claude'),
+          join(home, '.claude/local/claude'),
+        ]),
   ].filter(Boolean)
   for (const p of candidates) {
     if (existsSync(p)) return p
   }
+  try {
+    const out = execFileSync(isWin ? 'where' : 'which', ['claude'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+      ...(isWin ? { windowsHide: true } : {}),
+    })
+    const lines = String(out || '').trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    if (isWin) {
+      const preferred = lines.find(p => /\.(?:exe|cmd|bat)$/i.test(p) && existsSync(p))
+      if (preferred) return preferred
+    }
+    const first = lines.find(p => existsSync(p))
+    if (first) return first
+  } catch { }
   return ''
 }
 
@@ -665,7 +703,9 @@ export class ClaudeAdapter {
         message: '已在电脑端启动新的 Claude Code 任务',
       }
     }
-    const child = this.spawnImpl(bin, args, {
+    const spec = buildPlatformSpawnSpec(bin, args)
+    const child = this.spawnImpl(spec.command, spec.args, {
+      ...spec.spawnOptions,
       cwd: cwd && existsSync(cwd) ? cwd : homedir(),
       env: buildCleanClaudeEnv(this.claudeHome, this.dshHome),
       stdio: 'ignore',
@@ -736,7 +776,9 @@ export class ClaudeAdapter {
         message: `已在 Claude Code 会话 (${rawId.slice(0, 8)}) 中继续执行`,
       }
     }
-    const child = this.spawnImpl(bin, args, {
+    const spec = buildPlatformSpawnSpec(bin, args)
+    const child = this.spawnImpl(spec.command, spec.args, {
+      ...spec.spawnOptions,
       cwd: cwd && existsSync(cwd) ? cwd : homedir(),
       env: buildCleanClaudeEnv(this.claudeHome, this.dshHome),
       stdio: 'ignore',
@@ -821,5 +863,12 @@ export class ClaudeAdapter {
     const rawId = toRawClaudeId(sessionId)
     this.deletedIds.add(rawId)
     return { ok: true }
+  }
+
+  shutdown() {
+    for (const child of this.activeRuns.values()) {
+      try { killProcessTree(child) } catch { }
+    }
+    this.activeRuns.clear()
   }
 }

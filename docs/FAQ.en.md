@@ -28,7 +28,10 @@ Yes. Tasks run on your machine; the hub only relays. Sleep or shutdown and the p
 
 ## Windows?
 
-Untested. The one-command setup targets macOS (LaunchAgent) and Linux. On Windows you'd start the daemon manually.
+**Yes — Windows 10 & 11 are fully supported (zero Admin privileges required).**
+
+- Same-Wi-Fi local tryout: run `npx pocketagents` in PowerShell (automatically filters out WSL/Clash/VMware virtual adapters when building the LAN QR code).
+- Cloud Hub enrollment: run the PowerShell 1-liner (`/install.ps1`) or cross-platform `npx pocketagents setup --url <hub> --code <code>`, which sets up silent background execution (no console window), login auto-start, and NTFS junction DSH bridge registration.
 
 ## Do I have to deploy the hub to a cloud?
 
@@ -46,13 +49,13 @@ No. Where the hub lives decides where your phone can reach it:
 
 ## Is Railway free?
 
-Not for an always-on process.
+Not permanently free, though pricing is predictable:
 
-- 30-day trial with a one-time $5 credit
-- After that, the Free plan gives **$1 per month**
-- This hub needs ~0.5 GB resident, which is roughly **$5/month** on Railway
+- New accounts receive a **30-day $5 trial credit** (~1 month free)
+- After the trial, the Free plan includes **$1/month**, which typically runs out in ~15–20 days when a host daemon keeps the Hub awake 24/7
+- For always-on 24/7 hosting, budget for **Hobby ($5/month flat)** — PocketAgents typically consumes only ~$1.5–$2.5/mo inside that $5 included credit, with zero overage
 
-Budget for Hobby ($5/mo). Don't treat it as free hosting — the service stops when credit runs out.
+If you prefer zero monthly fee, host the Hub on an existing VPS/NAS or run `npx pocketagents` locally on same Wi-Fi.
 
 ## Does Tailscale work from China?
 

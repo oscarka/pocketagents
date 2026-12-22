@@ -3059,6 +3059,7 @@ async function resolveWorkspaceOrArtifactFile(
     isStream = false,
     strictRootDenied = false,
     strictWorkspaceOnly = false,
+    scopedTicket = false,
   } = {},
 ) {
   const originalRel = String(relPath || '').trim()
@@ -3151,8 +3152,10 @@ async function resolveWorkspaceOrArtifactFile(
       }
       // Also allow reading mobile-uploaded images and safe documents inside any `<workspace>/.dsh-uploads/` under user home
       // even if a historical message belongs to a session whose workspace root moved or wasn't bound yet.
+      // Disabled for scoped HTML sandbox tickets (`mt2`/`mt4`) to prevent cross-workspace leakage.
       if (
         !matchedRoot &&
+        !scopedTicket &&
         !isHiddenDotfile &&
         (IMAGE_MIME[extCand] || SAFE_EXTERNAL_MEDIA_OR_DOC_EXT.has(extCand) || DOCUMENT_MIME[extCand]) &&
         candidateReal.includes(`${sep}.dsh-uploads${sep}`)
@@ -3200,7 +3203,7 @@ async function resolveWorkspaceOrArtifactFile(
     try {
       realFile = await resolveSafeTarget(root, targetFile)
     } catch (directErr) {
-      if (!strictWorkspaceOnly && String(directErr?.message || '') === '文件或目录不存在') {
+      if (!strictWorkspaceOnly && !scopedTicket && String(directErr?.message || '') === '文件或目录不存在') {
         const subHit = await findRelativeFileInWorkspaceSubdirs(root, rawRel, {
           sessionReferencedFiles,
           isStream,
@@ -4246,6 +4249,7 @@ export async function prepareWorkspaceFileStream(
     sessionReferencedFiles = null,
     strictRootDenied = false,
     strictWorkspaceOnly = false,
+    scopedTicket = false,
     maxChunkBytes = DEFAULT_STREAM_CHUNK_BYTES,
     execImpl = execFileAsync,
     platform = process.platform,
@@ -4256,6 +4260,7 @@ export async function prepareWorkspaceFileStream(
     sessionReferencedFiles,
     strictRootDenied,
     strictWorkspaceOnly,
+    scopedTicket,
     isStream: true,
   })
   if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
@@ -4640,6 +4645,7 @@ export async function prepareWorkspaceHlsRequest(
     sessionReferencedFiles = null,
     strictRootDenied = false,
     strictWorkspaceOnly = false,
+    scopedTicket = false,
     execImpl = execFileAsync,
     spawnImpl = undefined,
     platform = process.platform,
@@ -4651,6 +4657,7 @@ export async function prepareWorkspaceHlsRequest(
       sessionReferencedFiles,
       strictRootDenied,
       strictWorkspaceOnly,
+      scopedTicket,
     })
     if (!resolved.ok) return { ok: false, status: resolved.status || 404, error: resolved.error }
     const { realFile, info, ext } = resolved

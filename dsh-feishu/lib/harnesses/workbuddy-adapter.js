@@ -7,6 +7,7 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { execFile, execFileSync, spawn as cpSpawn } from 'node:child_process'
 import { decorateTaskMetadata, DEFAULT_HARNESS_CAPABILITIES } from '../harness-router.js'
+import { buildPlatformSpawnSpec } from './dsh-headless-adapter.js'
 import {
   capSessionsPreservingImportant,
   getSessionSyncHarnessLimit,
@@ -186,24 +187,39 @@ export function getWorkBuddySidecarSocketPath(workbuddyHome = getWorkBuddyHome()
 
 export function findWorkBuddyBinary() {
   const home = os.homedir()
+  const isWin = process.platform === 'win32'
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
   const candidates = [
     process.env.WORKBUDDY_BIN,
     process.env.CODEBUDDY_BIN,
-    '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy',
-    path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy'),
-    '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy-lowmem',
-    path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy-lowmem'),
-    '/Applications/WorkBuddy.app/Contents/Resources/app/node_modules/@tencent/codebuddy-cli/bin/codebuddy',
-    '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/node_modules/@tencent/codebuddy-cli/bin/codebuddy',
-    path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app/node_modules/@tencent/codebuddy-cli/bin/codebuddy'),
-    path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/node_modules/@tencent/codebuddy-cli/bin/codebuddy'),
-    '/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy',
-    path.join(home, 'Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy'),
-    path.join(home, '.workbuddy', 'bin', 'codebuddy'),
-    path.join(home, '.codebuddy', 'bin', 'codebuddy'),
-    '/opt/homebrew/bin/codebuddy',
-    '/usr/local/bin/codebuddy',
-    '/usr/bin/codebuddy',
+    ...(isWin
+      ? [
+          path.join(localAppData, 'Programs', 'WorkBuddy', 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy.exe'),
+          path.join(localAppData, 'Programs', 'WorkBuddy', 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy.cmd'),
+          path.join(appData, 'npm', 'codebuddy.cmd'),
+          path.join(appData, 'npm', 'workbuddy.cmd'),
+          path.join(localAppData, 'pnpm', 'codebuddy.cmd'),
+          path.join(home, '.workbuddy', 'bin', 'codebuddy.exe'),
+          path.join(home, '.codebuddy', 'bin', 'codebuddy.exe'),
+        ]
+      : [
+          '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy',
+          path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy'),
+          '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy-lowmem',
+          path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy-lowmem'),
+          '/Applications/WorkBuddy.app/Contents/Resources/app/node_modules/@tencent/codebuddy-cli/bin/codebuddy',
+          '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/node_modules/@tencent/codebuddy-cli/bin/codebuddy',
+          path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app/node_modules/@tencent/codebuddy-cli/bin/codebuddy'),
+          path.join(home, 'Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/node_modules/@tencent/codebuddy-cli/bin/codebuddy'),
+          '/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy',
+          path.join(home, 'Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy'),
+          path.join(home, '.workbuddy', 'bin', 'codebuddy'),
+          path.join(home, '.codebuddy', 'bin', 'codebuddy'),
+          '/opt/homebrew/bin/codebuddy',
+          '/usr/local/bin/codebuddy',
+          '/usr/bin/codebuddy',
+        ]),
   ].filter(Boolean)
 
   for (const candidate of candidates) {
@@ -216,11 +232,16 @@ export function findWorkBuddyBinary() {
 
   for (const binName of ['codebuddy', 'workbuddy']) {
     try {
-      const resolved = execFileSync(process.platform === 'win32' ? 'where' : 'which', [binName], {
+      const out = execFileSync(isWin ? 'where' : 'which', [binName], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 1500,
-      }).trim().split(/\r?\n/)[0]
+        ...(isWin ? { windowsHide: true } : {}),
+      })
+      const lines = String(out || '').trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+      const resolved = (isWin ? lines.find(p => /\.(?:exe|cmd|bat)$/i.test(p) && fs.existsSync(p)) : null)
+        || lines.find(p => fs.existsSync(p))
+        || ''
       if (resolved && fs.existsSync(resolved)) return resolved
     } catch {
       // ignore
@@ -1415,10 +1436,15 @@ export class WorkBuddyAdapter {
       const cliProductConfigPath = this._ensureCliProductConfigPath()
       try {
         this.logger?.log?.(`[dsh-feishu] 🐼 Spawning WorkBuddy ACP server on 127.0.0.1:${port} (cwd: ${spawnCwd})...`)
-        const proc = this.spawnImpl(
+        const spawnSpec = buildPlatformSpawnSpec(
           this.binaryPath,
           ['--serve', '--host', '127.0.0.1', '--port', String(port), '--auth', 'none'],
+        )
+        const proc = this.spawnImpl(
+          spawnSpec.command,
+          spawnSpec.args,
           {
+            ...spawnSpec.spawnOptions,
             cwd: spawnCwd,
             env: {
               ...buildCleanWorkBuddyEnv(),
@@ -2186,6 +2212,7 @@ export class WorkBuddyAdapter {
             Accept: 'application/json',
             'x-codebuddy-request': '1',
           },
+          ...(typeof AbortSignal?.timeout === 'function' ? { signal: AbortSignal.timeout(8000) } : {}),
         },
       )
       if (!res.ok) return null

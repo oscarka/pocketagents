@@ -3,7 +3,7 @@ import dns from 'node:dns'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 import tls from 'node:tls'
-import { getCachedSafeVoiceIpv4 } from './voice-vault.js'
+import { getCachedSafeVoiceAddress, isBlockedVoiceIp, shouldAllowLocalVoiceUrls } from './voice-vault.js'
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const DEFAULT_MAX_PAYLOAD = 4 * 1024 * 1024
@@ -403,29 +403,48 @@ export function connectWebSocket(rawUrl, { headers = {}, timeoutMs = 15_000, max
       socket.write(headerLines.join('\r\n'))
     }
 
-    const cachedIpv4 = net.isIP(host) === 0 ? getCachedSafeVoiceIpv4(host) : ''
+    const allowLocal = shouldAllowLocalVoiceUrls()
+    const cachedAddr = net.isIP(host) === 0 ? getCachedSafeVoiceAddress(host, { allowLocal }) : null
     const wsLookup = (hostname, opts, cb) => {
       const fn = typeof opts === 'function' ? opts : cb
       const lookupOpts = typeof opts === 'function' ? {} : (opts || {})
-      const hit = getCachedSafeVoiceIpv4(hostname)
+      const hit = getCachedSafeVoiceAddress(hostname, { allowLocal })
       if (hit) {
+        if (isBlockedVoiceIp(hit.address, { allowLocal })) {
+          queueMicrotask(() => fn(new Error(`Blocked WebSocket URL resolving to disallowed IP (${hit.address})`)))
+          return
+        }
         if (lookupOpts.all) {
-          queueMicrotask(() => fn(null, [{ address: hit, family: 4 }]))
+          queueMicrotask(() => fn(null, [{ address: hit.address, family: hit.family }]))
         } else {
-          queueMicrotask(() => fn(null, hit, 4))
+          queueMicrotask(() => fn(null, hit.address, hit.family))
         }
         return
       }
-      dns.lookup(hostname, { ...lookupOpts, family: 4 }, (err4, addr4, fam4) => {
-        if (!err4) {
-          fn(null, addr4, fam4)
+      const validateAndReply = (err, addr, fam) => {
+        if (err) {
+          fn(err)
           return
         }
-        dns.lookup(hostname, lookupOpts, fn)
+        const list = Array.isArray(addr) ? addr.map(a => a?.address) : [addr]
+        for (const ip of list) {
+          if (ip && isBlockedVoiceIp(ip, { allowLocal })) {
+            fn(new Error(`Blocked WebSocket URL resolving to disallowed IP (${ip})`))
+            return
+          }
+        }
+        fn(null, addr, fam)
+      }
+      dns.lookup(hostname, { ...lookupOpts, family: 4 }, (err4, addr4, fam4) => {
+        if (!err4) {
+          validateAndReply(null, addr4, fam4)
+          return
+        }
+        dns.lookup(hostname, lookupOpts, validateAndReply)
       })
     }
 
-    const connectHost = cachedIpv4 || host
+    const connectHost = cachedAddr ? cachedAddr.address : host
     socket = isSecure
       ? tls.connect(
           {
@@ -433,7 +452,7 @@ export function connectWebSocket(rawUrl, { headers = {}, timeoutMs = 15_000, max
             port,
             servername: host,
             rejectUnauthorized: true,
-            ...(cachedIpv4 ? {} : { lookup: wsLookup }),
+            ...(cachedAddr ? {} : { lookup: wsLookup }),
           },
           onConnected,
         )
@@ -441,7 +460,7 @@ export function connectWebSocket(rawUrl, { headers = {}, timeoutMs = 15_000, max
           {
             host: connectHost,
             port,
-            ...(cachedIpv4 ? {} : { lookup: wsLookup }),
+            ...(cachedAddr ? {} : { lookup: wsLookup }),
           },
           onConnected,
         )

@@ -249,7 +249,7 @@ const BLOCKED_METADATA_HOSTS = new Set([
   '::',
 ])
 
-function shouldAllowLocalVoiceUrls() {
+export function shouldAllowLocalVoiceUrls() {
   if (process.env.VOICE_ALLOW_LOCAL_URLS === '1' || process.env.VOICE_ALLOW_LOCAL_URLS === 'true') {
     return true
   }
@@ -350,18 +350,29 @@ export function clearSafeVoiceDnsCache() {
   safeVoiceDnsCache.clear()
 }
 
-export function getCachedSafeVoiceIpv4(rawHost = '', { allowLocal = shouldAllowLocalVoiceUrls() } = {}) {
+export function getCachedSafeVoiceAddress(rawHost = '', { allowLocal = shouldAllowLocalVoiceUrls() } = {}) {
   const host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-  if (!host) return ''
-  if (isIP(host) === 4) return host
+  if (!host) return null
+  const ipVer = isIP(host)
+  if (ipVer === 4 || ipVer === 6) {
+    if (isBlockedVoiceIp(host, { allowLocal })) return null
+    return { address: host, family: ipVer }
+  }
   const cacheKey = `${allowLocal ? 'local' : 'public'}:${host}`
   const hit = safeVoiceDnsCache.get(cacheKey)
-  if (!hit) return ''
+  if (!hit) return null
   if (Date.now() > hit.expiresAt) {
     safeVoiceDnsCache.delete(cacheKey)
-    return ''
+    return null
   }
-  return hit.ipv4 || ''
+  if (hit.ipv4) return { address: hit.ipv4, family: 4 }
+  if (hit.ipv6) return { address: hit.ipv6, family: 6 }
+  return null
+}
+
+export function getCachedSafeVoiceIpv4(rawHost = '', { allowLocal = shouldAllowLocalVoiceUrls() } = {}) {
+  const hit = getCachedSafeVoiceAddress(rawHost, { allowLocal })
+  return hit && hit.family === 4 ? hit.address : ''
 }
 
 export async function assertSafeVoiceTargetUrl(
@@ -390,17 +401,21 @@ export async function assertSafeVoiceTargetUrl(
   try {
     const records = await dnsLookup(host, { all: true })
     let firstIpv4 = ''
+    let firstIpv6 = ''
     for (const rec of records || []) {
       if (rec?.address && isBlockedVoiceIp(rec.address, { allowLocal })) {
         throw new Error(`Blocked Voice API URL resolving to disallowed IP (${rec.address})`)
       }
       if (!firstIpv4 && rec?.address && (rec.family === 4 || isIP(rec.address) === 4)) {
         firstIpv4 = rec.address
+      } else if (!firstIpv6 && rec?.address && (rec.family === 6 || isIP(rec.address) === 6)) {
+        firstIpv6 = rec.address
       }
     }
     if (Array.isArray(records) && records.length > 0) {
       safeVoiceDnsCache.set(cacheKey, {
         ipv4: firstIpv4,
+        ipv6: firstIpv6,
         expiresAt: Date.now() + VOICE_DNS_CACHE_TTL_MS,
       })
       while (safeVoiceDnsCache.size > VOICE_DNS_CACHE_MAX_ENTRIES) {

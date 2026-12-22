@@ -164,7 +164,7 @@ docker run -d --name dsh-hub \
 | `HUB_TOKEN` | 是 | 无 | 管理员主密码；未设置时 Hub 默认拒绝启动 |
 | `PORT` | 否 | `8080` | Hub HTTP 监听端口 |
 | `PUBLIC_URL` | 否 | 自动推断 | 公网访问根地址（用于生成安装命令与二维码） |
-| `HUB_STATE_FILE` | 否 | `/data/hub-state.json` 或 `~/.dsh/hub-state.json` | 持久化状态文件路径（信任设备、主机、推送订阅、E2EE 分享） |
+| `HUB_STATE_FILE` | 否 | `/data/dsh-hub-state.json`（容器）或 `~/.dsh/hub-state.json`（本机） | 持久化状态文件路径（信任设备、主机、推送订阅、E2EE 分享） |
 | `HUB_SIGNING_SECRET` | 否 | 派生自 `HUB_TOKEN` + `mediaSeed` | 独立签名密钥（建议生产环境单独配置，用于 `hst_` / `mediaTicket`） |
 | `VAPID_SECRET` | 否 | 回退自 `HUB_TOKEN` | Web Push VAPID 密钥种子（建议生产环境独立设置 32 字节随机串） |
 | `TRUST_PROXY` | 否 | `0` | 置于 Nginx / Caddy / Cloudflare 后设为 `1` 以解析真实客户端 IP |

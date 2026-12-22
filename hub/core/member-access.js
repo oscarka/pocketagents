@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto
 import { PAIRING_ALPHABET } from './constants.js'
 
 export const SUPPORTED_MEMBER_HARNESSES = Object.freeze(['dsh', 'claude', 'codex'])
-export const VALID_MEMBER_PERMISSION_MODES = new Set(['strict', 'sandbox_auto', 'turbo'])
+export const VALID_MEMBER_PERMISSION_MODES = new Set(['strict', 'sandbox_auto'])
 
 export const MEMBER_ALLOWED_COMMANDS = new Set([
   'new_session',

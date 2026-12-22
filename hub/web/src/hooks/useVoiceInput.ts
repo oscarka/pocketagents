@@ -1,4 +1,18 @@
 // ---- 语音输入与微信式「按住说话 / 左滑取消 / 右滑改字」状态机 Controller ----
+// Keep zero top-level ESM imports so legacy `new Function` voice state-machine tests load cleanly.
+function tVoice(msg: string): string {
+  const s = String(msg || '');
+  if (!s) return s;
+  try {
+    const isEn = typeof localStorage !== 'undefined' && localStorage.getItem('dsh_lang_pref') === 'en';
+    if (!isEn) return s;
+    const fn = typeof window !== 'undefined' ? (window as any).__dshTranslateZhToEn : null;
+    return typeof fn === 'function' ? fn(s) : s;
+  } catch {
+    return s;
+  }
+}
+
 export interface VoiceControllerDeps {
   showToast: (msg: string) => void;
   onComposerInput: () => void;
@@ -381,9 +395,15 @@ function showVoiceHintBar(targetInputId: string, msg: string, mode: string, auto
     clearTimeout(voiceHintTimer);
     voiceHintTimer = null;
   }
-  const bar = document.getElementById(resolveHintBarId(targetInputId));
+  const barId = resolveHintBarId(targetInputId);
+  // If recording inside a non-chat fullscreen overlay (e.g. #relayFullscreen), don't render into hidden #chatFullscreen
+  if (barId === 'chatVoiceHintBar') {
+    const chatStage = document.getElementById('chatFullscreen');
+    if (chatStage && !chatStage.classList.contains('open')) return;
+  }
+  const bar = document.getElementById(barId);
   if (!bar) return;
-  bar.textContent = msg;
+  bar.textContent = tVoice(msg);
   bar.classList.remove('recording', 'fallback');
   bar.classList.add(mode === 'recording' ? 'recording' : 'fallback');
   bar.style.display = 'flex';
@@ -432,11 +452,11 @@ export function setVoiceBtnRecording(btnId: string, recording: boolean): void {
   btn.classList.toggle('recording', Boolean(recording));
   btn.setAttribute('aria-pressed', recording ? 'true' : 'false');
   if (btn.classList.contains('mode-toggle-btn')) {
-    btn.textContent = wechatVoiceMode ? '⌨️ 打字' : '🎙️ 语音';
+    btn.textContent = tVoice(wechatVoiceMode ? '⌨️ 打字' : '🎙️ 语音');
   } else if (btn.classList.contains('voice-pill-btn')) {
-    btn.textContent = recording ? '⏹ 停止听写' : '🎤 语音输入';
+    btn.textContent = tVoice(recording ? '⏹ 停止听写' : '🎤 语音输入');
   } else if (btn.id === 'newTaskVoiceBtn' || btn.classList.contains('new-task-tool-btn')) {
-    btn.textContent = recording ? '⏹ 停止' : '🎤 语音';
+    btn.textContent = tVoice(recording ? '⏹ 停止' : '🎤 语音');
   } else {
     btn.textContent = recording ? '⏹' : '🎤';
   }
@@ -480,13 +500,13 @@ export function syncWechatHoldBtnState(): void {
     holdBtn.classList.remove('is-disabled');
     if (holdLabel) {
       if (holdZone === 'cancel') {
-        holdLabel.textContent = '🔴 松开 取消发送';
+        holdLabel.textContent = tVoice('🔴 松开 取消发送');
       } else if (holdZone === 'edit') {
-        holdLabel.textContent = '🔵 松开 填入输入框改字';
+        holdLabel.textContent = tVoice('🔵 松开 填入输入框改字');
       } else if (isPreparingMic) {
-        holdLabel.textContent = '⏳ 正在打开麦克风…';
+        holdLabel.textContent = tVoice('⏳ 正在打开麦克风…');
       } else {
-        holdLabel.textContent = '🟢 松开 立即发送';
+        holdLabel.textContent = tVoice('🟢 松开 立即发送');
       }
     }
     return;
@@ -496,14 +516,20 @@ export function syncWechatHoldBtnState(): void {
   if (isLocked) {
     holdBtn.classList.add('is-disabled');
     if (holdLabel) {
-      holdLabel.textContent = ph.includes('观察')
-        ? '👀 当前为观察模式（仅查看）'
-        : '⏳ AI 执行中（暂不可说话）';
+      holdLabel.textContent = tVoice(
+        ph.includes('观察') || ph.toLowerCase().includes('observe')
+          ? '👀 当前为观察模式（仅查看）'
+          : '⏳ AI 执行中（暂不可说话）',
+      );
     }
   } else {
     holdBtn.classList.remove('is-disabled');
     if (holdLabel) {
-      holdLabel.textContent = ph.includes('插话') ? '🎙️ 按住 说话（实时插话）' : '🎙️ 按住 说话';
+      holdLabel.textContent = tVoice(
+        ph.includes('插话') || ph.toLowerCase().includes('steer')
+          ? '🎙️ 按住 说话（实时插话）'
+          : '🎙️ 按住 说话',
+      );
     }
   }
 }

@@ -1,4 +1,10 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+
+function hashScopeCwd(rawCwd = '') {
+  const norm = normalizeScopePath(rawCwd)
+  if (!norm) return ''
+  return createHash('sha256').update(norm).digest('base64url').slice(0, 22)
+}
 
 function normalizeScopePath(rawPath = '') {
   const s = String(rawPath ?? '').replace(/\\/g, '/').trim()
@@ -37,16 +43,21 @@ export const fastFsTunnelMethods = {
    * specifically for sandboxed HTML previews so a leaked iframe ticket can NEVER read
    * files outside the previewed HTML file's directory or on any other host.
    */
-  issueScopedMediaTicket({ hostId = '', pathPrefix = '', ttlMs = 15 * 60_000, now = this.now() } = {}) {
+  issueScopedMediaTicket({ hostId = '', pathPrefix = '', cwd = '', ttlMs = 15 * 60_000, now = this.now() } = {}) {
     const cleanHost = String(hostId ?? '').trim()
     if (!cleanHost) return ''
     const normPrefix = normalizeScopePath(pathPrefix)
     if (normPrefix === null) return ''
+    const normCwd = normalizeScopePath(cwd)
+    if (normCwd === null) return ''
     const safeTtl = Math.max(60_000, Math.min(30 * 60_000, Number(ttlMs) || 15 * 60_000))
     const exp = Math.floor(now + safeTtl)
     const hostB64 = Buffer.from(cleanHost, 'utf8').toString('base64url')
     const prefixB64 = Buffer.from(normPrefix, 'utf8').toString('base64url')
-    const payload = `mt2.${exp}.${hostB64}.${prefixB64}`
+    const cwdHash = hashScopeCwd(normCwd)
+    const payload = cwdHash
+      ? `mt2.${exp}.${hostB64}.${prefixB64}.${cwdHash}`
+      : `mt2.${exp}.${hostB64}.${prefixB64}`
     const sig = createHmac('sha256', this.getPrimaryMediaTicketKey())
       .update(payload)
       .digest('base64url')
@@ -57,20 +68,23 @@ export const fastFsTunnelMethods = {
     const raw = String(ticket ?? '').trim()
     if (raw.startsWith('mt2.')) {
       const parts = raw.split('.')
-      if (parts.length !== 5) return false
+      if (parts.length !== 5 && parts.length !== 6) return false
       const exp = Number(parts[1])
       const hostB64 = parts[2]
       const prefixB64 = parts[3]
-      const sig = parts[4]
+      const cwdHash = parts.length === 6 ? parts[4] : ''
+      const sig = parts.length === 6 ? parts[5] : parts[4]
       if (!Number.isFinite(exp) || exp <= now || exp - now > 60 * 60_000 || !hostB64 || !sig) return false
-      const payload = `mt2.${parts[1]}.${hostB64}.${prefixB64}`
+      const payload = cwdHash
+        ? `mt2.${parts[1]}.${hostB64}.${prefixB64}.${cwdHash}`
+        : `mt2.${parts[1]}.${hostB64}.${prefixB64}`
       const expected = createHmac('sha256', this.getPrimaryMediaTicketKey())
         .update(payload)
         .digest('base64url')
       const a = Buffer.from(sig, 'utf8')
       const b = Buffer.from(expected, 'utf8')
       if (a.length !== b.length || !timingSafeEqual(a, b)) return false
-      // Scoped tickets ALWAYS require a matching hostId + path within pathPrefix
+      // Scoped tickets ALWAYS require a matching hostId + path within pathPrefix + matching bound cwd
       const reqHost = String(scope?.hostId ?? '').trim()
       if (!reqHost) return false
       let ticketHost = ''
@@ -82,6 +96,17 @@ export const fastFsTunnelMethods = {
         return false
       }
       if (!ticketHost || ticketHost !== reqHost) return false
+      const reqCwdNorm = normalizeScopePath(scope?.cwd ?? '')
+      if (reqCwdNorm === null) return false
+      const actualCwdHash = hashScopeCwd(reqCwdNorm)
+      if (cwdHash) {
+        const ca = Buffer.from(actualCwdHash, 'utf8')
+        const cb = Buffer.from(cwdHash, 'utf8')
+        if (ca.length !== cb.length || !timingSafeEqual(ca, cb)) return false
+      } else if (actualCwdHash) {
+        // Ticket issued without cwd MUST NOT be replayed with a caller-supplied cwd
+        return false
+      }
       const normReqPath = normalizeScopePath(scope?.path ?? '')
       if (normReqPath === null || !normReqPath) return false
       if (!ticketPrefix) {
@@ -110,12 +135,17 @@ export const fastFsTunnelMethods = {
     return a.length === b.length && timingSafeEqual(a, b)
   },
 
-  storeFsHotCache(hostId, relPath, value, ttlMs = 10 * 60_000, ownerMemberId = '') {
+  storeFsHotCache(hostId, relPath, value, ttlMs = 10 * 60_000, ownerMemberId = '', cwd = '') {
     const cleanHost = String(hostId ?? '').trim()
     const cleanPath = String(relPath ?? '').trim()
     const cleanOwner = String(ownerMemberId ?? '').trim()
+    const isAbs = cleanPath.startsWith('/') || /^[A-Za-z]:[/\\]/.test(cleanPath)
+    const cleanCwd = isAbs ? '' : (normalizeScopePath(cwd) || '')
     if (!cleanHost || !cleanPath || !value) return
-    const key = cleanOwner ? `${cleanHost}::m:${cleanOwner}::${cleanPath}` : `${cleanHost}::${cleanPath}`
+    const cwdPart = cleanCwd ? `::c:${cleanCwd}` : ''
+    const key = cleanOwner
+      ? `${cleanHost}::m:${cleanOwner}${cwdPart}::${cleanPath}`
+      : `${cleanHost}${cwdPart}::${cleanPath}`
     this.fsHotCache.delete(key)
     this.fsHotCache.set(key, {
       value,
@@ -127,12 +157,17 @@ export const fastFsTunnelMethods = {
     }
   },
 
-  getFsHotCache(hostId, relPath, ownerMemberId = '') {
+  getFsHotCache(hostId, relPath, ownerMemberId = '', cwd = '') {
     const cleanHost = String(hostId ?? '').trim()
     const cleanPath = String(relPath ?? '').trim()
     const cleanOwner = String(ownerMemberId ?? '').trim()
+    const isAbs = cleanPath.startsWith('/') || /^[A-Za-z]:[/\\]/.test(cleanPath)
+    const cleanCwd = isAbs ? '' : (normalizeScopePath(cwd) || '')
     if (!cleanHost || !cleanPath) return null
-    const key = cleanOwner ? `${cleanHost}::m:${cleanOwner}::${cleanPath}` : `${cleanHost}::${cleanPath}`
+    const cwdPart = cleanCwd ? `::c:${cleanCwd}` : ''
+    const key = cleanOwner
+      ? `${cleanHost}::m:${cleanOwner}${cwdPart}::${cleanPath}`
+      : `${cleanHost}${cwdPart}::${cleanPath}`
     const hit = this.fsHotCache.get(key)
     if (!hit) return null
     if (this.now() > hit.expiresAt) {

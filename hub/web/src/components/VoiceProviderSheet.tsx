@@ -558,7 +558,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
     if (!open) return;
     const el = document.getElementById('voiceLabSheet');
     if (el) applyLangToDom(el, getLangPref());
-  });
+  }, [open, viewMode, langTick, draft.provider, draft.models.length, expandedModelId, guideOpen, quickHelpOpen, editorHelpOpen, geekOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -2663,8 +2663,9 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                   const isSttStream = entry.kind === 'stt' && isModelIdStreamingStt(draft.provider, entry.model, draft.baseUrl);
                   const badgeLabel = entry.kind === 'stt' ? (isSttStream ? '流式识别' : '录音识别') : meta.text;
                   const badgeCls = entry.kind === 'stt' ? (isSttStream ? 'asr' : 'asr-batch') : meta.cls;
-                  const voiceOptions =
-                    (draft.provider === 'volcengine_voice' || draft.provider === 'volcengine_tts')
+                  const voiceOptions = entry.kind === 'realtime'
+                    ? (draft.provider === 'dashscope' ? REALTIME_VOICE_OPTIONS.dashscope : REALTIME_VOICE_OPTIONS.openai_compat)
+                    : (draft.provider === 'volcengine_voice' || draft.provider === 'volcengine_tts')
                       ? TTS_VOICE_OPTIONS.volcengine_voice
                       : (TTS_VOICE_OPTIONS[draft.provider as keyof typeof TTS_VOICE_OPTIONS] || TTS_VOICE_OPTIONS.openai_compat);
 

@@ -607,7 +607,7 @@ export class NativeRelayEngine {
         verifierCwd = relay.builder.worktreePath || relay.builder.cwd
       } else if (slot.autoClonePlanned || !verifierCwd) {
         const home = inferHostHomeDir(host)
-        const cloneDirName = `${sanitizeSlug(relay.project, 'repo')}-${relay.id.slice(-4)}`
+        const cloneDirName = `${sanitizeSlug(relay.project, 'repo')}-${relay.id.slice(-6)}`
         const defaultClonePath = `${home.replace(/\/+$/, '')}/relay-workspaces/${cloneDirName}`
         const prepV = await this._sendHostCommandAndWait(
           slot.hostId,
@@ -619,7 +619,7 @@ export class NativeRelayEngine {
             targetDir: defaultClonePath,
             project: relay.project,
           },
-          18_000,
+          65_000,
         )
         if (prepV?.ok === false && prepV?.code === 'GIT_AUTH_REQUIRED') {
           this.store.pause(relay.id, {
@@ -662,6 +662,15 @@ export class NativeRelayEngine {
         },
         12_000,
       )
+      if (spawnRes?.ok === false && spawnRes?.error) {
+        this.store.pause(fresh.id, {
+          status: RELAY_STATUS.PAUSED_MANUAL,
+          code: 'VERIFIER_SPAWN_FAILED',
+          reason: `验收机创建新对话失败：${spawnRes.error}`,
+        })
+        this._notifyStateChanged('relay_paused')
+        return { ok: false, paused: true, error: spawnRes.error }
+      }
       if (spawnRes?.agentId) {
         this.store.update(fresh.id, r => {
           r.verifier.sessionId = String(spawnRes.agentId)
@@ -669,6 +678,16 @@ export class NativeRelayEngine {
       }
       this._notifyStateChanged('relay_dispatched')
       return { ok: true, spawned: true }
+    }
+
+    if (!slot.sessionId) {
+      this.store.pause(relay.id, {
+        status: RELAY_STATUS.PAUSED_MANUAL,
+        code: 'MISSING_SESSION_ID',
+        reason: `${role === 'verifier' ? '验收机' : '开发机'}尚未绑定会话 ID（新建会话可能已超时），已暂停等待重试。`,
+      })
+      this._notifyStateChanged('relay_paused')
+      return { ok: false, paused: true }
     }
 
     // Standard prompt dispatch into existing bound clean session
@@ -851,7 +870,9 @@ export class NativeRelayEngine {
             if (isIdle && settledForCatchup && !this._completingRelays.has(relay.id) && !errHit) {
               if (hasFreshRelayBlock) {
                 prev.idleWithoutBlockSince = 0
-                void this.handleTaskCompleted({ hostId, task: activeTask })
+                void this.handleTaskCompleted({ hostId, task: activeTask }).catch(err => {
+                  this.logger?.warn?.(`[relay] handleTaskCompleted error relay=${relay.id}: ${err?.message || err}`)
+                })
               } else if (prev.sawRunning) {
                 // PocketAgents confirmed the session ran and genuinely stopped (idle/interrupted)
                 // without surfacing a relay block in the heartbeat summary. Wait IDLE_NO_HANDOFF_GRACE_MS
@@ -862,7 +883,9 @@ export class NativeRelayEngine {
                 if (now - prev.idleWithoutBlockSince >= IDLE_NO_HANDOFF_GRACE_MS) {
                   prev.idleWithoutBlockSince = 0
                   this._turnActivityMap.set(relay.id, prev)
-                  void this.handleTaskCompleted({ hostId, task: activeTask })
+                  void this.handleTaskCompleted({ hostId, task: activeTask }).catch(err => {
+                    this.logger?.warn?.(`[relay] handleTaskCompleted (grace) error relay=${relay.id}: ${err?.message || err}`)
+                  })
                 }
               }
             }
@@ -903,7 +926,9 @@ export class NativeRelayEngine {
                 r.updatedAt = now
               })
               this._notifyStateChanged('relay_auto_healed')
-              void this.handleTaskCompleted({ hostId, task: healTask })
+              void this.handleTaskCompleted({ hostId, task: healTask }).catch(err => {
+                this.logger?.warn?.(`[relay] handleTaskCompleted (auto-heal) error relay=${relay.id}: ${err?.message || err}`)
+              })
             }
           }
         }
@@ -1106,6 +1131,8 @@ export class NativeRelayEngine {
       if (freshRelay.lastTurnSignature === sig) {
         return { handled: false, ignored: 'duplicate_sig' }
       }
+      const prevSig = freshRelay.lastTurnSignature
+      const prevConsumedEntry = freshRelay.lastConsumedReplyByRole?.[role] || null
       this.store.update(freshRelay.id, r => {
         r.lastTurnSignature = sig
         if (!r.lastConsumedReplyByRole || typeof r.lastConsumedReplyByRole !== 'object') {
@@ -1119,7 +1146,31 @@ export class NativeRelayEngine {
         }
       })
 
-      return await this._processCompletedTurn(freshRelay, role, lastOutput)
+      try {
+        return await this._processCompletedTurn(freshRelay, role, lastOutput)
+      } catch (err) {
+        const errCode = String(err?.code || 'RELAY_GUARD_ERROR')
+        const errMsg = String(err?.message || '双机接力校验异常，已安全暂停')
+        this.logger?.warn?.(`[relay] turn guard/process error relay=${freshRelay.id} role=${role} code=${errCode}: ${errMsg}`)
+        this.store.update(freshRelay.id, r => {
+          r.lastTurnSignature = prevSig
+          if (r.lastConsumedReplyByRole && typeof r.lastConsumedReplyByRole === 'object') {
+            r.lastConsumedReplyByRole[role] = prevConsumedEntry
+          }
+        })
+        this.store.pause(freshRelay.id, {
+          status: RELAY_STATUS.PAUSED_MANUAL,
+          code: errCode,
+          reason: errMsg,
+        })
+        this._pushPhoneAlert({
+          title: `⚠️ 接力规则拦截 · ${freshRelay.title}`,
+          body: errMsg,
+          relayId: freshRelay.id,
+        })
+        this._notifyStateChanged('relay_paused')
+        return { handled: true, paused: errCode, error: errMsg }
+      }
     } finally {
       this._completingRelays.delete(relay.id)
     }
@@ -1450,7 +1501,11 @@ export class NativeRelayEngine {
       if (cleanMsg) {
         r.humanNotes.push({ text: cleanMsg.slice(0, 600), at: this.now() })
       }
-      r.status = RELAY_STATUS.ACTIVE
+      const wasPausedInScoping =
+        r.pauseCode === 'MISSING_CONTRACT' ||
+        r.pauseCode === 'CONTRACT_INVALID' ||
+        (r.startMode === 'scoping' && r.contract && !r.contract.confirmed && r.currentRound === 0 && (r.turns || []).length === 0)
+      r.status = wasPausedInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
       r.pauseCode = ''
       r.pauseReason = ''
       r.activeTurnStartedAt = this.now()
@@ -1525,7 +1580,11 @@ export class NativeRelayEngine {
       if (note) {
         r.humanNotes.push({ text: String(note).trim().slice(0, 500), at: this.now() })
       }
-      r.status = RELAY_STATUS.ACTIVE
+      const wasPausedInScoping =
+        r.pauseCode === 'MISSING_CONTRACT' ||
+        r.pauseCode === 'CONTRACT_INVALID' ||
+        (r.startMode === 'scoping' && r.contract && !r.contract.confirmed && r.currentRound === 0 && (r.turns || []).length === 0)
+      r.status = wasPausedInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
       r.pauseCode = ''
       r.pauseReason = ''
       r.pauseDetail = ''

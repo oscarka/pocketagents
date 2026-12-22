@@ -84,6 +84,20 @@ const SANDBOX_SAFE_SINGLE_BINARIES = new Set([
   'xcodebuild', 'xcrun', 'swift', 'swiftc',
 ])
 
+// Strictly read-only / basic file inspection binaries allowed in `sandbox_auto` when confined to a shared member workspace
+// (NO unsandboxed code/script/test/build runners like node/npm/python/make/cargo/go/npx).
+const CONFINED_SAFE_SINGLE_BINARIES = new Set([
+  'ls', 'll', 'la', 'pwd', 'cat', 'head', 'tail', 'less', 'more', 'wc', 'stat', 'file',
+  'rg', 'grep', 'egrep', 'fgrep', 'ag', 'fd', 'tree', 'date', 'echo', 'printf',
+  'diff', 'cmp', 'comm', 'sort', 'uniq', 'cut', 'tr', 'jq', 'yq',
+  'mkdir', 'touch',
+])
+
+const CONFINED_SAFE_TWO_TOKEN_FAMILIES = new Set([
+  'git status', 'git diff', 'git log', 'git show', 'git branch', 'git rev-parse', 'git ls-files',
+  'git describe', 'git tag', 'git check-ignore', 'git blame', 'git shortlog', 'git grep',
+])
+
 const SANDBOX_SAFE_TWO_TOKEN_FAMILIES = new Set([
   'git status', 'git diff', 'git log', 'git show', 'git branch', 'git rev-parse', 'git ls-files',
   'git describe', 'git tag', 'git stash', 'git check-ignore', 'git blame', 'git shortlog', 'git grep',
@@ -342,11 +356,19 @@ function areCommandArgsConfinedToRoot(tokens = [], cwd = '', confinedRoot = '') 
   for (const rawTok of tokens.slice(1)) {
     const tok = String(rawTok || '').trim().replace(/^['"]|['"]$/g, '')
     if (!tok) continue
-    // Extract value after `--flag=value` if present
-    const eqIdx = tok.startsWith('-') ? tok.indexOf('=') : -1
-    const cand = eqIdx > 0 ? tok.slice(eqIdx + 1).trim() : tok
+    // Extract value after `--flag=value` or attached short-flag path argument (`-C/etc`, `-f../secret`, `-o~/x`)
+    let cand = tok
+    if (tok.startsWith('-')) {
+      const eqIdx = tok.indexOf('=')
+      if (eqIdx > 0) {
+        cand = tok.slice(eqIdx + 1).trim()
+      } else if (/^-[A-Za-z](?:[~/\\.]|.*[/\\])/.test(tok)) {
+        cand = tok.slice(2).trim()
+      } else {
+        continue
+      }
+    }
     if (!cand) continue
-    if (cand.startsWith('-') && eqIdx < 0) continue
     if (cand.startsWith('~') || cand.includes('..') || isConfinedForbiddenPath(cand)) {
       return false
     }
@@ -355,6 +377,12 @@ function areCommandArgsConfinedToRoot(tokens = [], cwd = '', confinedRoot = '') 
       if (!isPathInsideWorkspace(cand, confinedRoot)) return false
     } else if (cand.includes('/') || cand.includes('\\')) {
       if (!isPathInsideWorkspace(cand, effectiveCwd) || !isPathInsideWorkspace(resolve(effectiveCwd, cand), confinedRoot)) {
+        return false
+      }
+    } else {
+      // Single-segment filename (could be a symlink inside workspace pointing outside confinedRoot!)
+      const candidateOnDisk = resolve(effectiveCwd, cand)
+      if (existsSync(candidateOnDisk) && !isPathInsideWorkspace(candidateOnDisk, confinedRoot)) {
         return false
       }
     }
@@ -639,16 +667,18 @@ export function isSafeForSandboxAuto({
   if (!isCommandTool({ toolName: cleanTool, acpKind: cleanKind, commandLine })) {
     if (SAFE_READ_TOOLS.has(cleanTool) || cleanKind === 'read' || cleanKind === 'search' || cleanKind === 'think') {
       if (cleanConfined) {
-        if (targetPath) return isPathInsideWorkspace(targetPath, cleanConfined) && !isConfinedForbiddenPath(targetPath)
         if (cleanKind === 'think') return true
-        return Boolean(cwd && isPathInsideWorkspace(cwd, cleanConfined))
+        // Fail closed when confined to a member workspace: never auto-approve read/search tools without a verified targetPath
+        if (!targetPath) return false
+        return isPathInsideWorkspace(targetPath, cleanConfined) && !isConfinedForbiddenPath(targetPath)
       }
       return !targetPath || !isSensitivePath(targetPath)
     }
     if (SAFE_WORKSPACE_EDIT_TOOLS.has(cleanTool) || cleanKind === 'edit') {
       if (cleanConfined) {
-        if (targetPath) return isPathInsideWorkspace(targetPath, cleanConfined) && !isConfinedForbiddenPath(targetPath)
-        return Boolean(cwd && isPathInsideWorkspace(cwd, cleanConfined))
+        // Fail closed when confined to a member workspace: never auto-approve edit tools without a verified targetPath
+        if (!targetPath) return false
+        return isPathInsideWorkspace(targetPath, cleanConfined) && !isConfinedForbiddenPath(targetPath)
       }
       // If targetPath is known, require workspace containment (or non-sensitive relative path)
       if (targetPath && cwd) {
@@ -680,6 +710,11 @@ export function isSafeForSandboxAuto({
   }
   if (cleanConfined) {
     if (!areCommandArgsConfinedToRoot(tokens, cwd, cleanConfined)) return false
+    // In confined shared-member sessions (without OS-level sandbox), ONLY auto-approve safe read-only / basic utilities,
+    // NEVER unsandboxed code/test/build runners (node/npm/python/make/cargo/go/npx).
+    if (CONFINED_SAFE_SINGLE_BINARIES.has(bin)) return true
+    if (second && CONFINED_SAFE_TWO_TOKEN_FAMILIES.has(`${bin} ${second}`)) return true
+    return false
   }
 
   if (SANDBOX_SAFE_SINGLE_BINARIES.has(bin)) return true
@@ -739,37 +774,80 @@ export function evaluateApprovalWithPolicy(policy = null, request = {}) {
     harness: request.harness,
     conversationId: request.conversationId || request.agentId || '',
   })
+  // Shared-member confined policies NEVER allow `turbo` bypass
+  const effectiveMode = confinedWorkspaceRoot && effective.mode === 'turbo' ? 'sandbox_auto' : effective.mode
   const isQuestion = isQuestionInteraction(request)
-  const highRisk = !isQuestion && (isHighRiskCommand(request.commandLine || request.command || '') || isSensitivePath(request.targetPath || ''))
+  const rawCmdLine = String(request.commandLine || request.command || '').trim()
+  const highRisk = !isQuestion && (isHighRiskCommand(rawCmdLine) || isSensitivePath(request.targetPath || ''))
   const confinedRequest = confinedWorkspaceRoot ? { ...request, confinedWorkspaceRoot } : request
+
+  let commandEscapesConfined = false
+  if (confinedWorkspaceRoot && !isQuestion && isCommandTool({
+    toolName: request.toolName,
+    acpKind: request.acpKind,
+    commandLine: rawCmdLine,
+  })) {
+    if (rawCmdLine) {
+      const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmdLine, confinedWorkspaceRoot)
+      const tokens = stripSimpleEnvAssignments(innerCmd)
+      const bin = tokens.length > 0 ? basename(tokens[0]).toLowerCase() : ''
+      if (
+        cdUnsafe ||
+        hasUnsafeShellMetachars(innerCmd) ||
+        HIGH_RISK_BINARIES.has(bin) ||
+        NETWORK_OR_EXFIL_BINARIES.has(bin) ||
+        !areCommandArgsConfinedToRoot(tokens, request.cwd || confinedWorkspaceRoot, confinedWorkspaceRoot)
+      ) {
+        commandEscapesConfined = true
+      }
+    }
+  }
+
   const escapesConfinedRoot = Boolean(
     confinedWorkspaceRoot &&
     !isQuestion &&
-    ((request.targetPath && (isConfinedForbiddenPath(request.targetPath) || !isPathInsideWorkspace(request.targetPath, confinedWorkspaceRoot))) ||
+    (commandEscapesConfined ||
+      (request.targetPath && (isConfinedForbiddenPath(request.targetPath) || !isPathInsideWorkspace(request.targetPath, confinedWorkspaceRoot))) ||
       (request.cwd && !isPathInsideWorkspace(request.cwd, confinedWorkspaceRoot))),
   )
+  const hardDenied = Boolean(confinedWorkspaceRoot && !isQuestion && (highRisk || escapesConfinedRoot))
   const candidate = isQuestion || highRisk || escapesConfinedRoot ? null : extractAlwaysAllowCandidate(request)
 
   if (isQuestion) {
     return {
       autoApprove: false,
       autoReason: '',
-      effectiveMode: effective.mode,
+      effectiveMode,
       source: effective.source,
       isQuestion: true,
       isHighRisk: false,
+      hardDenied: false,
       alwaysAllowCandidate: null,
     }
   }
 
-  if (effective.mode === 'turbo') {
+  if (hardDenied) {
+    return {
+      autoApprove: false,
+      autoReason: '',
+      effectiveMode,
+      source: 'confined_hard_deny',
+      isQuestion: false,
+      isHighRisk: true,
+      hardDenied: true,
+      alwaysAllowCandidate: null,
+    }
+  }
+
+  if (effectiveMode === 'turbo') {
     return {
       autoApprove: true,
       autoReason: 'turbo',
-      effectiveMode: effective.mode,
+      effectiveMode,
       source: effective.source,
       isQuestion: false,
       isHighRisk: highRisk,
+      hardDenied: false,
       alwaysAllowCandidate: candidate,
     }
   }
@@ -778,22 +856,24 @@ export function evaluateApprovalWithPolicy(policy = null, request = {}) {
     return {
       autoApprove: true,
       autoReason: 'conversation_always_allow',
-      effectiveMode: effective.mode,
+      effectiveMode,
       source: 'conversation_always_allow',
       isQuestion: false,
       isHighRisk: false,
+      hardDenied: false,
       alwaysAllowCandidate: candidate,
     }
   }
 
-  if (effective.mode === 'sandbox_auto' && isSafeForSandboxAuto(confinedRequest)) {
+  if (effectiveMode === 'sandbox_auto' && isSafeForSandboxAuto(confinedRequest)) {
     return {
       autoApprove: true,
       autoReason: 'sandbox_auto',
-      effectiveMode: effective.mode,
+      effectiveMode,
       source: effective.source,
       isQuestion: false,
       isHighRisk: false,
+      hardDenied: false,
       alwaysAllowCandidate: candidate,
     }
   }
@@ -801,10 +881,11 @@ export function evaluateApprovalWithPolicy(policy = null, request = {}) {
   return {
     autoApprove: false,
     autoReason: '',
-    effectiveMode: effective.mode,
+    effectiveMode,
     source: effective.source,
     isQuestion: false,
     isHighRisk: highRisk,
+    hardDenied: false,
     alwaysAllowCandidate: candidate,
   }
 }

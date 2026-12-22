@@ -103,7 +103,8 @@ export function extractRelayBlock(text = '', expectedKinds = []) {
       ? [String(expectedKinds).toLowerCase()]
       : []
 
-  const src = raw.length > MAX_SCAN_CHARS ? raw.slice(0, MAX_SCAN_CHARS) : raw
+  // Slice from TAIL when output exceeds MAX_SCAN_CHARS so trailing <<<RELAY_HANDOFF/REVIEW>>> blocks are never truncated
+  const src = raw.length > MAX_SCAN_CHARS ? raw.slice(-MAX_SCAN_CHARS) : raw
 
   const lastMatch = findLastMarkerBlock(src)
   if (lastMatch) {

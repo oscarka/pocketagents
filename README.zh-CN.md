@@ -12,7 +12,7 @@
   </p>
 
   <p align="center">
-    <strong>⚡ 5 秒连上你自己的 Mac / Linux（同一 Wi-Fi · 终端直接打印二维码 · 零配置）：</strong>
+    <strong>⚡ 5 秒连上你自己的 Mac / Windows / Linux（同一 Wi-Fi · 终端直接打印二维码 · 零配置）：</strong>
   </p>
 
 ```bash
@@ -26,7 +26,7 @@ npx pocketagents
   <p align="center">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
     <a href="https://www.npmjs.com/package/pocketagents"><img src="https://img.shields.io/badge/npm-pocketagents-cb3837?logo=npm&logoColor=white" alt="npm package" /></a>
-    <img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E7%94%B5%E8%84%91-macOS%20%7C%20Linux%20%7C%20NAS%20%7C%20%E6%A0%91%E8%8E%93%E6%B4%BE-0f766e" alt="支持平台" />
+    <img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E7%94%B5%E8%84%91-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20NAS%20%7C%20%E6%A0%91%E8%8E%93%E6%B4%BE-0f766e" alt="支持平台" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-43853d?logo=node.js&logoColor=white" alt="Node >= 20" />
     <img src="https://img.shields.io/badge/%E6%8E%A7%E5%88%B6%E5%8F%B0%E7%95%8C%E9%9D%A2-%E4%B8%AD%E8%8B%B1%E5%8F%8C%E8%AF%AD%E8%87%AA%E5%8A%A8%E8%AF%86%E5%88%AB-2563eb" alt="中英双语控制台" />
   </p>
@@ -277,6 +277,19 @@ HUB_TOKEN="自定义一个安全密码" \
 > 💡 按**自然日**折叠汇总，每条内保留完整子版本号；逐版本详细变更请见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 <details open>
+<summary><strong><code>2026-12-21 – 2026-12-22 · v1.2.16 – v1.2.21</code> — Windows 10/11 与华为丝滑上手、阿里云百炼 Qwen 语音全家桶、飞书一键引导、DSH v0.3 审批与全仓安全/瘦身大加固</strong></summary>
+
+- **全仓安全隔离、语音听写、Windows 适配与包体积大瘦身（`v1.2.21`）**：
+  - 纵深加固共享成员隔离（`targetPath` fail-closed、移除成员 `turbo`、宿主机 `hardDenied` 禁自批越界、白名单净化 `cordis.patch.yml`）；修复 WebRTC DTLS 证书指纹 + `CertificateVerify` 签名 + STUN HMAC 认证；封堵 Web Push SSRF；给 `mt2` 绑定 `cwd` 并封堵 `mt4` 无限续期。
+  - 修复阿里云百炼（Qwen ASR）/ Deepgram / OpenAI Realtime 按住说话松手报错，消除 TTS 预取与黑板 `RelayGuardError` 未捕获崩溃，修复 Antigravity 负缓存失效狂扫进程表问题，补齐 Windows 端 Claude / Codex / WorkBuddy CLI 探测与无头录屏适配，修复 EN→ZH 切回中文失效并精简首屏包体积（主 JS `-32.5 KB` / 主 CSS `-11.5 KB`），`.dockerignore` 剔除本地截图与 iOS 工程目录。
+- **Windows / 华为上手闭环、阿里云百炼 Qwen-TTS &amp; 飞书自动引导（`v1.2.20`）**：
+  - 上线 PowerShell 无黑框一键安装（`/install.ps1` + 开机自启 + 免管理员 NTFS Junction DSH 桥接）、局域网真网卡 QR 识别（自动过滤 WSL/Clash/VMware）、国内直连的阿里云百炼 Qwen-TTS/ASR 与 `npx pocketagents feishu bootstrap` 飞书机器人向导。
+- **DSH v0.2/v0.3 审批、CUA 与黑板手势（`v1.2.16 – v1.2.19`）**：
+  - 完整适配 DSH v0.3 CUA 与 L2 高危语音拦截、多端 `ask_user_question` 提问卡、保留 Antigravity 原生 Always-Allow 选项，并补齐黑板左缘右滑返回与流畅录屏预览。
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-20 – 2026-12-21 · v1.2.0 – v1.2.15</code> — 原生内置双机闭环（开发↔验收自动接力）、家人/团队成员安全共享隔离、iOS 列表零重载顺滑修复，以及防泄露语音/状态 CLI 与分层 AI 技能</strong></summary>
 
 - **原生内置「双机闭环」与可视化验收报告（`v1.2.0 – v1.2.12`）**：

@@ -1,6 +1,6 @@
 import { h } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { hasReadyCloudVoiceConfig } from '../voice/provider-routing.js';
+import { hasReadyCloudVoiceConfig } from '../voice/voice-ready.js';
 import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 
 function countPendingApprovals(hubState: any): number {

@@ -254,7 +254,21 @@ async function synthesizeCloudTts({
             return lastSeedTts3Err
           }
           if (contentType.startsWith('audio/')) {
-            const rawAudioBuf = Buffer.from(await resp3.arrayBuffer())
+            let rawAudioBuf
+            try {
+              rawAudioBuf = Buffer.from(await resp3.arrayBuffer())
+            } catch (readErr) {
+              lastSeedTts3Err = {
+                ok: false,
+                provider,
+                model: modelId3,
+                voice: speaker3,
+                credId: cred.id,
+                latencyMs,
+                error: this._explainVoiceError(formatFetchError(readErr), 'volcengine_tts_v3'),
+              }
+              continue
+            }
             if (rawAudioBuf.length > 0) {
               const audioBuf = wantPcm16
                 ? resamplePcm16Mono(rawAudioBuf, volc3Rate, targetSampleRate)
@@ -286,7 +300,21 @@ async function synthesizeCloudTts({
             }
             continue
           }
-          const rawBody3 = await resp3.text()
+          let rawBody3 = ''
+          try {
+            rawBody3 = await resp3.text()
+          } catch (readErr) {
+            lastSeedTts3Err = {
+              ok: false,
+              provider,
+              model: modelId3,
+              voice: speaker3,
+              credId: cred.id,
+              latencyMs,
+              error: this._explainVoiceError(formatFetchError(readErr), 'volcengine_tts_v3'),
+            }
+            continue
+          }
           const audioParts3 = []
           let apiError3 = ''
           for (const line of rawBody3.split(/\r?\n/)) {
@@ -419,7 +447,20 @@ async function synthesizeCloudTts({
         }
       }
       if (contentType.startsWith('audio/')) {
-        const rawBuf = Buffer.from(await resp.arrayBuffer())
+        let rawBuf
+        try {
+          rawBuf = Buffer.from(await resp.arrayBuffer())
+        } catch (readErr) {
+          return {
+            ok: false,
+            provider,
+            model: resourceId,
+            voice: speaker,
+            credId: cred.id,
+            latencyMs,
+            error: this._explainVoiceError(formatFetchError(readErr), provider),
+          }
+        }
         const audioBuf = wantPcm16 ? resamplePcm16Mono(rawBuf, volcRate, targetSampleRate) : rawBuf
         return {
           ok: true,
@@ -437,7 +478,20 @@ async function synthesizeCloudTts({
           latencyMs,
         }
       }
-      const rawBody = await resp.text()
+      let rawBody = ''
+      try {
+        rawBody = await resp.text()
+      } catch (readErr) {
+        return {
+          ok: false,
+          provider,
+          model: resourceId,
+          voice: speaker,
+          credId: cred.id,
+          latencyMs,
+          error: this._explainVoiceError(formatFetchError(readErr), provider),
+        }
+      }
       const audioParts = []
       let apiError = ''
       for (const line of rawBody.split(/\r?\n/)) {
@@ -641,7 +695,20 @@ async function synthesizeCloudTts({
           error: `OpenAI-compat TTS 返回非音频类型 (${ct.split(';')[0]})`,
         }
       }
-      const rawBuf = Buffer.from(await resp.arrayBuffer())
+      let rawBuf
+      try {
+        rawBuf = Buffer.from(await resp.arrayBuffer())
+      } catch (readErr) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs,
+          error: this._explainVoiceError(formatFetchError(readErr), provider),
+        }
+      }
       if (rawBuf.length > MAX_TTS_AUDIO_BYTES) {
         return {
           ok: false,

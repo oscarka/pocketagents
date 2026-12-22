@@ -1813,6 +1813,7 @@ export class HubAgent {
       const sessionReferencedFiles = ownerMemberId ? new Set() : await this.collectSessionReferencedFiles(fsReq.agentId || '')
       const effectiveFsDshHome = ownerMemberId ? memberDshHomeForFs : (this.config?.dshHome || '')
       const strictWorkspaceOnly = Boolean(ownerMemberId)
+      const scopedTicket = Boolean(fsReq.scopedTicket)
 
       if (op === 'read') {
         const readMeta = await readWorkspaceFileFastMeta(rootCwd, String(fsReq.path || ''), {
@@ -1876,6 +1877,7 @@ export class HubAgent {
             sessionReferencedFiles,
             strictRootDenied,
             strictWorkspaceOnly,
+            scopedTicket,
             execImpl: this.execImpl,
           })
           : await openWorkspaceFileStream(rootCwd, String(fsReq.path || ''), {
@@ -1891,6 +1893,7 @@ export class HubAgent {
             sessionReferencedFiles,
             strictRootDenied,
             strictWorkspaceOnly,
+            scopedTicket,
             execImpl: this.execImpl,
           })
       if (this.abortedFsReqIds.has(reqId)) return
@@ -2546,11 +2549,13 @@ export class HubAgent {
       }
       try {
         const dshCatalog = discoverDshModels(this.config?.dshHome)
-        const agyCatalog = await discoverAntigravityModelCatalog({
-          execImpl: this.execImpl,
-          fetchImpl: this.fetch,
-          acpClient: this.agyAcpClient,
-        })
+        const agyCatalog = this.config?.enableAntigravityIde === false
+          ? { defaultModel: 'MODEL_PLACEHOLDER_M37', defaultLabel: 'Gemini 3.1 Pro (High)', models: [] }
+          : await discoverAntigravityModelCatalog({
+            execImpl: this.execImpl,
+            fetchImpl: this.fetch,
+            acpClient: this.agyAcpClient,
+          })
         const codexCatalog = discoverCodexModels(this.config?.codexHome)
         const workbuddyCatalog = discoverWorkBuddyModels(this.config?.workbuddyHome)
         bridgeState.modelCatalog = {

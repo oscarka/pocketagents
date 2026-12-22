@@ -5,13 +5,19 @@ on:
     branches: [main]
     tags: ['v*.*.*']
     paths-ignore:
-      - '**.md'
       - 'docs/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'CHANGELOG.md'
+      - 'KNOWN_ISSUES.md'
   pull_request:
     branches: [main]
     paths-ignore:
-      - '**.md'
       - 'docs/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'CHANGELOG.md'
+      - 'KNOWN_ISSUES.md'
   workflow_dispatch:
 
 permissions:
@@ -39,12 +45,13 @@ jobs:
           node-version: 24
       - name: Install dependencies
         run: |
-          npm install
-          npm --prefix dsh-feishu install
-      - name: Run test suite & frontend build
+          npm install --no-audit --no-fund
+          npm --prefix dsh-feishu install --no-audit --no-fund
+      - name: Run test suite & verify frontend build
         run: |
           node --test --test-concurrency=4 dsh-feishu/test/*.test.js
           npm run build
+          test -f hub/public/index.html
 
   docker:
     name: Build & Push Multi-Arch Image (amd64 / arm64 / armv7)

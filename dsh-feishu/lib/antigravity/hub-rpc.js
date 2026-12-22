@@ -723,8 +723,9 @@ export async function discoverAntigravityModelCatalog({
   forceRefresh = false,
 } = {}) {
   const now = Date.now()
-  const isDefaultRuntime = execImpl === execFileAsync && fetchImpl === globalThis.fetch && !agyBin
-  if (!forceRefresh && isDefaultRuntime && cachedAgyModelCatalog && now - cachedAgyModelCatalogAt < 60_000) {
+  const isDefaultExec = execImpl === execFileAsync && !agyBin
+  const isDefaultRuntime = isDefaultExec && fetchImpl === globalThis.fetch
+  if (!forceRefresh && isDefaultExec && cachedAgyModelCatalog && now - cachedAgyModelCatalogAt < 60_000) {
     return cachedAgyModelCatalog
   }
   if (typeof fetchImpl === 'function') {
@@ -741,6 +742,7 @@ export async function discoverAntigravityModelCatalog({
                 'x-codeium-csrf-token': hub.csrfToken,
               },
               body: JSON.stringify({}),
+              ...(typeof AbortSignal?.timeout === 'function' ? { signal: AbortSignal.timeout(4000) } : {}),
             },
           )
           if (!resp?.ok) continue
@@ -799,9 +801,9 @@ export async function discoverAntigravityModelCatalog({
     return result
   }
   // Tertiary official path: query `agy models` CLI when standalone Antigravity.app 2.0 does not expose a `--hub` RPC port.
-  // Cooldown-protected (10 min) so hosts without `agy` CLI never spawn repeated subprocesses.
-  if (typeof execImpl === 'function' && (!isDefaultRuntime || forceRefresh || now - cachedAgyCliModelProbeAt >= 600_000)) {
-    if (isDefaultRuntime) {
+  // Cooldown-protected (10 min) whenever running real OS execImpl so closed IDE / test suites never spawn repeated subprocesses.
+  if (typeof execImpl === 'function' && (!isDefaultExec || forceRefresh || now - cachedAgyCliModelProbeAt >= 600_000)) {
+    if (isDefaultExec) {
       cachedAgyCliModelProbeAt = now
     }
     try {
@@ -846,10 +848,10 @@ export async function discoverAntigravityModelCatalog({
     defaultLabel: fallbackModels[0].label,
     models: fallbackModels,
   }
-  if (isDefaultRuntime) {
-    // Negative-cache fallback for 30s (vs 5 min for live RPC) so closed IDE never spawns `ps` every 1.5s
+  if (isDefaultExec) {
+    // Negative-cache fallback for 30s (out of 60s TTL -> offset 30s) so closed IDE never spawns `ps`/`lsof` every tick
     cachedAgyModelCatalog = fallbackResult
-    cachedAgyModelCatalogAt = now - 270_000
+    cachedAgyModelCatalogAt = now - 30_000
   }
   return fallbackResult
 }

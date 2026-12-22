@@ -3142,8 +3142,12 @@ function cwdOf(agent) {
 
 function shortCwd(cwd) {
   if (!cwd) return '?'
-  const parts = String(cwd).split('/').filter(Boolean)
-  return parts.length <= 2 ? `/${parts.join('/')}` : `…/${parts.slice(-2).join('/')}`
+  const raw = String(cwd).trim()
+  const parts = raw.split(/[/\\]+/).filter(Boolean)
+  if (parts.length <= 2) {
+    return /^[A-Za-z]:/.test(raw) ? parts.join('/') : `/${parts.join('/')}`
+  }
+  return `…/${parts.slice(-2).join('/')}`
 }
 
 export function buildNormalizedQuestionAnswers(questions = [], rawAnswers = [], optionIndex = 1) {

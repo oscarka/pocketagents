@@ -25,11 +25,12 @@ Use this guide whenever the user wants **4G/5G cellular access**, **mobile Voice
 ```bash
 docker run -d --name pocketagents-hub \
   --restart unless-stopped \
-  -p 8788:8788 \
+  -p 8080:8080 \
   -e HUB_TOKEN="replace-with-strong-secret" \
   -v pocketagents-data:/data \
   ghcr.io/oscarka/pocketagents:latest
 ```
+*(To expose on port `8788` instead, pass `-p 8788:8080` or `-p 8788:8788 -e PORT=8788`.)*
 Put behind Caddy / Nginx HTTPS with `proxy_buffering off;` for real-time SSE & streaming voice.
 
 ---

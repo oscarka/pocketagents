@@ -555,10 +555,11 @@ test('Group 3: Identity/deviceId anti-collision, queueCommand anti-dedup, mt2 no
     assert.equal(gcbCtx.sessionTitle, '')
     assert.equal(gcb._findAuthoritativeTask('mac-mini', wifeSessId), null)
 
-    // P1-5: Push endpoint hijack blocked (403) + paused member receives ZERO pushes
-    assert.equal((await req('POST', '/api/push/subscribe', { token: adminDevToken, body: makeWebPushSub('https://push.example.com/shared-ep') })).status, 200)
-    assert.equal((await req('POST', '/api/push/subscribe', { token: wifeToken2, body: makeWebPushSub('https://push.example.com/shared-ep') })).status, 403)
-    assert.equal((await req('POST', '/api/push/subscribe', { token: wifeToken2, body: makeWebPushSub('https://push.example.com/wife-ep') })).status, 200)
+    // P1-5: Push endpoint hijack blocked (403) + non-push domain SSRF blocked (400) + paused member receives ZERO pushes
+    assert.equal((await req('POST', '/api/push/subscribe', { token: wifeToken2, body: makeWebPushSub('https://evil.example.com/ssrf-ep') })).status, 400)
+    assert.equal((await req('POST', '/api/push/subscribe', { token: adminDevToken, body: makeWebPushSub('https://web.push.apple.com/shared-ep') })).status, 200)
+    assert.equal((await req('POST', '/api/push/subscribe', { token: wifeToken2, body: makeWebPushSub('https://web.push.apple.com/shared-ep') })).status, 403)
+    assert.equal((await req('POST', '/api/push/subscribe', { token: wifeToken2, body: makeWebPushSub('https://web.push.apple.com/wife-ep') })).status, 200)
     await req('PATCH', `/api/members/${encodeURIComponent(wife.id)}`, { token: adminDevToken, body: { enabled: false } })
     deliveredPushes.length = 0
     await hub.broadcastWebPush({ title: 'Test', body: 'hi', data: { hostId: 'mac-mini' } }, { targetMemberId: wife.id })

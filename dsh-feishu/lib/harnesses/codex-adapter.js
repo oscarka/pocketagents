@@ -9,6 +9,7 @@ import {
   getSessionSyncHarnessLimit,
 } from '../../../hub/shared/session-policy.js'
 import { extractAlwaysAllowCandidate } from '../permission-policy.js'
+import { buildPlatformSpawnSpec, killProcessTree } from './dsh-headless-adapter.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -82,6 +83,9 @@ export function findCodexBinary(customPath = '') {
     if (!cached.path || existsSync(cached.path)) return cached.path
   }
   const home = homedir()
+  const isWin = process.platform === 'win32'
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming')
+  const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')
   const nvmBins = listVersionedNodeBinDirs(join(home, '.nvm/versions/node'), 'bin')
   const fnmBins = [
     ...listVersionedNodeBinDirs(join(home, '.fnm/node-versions'), 'installation/bin'),
@@ -92,20 +96,31 @@ export function findCodexBinary(customPath = '') {
     customPath,
     process.env.CODEX_BIN,
     process.env.CODEX_CLI_PATH,
-    '/Applications/Codex.app/Contents/Resources/codex',
-    join(home, 'Applications/Codex.app/Contents/Resources/codex'),
-    '/opt/homebrew/bin/codex',
-    '/usr/local/bin/codex',
-    join(home, '.local/bin/codex'),
-    join(home, '.cargo/bin/codex'),
-    join(home, '.bun/bin/codex'),
-    join(home, '.volta/bin/codex'),
-    join(home, 'Library/pnpm/codex'),
-    join(home, '.local/share/pnpm/codex'),
-    join(home, '.codex/plugins/.plugin-appserver/codex'),
-    join(home, '.npm-global/bin/codex'),
-    ...nvmBins.map(d => join(d, 'codex')),
-    ...fnmBins.map(d => join(d, 'codex')),
+    ...(isWin
+      ? [
+          join(appData, 'npm', 'codex.cmd'),
+          join(localAppData, 'pnpm', 'codex.cmd'),
+          join(home, '.cargo', 'bin', 'codex.exe'),
+          join(home, '.bun', 'bin', 'codex.exe'),
+          join(home, '.volta', 'bin', 'codex.exe'),
+          join(home, '.local', 'bin', 'codex.exe'),
+        ]
+      : [
+          '/Applications/Codex.app/Contents/Resources/codex',
+          join(home, 'Applications/Codex.app/Contents/Resources/codex'),
+          '/opt/homebrew/bin/codex',
+          '/usr/local/bin/codex',
+          join(home, '.local/bin/codex'),
+          join(home, '.cargo/bin/codex'),
+          join(home, '.bun/bin/codex'),
+          join(home, '.volta/bin/codex'),
+          join(home, 'Library/pnpm/codex'),
+          join(home, '.local/share/pnpm/codex'),
+          join(home, '.codex/plugins/.plugin-appserver/codex'),
+          join(home, '.npm-global/bin/codex'),
+          ...nvmBins.map(d => join(d, 'codex')),
+          ...fnmBins.map(d => join(d, 'codex')),
+        ]),
   ].filter(Boolean)
   for (const p of candidates) {
     try {
@@ -116,11 +131,16 @@ export function findCodexBinary(customPath = '') {
     } catch { }
   }
   try {
-    const resolved = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['codex'], {
+    const out = execFileSync(isWin ? 'where' : 'which', ['codex'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500,
-    }).trim().split(/\r?\n/)[0]
+      ...(isWin ? { windowsHide: true } : {}),
+    })
+    const lines = String(out || '').trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    const resolved = (isWin ? lines.find(p => /\.(?:exe|cmd|bat)$/i.test(p) && existsSync(p)) : null)
+      || lines.find(p => existsSync(p))
+      || ''
     if (resolved && existsSync(resolved)) {
       codexBinaryLookupCache.set(cacheKey, { path: resolved, at: now })
       return resolved
@@ -664,7 +684,9 @@ export class CodexAppServerClient {
   }
 
   async spawnAndInitializeAppServer(bin, args) {
-    const child = this.spawnImpl(bin, args, {
+    const spec = buildPlatformSpawnSpec(bin, args)
+    const child = this.spawnImpl(spec.command, spec.args, {
+      ...spec.spawnOptions,
       cwd: homedir(),
       env: buildCodexSpawnEnv(bin, this.codexHome),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -2450,7 +2472,9 @@ export class CodexAdapter {
   }) {
     const targetCwd = cwd && existsSync(cwd) ? cwd : homedir()
     const cleanModel = normalizeCodexModel(model)
-    const child = this.spawnImpl(bin, args, {
+    const spec = buildPlatformSpawnSpec(bin, args)
+    const child = this.spawnImpl(spec.command, spec.args, {
+      ...spec.spawnOptions,
       cwd: targetCwd,
       env: buildCodexSpawnEnv(bin, this.codexHome),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -2991,5 +3015,13 @@ export class CodexAdapter {
     this.deletedIds.add(rawId)
     this.appServer?.threads.delete(rawId)
     return { ok: true }
+  }
+
+  shutdown() {
+    try { this.appServer?.close?.() } catch { }
+    for (const child of this.activeRuns.values()) {
+      try { killProcessTree(child) } catch { }
+    }
+    this.activeRuns.clear()
   }
 }

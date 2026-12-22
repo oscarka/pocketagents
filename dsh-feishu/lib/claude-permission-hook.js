@@ -559,9 +559,16 @@ export async function runClaudePermissionHookProcess({
         kind: descriptor.kind,
         toolName: descriptor.toolName,
         commandLine: descriptor.commandLine || descriptor.command || '',
-        targetPath: descriptor.toolInput?.file_path || '',
+        targetPath:
+          descriptor.toolInput?.file_path ||
+          descriptor.toolInput?.path ||
+          descriptor.toolInput?.notebook_path ||
+          '',
         cwd: descriptor.cwd,
       })
+      if (policyDecision?.hardDenied) {
+        return buildClaudeHookDecisionOutput(descriptor, { allow: false })
+      }
       if (policyDecision?.autoApprove) {
         return buildClaudeHookDecisionOutput(descriptor, { allow: true, optionIndex: 1 })
       }

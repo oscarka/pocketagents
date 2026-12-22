@@ -100,28 +100,52 @@ const DEFAULT_CHROME_CANDIDATES = [
   '/usr/bin/google-chrome',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
+  ...(process.platform === 'win32'
+    ? [
+        path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      ]
+    : []),
 ].filter(Boolean);
+
+function findViaPathLookup(names = []) {
+  const isWin = process.platform === 'win32';
+  const lookupCmd = isWin ? 'where' : 'which';
+  for (const name of names) {
+    const res = spawnSync(lookupCmd, [name], { encoding: 'utf8', windowsHide: true });
+    const lines = String(res.stdout || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (isWin) {
+      const preferred = lines.find((p) => /\.(?:exe|cmd|bat)$/i.test(p) && fs.existsSync(p));
+      if (preferred) return preferred;
+    }
+    const first = lines.find((p) => fs.existsSync(p));
+    if (first) return first;
+  }
+  return '';
+}
 
 export function findChromeBinary() {
   for (const bin of DEFAULT_CHROME_CANDIDATES) {
     if (fs.existsSync(bin)) return bin;
   }
-  const which = spawnSync('which', ['google-chrome', 'chromium', 'chromium-browser'], {
-    encoding: 'utf8',
-  });
-  const first = String(which.stdout || '')
-    .split('\n')
-    .map((s) => s.trim())
-    .find(Boolean);
-  return first || '';
+  return findViaPathLookup(
+    process.platform === 'win32'
+      ? ['chrome.exe', 'chrome', 'msedge.exe', 'chromium.exe']
+      : ['google-chrome', 'chromium', 'chromium-browser'],
+  );
 }
 
 export function findFfmpegBinary() {
   if (process.env.FFMPEG_BIN && fs.existsSync(process.env.FFMPEG_BIN)) {
     return process.env.FFMPEG_BIN;
   }
-  const which = spawnSync('which', ['ffmpeg'], { encoding: 'utf8' });
-  return String(which.stdout || '').trim().split('\n')[0] || '';
+  return findViaPathLookup(process.platform === 'win32' ? ['ffmpeg.exe', 'ffmpeg'] : ['ffmpeg']);
 }
 
 function sleep(ms) {

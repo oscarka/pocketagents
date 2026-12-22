@@ -6,6 +6,12 @@ node_modules
 .github
 .creator-launch
 .local-notes
+.dsh-uploads
+**/.dsh-uploads
+ios-local-shell
+firmware
+dsh-turbo/target
+hub/web
 .DS_Store
 **/.DS_Store
 *.log

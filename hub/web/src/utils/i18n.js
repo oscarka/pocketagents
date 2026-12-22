@@ -126,8 +126,6 @@ const EXACT_ZH_TO_EN = {
   '识别': 'ASR',
   '流式': 'Stream',
   '录音': 'Batch',
-  '流式识别': 'Stream ASR',
-  '录音识别': 'Batch ASR',
   '聊天页「按住说话」同样兼容流式识别模型（松手即出文字），可与中控台共用同一把 Key。': 'Hold-to-talk in Chat also works with streaming ASR models (instant text on release) using the same key.',
   '聊天页「按住说话」同时支持流式与录音识别模型（同一厂商模型目录里添加多个后，此处与中控台均可分别挑选）。': 'Hold-to-talk in Chat supports both streaming & recording ASR models — add multiple models under one provider to pick independently here and in Voice Hub.',
   '合成': 'TTS',
@@ -183,16 +181,10 @@ const EXACT_ZH_TO_EN = {
   '说：合成音色真实试听': 'Mouth: Live TTS Preview',
   '全双工实时通道握手（待测）': 'Full-Duplex Realtime Channel (Pending)',
   '电脑操控与 3 位确认码护栏': 'Agent Tools & 3-Digit PIN Guard',
-  '电脑操控与 3 位确认码已挂载': 'Agent Tools & 3-Digit PIN Armed',
-  '已保护': 'Protected',
   '待测': 'Ready',
   '修改 ›': 'Edit ›',
   '保存后自动分配到中控台': 'Auto-assign to Control Center',
   '按模型能力自动填入对应「听 / 想 / 说」槽位': 'Fills matching Ear / Brain / Mouth slots automatically',
-  '听：实时听写握手正常': 'Ear: Streaming STT Ready',
-  '想：大脑安全试答正常': 'Brain: Safe Ping Ready',
-  '说：音色试听已就绪': 'Mouth: Voice Preview Ready',
-  '全双工实时通道握手正常': 'Realtime Channel Connected',
   '暂未配置任何提供商': 'No Providers Configured',
   '该能力分类下暂无提供商': 'No Providers in This Category',
   '去模型库添加百炼 / OpenAI': 'Add DashScope / OpenAI in Models',
@@ -215,7 +207,6 @@ const EXACT_ZH_TO_EN = {
   '保存并连接': 'Save & Connect',
   '测试连通性': 'Test Connection',
   '当前插件状态': 'Plugin Status',
-  '未启用': 'Off',
   '已连接': 'Connected',
   '未连接': 'Disconnected',
   '展开详情 ⌄': 'Show Details ⌄',
@@ -244,7 +235,6 @@ const EXACT_ZH_TO_EN = {
   '聊天·说': 'Chat·TTS',
   '设为随行默认': 'Use for Walk',
   '已用于随行': 'Walk Active',
-  '去添加': 'Add',
   '安全与隐私': 'Security & Privacy',
   '关于与工具': 'About & Tools',
   '更多': 'More',
@@ -253,7 +243,6 @@ const EXACT_ZH_TO_EN = {
   '去添加': 'Add',
   '已接入电脑': 'Connected Computers',
   '边走边听': 'Walk Mode',
-  '收起': 'Minimize',
   '结束边走边听': 'End Walk Mode',
   '播报详略（点击切换）': 'Briefing Detail (Tap to Cycle)',
   '详细要点 · 约 140–280 字讲清结论与选项': 'Detailed · ~140-280 chars covering findings & options',
@@ -272,7 +261,6 @@ const EXACT_ZH_TO_EN = {
   '锁屏通知': 'Notifications',
   '外观': 'Appearance',
   '语言': 'Language',
-  '跟随系统': 'System',
   '浅色': 'Light',
   '深色': 'Dark',
   '简体中文': 'Chinese',
@@ -322,12 +310,8 @@ const EXACT_ZH_TO_EN = {
   '高级选项与延迟压测': 'Advanced & Latency Bench',
   '保存后设为默认': 'Set as Default',
   '返回': 'Back',
-  '主控': 'Primary',
-  '飞书主控': 'Primary',
   '已吊销': 'Revoked',
   '已离线': 'Offline',
-  '升级中': 'Updating',
-  '升级中…': 'Updating…',
   '可升级': 'Update',
   '升级': 'Update',
   '状态异常': 'Error',
@@ -335,10 +319,8 @@ const EXACT_ZH_TO_EN = {
   '需 ≥2 台': 'Need 2+',
   '电脑详情': 'Computer Details',
   '已关闭': 'Off',
-  '本机': 'This Device',
   '踢出': 'Remove',
   '演练告警': 'Test Alert',
-  '清空日志': 'Clear Log',
   '关闭保护': 'Disable',
   '立即开启': 'Enable Now',
   '生成配对码': 'Show QR / Code',
@@ -354,11 +336,9 @@ const EXACT_ZH_TO_EN = {
   '发送测试': 'Send Test',
   '极速详情': 'Turbo Info',
   '一键提速': 'Enable Turbo',
-  '吊销凭证': 'Revoke',
   '查看全部电脑': 'View all computers',
   '已锁定': 'Pinned',
   '添加新电脑 / 手机扫码登录': 'Add Computer / Phone QR Login',
-  '暂未接入在线电脑': 'No online computer connected',
   '该电脑当前已不在列表中，请返回设置首页查看。': 'This computer is no longer in the list. Return to Settings home.',
   '已检测到的 AI 工具': 'Detected AI Tools',
   '飞书主控电脑': 'Primary Feishu Host',
@@ -379,7 +359,6 @@ const EXACT_ZH_TO_EN = {
   '监测伪造令牌、敏感路径探测（403）、密码爆破（429）与未审批设备直连，命中后立即推送到你的手机锁屏。':
     'Monitors forged tokens, sensitive path probes (403), brute force (429), and unapproved devices, alerting you immediately.',
   '已信任设备': 'Trusted Device',
-  '加密会话回放': 'Encrypted Session Replay',
   '📋 版本信息已复制': '📋 Version info copied',
   '🔗 加密分享链接已复制': '🔗 Encrypted share link copied',
   '本机：已订阅但通知权限被拒绝，请到「设置 → 通知」中允许':
@@ -449,7 +428,6 @@ const EXACT_ZH_TO_EN = {
   '播报音色（可选）': 'Voice ID (Optional)',
   'multi_female_tuanzi_v3_uranus_bigtts（可在 3.0 音色列表复制）':
     'multi_female_tuanzi_v3_uranus_bigtts (copy from v3 voice list)',
-  '团子 3.0 女声': 'Tuanzi 3.0 (Female)',
   'vv 自然女声': 'vv (Natural Female)',
   '小荷 温柔女声': 'Xiaohe (Gentle Female)',
   '阳光男声': 'Sunny (Male)',
@@ -625,7 +603,6 @@ const EXACT_ZH_TO_EN = {
   '📌 置顶对话': '📌 Pinned Conversations',
   '全部对话': 'Conversations',
   '📌 置顶': '📌 Pinned',
-  '已置顶': 'Pinned',
   '🔧 停在步骤: ': '🔧 Paused at: ',
   '⚠️ 本轮发出后未收到 AI 回复（可能是模型接口报错、API Key 失效、额度不足或电脑端断网）。可切换模型后重试，或点击下方「▶ 继续执行下一步」。':
     '⚠️ No AI reply received for this turn (possible model API error, invalid API key, insufficient quota, or host network drop). Try switching models or tap "▶ Continue Next Step" below.',
@@ -744,7 +721,6 @@ const EXACT_ZH_TO_EN = {
   '📋 复制全文': '📋 Copy Reply',
   '✅ 已复制全文': '✅ Copied',
   '🔊 播报': '🔊 Listen',
-  '⏹ 停止': '⏹ Stop',
   '⚡ 重点': '⚡ Summary',
   '📖 全文': '📖 Full',
   '切换重点摘要 / 完整去噪': 'Toggle Summary / Full Denoised',
@@ -845,7 +821,6 @@ const EXACT_ZH_TO_EN = {
   '🔄 一键升级': '🔄 1-Click Upgrade',
   '⏳ 正在升级重启...': '⏳ Upgrading & Restarting...',
   '🔄 检查/重装更新': '🔄 Check / Reinstall Update',
-  '恢复接入': 'Restore Access',
   '🚫 吊销凭证': '🚫 Revoke Token',
   '各后端功能边界（诚实矩阵）': 'Supported AI Tools & Capability Matrix',
   '豆包电脑版': 'Doubao Desktop',
@@ -878,8 +853,6 @@ const EXACT_ZH_TO_EN = {
   '🌐 打开': '🌐 Open',
   '📋 复制完整解密链接': '📋 Copy Decrypt Link',
   '🗑️ 销毁': '🗑️ Delete',
-  '暂无加密分享记录。可在任意会话右上角「⋯ → 生成 AES-256 端到端加密回放链接」创建。':
-    'No encrypted shares yet. Tap "⋯ → Generate AES-256 Encrypted Share Link" in any session.',
   '手机锁屏通知 (iOS 16.4+ Web Push)': 'Lock-Screen Notifications (iOS 16.4+ Web Push)',
   '启用 iPhone 锁屏实时推送': 'Enable iPhone Lock-Screen Push',
   '启用手机锁屏实时推送': 'Enable Mobile Lock-Screen Push',
@@ -909,8 +882,6 @@ const EXACT_ZH_TO_EN = {
   '还没有设备登记推送': 'No devices registered for push yet',
   '本机：✅ 已开启锁屏推送': 'This device: ✅ Lock-screen push enabled',
   '本机：未开启（点下方「开启推送」）': 'This device: Not enabled (tap "Enable Push" below)',
-  '本机：当前浏览器不支持锁屏推送（iPhone 需从主屏幕 App 打开）':
-    'This device: Web Push unsupported in this tab (open from Home Screen on iPhone)',
 
   // Sheets & Modals
   '切换连接的电脑': 'Switch Connected Computer',
@@ -972,8 +943,6 @@ const EXACT_ZH_TO_EN = {
     '⏳ Session is running or observe-only; voice input unavailable right now',
   '🎙️ 桌面图标模式受苹果限制无法直接识别：请用 Safari 打开，或点输入框用键盘右下角「🎤」说话':
     '🎙️ Home Screen mode blocks direct speech API on iOS: open in Safari, or tap 🎤 on your keyboard',
-  '🎙️ 当前浏览器不支持直接语音识别，请点输入框用系统键盘「🎤」说话':
-    '🎙️ Browser speech input unavailable; please tap 🎤 on your system keyboard',
   '🎙️ 未开启麦克风权限：请在浏览器地址栏允许麦克风后重试':
     '🎙️ Mic permission denied: allow microphone in the address bar and retry',
   '🎙️ 未开启麦克风权限：请在地址栏允许麦克风':
@@ -1018,10 +987,8 @@ const EXACT_ZH_TO_EN = {
   '正在切换备用路径加载…': 'Trying fallback path…',
   '图片加载超时或连接中断': 'Image timed out or connection dropped',
   '🔄 重新加载': '🔄 Reload',
-  '🔍 尝试加载原图': '🔍 Try Original',
   '🔍 查看无损原图': '🔍 Original Quality',
   '⚡ 切回智能省流图': '⚡ Smart Fast Preview',
-  '⬇️ 保存图片': '⬇️ Save Image',
   '⚪ 电脑离线': '⚪ Offline',
   '⚪ 离线 · 上次运行中': '⚪ Offline · Was running',
   '⚪ 离线 · 待上线审批': '⚪ Offline · Pending sync',
@@ -1055,7 +1022,6 @@ const EXACT_ZH_TO_EN = {
   '扫码网址:': 'Scan URL:',
   '📋 复制免密链接': '📋 Copy Direct Login Link',
   '🔄 重新生成': '🔄 Regenerate',
-  '正在生成 6 位免密配对码…': 'Generating 6-digit pairing code…',
   '📋 复制内容': '📋 Copy Content',
   '当前浏览器限制了自动写入剪贴板，请点下方按钮或长按文本框复制：':
     'Auto-copy was blocked by the browser. Tap the button below or long-press to copy:',
@@ -1076,8 +1042,6 @@ const EXACT_ZH_TO_EN = {
   '🤖 默认模型 ▾': '🤖 Default ▾',
   '切换 AI 模型': 'Switch AI Model',
   '选择新建对话使用的 AI 模型': 'Select AI Model for New Conversation',
-  '⬇️ 保存/分享视频': '⬇️ Save / Share Video',
-  '⬇️ 保存/分享文件': '⬇️ Save / Share File',
   '⬇️ 保存图片': '⬇️ Save Image',
   '⤓ 导出与分享': '⤓ Export & Share',
   '📄 导出与分享文档': '📄 Export & Share Document',
@@ -1107,7 +1071,6 @@ const EXACT_ZH_TO_EN = {
   '生成带清爽排版、表格与代码块样式的独立 .html，发朋友点开即看': 'Standalone styled .html with clean typography, tables, and code blocks',
   'ℹ️ 当前预览仅展示前 256 KB，导出或保存原文件时将自动拉取完整内容': 'ℹ️ Preview shows the first 256 KB; exporting will fetch the full file automatically',
   'Markdown 文档': 'Markdown Document',
-  'HTML 网页': 'HTML Page',
   'JSON 数据': 'JSON Data',
   '表格数据': 'Spreadsheet / CSV',
   '配置文件': 'Config File',
@@ -1121,8 +1084,6 @@ const EXACT_ZH_TO_EN = {
   '暂无法载入交互视图，可点右上角「大屏查看」或重试': 'Unable to load inline widget — tap Expand or retry',
   '📐 适配': '📐 Fit',
   '🔍 1:1': '🔍 1:1',
-  '⛶ 全屏体验': '⛶ Fullscreen',
-  '⛶ 全屏': '⛶ Full',
   '⛶ 全屏大图': '⛶ Fullscreen',
   '✕ 关闭': '✕ Close',
   '🔍 原图': '🔍 Original',
@@ -1391,19 +1352,13 @@ const EXACT_ZH_TO_EN = {
   '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风：升级 Railway https:// 公网后可用，或先用系统键盘语音输入': '🎙️ LAN http:// blocks browser mic: upgrade to Railway HTTPS, or use keyboard mic',
   '🎙️ 当前浏览器不支持直接语音识别，请点输入框用系统键盘「🎤」说话': '🎙️ Direct speech recognition unsupported here; use your keyboard mic',
   '🎙️ 当前浏览器不支持直接语音识别，请配置百炼/Gemini/火山语音，或点输入框用系统键盘「🎤」说话': '🎙️ Direct speech unsupported; configure DashScope/Gemini/Doubao in Settings, or use keyboard mic',
-  '粘贴阿里云百炼 API Key（sk-...）': 'Paste Alibaba DashScope API Key (sk-...)',
-  '粘贴 Gemini API Key（AIza...）': 'Paste Google Gemini API Key (AIza...)',
   'Tina (千问 Omni 拟真女声)': 'Tina (Qwen Omni Natural)',
-  'Cherry (清甜女声)': 'Cherry (Sweet Female)',
-  'Serena (知性女声)': 'Serena (Warm Female)',
-  'Ethan (温和男声)': 'Ethan (Calm Male)',
   '硅基流动': 'SiliconFlow',
   '硅基流动（OpenAI 兼容）': 'SiliconFlow (OpenAI-Compatible)',
   'OpenRouter（全球多模型聚合）': 'OpenRouter (Global Model Router)',
   'OpenAI 兼容接口': 'OpenAI-Compatible API',
   'OpenAI 兼容接口（中转站 / 智谱 / Ollama）': 'OpenAI-Compatible API (Proxy / Zhipu / Ollama)',
   '自定义提供商': 'Custom Provider',
-  '流式识别 · 语音合成': 'Stream STT · Natural TTS',
   '流式 / 录音识别': 'Stream / Batch STT',
   '豆包人声合成': 'Doubao Natural TTS',
   'DeepSeek · 豆包大脑': 'DeepSeek · Doubao LLM',
@@ -1448,7 +1403,6 @@ const EXACT_ZH_TO_EN = {
   '如：我的中转站 / 本地 Ollama': 'e.g. My Proxy / Local Ollama',
   '如：火山豆包语音 / 火山方舟 Ark / OpenAI 官方': 'e.g. Volcengine Doubao / OpenAI / DeepSeek',
   '输入模型 ID / Resource ID': 'Enter Model ID / Resource ID',
-  '例如：豆包流式识别 2.0': 'e.g. Doubao Stream ASR 2.0',
   '例如：multi_female_tuanzi_v3_uranus_bigtts / shimmer / Tina': 'e.g. multi_female_tuanzi_v3_uranus_bigtts / shimmer / Tina',
   '在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。': 'Get your key in Volcengine Console → Doubao Speech → API Key Management. One key powers both Stream ASR 2.0 and TTS 3.0/2.0.',
   '在火山方舟控制台创建 API Key，适合充当「组合模式」里的极速大脑（Flash / Lite）。': 'Create an API Key in Volcengine Ark Console — great as a fast Brain (Flash / Lite) in Pipeline Mode.',
@@ -2724,6 +2678,10 @@ export function registerExactZhToEn(entries = {}) {
   EN_TRANSLATE_CACHE.clear();
 }
 
+if (typeof window !== 'undefined') {
+  window.__dshTranslateZhToEn = translateZhStringToEn;
+}
+
 export function registerPatternZhToEn(patterns = []) {
   if (!Array.isArray(patterns) || !patterns.length) return;
   REGEX_ZH_TO_EN.push(...patterns);
@@ -2748,7 +2706,13 @@ export function applyLangToDom(root = typeof document !== 'undefined' ? document
   if (!isEn && !domHasEnTranslation) {
     return;
   }
-  domHasEnTranslation = isEn;
+  // Only clear the global translated flag when restoring the entire document.body back to Chinese;
+  // subtree calls (e.g. inside renderAll()) must NOT clear it before document.body is restored!
+  if (isEn) {
+    domHasEnTranslation = true;
+  } else if (root === document.body || root === document.documentElement) {
+    domHasEnTranslation = false;
+  }
 
   // Translate element attributes (placeholder, title, aria-label)
   const syncAttr = (el, attrName, origKey, enKey, skipActive = false) => {

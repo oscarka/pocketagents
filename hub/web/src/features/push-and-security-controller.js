@@ -1,5 +1,5 @@
 import { esc, escJsStr, urlBase64ToUint8Array, isIosDevice, isStandaloneApp } from '../utils/format.ts';
-import { applyLangToDom } from '../utils/i18n.js';
+import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 
 export function getSubServerKeyBase64Url(sub) {
   try {
@@ -525,6 +525,8 @@ export function createPushAndSecurityController(deps = {}) {
         `).join('')}
       </div>
     `;
+    const lang = getLangPref();
+    if (lang === 'en') applyLangToDom(slot, lang);
   }
 
   async function toggleDeviceApprovalGuard(enable) {

@@ -2,6 +2,51 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.21] - 2026-12-22
+
+### Security
+
+- **共享成员工作区隔离纵深加固**：DSH ACP / IPC 与 Claude Permission Hook 补全 `targetPath`（含 `Grep`/`Glob` `path` 与 `NotebookEdit` `notebook_path`），受限成员 `sandbox_auto` 缺失 `targetPath` 时默认 fail-closed 且不再自动放行非沙箱代码/测试运行器；移除成员 `turbo` 档位；新增宿主机侧 `hardDenied` 硬拦截，禁止成员自批越界路径或高危命令；`syncSanitizedDshPatch` 切换为严格白名单 `DSH_SAFE_PROFILE_PATCH_IDS` 剔除 `- insert:` 块。
+- **WebRTC P2P DTLS 指纹与 STUN 认证修复**：修复 `WebRtcPeerSession` 误读 `this.remoteOffer` 导致 RFC 8827 DTLS 指纹认证未执行的问题，强制 SDP 携带 `a=fingerprint:sha-256`、校验客户端 `CertificateVerify` 签名与 STUN `USERNAME` + `MESSAGE-INTEGRITY` HMAC。
+- **Web Push SSRF 封堵**：`addPushSubscription` 严格校验标准浏览器推送服务商白名单（支持 `HUB_ALLOWED_PUSH_HOSTS` 扩展）；`sendWebPushNotification` 增加 DNS 公网校验、`redirect: 'error'`、8 秒超时、4 KiB 错误体上限，并移除 `/api/push/test` 原始上游响应体回显。
+- **HTML 沙箱票据与凭证细节加固**：`mt2` 目录级沙箱票据绑定规范化 `cwd` 哈希并在宿主机禁用跨目录/跨工作区 `.dsh-uploads` 回退；`mt4` 仅允许直连成员会话签发（彻底封堵无限续期）；`/fs/read` 热缓存键补齐 `cwd`；`/api/copilot/health?url=` 跨源测活不透传已存 `authToken`；Voice / WS / Copilot 补齐 IPv4+IPv6 DNS 重绑定校验与 `FormData` 响应体上限；Gemini 列模型改用 `x-goog-api-key` 请求头；`redact.js` 脱敏覆盖 `mt1–mt4`。
+
+### Fixed
+
+- **语音按住说话听写与稳定化**：修复阿里云百炼（Qwen ASR）、Deepgram 与 OpenAI Realtime STT 在按住说话模式（`stt_only`）松手不回调 `onFinished` 导致报错的问题；为 TTS 预取 Promise 与响应体读取补齐异常捕获，为并发 `start` 增加 `connectSeq` 守卫杜绝旧连接反杀新会话与定时器泄漏。
+- **Antigravity 模型负缓存修复**：修复 `hub-rpc.js` 60 秒 TTL 下负缓存时间戳误减 270 秒导致的每次心跳必穿透狂扫 `ps`/`lsof` 问题，补齐 `enableAntigravityIde: false` 守卫与 4 秒请求超时（同步修复 `hub-and-migration.test.js` 350 秒 504 超时）。
+- **双机闭环与守护进程可靠性**：捕获 `RelayGuardError` 并回滚指纹安全暂停而非打崩本地 Hub；超 256 KB 回复改为尾部截断保留 `<<<RELAY_*>>>`；对齐验收克隆超时（65s）与目录短码（6 位）；为 Claude / Codex / DSH Headless 补齐 `shutdown()` 防止孤儿进程残留；修复共享成员 `list_files`/`read_file` 队列参数名。
+- **Windows CLI 与录屏适配**：为 `ClaudeAdapter` / `CodexAdapter` / `WorkBuddyAdapter` 补全 Windows 路径探测、`.exe`/`.cmd` 优先筛选与 `buildPlatformSpawnSpec` 包装；适配 `relay-recorder.mjs` Windows Chrome/Edge/ffmpeg 探测、`dsh-turbo` 路径分隔符、`icacls` `USERDOMAIN\` 及 `bridge.js` 反斜杠路径。
+- **前端体验与体积瘦身**：修复 EN→ZH 切回中文被局部刷新提前清标卡死在英文的问题；拆分独立零依赖 `voice-ready.js` 并清理 103 条废弃语音 CSS（主 JS 从 `1,039 KB` 降至 `1,007 KB`，主 CSS 从 `245 KB` 降至 `233 KB`）；修复 T=0ms 预加载在 `401` / `?demo=1` 下的边界问题、成员邀请去微信坑文案、英文模式语音与黑板缺失翻译、黑板深色对比度、配对码弹窗遮罩关闭清定时器及 iOS `<16px` 防放大。
+- **Docker / CI / 文档修正**：`.dockerignore` 与 `.gcloudignore` 排除 `.dsh-uploads/`、`ios-local-shell/`、`firmware/`、`dsh-turbo/target/` 与 `hub/web/`；修正 Skill 中 Docker 示例端口 `-p 8080:8080`；CI 移除 `**.md` 忽略避免跳过技能一致性测试；全面同步 `CHANGELOG`、`README`、`FAQ`、`KNOWN_ISSUES` 与 `self-hosting.md`。
+
+## [1.2.20] - 2026-12-22
+
+### Added
+
+- **Windows & 华为/鸿蒙丝滑上手闭环**：新增 PowerShell 一键无黑框安装脚本（`/install.ps1` + 任务计划/开机自启 + 静默 `wscript.exe`）、跨平台 `npx pocketagents setup`、物理网卡优先过滤（自动排除 WSL/Clash/VMware 虚拟网卡）及明文局域网 HTTP 语音/推送前置提示。
+- **阿里云百炼（DashScope）Qwen-TTS & Qwen-ASR / Omni 实时语音全家桶**：内建百炼千问 TTS 语音合成（自动分句、HTTPS 音频校验）与实时流式听写支持，国内直连无需代理。
+- **飞书机器人自动化引导**：支持 `npx pocketagents feishu bootstrap` 自动打开飞书开放平台引导授权与配置写入，严格隔离共享成员任务不进管理员飞书。
+
+## [1.2.16 – 1.2.19] - 2026-12-21 – 2026-12-22
+
+### Improved & Fixed
+
+- **DSH v0.2 / v0.3 审批与提问全链路加固**：适配 DSH v0.3 CUA 协议与 L2 语音高危拦截、自动注册桌面端审批桥接（Windows 采用免管理员 NTFS Junction）、在 ACP/Headless 挂接 `ask_user_question` 与多选题解析，并支持成员隔离环境下的 Headless 审批与原子 IPC 写入。
+- **Antigravity 原生 Always-Allow 与黑板体验**：保留 Antigravity 原生「始终允许」选项（含并行与 MCP 审批）；修复黑板录屏/缩略图/Vite 实时预览，新增黑板全屏页左缘右滑返回手势。
+
+## [1.2.0 – 1.2.15] - 2026-12-20 – 2026-12-21
+
+### Added
+
+- **原生内置双机闭环（开发 ↔ 验收自动接力）**：支持单机隔离双会话与跨电脑双机接力，自动建分支/worktree、状态机防空转熔断、无头 Chrome H.264 录屏与可视化交付报告、一键合并回 `main` 及顶部 **`🔁 闭环`** 专属筛选。
+- **家人 / 团队共享成员与严格沙箱隔离**：支持按成员分配电脑、AI 工具与独立工作区目录，隔离登录密码与一次性扫码邀请，成员侧完全隐藏管理员设置、其他电脑、双机闭环与语音密钥。
+- **防泄露 CLI 与分层 AI 技能**：新增 `npx pocketagents status`、`voice status|setup`、`feishu setup`（禁止命令行明文密钥参数），升级分层 `pocketagents` Skill 并同步至 Codex 插件镜像。
+
+### Fixed
+
+- **iOS Safari / 主屏幕 PWA 零重载滑屏与语音自愈**：采用内存栈管理覆盖层消除返回列表整页刷新循环，退回 260ms 释放隐藏聊天页显存，新增异常上报 `/api/perf/diag`，加固 iOS 录音会话卡死自动恢复。
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

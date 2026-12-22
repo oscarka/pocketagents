@@ -40,13 +40,14 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm install
-          npm --prefix dsh-feishu install
+          npm install --no-audit --no-fund
+          npm --prefix dsh-feishu install --no-audit --no-fund
 
       - name: Run tests & build frontend
         run: |
           node --test --test-concurrency=4 dsh-feishu/test/*.test.js
           npm run build
+          test -f hub/public/index.html
 
       - name: Pack npm tarball & export metadata
         id: meta

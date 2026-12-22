@@ -594,7 +594,27 @@ class QwenAsrRealtimeAdapter {
     this.cb = callbacks
     this.ws = null
     this.pcmPending = Buffer.alloc(0)
+    this.finalParts = []
+    this.lastPartial = ''
+    this.finishing = false
+    this.finishedEmitted = false
+    this.finishFallbackTimer = null
     this.closed = false
+  }
+
+  _emitFinished() {
+    if (this.finishedEmitted) return
+    this.finishedEmitted = true
+    if (this.finishFallbackTimer) {
+      clearTimeout(this.finishFallbackTimer)
+      this.finishFallbackTimer = null
+    }
+    const parts = [...this.finalParts]
+    if (this.lastPartial && (parts.length === 0 || !parts[parts.length - 1].endsWith(this.lastPartial))) {
+      parts.push(this.lastPartial)
+    }
+    const joined = parts.join('').trim()
+    this.cb.onFinished?.(joined)
   }
 
   async connect() {
@@ -617,7 +637,15 @@ class QwenAsrRealtimeAdapter {
       if (!this.closed) this.cb.onError?.(err)
     })
     this.ws.on('close', (code, reason) => {
-      if (!this.closed) this.cb.onClose?.(code, reason)
+      if (this.finishFallbackTimer) {
+        clearTimeout(this.finishFallbackTimer)
+        this.finishFallbackTimer = null
+      }
+      if (this.finishing && !this.finishedEmitted) {
+        this._emitFinished()
+        return
+      }
+      if (!this.closed && !this.finishedEmitted) this.cb.onClose?.(code, reason)
     })
 
     this.ws.sendJson({
@@ -651,12 +679,24 @@ class QwenAsrRealtimeAdapter {
       case 'conversation.item.input_audio_transcription.text':
       case 'conversation.item.input_audio_transcription.delta': {
         const partial = String(`${ev.text || ''}${ev.stash || ''}` || ev.delta || '').trim()
-        if (partial) this.cb.onPartial?.(partial)
+        if (partial) {
+          this.lastPartial = partial
+          this.cb.onPartial?.(partial)
+        }
         break
       }
       case 'conversation.item.input_audio_transcription.completed': {
         const finalText = String(ev.transcript || ev.text || '').trim()
-        if (finalText) this.cb.onFinal?.(finalText)
+        this.lastPartial = ''
+        if (finalText) {
+          this.finalParts.push(finalText)
+          this.cb.onFinal?.(finalText)
+        }
+        break
+      }
+      case 'session.finished':
+      case 'session.completed': {
+        this._emitFinished()
         break
       }
       case 'error': {
@@ -683,7 +723,11 @@ class QwenAsrRealtimeAdapter {
   }
 
   finish() {
-    if (!this.ws || this.ws.readyState !== WS_OPEN) return
+    this.finishing = true
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      this._emitFinished()
+      return
+    }
     if (this.pcmPending.length > 0) {
       const tail = this.pcmPending
       this.pcmPending = Buffer.alloc(0)
@@ -691,10 +735,20 @@ class QwenAsrRealtimeAdapter {
     }
     this.ws.sendJson({ type: 'input_audio_buffer.commit' })
     this.ws.sendJson({ type: 'session.finish' })
+    if (!this.finishFallbackTimer) {
+      this.finishFallbackTimer = setTimeout(() => {
+        this._emitFinished()
+      }, 2500)
+      this.finishFallbackTimer.unref?.()
+    }
   }
 
   close() {
     this.closed = true
+    if (this.finishFallbackTimer) {
+      clearTimeout(this.finishFallbackTimer)
+      this.finishFallbackTimer = null
+    }
     this.pcmPending = Buffer.alloc(0)
     try { this.ws?.close(1000, 'client_stop') } catch { }
   }
@@ -710,7 +764,24 @@ class DeepgramStreamingAdapter {
     this.ws = null
     this.keepAliveTimer = null
     this.finalParts = []
+    this.committedParts = []
+    this.lastPartial = ''
+    this.finishing = false
+    this.finishedEmitted = false
+    this.finishFallbackTimer = null
     this.closed = false
+  }
+
+  _emitFinished() {
+    if (this.finishedEmitted) return
+    this.finishedEmitted = true
+    if (this.finishFallbackTimer) {
+      clearTimeout(this.finishFallbackTimer)
+      this.finishFallbackTimer = null
+    }
+    const all = [...this.committedParts, ...this.finalParts]
+    const joined = all.join(' ').trim() || this.lastPartial.trim()
+    this.cb.onFinished?.(joined)
   }
 
   async connect() {
@@ -741,7 +812,11 @@ class DeepgramStreamingAdapter {
     })
     this.ws.on('close', (code, reason) => {
       this._clearTimer()
-      if (!this.closed) this.cb.onClose?.(code, reason)
+      if (this.finishing && !this.finishedEmitted) {
+        this._emitFinished()
+        return
+      }
+      if (!this.closed && !this.finishedEmitted) this.cb.onClose?.(code, reason)
     })
   }
 
@@ -749,6 +824,10 @@ class DeepgramStreamingAdapter {
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer)
       this.keepAliveTimer = null
+    }
+    if (this.finishFallbackTimer) {
+      clearTimeout(this.finishFallbackTimer)
+      this.finishFallbackTimer = null
     }
   }
 
@@ -762,6 +841,8 @@ class DeepgramStreamingAdapter {
       if (this.finalParts.length > 0) {
         const joined = this.finalParts.join(' ').trim()
         this.finalParts = []
+        this.lastPartial = ''
+        if (joined) this.committedParts.push(joined)
         this.cb.onSpeechStopped?.()
         if (joined) this.cb.onFinal?.(joined)
       }
@@ -777,9 +858,12 @@ class DeepgramStreamingAdapter {
       if (ev.speech_final) {
         const committed = this.finalParts.join(' ').trim() || transcript
         this.finalParts = []
+        this.lastPartial = ''
+        if (committed) this.committedParts.push(committed)
         this.cb.onSpeechStopped?.()
         if (committed) this.cb.onFinal?.(committed)
       } else if (combinedLive) {
+        this.lastPartial = combinedLive
         this.cb.onPartial?.(combinedLive)
       }
       return
@@ -795,9 +879,18 @@ class DeepgramStreamingAdapter {
   }
 
   finish() {
+    this.finishing = true
     if (this.ws && this.ws.readyState === WS_OPEN) {
       this.ws.sendJson({ type: 'Finalize' })
       this.ws.sendJson({ type: 'CloseStream' })
+      if (!this.finishFallbackTimer) {
+        this.finishFallbackTimer = setTimeout(() => {
+          this._emitFinished()
+        }, 2500)
+        this.finishFallbackTimer.unref?.()
+      }
+    } else {
+      this._emitFinished()
     }
   }
 
@@ -818,7 +911,23 @@ class OpenAiRealtimeTranscriptionAdapter {
     this.ws = null
     this.pcmPending = Buffer.alloc(0)
     this.partialAcc = ''
+    this.finalParts = []
+    this.finishing = false
+    this.finishedEmitted = false
+    this.finishFallbackTimer = null
     this.closed = false
+  }
+
+  _emitFinished() {
+    if (this.finishedEmitted) return
+    this.finishedEmitted = true
+    if (this.finishFallbackTimer) {
+      clearTimeout(this.finishFallbackTimer)
+      this.finishFallbackTimer = null
+    }
+    const parts = [...this.finalParts]
+    if (this.partialAcc.trim()) parts.push(this.partialAcc.trim())
+    this.cb.onFinished?.(parts.join(' ').trim())
   }
 
   async connect() {
@@ -841,7 +950,15 @@ class OpenAiRealtimeTranscriptionAdapter {
       if (!this.closed) this.cb.onError?.(err)
     })
     this.ws.on('close', (code, reason) => {
-      if (!this.closed) this.cb.onClose?.(code, reason)
+      if (this.finishFallbackTimer) {
+        clearTimeout(this.finishFallbackTimer)
+        this.finishFallbackTimer = null
+      }
+      if (this.finishing && !this.finishedEmitted) {
+        this._emitFinished()
+        return
+      }
+      if (!this.closed && !this.finishedEmitted) this.cb.onClose?.(code, reason)
     })
 
     this.ws.sendJson({
@@ -883,7 +1000,13 @@ class OpenAiRealtimeTranscriptionAdapter {
       case 'conversation.item.input_audio_transcription.completed': {
         this.partialAcc = ''
         const text = String(ev.transcript || '').trim()
-        if (text) this.cb.onFinal?.(text)
+        if (text) {
+          this.finalParts.push(text)
+          this.cb.onFinal?.(text)
+        }
+        if (this.finishing && !this.finishedEmitted) {
+          this._emitFinished()
+        }
         break
       }
       case 'error':
@@ -910,17 +1033,31 @@ class OpenAiRealtimeTranscriptionAdapter {
   }
 
   finish() {
-    if (!this.ws || this.ws.readyState !== WS_OPEN) return
+    this.finishing = true
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      this._emitFinished()
+      return
+    }
     if (this.pcmPending.length > 0) {
       const tail = this.pcmPending
       this.pcmPending = Buffer.alloc(0)
       this.ws.sendJson({ type: 'input_audio_buffer.append', audio: tail.toString('base64') })
     }
     this.ws.sendJson({ type: 'input_audio_buffer.commit' })
+    if (!this.finishFallbackTimer) {
+      this.finishFallbackTimer = setTimeout(() => {
+        this._emitFinished()
+      }, 2200)
+      this.finishFallbackTimer.unref?.()
+    }
   }
 
   close() {
     this.closed = true
+    if (this.finishFallbackTimer) {
+      clearTimeout(this.finishFallbackTimer)
+      this.finishFallbackTimer = null
+    }
     this.pcmPending = Buffer.alloc(0)
     try { this.ws?.close(1000, 'client_stop') } catch { }
   }
@@ -1817,14 +1954,20 @@ export class VoiceStreamGateway {
 
       if (list.length > 0 && useCloudTts && this.vault.state.prefs.autoPlayWalkReplies !== false) {
         session.isSpeaking = true
-        // Pipeline up to 2 chunks ahead so Chunk 1 has 0ms gap behind Chunk 0 while still aborting cleanly on barge-in
+        // Pipeline up to 2 chunks ahead so Chunk 1 has 0ms gap behind Chunk 0 while still aborting cleanly on barge-in.
+        // Attach `.catch()` on every lookahead promise so abandoned chunks on barge-in/disconnect NEVER cause UnhandledPromiseRejection.
         const inflight = new Map()
         const kickChunk = idx => {
           if (idx < list.length && !inflight.has(idx)) {
-            inflight.set(idx, this.voiceCopilot.runTts({
-              text: list[idx],
-              profileId: session.profileId,
-            }))
+            inflight.set(
+              idx,
+              Promise.resolve(
+                this.voiceCopilot.runTts({
+                  text: list[idx],
+                  profileId: session.profileId,
+                }),
+              ).catch(err => ({ ok: false, error: err?.message || 'tts_lookahead_failed' })),
+            )
           }
         }
         kickChunk(0)
@@ -1961,7 +2104,12 @@ export class VoiceStreamGateway {
 
     const startUpstream = async startMsg => {
       const connectStartedAt = this.now()
+      const myConnectSeq = (session.connectSeq || 0) + 1
+      session.connectSeq = myConnectSeq
+      const isCurrentConn = () => !session.closed && session.connectSeq === myConnectSeq
+
       await this.vault.init()
+      if (!isCurrentConn()) return
       try { session.adapter?.close?.() } catch { }
       session.adapter = null
 
@@ -2102,17 +2250,18 @@ export class VoiceStreamGateway {
               return { ok: false, error: `Unknown tool: ${name}` }
             },
             onError: err => {
+              if (!isCurrentConn()) return
               sendClient({ type: 'error', code: 'upstream_error', message: err?.message || '实时通道异常', fatal: false })
             },
             onClose: () => {
-              if (!session.closed) {
+              if (isCurrentConn()) {
                 sendClient({ type: 'error', code: 'upstream_closed', message: '云端实时语音通道已断开，轻点圆麦重连', fatal: true })
               }
             },
           },
         })
         await adapter.connect()
-        if (session.closed) {
+        if (!isCurrentConn()) {
           adapter.close()
           return
         }
@@ -2215,6 +2364,7 @@ export class VoiceStreamGateway {
             }
           },
           onError: err => {
+            if (!isCurrentConn()) return
             const errMsg = String(err?.message || '流式听写异常')
             const isSessionDead = /session has ended|timed out waiting for the next audio|connection closed/i.test(errMsg)
             sendClient({ type: 'error', code: 'upstream_asr_error', message: errMsg, fatal: isSessionDead })
@@ -2223,7 +2373,7 @@ export class VoiceStreamGateway {
             }
           },
           onClose: () => {
-            if (!session.closed) {
+            if (isCurrentConn()) {
               sendClient({ type: 'error', code: 'upstream_closed', message: '实时听写连接已关闭', fatal: true })
             }
           },
@@ -2272,7 +2422,7 @@ export class VoiceStreamGateway {
         }
 
         await adapter.connect()
-        if (session.closed) {
+        if (!isCurrentConn()) {
           adapter.close()
           return
         }

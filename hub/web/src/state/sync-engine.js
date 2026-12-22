@@ -312,6 +312,7 @@ export function createSyncEngine(deps = {}) {
           if (preRes?.__status === 401) {
             setAuthLockConfirmed(true);
             closeSSE();
+            try { onAuthRevoked?.('unauthorized'); } catch { }
             const authEl = documentRef?.getElementById?.('authOverlay');
             if (authEl?.classList && (!authEl.classList.contains || !authEl.classList.contains('show'))) {
               authEl.classList.add('show');

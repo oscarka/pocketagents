@@ -203,6 +203,7 @@ test('Plan 1 + Plan 2: 720p preview=1 stream, fs_abort upload cancellation, and 
               'a=mid:0',
               'a=ice-ufrag:clientufrag',
               'a=ice-pwd:clientpassword1234567890',
+              'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
               'a=sctp-port:5000',
               'a=candidate:1 1 udp 2130706431 127.0.0.1 54321 typ host',
             ].join('\r\n'),

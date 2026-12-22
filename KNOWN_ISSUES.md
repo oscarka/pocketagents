@@ -49,9 +49,9 @@
 
 ### Railway 免费额度撑不住常驻服务
 
-- **现象**：部署两三天后服务停了
-- **原因**：Free 计划每月只有 $1 额度；0.5 GB 常驻内存约 $5/月
-- **临时办法**：升级到 Hobby（$5/月），或者部署到 Google Cloud Run / 自己的服务器
+- **现象**：试用期过后免费额度很快用完，服务自动暂停
+- **原因**：新账号有 30 天、一次性 $5 试用额度；到期后 Free 计划每月只有 $1 额度，而 24/7 常驻 Hub 大约消耗 $1.5–$2.5/月（约 15–20 天用完 $1）
+- **临时办法**：长期常驻直接升 Hobby 计划（固定 $5/月封顶，Hub 实际用量完全包含在 $5 额度内不超支），或部署到自己的 VPS / NAS
 - **状态**：不是 bug，是平台定价
 
 ---
@@ -65,12 +65,12 @@
 - **临时办法**：把电脑设成不睡眠；或用一台常开的机器（如 Mac mini）跑任务
 - **状态**：设计如此
 
-### Windows 未验证
+### Windows 平台说明
 
-- **现象**：一键接入脚本是 bash + LaunchAgent，Windows 上用不了
-- **原因**：目前只面向 macOS 和 Linux
-- **临时办法**：手动起后台进程，参考 `daemon.mjs`
-- **状态**：待补
+- **现象**：部分仅限 macOS 的底层增强功能（如 Rust `dsh-turbo` CGEvent 按键注入）在 Windows 上不适用
+- **现状**：Windows 10/11 现已原生支持完整接入——提供无黑框 PowerShell 一键安装脚本（`/install.ps1` + 任务计划/开机自启 + 静默 `wscript.exe`）、跨平台 `npx pocketagents setup`、NTFS Junction 免管理员权限 DSH 桥接，以及原生协议的 Claude Code / Codex / DSH / WorkBuddy 远控与局域网真网卡 QR 识别（自动过滤 WSL/Clash/VMware 虚拟网卡）
+- **临时办法**：局域网直连若手机打不开，检查 Windows 防火墙放行 Node.js 或将 Wi-Fi 切换为「专用网络」；跨网推荐 Railway HTTPS
+- **状态**：已正式支持（持续优化）
 
 ### Tailscale 登录在国内可能需要代理
 

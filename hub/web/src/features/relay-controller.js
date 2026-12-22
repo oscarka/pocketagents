@@ -8,6 +8,55 @@
  */
 import { esc, escJsStr, formatTime } from '../utils/format.ts';
 import { buildShortHostNameMap } from '../utils/session-labels.js';
+import { applyLangToDom, getLangPref, registerExactZhToEn, registerPatternZhToEn } from '../utils/i18n.js';
+
+let relayI18nRegistered = false;
+function ensureRelayI18nRegistered() {
+  if (relayI18nRegistered) return;
+  relayI18nRegistered = true;
+  registerExactZhToEn({
+    '合并中…': 'Merging…',
+    '已合并到主干': 'Merged to Main',
+    '已通过 · 待收尾': 'Approved · Ready to Settle',
+    '起草范围中': 'Drafting Scope',
+    '待确认范围': 'Scope Confirmation Needed',
+    '自动接力中': 'Auto Relay Active',
+    '等待电脑上线': 'Waiting for Host',
+    '你正在手动接管': 'Manual Takeover',
+    '双机分歧待裁决': 'Dispute Needs Ruling',
+    '缺权限或 .env': 'Missing Auth or .env',
+    '超时/配额暂停': 'Paused (Timeout / Quota)',
+    '已暂停': 'Paused',
+    '已满轮待续': 'Max Rounds Reached',
+    '防空转已熔断': 'Loop Guard Paused',
+    '已合并归档': 'Merged & Archived',
+    '已完成': 'Completed',
+    '已放弃': 'Discarded',
+    '就绪': 'Ready',
+    '达标进度（已过项自动锁定防改坏）': 'Progress (Passed items auto-locked)',
+    '⏳ 等待验收机锁定第一项达标结果': '⏳ Waiting for verifier to lock first passed check',
+    '▶ 继续自动接力': '▶ Resume Auto Relay',
+    '＋ 追加轮数（+2/+5/+10）': '+ Extend Rounds (+2/+5/+10)',
+    '切纯代码+单测验收': 'Switch to Code + Unit Tests Only',
+    '＋ 续轮': '+ Extend',
+    '放弃分支': 'Discard Branch',
+    '＋ 还有想改的（续轮）': '+ Request More Changes (Extend)',
+    '🧹 归档并清理临时副本': '🧹 Archive & Clean Up',
+    '✓ 收起归档（可在顶部「🔁 闭环」随时回看）': '✓ Archive (Reopen anytime from 🔁 Relays)',
+    '🔵 看合并进度 ›': '🔵 View Merge Progress ›',
+    '✅ 最终达标项': '✅ Final Passed Checks',
+    '看原文 ›': 'Transcript ›',
+    '收起': 'Collapse',
+    '展开': 'Expand',
+    '详情': 'Details',
+  });
+  registerPatternZhToEn([
+    [/^📜 接力轨迹（共 (\d+) 条）$/, '📜 Relay Timeline ($1 turns)'],
+    [/^🛡 后台静默护栏已触发 (\d+) 次（不白烧轮次）$/, '🛡 Silent Guards Triggered $1x (No Rounds Wasted)'],
+    [/^(\d+) \/ (\d+) 轮$/, 'Round $1 / $2'],
+    [/^🎬 第 (\d+) 轮操作录屏$/, '🎬 Round $1 Operation Recording'],
+  ]);
+}
 
 function getRelayStatusLabel(status = '', cleanupStatus = null) {
   if (status === 'APPROVED') {
@@ -1416,7 +1465,7 @@ export function createNativeRelayController(deps = {}) {
         <div class="nr-card warning">
           <div style="font-size:13.5px;font-weight:800;color:#92400e;">⏸ ${esc(st.text)}</div>
           <div style="font-size:12px;color:#78350f;line-height:1.5;">${esc(r.pauseReason || '任务已暂停，等待你决定下一步。')}</div>
-          ${r.pauseDetail ? `<div style="font-size:11.5px;color:#92400e;background:#fff;padding:7px 9px;border-radius:8px;">${esc(r.pauseDetail)}</div>` : ''}
+          ${r.pauseDetail ? `<div style="font-size:11.5px;color:var(--amber,#92400e);background:var(--surface,#fff);padding:7px 9px;border-radius:8px;border:1px solid var(--border);">${esc(r.pauseDetail)}</div>` : ''}
           <div class="nr-btn-row">
             ${isMax
               ? `<button type="button" class="nr-btn primary" onclick="openRelayExtendSheet()">＋ 追加轮数（+2/+5/+10）</button>`
@@ -1509,6 +1558,12 @@ export function createNativeRelayController(deps = {}) {
 
     // Stagger thumbnail fetches (2 at a time + auto-retry) to eliminate 504 dark boxes
     hydrateRelayThumbnailsStaggered(bodyEl);
+
+    if (getLangPref() === 'en') {
+      ensureRelayI18nRegistered();
+      const stageRoot = documentRef?.getElementById('relayFullscreen');
+      if (stageRoot) applyLangToDom(stageRoot, 'en');
+    }
   }
 
   // ---------- Extend (+2 / +5 / +10 / custom) Sheet ----------

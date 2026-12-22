@@ -36,9 +36,10 @@ DSH、Antigravity IDE、OpenAI Codex、腾讯 WorkBuddy 与 **Claude Code** 五�
 
 ### 支持 Windows 吗？
 
-目前没有验证过。
+**支持**（Windows 10 / 11 均已完整适配，无需管理员权限）。
 
-一键接入脚本是面向 macOS 的（用 LaunchAgent 做开机自启），Linux 也能手动跑；Windows 需要自己起后台进程，属于待补的部分。
+- 局域网 5 秒体验：在 PowerShell 直接跑 `npx pocketagents`（自动过滤 WSL / Clash / VMware 虚拟网卡并打印真实局域网二维码）。
+- 连接云端 Hub：在 PowerShell 一行执行 `/install.ps1`（或跨平台 `npx pocketagents setup --url <你的Hub> --code <配对码>`），自动配置静默后台运行（无黑框）、开机自启以及免管理员权限的 NTFS Junction DSH 桥接。
 
 ### 能同时管几台电脑？
 
@@ -64,13 +65,13 @@ DSH、Antigravity IDE、OpenAI Codex、腾讯 WorkBuddy 与 **Claude Code** 五�
 
 ### Railway 是免费的吗？
 
-不是长期免费。
+不是长期免费，但成本很透明：
 
-- 新账号有 30 天、一次性 $5 的试用额度
-- 试用结束后是 Free 计划，**每月只有 $1 额度**
-- 这个 Hub 是常驻服务，0.5 GB 内存按 Railway 的计价约 **$5/月**
+- 新账号有 30 天、一次性 **$5 试用额度**（足够免费体验约 1 个月）
+- 试用结束后 Free 计划每月只有 **$1 额度**，由于电脑端 24/7 在线保持 Hub 唤醒，通常约 15–20 天用完
+- 长期常驻建议直接选 **Hobby 计划（固定 $5/月）**：PocketAgents 实际消耗约 $1.5–$2.5/月，完全包含在这 $5 月费额度内不会产生额外超额费
 
-所以长期跑基本等于要 Hobby 计划（$5/月）。**不要把它当免费托管用**，三天后额度耗尽服务会停。
+如果不想付月费，可以把 Hub 部署到自己已有的轻量 VPS、NAS 或仅在家用本机 `npx pocketagents`。
 
 ### 国内能用 Tailscale 吗？
 

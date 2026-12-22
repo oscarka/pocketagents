@@ -12,7 +12,7 @@
   </p>
 
   <p align="center">
-    <strong>⚡ Try on your own Mac / Linux in 5 seconds (same Wi-Fi · terminal QR code · zero config):</strong>
+    <strong>⚡ Try on your own Mac / Windows / Linux in 5 seconds (same Wi-Fi · terminal QR code · zero config):</strong>
   </p>
 
 ```bash
@@ -26,7 +26,7 @@ npx pocketagents
   <p align="center">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
     <a href="https://www.npmjs.com/package/pocketagents"><img src="https://img.shields.io/badge/npm-pocketagents-cb3837?logo=npm&logoColor=white" alt="npm package" /></a>
-    <img src="https://img.shields.io/badge/Host-macOS%20%7C%20Linux%20%7C%20NAS%20%7C%20Raspberry%20Pi-0f766e" alt="Supported Platforms" />
+    <img src="https://img.shields.io/badge/Host-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20NAS%20%7C%20Raspberry%20Pi-0f766e" alt="Supported Platforms" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-43853d?logo=node.js&logoColor=white" alt="Node >= 20" />
     <img src="https://img.shields.io/badge/Web%20Console-English%20%26%20%E4%B8%AD%E6%96%87%20Auto-2563eb" alt="Bilingual Web Console" />
   </p>
@@ -277,6 +277,19 @@ Install any official plugin right from your phone under **Settings → Extension
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-21 – 2026-12-22 · v1.2.16 – v1.2.21</code> — Full Windows 10/11 &amp; Huawei Onboarding, Alibaba DashScope Qwen-TTS/ASR, Automated Feishu Bot Bootstrap, DSH v0.3 Approvals &amp; Full-Repo Security/Bundle Hardening</strong></summary>
+
+- **Full-Repo Security, Voice, Windows &amp; Bundle Hardening (`v1.2.21`)**:
+  - Hardened shared-member workspace isolation (`targetPath` fail-closed checks, removed member `turbo`, host-side `hardDenied` anti-self-approval, allowlisted `cordis.patch.yml`), fixed WebRTC DTLS fingerprint + `CertificateVerify` + STUN HMAC auth, blocked Web Push SSRF via provider allowlist + DNS validation, bound `cwd` into `mt2` HTML sandbox tickets and stopped `mt4` self-renewal.
+  - Fixed Hold-to-Talk (`stt_only`) completion on **Alibaba DashScope Qwen ASR**, **Deepgram**, and **OpenAI Realtime STT**, guarded TTS lookahead &amp; Relay `RelayGuardError` against crashes, fixed Antigravity negative-cache process-scan churn, added Windows binary discovery &amp; `.cmd` spawn handling across Claude Code / Codex / WorkBuddy / headless Chrome recorder, fixed EN→ZH switch &amp; pruned cold-boot JS/CSS bundles (`-32.5 KB` JS / `-11.5 KB` CSS), and excluded local upload/iOS dirs from `.dockerignore`.
+- **Windows &amp; Huawei Onboarding, DashScope Voice &amp; Automated Feishu Bootstrap (`v1.2.20`)**:
+  - Added silent PowerShell 1-line enrollment (`/install.ps1` with Task Scheduler auto-start &amp; zero-Admin NTFS junction DSH bridge), physical LAN QR filtering (auto-skipping WSL/Clash/VMware virtual adapters), Alibaba DashScope **Qwen-TTS &amp; Qwen-ASR** voice support, and guided Feishu bot setup (`npx pocketagents feishu bootstrap`).
+- **DSH v0.2/v0.3 Approvals, CUA &amp; Relay UX (`v1.2.16 – v1.2.19`)**:
+  - Aligned DSH v0.3 CUA schema &amp; L2 voice guard, mounted `ask_user_question` across ACP/headless/member flows, preserved Antigravity native Always-Allow options, and added Relay left-edge swipe-back + reliable video/thumbnail/live preview.
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-20 – 2026-12-21 · v1.2.0 – v1.2.15</code> — Built-In Dual-Host Relay (Builder ↔ Verifier Auto-Loop), Family/Team Member Sharing &amp; Strict Workspace Isolation, iOS Safari/PWA Zero-Reload Scroll Fix &amp; Secret-Safe CLI / AI Skill</strong></summary>
 
 - **Built-In Dual-Host Auto-Relay &amp; Visual Verification Stage (`v1.2.0 – v1.2.12`)**:

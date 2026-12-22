@@ -2,6 +2,12 @@
 .github
 .creator-launch
 .local-notes
+.dsh-uploads
+**/.dsh-uploads
+ios-local-shell
+firmware
+dsh-turbo/target
+hub/web
 node_modules
 **/node_modules
 .pnpm-store

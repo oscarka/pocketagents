@@ -489,13 +489,13 @@ export function createHostManagementController(deps = {}) {
         <div class="form-label">2. 如何让手机遥控最流畅最快（3 步指南）</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--text-secondary);line-height:1.55;margin-bottom:14px;">
           <div style="padding:10px 12px;border-radius:10px;background:var(--subtle);border:1px solid var(--border);color:var(--text);">
-            <strong>① 一步命令接入（自动启用 Rust 加速 + 免二次安装）</strong><br/>
-            新电脑只需运行一次 <code>./connect-host.sh</code>，脚本会自动寻找系统或 IDE 内置运行时、挂载 <code>dsh-turbo</code> 预编译 Rust 加速模块，并自动弹出 macOS 辅助功能授权框。<br/>
-            <button class="pill-action-btn" style="margin-top:6px;font-size:11.5px;padding:4px 10px;" onclick="copyCodeText('${escUriJsStr(oneStepCmd)}')">📋 复制一键满血接入命令</button>
+            <strong>① 一步命令接入（支持 macOS / Linux / Windows）</strong><br/>
+            macOS / Linux 运行一键脚本自动挂载 <code>dsh-turbo</code> 预编译 Rust 加速模块；Windows 可在 PowerShell 运行 <code>irm ${esc(locationRef.origin)}/install.ps1 | iex</code> 或跨平台 <code>npx pocketagents setup --url ${esc(locationRef.origin)} --code ${esc(enrollCode)}</code>。<br/>
+            <button class="pill-action-btn" style="margin-top:6px;font-size:11.5px;padding:4px 10px;" onclick="copyCodeText('${escUriJsStr(oneStepCmd)}')">📋 复制 macOS/Linux 接入命令</button>
           </div>
           <div style="padding:10px 12px;border-radius:10px;background:var(--subtle);border:1px solid var(--border);color:var(--text);">
-            <strong>② 勾选 macOS「辅助功能」权限</strong><br/>
-            若手机点审批时电脑未自动按下回车，点上方「🔓 在电脑弹出辅助功能授权框」，在电脑弹出的「系统设置 → 隐私与安全性 → 辅助功能」中打开开关即可。
+            <strong>② macOS 勾选「辅助功能」权限（Windows 无需此步骤）</strong><br/>
+            若 macOS 手机点审批时电脑未自动响应，点上方「🔓 在电脑弹出辅助功能授权框」打开开关；Windows 直接通过原生协议与后台服务运行，无需额外授权。
           </div>
           <div style="padding:10px 12px;border-radius:10px;background:var(--subtle);border:1px solid var(--border);color:var(--text);">
             <strong>③ iPhone Safari 添加到主屏幕 + 开启锁屏推送</strong><br/>

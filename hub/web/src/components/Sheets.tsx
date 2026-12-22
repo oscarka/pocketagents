@@ -464,7 +464,11 @@ export function Sheets() {
       <div
         class="sheet-backdrop"
         id="pairingCodeSheet"
-        onClick={closeIfBackdrop('pairingCodeSheet')}
+        onClick={(e: any) => {
+          if (e.target === e.currentTarget) {
+            (window as any).closePairingCodeSheet?.();
+          }
+        }}
       >
         <div class="sheet-panel">
           <div class="sheet-handle"></div>

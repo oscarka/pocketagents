@@ -52,6 +52,7 @@ function ensureMemberI18nRegistered() {
     '✅ 创建并生成扫码邀请': '✅ Create & Generate QR Invite',
     '⏳ 正在生成专属免密邀请码...': '⏳ Generating one-time invite code...',
     '6 位一次性邀请码': '6-Digit One-Time Invite Code',
+    '📋 复制免密邀请链接（请用浏览器打开）': '📋 Copy Invite Link (Open in Browser)',
     '📋 复制免密邀请链接（推荐发微信）': '📋 Copy Invite Link (Best for Chat)',
     '🔑 复制网址+密码': '🔑 Copy URL + Password',
     '🔄 换新二维码': '🔄 New QR Code',
@@ -82,6 +83,8 @@ function ensureMemberI18nRegistered() {
     [/^🔄 已更换「(.+)」的新密码并复制到剪贴板（旧设备已全部下线）$/, '🔄 Rotated password for "$1" & copied (old devices signed out)'],
     [/^🗑 已删除成员「(.+)」并回收全部权限$/, '🗑 Deleted member "$1" and revoked access'],
     [/^📋 已复制 (.+) 的专属登录密码$/, '📋 Copied password for $1'],
+    [/^📋 已复制免密邀请链接，请用系统浏览器打开！$/, '📋 Copied invite link — open in Safari/Chrome!'],
+    [/^📋 已复制访问网址与专属密码，请用系统浏览器打开！$/, '📋 Copied URL & password — open in Safari/Chrome!'],
     [/^📋 已复制免密邀请链接，直接发微信即可！$/, '📋 Copied passwordless invite link — ready to share!'],
     [/^📋 已复制访问网址与专属密码，直接发微信即可！$/, '📋 Copied URL & password — ready to share!'],
     [/^⏳ 有效期剩余 (\d+) 分 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1m $2s (one-time scan)'],
@@ -99,7 +102,6 @@ const HARNESS_CHOICES = [
 const PERM_CHOICES = [
   { id: 'strict', label: '🛡️ 严格确认', short: '严格确认', desc: '每次操作前弹出确认框' },
   { id: 'sandbox_auto', label: '⚡ 安全自动（推荐）', short: '安全自动', desc: '仅限成员专属抽屉内读写与查资料自动放行，越界与高危操作一律拦截' },
-  { id: 'turbo', label: '🚀 极速放行', short: '极速放行', desc: '基本不弹确认框（仅适合无重要资料的专用机，共享同一系统账号时高危操作仍建议使用严格模式）' },
 ];
 
 export function getMemberPermLabel(mode = 'sandbox_auto') {
@@ -753,7 +755,7 @@ export function createMemberManagementController(deps = {}) {
     body.innerHTML = `
       <div style="text-align:center;">
         <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.5;margin-bottom:10px;">
-          让 <strong>${esc(inviteState.memberName)}</strong> 微信或手机相机扫一扫即可免输密码直接登录，仅能看到分配给对方的电脑和对话。
+          让 <strong>${esc(inviteState.memberName)}</strong> 用<strong>手机相机或 Safari / Chrome 浏览器</strong>扫码即可免输密码直接登录（避免微信内置浏览器拦截麦克风与推送），仅能看到分配给对方的电脑和对话。
         </div>
 
         ${localhostWarnHtml}
@@ -788,15 +790,15 @@ export function createMemberManagementController(deps = {}) {
             type="button"
             id="memberInviteCopyLinkBtn"
             class="primary-block-btn"
-            onclick="copyCodeText('${escUriJsStr(pairUrl)}', '📋 已复制免密邀请链接，直接发微信即可！')"
-          >📋 复制免密邀请链接（推荐发微信）</button>
+            onclick="copyCodeText('${escUriJsStr(pairUrl)}', '📋 已复制免密邀请链接，请用系统浏览器打开！')"
+          >📋 复制免密邀请链接（请用浏览器打开）</button>
           <div style="display:flex;gap:8px;">
             <button
               type="button"
               id="memberInviteCopyCredsBtn"
               class="pill-action-btn"
               style="flex:1;padding:8px 10px;font-size:12.5px;"
-              onclick="copyCodeText('${escUriJsStr(credsText)}', '📋 已复制访问网址与专属密码，直接发微信即可！')"
+              onclick="copyCodeText('${escUriJsStr(credsText)}', '📋 已复制访问网址与专属密码，请用系统浏览器打开！')"
             >🔑 复制网址+密码</button>
             <button
               type="button"

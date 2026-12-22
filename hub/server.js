@@ -1861,6 +1861,7 @@ export function createHubServer({
       } else if (isReadOnlyMediaEndpoint) {
         const mediaHostId = decodeURIComponent(mediaEndpointMatch[1] || '')
         const mediaReqPath = urlObj.searchParams.get('path') || ''
+        const mediaReqCwd = urlObj.searchParams.get('cwd') || ''
         const mtRawEarly = urlObj ? String(urlObj.searchParams.get('mt') ?? '').trim() : ''
         // Directory-scoped HTML sandbox tickets (mt2 / mt4) are ONLY valid for /fs/stream & /fs/hls/*,
         // NEVER for /file-preview (which serves host-level preview blobs outside the sandboxed directory).
@@ -1879,7 +1880,7 @@ export function createHubServer({
             },
           }
         }
-        if (!checkMediaOrAdminAuth(headers, urlObj, { hostId: mediaHostId, path: mediaReqPath })) {
+        if (!checkMediaOrAdminAuth(headers, urlObj, { hostId: mediaHostId, path: mediaReqPath, cwd: mediaReqCwd })) {
           recordApiAuthFailure(reqClientIp)
           noteSecurityIncident({ status: 401 })
           return {
@@ -1897,6 +1898,7 @@ export function createHubServer({
             activeMediaMember = hub.resolveMemberFromMediaTicket?.(mtRaw, undefined, {
               hostId: mediaHostId,
               path: mediaReqPath,
+              cwd: mediaReqCwd,
             }) || null
           }
         }
@@ -2733,9 +2735,9 @@ export function createHubServer({
             if (!isHtmlRead) return ''
             const prefix = extractParentDirPrefix(resolvedP || reqPath)
             if (isAdminReq) {
-              return hub.issueScopedMediaTicket({ hostId, pathPrefix: prefix })
+              return hub.issueScopedMediaTicket({ hostId, pathPrefix: prefix, cwd })
             }
-            if (fsMember) {
+            if (callerAuth.isMember && fsMember) {
               return hub.issueScopedMemberMediaTicket({
                 memberId: fsMember.id,
                 hostId,
@@ -2744,7 +2746,7 @@ export function createHubServer({
             }
             return ''
           }
-          const cached = hub.getFsHotCache(hostId, reqPath, fsOwnerMemberId)
+          const cached = hub.getFsHotCache(hostId, reqPath, fsOwnerMemberId, cwd)
           if (cached) {
             const sandboxMt = makeReadSandboxMt(cached.relPath || reqPath)
             return {
@@ -2774,7 +2776,7 @@ export function createHubServer({
             typeof out.meta.content === 'string' &&
             Buffer.byteLength(out.meta.content, 'utf8') <= 256 * 1024
           ) {
-            hub.storeFsHotCache(hostId, reqPath, out.meta, 10 * 60_000, fsOwnerMemberId)
+            hub.storeFsHotCache(hostId, reqPath, out.meta, 10 * 60_000, fsOwnerMemberId, cwd)
           }
           const sandboxMt = out.ok ? makeReadSandboxMt(out.meta?.relPath || reqPath) : ''
           return {
@@ -2806,18 +2808,19 @@ export function createHubServer({
         const mtParam = String(urlObj.searchParams.get('mt') ?? '').trim()
         const isScopedMt = mtParam.startsWith('mt2.') || mtParam.startsWith('mt4.')
         const hasValidScopedMt = Boolean(
-          isScopedMt && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath }),
+          isScopedMt && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath, cwd }),
         )
         const hasValidMediaTicket = Boolean(
-          hasValidScopedMt || (mtParam && !isScopedMt && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })),
+          hasValidScopedMt || (mtParam && !isScopedMt && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath, cwd })),
         )
         const makeStreamSandboxMt = resolvedP => {
           if (!isHtmlPath || download) return ''
           const prefix = extractParentDirPrefix(resolvedP || reqPath)
           if (isAdminReq) {
-            return hub.issueScopedMediaTicket({ hostId, pathPrefix: prefix })
+            return hub.issueScopedMediaTicket({ hostId, pathPrefix: prefix, cwd })
           }
-          if (fsMember) {
+          // Only directly authenticated member sessions (NEVER mt4/mt3 media tickets) may mint fresh mt4 tickets
+          if (callerAuth.isMember && fsMember) {
             return hub.issueScopedMemberMediaTicket({
               memberId: fsMember.id,
               hostId,
@@ -2952,6 +2955,7 @@ export function createHubServer({
             fastPreview,
             download,
             raw,
+            ...(hasValidScopedMt && !isAdminReq ? { scopedTicket: true } : {}),
             ...(fsOwnerMemberId ? { ownerMemberId: fsOwnerMemberId, memberSlug: fsMemberSlug } : {}),
           },
           { timeoutMs: transcode || fastPreview || download || isVideoPath || isAudioPath || isPdfPath || isOfficeDocPath ? 60_000 : 30_000, signal },

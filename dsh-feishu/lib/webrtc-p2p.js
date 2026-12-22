@@ -1,4 +1,17 @@
-import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from 'node:crypto'
+import {
+  constants as cryptoConstants,
+  createCipheriv,
+  createDecipheriv,
+  createECDH,
+  createHash,
+  createHmac,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  timingSafeEqual,
+  verify,
+  X509Certificate,
+} from 'node:crypto'
 import dgram from 'node:dgram'
 import { open } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
@@ -223,10 +236,80 @@ function parseStunPacket(buf) {
     const valStart = off + 4
     const valEnd = valStart + aLen
     if (valEnd > end) break
-    attrs.push({ type: aType, value: buf.subarray(valStart, valEnd) })
+    attrs.push({ type: aType, offset: off, len: aLen, value: buf.subarray(valStart, valEnd) })
     off = valStart + Math.ceil(aLen / 4) * 4
   }
   return { msgType, txId, attrs }
+}
+
+/**
+ * Verify RFC 5389 / RFC 8445 STUN Binding Request USERNAME and MESSAGE-INTEGRITY HMAC-SHA1.
+ */
+export function verifyStunRequestAuth(rawBuf, parsed, expectedUsername, hmacKeyStr) {
+  if (!Buffer.isBuffer(rawBuf) || !parsed || !expectedUsername || !hmacKeyStr) return false
+  const userAttr = parsed.attrs.find(a => a.type === 0x0006)
+  const miAttr = parsed.attrs.find(a => a.type === 0x0008)
+  if (!userAttr || !miAttr || miAttr.value.length !== 20) return false
+  const actualUser = userAttr.value.toString('utf8')
+  const aUser = Buffer.from(actualUser, 'utf8')
+  const bUser = Buffer.from(expectedUsername, 'utf8')
+  if (aUser.length !== bUser.length || !timingSafeEqual(aUser, bUser)) return false
+
+  // Compute HMAC-SHA1 over header (length adjusted to end at MESSAGE-INTEGRITY) + attributes before MI
+  const miEndOffset = miAttr.offset + 24
+  if (miAttr.offset < 20 || miEndOffset > rawBuf.length) return false
+  const hdrForMi = Buffer.allocUnsafe(20)
+  rawBuf.copy(hdrForMi, 0, 0, 20)
+  hdrForMi.writeUInt16BE(miEndOffset - 20, 2)
+  const expectedMi = createHmac('sha1', Buffer.from(hmacKeyStr, 'utf8'))
+    .update(hdrForMi)
+    .update(rawBuf.subarray(20, miAttr.offset))
+    .digest()
+  return expectedMi.length === miAttr.value.length && timingSafeEqual(expectedMi, miAttr.value)
+}
+
+/**
+ * Cryptographically verify TLS 1.2 / DTLS 1.2 CertificateVerify signature against the client leaf cert public key.
+ */
+export function verifyDtlsCertificateVerify(leafDer, transcriptBuf, cvBody) {
+  if (!Buffer.isBuffer(leafDer) || !Buffer.isBuffer(transcriptBuf) || !Buffer.isBuffer(cvBody) || cvBody.length < 4) {
+    return false
+  }
+  const hashByte = cvBody[0]
+  const sigByte = cvBody[1]
+  const sigLen = cvBody.readUInt16BE(2)
+  if (!sigLen || 4 + sigLen > cvBody.length) return false
+  const signature = cvBody.subarray(4, 4 + sigLen)
+
+  let pubKey
+  try {
+    const x509 = new X509Certificate(leafDer)
+    pubKey = x509.publicKey
+  } catch {
+    return false
+  }
+
+  // RFC 5246 / RFC 8446 signature scheme mapping
+  const hashMap = { 2: 'sha1', 4: 'sha256', 5: 'sha384', 6: 'sha512' }
+  try {
+    // RSA-PSS schemes (0x0804 = rsa_pss_rsae_sha256, 0x0805 = sha384, 0x0806 = sha512)
+    if (hashByte === 0x08 && (sigByte === 0x04 || sigByte === 0x05 || sigByte === 0x06)) {
+      const alg = sigByte === 0x04 ? 'sha256' : sigByte === 0x05 ? 'sha384' : 'sha512'
+      return verify(
+        alg,
+        transcriptBuf,
+        { key: pubKey, padding: cryptoConstants.RSA_PKCS1_PSS_PADDING, saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST },
+        signature,
+      )
+    }
+    const alg = hashMap[hashByte]
+    if (!alg) return false
+    // sigByte: 1 = RSA PKCS#1 v1.5, 3 = ECDSA
+    if (sigByte !== 1 && sigByte !== 3) return false
+    return verify(alg, transcriptBuf, pubKey, signature)
+  } catch {
+    return false
+  }
 }
 
 function parseXorMappedAddressV4(valBuf) {
@@ -581,6 +664,11 @@ class WebRtcPeerSession {
     if (!parsed) return
     // STUN Binding Request
     if (parsed.msgType === 0x0001) {
+      const expectedUser = `${this.localUfrag}:${this.offerInfo.ufrag}`
+      if (!verifyStunRequestAuth(msg, parsed, expectedUser, this.localPwd)) {
+        this.onDebug?.(`Rejected unauthenticated STUN Binding Request from ${rinfo.address}:${rinfo.port}`)
+        return
+      }
       const hasUseCandidate = parsed.attrs.some(a => a.type === 0x0025)
       if (!this.remoteEndpoint || hasUseCandidate) {
         this.remoteEndpoint = { address: rinfo.address, port: rinfo.port }
@@ -851,25 +939,29 @@ class WebRtcPeerSession {
       const cvEntry = this.hsFragments.get(ckeEntry.seq + 1)
       if (!cvEntry || !cvEntry.done) return
     }
-    // Enforce RFC 8827 SDP DTLS fingerprint authentication: reject unknown/MITM peers when SDP carries a=fingerprint:sha-256
-    if (this.remoteOffer?.fingerprint) {
-      if (!clientSentNonEmptyCert || !certEntry?.body || certEntry.body.length < 6) {
-        this.close()
-        return
-      }
-      const leafLen = certEntry.body.readUIntBE(3, 3)
-      if (!leafLen || 6 + leafLen > certEntry.body.length) {
-        this.close()
-        return
-      }
-      const leafDer = certEntry.body.subarray(6, 6 + leafLen)
-      const actualFp = createHash('sha256').update(leafDer).digest('hex')
-      const a = Buffer.from(actualFp, 'utf8')
-      const b = Buffer.from(this.remoteOffer.fingerprint, 'utf8')
-      if (a.length !== b.length || !timingSafeEqual(a, b)) {
-        this.close()
-        return
-      }
+    // Enforce RFC 8827 SDP DTLS fingerprint authentication & proof-of-possession (CertificateVerify):
+    // reject unknown/MITM peers unless leaf cert matches SDP a=fingerprint:sha-256 AND signs the transcript.
+    if (!this.offerInfo?.fingerprint) {
+      this.close()
+      return
+    }
+    if (!clientSentNonEmptyCert || !certEntry?.body || certEntry.body.length < 6) {
+      this.close()
+      return
+    }
+    const leafLen = certEntry.body.readUIntBE(3, 3)
+    if (!leafLen || 6 + leafLen > certEntry.body.length) {
+      this.close()
+      return
+    }
+    const leafDer = certEntry.body.subarray(6, 6 + leafLen)
+    const actualFp = createHash('sha256').update(leafDer).digest('hex')
+    const expectedFp = String(this.offerInfo.fingerprint || '').toLowerCase().replace(/:/g, '')
+    const a = Buffer.from(actualFp, 'utf8')
+    const b = Buffer.from(expectedFp, 'utf8')
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      this.close()
+      return
     }
 
     const ckeBody = ckeEntry.body
@@ -877,7 +969,6 @@ class WebRtcPeerSession {
     const pubLen = ckeBody[0]
     if (1 + pubLen > ckeBody.length) return
     const clientPub = ckeBody.subarray(1, 1 + pubLen)
-    const preMasterSecret = this.serverEcdh.computeSecret(clientPub)
 
     const emsParts = [
       this.hsFragments.get(0).fullMsg,
@@ -889,11 +980,17 @@ class WebRtcPeerSession {
     }
     const emsTranscript = Buffer.concat(emsParts)
 
-    const finParts = [...emsParts]
-    if (clientSentNonEmptyCert) {
-      const cvItem = this.hsFragments.get(ckeEntry.seq + 1)
-      if (cvItem?.fullMsg) finParts.push(cvItem.fullMsg)
+    const cvItem = this.hsFragments.get(ckeEntry.seq + 1)
+    if (!cvItem || cvItem.msgType !== 15 || !verifyDtlsCertificateVerify(leafDer, emsTranscript, cvItem.body)) {
+      this.onDebug?.('Rejected DTLS peer: invalid or missing CertificateVerify signature')
+      this.close()
+      return
     }
+
+    const preMasterSecret = this.serverEcdh.computeSecret(clientPub)
+
+    const finParts = [...emsParts]
+    if (cvItem?.fullMsg) finParts.push(cvItem.fullMsg)
     this.preFinishedTranscript = Buffer.concat(finParts)
 
     if (this.useExtendedMasterSecret) {
@@ -1445,6 +1542,9 @@ export class WebRtcMediaServer {
     const offerInfo = parseRemoteOfferSdp(offerSdp)
     if (!offerInfo.ufrag || !offerInfo.pwd) {
       return { ok: false, status: 400, error: 'Invalid WebRTC SDP offer (missing ice-ufrag/ice-pwd)' }
+    }
+    if (!offerInfo.fingerprint) {
+      return { ok: false, status: 400, error: 'Invalid WebRTC SDP offer (missing DTLS sha-256 fingerprint)' }
     }
 
     while (this.sessions.size >= this.maxSessions) {

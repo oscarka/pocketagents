@@ -446,11 +446,13 @@ export class TurboController {
         subDirsWithMtime.sort((a, b) => (Number(b.priority) - Number(a.priority)) || (b.mtimeMs - a.mtimeMs))
         const desiredLogsDirs = new Set(subDirsWithMtime.slice(0, this.maxWatchedAgyLogs).map(item => item.logsDir))
         // Evict & close stale `agy-logs` FSWatchers so long-running daemons never leak file descriptors
-        const brainPrefix = `${resolvedBrain}/`
+        // Normalize separators so eviction works identically on Windows (`\`) and macOS/Linux (`/`).
+        const normBrainPrefix = `${resolvedBrain.replace(/\\/g, '/').replace(/\/+$/, '')}/`
         for (const [watchedPath, watcher] of this.watchers.entries()) {
+          const normWatched = String(watchedPath || '').replace(/\\/g, '/')
           if (
-            watchedPath.startsWith(brainPrefix)
-            && watchedPath.endsWith('/.system_generated/logs')
+            normWatched.startsWith(normBrainPrefix)
+            && normWatched.endsWith('/.system_generated/logs')
             && !desiredLogsDirs.has(watchedPath)
           ) {
             try { watcher.close() } catch {}

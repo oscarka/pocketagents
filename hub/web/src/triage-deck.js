@@ -1004,6 +1004,22 @@ export function createTriageDeckController(deps) {
   // ---- Voice Dictation via Cloud BYOK STT (Doubao / Gemini) with Web Speech fallback ----
   function startLiveSpeechDictation(vm, draft) {
     stopTriageSpeechIfActive();
+    const isPlainHttpLan = Boolean(
+      typeof window !== 'undefined' &&
+      window?.location?.protocol === 'http:' &&
+      !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(window?.location?.hostname || ''),
+    );
+    if (isPlainHttpLan) {
+      isRecording = false;
+      deps.showToast?.(
+        isEn()
+          ? '🎙️ Microphone is blocked by browser on http:// LAN — switch to HTTPS or use keyboard voice input'
+          : '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风，请升级 HTTPS 或点输入框用键盘语音输入',
+      );
+      render({ force: true });
+      setTimeout(() => document.getElementById('triageCustomTextarea')?.focus(), 40);
+      return;
+    }
     const byokStt = typeof window !== 'undefined' ? window.__dshVoiceByokStt : null;
     if (byokStt && typeof byokStt.canUse === 'function' && byokStt.canUse()) {
       if (byokSpeechSession) {

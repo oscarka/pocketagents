@@ -101,7 +101,7 @@ test('Wave 8 fast-fs-tunnel & push-service: media tickets, FS/HLS hot caches & i
 
   const subRes = hub.addPushSubscription({
     subscription: {
-      endpoint: 'https://push.example.com/sub/1',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
       keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
     },
     deviceName: 'iPhone',

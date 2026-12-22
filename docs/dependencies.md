@@ -40,7 +40,7 @@
 ## 运行环境
 
 - **Node.js >= 20**（`engines` 字段已声明）
-- macOS 或 Linux；Windows 未验证
+- **macOS、Windows 10/11 与 Linux**（Windows 支持无黑框 PowerShell 守护进程与免管理员权限接入）
 
 ## 供应链说明
 

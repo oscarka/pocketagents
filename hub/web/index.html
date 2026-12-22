@@ -20,7 +20,7 @@
       try {
         var _tk = localStorage.getItem('dsh_hub_token');
         var _sp = new URLSearchParams(location.search);
-        if (_tk && !_sp.get('token') && !_sp.get('pair')) {
+        if (_tk && !_sp.get('token') && !_sp.get('pair') && _sp.get('demo') !== '1') {
           window.__dshPreloadState = {
             token: _tk,
             startedAt: Date.now(),

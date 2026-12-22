@@ -14,7 +14,7 @@ const GITHUB_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{2
 const SLACK_TOKEN = /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g
 const NPM_TOKEN = /\bnpm_[A-Za-z0-9]{20,}\b/g
 const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
-const MEDIA_TICKET = /\bmt1\.\d+\.[A-Za-z0-9_-]{16,}/g
+const MEDIA_TICKET = /\b(mt[1-4])\.[A-Za-z0-9_.-]{16,}/g
 const SENSITIVE_HEADER = /\b(x-hub-token|x-api-key|x-goog-api-key|x-codeium-csrf-token|set-cookie|cookie)(\s*:\s*)([^\r\n;]{6,})/gi
 // Matches both env vars with prefixes (FEISHU_HUB_TOKEN=..., AWS_SECRET_ACCESS_KEY=...) and JSON pairs ("api_key": "...")
 const ASSIGNMENT = /([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|access[_-]?token|refresh[_-]?token|app[_-]?secret|client[_-]?secret|hub[_-]?token|vault[_-]?secret|vapid[_-]?secret|password|secret))(["']?\s*[:=]\s*)(["']?)[^\s"',;}{]{6,}\3/gi
@@ -38,7 +38,7 @@ export function redactText(value) {
   text = text.replace(SLACK_TOKEN, 'xox-[REDACTED]')
   text = text.replace(NPM_TOKEN, 'npm_[REDACTED]')
   text = text.replace(JWT_TOKEN, 'eyJ[REDACTED_JWT]')
-  text = text.replace(MEDIA_TICKET, 'mt1.[REDACTED]')
+  text = text.replace(MEDIA_TICKET, '$1.[REDACTED]')
   text = text.replace(SENSITIVE_HEADER, '$1$2[REDACTED]')
   text = text.replace(ASSIGNMENT, (_match, key, separator, quote) => `${key}${separator}${quote}[REDACTED]${quote}`)
   return text
