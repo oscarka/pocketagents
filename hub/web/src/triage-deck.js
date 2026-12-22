@@ -942,6 +942,7 @@ export function createTriageDeckController(deps) {
 
           ${vm.canCustom ? `
             <div class="dsh-triage-custom ${customActive ? 'sel' : ''} ${isRecording ? 'rec' : ''}" id="triageCustomBox"
+              oncontextmenu="event.preventDefault()"
               onmousedown="triageCustomDown(event)" onmouseup="triageCustomUp(event)" onmouseleave="triageCustomCancel()"
               ontouchstart="triageCustomDown(event)" ontouchend="triageCustomUp(event)" ontouchcancel="triageCustomCancel()">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -973,6 +974,7 @@ export function createTriageDeckController(deps) {
           <span>${en ? 'Snooze' : '搁置'}</span>
         </button>
         <button type="button" class="dsh-triage-btn-confirm ${btnModel.cls}" id="triageConfirmBtn"
+          oncontextmenu="event.preventDefault()"
           onmousedown="triageConfirmBtnDown(event)" onmouseup="triageConfirmBtnUp(event)" onmouseleave="triageConfirmBtnCancel()"
           ontouchstart="triageConfirmBtnDown(event)" ontouchend="triageConfirmBtnUp(event)" ontouchcancel="triageConfirmBtnCancel()">
           <div class="dsh-triage-btn-prog" id="triageBtnProg"></div>

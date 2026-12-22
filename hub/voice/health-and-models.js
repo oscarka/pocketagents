@@ -147,7 +147,99 @@ export const healthAndModelMethods = {
       }
     }
 
-    if (provider === 'dashscope' || provider === 'deepgram') {
+    if (provider === 'dashscope') {
+      const models = Array.isArray(cred.models) ? cred.models : []
+      const ttsEntry = models.find(m => m && m.kind === 'tts' && m.model) || null
+      const testStt = stage !== 'tts'
+      const testTts = stage === 'tts' || (!stage && Boolean(ttsEntry))
+      let sttRes = null
+      let ttsRes = null
+
+      if (testStt) {
+        const { probeStreamingCredential } = await import('../voice-stream-gateway.js')
+        sttRes = await probeStreamingCredential(cred, {
+          ...(this.connectWs ? { connectWs: this.connectWs } : {}),
+          now: this.now,
+        })
+      }
+      if (testTts) {
+        const ttsModel = String(ttsEntry?.model || 'qwen3-tts-flash').trim() || 'qwen3-tts-flash'
+        const ttsVoice = String(ttsEntry?.voice || cred.defaultVoice || 'Cherry').trim() || 'Cherry'
+        ttsRes = await this.runTts({
+          text: '测试成功',
+          stageOverride: {
+            provider: 'dashscope',
+            credId: cred.id,
+            model: ttsModel,
+            voice: ttsVoice,
+          },
+          credOverride: cred,
+        })
+      }
+
+      const sttErr = sttRes && !sttRes.ok ? this._explainVoiceError(sttRes.error, 'dashscope') : ''
+      const ttsErr = ttsRes && !ttsRes.ok ? this._explainVoiceError(ttsRes.error, 'dashscope') : ''
+
+      if (sttRes && ttsRes) {
+        if (sttRes.ok && ttsRes.ok) {
+          return {
+            ok: true,
+            provider,
+            latencyMs: Math.max(sttRes.latencyMs || 0, ttsRes.latencyMs || 0),
+            audioBase64: ttsRes.audioBase64 || '',
+            mimeType: ttsRes.mimeType || 'audio/wav',
+            asrOk: true,
+            ttsOk: true,
+            summary: `听写连通 (${sttRes.latencyMs}ms) · 播报连通 (${ttsRes.latencyMs}ms)`,
+          }
+        }
+        if (sttRes.ok && !ttsRes.ok) {
+          return {
+            ok: false,
+            partialOk: true,
+            provider,
+            latencyMs: sttRes.latencyMs || 0,
+            asrOk: true,
+            ttsOk: false,
+            error: ttsErr,
+            summary: `听写连通 (${sttRes.latencyMs}ms)，但播报失败：${ttsErr}`,
+          }
+        }
+        return {
+          ok: false,
+          partialOk: Boolean(ttsRes.ok),
+          provider,
+          latencyMs: sttRes.latencyMs || ttsRes.latencyMs || 0,
+          asrOk: false,
+          ttsOk: Boolean(ttsRes.ok),
+          audioBase64: ttsRes.ok ? (ttsRes.audioBase64 || '') : '',
+          mimeType: ttsRes.ok ? (ttsRes.mimeType || 'audio/wav') : '',
+          error: sttErr,
+          summary: ttsRes.ok
+            ? `播报连通 (${ttsRes.latencyMs}ms)，但听写失败：${sttErr}`
+            : `听写失败：${sttErr}`,
+        }
+      }
+      if (ttsRes) {
+        return {
+          ok: ttsRes.ok,
+          provider,
+          model: ttsRes.model,
+          latencyMs: ttsRes.latencyMs,
+          audioBase64: ttsRes.audioBase64 || '',
+          mimeType: ttsRes.mimeType || 'audio/wav',
+          error: ttsErr || undefined,
+          summary: ttsRes.ok ? `百炼播报连通正常 (${ttsRes.latencyMs}ms)` : ttsErr,
+        }
+      }
+      return {
+        ...sttRes,
+        error: sttErr || undefined,
+        summary: sttRes?.ok ? sttRes.summary : sttErr,
+      }
+    }
+
+    if (provider === 'deepgram') {
       const { probeStreamingCredential } = await import('../voice-stream-gateway.js')
       const probeRes = await probeStreamingCredential(cred, {
         ...(this.connectWs ? { connectWs: this.connectWs } : {}),

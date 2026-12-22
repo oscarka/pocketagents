@@ -44,7 +44,7 @@ function parseExtraMediaDirs(raw) {
 export function expandHome(value) {
   if (typeof value !== 'string' || value.length === 0) return value
   if (value === '~') return homedir()
-  if (value.startsWith('~/')) return join(homedir(), value.slice(2))
+  if (value.startsWith('~/') || value.startsWith('~\\')) return join(homedir(), value.slice(2))
   return value
 }
 

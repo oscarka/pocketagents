@@ -41,6 +41,17 @@ export function createPushAndSecurityController(deps = {}) {
   let pushAutoSyncInFlight = false;
   let lastPushStatusAt = 0;
 
+  function isHuaweiOrAndroidDevice() {
+    const ua = navigatorRef?.userAgent || '';
+    return /OpenHarmony|HarmonyOS|HUAWEI|HONOR|HuaweiBrowser|Android/i.test(ua);
+  }
+
+  function isPlainHttpLanOrigin() {
+    const loc = windowRef?.location;
+    if (!loc) return false;
+    return loc.protocol === 'http:' && !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(loc.hostname || '');
+  }
+
   function isNativeIosApnsBridge() {
     return Boolean(windowRef && windowRef.__dshNativePush && windowRef.__dshNativePush.supported);
   }
@@ -194,7 +205,13 @@ export function createPushAndSecurityController(deps = {}) {
     }
 
     if (!navigatorRef || !('serviceWorker' in navigatorRef) || !windowRef || !('PushManager' in windowRef) || typeof Notification === 'undefined') {
-      cachedPushStatusText = '本机：当前浏览器不支持锁屏推送（iPhone 需从主屏幕 App 打开）';
+      if (isPlainHttpLanOrigin()) {
+        cachedPushStatusText = '本机：局域网 http:// 地址不支持网页推送（升级 Railway https:// 公网，或华为/安卓用飞书机器人接提醒）';
+      } else if (isHuaweiOrAndroidDevice()) {
+        cachedPushStatusText = '本机：华为/安卓浏览器无谷歌推送服务，强烈推荐配飞书机器人（终端跑 npx pocketagents feishu bootstrap 一键扫码搞定）';
+      } else {
+        cachedPushStatusText = '本机：当前浏览器不支持锁屏推送（iPhone 需从主屏幕 App 打开）';
+      }
       cachedPushStatusColor = '#d97706';
       applyPushUi();
       return;
@@ -320,7 +337,13 @@ export function createPushAndSecurityController(deps = {}) {
       return;
     }
     if (!windowRef || !('Notification' in windowRef) || !navigatorRef || !('serviceWorker' in navigatorRef) || !('PushManager' in windowRef)) {
-      showToast('当前浏览器不支持 Web Push：iPhone 请用 Safari「添加到主屏幕」后从桌面图标打开');
+      if (isPlainHttpLanOrigin()) {
+        showToast('局域网 http:// 不支持锁屏推送：请升级 Railway https://，华为/安卓推荐配飞书机器人');
+      } else if (isHuaweiOrAndroidDevice()) {
+        showToast('华为/安卓浏览器不支持标准 Web Push：推荐在电脑跑 npx pocketagents feishu bootstrap 扫 1 次码开启飞书双向提醒');
+      } else {
+        showToast('当前浏览器不支持 Web Push：iPhone 请用 Safari「添加到主屏幕」后从桌面图标打开');
+      }
       return;
     }
     if (isIosDevice() && !isStandaloneApp()) {
@@ -359,7 +382,7 @@ export function createPushAndSecurityController(deps = {}) {
       if (!res.ok || data.ok === false) {
         throw new Error(data.error || ('订阅上报失败 (HTTP ' + res.status + ')'));
       }
-      showToast('📲 已成功开启 iPhone 锁屏推送！');
+      showToast(isIosDevice() ? '📲 已成功开启 iPhone 锁屏推送！' : '📲 已成功开启浏览器锁屏推送！');
       void refreshPushStatus(true);
       setTimeout(fetchState, 300);
     } catch (err) {
@@ -367,7 +390,9 @@ export function createPushAndSecurityController(deps = {}) {
       console.warn('[DSH push] 开启失败', err);
       let hint = '';
       if (/push service|Registration failed|AbortError|network|Failed to fetch/i.test(detail)) {
-        hint = '（连不上推送服务：桌面 Chrome 需能访问 Google FCM，iPhone 请从主屏幕 App 打开）';
+        hint = isHuaweiOrAndroidDevice()
+          ? '（华为/安卓国内连不上谷歌 FCM 推送，推荐改用飞书机器人：终端跑 npx pocketagents feishu bootstrap）'
+          : '（连不上推送服务：桌面 Chrome 需能访问 Google FCM，iPhone 请从主屏幕 App 打开）';
       }
       showToast('❌ 开启失败: ' + detail + hint);
     }

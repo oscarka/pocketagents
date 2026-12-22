@@ -196,6 +196,45 @@ function isExecutableBinaryFile(filePath) {
   }
 }
 
+export function quoteWindowsCmdArg(arg = '') {
+  const s = String(arg ?? '')
+  if (!s) return '""'
+  // Escape double quotes and neutralize cmd.exe meta-characters & env expansion
+  const safe = s.replace(/"/g, '""').replace(/%/g, '%%')
+  return /[ \t"&|<>^()!%]/.test(s) ? `"${safe}"` : safe
+}
+
+/**
+ * Build a cross-platform `child_process.spawn` specification.
+ * On Windows (Node >= 20.12.2 / CVE-2024-27980), spawning `.cmd`/`.bat` wrappers directly
+ * without a shell throws `EINVAL`. Route `.cmd`/`.bat` safely through `cmd.exe /d /s /c`
+ * with explicit quoting while keeping non-batch executables direct (`shell: false`).
+ */
+export function buildPlatformSpawnSpec(
+  binPath,
+  args = [],
+  { platform = process.platform, comspec = process.env.ComSpec } = {},
+) {
+  const cleanBin = String(binPath || '')
+  const cleanArgs = Array.isArray(args) ? args.map(a => String(a ?? '')) : []
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(cleanBin)) {
+    const cmdExe = comspec || 'cmd.exe'
+    const cmdLine = [quoteWindowsCmdArg(cleanBin), ...cleanArgs.map(quoteWindowsCmdArg)].join(' ')
+    return {
+      command: cmdExe,
+      args: ['/d', '/s', '/c', `"${cmdLine}"`],
+      spawnOptions: { windowsVerbatimArguments: true, windowsHide: true },
+      isWindowsBatch: true,
+    }
+  }
+  return {
+    command: cleanBin,
+    args: cleanArgs,
+    spawnOptions: platform === 'win32' ? { windowsHide: true } : {},
+    isWindowsBatch: false,
+  }
+}
+
 export function findDshBinary() {
   const home = homedir()
   const isWin = process.platform === 'win32'
@@ -389,12 +428,25 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
     } catch { return []; }
   };
   const writeItems = (file, items) => {
+    const body = JSON.stringify({ updatedAt: Date.now(), items }, null, 2);
+    const tmp = file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 7);
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 7);
-      fs.writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), items }, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, file);
-    } catch {}
+      fs.writeFileSync(tmp, body, { mode: 0o600 });
+      try {
+        fs.renameSync(tmp, file);
+      } catch (renameErr) {
+        if (renameErr && (renameErr.code === "EPERM" || renameErr.code === "EBUSY" || renameErr.code === "EACCES")) {
+          fs.writeFileSync(file, body, { mode: 0o600 });
+          try { fs.unlinkSync(tmp); } catch {}
+        } else {
+          try { fs.unlinkSync(tmp); } catch {}
+          throw renameErr;
+        }
+      }
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
   };
   const resolveLocalized = (val) => {
     if (typeof val === "string") return val.trim();
@@ -683,12 +735,25 @@ export function buildDshApprovalBridgeJs(engineTag = 'dsh-headless', { onlyWhenC
     } catch { return []; }
   };
   const writeItems = (file, items) => {
+    const body = JSON.stringify({ updatedAt: Date.now(), items }, null, 2);
+    const tmp = file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 7);
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 7);
-      fs.writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), items }, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, file);
-    } catch {}
+      fs.writeFileSync(tmp, body, { mode: 0o600 });
+      try {
+        fs.renameSync(tmp, file);
+      } catch (renameErr) {
+        if (renameErr && (renameErr.code === "EPERM" || renameErr.code === "EBUSY" || renameErr.code === "EACCES")) {
+          fs.writeFileSync(file, body, { mode: 0o600 });
+          try { fs.unlinkSync(tmp); } catch {}
+        } else {
+          try { fs.unlinkSync(tmp); } catch {}
+          throw renameErr;
+        }
+      }
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
   };
   const extractReason = (req) => {
     const val = req?.displayReason || req?.reason;
@@ -898,7 +963,8 @@ export function buildDshHeadlessPatchFile(dshHome) {
         ) {
           const fs = await import("node:fs");
           const path = await import("node:path");
-          const dshRoot = process.env.DSH_HOME || path.join(process.env.HOME || "", ".dsh");
+          const os = await import("node:os");
+          const dshRoot = process.env.DSH_HOME || path.join(os.homedir() || process.env.HOME || "", ".dsh");
           const sessRoot = path.join(dshRoot, "sessions");
           if (fs.existsSync(sessRoot)) {
             for (const proj of fs.readdirSync(sessRoot)) {
@@ -1118,11 +1184,13 @@ export class DshHeadlessRunner {
       let stdoutBuf = ''
       let stderrBuf = ''
       // The headless runner reads the actual prompt from DSH_REMOTE_TASK; avoid passing
-      // a leading `-` positional argument that could be interpreted as a CLI flag.
-      const safePositionalArg = cleanText && !cleanText.startsWith('-') ? cleanText : 'noop'
+      // a leading `-` positional argument (or arbitrary user text to Windows cmd.exe `.cmd` wrappers).
+      const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin)
+      const safePositionalArg = !isWinBatch && cleanText && !cleanText.startsWith('-') ? cleanText : 'noop'
+      const spawnSpec = buildPlatformSpawnSpec(bin, ['--profile', 'headless', '--patch', patchFile, safePositionalArg])
       const proc = spawn(
-        bin,
-        ['--profile', 'headless', '--patch', patchFile, safePositionalArg],
+        spawnSpec.command,
+        spawnSpec.args,
         {
           cwd: targetCwd,
           env: {
@@ -1137,6 +1205,7 @@ export class DshHeadlessRunner {
             DSH_REMOTE_CWD: targetCwd,
           },
           stdio: ['ignore', 'pipe', 'pipe'],
+          ...spawnSpec.spawnOptions,
         },
       )
 

@@ -329,25 +329,37 @@ export const providerHelperMethods = {
     const lower = msg.toLowerCase()
     if (/401|unauthorized|invalid.*api.?key|incorrect api key|api.?key.*(incorrect|invalid|format|malformed|missing|wrong)|authentication|access denied|auth/i.test(lower)) {
       if (provider === 'volcengine_tts_v3') {
-        return `密钥无效或未授权：请确认填的是火山「语音合成 3.0」新版控制台里的 API Key，而不是火山方舟大模型密钥（${msg}）`
+        return `密钥无效或未授权：请确认填的是火山「新版豆包语音」(console.volcengine.com/speech/new → 左侧 API Key)，不要填「火山方舟」或旧版 AppID 控制台的密钥（${msg}）`
       }
       if (provider.startsWith('volcengine_')) {
-        return `密钥无效或未授权：请确认填的是火山「语音技术」密钥，不是「火山方舟」大模型密钥；旧版应用请切到 AppID + Token（${msg}）`
+        return `密钥无效或未授权：请确认填的是火山「新版豆包语音」(console.volcengine.com/speech/new → 左侧 API Key)，不要填成「火山方舟」文本大模型密钥（${msg}）`
+      }
+      if (provider === 'dashscope') {
+        return `阿里云百炼密钥无效：请到 bailian.console.aliyun.com（确保右上角选「华北2(北京)」）→ API-KEY 管理页重新复制完整 sk- 密钥（${msg}）`
+      }
+      if (provider === 'gemini') {
+        return `Google Gemini 密钥无效：请到 aistudio.google.com/apikey 重新复制完整 AIza 密钥（${msg}）`
       }
       return `密钥格式不对或未授权：请检查 API Key 是否复制完整（${msg}）`
     }
     if (/resourceid.*not allowed/i.test(lower) && provider === 'volcengine_asr') {
       return `Resource ID 不正确（不要填控制台里的「实例 ID」）：流式 2.0 请填 volc.seedasr.sauc.duration，录音 2.0 请填 volc.seedasr.auc，极速版请填 volc.bigasr.auc_turbo（${msg}）`
     }
-    if (/403|forbidden|permission|not granted|not enabled|resource.*not|45000000|55000000|requested resource/i.test(lower)) {
+    if (/403|forbidden|permission|not granted|not enabled|resource.*not|45000000|55000000|requested resource|arrearage|workspace/i.test(lower)) {
       if (provider === 'volcengine_tts_v3') {
-        return `无权限调用「语音合成 3.0」或当前音色 ID 未开通：请在火山新版控制台确认已开通语音合成 3.0 且音色 ID 匹配（${msg}）`
+        return `未开通「语音合成大模型 3.0」或音色未授权：请到 console.volcengine.com/speech/new → 左侧「开通管理」确认已开通语音合成 3.0（${msg}）`
       }
       if (provider === 'volcengine_tts') {
-        return `该火山密钥可能尚未开通「语音合成 Seed-TTS 2.0」权限：可在火山控制台开通，或播报先改用手机自带免费（${msg}）`
+        return `该火山密钥尚未开通「语音合成 Seed-TTS 2.0」：请到 console.volcengine.com/speech/new → 开通管理勾选开通，或播报先改用手机自带免费（${msg}）`
       }
       if (provider === 'volcengine_asr') {
-        return `该火山密钥未开通当前 Resource ID 的权限：如果你开通的是「流式 2.0」，请填 volc.seedasr.sauc.duration；如果是「2.0 录音标准版」，请填 volc.seedasr.auc；「极速版」请填 volc.bigasr.auc_turbo（${msg}）`
+        return `该火山密钥未开通当前识别服务：请到 console.volcengine.com/speech/new → 开通管理确认已开通「流式语音识别大模型 2.0」(volc.seedasr.sauc.duration)（${msg}）`
+      }
+      if (provider === 'dashscope') {
+        return `阿里云百炼无权限或尚未开通服务：请到 bailian.console.aliyun.com 切到「华北2(北京)」同意开通协议，并检查实名认证与免费额度是否用尽（${msg}）`
+      }
+      if (provider === 'gemini') {
+        return `Google Gemini 访问受限（常见于国内直连或地区限制）：把 Hub 部署在 Railway 海外服务器后即可免翻墙直连（${msg}）`
       }
       return `无权限访问该接口或模型：请检查账号权限与余额（${msg}）`
     }
@@ -361,6 +373,9 @@ export const providerHelperMethods = {
       return `额度不足或触发限流：请检查账户余额（${msg}）`
     }
     if (/timeout|etimedout|aborted|econnrefused|econnreset|enetunreach|enotfound|err_invalid_url|redirect|fetch failed/i.test(lower)) {
+      if (provider === 'gemini') {
+        return `无法连接 Google Gemini（国内直连常见）：把 Hub 部署在 Railway 海外服务器后即可免翻墙直连（${msg}）`
+      }
       return `连接超时或地址不可达：请检查接口地址（Base URL）是否以 https:// 开头且拼写正确（${msg}）`
     }
     return msg

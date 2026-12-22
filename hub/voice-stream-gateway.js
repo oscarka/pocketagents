@@ -1670,6 +1670,10 @@ export class VoiceStreamGateway {
             : (rawBase && !/\/auc\/|\/sauc\/|text-to-speech/i.test(rawBase) ? rawBase : 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'))
         } else if (provider === 'gemini') {
           urls.add(rawBase || 'https://generativelanguage.googleapis.com/v1beta')
+        } else if (provider === 'dashscope') {
+          urls.add(rawBase && /dashscope-intl\.aliyuncs\.com/i.test(rawBase)
+            ? 'https://dashscope-intl.aliyuncs.com'
+            : 'https://dashscope.aliyuncs.com')
         } else if (provider === 'openai_compat') {
           urls.add(rawBase || 'https://api.openai.com/v1')
         }

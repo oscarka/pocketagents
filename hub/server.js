@@ -230,6 +230,7 @@ const INDEX_HTML_PATH = join(__dirname, 'public', 'index.html')
 const DEVICE_SETUP_HTML_PATH = join(__dirname, 'device-setup.html')
 const PACKAGE_JSON_PATH = join(__dirname, '..', 'package.json')
 const CONNECT_SCRIPT_PATH = join(__dirname, '..', 'connect-host.sh')
+const CONNECT_PS1_SCRIPT_PATH = join(__dirname, '..', 'connect-host.ps1')
 const MAX_BODY_BYTES = 50 * 1024 * 1024 // 50 MiB for snapshot uploads
 
 function getRouteMaxBodyBytes(pathname = '') {
@@ -317,6 +318,35 @@ export function resolveDefaultStateFile(
   return join(homeDir, '.dsh', 'hub-state.json')
 }
 
+const VIRTUAL_LAN_IFACE_RE =
+  /^(?:lo\d*|docker\d*|br-|veth|utun\d*|tun\d*|tap\d*|awdl\d*|llw\d*|bridge\d*|virbr\d*|vboxnet\d*|vmnet\d*|wg\d*|zt|tailscale\d*|clash|mihomo|sing-?box|wintun|meta\b|vethernet|hyper-?v|wsl|vmware|virtualbox|loopback|npcap|bluetooth|蓝牙|本地连接\*|local area connection\*|isatap|teredo)/i
+
+const PHYSICAL_LAN_IFACE_RE =
+  /^(?:en0|en1|wlan|wi-?fi|eth0|eth1|ethernet|以太网)/i
+
+function isVirtualOrProxyIpv4(ip = '') {
+  if (!ip) return true
+  if (ip.startsWith('127.') || ip.startsWith('169.254.') || ip.startsWith('0.')) return true
+  // Clash / Mihomo / Fake-IP TUN pool (RFC 2544: 198.18.0.0/15)
+  if (/^198\.(?:18|19)\./.test(ip)) return true
+  return false
+}
+
+function scoreLanCandidate(ifName = '', ip = '') {
+  let score = 0
+  if (PHYSICAL_LAN_IFACE_RE.test(ifName)) score += 100
+  if (ip.startsWith('192.168.')) score += 40
+  else if (ip.startsWith('10.')) score += 30
+  else if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) score += 20
+  else if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) score += 5 // CGNAT / Tailscale fallback
+  else score += 10
+  // Penalize interfaces whose name contains virtual/VPN keywords anywhere (e.g. "vEthernet (WSL)")
+  if (/(?:wsl|hyper-?v|default switch|vmware|vmnet|virtualbox|virtual|clash|mihomo|vpn|tunnel|zerotier|tailscale|wireguard|docker|hamachi|radmin|loopback)/i.test(ifName)) {
+    score -= 200
+  }
+  return score
+}
+
 export function detectLanOrigins(
   port = 8080,
   { scheme = 'http', interfaces = networkInterfaces() } = {},
@@ -326,32 +356,29 @@ export function detectLanOrigins(
     (scheme === 'http' && cleanPort === 80) || (scheme === 'https' && cleanPort === 443)
       ? ''
       : `:${cleanPort}`
-  const preferred = []
-  const others = []
+  const scored = []
+  const seenUrls = new Set()
   try {
     for (const [ifName, list] of Object.entries(interfaces || {})) {
-      if (/^(lo|docker|br-|veth|utun|tun|tap|awdl|llw)/i.test(ifName)) continue
+      if (VIRTUAL_LAN_IFACE_RE.test(String(ifName || '').trim())) continue
       for (const addr of list || []) {
         const family = addr?.family === 4 ? 'IPv4' : String(addr?.family || '')
         if (family !== 'IPv4' || addr?.internal) continue
         const ip = String(addr?.address || '').trim()
-        if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.')) continue
+        if (isVirtualOrProxyIpv4(ip)) continue
+        const score = scoreLanCandidate(ifName, ip)
+        if (score < 0) continue
         const url = `${scheme}://${ip}${portSuffix}`
-        if (
-          ip.startsWith('192.168.') ||
-          ip.startsWith('10.') ||
-          /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)
-        ) {
-          if (!preferred.includes(url)) preferred.push(url)
-        } else if (!others.includes(url)) {
-          others.push(url)
-        }
+        if (seenUrls.has(url)) continue
+        seenUrls.add(url)
+        scored.push({ url, score })
       }
     }
   } catch {
     // ignore networkInterfaces errors in restricted sandboxes
   }
-  return [...preferred, ...others]
+  scored.sort((a, b) => b.score - a.score)
+  return scored.map(item => item.url)
 }
 
 export function formatStartupBanner({
@@ -1335,6 +1362,30 @@ export function createHubServer({
         }
       } catch {
         return { status: 404, body: '#!/usr/bin/env bash\necho "install script not found"\nexit 1\n' }
+      }
+    }
+
+    // One-line Windows PowerShell Host Install Script (supports optional ?code=ABCD-1234 for `irm ... | iex`)
+    if (method === 'GET' && (pathname === '/install.ps1' || pathname === '/connect-host.ps1')) {
+      const configuredPublicUrl = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '')
+      const safeHost = /^[a-zA-Z0-9._:-]+$/.test(urlObj.host) ? urlObj.host : 'localhost:8080'
+      const originUrl = /^https?:\/\/[a-zA-Z0-9._:/-]+$/.test(configuredPublicUrl)
+        ? configuredPublicUrl
+        : `${urlObj.protocol}//${safeHost}`
+      const rawCode = String(urlObj.searchParams.get('code') || '').trim().toUpperCase()
+      const safeCode = /^[A-Z0-9-]{4,32}$/.test(rawCode) ? rawCode : ''
+      try {
+        const rawScript = await readFile(CONNECT_PS1_SCRIPT_PATH, 'utf8')
+        const injected = rawScript
+          .replace('$DEFAULT_HUB_URL = ""', `$DEFAULT_HUB_URL = "${originUrl}"`)
+          .replace('$DEFAULT_JOIN_CODE = ""', `$DEFAULT_JOIN_CODE = "${safeCode}"`)
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          body: injected,
+        }
+      } catch {
+        return { status: 404, body: 'Write-Host "install.ps1 not found" -ForegroundColor Red\n' }
       }
     }
 
@@ -4792,6 +4843,8 @@ self.addEventListener('fetch', event => {
     p === '/manifest.json' ||
     p === '/install.sh' ||
     p === '/connect-host.sh' ||
+    p === '/install.ps1' ||
+    p === '/connect-host.ps1' ||
     p === '/healthz' ||
     p === '/ready' ||
     p.startsWith('/share/') ||

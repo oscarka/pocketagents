@@ -988,10 +988,17 @@ export function startHoldVoice(startX: any, startY: any, deps?: VoiceControllerD
   const byokStt = win && win.__dshVoiceByokStt;
   const useByokHold = Boolean(byokStt && typeof byokStt.canUse === 'function' && byokStt.canUse());
   const SpeechRecognitionCtor = win && (win.SpeechRecognition || win.webkitSpeechRecognition);
+  const isPlainHttpLan = Boolean(
+    win?.location?.protocol === 'http:' &&
+    !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(win?.location?.hostname || '')
+  );
+  const isIosUa = Boolean(win?.navigator?.userAgent && /iPhone|iPad|iPod/i.test(win.navigator.userAgent));
   if (!useByokHold && (!SpeechRecognitionCtor || webSpeechServiceBlocked)) {
-    const fallbackMsg = webSpeechServiceBlocked
-      ? '🎙️ 桌面图标模式受苹果限制无法按住说话：请用 Safari 打开，或点键盘右下角「🎤」说话'
-      : '🎙️ 当前浏览器不支持直接语音识别，已切回键盘，请用键盘「🎤」说话';
+    const fallbackMsg = isPlainHttpLan
+      ? '🎙️ 局域网 http:// 地址被浏览器禁用麦克风：升级 Railway https:// 公网后可用按住说话，或先用键盘语音输入'
+      : (webSpeechServiceBlocked && isIosUa)
+        ? '🎙️ 桌面图标模式受苹果限制无法按住说话：请用 Safari 打开，或点键盘右下角「🎤」说话'
+        : '🎙️ 当前浏览器不支持原生语音识别（可在设置配置阿里云百炼/Gemini/火山语音，或用系统键盘「🎤」说话）';
     setWechatVoiceMode(false, false, true);
     focusInputWithVisualPulse(input, 'globalPromptInput', fallbackMsg, showToast);
     return false;
@@ -1533,13 +1540,20 @@ export function toggleVoiceInput(
   }
 
   const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const isPlainHttpLan = Boolean(
+    window?.location?.protocol === 'http:' &&
+    !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(window?.location?.hostname || '')
+  );
+  const isIosUa = Boolean(navigator?.userAgent && /iPhone|iPad|iPod/i.test(navigator.userAgent));
 
   // 优先直接调用手机 / 电脑系统自带的原生语音识别（不弹软键盘，直接说话上屏）；
   // 仅当浏览器无此接口或被 iOS 主屏幕全屏沙盒拦截（webSpeechServiceBlocked）时，才回退聚焦输入框。
   if (!SpeechRecognitionCtor || webSpeechServiceBlocked) {
-    const fallbackMsg = webSpeechServiceBlocked
-      ? '🎙️ 桌面图标模式受苹果限制无法直接识别：请用 Safari 打开，或点输入框用键盘右下角「🎤」说话'
-      : '🎙️ 当前浏览器不支持直接语音识别，请点输入框用系统键盘「🎤」说话';
+    const fallbackMsg = isPlainHttpLan
+      ? '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风：升级 Railway https:// 公网后可用，或先用系统键盘语音输入'
+      : (webSpeechServiceBlocked && isIosUa)
+        ? '🎙️ 桌面图标模式受苹果限制无法直接识别：请用 Safari 打开，或点输入框用键盘右下角「🎤」说话'
+        : '🎙️ 当前浏览器不支持直接语音识别，请配置百炼/Gemini/火山语音，或点输入框用系统键盘「🎤」说话';
     focusInputWithVisualPulse(inputEl, targetInputId, fallbackMsg, showToast);
     return;
   }

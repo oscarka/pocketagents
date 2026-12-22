@@ -73,6 +73,8 @@ export function createAuthClient(deps = {}) {
     const ua = navigatorRef?.userAgent || '';
     if (/iPhone/i.test(ua)) return 'iPhone Safari';
     if (/iPad/i.test(ua)) return 'iPad Safari';
+    if (/OpenHarmony|HarmonyOS/i.test(ua)) return /HuaweiBrowser/i.test(ua) ? '华为鸿蒙浏览器' : '华为鸿蒙手机';
+    if (/HUAWEI|HONOR|HuaweiBrowser/i.test(ua)) return '华为手机';
     if (/Android/i.test(ua)) return 'Android 手机';
     if (/Macintosh/i.test(ua)) return /Chrome/i.test(ua) ? 'Mac Chrome' : 'Mac Safari';
     if (/Windows/i.test(ua)) return 'Windows 浏览器';

@@ -11,6 +11,7 @@ import { syncDshWorkspaceStorage } from '../workspace-ops.js'
 import {
   buildDshApprovalBridgeJs,
   buildDshUserQuestionBridgeJs,
+  buildPlatformSpawnSpec,
   DSH_SAFE_PROFILE_PATCH_IDS,
   DshHeadlessRunner,
   findDshBinary,
@@ -895,10 +896,12 @@ export class DshAcpRunner {
     this.stderrLineBuf = ''
     this.stdoutLineBuf = ''
 
-    const proc = this.spawnImpl(bin, ['--profile', 'acp', '--patch', patchFile], {
+    const spawnSpec = buildPlatformSpawnSpec(bin, ['--profile', 'acp', '--patch', patchFile])
+    const proc = this.spawnImpl(spawnSpec.command, spawnSpec.args, {
       cwd: process.cwd(),
       env: buildCleanDshAcpEnv(this.dshHome),
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...spawnSpec.spawnOptions,
     })
     this.proc = proc
 

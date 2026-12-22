@@ -4580,9 +4580,11 @@ export class HubAgent {
             const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
             updatedVer = String(pkg?.version || '').trim()
           } catch { }
-          try {
-            await runExec(join(REPO_ROOT, 'dsh-turbo', 'enable-turbo.sh'), [], { timeout: 10_000 })
-          } catch { }
+          if (process.platform !== 'win32') {
+            try {
+              await runExec(join(REPO_ROOT, 'dsh-turbo', 'enable-turbo.sh'), [], { timeout: 10_000 })
+            } catch { }
+          }
           try {
             const regScript = join(REPO_ROOT, 'scripts', 'register-dsh-desktop-bridge.mjs')
             const dshHomeDir = this.config?.dshHome || join(homedir(), '.dsh')
@@ -4620,7 +4622,7 @@ export class HubAgent {
                 const child = spawn(
                   process.execPath,
                   [join(REPO_ROOT, 'dsh-feishu', 'daemon.mjs'), '--replace'],
-                  { detached: true, stdio: 'ignore' },
+                  { detached: true, stdio: 'ignore', ...(process.platform === 'win32' ? { windowsHide: true } : {}) },
                 )
                 child.unref()
               } catch { }

@@ -13,6 +13,15 @@ export function TopBar() {
   const [memberHostCount, setMemberHostCount] = useState<number>(() =>
     Array.isArray((window as any).__dshLastHubState?.hosts) ? (window as any).__dshLastHubState.hosts.length : 0,
   );
+  const [lanBannerDismissed, setLanBannerDismissed] = useState<boolean>(() => {
+    try { return sessionStorage.getItem('dsh_lan_banner_dismissed') === '1'; } catch { return false; }
+  });
+  const isWechatInApp = typeof navigator !== 'undefined' && /MicroMessenger/i.test(navigator.userAgent || '');
+  const isDemoQuery = typeof location !== 'undefined' && new URLSearchParams(location.search || '').get('demo') === '1';
+  const isPlainHttpLan = typeof location !== 'undefined'
+    && !isDemoQuery
+    && location.protocol === 'http:'
+    && !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname || '');
 
   useEffect(() => {
     const onWalkState = (ev: any) => {
@@ -147,6 +156,43 @@ export function TopBar() {
           </a>
         </div>
       </div>
+
+      {/* 微信内置浏览器防坑引导条 */}
+      {isWechatInApp && (
+        <div id="wechatBrowserBanner" class="wechat-browser-banner">
+          <span>📱 当前在微信内打开（易断连且禁用语音）：请点右上角 <strong>···</strong> 选择 <strong>在浏览器中打开</strong></span>
+        </div>
+      )}
+
+      {/* 仅局域网模式红绿灯状态条（非 HTTPS 局域网 IP 时清晰提示边界） */}
+      {isPlainHttpLan && !lanBannerDismissed && !isMemberRole && (
+        <div id="lanModeBanner" class="lan-mode-banner">
+          <span class="lan-mode-text">
+            🏠 <strong>仅局域网模式</strong>（同 Wi-Fi 看任务与审批 · 手机语音与锁屏推送需升级 Railway 固定公网）
+          </span>
+          <div class="lan-mode-actions">
+            <a
+              class="lan-mode-link"
+              href="https://railway.com/deploy/dsh-remote-control-hub?referralCode=44kg1p"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              升级公网
+            </a>
+            <button
+              type="button"
+              class="lan-mode-close"
+              aria-label="关闭局域网提示"
+              onClick={() => {
+                setLanBannerDismissed(true);
+                try { sessionStorage.setItem('dsh_lan_banner_dismissed', '1'); } catch { }
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 断线重连状态细条 (#11) */}
       <div

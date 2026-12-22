@@ -363,7 +363,7 @@ export function createSessionActionsController(deps = {}) {
       body.innerHTML = `
           <div style="text-align:center;padding:8px 4px 14px;">
             <div style="font-size:13px;color:var(--text-secondary);margin-bottom:10px;">
-              用手机相机直接<strong>扫下方二维码</strong>即可免输密码登录（也可在手机端输入 6 位码）：
+              用手机自带相机或浏览器<strong>扫下方二维码</strong>即可免输密码登录（请勿用微信扫一扫，以免被拦截或切后台断线）：
             </div>
             ${localhostNoticeHtml}
             <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;text-align:left;">

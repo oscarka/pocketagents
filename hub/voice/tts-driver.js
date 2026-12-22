@@ -1,6 +1,53 @@
 import { randomUUID } from 'node:crypto'
 import { MAX_TTS_AUDIO_BYTES, encodePcm16ToWav, resamplePcm16Mono } from './audio-and-pin.js'
+import { assertSafeVoiceTargetUrl } from '../voice-vault.js'
 import { buildVolcHeaders, fetchWithTimeout, formatFetchError } from './provider-helpers.js'
+
+function extractWavPcm16(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 44) return null
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null
+  let offset = 12
+  let sampleRate = 24000
+  let numChannels = 1
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4)
+    const chunkSize = buf.readUInt32LE(offset + 4)
+    const dataStart = offset + 8
+    if (chunkId === 'fmt ' && dataStart + 16 <= buf.length) {
+      numChannels = Math.max(1, buf.readUInt16LE(dataStart + 2))
+      sampleRate = Math.max(8000, buf.readUInt32LE(dataStart + 4))
+    } else if (chunkId === 'data') {
+      const end = Math.min(buf.length, dataStart + chunkSize)
+      let pcm = buf.subarray(dataStart, end)
+      if (numChannels > 1) {
+        const frames = Math.floor(pcm.length / (2 * numChannels))
+        const mono = Buffer.allocUnsafe(frames * 2)
+        for (let i = 0; i < frames; i += 1) {
+          mono.writeInt16LE(pcm.readInt16LE(i * 2 * numChannels), i * 2)
+        }
+        pcm = mono
+      }
+      return { pcm, sampleRate }
+    }
+    offset = dataStart + chunkSize + (chunkSize % 2)
+  }
+  return null
+}
+
+function resolveDashScopeTtsUrl(rawBaseUrl = '') {
+  const clean = String(rawBaseUrl || '').trim().replace(/\/+$/, '')
+  if (clean && /\/multimodal-generation\/generation$/i.test(clean)) return clean
+  if (clean && /dashscope-intl\.aliyuncs\.com/i.test(clean)) {
+    return 'https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+  }
+  if (clean && !/dashscope\.aliyuncs\.com/i.test(clean)) {
+    try {
+      const u = new URL(clean)
+      return `${u.origin}/api/v1/services/aigc/multimodal-generation/generation`
+    } catch { }
+  }
+  return 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+}
 
 const TTS_CACHE_MAX_TEXT_CHARS = 48
 const TTS_CACHE_MAX_BYTES = 160 * 1024
@@ -536,6 +583,192 @@ async function synthesizeCloudTts({
         audioBase64: buf.toString('base64'),
         byteLength: buf.length,
         appliedSpeed: serverSpeedOpenAi,
+        latencyMs,
+      }
+    }
+
+    if (provider === 'dashscope') {
+      const catalogTts = Array.isArray(cred.models)
+        ? cred.models.find(m => m && m.kind === 'tts' && m.model) || null
+        : null
+      const model = String(stageCfg.model || catalogTts?.model || 'qwen3-tts-flash').trim() || 'qwen3-tts-flash'
+      const chosenVoice = String(voice || stageCfg.voice || catalogTts?.voice || cred.defaultVoice || 'Cherry').trim() || 'Cherry'
+      const ttsUrl = resolveDashScopeTtsUrl(cred.baseUrl)
+      let resp
+      try {
+        resp = await fetchWithTimeout(this.fetch, ttsUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cred.apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            input: {
+              text: cleanText,
+              voice: chosenVoice,
+              language_type: 'Auto',
+            },
+          }),
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(formatFetchError(err), 'dashscope'),
+        }
+      }
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '')
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(`DashScope TTS HTTP ${resp.status}: ${errText.slice(0, 220)}`, 'dashscope'),
+        }
+      }
+      const data = await resp.json().catch(() => ({}))
+      const errCode = data?.code || ''
+      if (errCode && errCode !== '200' && errCode !== '0') {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs: this.now() - t0,
+          error: this._explainVoiceError(`DashScope TTS ${errCode}: ${data?.message || ''}`.trim(), 'dashscope'),
+        }
+      }
+      let rawBuf = null
+      let detectedMime = 'audio/wav'
+      const inlineB64 = String(data?.output?.audio?.data || '').trim()
+      const audioUrl = String(data?.output?.audio?.url || data?.output?.audio_url || '').trim()
+      if (inlineB64) {
+        rawBuf = Buffer.from(inlineB64, 'base64')
+      } else if (audioUrl) {
+        try {
+          let parsedAudioUrl
+          try {
+            parsedAudioUrl = new URL(audioUrl)
+          } catch {
+            return {
+              ok: false,
+              provider,
+              model,
+              voice: chosenVoice,
+              credId: cred.id,
+              latencyMs: this.now() - t0,
+              error: '安全策略拦截：阿里云百炼返回了非法音频地址',
+            }
+          }
+          const h = parsedAudioUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+          const isPrivateOrLocal =
+            h === 'localhost' ||
+            h === '::1' ||
+            h.endsWith('.local') ||
+            h.endsWith('.internal') ||
+            /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/.test(h)
+          if (parsedAudioUrl.protocol !== 'https:' || isPrivateOrLocal) {
+            return {
+              ok: false,
+              provider,
+              model,
+              voice: chosenVoice,
+              credId: cred.id,
+              latencyMs: this.now() - t0,
+              error: '安全策略拦截：阿里云百炼音频下载地址必须为公网 HTTPS 地址',
+            }
+          }
+          if (this.fetch === globalThis.fetch) {
+            await assertSafeVoiceTargetUrl(audioUrl, { resolveDns: true })
+          }
+          const audioResp = await fetchWithTimeout(this.fetch, audioUrl, { method: 'GET' })
+          if (!audioResp.ok) {
+            return {
+              ok: false,
+              provider,
+              model,
+              voice: chosenVoice,
+              credId: cred.id,
+              latencyMs: this.now() - t0,
+              error: `阿里云百炼音频文件拉取失败 (HTTP ${audioResp.status})`,
+            }
+          }
+          const ct = String(audioResp.headers?.get?.('content-type') || '').toLowerCase()
+          if (ct.startsWith('audio/')) detectedMime = ct.split(';')[0]
+          else if (/\.mp3(?:\?|$)/i.test(audioUrl)) detectedMime = 'audio/mpeg'
+          rawBuf = Buffer.from(await audioResp.arrayBuffer())
+        } catch (err) {
+          return {
+            ok: false,
+            provider,
+            model,
+            voice: chosenVoice,
+            credId: cred.id,
+            latencyMs: this.now() - t0,
+            error: this._explainVoiceError(formatFetchError(err), 'dashscope'),
+          }
+        }
+      }
+      const latencyMs = this.now() - t0
+      if (!rawBuf || rawBuf.length === 0) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs,
+          error: '阿里云百炼语音合成未返回音频数据',
+        }
+      }
+      if (rawBuf.length > MAX_TTS_AUDIO_BYTES) {
+        return {
+          ok: false,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          latencyMs,
+          error: 'TTS 音频响应体积超限',
+        }
+      }
+      if (wantPcm16) {
+        const wav = extractWavPcm16(rawBuf)
+        const srcPcm = wav ? wav.pcm : rawBuf
+        const srcRate = wav ? wav.sampleRate : 24000
+        const pcmBuf = resamplePcm16Mono(srcPcm, srcRate, targetSampleRate)
+        return {
+          ok: true,
+          provider,
+          model,
+          voice: chosenVoice,
+          credId: cred.id,
+          mimeType: `audio/pcm; rate=${targetSampleRate}; bits=16; channels=1`,
+          sampleRate: targetSampleRate,
+          pcmBuffer: pcmBuf,
+          audioBase64: pcmBuf.toString('base64'),
+          byteLength: pcmBuf.length,
+          latencyMs,
+        }
+      }
+      return {
+        ok: true,
+        provider,
+        model,
+        voice: chosenVoice,
+        credId: cred.id,
+        mimeType: detectedMime,
+        audioBase64: rawBuf.toString('base64'),
+        byteLength: rawBuf.length,
         latencyMs,
       }
     }

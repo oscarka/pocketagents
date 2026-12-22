@@ -1120,6 +1120,7 @@ export function initHubController() {
   });
   const {
     toggleAddHostPanel,
+    setAddHostOsTab,
     toggleHostSettingsCard,
     renderAddHostPanelHtml,
     refreshEnrollmentCode,
@@ -2727,6 +2728,7 @@ export function initHubController() {
     copyCurrentPairingLink,
     dismissStep6QrBanner,
     toggleAddHostPanel,
+    setAddHostOsTab,
     toggleHostSettingsCard,
     syncSessionReadToServer,
     renderAddHostPanelHtml,

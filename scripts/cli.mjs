@@ -38,6 +38,7 @@ import {
 } from './register-dsh-desktop-bridge.mjs'
 import {
   runFeishuCommand,
+  runSetupCommand,
   runStatusCommand,
   runVoiceCommand,
 } from '../dsh-feishu/lib/cli-setup.js'
@@ -127,9 +128,10 @@ Control Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness & WorkBuddy
 
 Usage:
   npx pocketagents [options]
+  npx pocketagents setup [--railway | --url <https://hub> --code <ABCD-1234>]
   npx pocketagents status [--json]
   npx pocketagents voice <status|setup> [options]
-  npx pocketagents feishu setup [options]
+  npx pocketagents feishu <bootstrap|verify|permissions|setup> [options]
 
 Options:
   -p, --port <number>         Preferred Hub port (default: 8788, auto-fallback if busy)
@@ -146,17 +148,20 @@ Options:
   -h, --help                  Show this help
 
 Subcommands:
+  setup                       All-in-one preflight, Railway guide, and 1-command host enrollment (Win/Mac/Linux)
   status                      Inspect active local/cloud Hub, daemon, hooks & voice summary (read-only)
   voice status                Show configured voice providers & active Chat/Walk targets
-  voice setup                 Secret-safe BYOK voice setup (--api-key-env / --api-key-stdin / --secrets-stdin)
+  voice setup                 Secret-safe BYOK voice setup (DashScope / Gemini / Volcengine new single-key)
+  feishu bootstrap            1-scan automated Feishu Bot setup (Huawei/Android lock-screen alerts & approvals)
+  feishu verify               Test saved Feishu credentials & live WebSocket long-connection
   feishu setup                Write Feishu Bot App ID & Secret safely into ~/.dsh/feishu.env (chmod 0600)
 
 Examples:
-  npx pocketagents                                         # Start local Hub + watch AI sessions + print QR
-  npx pocketagents status                                  # Check local vs cloud Hub & voice readiness
-  npx pocketagents voice setup --provider volcengine_voice --api-key-env VOLC_KEY
-  npx pocketagents --port 9000                             # Use a custom port
-  npx pocketagents --hub-only                              # Run Hub only (for VPS / server)
+  npx pocketagents                                         # Start local LAN Hub + watch AI sessions + print QR
+  npx pocketagents setup                                   # Inspect mode (LAN vs Railway HTTPS) & readiness
+  npx pocketagents setup --url https://xxx.up.railway.app --code ABCD-1234
+  npx pocketagents voice setup --provider dashscope --api-key-env DASHSCOPE_API_KEY
+  npx pocketagents feishu bootstrap                        # 1-scan automated Feishu bot setup
 
 Want 24/7 cellular (4G/5G) access away from home Wi-Fi?
   Deploy on Railway (1-click) or Docker: https://github.com/oscarka/pocketagents
@@ -188,6 +193,9 @@ function summarizeDiscoveredSessions(hubAgent) {
 
 export async function runCli(argv = process.argv.slice(2)) {
   const firstCmd = String(argv[0] || '').trim().toLowerCase()
+  if (firstCmd === 'setup') {
+    return await runSetupCommand(argv.slice(1))
+  }
   if (firstCmd === 'status') {
     return await runStatusCommand(argv.slice(1))
   }
@@ -411,9 +419,15 @@ export async function runCli(argv = process.argv.slice(2)) {
     console.log(`  🔒 Admin token:    saved in ${localHub.tokenFile}`)
   }
   console.log('')
-  console.log('  💡 Need 24/7 cellular (4G/5G) access away from Wi-Fi?')
-  console.log('     Deploy your own Hub in 1 click on Railway or Docker:')
-  console.log('     https://github.com/oscarka/pocketagents')
+  console.log('  🏠 Mode: Local LAN Only (same Wi-Fi · chat & approvals ready)')
+  console.log('     ⚠️ Plain http:// LAN URLs block mobile microphone (Hold-to-Talk/Walk) & lock-screen push.')
+  if (process.platform === 'win32') {
+    console.log('     🧱 Windows Firewall Tip: If your phone cannot open the LAN URL, allow Node.js in Windows Defender Firewall (or switch Wi-Fi profile to Private).')
+  }
+  console.log('  💡 Want 24/7 4G/5G + full mobile Voice (fixed HTTPS)?')
+  console.log('     Run `npx pocketagents setup --railway` (or `railway up -y`) for fixed HTTPS Railway hosting.')
+  console.log('  🤖 Using Huawei / Android and want lock-screen alerts + approvals?')
+  console.log('     Run `npx pocketagents feishu bootstrap` for 1-scan automated Feishu Bot setup.')
   console.log('')
 
   if (opts.once) {

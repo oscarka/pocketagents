@@ -4,6 +4,7 @@ WORKDIR /app
 
 COPY package.json ./
 COPY connect-host.sh ./
+COPY connect-host.ps1 ./
 COPY hub ./hub
 
 RUN mkdir -p /data \

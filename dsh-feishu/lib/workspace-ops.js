@@ -1373,11 +1373,31 @@ export function extractPendingDshInteractionFromEvents(lines = [], meta = {}) {
   return materializePendingDshInteraction(raw, meta)
 }
 
-async function atomicWriteJsonFile(file, payload) {
+export async function atomicWriteJsonFile(file, payload, { renameImpl = rename } = {}) {
   await mkdir(dirname(file), { recursive: true })
+  const serialized = JSON.stringify(payload, null, 2)
   const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
-  await writeFile(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 })
-  await rename(tmp, file)
+  await writeFile(tmp, serialized, { mode: 0o600 })
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await renameImpl(tmp, file)
+      return
+    } catch (err) {
+      const transientLock = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')
+      if (!transientLock) {
+        await rm(tmp, { force: true }).catch(() => {})
+        throw err
+      }
+      if (attempt < 4) {
+        await new Promise(r => setTimeout(r, 15 * (attempt + 1)))
+      } else {
+        // Windows fallback when another polling process momentarily holds a read handle on `file`
+        await writeFile(file, serialized, { mode: 0o600 })
+        await rm(tmp, { force: true }).catch(() => {})
+        return
+      }
+    }
+  }
 }
 
 function isLocalPidDead(pid) {

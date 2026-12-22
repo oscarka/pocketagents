@@ -53,6 +53,7 @@
     "scripts/cli.mjs",
     "scripts/register-dsh-desktop-bridge.mjs",
     "connect-host.sh",
+    "connect-host.ps1",
     "screenshots.json",
     "LICENSE",
     "README.md",

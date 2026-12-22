@@ -1175,12 +1175,15 @@ export function createSettingsPanel(deps) {
   function renderPushSubpageHtml(state) {
     const { cachedPushStatusText, cachedPushStatusColor, cachedPushDeviceListText, hubState } = state;
     const backLabel = hubState?.role === 'member' ? '我的' : '设置';
+    const isHuaweiOrAndroid =
+      typeof navigator !== 'undefined' &&
+      /OpenHarmony|HarmonyOS|HUAWEI|HONOR|HuaweiBrowser|Android/i.test(navigator.userAgent || '');
     return `
       <div class="settings-wrap ios-settings-wrap ios-subpage-wrap" data-settings-subpage="push">
         ${renderSubpageHeaderHtml(SETTINGS_SUBPAGE_TITLES.push, '', { backLabel })}
         <div class="ios-card">
           <div class="settings-item" style="display:block;">
-            <div class="settings-item-title">启用 iPhone 锁屏实时推送</div>
+            <div class="settings-item-title">启用手机锁屏实时推送</div>
             <div class="settings-item-desc">当任意电脑有待审批、任务完成或异常时直接弹窗提醒</div>
             <div id="pushLocalStatus" style="margin-top:10px;font-size:13px;font-weight:700;color:${deps.esc(cachedPushStatusColor || 'var(--primary)')};">
               ${deps.esc(cachedPushStatusText || '正在检测本机推送状态…')}
@@ -1196,7 +1199,9 @@ export function createSettingsPanel(deps) {
             <div class="settings-item-desc" style="margin-top:10px;">
               ${typeof window !== 'undefined' && window.__dshNativePush?.supported
                 ? '当前运行在 PocketAgents iOS 原生 App 中，使用独立 Apple APNs 通道，与 Safari 网页推送完全隔离互不影响。'
-                : 'iPhone 需先在 Safari 点击「分享 → 添加到主屏幕」，再从桌面图标打开本页并开启推送，才能收到锁屏通知。'}
+                : isHuaweiOrAndroid
+                  ? '华为 / 鸿蒙 / 安卓手机无需依赖 Google 推送：在电脑终端运行 npx pocketagents feishu bootstrap（扫码 1 次自动建好双向飞书机器人），锁屏弹窗秒达并可直接审批回复。'
+                  : 'iPhone 需先在 Safari 点击「分享 → 添加到主屏幕」，再从桌面图标打开本页并开启推送；华为 / 安卓手机推荐在电脑运行 npx pocketagents feishu bootstrap 接入双向飞书锁屏提醒。'}
             </div>
           </div>
         </div>

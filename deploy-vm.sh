@@ -62,7 +62,7 @@ for sub in hub/shared hub/core hub/voice hub/relay; do
 done
 
 COPYFILE_DISABLE=1 tar --no-xattrs --exclude='.DS_Store' -czf "${TMP_TAR}" \
-  package.json icon.svg connect-host.sh \
+  package.json icon.svg connect-host.sh connect-host.ps1 \
   hub/*.js hub/*.html hub/public ${TAR_HUB_DIRS[@]+"${TAR_HUB_DIRS[@]}"}
 
 REMOTE_CMD="sudo mkdir -p '${REMOTE_DIR}' && \

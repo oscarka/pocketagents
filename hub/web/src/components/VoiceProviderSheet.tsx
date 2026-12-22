@@ -314,9 +314,9 @@ const PROVIDER_BRAND_MAP: Record<string, ProviderBrandMeta> = {
   ark: { code: '方', tone: 'indigo', shortDesc: 'DeepSeek · 豆包大脑' },
   deepseek: { code: 'DS', tone: 'navy', shortDesc: '高性价比语言大脑' },
   openai: { code: 'OA', tone: 'emerald', shortDesc: '全能 · Realtime 实时' },
-  dashscope: { code: '千', tone: 'violet', shortDesc: '千问听写 · Omni 实时' },
+  dashscope: { code: '千', tone: 'violet', shortDesc: '国内最省心 · 1 Key 全包' },
   deepgram: { code: 'DG', tone: 'cyan', shortDesc: '全球流式 · Nova-3' },
-  gemini: { code: 'G', tone: 'purple', shortDesc: '语言 · 识别 · 合成' },
+  gemini: { code: 'G', tone: 'purple', shortDesc: 'Railway 免翻墙 · 全包' },
   siliconflow: { code: '硅', tone: 'sky', shortDesc: '国内多模型聚合' },
   openrouter: { code: 'OR', tone: 'slate', shortDesc: '全球多模型聚合' },
 };
@@ -1476,6 +1476,25 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
               </button>
             </div>
 
+            {typeof location !== 'undefined'
+              && location.protocol === 'http:'
+              && !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname || '')
+              && new URLSearchParams(location.search || '').get('demo') !== '1' && (
+              <div class="vp-inline-notice warn" id="vpLanHttpWarning" style="margin-bottom:12px;font-size:12px;line-height:1.5;">
+                <strong>⚠️ 当前为局域网 http:// 地址：</strong>
+                手机浏览器会拦截麦克风导致无法按住说话，且本地密钥不会自动同步到云端。建议先通过{' '}
+                <a
+                  href="https://railway.com/deploy/dsh-remote-control-hub?referralCode=44kg1p"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style="color:inherit;text-decoration:underline;font-weight:700;"
+                >
+                  Railway 固定公网 HTTPS
+                </a>{' '}
+                部署后再配模型，一次配好不白忙活。
+              </div>
+            )}
+
             <div class="vp-sec-head" id="voiceProviderListHeader">
               <span class="vp-sec-label">已配置提供商</span>
             </div>
@@ -1659,9 +1678,21 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                         ?
                       </button>
                     </label>
-                    {quickHelpOpen && (
-                      <div class="vp-inline-notice ok" style="margin-bottom:6px;font-size:12px;">
-                        {activePresetMeta.keyHelp}
+                    {(quickHelpOpen || Boolean((activePresetMeta as any).consoleUrl)) && (
+                      <div class="vp-inline-notice ok" style="margin-bottom:6px;font-size:12px;line-height:1.45;">
+                        <div>{activePresetMeta.keyHelp}</div>
+                        {(activePresetMeta as any).consoleUrl && (
+                          <div style="margin-top:4px;">
+                            <a
+                              href={(activePresetMeta as any).consoleUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style="color:var(--primary);font-weight:700;text-decoration:underline;"
+                            >
+                              👉 直达官方获取页面：{(activePresetMeta as any).consoleUrl}
+                            </a>
+                          </div>
+                        )}
                       </div>
                     )}
                     <input

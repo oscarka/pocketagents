@@ -38,6 +38,7 @@ export function createHostManagementController(deps = {}) {
   } = deps;
 
   let addHostPanelExpanded = false;
+  let addHostOsTab = (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '')) ? 'win' : 'unix';
   const expandedHostCardIds = {};
   const upgradingHostMap = {};
   const installingAgyCliMap = {};
@@ -47,6 +48,13 @@ export function createHostManagementController(deps = {}) {
   let migTarget = '';
   let migSwitchFeishu = true;
   let migWipeSource = false;
+
+  function setAddHostOsTab(tab) {
+    addHostOsTab = tab === 'win' ? 'win' : 'unix';
+    invalidateSettingsKey();
+    renderSettingsTab();
+    if ((getHubState().hosts || []).length === 0) renderAll();
+  }
 
   function toggleAddHostPanel() {
     addHostPanelExpanded = !addHostPanelExpanded;
@@ -69,8 +77,14 @@ export function createHostManagementController(deps = {}) {
     const remainMin = expiresAt > now() ? Math.max(1, Math.ceil((expiresAt - now()) / 60000)) : 15;
     const joinedCount = Number(enrollment.joinedCount || 0);
     const originUrl = locationRef.origin;
-    const oneLineCmd = `curl -fsSL ${originUrl}/install.sh | bash -s -- --code ${code}`;
-    const localRepoCmd = `./connect-host.sh --url ${originUrl} --code ${code}`;
+    const isWinTab = addHostOsTab === 'win';
+    const unixOneLineCmd = `curl -fsSL ${originUrl}/install.sh | bash -s -- --code ${code}`;
+    const winOneLineCmd = `irm "${originUrl}/install.ps1?code=${encodeURIComponent(code)}" | iex`;
+    const oneLineCmd = isWinTab ? winOneLineCmd : unixOneLineCmd;
+    const npxSetupCmd = `npx pocketagents setup --url ${originUrl} --code ${code}`;
+    const localRepoCmd = isWinTab
+      ? `.\\connect-host.ps1 -Url "${originUrl}" -Code "${code}"`
+      : `./connect-host.sh --url ${originUrl} --code ${code}`;
     const hasHosts = (hubState.hosts || []).length > 0;
     const isExpanded = forceExpanded || isEmptyState || !hasHosts || addHostPanelExpanded;
 
@@ -155,8 +169,25 @@ export function createHostManagementController(deps = {}) {
             </div>
           </div>
 
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            <button
+              type="button"
+              class="pill-action-btn ${!isWinTab ? 'primary' : ''}"
+              style="font-size:11.5px;padding:4px 10px;"
+              onclick="setAddHostOsTab('unix')"
+            >🍎 Mac / Linux</button>
+            <button
+              type="button"
+              class="pill-action-btn ${isWinTab ? 'primary' : ''}"
+              style="font-size:11.5px;padding:4px 10px;"
+              onclick="setAddHostOsTab('win')"
+            >🪟 Windows (PowerShell)</button>
+          </div>
+
           <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">
-            在电脑终端执行这一行命令（自动安装、自动连上、开机自启）：
+            ${isWinTab
+              ? '在 Windows PowerShell 粘贴执行这一行（自动安装、无黑窗后台常驻、开机自启）：'
+              : '在电脑终端执行这一行命令（自动安装、自动连上、开机自启）：'}
           </div>
           <div
             style="font-family:var(--mono);font-size:11.5px;line-height:1.45;padding:9px 11px;border-radius:10px;background:var(--subtle);border:1px solid var(--border);color:var(--text);word-break:break-all;margin-bottom:10px;user-select:all;"
@@ -164,7 +195,10 @@ export function createHostManagementController(deps = {}) {
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="pill-action-btn primary" onclick="copyCodeText('${escUriJsStr(oneLineCmd)}', '📋 一行接入命令已复制！到电脑终端粘贴回车即可')">
-              📋 复制一行安装命令
+              📋 复制${isWinTab ? ' Windows ' : ''}一行安装命令
+            </button>
+            <button class="pill-action-btn" onclick="copyCodeText('${escUriJsStr(npxSetupCmd)}', '📋 跨平台 npx setup 命令已复制')">
+              ⚡ 复制 npx setup 命令
             </button>
             <button class="pill-action-btn" onclick="copyCodeText('${escUriJsStr(localRepoCmd)}', '📋 本地仓库接入命令已复制')">
               📋 已克隆仓库用此条
@@ -429,16 +463,18 @@ export function createHostManagementController(deps = {}) {
                     ${esc(tb?.engineLabel || '🐢 标准轮询模式')}
                   </span>
                 </div>
-                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">
+                ${h.platform === 'win32'
+                  ? `<div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">Windows 模式：无需 macOS 辅助功能权限，通过原生协议与后台服务运行。</div>`
+                  : `<div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">
                   辅助功能遥控权限：${axOk ? '<span style="color:var(--green);font-weight:600;">✅ 已授权 (支持 1ms 审批点击)</span>' : '<span style="color:var(--amber);font-weight:600;">⚠️ 待开启或待升级</span>'}
-                </div>
+                </div>`}
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
                   <button class="pill-action-btn primary" style="font-size:12px;padding:5px 11px;" onclick="upgradeHostTurbo('${escJsStr(h.hostId)}')">
                     🚀 远程一键升级/刷新极速引擎
                   </button>
-                  <button class="pill-action-btn" style="font-size:12px;padding:5px 11px;" onclick="requestHostAxPermission('${escJsStr(h.hostId)}')">
+                  ${h.platform === 'win32' ? '' : `<button class="pill-action-btn" style="font-size:12px;padding:5px 11px;" onclick="requestHostAxPermission('${escJsStr(h.hostId)}')">
                     🔓 在电脑弹出辅助功能授权框
-                  </button>
+                  </button>`}
                 </div>
               </div>
             `;
@@ -900,6 +936,7 @@ export function createHostManagementController(deps = {}) {
     installingAgyCliMap,
     dismissedAgyCliBannerHosts,
     toggleAddHostPanel,
+    setAddHostOsTab,
     toggleHostSettingsCard,
     renderAddHostPanelHtml,
     refreshEnrollmentCode,

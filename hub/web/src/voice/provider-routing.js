@@ -18,19 +18,42 @@ export const STAGE_CAPABILITIES = {
   volcengine_voice: ['stt', 'tts', 'realtime'],
   volcengine_asr: ['stt'],
   volcengine_tts: ['tts'],
-  dashscope: ['stt', 'brain', 'realtime'],
+  dashscope: ['stt', 'brain', 'tts', 'realtime'],
   deepgram: ['stt'],
 };
 
 export const BUILTIN_PROVIDER_DIRECTORY = [
   {
+    key: 'dashscope',
+    name: '阿里云百炼（国内最省心 · 1 把 Key 全包听/想/说/实时）',
+    label: '阿里云百炼',
+    provider: 'dashscope',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    consoleUrl: 'https://bailian.console.aliyun.com/',
+    keyPlaceholder: '粘贴阿里云百炼 API Key（sk-...）',
+    keyHelp: '国内新手首选：访问 bailian.console.aliyun.com（右上角选「华北2(北京)」）→ API-KEY 管理创建 1 把 sk- 密钥，同时包圆实时听写、语音播报、大脑与 Omni 通话。',
+    defaultModels: [
+      { id: 'm_qwen_stt', model: 'qwen3-asr-flash-realtime', label: '千问实时听写', kind: 'stt', voice: '' },
+      { id: 'm_qwen_tts', model: 'qwen3-tts-flash', label: '千问语音播报', kind: 'tts', voice: 'Cherry' },
+      { id: 'm_qwen_llm', model: 'qwen-flash', label: '千问 Flash', kind: 'brain', voice: '' },
+      { id: 'm_qwen_rt', model: 'qwen3.8-omni-flash-realtime', label: '千问 Omni 实时', kind: 'realtime', voice: 'Cherry' },
+    ],
+    presetHints: [
+      { label: '+ 千问实时听写', model: 'qwen3-asr-flash-realtime', displayName: '千问实时听写', kind: 'stt', voice: '' },
+      { label: '+ 千问语音播报', model: 'qwen3-tts-flash', displayName: '千问语音播报', kind: 'tts', voice: 'Cherry' },
+      { label: '+ 千问 Omni 实时', model: 'qwen3.8-omni-flash-realtime', displayName: '千问 Omni 实时', kind: 'realtime', voice: 'Cherry' },
+      { label: '+ 千问 Flash', model: 'qwen-flash', displayName: '千问 Flash', kind: 'brain', voice: '' },
+    ],
+  },
+  {
     key: 'volcengine_voice',
-    name: '火山豆包语音（识别 / 合成 / Seeduplex）',
+    name: '火山新版豆包语音（识别 2.0 + 合成 3.0 · 单 API Key）',
     label: '火山豆包语音',
     provider: 'volcengine_voice',
     baseUrl: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash',
-    keyPlaceholder: '粘贴火山「豆包语音」API Key（同一把 Key 管听和说）',
-    keyHelp: '在火山引擎控制台 → 豆包语音 → API Key 管理处获取。同一把 API Key 可同时驱动流式识别 2.0 和语音合成 3.0/2.0，无需重复录入。',
+    consoleUrl: 'https://console.volcengine.com/speech/new',
+    keyPlaceholder: '粘贴火山新版「豆包语音」单 API Key（不要填方舟 Key）',
+    keyHelp: '务必进入新版控制台 console.volcengine.com/speech/new（不是旧版 AppID，也不是火山方舟）：左侧「开通管理」勾开流式识别 2.0 + 语音合成 3.0，再点左侧「API Key」复制 1 把密钥即可。',
     defaultModels: [
       { id: 'm_volc_asr2', model: 'volc.seedasr.sauc.duration', label: '豆包流式识别 2.0', kind: 'stt', voice: '' },
       { id: 'm_volc_auc2', model: 'volc.seedasr.auc', label: '豆包录音识别 2.0', kind: 'stt', voice: '' },
@@ -42,6 +65,25 @@ export const BUILTIN_PROVIDER_DIRECTORY = [
       { label: '+ 豆包合成 2.0', model: 'seed-tts-2.0', displayName: '豆包合成 2.0', kind: 'tts', voice: 'zh_female_vv_uranus_bigtts' },
       { label: '+ 录音识别 2.0', model: 'volc.seedasr.auc', displayName: '豆包录音识别 2.0', kind: 'stt', voice: '' },
       { label: '+ Seeduplex (预留)', model: 'doubao-seeduplex', displayName: '豆包 Seeduplex', kind: 'realtime', voice: '' },
+    ],
+  },
+  {
+    key: 'gemini',
+    name: 'Google Gemini（海外/Railway 免翻墙 · 1 把 Key 全包）',
+    label: 'Google Gemini',
+    provider: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    consoleUrl: 'https://aistudio.google.com/apikey',
+    keyPlaceholder: '粘贴 Gemini API Key（AIza...）',
+    keyHelp: '访问 aistudio.google.com/apikey 点一下 Create API Key 即可获取免费额度。Hub 部署在 Railway 时由海外服务器直连，国内华为手机免翻墙直接用。',
+    defaultModels: [
+      { id: 'm_gem_llm', model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'brain', voice: '' },
+      { id: 'm_gem_stt', model: 'gemini-2.5-flash', label: 'Gemini 录音听写', kind: 'stt', voice: '' },
+      { id: 'm_gem_tts', model: 'gemini-2.5-flash-preview-tts', label: 'Gemini 语音合成', kind: 'tts', voice: 'Kore' },
+    ],
+    presetHints: [
+      { label: '+ gemini-2.5-flash', model: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', kind: 'brain', voice: '' },
+      { label: '+ gemini-2.5-tts', model: 'gemini-2.5-flash-preview-tts', displayName: 'Gemini 语音合成', kind: 'tts', voice: 'Kore' },
     ],
   },
   {
@@ -99,25 +141,6 @@ export const BUILTIN_PROVIDER_DIRECTORY = [
     ],
   },
   {
-    key: 'dashscope',
-    name: '阿里云百炼（千问实时听写 / Omni / 语言）',
-    label: '阿里云百炼',
-    provider: 'dashscope',
-    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    keyPlaceholder: '粘贴阿里云百炼 API Key（sk-...）',
-    keyHelp: '1 把百炼 Key 既可只当「流式听写」，也可一键开启「Qwen Omni 端到端实时通话」。',
-    defaultModels: [
-      { id: 'm_qwen_stt', model: 'qwen3-asr-flash-realtime', label: '千问实时听写', kind: 'stt', voice: '' },
-      { id: 'm_qwen_rt', model: 'qwen3.8-omni-flash-realtime', label: '千问 Omni 实时', kind: 'realtime', voice: 'Tina' },
-      { id: 'm_qwen_llm', model: 'qwen-flash', label: '千问 Flash', kind: 'brain', voice: '' },
-    ],
-    presetHints: [
-      { label: '+ 千问实时听写', model: 'qwen3-asr-flash-realtime', displayName: '千问实时听写', kind: 'stt', voice: '' },
-      { label: '+ 千问 Omni 实时', model: 'qwen3.8-omni-flash-realtime', displayName: '千问 Omni 实时', kind: 'realtime', voice: 'Tina' },
-      { label: '+ 千问 Flash', model: 'qwen-flash', displayName: '千问 Flash', kind: 'brain', voice: '' },
-    ],
-  },
-  {
     key: 'deepgram',
     name: 'Deepgram（全球流式听写 · Nova-3）',
     label: 'Deepgram',
@@ -131,23 +154,6 @@ export const BUILTIN_PROVIDER_DIRECTORY = [
     presetHints: [
       { label: '+ nova-3', model: 'nova-3', displayName: 'Nova-3 多语种流式', kind: 'stt', voice: '' },
       { label: '+ nova-2', model: 'nova-2', displayName: 'Nova-2 流式', kind: 'stt', voice: '' },
-    ],
-  },
-  {
-    key: 'gemini',
-    name: 'Google Gemini（语言 / 识别 / 合成）',
-    label: 'Google Gemini',
-    provider: 'gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    keyPlaceholder: '粘贴 Gemini API Key（AIza...）',
-    keyHelp: '支持语言模型思考、录音听写和 Gemini 语音合成。',
-    defaultModels: [
-      { id: 'm_gem_llm', model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'brain', voice: '' },
-      { id: 'm_gem_tts', model: 'gemini-2.5-flash-preview-tts', label: 'Gemini 语音合成', kind: 'tts', voice: 'Kore' },
-    ],
-    presetHints: [
-      { label: '+ gemini-2.5-flash', model: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', kind: 'brain', voice: '' },
-      { label: '+ gemini-2.5-tts', model: 'gemini-2.5-flash-preview-tts', displayName: 'Gemini 语音合成', kind: 'tts', voice: 'Kore' },
     ],
   },
   {

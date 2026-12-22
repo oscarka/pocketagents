@@ -30,7 +30,7 @@ try {
 try {
   setDefaultAutoSelectFamilyAttemptTimeout?.(1500)
 } catch {}
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveConfig, loadSettings } from './lib/config.js'
@@ -92,6 +92,7 @@ if (!config.hubUrl) {
 
 let daemonLock = null
 let hubAgent = null
+let feishuTransport = null
 if (!once) {
   daemonLock = await acquireDaemonLock({
     dshHome: config.dshHome,
@@ -111,6 +112,9 @@ if (!once) {
   const cleanupLock = () => {
     try {
       hubAgent?.stop?.()
+    } catch {}
+    try {
+      void feishuTransport?.stop?.()
     } catch {}
     try {
       daemonLock?.release?.()
@@ -164,20 +168,74 @@ if (!once && !skipDshBridgeAutoReg && dshHarnessEnabled && config.dshHome && exi
   }
 }
 
-const bridge = new FeishuBridge({
+let initialControlChat = ''
+let initialRemoteState = null
+try {
+  if (config.controlChatFile && existsSync(config.controlChatFile)) {
+    initialControlChat = readFileSync(config.controlChatFile, 'utf8').trim()
+  }
+} catch {}
+try {
+  if (config.remoteStateFile && existsSync(config.remoteStateFile)) {
+    initialRemoteState = JSON.parse(readFileSync(config.remoteStateFile, 'utf8'))
+  }
+} catch {}
+
+let bridge = null
+if (!once && config.appId && config.appSecret) {
+  try {
+    const { FeishuTransport } = await import('./lib/feishu-transport.js')
+    feishuTransport = new FeishuTransport({
+      appId: config.appId,
+      appSecret: config.appSecret,
+      logger: console,
+      onEvent: data => bridge?.handleEvent?.(data),
+      onCardAction: data => bridge?.handleCardAction?.(data),
+      onStatus: (status, detail) => {
+        if (status === 'ready' || status === 'reconnected') {
+          console.log(`🤖 飞书机器人长连接已就绪 (${config.appId})`)
+        } else if (status === 'error') {
+          console.warn(`⚠️ 飞书机器人长连接异常: ${detail || 'unknown'}`)
+        }
+      },
+    })
+  } catch (err) {
+    console.warn(`⚠️ 飞书长连接初始化跳过 (${err?.message || err})，继续启动云端总控台同步`)
+    feishuTransport = null
+  }
+}
+
+bridge = new FeishuBridge({
   config,
   agents: {
     list: () => [],
     get: () => undefined,
   },
-  sendText: async () => ({ messageId: 'noop' }),
-  sendCard: async () => ({ messageId: 'noop' }),
+  transport: feishuTransport,
+  logger: console,
+  initialControlChat,
+  initialRemoteState,
+  ...(!feishuTransport
+    ? {
+      sendText: async () => ({ messageId: 'noop' }),
+      sendCard: async () => ({ messageId: 'noop' }),
+    }
+    : {}),
 })
+
+if (feishuTransport) {
+  try {
+    await feishuTransport.start()
+    bridge.startNotifier()
+  } catch (err) {
+    console.warn(`⚠️ 飞书长连接启动失败 (${err?.message || err})，云端总控台仍正常运行`)
+  }
+}
 
 hubAgent = new HubAgent({
   config,
   bridge,
-  transport: null,
+  transport: feishuTransport,
   audit: null,
   logger: console,
   bootId: daemonLock?.bootId,
