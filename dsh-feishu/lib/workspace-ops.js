@@ -1152,11 +1152,17 @@ function extractRawPendingDshInteraction(lines = []) {
               .join('\n')
               .trim()
         if (txt && !isSystemInjectedUserText(txt)) {
-          // Only close blocking `open` questions and approvals on a new user turn;
-          // `continued` timed questions stay answerable until explicitly answered via `user-question-reply`.
+          // Close blocking `open` questions and approvals on any new user turn;
+          // allow 1 side-chat user turn for `continued` timed questions, then auto-expire
+          // on >=2 subsequent ordinary user turns so answered-in-chat questions never stick forever.
           for (const [cid, qItem] of questionsByCallId.entries()) {
             if (qItem.state !== 'continued') {
               questionsByCallId.delete(cid)
+            } else {
+              qItem.subsequentUserTurns = (qItem.subsequentUserTurns || 0) + 1
+              if (qItem.subsequentUserTurns >= 2) {
+                questionsByCallId.delete(cid)
+              }
             }
           }
           approvalsById.clear()
@@ -1172,14 +1178,18 @@ function extractRawPendingDshInteraction(lines = []) {
 
 function materializePendingDshInteraction(
   rawPending,
-  { sessionId = '', title = '', project = '', cwd = '', hasLock = false, ageMs = 0 } = {},
+  { sessionId = '', title = '', project = '', cwd = '', hasLock = false, ageMs = 0, now = Date.now() } = {},
 ) {
   if (!rawPending) return null
   const cleanSid = String(sessionId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
   const q = rawPending.latestQuestion
   if (q) {
-    const isFreshContinued = q.state === 'continued' && ageMs <= 24 * 60 * 60_000
-    const isFreshOpen = q.state === 'open' && (hasLock || ageMs <= 4 * 60 * 60_000)
+    const qAgeMs =
+      Number(q.time) > 1_000_000_000_000
+        ? Math.max(ageMs, Math.max(0, now - Number(q.time)))
+        : ageMs
+    const isFreshContinued = q.state === 'continued' && qAgeMs <= 24 * 60 * 60_000
+    const isFreshOpen = q.state === 'open' && (hasLock || qAgeMs <= 4 * 60 * 60_000)
     if (isFreshContinued || isFreshOpen) {
       const cleanCid = String(q.callId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
       const firstQ = q.questions[0]
@@ -1239,6 +1249,24 @@ export function extractPendingDshInteractionFromEvents(lines = [], meta = {}) {
   return materializePendingDshInteraction(raw, meta)
 }
 
+async function atomicWriteJsonFile(file, payload) {
+  await mkdir(dirname(file), { recursive: true })
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
+  await writeFile(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 })
+  await rename(tmp, file)
+}
+
+function isLocalPidDead(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 1) return false
+  try {
+    process.kill(n, 0)
+    return false
+  } catch (err) {
+    return err?.code === 'ESRCH'
+  }
+}
+
 export async function readPendingDshInteractions(dshHome) {
   if (!dshHome) return []
   try {
@@ -1246,7 +1274,12 @@ export async function readPendingDshInteractions(dshHome) {
     const raw = JSON.parse(await readFile(file, 'utf8'))
     const now = Date.now()
     const list = Array.isArray(raw?.items) ? raw.items : []
-    return list.filter(item => item && (!item.expiresAt || item.expiresAt > now))
+    return list.filter(item => {
+      if (!item) return false
+      if (item.expiresAt && item.expiresAt <= now) return false
+      if (item.pid && isLocalPidDead(item.pid)) return false
+      return true
+    })
   } catch {
     return []
   }
@@ -1262,11 +1295,8 @@ export async function upsertPendingDshInteraction(dshHome, entry) {
         item.code !== entry.code &&
         !(entry.callId && item.callId === entry.callId && item.agentId === entry.agentId),
     )
-    filtered.push(entry)
-    await mkdir(resolve(dshHome), { recursive: true })
-    await writeFile(file, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
-      mode: 0o600,
-    })
+    filtered.push({ pid: process.pid, ...entry })
+    await atomicWriteJsonFile(file, { updatedAt: Date.now(), items: filtered })
   } catch { }
 }
 
@@ -1279,12 +1309,11 @@ export async function removePendingDshInteraction(dshHome, { code = '', callId =
     const filtered = existing.filter(item => {
       if (cleanCode && String(item.code || '').toUpperCase() === cleanCode) return false
       if (callId && item.callId === callId && (!agentId || item.agentId === agentId)) return false
+      if (!cleanCode && !callId && agentId && item.agentId === agentId) return false
       return true
     })
     if (filtered.length !== existing.length) {
-      await writeFile(file, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
-        mode: 0o600,
-      })
+      await atomicWriteJsonFile(file, { updatedAt: Date.now(), items: filtered })
     }
   } catch { }
 }
@@ -1318,10 +1347,7 @@ export async function writePendingDshInteractionResponse(dshHome, respEntry) {
       code: cleanCode,
       at: Date.now(),
     })
-    await mkdir(resolve(dshHome), { recursive: true })
-    await writeFile(file, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
-      mode: 0o600,
-    })
+    await atomicWriteJsonFile(file, { updatedAt: Date.now(), items: filtered })
   } catch { }
 }
 
@@ -1355,9 +1381,7 @@ export async function consumePendingDshInteractionResponse(
       }
     }
     if (matched) {
-      await writeFile(file, JSON.stringify({ updatedAt: Date.now(), items: remaining }, null, 2), {
-        mode: 0o600,
-      })
+      await atomicWriteJsonFile(file, { updatedAt: Date.now(), items: remaining })
     }
     return matched
   } catch {
@@ -1396,10 +1420,7 @@ export async function writePendingDshInteractionAck(dshHome, ackEntry) {
       ...(cleanBridgeCode ? { bridgeCode: cleanBridgeCode } : {}),
       at: Date.now(),
     })
-    await mkdir(resolve(dshHome), { recursive: true })
-    await writeFile(file, JSON.stringify({ updatedAt: Date.now(), items: filtered.slice(-40) }, null, 2), {
-      mode: 0o600,
-    })
+    await atomicWriteJsonFile(file, { updatedAt: Date.now(), items: filtered.slice(-40) })
   } catch { }
 }
 

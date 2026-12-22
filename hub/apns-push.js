@@ -278,13 +278,41 @@ export function buildApnsPayload(payloadObj = {}) {
       dsh.options = payloadObj.data.options.slice(0, 4).map(opt => ({
         index: Number(opt?.index || 0),
         label: String(opt?.label || '').slice(0, 72),
+        ...(opt && typeof opt === 'object' && opt.isSyntheticAlways ? { isSyntheticAlways: true } : {}),
       })).filter(opt => opt.index > 0 && opt.label)
     }
+    if (Array.isArray(payloadObj.data?.questions) && payloadObj.data.questions.length > 0) {
+      dsh.questions = payloadObj.data.questions.slice(0, 3).map((q, qIdx) => ({
+        id: String(q?.id || `q_${qIdx + 1}`).slice(0, 40),
+        ...(q?.header ? { header: String(q.header).slice(0, 32) } : {}),
+        question: String(q?.question || q?.title || '').slice(0, 100),
+        ...(q?.multiSelect ? { multiSelect: true } : {}),
+        options: (Array.isArray(q?.options) ? q.options : []).slice(0, 4).map((opt, oIdx) => ({
+          label: String(typeof opt === 'string' ? opt : (opt?.label || `选项 ${oIdx + 1}`)).slice(0, 48),
+          ...(opt && typeof opt === 'object' && opt.description ? { description: String(opt.description).slice(0, 40) } : {}),
+        })),
+      }))
+    }
   }
-  return {
+  const out = {
     aps,
     dsh,
   }
+  // Enforce APNs hard 4096-byte UTF-8 ceiling (with safe margin for aps envelope) so rich Chinese
+  // multi-question payloads never trigger APNs 413 PayloadTooLarge.
+  if (dsh.questions && Buffer.byteLength(JSON.stringify(out), 'utf8') > 3850) {
+    dsh.questions = dsh.questions.slice(0, 2).map(q => ({
+      id: q.id,
+      ...(q.header ? { header: q.header } : {}),
+      question: String(q.question || '').slice(0, 60),
+      ...(q.multiSelect ? { multiSelect: true } : {}),
+      options: (q.options || []).slice(0, 3).map(o => ({ label: String(o.label || '').slice(0, 28) })),
+    }))
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > 3850) {
+      delete dsh.questions
+    }
+  }
+  return out
 }
 
 /**

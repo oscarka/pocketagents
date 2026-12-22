@@ -316,22 +316,22 @@ export class TurboController {
     if (!dirPath || this.watchers.has(dirPath) || this.disposed) return
     try {
       const watchOpts = recursive ? { persistent: false, recursive: true } : { persistent: false }
+      const onWatchEvent = (_eventType, filename) => {
+        if (!filename) {
+          if (typeof filenameFilter !== 'function') this.triggerSync(`fs:${label}`)
+          return
+        }
+        const fname = String(filename)
+        if (fname.endsWith('.lock') || fname.startsWith('.')) return
+        if (typeof filenameFilter === 'function' && !filenameFilter(fname)) return
+        this.triggerSync(`fs:${label}`)
+      }
       let watcher
       try {
-        watcher = watch(dirPath, watchOpts, (_eventType, filename) => {
-          const fname = String(filename || '')
-          if (!fname || fname.endsWith('.lock') || fname.startsWith('.')) return
-          if (typeof filenameFilter === 'function' && !filenameFilter(fname)) return
-          this.triggerSync(`fs:${label}`)
-        })
+        watcher = watch(dirPath, watchOpts, onWatchEvent)
       } catch {
         if (!recursive) return
-        watcher = watch(dirPath, { persistent: false }, (_eventType, filename) => {
-          const fname = String(filename || '')
-          if (!fname || fname.endsWith('.lock') || fname.startsWith('.')) return
-          if (typeof filenameFilter === 'function' && !filenameFilter(fname)) return
-          this.triggerSync(`fs:${label}`)
-        })
+        watcher = watch(dirPath, { persistent: false }, onWatchEvent)
       }
       watcher.on('error', () => {
         try {
@@ -386,10 +386,13 @@ export class TurboController {
     if (this.dshHome) {
       const resolvedDsh = resolve(this.dshHome)
       this.watchDirOnce(resolvedDsh, 'dsh-ipc', {
-        filenameFilter: fname => fname === 'pending-interactions.json',
+        filenameFilter: fname => {
+          const base = String(fname || '').split(/[/\\]/).pop() || ''
+          return base === 'pending-interactions.json' || base.startsWith('pending-interactions.json.')
+        },
       })
       this.watchDirOnce(join(resolvedDsh, 'sessions'), 'dsh-sessions', {
-        recursive: process.platform === 'darwin',
+        recursive: true,
       })
       this.watchDirOnce(join(resolvedDsh, 'storages'), 'dsh-storages')
     }

@@ -1912,15 +1912,23 @@ export class CodexAppServerClient {
         for (let i = 0; i < qList.length; i++) {
           const q = qList[i]
           let selected = []
-          if (Array.isArray(answers) && answers[i] !== undefined) {
-            const rawAns = answers[i]
-            if (Array.isArray(rawAns)) selected = rawAns.map(String)
+          const rawAns = Array.isArray(answers)
+            ? answers[i]
+            : (answers && typeof answers === 'object'
+              ? (answers[q.id] ?? (qList.length === 1 ? Object.values(answers)[0] : undefined))
+              : undefined)
+          if (rawAns !== undefined) {
+            if (Array.isArray(rawAns)) selected = rawAns.map(String).filter(Boolean)
             else if (typeof rawAns === 'object' && rawAns !== null) {
-              selected = Array.isArray(rawAns.answers)
-                ? rawAns.answers.map(String)
-                : [String(rawAns.answer ?? rawAns.value ?? rawAns.label ?? '')].filter(Boolean)
+              const arr = Array.isArray(rawAns.selected)
+                ? rawAns.selected
+                : (Array.isArray(rawAns.answers) ? rawAns.answers : [])
+              selected = arr.map(String).filter(Boolean)
+              const customVal = String(rawAns.custom ?? rawAns.customText ?? rawAns.answer ?? rawAns.value ?? rawAns.label ?? '').trim()
+              if (customVal && !selected.includes(customVal)) selected.push(customVal)
             } else {
-              selected = [String(rawAns)]
+              const s = String(rawAns).trim()
+              if (s) selected = [s]
             }
           } else if (typeof optionIndex === 'number' && q.options?.[optionIndex - 1]) {
             selected = [q.options[optionIndex - 1].label]

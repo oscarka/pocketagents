@@ -1166,9 +1166,20 @@ export function createChatStageRenderer(deps = {}) {
     const totalTrTextLen = getTotalTranscriptTextLen(s.transcript);
     const approvalQCount = Array.isArray(s.approvalObj?.questions) ? s.approvalObj.questions.length : 0;
     const approvalQOptSig = approvalQCount > 0
-      ? s.approvalObj.questions.map(q => `${q?.id || ''}:${Array.isArray(q?.options) ? q.options.length : 0}:${q?.detail ? 1 : 0}`).join(',')
+      ? s.approvalObj.questions
+        .map(q => {
+          const optsSig = Array.isArray(q?.options)
+            ? q.options.map(o => `${String(typeof o === 'string' ? o : (o?.label || '')).length}:${String(o?.description || '').length}`).join('.')
+            : '';
+          return `${q?.id || ''}:${String(q?.question || '').length}:${q?.multiSelect ? 1 : 0}:${String(q?.detail || '').length}:${optsSig}`;
+        })
+        .join(',')
       : '';
-    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.kind || ''}:${approvalQCount}:${approvalQOptSig}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+    const approvalOptsSig = Array.isArray(s.approvalObj?.options)
+      ? s.approvalObj.options.map(o => `${o?.index || ''}:${String(o?.label || '').length}:${o?.isSyntheticAlways ? 1 : 0}`).join(',')
+      : '';
+    const approvalMetaSig = `${String(s.approvalObj?.promptTitle || '').length}:${String(s.approvalObj?.commandLine || '').length}:${approvalOptsSig}`;
+    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.kind || ''}:${approvalQCount}:${approvalQOptSig}:${approvalMetaSig}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
     const nextPluginsSig = `${s.hostId || ''}|${computeHostPluginsSig(found.host)}`;
     if (chatKey === lastRenderedChatKey) {
       if (nextPluginsSig !== lastHydratedPluginsSig) {

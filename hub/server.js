@@ -1791,7 +1791,25 @@ export function createHubServer({
         }
       } else if (isReadOnlyMediaEndpoint) {
         const mediaHostId = decodeURIComponent(mediaEndpointMatch[1] || '')
-        const mediaReqPath = urlObj.searchParams.get('path') || urlObj.searchParams.get('p') || ''
+        const mediaReqPath = urlObj.searchParams.get('path') || ''
+        const mtRawEarly = urlObj ? String(urlObj.searchParams.get('mt') ?? '').trim() : ''
+        // Directory-scoped HTML sandbox tickets (mt2 / mt4) are ONLY valid for /fs/stream & /fs/hls/*,
+        // NEVER for /file-preview (which serves host-level preview blobs outside the sandboxed directory).
+        if (
+          /^\/api\/hosts\/[^/]+\/file-preview$/.test(pathname) &&
+          (mtRawEarly.startsWith('mt2.') || mtRawEarly.startsWith('mt4.'))
+        ) {
+          recordApiAuthFailure(reqClientIp)
+          noteSecurityIncident({ status: 403 })
+          return {
+            status: 403,
+            json: {
+              ok: false,
+              code: 'SCOPED_TICKET_FORBIDDEN',
+              error: 'Forbidden: directory-scoped sandbox ticket cannot access /file-preview',
+            },
+          }
+        }
         if (!checkMediaOrAdminAuth(headers, urlObj, { hostId: mediaHostId, path: mediaReqPath })) {
           recordApiAuthFailure(reqClientIp)
           noteSecurityIncident({ status: 401 })
@@ -2740,10 +2758,10 @@ export function createHubServer({
           return ''
         }
         const reqOrigin = String(headers.origin ?? headers.Origin ?? '').trim()
-        // Never emit wildcard `*` CORS for global `mt1` tickets; sandboxed `srcdoc` iframes send `Origin: null`
-        // and receive directory-scoped `mt2`/`mt4` tickets, so third-party websites (`https://evil.com`) are always CORS-blocked.
-        const sandboxCorsOrigin = !download && hasValidMediaTicket
-          ? (reqOrigin === 'null' ? 'null' : (hasValidScopedMt && !reqOrigin ? 'null' : ''))
+        // Never emit wildcard `*` CORS or `Origin: null` for global `mt1`/`mt3` tickets; ONLY directory-scoped
+        // `mt2`/`mt4` sandbox tickets used by `srcdoc` iframes receive `Access-Control-Allow-Origin: null`.
+        const sandboxCorsOrigin = !download && hasValidScopedMt
+          ? (reqOrigin === 'null' || !reqOrigin ? 'null' : '')
           : ''
         const secFetchDest = String(headers['sec-fetch-dest'] ?? headers['Sec-Fetch-Dest'] ?? '')
           .trim()

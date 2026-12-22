@@ -282,7 +282,7 @@ export function createOverlayRouter(deps = {}) {
     };
 
     const canScrollHorizontally = (target, dx) => {
-      if (startRelX <= 28) return false;
+      if (startRelX <= 20) return false;
       let node = target;
       while (node && node !== chat && node.id !== 'chatMessages' && node.nodeType === 1) {
         const overflowX = windowRef.getComputedStyle(node).overflowX;
@@ -478,6 +478,13 @@ export function createOverlayRouter(deps = {}) {
     let windowMoveAttached = false;
     let lastHandledMoveEvt = null;
     let lastHandledEndEvt = null;
+    let dismissTimer = null;
+    let snapbackTimer = null;
+
+    const clearSwipeTimers = () => {
+      if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = null; }
+      if (snapbackTimer) { clearTimeout(snapbackTimer); snapbackTimer = null; }
+    };
 
     const resetStageStyle = () => {
       stage.style.transition = '';
@@ -496,7 +503,7 @@ export function createOverlayRouter(deps = {}) {
     };
 
     const canScrollHorizontally = (target, dx) => {
-      if (startRelX <= 28) return false;
+      if (startRelX <= 20) return false;
       let node = target;
       while (node && node !== stage && node.id !== 'relayStageBody' && node.nodeType === 1) {
         const overflowX = windowRef.getComputedStyle(node).overflowX;
@@ -528,6 +535,7 @@ export function createOverlayRouter(deps = {}) {
     const cancelRelaySwipe = () => {
       tracking = false;
       decided = null;
+      clearSwipeTimers();
       detachOriginListeners();
       resetStageStyle();
     };
@@ -604,16 +612,20 @@ export function createOverlayRouter(deps = {}) {
           (effDx >= 30 && velocity >= 0.3) ||
           shouldDismissHorizontalSwipe({ dx: effDx, dy: absDy, width, durationMs }));
       if (dismiss) {
+        clearSwipeTimers();
         stage.style.transition = 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1)';
         stage.style.transform = `translate3d(${width}px, 0, 0)`;
-        setTimeout(() => {
+        dismissTimer = setTimeout(() => {
+          dismissTimer = null;
           resetStageStyle();
-          closeRelayStage();
+          if (stage.classList.contains('open')) closeRelayStage();
         }, 185);
       } else {
+        clearSwipeTimers();
         stage.style.transition = 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)';
         stage.style.transform = 'translate3d(0px, 0, 0)';
-        setTimeout(() => {
+        snapbackTimer = setTimeout(() => {
+          snapbackTimer = null;
           resetStageStyle();
         }, 230);
       }
@@ -630,6 +642,7 @@ export function createOverlayRouter(deps = {}) {
       if (imgLb && imgLb.style.display && imgLb.style.display !== 'none') return;
       startedAt = now();
       if (isInteractiveExcluded(event.target)) return;
+      clearSwipeTimers();
       detachOriginListeners();
       const touch = event.touches[0];
       const rect = stage.getBoundingClientRect();
@@ -697,7 +710,7 @@ export function createOverlayRouter(deps = {}) {
     };
 
     const canScrollHorizontally = (target, dx) => {
-      if (startRelX <= 28) return false;
+      if (startRelX <= 20) return false;
       let node = target;
       while (node && node !== vp && node.nodeType === 1) {
         const overflowX = windowRef.getComputedStyle(node).overflowX;

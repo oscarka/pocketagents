@@ -295,7 +295,7 @@ function summarizeVoiceConfig(cfg = {}) {
       label: c.label,
       active: Boolean(c.active),
       enabled: c.enabled !== false,
-      keyPreview: c.apiKeyMasked || c.accessTokenMasked || 'configured',
+      keyPreview: c.maskedApiKey || c.maskedAccessToken || c.apiKeyMasked || c.accessTokenMasked || 'configured',
       defaultModel: c.defaultModel || c.resourceId || '',
     })),
     chatSttTarget: prefs.chatSttTarget || 'native',
@@ -842,7 +842,7 @@ export async function runVoiceCommand(subArgs = [], deps = {}) {
       id: savedCred.id,
       provider: savedCred.provider,
       label: savedCred.label,
-      keyPreview: savedCred.apiKeyMasked || savedCred.accessTokenMasked || 'configured',
+      keyPreview: savedCred.maskedApiKey || savedCred.maskedAccessToken || savedCred.apiKeyMasked || savedCred.accessTokenMasked || 'configured',
     },
     test: testResult,
     bound: {

@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import * as zlib from 'node:zlib'
 import { redactText } from '../redact.js'
-import { syncDshWorkspaceStorage } from '../workspace-ops.js'
+import { removePendingDshInteraction, syncDshWorkspaceStorage } from '../workspace-ops.js'
 
 function isSafeDshSessionId(id = '') {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(String(id || ''))
@@ -401,6 +401,7 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
     const ttlMs = 24 * 60 * 60 * 1000;
     const proj = path.basename(cwd) || "dsh";
     const entry = {
+      pid: process.pid,
       code,
       kind: "question",
       harness: "dsh",
@@ -507,12 +508,18 @@ export function buildDshHeadlessPatchFile(dshHome) {
     try {
       if (!existsSync(pFile)) continue
       const raw = readFileSync(pFile, 'utf8')
-      const blocks = raw.split(/\n(?=- id:\s*)/)
+      const blocks = raw.split(/\n(?=- (?:id|insert):\s*)/)
       for (const block of blocks) {
         const m = block.match(/^- id:\s*(\S+)/m)
         if (!m) continue
         const id = m[1].replace(/['"]/g, '')
-        if (id.startsWith('ui-')) continue
+        if (
+          id.startsWith('ui-') ||
+          id === 'user-questions' ||
+          id === 'tool-ask-user' ||
+          id === 'headless-runner' ||
+          id === 'acp'
+        ) continue
         extraBlocks.push(block.trim())
       }
       if (extraBlocks.length > 0) break
@@ -659,7 +666,6 @@ export function buildDshHeadlessPatchFile(dshHome) {
   }
 }), true))`
 
-  const hasAskUserTool = extraBlocks.some(b => /^- id:\s*['"]?tool-ask-user['"]?\b/m.test(b))
   const questionBridgeJs = buildDshUserQuestionBridgeJs('dsh-headless')
   const yamlLines = [
     '- id: credentials',
@@ -672,16 +678,13 @@ export function buildDshHeadlessPatchFile(dshHome) {
     `    desktopPlatform: ${process.platform}`,
     '- id: user-questions',
     `  disabled: !!js ${JSON.stringify(questionBridgeJs)}`,
-    ...(hasAskUserTool
-      ? []
-      : [
-        '- insert:',
-        '    - id: tool-ask-user',
-        '      name: "@deepseek-ai/dsh-tool-ask-user"',
-        '      config:',
-        '        mode: timed',
-        '        timeout: -1',
-      ]),
+    '- insert:',
+    '    - id: tool-ask-user',
+    '      name: "@deepseek-ai/dsh-tool-ask-user"',
+    '      disabled: false',
+    '      config:',
+    '        mode: timed',
+    '        timeout: -1',
     ...extraBlocks,
     '- id: headless-runner',
     `  disabled: !!js ${JSON.stringify(runnerJs)}`,
@@ -710,6 +713,7 @@ export class DshHeadlessRunner {
       entry.proc.kill('SIGTERM')
     } catch { }
     this.activeProcs.delete(id)
+    void removePendingDshInteraction(this.dshHome, { agentId: id }).catch(() => {})
     return {
       ok: true,
       agentId: id,
@@ -847,6 +851,7 @@ export class DshHeadlessRunner {
 
       proc.on('error', err => {
         this.activeProcs.delete(id)
+        void removePendingDshInteraction(this.dshHome, { agentId: id }).catch(() => {})
         if (!settledQuickly) {
           settledQuickly = true
           resolvePromise({
@@ -858,6 +863,7 @@ export class DshHeadlessRunner {
 
       proc.on('exit', code => {
         this.activeProcs.delete(id)
+        void removePendingDshInteraction(this.dshHome, { agentId: id }).catch(() => {})
         if (code === 0) {
           void syncDshWorkspaceStorage(this.dshHome, [{ id, cwd: targetCwd, lastActivity: Date.now() }]).catch(
             () => { },

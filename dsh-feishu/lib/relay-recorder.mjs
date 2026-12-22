@@ -806,8 +806,12 @@ export async function recordUiSession({
 
     // Start screencast AFTER initial navigation & layout settle so frame 1 is the real rendered UI
     // (never `about:blank` or a mismatched-dimension pre-emulation frame that corrupts concat MP4!)
-    const castW = Math.min(1280, Math.round(width * dpr));
-    const castH = Math.min(1800, Math.round(height * dpr));
+    // Scale both axes uniformly so landscape viewports never receive 50% black letterbox bars.
+    const rawCastW = Math.max(2, Math.round(width * dpr));
+    const rawCastH = Math.max(2, Math.round(height * dpr));
+    const fitScale = Math.min(1, 1280 / rawCastW, 1800 / rawCastH);
+    const castW = Math.max(2, Math.round(rawCastW * fitScale));
+    const castH = Math.max(2, Math.round(rawCastH * fitScale));
     if (recordVideo) {
       await send('Page.startScreencast', {
         format: 'jpeg',
@@ -816,6 +820,9 @@ export async function recordUiSession({
         maxHeight: castH,
         everyNthFrame: 1,
       });
+      // Nudge one subtle compositor repaint so completely static pages still emit an initial video frame
+      await evalJs('requestAnimationFrame(() => { document.documentElement.style.outlineOffset = "0px"; })').catch(() => {});
+      await sleep(80);
     }
 
     // Always capture an initial keyframe screenshot unless user steps immediately start with one
@@ -965,11 +972,12 @@ export async function recordUiSession({
     if (recordVideo && frames.length === 0 && screenshots.length > 0) {
       const viewportShots = screenshots.filter((s) => !s.fullPage);
       const source = viewportShots.length > 0 ? viewportShots : [screenshots[0]];
+      const baseTs = Date.now();
       for (let i = 0; i < source.length; i += 1) {
         const s = source[i];
         const copyPath = path.join(framesDir, `fallback-${String(i + 1).padStart(5, '0')}.png`);
         fs.copyFileSync(s.path, copyPath);
-        frames.push({ file: copyPath, ts: Date.now() });
+        frames.push({ file: copyPath, ts: baseTs + i * 1000 });
       }
     }
 

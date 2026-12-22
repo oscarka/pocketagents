@@ -201,6 +201,13 @@ export function apply(ctx, rawConfig) {
             const resps = await readPendingDshInteractionResponses(config.dshHome)
             for (const resp of resps) {
               if (!resp || !resp.agentId || !Array.isArray(resp.answers)) continue
+              const upperCode = String(resp.code || '').trim().toUpperCase()
+              const targetEngine = String(resp.targetEngine || '').trim()
+              // Never steal responses belonging to external dsh-acp / dsh-headless child processes
+              if (upperCode.startsWith('DSHACP-') || targetEngine === 'dsh-acp' || targetEngine === 'dsh-headless') {
+                continue
+              }
+              if (resp.allow === false) continue
               const inPendingWaterfall =
                 bridge &&
                 [...bridge.pending.values()].some(

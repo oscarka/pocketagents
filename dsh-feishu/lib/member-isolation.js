@@ -13,6 +13,7 @@ import {
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { buildNormalizedQuestionAnswers } from './bridge.js'
 import { decorateTaskMetadata } from './harness-router.js'
 import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
 import { ClaudeAdapter, isClaudeSessionId } from './harnesses/claude-adapter.js'
@@ -21,15 +22,20 @@ import { installClaudePermissionHook } from './claude-permission-hook.js'
 import { HostPermissionPolicyStore, normalizePermissionMode } from './permission-policy.js'
 import {
   deleteAgentSession,
+  findPendingDshInteractionAck,
+  formatUserQuestionReplyText,
   invalidateDshSessionParseCache,
   listWorkspaceFiles,
   loadDiskSessionsFromDshHome,
   persistCommandAttachments,
   readHostPinnedSessionsMap,
+  readPendingDshInteractions,
   readWorkspaceFile,
+  removePendingDshInteraction,
   renameDiskSession,
   setHostPinnedSession,
   setSessionPinnedInDshWorkspaceStorage,
+  writePendingDshInteractionResponse,
 } from './workspace-ops.js'
 import {
   DEFAULT_SESSION_SYNC_POLICY,
@@ -475,6 +481,8 @@ export class MemberIsolationManager {
       adapters: new Map(),
       cachedSessions: [],
       cachedApprovals: [],
+      settledDshApprovals: new Set(),
+      settledDshCallKeys: new Set(),
       lastCollectAt: 0,
       pendingUserPrompts: new Map(),
     }
@@ -648,37 +656,92 @@ export class MemberIsolationManager {
 
       const memberTasks = []
       const memberApprovals = []
+      const seenCodes = new Set()
+      const seenCallKeys = new Set()
       const liveApprovals = ctx.dshAcpRunner?.getPendingApprovals?.() || []
       const liveAppByRawAgent = new Map()
-      for (const app of liveApprovals) {
-        if (!app?.code) continue
-        const prefixedAgentId = app.agentId ? prefixMemberSessionId(memberId, app.agentId) : ''
+      const liveAppByRawCallKey = new Map()
+      const addLiveMemberApproval = app => {
+        if (!app?.code) return
+        const upperCode = String(app.code).trim().toUpperCase()
+        const rawAgent = String(app.agentId || '').trim()
+        const rawCallId = String(app.callId || '').trim()
+        const callKey = rawAgent && rawCallId ? `${rawAgent}:${rawCallId}` : ''
+        if (ctx.settledDshApprovals?.has(upperCode)) return
+        if (callKey && ctx.settledDshCallKeys?.has(callKey)) return
+        if (seenCodes.has(upperCode) || (callKey && seenCallKeys.has(callKey))) return
+        const prefixedAgentId = rawAgent ? prefixMemberSessionId(memberId, rawAgent) : ''
         const taggedApp = {
           ...app,
           ...(prefixedAgentId ? { agentId: prefixedAgentId } : {}),
           ownerMemberId: memberId,
         }
         memberApprovals.push(taggedApp)
-        if (app.agentId) liveAppByRawAgent.set(String(app.agentId), taggedApp)
+        seenCodes.add(upperCode)
+        if (callKey) {
+          seenCallKeys.add(callKey)
+          liveAppByRawCallKey.set(callKey, taggedApp)
+        }
+        if (rawAgent && !liveAppByRawAgent.has(rawAgent)) liveAppByRawAgent.set(rawAgent, taggedApp)
       }
+      for (const app of liveApprovals) addLiveMemberApproval(app)
+      const ipcItems = await readPendingDshInteractions(ctx.dshHome).catch(() => [])
+      for (const ipcApp of ipcItems) addLiveMemberApproval(ipcApp)
 
       for (const ds of diskSessions) {
         const rawDsId = String(ds.id || '')
         decorateTaskMetadata(ds, { isLiveDsh: false, now })
-        if (ctx.dshAcpRunner?.isRunning?.(rawDsId)) {
-          ds.status = 'running'
-          ds.turnState = 'thinking'
-          ds.statusLabel = '🟢 运行中'
-          ds.controlMode = 'managed'
+        const diskAppCode = String(ds.pendingApproval?.code || '').trim().toUpperCase()
+        const diskCallId = String(ds.pendingApproval?.callId || '').trim()
+        const diskCallKey = rawDsId && diskCallId ? `${rawDsId}:${diskCallId}` : ''
+        const diskAppSettled = Boolean(
+          (diskAppCode && ctx.settledDshApprovals?.has(diskAppCode)) ||
+          (diskCallKey && ctx.settledDshCallKeys?.has(diskCallKey)),
+        )
+        if (diskAppSettled) {
+          ds.pendingApproval = null
+          if (ds.status === 'approval') {
+            ds.status = 'running'
+            ds.turnState = 'running'
+            ds.statusLabel = '🟢 运行中'
+          }
         }
-        const liveApp = liveAppByRawAgent.get(rawDsId)
+        if (ctx.dshAcpRunner?.isRunning?.(rawDsId)) {
+          ds.controlMode = 'managed'
+          if (!ds.pendingApproval) {
+            ds.status = 'running'
+            ds.turnState = 'thinking'
+            ds.statusLabel = '🟢 运行中'
+          }
+        }
+        const liveApp =
+          (diskCallKey && liveAppByRawCallKey.get(diskCallKey)) ||
+          liveAppByRawAgent.get(rawDsId) ||
+          null
+        const prefixedId = prefixMemberSessionId(memberId, rawDsId)
         if (liveApp) {
           ds.pendingApproval = liveApp
           ds.status = 'approval'
           ds.turnState = 'approval'
           ds.statusLabel = liveApp.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
+        } else if (ds.pendingApproval?.code) {
+          const taggedDiskApp = {
+            ...ds.pendingApproval,
+            agentId: prefixedId,
+            ownerMemberId: memberId,
+          }
+          ds.pendingApproval = taggedDiskApp
+          ds.status = 'approval'
+          ds.turnState = 'approval'
+          ds.statusLabel = taggedDiskApp.kind === 'question' ? '⏳ 待你选择' : '⏳ 待你授权'
+          const upperDiskCode = String(taggedDiskApp.code).trim().toUpperCase()
+          if (!seenCodes.has(upperDiskCode) && (!diskCallKey || !seenCallKeys.has(diskCallKey))) {
+            memberApprovals.push(taggedDiskApp)
+            seenCodes.add(upperDiskCode)
+            if (diskCallKey) seenCallKeys.add(diskCallKey)
+          }
         }
-        ds.id = prefixMemberSessionId(memberId, rawDsId)
+        ds.id = prefixedId
         ds.ownerMemberId = memberId
         ds.memberWorkspaceRoot = ctx.workspaceRoot
         memberTasks.push(ds)
@@ -916,24 +979,162 @@ export class MemberIsolationManager {
             code,
             allow,
             optionIndex: cmd.optionIndex,
+            sessionId: rawId,
             agentId: rawId,
             answers: cmd.answers,
+            questions: cmd.questions,
             answerText: cmd.answerText,
           })
           return { ...res, ownerMemberId: memberId }
         }
-        if (ctx.dshAcpRunner?.hasPendingApproval?.(code, rawId, cmd.callId || '')) {
+        const cachedMatch =
+          (ctx.cachedApprovals || []).find(
+            a =>
+              (code && String(a?.code || '').trim().toUpperCase() === code) ||
+              (cmd.callId && a?.callId === cmd.callId && stripMemberSessionId(memberId, a?.agentId || '') === rawId),
+          ) || null
+        const targetRawId = rawId || stripMemberSessionId(memberId, cachedMatch?.agentId || '')
+        const targetCallId = String(cmd.callId || cachedMatch?.callId || '').trim()
+        const targetQuestions =
+          Array.isArray(cmd.questions) && cmd.questions.length > 0
+            ? cmd.questions
+            : (Array.isArray(cachedMatch?.questions) ? cachedMatch.questions : [])
+        const hasObjectAnswers = Boolean(
+          cmd.answers && typeof cmd.answers === 'object' && !Array.isArray(cmd.answers) && Object.keys(cmd.answers).length > 0,
+        )
+        const isQuestionInteraction =
+          cachedMatch?.kind === 'question' ||
+          code.startsWith('DSHQ-') ||
+          code.startsWith('DSHACP-Q-') ||
+          Array.isArray(cmd.answers) ||
+          hasObjectAnswers ||
+          targetQuestions.length > 0
+        const normalizedAnswers = isQuestionInteraction
+          ? (allow ? buildNormalizedQuestionAnswers(targetQuestions, cmd.answers, cmd.optionIndex) : [])
+          : undefined
+        const markMemberDshSettled = async (extraCodes = []) => {
+          const siblingCodes = []
+          if (targetRawId && targetCallId) {
+            const cleanSid = String(targetRawId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
+            const cleanCid = String(targetCallId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
+            siblingCodes.push(`DSHQ-${cleanSid}-${cleanCid}`, `DSHACP-Q-${cleanSid}-${cleanCid}`)
+            ctx.settledDshCallKeys?.add(`${targetRawId}:${targetCallId}`)
+            while ((ctx.settledDshCallKeys?.size || 0) > 200) {
+              ctx.settledDshCallKeys.delete(ctx.settledDshCallKeys.values().next().value)
+            }
+          }
+          for (const c of [code, cachedMatch?.code, ...siblingCodes, ...extraCodes]) {
+            const up = String(c || '').trim().toUpperCase()
+            if (up) ctx.settledDshApprovals?.add(up)
+          }
+          while ((ctx.settledDshApprovals?.size || 0) > 200) {
+            ctx.settledDshApprovals.delete(ctx.settledDshApprovals.values().next().value)
+          }
+          await removePendingDshInteraction(ctx.dshHome, {
+            code,
+            callId: targetCallId,
+            agentId: targetRawId,
+          }).catch(() => {})
+          ctx.lastCollectAt = 0
+        }
+        if (ctx.dshAcpRunner?.hasPendingApproval?.(code, targetRawId, targetCallId)) {
+          const acpRes = ctx.dshAcpRunner.resolveApproval({
+            code,
+            allow,
+            optionIndex: cmd.optionIndex,
+            answers: normalizedAnswers,
+            questions: targetQuestions,
+            agentId: targetRawId,
+            callId: targetCallId,
+          })
+          if (acpRes?.ok) await markMemberDshSettled([acpRes.code])
           return {
-            ...ctx.dshAcpRunner.resolveApproval({
-              code,
-              allow,
-              optionIndex: cmd.optionIndex,
-              answers: cmd.answers,
-              questions: cmd.questions,
-              agentId: rawId,
-              callId: cmd.callId || '',
-            }),
+            ...acpRes,
             ownerMemberId: memberId,
+          }
+        }
+        // Member Channel 2: Headless / IPC question bridge over isolated memberDshHome
+        if (isQuestionInteraction) {
+          const writeStartedAt = Date.now()
+          await writePendingDshInteractionResponse(ctx.dshHome, {
+            code,
+            targetEngine: 'dsh-headless',
+            callId: targetCallId,
+            agentId: targetRawId,
+            toolName: cachedMatch?.toolName || 'ask_user_question',
+            allow,
+            decision: allow ? 'answered' : 'rejected',
+            optionIndex: cmd.optionIndex,
+            ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
+            ...(targetQuestions.length > 0 ? { questions: targetQuestions } : {}),
+          })
+          let ipcAck = null
+          const deadline = Date.now() + 900
+          while (Date.now() < deadline) {
+            ipcAck = await findPendingDshInteractionAck(ctx.dshHome, {
+              code,
+              callId: targetCallId,
+              agentId: targetRawId,
+              since: writeStartedAt - 500,
+            })
+            if (ipcAck) break
+            await new Promise(r => setTimeout(r, 80))
+          }
+          if (ipcAck) {
+            await markMemberDshSettled([ipcAck.code, ipcAck.bridgeCode])
+            return {
+              ok: true,
+              code,
+              agentId: targetRawId ? prefixMemberSessionId(memberId, targetRawId) : '',
+              ownerMemberId: memberId,
+              decision: allow ? 'answered' : 'rejected',
+              answers: normalizedAnswers || [],
+              engine: 'dsh-headless',
+              message: allow ? '✅ 已提交选择并继续执行' : '已跳过该选择弹窗',
+            }
+          }
+          if (!allow) {
+            await markMemberDshSettled()
+            return {
+              ok: true,
+              code,
+              ownerMemberId: memberId,
+              decision: 'rejected',
+              answers: [],
+              message: '已跳过该选择弹窗',
+            }
+          }
+          if (targetRawId) {
+            const runner = this._ensureRunnerForContext(ctx)
+            const questionReplyPayload = {
+              kind: 'answer_to_pending_question',
+              tool: cachedMatch?.toolName || 'ask_user_question',
+              callId: targetCallId,
+              questions: targetQuestions,
+              answers: normalizedAnswers || [],
+            }
+            const replyPreview = formatUserQuestionReplyText(JSON.stringify(questionReplyPayload))
+            const targetCwd = this.resolveMemberSafeCwd(ctx, cachedMatch?.cwd || cmd.cwd || '')
+            const hlRes = await runner.runTurn({
+              sessionId: targetRawId,
+              text: replyPreview,
+              cwd: targetCwd,
+              questionReply: questionReplyPayload,
+            })
+            if (hlRes?.ok || hlRes?.busy) {
+              await markMemberDshSettled()
+              return {
+                ...hlRes,
+                ok: true,
+                code,
+                agentId: prefixMemberSessionId(memberId, targetRawId),
+                ownerMemberId: memberId,
+                decision: 'answered',
+                answers: normalizedAnswers || [],
+                message: '✅ 已提交选择并继续执行',
+              }
+            }
+            return { ...hlRes, ownerMemberId: memberId }
           }
         }
         return { ok: false, code, ownerMemberId: memberId, error: '未找到对应的待审批请求' }

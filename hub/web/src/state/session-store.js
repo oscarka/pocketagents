@@ -396,13 +396,19 @@ export function createSessionStore(deps = {}) {
           continue;
         }
         if (entry.hostId && entry.hostId !== h.hostId) continue;
-        if (approvalByAgent.has(hintAgentId)) continue;
+        // Never resurrect a stale push hint once a strictly newer fast approval overlay arrived
+        if (usedFastApprovals && activeFastOverlay?.receivedAt && activeFastOverlay.receivedAt > entry.at) {
+          continue;
+        }
         const hintApp = entry.approval;
         if (!hintApp || !hintApp.code) continue;
-        if (localSettling[hintApp.code] && nowMs - localSettling[hintApp.code].at < 45000) {
-          approvalByAgent.set(hintAgentId, { ...hintApp, settling: true, settlingDecision: localSettling[hintApp.code].decision });
-        } else {
-          approvalByAgent.set(hintAgentId, hintApp);
+        const decoratedHint =
+          localSettling[hintApp.code] && nowMs - localSettling[hintApp.code].at < 45000
+            ? { ...hintApp, settling: true, settlingDecision: localSettling[hintApp.code].decision }
+            : hintApp;
+        const prev = approvalByAgent.get(hintAgentId);
+        if (!prev || scoreApprovalPriority(decoratedHint) > scoreApprovalPriority(prev)) {
+          approvalByAgent.set(hintAgentId, decoratedHint);
         }
       }
     }
@@ -446,6 +452,7 @@ export function createSessionStore(deps = {}) {
       isHostOnlineNow,
       localSettling,
       usedFastApprovals,
+      scoreApprovalPriority,
       approvalByAgent,
       pendingPromptByAgent,
       inflightPromptByAgent,
@@ -480,6 +487,7 @@ export function createSessionStore(deps = {}) {
       isHostOnlineNow,
       localSettling,
       usedFastApprovals,
+      scoreApprovalPriority,
       approvalByAgent,
       pendingPromptByAgent,
       inflightPromptByAgent,
@@ -497,7 +505,13 @@ export function createSessionStore(deps = {}) {
             : t.pendingApproval
         )
         : null;
-    const pendingApp = approvalByAgent.get(t.id) || fallbackTaskPendingApp;
+    const hostLevelPendingApp = approvalByAgent.get(t.id) || null;
+    const pendingApp =
+      hostLevelPendingApp && fallbackTaskPendingApp
+        ? (scoreApprovalPriority(fallbackTaskPendingApp) > scoreApprovalPriority(hostLevelPendingApp)
+            ? fallbackTaskPendingApp
+            : hostLevelPendingApp)
+        : (hostLevelPendingApp || fallbackTaskPendingApp);
     const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
     const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
     let wireTranscript = rawWireTranscript;

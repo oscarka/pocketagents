@@ -565,9 +565,9 @@ export function createChatActionsController(deps = {}) {
     const storeTarget = windowRef || globalThis;
     storeTarget.__dshQuestionDrafts = storeTarget.__dshQuestionDrafts || {};
     const key = String(code || 'default');
+    const qList = Array.isArray(questions) ? questions : [];
     if (!storeTarget.__dshQuestionDrafts[key]) {
       const init = {};
-      const qList = Array.isArray(questions) ? questions : [];
       qList.forEach((q, idx) => {
         const qId = String(q.id || `q_${idx + 1}`);
         const firstOpt = Array.isArray(q.options) && q.options[0]?.label ? [String(q.options[0].label)] : [];
@@ -575,9 +575,38 @@ export function createChatActionsController(deps = {}) {
           selected: q.multiSelect ? [] : firstOpt,
           customText: '',
           useCustom: false,
+          _autoDefault: !q.multiSelect && firstOpt.length > 0,
         };
       });
       storeTarget.__dshQuestionDrafts[key] = init;
+    } else if (qList.length > 0) {
+      // Upgrade untouched defaults or missing questions when full /api/state hydrates over a compact push hint
+      const cur = storeTarget.__dshQuestionDrafts[key];
+      qList.forEach((q, idx) => {
+        const qId = String(q.id || `q_${idx + 1}`);
+        const opts = Array.isArray(q.options) ? q.options : [];
+        const firstLabel = opts[0]?.label ? String(opts[0].label) : '';
+        const existing = cur[qId];
+        if (!existing) {
+          cur[qId] = {
+            selected: q.multiSelect || !firstLabel ? [] : [firstLabel],
+            customText: '',
+            useCustom: false,
+            _autoDefault: !q.multiSelect && Boolean(firstLabel),
+          };
+        } else if (
+          !q.multiSelect &&
+          existing._autoDefault &&
+          !existing.useCustom &&
+          !existing.customText &&
+          firstLabel &&
+          existing.selected?.length === 1 &&
+          existing.selected[0] !== firstLabel &&
+          firstLabel.startsWith(existing.selected[0])
+        ) {
+          existing.selected = [firstLabel];
+        }
+      });
     }
     return storeTarget.__dshQuestionDrafts[key];
   }

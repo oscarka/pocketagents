@@ -2402,7 +2402,8 @@ export function initHubController() {
       const pushCode = String(payload?.code || '').trim().toUpperCase();
       const pushKind = String(payload?.kind || '').trim();
       const hasPushQuestions = Array.isArray(payload?.questions) && payload.questions.length > 0;
-      const canShowOptimisticHint = Boolean(pushCode && !beforeApprovalCode && (pushKind !== 'question' || hasPushQuestions));
+      const canReplaceExisting = !beforeApprovalCode || Boolean(beforeSess?.approvalObj?.settling) || beforeApprovalCode.toUpperCase() !== pushCode;
+      const canShowOptimisticHint = Boolean(pushCode && canReplaceExisting && (pushKind !== 'question' || hasPushQuestions));
       if (canShowOptimisticHint) {
         sessionStore.setPushApprovalHint({
           hostId: targetHostId,

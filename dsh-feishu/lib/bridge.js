@@ -2621,9 +2621,14 @@ export class FeishuBridge {
           }
           return { ok: true, code: entry.code, decision }
         }
+        const hasQuestionAnswers =
+          Array.isArray(cmd.answers) ||
+          (cmd.answers && typeof cmd.answers === 'object' && Object.keys(cmd.answers).length > 0) ||
+          code.startsWith('DSHQ-') ||
+          code.startsWith('DSHACP-Q-')
         if (
           isAllow &&
-          (Array.isArray(cmd.answers) || code.startsWith('DSHQ-')) &&
+          hasQuestionAnswers &&
           typeof this.agents?.answerUserQuestion === 'function' &&
           cmd.agentId
         ) {

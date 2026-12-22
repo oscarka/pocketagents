@@ -163,6 +163,9 @@ export const sessionSyncMethods = {
       const code = String(app.code).trim().toUpperCase()
       const entry = this.approvalLedger.get(`${hostId}:${code}`)
       if (!entry) return app
+      if (String(entry.ownerMemberId || '').trim() !== String(app.ownerMemberId || '').trim()) {
+        return app
+      }
       if (entry.status === 'settled') return null
       if (entry.status === 'settling') {
         return {
@@ -905,7 +908,22 @@ export const sessionSyncMethods = {
     const reconciledForApprovalSig = this.reconcileBridgeStateApprovals(hostId, record?.bridgeState ?? {}, now)
     const nextApprovalCodesSig = Array.isArray(reconciledForApprovalSig?.approvals)
       ? reconciledForApprovalSig.approvals
-        .map(a => `${String(a?.code || '').trim().toUpperCase()}:${a?.settling ? 1 : 0}:${a?.lastError ? 1 : 0}`)
+        .map(a => {
+          const optSig = Array.isArray(a?.options)
+            ? a.options.map(o => `${o?.index || ''}:${String(o?.label || '').length}:${o?.isSyntheticAlways ? 1 : 0}`).join(',')
+            : ''
+          const qSig = Array.isArray(a?.questions)
+            ? a.questions
+              .map(q => {
+                const qOpts = Array.isArray(q?.options)
+                  ? q.options.map(o => `${String(typeof o === 'string' ? o : (o?.label || '')).length}:${String(o?.description || '').length}`).join('.')
+                  : ''
+                return `${q?.id || ''}:${String(q?.question || '').length}:${q?.multiSelect ? 1 : 0}:${String(q?.detail || '').length}:${qOpts}`
+              })
+              .join(',')
+            : ''
+          return `${String(a?.code || '').trim().toUpperCase()}:${a?.kind || ''}:${String(a?.promptTitle || '').length}:${String(a?.commandLine || '').length}:${optSig}:${qSig}:${a?.settling ? 1 : 0}:${a?.lastError ? 1 : 0}`
+        })
         .filter(Boolean)
         .sort()
         .join('|')

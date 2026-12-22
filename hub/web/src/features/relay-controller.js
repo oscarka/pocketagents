@@ -878,39 +878,75 @@ export function createNativeRelayController(deps = {}) {
         ? [{ hostId: pv.fallbackHostId, cwd: pv.fallbackCwd, agentId: pv.fallbackAgentId || '' }]
         : []),
     ];
-    let lastErr = '';
-    for (const target of tryTargets) {
-      try {
-        const qs = new URLSearchParams({
-          path: pv.relPath,
-          ...(target.cwd ? { cwd: target.cwd } : {}),
-          ...(target.agentId ? { agentId: target.agentId } : {}),
-        }).toString();
-        const resp = await apiFetch(`/api/hosts/${encodeURIComponent(target.hostId)}/fs/stream?${qs}`);
-        if (!resp.ok) {
-          const errData = await resp.json().catch(() => ({}));
-          lastErr = errData?.error || `HTTP ${resp.status}`;
-          continue;
+    const isUncompiledHtml = raw =>
+      /<script\b[^>]*\bsrc\s*=\s*["'][^"']+\.(?:tsx|ts|jsx)(?:[?#][^"']*)?["']/i.test(String(raw || ''));
+    const buildProbePaths = origPath => {
+      const norm = String(origPath || '').replace(/\\/g, '/').trim();
+      const out = [norm];
+      if (!/(?:^|\/)(?:dist|build|public)\//i.test(norm)) {
+        const idx = norm.lastIndexOf('/');
+        const parentDir = idx > 0 ? norm.slice(0, idx) : '';
+        for (const sub of ['dist/index.html', 'build/index.html', 'public/index.html']) {
+          const cand = parentDir ? `${parentDir}/${sub}` : sub;
+          if (!out.includes(cand)) out.push(cand);
+          if (parentDir && !out.includes(sub)) out.push(sub);
         }
-        const rawHtml = await resp.text();
-        if (/<script\b[^>]*\bsrc\s*=\s*["'][^"']+\.(?:tsx|ts|jsx)(?:[?#][^"']*)?["']/i.test(rawHtml)) {
-          showToast('⚠️ 这是未编译的源码入口（含 .tsx/.ts），需先构建 dist/index.html 后才能在手机直接试玩');
-          return;
-        }
-        const sandboxMt = resp.headers?.get?.('x-dsh-sandbox-mt') || '';
-        openFullscreenHtmlOverlay({
-          title: pv.title || pv.relPath,
-          rawHtml,
-          hostId: target.hostId,
-          relPath: pv.relPath,
-          cwd: target.cwd,
-          agentId: target.agentId,
-          sandboxMediaTicket: sandboxMt,
-        });
-        return;
-      } catch (err) {
-        lastErr = err?.message || String(err);
       }
+      return out;
+    };
+    const fetchBuiltPreview = async (target, relPath) => {
+      const qs = new URLSearchParams({
+        path: relPath,
+        ...(target.cwd ? { cwd: target.cwd } : {}),
+        ...(target.agentId ? { agentId: target.agentId } : {}),
+      }).toString();
+      const resp = await apiFetch(`/api/hosts/${encodeURIComponent(target.hostId)}/fs/stream?${qs}`);
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return { ok: false, error: errData?.error || `HTTP ${resp.status}` };
+      }
+      const rawHtml = await resp.text();
+      const rawResolved = resp.headers?.get?.('x-dsh-resolved-path') || '';
+      let resolvedRelPath = relPath;
+      if (rawResolved) {
+        try { resolvedRelPath = decodeURIComponent(rawResolved); } catch { resolvedRelPath = rawResolved; }
+      }
+      const sandboxMt = resp.headers?.get?.('x-dsh-sandbox-mt') || '';
+      return { ok: true, rawHtml, resolvedRelPath, sandboxMt };
+    };
+    let lastErr = '';
+    let sawUncompiledSource = false;
+    const probePaths = buildProbePaths(pv.relPath);
+    for (const relCandidate of probePaths) {
+      for (const target of tryTargets) {
+        try {
+          const res = await fetchBuiltPreview(target, relCandidate);
+          if (!res.ok) {
+            lastErr = res.error;
+            continue;
+          }
+          if (isUncompiledHtml(res.rawHtml)) {
+            sawUncompiledSource = true;
+            continue;
+          }
+          openFullscreenHtmlOverlay({
+            title: pv.title || res.resolvedRelPath,
+            rawHtml: res.rawHtml,
+            hostId: target.hostId,
+            relPath: res.resolvedRelPath,
+            cwd: target.cwd,
+            agentId: target.agentId,
+            sandboxMediaTicket: res.sandboxMt,
+          });
+          return;
+        } catch (err) {
+          lastErr = err?.message || String(err);
+        }
+      }
+    }
+    if (sawUncompiledSource) {
+      showToast('⚠️ 这是未编译的源码入口（含 .tsx/.ts），需先构建 dist/index.html 后才能在手机直接试玩');
+      return;
     }
     showToast('❌ 无法打开试玩页面：' + (lastErr || '文件不存在或宿主机离线'));
   }

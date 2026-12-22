@@ -13,9 +13,14 @@ import { buildDshHeadlessPatchFile, buildDshUserQuestionBridgeJs } from '../lib/
 import {
   extractPendingDshInteractionFromEvents,
   readPendingDshInteractionResponses,
+  readPendingDshInteractions,
+  upsertPendingDshInteraction,
 } from '../lib/workspace-ops.js'
 import { parseAntigravityTranscript } from '../lib/antigravity-ide.js'
 import { HubCore } from '../../hub/hub-core.js'
+import { createHubServer } from '../../hub/server.js'
+import { buildApnsPayload } from '../../hub/apns-push.js'
+import { buildSandboxedHtmlSrcdoc } from '../../hub/web/src/utils/html-sandbox.js'
 import { createSessionStore } from '../../hub/web/src/state/session-store.js'
 import { createChatStageRenderer } from '../../hub/web/src/chat/chat-stage-renderer.js'
 
@@ -607,6 +612,143 @@ test('Web UI & Push reliability 5: push-service ships compact questions, session
     assert.equal(pushedPayloads.length, 2)
     const heavyBytes = Buffer.byteLength(JSON.stringify(pushedPayloads[1]), 'utf8')
     assert.ok(heavyBytes <= 3500, `push payload must stay <= 3500 UTF-8 bytes to avoid 413, got ${heavyBytes}`)
+
+    // 5. Native iOS APNs forwards compact questions and strictly enforces <= 3850 UTF-8 byte ceiling
+    const apnsSmall = buildApnsPayload(pushedPayloads[0])
+    assert.equal(apnsSmall.dsh.kind, 'question')
+    assert.equal(apnsSmall.dsh.questions?.length, 1)
+    assert.equal(apnsSmall.dsh.questions?.[0]?.options?.[0]?.label, '方案A')
+    const apnsHeavy = buildApnsPayload({
+      ...pushedPayloads[1],
+      data: {
+        ...pushedPayloads[1].data,
+        questions: [1, 2, 3].map(n => ({
+          id: `q_apns_${n}`,
+          header: `第${n}步标题`,
+          question: `${n}. ${longZh}`,
+          options: [1, 2, 3, 4].map(m => ({ label: `方案${n}-${m}：${longZh}`, description: longZh })),
+        })),
+      },
+    })
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(apnsHeavy), 'utf8') <= 3850,
+      'APNs payload with heavy Chinese questions must stay <= 3850 UTF-8 bytes',
+    )
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('v1.2.17 Audit regressions: cross-channel DSH callId dedupe, plain-object answers, dead-PID IPC prune, mt2 /file-preview 403, and html-sandbox edge safety', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-v1217-audit-'))
+  try {
+    // 1. Dead PID pruning in readPendingDshInteractions
+    await upsertPendingDshInteraction(tmp, {
+      pid: 999999,
+      code: 'DSHACP-Q-DEAD-1',
+      kind: 'question',
+      agentId: 'sess-dead',
+      callId: 'call-dead',
+      expiresAt: Date.now() + 3600_000,
+    })
+    await upsertPendingDshInteraction(tmp, {
+      pid: process.pid,
+      code: 'DSHACP-Q-LIVE-2',
+      kind: 'question',
+      agentId: 'sess-live',
+      callId: 'call-live',
+      expiresAt: Date.now() + 3600_000,
+    })
+    const aliveIpc = await readPendingDshInteractions(tmp)
+    assert.deepEqual(aliveIpc.map(x => x.code), ['DSHACP-Q-LIVE-2'])
+
+    // 2. Cross-channel code mismatch on SAME callId must NOT reject as stale, and plain-object answers must work
+    let mockProc = null
+    const runner = new DshAcpRunner({
+      dshHome: tmp,
+      binaryPath: '/fake/dsh',
+      spawnImpl: () => {
+        mockProc = createMockAcpProc()
+        return mockProc
+      },
+    })
+    await runner.runTurn({ isNew: true, text: 'test', cwd: tmp })
+    mockProc.stderr.write(`[dsh-acp-question]${JSON.stringify({
+      code: 'DSHACP-Q-QSESS1-CALL77',
+      kind: 'question',
+      agentId: 'acp-q-sess-1',
+      callId: 'call-77',
+      toolName: 'ask_user_question',
+      questions: [{ id: 'q_db', question: '选库？', options: [{ label: 'SQLite' }, { label: 'Postgres' }] }],
+      createdAt: Date.now(),
+    })}\n`)
+    await new Promise(r => setTimeout(r, 30))
+
+    const hubAgent = new HubAgent({
+      config: { dshHome: tmp, hostId: 'test-host', hostName: 'Test Host', hubUrl: 'https://hub.example' },
+      bridge: { executeHubCommand: async () => ({ ok: false }), getSnapshotState: () => ({ tasks: [], approvals: [] }) },
+      fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+    })
+    hubAgent.dshAcpRunner = runner
+    hubAgent.dshHeadlessRunner = runner
+    // Simulate cachedDiskSessions holding sibling disk code DSHQ- for the SAME callId
+    hubAgent.cachedDiskSessions = [{
+      id: 'acp-q-sess-1',
+      status: 'approval',
+      pendingApproval: { code: 'DSHQ-QSESS1-CALL77', callId: 'call-77', kind: 'question' },
+    }]
+    const res = await hubAgent.handleHubCommand({
+      type: 'approve',
+      code: 'DSHACP-Q-QSESS1-CALL77',
+      agentId: 'acp-q-sess-1',
+      callId: 'call-77',
+      // Plain object format as actually sent by mobile Web UI!
+      answers: { q_db: 'Postgres' },
+      questions: [{ id: 'q_db', question: '选库？', options: [{ label: 'SQLite' }, { label: 'Postgres' }] }],
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.stale, undefined)
+    assert.equal(hubAgent.settledDshCallKeys.has('acp-q-sess-1:call-77'), true)
+    assert.equal(hubAgent.settledDshApprovals.has('DSHQ-QSESS1-CALL77'), true)
+    const ipcResp = await readPendingDshInteractionResponses(tmp)
+    assert.equal(ipcResp[0]?.targetEngine, 'dsh-acp')
+    assert.deepEqual(ipcResp[0]?.answers, [{ id: 'q_db', selected: ['Postgres'] }])
+    runner.shutdown()
+    hubAgent.stop()
+
+    // 3. Directory-scoped mt2 ticket MUST be rejected with 403 on /api/hosts/:hostId/file-preview
+    const hub = new HubCore({ tokenSecret: 'audit-secret', stateFile: '' })
+    await hub.init()
+    hub.handleHeartbeat({ hostId: 'mac-sec', hostName: 'Mac', bridgeState: { tasks: [], approvals: [] } })
+    const { fetchAdapter } = createHubServer({ hub, token: 'audit-secret', requireToken: true })
+    const mt2 = hub.issueScopedMediaTicket({ hostId: 'mac-sec', pathPrefix: 'public' })
+    const fpRes = await fetchAdapter(
+      `http://hub.local/api/hosts/mac-sec/file-preview?p=public/x&format=json&mt=${encodeURIComponent(mt2)}`,
+    )
+    assert.equal(fpRes.status, 403)
+    const fpJson = await fpRes.json()
+    assert.equal(fpJson.code, 'SCOPED_TICKET_FORBIDDEN')
+
+    // 4. html-sandbox handles `$&` in chunk/cwd, `/index.html` root relPath (no `//assets`), and valid absolute importmap keys
+    const built = buildSandboxedHtmlSrcdoc(
+      '<!doctype html><html><head><script type="module" src="/assets/app.js"></script><link rel="modulepreload" href="/assets/vendor-$&-chunk.js"></head><body></body></html>',
+      {
+        hostId: 'mac-1',
+        cwd: '/Users/cc/proj-$&-test',
+        relPath: '/index.html?v=1',
+        mediaTicket: 'mt2.test.sig',
+        origin: 'https://hub.example',
+      },
+    )
+    assert.ok(built.includes('proj-%24%26-test'), 'cwd containing $& must be cleanly encoded')
+    assert.ok(built.includes('vendor-$&-chunk.js'), 'chunk containing $& must not trigger String.replace expansion')
+    assert.ok(!built.includes('path=%2F%2Fassets'), 'root relPath must never produce //assets UNC path')
+    const imMatch = built.match(/<script type="importmap" data-dsh-importmap="1">([\s\S]*?)<\/script>/)
+    assert.ok(imMatch, 'importmap must be injected')
+    const imJson = JSON.parse(imMatch[1])
+    for (const k of Object.keys(imJson.imports)) {
+      assert.ok(k.startsWith('https://hub.example/'), `importmap key must be absolute URL on about:srcdoc, got ${k}`)
+    }
   } finally {
     await rm(tmp, { recursive: true, force: true })
   }

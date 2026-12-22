@@ -21,7 +21,22 @@ export const hostEnrollmentMethods = {
       : ''
     const appSig = Array.isArray(b.approvals)
       ? b.approvals
-        .map(a => `${a.code}:${a.kind || ''}:${Array.isArray(a.questions) ? a.questions.length : 0}:${a.promptTitle || ''}:${Boolean(a.settling)}:${a.lastError || ''}`)
+        .map(a => {
+          const optSig = Array.isArray(a?.options)
+            ? a.options.map(o => `${o?.index || ''}:${String(o?.label || '').length}:${o?.isSyntheticAlways ? 1 : 0}`).join(',')
+            : ''
+          const qSig = Array.isArray(a?.questions)
+            ? a.questions
+              .map(q => {
+                const qOpts = Array.isArray(q?.options)
+                  ? q.options.map(o => `${String(typeof o === 'string' ? o : (o?.label || '')).length}:${String(o?.description || '').length}`).join('.')
+                  : ''
+                return `${q?.id || ''}:${String(q?.question || '').length}:${q?.multiSelect ? 1 : 0}:${String(q?.detail || '').length}:${qOpts}`
+              })
+              .join(',')
+            : ''
+          return `${a.code}:${a.kind || ''}:${Array.isArray(a.questions) ? a.questions.length : 0}:${a.promptTitle || ''}:${String(a.commandLine || '').length}:${optSig}:${qSig}:${Boolean(a.settling)}:${a.lastError || ''}`
+        })
         .join('|')
       : ''
     const fsSig = `${record?.lastFsListing?.at || 0}:${record?.lastFilePreview?.at || 0}:${record?.lastShareResult?.at || 0}`

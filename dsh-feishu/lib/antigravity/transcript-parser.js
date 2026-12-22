@@ -626,6 +626,7 @@ export function parseAntigravityTranscript(jsonlText, {
     }
 
     if (stepType === 'CHECKPOINT') {
+      lastTurnQuestionApproval = null
       if (typeof step.user_objective === 'string' && step.user_objective.trim()) {
         checkpointTitle = step.user_objective.trim()
       } else if (typeof step.content === 'string') {
@@ -742,12 +743,16 @@ export function parseAntigravityTranscript(jsonlText, {
       const rawThinking = String(step.thinking ?? '').trim()
       const { tools, inferredWs, approvalRequest, fileChanges, artifacts } = parseAntigravityToolCalls(fullStepToolCalls)
       if (approvalRequest?.kind === 'question') {
+        const hasParallelBypassCommand = tools.some(
+          t => t && t.name === 'run_command' && Boolean(t.bypassSandbox),
+        )
         lastTurnQuestionApproval = {
           request: approvalRequest,
           stepIndex: step.step_index ?? i,
           stepTime: stepTime || lastActivity,
           parallelToolCount: Math.max(1, tools.length),
           completedParallelResults: 0,
+          hasParallelBypassCommand,
         }
       } else {
         lastTurnQuestionApproval = null
@@ -1012,7 +1017,8 @@ export function parseAntigravityTranscript(jsonlText, {
         lastTurnQuestionApproval.completedParallelResults += 1
         const stepContentStr = typeof step.content === 'string' ? step.content : ''
         const looksLikeQuestionResult =
-          /\b(?:user answered|user selected|question answer|ask_question.*(?:answered|skipped|cancelled))\b/i.test(stepContentStr)
+          /\b(?:user answered|user selected|question answer|ask_question.*(?:answered|skipped|cancelled|canceled)|"answers"\s*:)\b/i.test(stepContentStr) ||
+          /^\s*(?:skipped|cancelled|canceled)\s*$/i.test(stepContentStr)
         if (
           looksLikeQuestionResult ||
           lastTurnQuestionApproval.completedParallelResults >= lastTurnQuestionApproval.parallelToolCount
@@ -1168,6 +1174,9 @@ export function parseAntigravityTranscript(jsonlText, {
           time: stepTime || lastActivity,
         }
       }
+    } else if (stepType) {
+      // Any other terminal/progress step (NOTIFY_USER, TASK_BOUNDARY, etc.) supersedes an older ask_question
+      lastTurnQuestionApproval = null
     }
   }
 
@@ -1216,8 +1225,10 @@ export function parseAntigravityTranscript(jsonlText, {
   if (hasLiveSummary && !pendingApproval && Array.isArray(liveWaitingSteps) && liveWaitingSteps.length > 0) {
     const activeLiveWaiting = liveWaitingSteps[liveWaitingSteps.length - 1]
     const reqInt = activeLiveWaiting?.step?.requestedInteraction || null
+    const interactionCase = String(reqInt?.interaction?.case || '').trim()
     const hasExplicitPermSpec = Boolean(
-      reqInt?.permission
+      activeLiveWaiting?.step?.browserFileUpload
+      || reqInt?.permission
       || reqInt?.filePermission
       || reqInt?.runCommand
       || reqInt?.mcp
@@ -1225,10 +1236,24 @@ export function parseAntigravityTranscript(jsonlText, {
       || reqInt?.callMcpTool
       || reqInt?.browserFileUpload
       || reqInt?.confirmUpload
-      || ['permission', 'filePermission', 'runCommand'].includes(String(reqInt?.interaction?.case || '')),
+      || (interactionCase && !/question/i.test(interactionCase)),
     )
     const liveQSpec = extractLiveWaitingQuestionSpec(activeLiveWaiting)
-    if (!liveQSpec && !hasExplicitPermSpec && lastTurnQuestionApproval?.request) {
+    const liveStepIdx = activeLiveWaiting?.step?.metadata?.sourceTrajectoryStepInfo?.stepIndex
+      ?? activeLiveWaiting?.stepIndex
+      ?? activeLiveWaiting?.index
+    const waitingIdxWithinParallelTurn =
+      lastTurnQuestionApproval
+      && (typeof liveStepIdx !== 'number'
+        || (liveStepIdx >= lastTurnQuestionApproval.stepIndex
+          && liveStepIdx <= lastTurnQuestionApproval.stepIndex + lastTurnQuestionApproval.parallelToolCount + 1))
+    if (
+      !liveQSpec
+      && !hasExplicitPermSpec
+      && lastTurnQuestionApproval?.request
+      && !lastTurnQuestionApproval.hasParallelBypassCommand
+      && waitingIdxWithinParallelTurn
+    ) {
       const qReq = lastTurnQuestionApproval.request
       const waitingStepIndex = activeLiveWaiting?.step?.metadata?.sourceTrajectoryStepInfo?.stepIndex
         ?? activeLiveWaiting?.stepIndex

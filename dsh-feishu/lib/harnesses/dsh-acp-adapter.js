@@ -74,12 +74,18 @@ export function buildDshAcpPatchFile(dshHome) {
     try {
       if (!existsSync(pFile)) continue
       const raw = readFileSync(pFile, 'utf8')
-      const blocks = raw.split(/\n(?=- id:\s*)/)
+      const blocks = raw.split(/\n(?=- (?:id|insert):\s*)/)
       for (const block of blocks) {
         const m = block.match(/^- id:\s*(\S+)/m)
         if (!m) continue
         const id = m[1].replace(/['"]/g, '')
-        if (id.startsWith('ui-') || id === 'acp' || id === 'headless-runner') continue
+        if (
+          id.startsWith('ui-') ||
+          id === 'acp' ||
+          id === 'headless-runner' ||
+          id === 'user-questions' ||
+          id === 'tool-ask-user'
+        ) continue
         if (id === 'agent-default-model' && !defaultModel) {
           const provM = block.match(/^\s*provider:\s*(\S+)/m)
           const modM = block.match(/^\s*model:\s*(\S+)/m)
@@ -92,7 +98,6 @@ export function buildDshAcpPatchFile(dshHome) {
     } catch { }
   }
 
-  const hasAskUserTool = extraBlocks.some(b => /^- id:\s*['"]?tool-ask-user['"]?\b/m.test(b))
   const questionBridgeJs = buildDshUserQuestionBridgeJs('dsh-acp')
   const yamlLines = [
     '- id: credentials',
@@ -105,16 +110,13 @@ export function buildDshAcpPatchFile(dshHome) {
     `    desktopPlatform: ${process.platform}`,
     '- id: user-questions',
     `  disabled: !!js ${JSON.stringify(questionBridgeJs)}`,
-    ...(hasAskUserTool
-      ? []
-      : [
-        '- insert:',
-        '    - id: tool-ask-user',
-        '      name: "@deepseek-ai/dsh-tool-ask-user"',
-        '      config:',
-        '        mode: timed',
-        '        timeout: -1',
-      ]),
+    '- insert:',
+    '    - id: tool-ask-user',
+    '      name: "@deepseek-ai/dsh-tool-ask-user"',
+    '      disabled: false',
+    '      config:',
+    '        mode: timed',
+    '        timeout: -1',
     ...extraBlocks,
   ]
 
@@ -372,13 +374,13 @@ export class DshAcpRunner {
     if (!entry) {
       return { ok: false, notFound: true, error: '未找到对应的 DSH ACP 待审批请求' }
     }
-    this.pendingApprovals.delete(entry.code)
     if (entry.kind === 'question' || entry.approval?.kind === 'question') {
       const qList = Array.isArray(questions) && questions.length > 0
         ? questions
         : (Array.isArray(entry.questions) ? entry.questions : [])
       const written = this._writeQuestionResponseSync({
         code: entry.code,
+        targetEngine: 'dsh-acp',
         callId: entry.callId || callId || '',
         agentId: entry.sessionId || agentId || '',
         toolName: entry.approval?.toolName || 'ask_user_question',
@@ -395,6 +397,7 @@ export class DshAcpRunner {
           error: '写入 DSH ACP 选择回复失败，请重试',
         }
       }
+      this.pendingApprovals.delete(entry.code)
       this._removePendingQuestionFromDiskSync({
         code: entry.code,
         callId: entry.callId,
@@ -410,6 +413,7 @@ export class DshAcpRunner {
         message: allow ? '✅ 已提交选择并继续执行' : '已跳过该选择弹窗',
       }
     }
+    this.pendingApprovals.delete(entry.code)
     const rawOpts = Array.isArray(entry.rawOptions) && entry.rawOptions.length > 0
       ? entry.rawOptions
       : (Array.isArray(entry.options) ? entry.options : [])
@@ -785,6 +789,7 @@ export class DshAcpRunner {
     })
     this.proc = proc
 
+    proc.stdout?.setEncoding?.('utf8')
     proc.stdout?.on('data', chunk => {
       this.stdoutLineBuf += String(chunk)
       let nlIdx
@@ -795,6 +800,7 @@ export class DshAcpRunner {
       }
     })
 
+    proc.stderr?.setEncoding?.('utf8')
     proc.stderr?.on('data', chunk => {
       this.stderrLineBuf += String(chunk)
       let nlIdx
@@ -804,9 +810,19 @@ export class DshAcpRunner {
         this._handleStderrLine(line)
       }
     })
+    proc.stderr?.on('end', () => {
+      if (this.stderrLineBuf) {
+        this._handleStderrLine(this.stderrLineBuf)
+        this.stderrLineBuf = ''
+      }
+    })
 
     const handleTermination = (exitCode, err) => {
       if (this.proc !== proc) return
+      if (this.stderrLineBuf) {
+        this._handleStderrLine(this.stderrLineBuf)
+        this.stderrLineBuf = ''
+      }
       this.proc = null
       this.connectPromise = null
       const safeErr = redactText(err?.message || this.stderrBuf || `ACP process exited (${exitCode ?? 'unknown'})`)
@@ -815,6 +831,15 @@ export class DshAcpRunner {
         req.reject(new Error(safeErr))
       }
       this.pendingRpc.clear()
+      for (const entry of this.pendingApprovals.values()) {
+        if (entry?.kind === 'question' || entry?.rpcId === undefined) {
+          this._removePendingQuestionFromDiskSync({
+            code: entry.code,
+            callId: entry.callId,
+            agentId: entry.sessionId,
+          })
+        }
+      }
       this.pendingApprovals.clear()
       const interruptedTurns = [...this.activeTurns.keys()]
       this.activeTurns.clear()

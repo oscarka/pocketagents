@@ -619,7 +619,9 @@ export class HubAgent {
     this.settledAgyApprovals = new Set()
     this.recentAgyApprovals = new Map()
     this.settledDshApprovals = new Set()
+    this.settledDshCallKeys = new Set()
     this.recentDshApprovals = new Map()
+    this.forceRefreshDshNextTick = false
     this.recentExtApprovals = new Map()
     this.deletedAgyIds = new Set()
     this.pendingUserPrompts = new Map()
@@ -662,16 +664,13 @@ export class HubAgent {
         if (!this.disposed) void this.tick()
       },
       onUpdate: () => {
-        if (!this.disposed && !this.followUpTimer) {
-          this.followUpTimer = setTimeout(() => {
-            this.followUpTimer = null
-            if (!this.disposed) void this.refreshDshStats(false).then(() => this.tick())
-          }, 500)
-          this.followUpTimer.unref?.()
+        if (!this.disposed) {
+          this.scheduleFollowUpTick(500)
         }
       },
       onTurnSettled: (sessionId, code, stderrBuf) => {
         invalidateDshSessionParseCache()
+        this.forceRefreshDshNextTick = true
         if (sessionId) {
           if (code !== 0) {
             const cleanedErr = String(stderrBuf || '').trim().slice(-280)
@@ -689,7 +688,10 @@ export class HubAgent {
             this.recentDshTurnErrors.delete(sessionId)
           }
         }
-        void this.refreshDshStats(true).then(() => this.tick())
+        if (!this.disposed) {
+          if (this.polling) this.pendingRetick = true
+          else void this.tick()
+        }
       },
     })
     this.dshAcpRunner = this.dshHeadlessRunner
@@ -1033,7 +1035,12 @@ export class HubAgent {
         if (this.dshHeadlessRunner?.isRunning(ds.id)) {
           ds.controlMode = 'managed'
           const diskAppCode = String(ds.pendingApproval?.code || '').toUpperCase()
-          const hasUnsettledDiskApproval = Boolean(diskAppCode && !this.settledDshApprovals?.has(diskAppCode))
+          const diskCallKey = ds.pendingApproval?.callId ? `${ds.id}:${ds.pendingApproval.callId}` : ''
+          const hasUnsettledDiskApproval = Boolean(
+            diskAppCode &&
+            !this.settledDshApprovals?.has(diskAppCode) &&
+            (!diskCallKey || !this.settledDshCallKeys?.has(diskCallKey)),
+          )
           if (!hasUnsettledDiskApproval) {
             ds.status = 'running'
             ds.turnState = 'thinking'
@@ -2135,7 +2142,9 @@ export class HubAgent {
         capturedAt,
       }
       const identity = await this.ensureIdentity()
-      const dshStats = await this.refreshDshStats(false)
+      const forceDshRefresh = Boolean(this.forceRefreshDshNextTick)
+      this.forceRefreshDshNextTick = false
+      const dshStats = await this.refreshDshStats(forceDshRefresh)
       const bridgeState = this.bridge.getSnapshotState()
       for (const t of bridgeState.tasks || []) {
         decorateTaskMetadata(t, { isLiveDsh: true, now: capturedAt })
@@ -2181,8 +2190,9 @@ export class HubAgent {
       for (const acpApp of acpDshApprovals) {
         if (!acpApp?.code) continue
         const upperCode = String(acpApp.code).toUpperCase()
-        if (this.settledDshApprovals.has(upperCode)) continue
         const callKey = `${acpApp.agentId || ''}:${acpApp.callId || ''}`
+        if (this.settledDshApprovals.has(upperCode)) continue
+        if (acpApp.callId && this.settledDshCallKeys.has(callKey)) continue
         const matchedTask =
           (bridgeState.tasks || []).find(t => t.id === acpApp.agentId) ||
           (this.cachedDiskSessions || []).find(t => t.id === acpApp.agentId) ||
@@ -2207,8 +2217,9 @@ export class HubAgent {
         for (const ipcApp of ipcItems) {
           if (!ipcApp?.code) continue
           const upperCode = String(ipcApp.code).toUpperCase()
-          if (this.settledDshApprovals.has(upperCode)) continue
           const callKey = `${ipcApp.agentId || ''}:${ipcApp.callId || ''}`
+          if (this.settledDshApprovals.has(upperCode)) continue
+          if (ipcApp.callId && this.settledDshCallKeys.has(callKey)) continue
           const matchedTask =
             (bridgeState.tasks || []).find(t => t.id === ipcApp.agentId) ||
             (this.cachedDiskSessions || []).find(t => t.id === ipcApp.agentId) ||
@@ -2245,7 +2256,8 @@ export class HubAgent {
           } else if (ds.pendingApproval?.code) {
             const diskApp = ds.pendingApproval
             const upperCode = String(diskApp.code).toUpperCase()
-            if (this.settledDshApprovals.has(upperCode)) {
+            const diskCallKey = diskApp.callId ? `${diskApp.agentId || ds.id}:${diskApp.callId}` : ''
+            if (this.settledDshApprovals.has(upperCode) || (diskCallKey && this.settledDshCallKeys.has(diskCallKey))) {
               ds.pendingApproval = null
               if (ds.status === 'approval') {
                 ds.status = 'running'
@@ -3559,7 +3571,10 @@ export class HubAgent {
               for (const s of this.cachedAgySessions || []) {
                 if (s.pendingApproval?.code?.toUpperCase() === code) {
                   matchedSession = s
-                  matchedApproval = s.pendingApproval
+                  // Preserve policy-decorated approval from recentAgyApprovals (keeps isHighRisk & syntheticAlways flags)
+                  if (!matchedApproval || String(matchedApproval.code || '').toUpperCase() !== code) {
+                    matchedApproval = s.pendingApproval
+                  }
                   break
                 }
               }
@@ -3627,6 +3642,7 @@ export class HubAgent {
                   kind: matchedApproval?.kind || 'permission',
                   toolName: matchedApproval?.toolName || 'tool',
                   commandLine: matchedApproval?.commandLine || matchedApproval?.permissionTarget || '',
+                  targetPath: matchedApproval?.permissionTarget || '',
                   cwd: matchedSession?.cwd || cmd.cwd || '',
                 })
                 if (candidate?.familyKey) {
@@ -3723,9 +3739,15 @@ export class HubAgent {
             const agentDiskSess = (this.cachedDiskSessions || []).find(
               ds => ds.id === (matchedDshSession?.id || cmd.agentId),
             )
+            const incomingCallId = String(cmd.callId || matchedDshApproval?.callId || '').trim()
+            const diskPendingCallId = String(agentDiskSess?.pendingApproval?.callId || '').trim()
+            const isSameDshCallAcrossChannels = Boolean(
+              incomingCallId && diskPendingCallId && incomingCallId === diskPendingCallId,
+            )
             if (
               agentDiskSess?.pendingApproval?.code &&
-              agentDiskSess.pendingApproval.code.toUpperCase() !== code
+              agentDiskSess.pendingApproval.code.toUpperCase() !== code &&
+              !isSameDshCallAcrossChannels
             ) {
               return {
                 ok: false,
@@ -3751,10 +3773,16 @@ export class HubAgent {
             Array.isArray(cmd.questions) && cmd.questions.length > 0
               ? cmd.questions
               : matchedDshApproval?.questions || []
+          const hasObjectAnswers = Boolean(
+            cmd.answers && typeof cmd.answers === 'object' && !Array.isArray(cmd.answers) && Object.keys(cmd.answers).length > 0,
+          )
           const isQuestionInteraction =
             matchedDshApproval?.kind === 'question' ||
             code.startsWith('DSHQ-') ||
-            Array.isArray(cmd.answers)
+            code.startsWith('DSHACP-Q-') ||
+            Array.isArray(cmd.answers) ||
+            hasObjectAnswers ||
+            targetQuestions.length > 0
           const normalizedAnswers = isQuestionInteraction
             ? effectiveType === 'approve'
               ? buildNormalizedQuestionAnswers(targetQuestions, cmd.answers, cmd.optionIndex)
@@ -3762,8 +3790,19 @@ export class HubAgent {
             : undefined
 
           const markDshInteractionSettled = async (extraCodes = []) => {
+            const siblingCodes = []
+            if (targetDshAgentId && targetCallId) {
+              const cleanSid = String(targetDshAgentId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
+              const cleanCid = String(targetCallId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
+              siblingCodes.push(`DSHQ-${cleanSid}-${cleanCid}`, `DSHACP-Q-${cleanSid}-${cleanCid}`)
+              this.settledDshCallKeys.add(`${targetDshAgentId}:${targetCallId}`)
+              while (this.settledDshCallKeys.size > 300) {
+                const oldestKey = this.settledDshCallKeys.values().next().value
+                this.settledDshCallKeys.delete(oldestKey)
+              }
+            }
             const codesToSettle = new Set(
-              [code, matchedDshApproval?.code, ...extraCodes]
+              [code, matchedDshApproval?.code, ...siblingCodes, ...extraCodes]
                 .map(c => String(c || '').trim().toUpperCase())
                 .filter(Boolean),
             )

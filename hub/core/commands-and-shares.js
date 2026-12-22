@@ -326,14 +326,23 @@ export const commandsAndSharesMethods = {
         commandPayload.optionIndex !== undefined
           ? Number(commandPayload.optionIndex) || (requestedDecision === 'approve' ? 1 : 4)
           : null
-      const liveApprovals = Array.isArray(host.bridgeState?.approvals) ? host.bridgeState.approvals : null
+      const cmdOwnerMemberId = String(commandPayload.ownerMemberId || '').trim()
+      const liveApprovals = Array.isArray(host.bridgeState?.approvals)
+        ? host.bridgeState.approvals.filter(
+            a => String(a?.ownerMemberId || '').trim() === cmdOwnerMemberId,
+          )
+        : null
       resolvedApprovalCode = String(commandPayload.code ?? '').trim().toUpperCase()
       if (!resolvedApprovalCode && commandPayload.agentId && liveApprovals) {
         const matched = liveApprovals.find(a => a?.agentId === commandPayload.agentId)
         if (matched?.code) resolvedApprovalCode = String(matched.code).trim().toUpperCase()
       }
       if (resolvedApprovalCode) {
-        const existingEntry = this.approvalLedger.get(`${cleanHostId}:${resolvedApprovalCode}`)
+        const existingEntryRaw = this.approvalLedger.get(`${cleanHostId}:${resolvedApprovalCode}`)
+        const existingEntry =
+          existingEntryRaw && String(existingEntryRaw.ownerMemberId || '').trim() === cmdOwnerMemberId
+            ? existingEntryRaw
+            : null
         if (existingEntry && existingEntry.status === 'settling' && now <= existingEntry.expiresAt) {
           const decisionConflict = existingEntry.decision !== requestedDecision
           const optionConflict =
