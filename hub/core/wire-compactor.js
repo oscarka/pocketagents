@@ -241,10 +241,12 @@ export const wireCompactorMethods = {
         }
         // CRITICAL: For hot full sessions (`!lite && isHotSession`), NEVER blindly inherit an older
         // un-restarted host daemon's `nextTask.wireTruncated` flag (which was stamped solely because
-        // `totalMessages > 14`, even when the latest reply text is 100% intact!). Only flag
-        // `wireTruncated` when the latest reply itself is truncated/legacy-2000/2400 or missing.
+        // `totalMessages > 14`, even when the latest reply text is 100% intact!).
+        // HOWEVER, if the task was disk-compacted on Hub restart (`nextTask.diskCompacted` without a richer cache overlay),
+        // we MUST preserve `wireTruncated: true` so clients immediately hydrate the full reply instead of showing a 320-char stub!
         let wireTruncated = Boolean(
-          (lite || !isHotSession) && (nextTask?.wireTruncated || slicedTr.length < rawTr.length),
+          ((lite || !isHotSession) && (nextTask?.wireTruncated || slicedTr.length < rawTr.length)) ||
+          (nextTask?.diskCompacted && !overlaid.enriched),
         )
         let historyTextTruncated = Boolean(!lite && isHotSession && nextTask?.historyTextTruncated)
         if (!lite && isHotSession && rawTr.length === 0 && totalTranscriptCount > 0) {
@@ -306,12 +308,12 @@ export const wireCompactorMethods = {
           const textTrunc = typeof m.text === 'string' && m.text.length > maxText
           const thinkTrunc = typeof m.thinking === 'string' && m.thinking.length > maxThink
           const toolsTrunc = rawTools.length > maxTools
-          // Also detect legacy cold-heartbeat truncation (280/600/2000/2400 chars) sent by unupdated host daemons
-          // that didn't stamp `wireTruncated: true`, so mobile auto-hydrates the full reply on open.
-          const legacyDaemonTrunc = isLatestAsst && typeof m.text === 'string' && [280, 600, 2000, 2400].includes(m.text.length)
+          // Also detect disk-compacted (160/320) & legacy cold-heartbeat truncation (280/600/2000/2400 chars)
+          // so mobile auto-hydrates the full reply on open instead of displaying a stub.
+          const legacyDaemonTrunc = isLatestAsst && typeof m.text === 'string' && [160, 280, 320, 600, 2000, 2400].includes(m.text.length)
           const earlierTextWasTrunc =
             !isLatestAsst &&
-            (textTrunc || (typeof m.text === 'string' && [600, 1400, 2000, 2400, 8000].includes(m.text.length)))
+            (textTrunc || (typeof m.text === 'string' && [160, 320, 600, 1400, 2000, 2400, 8000].includes(m.text.length)))
           // For full hot sessions (`!lite && isHotSession`), keep `wireTruncated` strictly for the latest
           // reply so hot chats & Triage open immediately without flashing "全文同步中…", while separately
           // flagging `historyTextTruncated` whenever any earlier turn's text was trimmed so opening the

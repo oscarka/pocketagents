@@ -265,3 +265,60 @@ test('v1.2.22 P1 Relay SCOPING resume dispatches scoping prompt (not builder han
   assert.equal(queuedCmds.length, 1)
   assert.match(queuedCmds[0].cmd.text, /<<<RELAY_CONTRACT/)
 })
+
+test('v1.2.23 Hub restart recovery: drops persisted _lastBridgeStateSig to force full sync, preserves wireTruncated on disk-compacted 320-char stubs & heals client cache', async () => {
+  const { isLikelyTruncatedReplyText } = await import('../../hub/web/src/state/transcript-merge.js')
+  const root = mkdtempSync(join(tmpdir(), 'pa-v1223-restart-'))
+  try {
+    const stateFile = join(root, 'hub-state.json')
+    const longReply = '第一轮 6 大全新盲测 + 安全对抗跑完：' + '详细分析内容。'.repeat(120)
+    const hub1 = new HubCore({ stateFile, persistDebounceMs: 0 })
+    const tasks = Array.from({ length: 6 }, (_, i) => ({
+      id: `agy-ide:sess-${i}`,
+      title: `Session ${i}`,
+      status: 'idle',
+      updatedAt: Date.now() - i * 1000,
+      transcript: [
+        { role: 'user', text: '测试一下' },
+        { role: 'assistant', text: i === 5 ? longReply : 'ok' },
+      ],
+    }))
+    hub1.handleHeartbeat({
+      hostId: 'mac-air',
+      hostName: 'Air',
+      bridgeStateSig: 'sig-full-123',
+      bridgeState: { tasks, approvals: [], workspaces: [] },
+    })
+    await hub1.flushPersist()
+
+    // Reboot a fresh HubCore instance from disk
+    const hub2 = new HubCore({ stateFile, persistDebounceMs: 0 })
+    await hub2.init()
+    const reloadedHost = hub2.hosts.get('mac-air')
+    assert.equal(reloadedHost._lastBridgeStateSig, undefined)
+
+    // First liteHeartbeat after restart MUST request needFullSync so Mac immediately re-uploads full replies
+    const hbRes = hub2.handleHeartbeat({
+      hostId: 'mac-air',
+      hostName: 'Air',
+      liteHeartbeat: true,
+      bridgeStateSig: 'sig-full-123',
+      expectedTaskCount: 6,
+    })
+    assert.equal(hbRes.needFullSync, true)
+
+    // Even BEFORE Mac re-syncs, compactBridgeStateForWire on a pinned disk-compacted 320-char task MUST keep wireTruncated: true
+    hub2.setSessionPinned({ sessionId: 'agy-ide:sess-5', hostId: 'mac-air', pinned: true })
+    const wired = hub2.compactBridgeStateForWire(reloadedHost.bridgeState, Date.now(), {
+      lite: false,
+      isPrimaryHost: true,
+      hostId: 'mac-air',
+    })
+    const pinnedTask = wired.tasks.find(t => t.id === 'agy-ide:sess-5')
+    assert.equal(pinnedTask.transcript[1].text.length, 320)
+    assert.equal(pinnedTask.wireTruncated, true)
+    assert.equal(isLikelyTruncatedReplyText(pinnedTask.transcript), true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

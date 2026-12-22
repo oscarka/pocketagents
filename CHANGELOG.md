@@ -2,6 +2,15 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.23] - 2026-12-23
+
+### Fixed
+
+- **彻底修复云端 Hub 重启后会话回复被截断停留在 320 字的问题**：
+  - `persistence-and-files.js` 落盘与重启恢复时不再保留 `_lastBridgeStateSig`，避免 Hub 重启加载 320 字磁盘压缩摘要后把电脑端首次 `liteHeartbeat` 误判为「无需全量同步」，现在重启后首跳即自动触发 `needFullSync: true` 秒级恢复所有完整长回复，并对磁盘裁剪条目显式标记 `diskCompacted: true`。
+  - `wire-compactor.js` 对 `diskCompacted` 会话不再在置顶/热门路径下抹掉 `wireTruncated: true`，并将 `160` / `320` 纳入截断长度识别（同步覆盖 `session-sync.js` 与前端 `transcript-merge.js`）。
+  - `session-store.js` 对手机本地 IndexedDB 中已被误标为 `complete` 的 320 字截断缓存自动触发重新拉取全文并覆盖自愈，用户无需手动清缓存。
+
 ## [1.2.22] - 2026-12-22
 
 ### Security

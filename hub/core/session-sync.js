@@ -16,6 +16,7 @@ function isLatestReplyIntactForTranscriptStore(task) {
   // Cold preview stubs (<=4 messages marked wireTruncated) must not overwrite complete transcripts,
   // whereas hot 5–16 message heartbeats whose latest reply is intact MUST be persisted even when
   // an older turn (>4 turns ago) was trimmed to 2400 chars (including legacy daemons that stamped wireTruncated).
+  if (task.diskCompacted) return false
   if (task.wireTruncated && task.transcript.length <= 4) return false
   let lastAsstText = null
   for (let i = task.transcript.length - 1; i >= 0; i -= 1) {
@@ -25,7 +26,7 @@ function isLatestReplyIntactForTranscriptStore(task) {
       break
     }
   }
-  if (lastAsstText !== null && [160, 280, 600, 2000, 2400].includes(lastAsstText.length)) {
+  if (lastAsstText !== null && [160, 280, 320, 600, 2000, 2400].includes(lastAsstText.length)) {
     return false
   }
   return true

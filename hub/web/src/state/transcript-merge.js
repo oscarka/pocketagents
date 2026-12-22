@@ -1,5 +1,5 @@
-export const LEGACY_TRUNCATION_LENGTHS = new Set([280, 600, 2000, 2400]);
-export const EARLIER_TRUNCATION_LENGTHS = new Set([600, 1400, 2000, 2400, 8000]);
+export const LEGACY_TRUNCATION_LENGTHS = new Set([160, 280, 320, 600, 2000, 2400]);
+export const EARLIER_TRUNCATION_LENGTHS = new Set([160, 320, 600, 1400, 2000, 2400, 8000]);
 
 export function getLastAssistantTextLen(transcript) {
   if (!Array.isArray(transcript)) return 0;

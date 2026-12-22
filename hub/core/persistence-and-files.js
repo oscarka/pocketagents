@@ -38,8 +38,9 @@ export const persistenceAndFileMethods = {
       if (Array.isArray(data.hosts)) {
         for (const h of data.hosts) {
           if (h?.hostId) {
+            const { _lastBridgeStateSig: _dropDiskSig, ...cleanHost } = h
             this.hosts.set(h.hostId, {
-              ...h,
+              ...cleanHost,
               trust: h.trust ?? { status: 'unpinned', pinnedPublicKey: '', pinnedFingerprint: '' },
               commands: h.commands ?? [],
               recentResults: h.recentResults ?? [],
@@ -578,7 +579,7 @@ export const persistenceAndFileMethods = {
         changedFiles,
         artifacts,
         totalTranscriptCount: totalCount,
-        ...(diskTrimmed ? { wireTruncated: true } : {}),
+        ...(diskTrimmed ? { wireTruncated: true, diskCompacted: true } : {}),
         transcript,
       }
     })
@@ -653,7 +654,14 @@ export const persistenceAndFileMethods = {
             pushSubscriptions: [...this.pushSubscriptions.values()],
             apnsDevices: [...this.apnsDevices.values()],
             hosts: [...this.hosts.values()].map(h => {
-              const { lastFsListing: _omitFsListing, _lastFingerprint: _omitFp, ...hostRest } = h
+              // Never persist `_lastBridgeStateSig` alongside disk-compacted `bridgeState`: after a Hub restart,
+              // forcing the first host heartbeat to return `needFullSync: true` restores full untruncated transcripts immediately.
+              const {
+                lastFsListing: _omitFsListing,
+                _lastFingerprint: _omitFp,
+                _lastBridgeStateSig: _omitBridgeSig,
+                ...hostRest
+              } = h
               return {
                 ...hostRest,
                 bridgeState: this.compactBridgeStateForDisk(h.bridgeState),
