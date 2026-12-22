@@ -928,6 +928,8 @@ export class MemberIsolationManager {
               code,
               allow,
               optionIndex: cmd.optionIndex,
+              answers: cmd.answers,
+              questions: cmd.questions,
               agentId: rawId,
               callId: cmd.callId || '',
             }),

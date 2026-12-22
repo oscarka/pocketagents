@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import { cleanForChat, redactText } from '../redact.js'
@@ -9,6 +9,7 @@ import {
 } from '../permission-policy.js'
 import { syncDshWorkspaceStorage } from '../workspace-ops.js'
 import {
+  buildDshUserQuestionBridgeJs,
   DshHeadlessRunner,
   findDshBinary,
   isDshSessionActivelyWriting,
@@ -91,6 +92,8 @@ export function buildDshAcpPatchFile(dshHome) {
     } catch { }
   }
 
+  const hasAskUserTool = extraBlocks.some(b => /^- id:\s*['"]?tool-ask-user['"]?\b/m.test(b))
+  const questionBridgeJs = buildDshUserQuestionBridgeJs('dsh-acp')
   const yamlLines = [
     '- id: credentials',
     '  disabled: false',
@@ -100,6 +103,18 @@ export function buildDshAcpPatchFile(dshHome) {
     '  disabled: false',
     '  config:',
     `    desktopPlatform: ${process.platform}`,
+    '- id: user-questions',
+    `  disabled: !!js ${JSON.stringify(questionBridgeJs)}`,
+    ...(hasAskUserTool
+      ? []
+      : [
+        '- insert:',
+        '    - id: tool-ask-user',
+        '      name: "@deepseek-ai/dsh-tool-ask-user"',
+        '      config:',
+        '        mode: timed',
+        '        timeout: -1',
+      ]),
     ...extraBlocks,
   ]
 
@@ -205,6 +220,7 @@ export class DshAcpRunner {
     this.nextRpcId = 1
     this.pendingRpc = new Map()
     this.stdoutLineBuf = ''
+    this.stderrLineBuf = ''
     this.stderrBuf = ''
 
     this.loadedSessions = new Map()
@@ -243,12 +259,157 @@ export class DshAcpRunner {
     return null
   }
 
-  resolveApproval({ code = '', allow = true, optionIndex = 1, agentId = '', callId = '' } = {}) {
+  _writeQuestionResponseSync(respEntry) {
+    if (!this.dshHome || !respEntry) return false
+    try {
+      const resolvedHome = resolve(this.dshHome)
+      mkdirSync(resolvedHome, { recursive: true })
+      const respFile = join(resolvedHome, 'pending-interaction-responses.json')
+      let existing = []
+      try {
+        const raw = JSON.parse(readFileSync(respFile, 'utf8'))
+        const now = Date.now()
+        existing = (Array.isArray(raw?.items) ? raw.items : []).filter(
+          it => it && now - (it.at || 0) <= 120_000,
+        )
+      } catch { }
+      const cleanCode = String(respEntry.code || '').trim().toUpperCase()
+      const filtered = existing.filter(
+        it =>
+          !(cleanCode && String(it.code || '').toUpperCase() === cleanCode) &&
+          !(respEntry.callId && it.callId === respEntry.callId && it.agentId === respEntry.agentId),
+      )
+      filtered.push({
+        ...respEntry,
+        code: cleanCode,
+        at: Date.now(),
+      })
+      const tmpFile = `${respFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
+      writeFileSync(tmpFile, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
+        mode: 0o600,
+      })
+      renameSync(tmpFile, respFile)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  _removePendingQuestionFromDiskSync({ code = '', callId = '', agentId = '' } = {}) {
+    if (!this.dshHome) return
+    try {
+      const pendingFile = join(resolve(this.dshHome), 'pending-interactions.json')
+      if (!existsSync(pendingFile)) return
+      const raw = JSON.parse(readFileSync(pendingFile, 'utf8'))
+      const existing = Array.isArray(raw?.items) ? raw.items : []
+      const cleanCode = String(code || '').trim().toUpperCase()
+      const filtered = existing.filter(it => {
+        if (!it) return false
+        if (cleanCode && String(it.code || '').toUpperCase() === cleanCode) return false
+        if (callId && it.callId === callId && (!agentId || it.agentId === agentId)) return false
+        return true
+      })
+      if (filtered.length !== existing.length) {
+        const tmpFile = `${pendingFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
+        writeFileSync(tmpFile, JSON.stringify({ updatedAt: Date.now(), items: filtered }, null, 2), {
+          mode: 0o600,
+        })
+        renameSync(tmpFile, pendingFile)
+      }
+    } catch { }
+  }
+
+  _handleStderrLine(line) {
+    const trimmed = String(line || '').trim()
+    if (!trimmed) return
+    if (trimmed.startsWith('[dsh-acp-question]')) {
+      try {
+        const parsed = JSON.parse(trimmed.slice('[dsh-acp-question]'.length))
+        const code = String(parsed?.code || '').trim().toUpperCase()
+        const sessionId = String(parsed?.agentId || '').trim()
+        if (!code || !sessionId) return
+        const sessMeta = this.loadedSessions.get(sessionId) || this.activeTurns.get(sessionId) || {}
+        const cwd = parsed.cwd || sessMeta.cwd || ''
+        const approval = {
+          ...parsed,
+          code,
+          kind: 'question',
+          harness: 'dsh',
+          engine: 'dsh-acp',
+          bridgeLive: true,
+          agentId: sessionId,
+          title: sessMeta.title || parsed.title || parsed.toolName || '等待你做出选择',
+          project: parsed.project || (cwd ? basename(cwd) : 'dsh'),
+          cwd,
+        }
+        this.pendingApprovals.set(code, {
+          code,
+          kind: 'question',
+          sessionId,
+          callId: String(parsed.callId || ''),
+          questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+          approval,
+        })
+        try {
+          this.onApprovalRequested?.(approval)
+        } catch { }
+      } catch { }
+      return
+    }
+    if (trimmed.startsWith('[dsh-acp-question-settled]')) {
+      try {
+        const parsed = JSON.parse(trimmed.slice('[dsh-acp-question-settled]'.length))
+        const code = String(parsed?.code || '').trim().toUpperCase()
+        if (code) this.pendingApprovals.delete(code)
+      } catch { }
+      return
+    }
+    this.stderrBuf = `${this.stderrBuf}${trimmed}\n`.slice(-2000)
+  }
+
+  resolveApproval({ code = '', allow = true, optionIndex = 1, answers = undefined, questions = undefined, agentId = '', callId = '' } = {}) {
     const entry = this._findPendingApprovalEntry({ code, agentId, callId })
     if (!entry) {
       return { ok: false, notFound: true, error: '未找到对应的 DSH ACP 待审批请求' }
     }
     this.pendingApprovals.delete(entry.code)
+    if (entry.kind === 'question' || entry.approval?.kind === 'question') {
+      const qList = Array.isArray(questions) && questions.length > 0
+        ? questions
+        : (Array.isArray(entry.questions) ? entry.questions : [])
+      const written = this._writeQuestionResponseSync({
+        code: entry.code,
+        callId: entry.callId || callId || '',
+        agentId: entry.sessionId || agentId || '',
+        toolName: entry.approval?.toolName || 'ask_user_question',
+        allow: Boolean(allow),
+        decision: allow ? 'answered' : 'rejected',
+        optionIndex,
+        ...(answers !== undefined ? { answers } : {}),
+        ...(qList.length > 0 ? { questions: qList } : {}),
+      })
+      if (!written) {
+        return {
+          ok: false,
+          code: entry.code,
+          error: '写入 DSH ACP 选择回复失败，请重试',
+        }
+      }
+      this._removePendingQuestionFromDiskSync({
+        code: entry.code,
+        callId: entry.callId,
+        agentId: entry.sessionId,
+      })
+      return {
+        ok: true,
+        code: entry.code,
+        agentId: entry.sessionId,
+        decision: allow ? 'answered' : 'rejected',
+        ...(Array.isArray(answers) ? { answers } : {}),
+        engine: 'dsh-acp',
+        message: allow ? '✅ 已提交选择并继续执行' : '已跳过该选择弹窗',
+      }
+    }
     const rawOpts = Array.isArray(entry.rawOptions) && entry.rawOptions.length > 0
       ? entry.rawOptions
       : (Array.isArray(entry.options) ? entry.options : [])
@@ -339,11 +500,19 @@ export class DshAcpRunner {
     for (const timer of this.idleCloseTimers.values()) clearTimeout(timer)
     this.idleCloseTimers.clear()
     for (const entry of this.pendingApprovals.values()) {
-      this._sendMessage({
-        jsonrpc: '2.0',
-        id: entry.rpcId,
-        result: { outcome: { outcome: 'cancelled' } },
-      })
+      if (entry.kind === 'question' || entry.rpcId === undefined) {
+        this._removePendingQuestionFromDiskSync({
+          code: entry.code,
+          callId: entry.callId,
+          agentId: entry.sessionId,
+        })
+      } else {
+        this._sendMessage({
+          jsonrpc: '2.0',
+          id: entry.rpcId,
+          result: { outcome: { outcome: 'cancelled' } },
+        })
+      }
     }
     this.pendingApprovals.clear()
     for (const req of this.pendingRpc.values()) {
@@ -414,11 +583,19 @@ export class DshAcpRunner {
     for (const [code, entry] of this.pendingApprovals.entries()) {
       if (entry.sessionId !== sessionId) continue
       this.pendingApprovals.delete(code)
-      this._sendMessage({
-        jsonrpc: '2.0',
-        id: entry.rpcId,
-        result: { outcome: { outcome: 'cancelled' } },
-      })
+      if (entry.kind === 'question' || entry.rpcId === undefined) {
+        this._removePendingQuestionFromDiskSync({
+          code: entry.code,
+          callId: entry.callId,
+          agentId: entry.sessionId,
+        })
+      } else {
+        this._sendMessage({
+          jsonrpc: '2.0',
+          id: entry.rpcId,
+          result: { outcome: { outcome: 'cancelled' } },
+        })
+      }
     }
   }
 
@@ -598,6 +775,7 @@ export class DshAcpRunner {
     }
     const patchFile = buildDshAcpPatchFile(this.dshHome)
     this.stderrBuf = ''
+    this.stderrLineBuf = ''
     this.stdoutLineBuf = ''
 
     const proc = this.spawnImpl(bin, ['--profile', 'acp', '--patch', patchFile], {
@@ -618,7 +796,13 @@ export class DshAcpRunner {
     })
 
     proc.stderr?.on('data', chunk => {
-      this.stderrBuf = (this.stderrBuf + String(chunk)).slice(-2000)
+      this.stderrLineBuf += String(chunk)
+      let nlIdx
+      while ((nlIdx = this.stderrLineBuf.indexOf('\n')) !== -1) {
+        const line = this.stderrLineBuf.slice(0, nlIdx)
+        this.stderrLineBuf = this.stderrLineBuf.slice(nlIdx + 1)
+        this._handleStderrLine(line)
+      }
     })
 
     const handleTermination = (exitCode, err) => {

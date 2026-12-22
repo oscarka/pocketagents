@@ -372,12 +372,21 @@ export function createSessionStore(deps = {}) {
       ? activeFastOverlay.hostsByHostId.get(h.hostId)
       : (h.bridgeState?.approvals || []);
     const approvalByAgent = new Map();
+    const scoreApprovalPriority = (item) => {
+      if (!item) return -1;
+      const isSettling = Boolean(item.settling);
+      const isQuestion = Boolean(item.kind === 'question' || Array.isArray(item.questions));
+      return (isSettling ? 0 : 10) + (isQuestion ? 2 : 1);
+    };
     for (const a of hostApprovalsSource || []) {
-      if (!a || !a.agentId || approvalByAgent.has(a.agentId)) continue;
-      if (a.code && localSettling[a.code] && nowMs - localSettling[a.code].at < 45000 && !a.lastError) {
-        approvalByAgent.set(a.agentId, { ...a, settling: true, settlingDecision: localSettling[a.code].decision });
-      } else {
-        approvalByAgent.set(a.agentId, a);
+      if (!a || !a.agentId) continue;
+      const decorated =
+        a.code && localSettling[a.code] && nowMs - localSettling[a.code].at < 45000 && !a.lastError
+          ? { ...a, settling: true, settlingDecision: localSettling[a.code].decision }
+          : a;
+      const prev = approvalByAgent.get(a.agentId);
+      if (!prev || scoreApprovalPriority(decorated) > scoreApprovalPriority(prev)) {
+        approvalByAgent.set(a.agentId, decorated);
       }
     }
     if (pushApprovalHintByAgent.size > 0) {
@@ -435,6 +444,7 @@ export function createSessionStore(deps = {}) {
     }
     return {
       isHostOnlineNow,
+      localSettling,
       usedFastApprovals,
       approvalByAgent,
       pendingPromptByAgent,
@@ -468,6 +478,7 @@ export function createSessionStore(deps = {}) {
     }
     const {
       isHostOnlineNow,
+      localSettling,
       usedFastApprovals,
       approvalByAgent,
       pendingPromptByAgent,
@@ -476,7 +487,17 @@ export function createSessionStore(deps = {}) {
       cancelledOrFailedIds,
     } = hostCtx;
     const ts = t.updatedAt || t.lastActivity || 0;
-    const pendingApp = approvalByAgent.get(t.id);
+    const fallbackTaskPendingApp =
+      !usedFastApprovals && t.pendingApproval && t.pendingApproval.code
+        ? (
+          localSettling[t.pendingApproval.code] &&
+          nowMs - localSettling[t.pendingApproval.code].at < 45000 &&
+          !t.pendingApproval.lastError
+            ? { ...t.pendingApproval, settling: true, settlingDecision: localSettling[t.pendingApproval.code].decision }
+            : t.pendingApproval
+        )
+        : null;
+    const pendingApp = approvalByAgent.get(t.id) || fallbackTaskPendingApp;
     const rawWireTranscript = Array.isArray(t.transcript) ? [...t.transcript] : [];
     const hydratedWire = hydratedWireTranscriptBySession.get(t.id);
     let wireTranscript = rawWireTranscript;

@@ -2401,7 +2401,9 @@ export function initHubController() {
       pendingApprovalPushSync = { agentId: targetAgentId, at: syncToken };
       const pushCode = String(payload?.code || '').trim().toUpperCase();
       const pushKind = String(payload?.kind || '').trim();
-      if (pushCode && pushKind !== 'question' && !beforeApprovalCode) {
+      const hasPushQuestions = Array.isArray(payload?.questions) && payload.questions.length > 0;
+      const canShowOptimisticHint = Boolean(pushCode && !beforeApprovalCode && (pushKind !== 'question' || hasPushQuestions));
+      if (canShowOptimisticHint) {
         sessionStore.setPushApprovalHint({
           hostId: targetHostId,
           agentId: targetAgentId,
@@ -2409,13 +2411,14 @@ export function initHubController() {
             code: pushCode,
             agentId: targetAgentId,
             harness: String(payload?.harness || (targetAgentId.startsWith('agy-ide:') ? 'antigravity-ide' : '')).trim(),
-            ...(pushKind ? { kind: pushKind } : {}),
-            toolName: String(payload?.toolName || 'run_command').trim(),
+            ...(pushKind ? { kind: pushKind } : (hasPushQuestions ? { kind: 'question' } : {})),
+            toolName: String(payload?.toolName || (hasPushQuestions ? 'ask_user_question' : 'run_command')).trim(),
             promptTitle: String(payload?.title || '').trim(),
             subtitle: String(payload?.subtitle || '').trim(),
             commandLine: String(payload?.commandLine || '').trim(),
-            reason: String(payload?.commandLine || payload?.title || '请求执行权限').trim(),
+            reason: String(payload?.commandLine || payload?.title || (hasPushQuestions ? '请做出选择以继续' : '请求执行权限')).trim(),
             ...(Array.isArray(payload?.options) && payload.options.length > 0 ? { options: payload.options } : {}),
+            ...(hasPushQuestions ? { questions: payload.questions } : {}),
             createdAt: syncToken,
           },
         });

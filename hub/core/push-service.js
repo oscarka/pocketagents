@@ -518,13 +518,47 @@ export const pushServiceMethods = {
           ...(opt && typeof opt === 'object' && opt.isSyntheticAlways ? { isSyntheticAlways: true } : {}),
         }))
         : undefined
+      const buildCompactPushQuestions = (rawList, { maxQuestions = 3, maxOptions = 4, maxQLen = 120, maxLabelLen = 60, includeDesc = true } = {}) =>
+        rawList.slice(0, maxQuestions).map((q, qIdx) => ({
+          id: String(q?.id || `q_${qIdx + 1}`).slice(0, 40),
+          ...(q?.header ? { header: String(q.header).slice(0, 32) } : {}),
+          question: String(q?.question || q?.title || '').slice(0, maxQLen),
+          ...(q?.multiSelect ? { multiSelect: true } : {}),
+          options: (Array.isArray(q?.options) ? q.options : []).slice(0, maxOptions).map((opt, oIdx) => ({
+            label: String(typeof opt === 'string' ? opt : (opt?.label || `选项 ${oIdx + 1}`)).slice(0, maxLabelLen),
+            ...(includeDesc && opt && typeof opt === 'object' && opt.description
+              ? { description: String(opt.description).slice(0, 48) }
+              : {}),
+          })),
+        }))
+      let compactPushQuestions = isQuestionKind && Array.isArray(app.questions) && app.questions.length > 0
+        ? buildCompactPushQuestions(app.questions)
+        : undefined
+      if (compactPushQuestions && Buffer.byteLength(JSON.stringify(compactPushQuestions), 'utf8') > 1600) {
+        compactPushQuestions = buildCompactPushQuestions(app.questions, {
+          maxQuestions: 3,
+          maxOptions: 4,
+          maxQLen: 80,
+          maxLabelLen: 36,
+          includeDesc: false,
+        })
+      }
+      if (compactPushQuestions && Buffer.byteLength(JSON.stringify(compactPushQuestions), 'utf8') > 1600) {
+        compactPushQuestions = buildCompactPushQuestions(app.questions, {
+          maxQuestions: 2,
+          maxOptions: 3,
+          maxQLen: 60,
+          maxLabelLen: 28,
+          includeDesc: false,
+        })
+      }
       const appOwnerMemberId = String(
         app.ownerMemberId || matchedTask?.ownerMemberId || this.getSessionOwner?.(hostId, app.agentId) || '',
       ).trim()
       const ownedApprovalsLen = Array.isArray(activeApprovalsLen)
         ? activeApprovalsLen.filter(a => String(a?.ownerMemberId || this.getSessionOwner?.(hostId, a?.agentId) || '').trim() === appOwnerMemberId).length
         : (appOwnerMemberId ? 1 : activeApprovalsLen)
-      void this.broadcastWebPush({
+      const pushPayload = {
         title: formatted.title,
         body: formatted.body,
         tag: formatted.tag,
@@ -538,14 +572,21 @@ export const pushServiceMethods = {
           title: String(app.promptTitle || app.title || app.toolName || '').slice(0, 100),
           code: app.code,
           harness: String(app.harness || '').slice(0, 40),
-          ...(app.kind ? { kind: String(app.kind).slice(0, 32) } : {}),
+          ...(app.kind ? { kind: String(app.kind).slice(0, 32) } : (isQuestionKind ? { kind: 'question' } : {})),
           toolName: String(app.toolName || '').slice(0, 60),
           subtitle: String(app.subtitle || '').slice(0, 140),
           commandLine: String(app.commandLine || app.reason || '').slice(0, 260),
           ...(compactPushOptions ? { options: compactPushOptions } : {}),
+          ...(compactPushQuestions ? { questions: compactPushQuestions } : {}),
           url: `/?host=${encodeURIComponent(hostId)}&task=${encodeURIComponent(app.agentId || '')}`,
         },
-      }, { targetMemberId: appOwnerMemberId })
+      }
+      // Enforce strict Web Push (RFC 8291 3992B) & APNs (4096B) UTF-8 byte ceiling so rich Chinese
+      // multi-question popups never fail delivery with 413 Payload Too Large (app still hydrates full state).
+      if (pushPayload.data.questions && Buffer.byteLength(JSON.stringify(pushPayload), 'utf8') > 3500) {
+        delete pushPayload.data.questions
+      }
+      void this.broadcastWebPush(pushPayload, { targetMemberId: appOwnerMemberId })
     }
 
     // 1. Check for new pending approvals or selection questions
