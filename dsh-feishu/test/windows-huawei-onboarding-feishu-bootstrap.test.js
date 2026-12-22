@@ -2,16 +2,18 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { HubCore } from '../../hub/hub-core.js'
 import { createHubServer, detectLanOrigins } from '../../hub/server.js'
-import { VoiceVault } from '../../hub/voice-vault.js'
+import { VOICE_PROVIDER_CATALOG, VoiceVault } from '../../hub/voice-vault.js'
 import { VoiceCopilotEngine, encodePcm16ToWav } from '../../hub/voice-copilot.js'
+import { fetchWithTimeout } from '../../hub/voice/provider-helpers.js'
 import {
+  resolveDashScopeMultimodalUrl,
   splitDashScopeTtsText,
   validateAndUpgradeDashScopeAudioUrl,
 } from '../../hub/voice/tts-driver.js'
@@ -23,7 +25,11 @@ import {
   quoteWindowsCmdArg,
 } from '../lib/harnesses/dsh-headless-adapter.js'
 import { DshAcpRunner, writeJsonAtomicSyncResilient } from '../lib/harnesses/dsh-acp-adapter.js'
-import { buildClaudeHookCommand } from '../lib/claude-permission-hook.js'
+import {
+  buildClaudeHookCommand,
+  isSameScriptEntryPath,
+  renameSyncResilient,
+} from '../lib/claude-permission-hook.js'
 import { expandHome, parseEnvFile, resolveConfig } from '../lib/config.js'
 import { atomicWriteJsonFile } from '../lib/workspace-ops.js'
 import { FeishuBridge } from '../lib/bridge.js'
@@ -46,10 +52,14 @@ import { computePushBadgeMeta, createSettingsPanel } from '../../hub/web/src/set
 import { translateZhStringToEn } from '../../hub/web/src/utils/i18n.js'
 import {
   BUILTIN_PROVIDER_DIRECTORY,
+  REALTIME_VOICE_OPTIONS,
   STAGE_CAPABILITIES,
   TTS_VOICE_OPTIONS,
   computeSmartDefaultSelection,
+  getCredentialCapabilityBadges,
   getCredentialModels,
+  inferStageModelForCred,
+  inferStageVoiceForCred,
 } from '../../hub/web/src/voice/provider-routing.js'
 
 const __dirname = resolve(fileURLToPath(import.meta.url), '..')
@@ -111,6 +121,17 @@ describe('Gate 2: Windows runtime bug fixes (spawn EINVAL, process-tree kill, AC
     assert.deepEqual(killCalls[0].args, ['/F', '/T', '/PID', '43210'])
     assert.equal(killCalls[0].opts.windowsHide, true)
 
+    // Windows process-tree kill must fall back to proc.kill when taskkill exits non-zero or errors
+    let fallbackKilled = false
+    killProcessTree(
+      { pid: 43211, kill: () => { fallbackKilled = true } },
+      {
+        platform: 'win32',
+        spawnSyncImpl: () => ({ status: 128 }),
+      },
+    )
+    assert.equal(fallbackKilled, true, 'Must fall back to proc.kill when taskkill returns non-zero status')
+
     // Claude permission hook uses double quotes on Windows (cmd.exe treats single quotes literally)
     assert.equal(
       buildClaudeHookCommand('C:\\Users\\Alice Smith\\hook.js', { platform: 'win32' }),
@@ -119,6 +140,11 @@ describe('Gate 2: Windows runtime bug fixes (spawn EINVAL, process-tree kill, AC
     assert.equal(
       buildClaudeHookCommand('/Users/alice/hook.js', { platform: 'darwin' }),
       "node '/Users/alice/hook.js'",
+    )
+    assert.equal(
+      isSameScriptEntryPath('C:\\Users\\Alice\\hook.js', 'c:\\users\\alice\\hook.js', 'win32'),
+      true,
+      'Windows entry check must be case-insensitive across drive letters',
     )
   })
 
@@ -243,16 +269,21 @@ describe('Gate 1 & 2: Windows PowerShell installer (BOM/UTF-16LE/exit checks), /
     ])
   })
 
-  it('connect-host.ps1 has UTF-8 BOM on disk, UTF-16LE BOM for VBS Chinese paths, exit code checks, Lark SDK install & full env merge', async () => {
+  it('connect-host.ps1 has EXACTLY ONE UTF-8 BOM + CRLF on disk, preserves git proxy, uses Fail-Setup & scoped ScheduledTask', async () => {
     const rawBuf = await readFile(join(REPO_ROOT, 'connect-host.ps1'))
-    assert.deepEqual([...rawBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'connect-host.ps1 must have UTF-8 BOM for PowerShell 5.1')
+    assert.deepEqual([...rawBuf.subarray(0, 4)], [0xef, 0xbb, 0xbf, 0x23], 'connect-host.ps1 must have EXACTLY ONE UTF-8 BOM followed immediately by #')
+    assert.equal(rawBuf.includes(Buffer.from('\r\n')), true, 'connect-host.ps1 must use CRLF line endings for Windows PS 5.1')
 
     const ps1 = rawBuf.toString('utf8').replace(/^\uFEFF/, '')
+    assert.equal(ps1.startsWith('\uFEFF'), false, 'connect-host.ps1 must NOT contain a double UTF-8 BOM')
     assert.ok(ps1.includes('[System.Text.Encoding]::Unicode'), 'VBS launcher must use UTF-16LE BOM for Chinese usernames')
     assert.ok(ps1.includes('set `"DSH_HOME=$SafeDshDir`"'), 'CMD launcher must quote set DSH_HOME=')
     assert.ok(ps1.includes('Escape-CmdLiteral'), 'CMD launcher must escape % characters')
     assert.ok(ps1.includes('@larksuiteoapi/node-sdk'), 'Windows installer must install optional Feishu SDK')
     assert.ok(ps1.includes('Register-ScheduledTask'), 'Windows installer must use space-safe Register-ScheduledTask')
+    assert.ok(ps1.includes('New-ScheduledTaskTrigger -AtLogOn -User'), 'ScheduledTask trigger must scope -User for non-admin Windows accounts')
+    assert.ok(ps1.includes('Fail-Setup'), 'Windows installer must use Fail-Setup instead of bare exit 1 inside scriptblock::Create')
+    assert.ok(ps1.includes('$v.Length -ge 2'), 'Env quote stripper must guard length >= 2')
     assert.ok(ps1.includes('$onceExit -ne 0'), 'Windows installer must fail when --once fails')
     assert.ok(ps1.includes('git clone exit'), 'Windows installer must check git clone exit code')
     assert.ok(ps1.includes('$MergedLines'), 'Windows installer must preserve unrelated custom feishu.env keys')
@@ -262,11 +293,11 @@ describe('Gate 1 & 2: Windows PowerShell installer (BOM/UTF-16LE/exit checks), /
     assert.equal(openBraces, closeBraces, 'connect-host.ps1 braces must be balanced')
   })
 
-  it('serves /install.ps1 (BOM-stripped, RAILWAY_PUBLIC_DOMAIN-aware, injection-safe) & packages connect-host.ps1 everywhere', async () => {
+  it('serves /install.ps1 (raw byte-level zero BOM, HEAD 200, trustProxy-gated proto/HSTS, RAILWAY_PUBLIC_DOMAIN) & packages connect-host.ps1', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pa-ps1-hub-'))
     const hub = new HubCore({ stateFile: join(dir, 'hub-state.json') })
     await hub.init()
-    const { server } = createHubServer({ hub, token: 'test-token-123456' })
+    const { server } = createHubServer({ hub, token: 'test-token-123456', trustProxy: false })
     await new Promise(r => server.listen(0, '127.0.0.1', r))
     const { port } = server.address()
     const base = `http://127.0.0.1:${port}`
@@ -276,12 +307,28 @@ describe('Gate 1 & 2: Windows PowerShell installer (BOM/UTF-16LE/exit checks), /
       delete process.env.PUBLIC_URL
       delete process.env.RAILWAY_PUBLIC_DOMAIN
 
+      // Raw bytes check via ArrayBuffer (Node fetch().text() hides a second BOM!)
       const res1 = await fetch(`${base}/install.ps1?code=abcd-1234`)
       assert.equal(res1.status, 200)
-      const body1 = await res1.text()
-      assert.equal(body1.startsWith('\uFEFF'), false, 'HTTP /install.ps1 should strip leading BOM for scriptblock::Create')
+      const rawBytes = new Uint8Array(await res1.arrayBuffer())
+      assert.equal(rawBytes[0], 0x23, 'Raw HTTP /install.ps1 byte 0 MUST be # (zero BOM bytes left)')
+      const body1 = Buffer.from(rawBytes).toString('utf8')
       assert.ok(body1.includes(`$DEFAULT_HUB_URL = "${base}"`))
       assert.ok(body1.includes('$DEFAULT_JOIN_CODE = "ABCD-1234"'))
+
+      // HEAD /install.ps1 and HEAD /install.sh return 200 with empty body
+      const headPs1 = await fetch(`${base}/install.ps1`, { method: 'HEAD' })
+      assert.equal(headPs1.status, 200)
+      const headSh = await fetch(`${base}/install.sh`, { method: 'HEAD' })
+      assert.equal(headSh.status, 200)
+
+      // Untrusted X-Forwarded-Proto header MUST NOT poison /install.ps1 origin or emit HSTS on LAN
+      const spoofRes = await fetch(`${base}/install.ps1`, {
+        headers: { 'x-forwarded-proto': 'https' },
+      })
+      assert.equal(spoofRes.headers.get('strict-transport-security'), null, 'Must not emit HSTS when trustProxy is false')
+      const spoofBody = await spoofRes.text()
+      assert.ok(spoofBody.includes(`$DEFAULT_HUB_URL = "http://127.0.0.1:${port}"`))
 
       // Supports RAILWAY_PUBLIC_DOMAIN when PUBLIC_URL is unset
       process.env.RAILWAY_PUBLIC_DOMAIN = 'pocket.up.railway.app'
@@ -933,7 +980,228 @@ describe('Huawei / Member Isolation / 0-Host Tab Switch / EN i18n / Push Badge C
       assert.doesNotMatch(en, /[\u4e00-\u9fff]/, `Leftover Chinese in EN: "${zh}" -> "${en}"`)
     }
 
-    // 4. Built Vite bundle exists & respects strict JS/CSS budgets
-    assert.equal(existsSync(join(REPO_ROOT, 'hub', 'public', 'index.html')), true)
+    // 4. Built Vite bundle exists & respects strict JS (< 1050 KB) and CSS (< 250 KB) budgets
+    const indexHtmlPath = join(REPO_ROOT, 'hub', 'public', 'index.html')
+    assert.equal(existsSync(indexHtmlPath), true)
+    const assetsDir = join(REPO_ROOT, 'hub', 'public', 'assets')
+    const assetNames = await readdir(assetsDir)
+    const mainJs = assetNames.find(f => /^index-[A-Za-z0-9_-]+\.js$/.test(f))
+    const mainCss = assetNames.find(f => /^index-[A-Za-z0-9_-]+\.css$/.test(f))
+    assert.ok(mainJs, 'Main Vite JS bundle must exist')
+    assert.ok(mainCss, 'Main Vite CSS bundle must exist')
+    const jsStat = await stat(join(assetsDir, mainJs))
+    const cssStat = await stat(join(assetsDir, mainCss))
+    assert.ok(jsStat.size < 1050 * 1024, `Main JS ${jsStat.size} bytes exceeded 1050 KB budget`)
+    assert.ok(cssStat.size < 250 * 1024, `Main CSS ${cssStat.size} bytes exceeded 250 KB budget`)
+  })
+
+  it('Round-2 audit regressions: Feishu member isolation/disconnect/tombstone/toast, DashScope US STT/surrogates/realtime Tina, TopBar logout & EN i18n completeness', async () => {
+    // 1. FeishuBridge defense-in-depth member isolation, disconnect completion silence, 60s approval tombstone, project cwd, multi-choice question, and failure toast
+    const sentCards = []
+    const sentTexts = []
+    let hubShouldFail = false
+    const cfg = resolveConfig({ appId: 'cli_0123456789abcdef', allowedOpenIds: ['ou_owner'], hostName: 'Win-PC' })
+    const bridge = new FeishuBridge({
+      config: cfg,
+      agents: { list: () => [], get: () => undefined },
+      transport: {
+        sendCard: async (chatId, card) => { sentCards.push({ chatId, card }); return { messageId: 'm1' } },
+        sendText: async (chatId, text) => { sentTexts.push({ chatId, text }); return { messageId: 'm2' } },
+      },
+      initialControlChat: 'oc_owner_dm',
+      initialRemoteState: { active: false, lastActivity: 0 }, // disconnected!
+      logger: { info() {}, warn() {}, error() {} },
+    })
+    bridge.setHubAgent({
+      handleHubCommand: async cmd => (hubShouldFail ? { ok: false, error: '已过期' } : { ok: true, code: cmd.code }),
+    })
+
+    // Member task & approval MUST be dropped completely (never leaked to admin Feishu)
+    await bridge.notifyExternalHostState({
+      tasks: [
+        { id: 'mem-task-1', ownerMemberId: 'mem_family', harness: 'claude', title: '家人私密会话', status: 'running' },
+        { id: 'adm-task-1', harness: 'claude', title: '管理员任务', status: 'approval' },
+      ],
+      approvals: [
+        { code: 'MEM-SECRET-1', ownerMemberId: 'mem_family', agentId: 'mem-task-1', toolName: 'Bash', title: '私密命令' },
+        { code: 'ADM-OK-1', agentId: 'adm-task-1', harness: 'claude', toolName: 'Bash', title: '跑单测', cwd: '/Users/dev/pay-service' },
+        { code: 'ADM-Q-1', agentId: 'adm-task-1', harness: 'dsh', kind: 'question', title: '选方案', reason: '方案A / 方案B' },
+      ],
+    })
+    assert.equal(sentCards.length, 1, 'Only admin non-question approval should render Approve/Deny card')
+    assert.equal(JSON.stringify(sentCards[0].card).includes('MEM-SECRET-1'), false)
+    assert.equal(JSON.stringify(sentCards[0].card).includes('pay-service'), true, 'Approval card must resolve real project name from cwd')
+    assert.ok(sentTexts.some(t => t.text.includes('多个选项') && t.text.includes('选方案')), 'Plain question must send Web UI choice guidance, not Approve/Deny card')
+
+    // sendSessions shows 🔔 待审批 for status === 'approval' and excludes member tasks
+    await bridge.sendSessions('oc_owner_dm')
+    const sessionsMsg = sentTexts[sentTexts.length - 1]?.text || ''
+    assert.equal(sessionsMsg.includes('家人私密会话'), false)
+    assert.equal(sessionsMsg.includes('🔔 待审批'), true)
+
+    // Disconnected remote mode MUST NOT push completion notifications
+    const textCountBeforeDone = sentTexts.length
+    await bridge.notifyExternalHostState({
+      tasks: [{ id: 'adm-task-1', harness: 'claude', title: '管理员任务', status: 'running' }],
+      approvals: [{ code: 'ADM-OK-1', agentId: 'adm-task-1', harness: 'claude', toolName: 'Bash', title: '跑单测' }],
+    })
+    await bridge.notifyExternalHostState({
+      tasks: [{ id: 'adm-task-1', harness: 'claude', title: '管理员任务', status: 'idle', lastOutput: 'done' }],
+      approvals: [{ code: 'ADM-OK-1', agentId: 'adm-task-1', harness: 'claude', toolName: 'Bash', title: '跑单测' }],
+    })
+    assert.equal(sentTexts.length, textCountBeforeDone, 'Disconnected Feishu mode must not spam task completion notices')
+
+    // Approving ADM-OK-1 sets 60s tombstone so next tick does NOT re-send the card
+    const okToast = await bridge.handleCardAction({
+      operator: { openId: 'ou_owner' },
+      chatId: 'oc_owner_dm',
+      action: { value: { action: 'approve', code: 'ADM-OK-1' } },
+      messageId: 'msg-1',
+    })
+    assert.equal(okToast.toast.type, 'success')
+    await bridge.notifyExternalHostState({
+      tasks: [],
+      approvals: [{ code: 'ADM-OK-1', agentId: 'adm-task-1', harness: 'claude', toolName: 'Bash', title: '跑单测' }],
+    })
+    assert.equal(sentCards.length, 1, '60s tombstone must prevent duplicate card push right after approve')
+
+    // Failed external approval returns error toast (not green success!)
+    hubShouldFail = true
+    await bridge.notifyExternalHostState({
+      tasks: [],
+      approvals: [{ code: 'ADM-FAIL-2', agentId: 'adm-task-1', harness: 'claude', toolName: 'Bash', title: '过期审批' }],
+    })
+    const errToast = await bridge.handleCardAction({
+      operator: { openId: 'ou_owner' },
+      chatId: 'oc_owner_dm',
+      action: { value: { action: 'approve', code: 'ADM-FAIL-2' } },
+      messageId: 'msg-2',
+    })
+    assert.equal(errToast.toast.type, 'error', 'Failed external approval must surface error toast')
+    await bridge.dispose()
+
+    // 2. serializeEnvMerged drops duplicate trailing keys so old duplicates cannot win
+    const dedupEnv = serializeEnvMerged(
+      'FEISHU_APP_ID=cli_old1\nOTHER=1\nFEISHU_APP_ID=cli_old2\n',
+      { FEISHU_APP_ID: 'cli_new_final' },
+    )
+    assert.equal(parseEnvFile(dedupEnv).FEISHU_APP_ID, 'cli_new_final')
+    assert.equal((dedupEnv.match(/FEISHU_APP_ID=/g) || []).length, 1)
+
+    // 3. DashScope US/custom URL resolution, numeric code 200, non-JSON STT rejection, surrogate-safe split + segment cap, fallback maxBytes
+    assert.equal(
+      resolveDashScopeMultimodalUrl('https://dashscope-us.aliyuncs.com/compatible-mode/v1'),
+      'https://dashscope-us.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+    )
+    assert.equal(
+      resolveDashScopeMultimodalUrl('https://ws-proxy.example.com/v1'),
+      'https://ws-proxy.example.com/api/v1/services/aigc/multimodal-generation/generation',
+    )
+    const emojiBoundary = `${'a'.repeat(19)}🚀${'b'.repeat(20)}`
+    const emojiChunks = splitDashScopeTtsText(emojiBoundary, 20, 4)
+    assert.ok(emojiChunks.every(c => !/[\uD800-\uDBFF]$/.test(c) && !/^[\uDC00-\uDFFF]/.test(c)), 'Must never split UTF-16 emoji surrogate pairs')
+    assert.equal(splitDashScopeTtsText('测'.repeat(5000), 100, 5).length, 5, 'Must enforce maxSegments cap')
+
+    // Fallback fetchImpl enforces maxBytes limit
+    await assert.rejects(
+      async () => {
+        const res = await fetchWithTimeout(
+          async () => createMockResponse({ status: 200, buffer: Buffer.alloc(1024, 1) }),
+          'https://api.example.com/big',
+          { maxBytes: 128 },
+        )
+        await res.arrayBuffer()
+      },
+      /exceeds 128 bytes limit/,
+    )
+
+    // Non-JSON HTTP 200 in DashScope STT returns ok: false (not silence: true) AND honors custom baseUrl
+    const sttDir = await mkdtemp(join(tmpdir(), 'pa-ds-stt-r2-'))
+    try {
+      const hub = new HubCore({ stateFile: join(sttDir, 'hub.json') })
+      await hub.init()
+      const vault = new VoiceVault({ vaultFile: join(sttDir, 'vault.enc.json') })
+      await vault.init()
+      const up = await vault.upsertCredential({
+        provider: 'dashscope',
+        label: 'US 百炼',
+        baseUrl: 'https://dashscope-us.aliyuncs.com/compatible-mode/v1',
+        apiKey: 'sk-us-test-key-1234',
+      })
+      let seenSttUrl = ''
+      let seenSttBody = null
+      let sttReplyMode = 'html'
+      const engine = new VoiceCopilotEngine({
+        hub,
+        vault,
+        fetchImpl: async (url, init) => {
+          seenSttUrl = String(url)
+          seenSttBody = JSON.parse(String(init?.body || '{}'))
+          if (sttReplyMode === 'html') {
+            return createMockResponse({ status: 200, text: '<html>Gateway Error</html>' })
+          }
+          return createMockResponse({
+            status: 200,
+            json: { code: 200, output: { choices: [{ message: { content: [{ text: 'hello world' }] } }] } },
+          })
+        },
+      })
+      const wav = encodePcm16ToWav(Buffer.alloc(320, 0), 16000, 1)
+      const htmlRes = await engine.runSingleStt(
+        { provider: 'dashscope', credId: up.credential.id },
+        { audioBase64: wav.toString('base64'), mimeType: 'audio/wav', language: 'auto' },
+      )
+      assert.equal(htmlRes.ok, false, 'Non-JSON HTTP 200 must fail instead of returning silence: true')
+      assert.equal(seenSttUrl, 'https://dashscope-us.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation')
+      assert.equal(seenSttBody.parameters.asr_options.language, undefined, 'Auto language must not force zh/en')
+
+      sttReplyMode = 'num200'
+      const num200Res = await engine.runSingleStt(
+        { provider: 'dashscope', credId: up.credential.id },
+        { audioBase64: wav.toString('base64'), mimeType: 'audio/wav', language: 'en-US' },
+      )
+      assert.equal(num200Res.ok, true, 'Numeric code: 200 must succeed')
+      assert.equal(num200Res.text, 'hello world')
+    } finally {
+      await rm(sttDir, { recursive: true, force: true })
+    }
+
+    // 4. DashScope catalog, routing, REALTIME_VOICE_OPTIONS vs TTS_VOICE_OPTIONS, and Huawei HTTPS member badge
+    const vaultDash = VOICE_PROVIDER_CATALOG.find(p => p.id === 'dashscope')
+    assert.ok(vaultDash?.capabilities.includes('tts'))
+    assert.ok(vaultDash?.sampleModels?.tts?.includes('qwen3-tts-flash'))
+    assert.equal(REALTIME_VOICE_OPTIONS.dashscope[0].value, 'Tina')
+    assert.equal(TTS_VOICE_OPTIONS.dashscope[0].value, 'Cherry')
+    assert.equal(inferStageModelForCred({ provider: 'dashscope', defaultModel: 'qwen-flash' }, 'tts'), 'qwen3-tts-flash')
+    assert.equal(inferStageVoiceForCred({ provider: 'dashscope', defaultVoice: 'Tina' }), 'Cherry')
+    assert.ok(getCredentialCapabilityBadges({ provider: 'dashscope' }).some(b => b.key === 'tts'))
+    assert.deepEqual(
+      computePushBadgeMeta('本机：华为/安卓浏览器暂不支持标准网页锁屏推送'),
+      { text: '暂不支持', tone: 'amber' },
+    )
+
+    // 5. Verify TopBar positive admin check, VoiceProviderSheet defaults & REALTIME_VOICE_OPTIONS, and trimmed EN i18n keys
+    const topBarSrc = await readFile(join(REPO_ROOT, 'hub', 'web', 'src', 'components', 'TopBar.tsx'), 'utf8')
+    assert.ok(topBarSrc.includes("hubRole === 'admin'"))
+    assert.ok(topBarSrc.includes('!isWechatInApp'))
+    const sheetSrc = await readFile(join(REPO_ROOT, 'hub', 'web', 'src', 'components', 'VoiceProviderSheet.tsx'), 'utf8')
+    assert.ok(sheetSrc.includes("useState('dashscope')"))
+    assert.ok(sheetSrc.includes('REALTIME_VOICE_OPTIONS.dashscope'))
+    const bootSrc = await readFile(join(REPO_ROOT, 'dsh-feishu', 'lib', 'feishu-bootstrap.js'), 'utf8')
+    assert.equal(bootSrc.includes("text=回调配置, text=Callback"), false, 'Invalid Playwright comma-separated text selector must be removed')
+
+    for (const zh of [
+      '暂不支持',
+      '华为鸿蒙浏览器',
+      '手机浏览器会拦截麦克风导致无法按住说话，且本地密钥不会自动同步到云端。建议先通过',
+      '部署后再配模型，一次配好不白忙活。',
+      '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风，请先用系统键盘语音输入',
+      '⚠️ 浏览器自带语音识别在国内网络常不可达：建议在设置配置百炼/火山/Gemini 语音，或用键盘「🎤」',
+      'Windows 模式：无需 macOS 辅助功能权限，通过原生协议与后台服务运行。',
+    ]) {
+      const en = translateZhStringToEn(zh)
+      assert.notEqual(en, zh, `Missing EN translation: ${zh}`)
+      assert.doesNotMatch(en, /[\u4e00-\u9fff]/, `Leftover Chinese in EN: ${en}`)
+    }
   })
 })

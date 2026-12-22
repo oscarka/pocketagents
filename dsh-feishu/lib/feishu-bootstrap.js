@@ -114,21 +114,26 @@ export function detectSystemBrowserExecutable({
 
 export function serializeEnvMerged(existingText = '', updates = {}) {
   const lines = existingText ? existingText.split(/\r?\n/) : []
-  const remaining = new Map(Object.entries(updates).filter(([, v]) => v !== undefined))
+  const updateEntries = new Map(Object.entries(updates).filter(([, v]) => v !== undefined))
+  const written = new Set()
   const out = []
   for (const line of lines) {
     const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line.trim())
-    if (match && remaining.has(match[1])) {
-      const nextVal = remaining.get(match[1])
-      remaining.delete(match[1])
-      out.push(`${match[1]}=${JSON.stringify(String(nextVal))}`)
-    } else {
-      out.push(line)
+    if (match && updateEntries.has(match[1])) {
+      // Emit each updated key once and drop any subsequent duplicate lines so trailing old values cannot win.
+      if (!written.has(match[1])) {
+        written.add(match[1])
+        out.push(`${match[1]}=${JSON.stringify(String(updateEntries.get(match[1])))}`)
+      }
+      continue
     }
+    out.push(line)
   }
   if (out.length > 0 && out[out.length - 1] === '') out.pop()
-  for (const [k, v] of remaining.entries()) {
-    out.push(`${k}=${JSON.stringify(String(v))}`)
+  for (const [k, v] of updateEntries.entries()) {
+    if (!written.has(k)) {
+      out.push(`${k}=${JSON.stringify(String(v))}`)
+    }
   }
   return `${out.join('\n')}\n`
 }
@@ -165,7 +170,8 @@ export async function saveFeishuEnvCredentials({
   if (process.platform === 'win32') {
     const userName = env.USERNAME || env.USER || ''
     if (userName) {
-      await execFileAsync('icacls', [envFile, '/inheritance:r', '/grant:r', `${userName}:(R,W)`], {
+      const principal = env.USERDOMAIN ? `${env.USERDOMAIN}\\${userName}` : userName
+      await execFileAsync('icacls', [envFile, '/inheritance:r', '/grant:r', `${principal}:(R,W)`], {
         timeout: 4000,
       }).catch(() => { })
     }
@@ -441,7 +447,10 @@ export async function loadPlaywrightDriver(playwrightLoader = null, { env = proc
     }
   }
   try {
-    const { stdout } = await execImpl('npm', ['root', '-g'], { timeout: 4000 })
+    const isWin = process.platform === 'win32'
+    const { stdout } = isWin
+      ? await execImpl(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', 'root', '-g'], { timeout: 4000 })
+      : await execImpl('npm', ['root', '-g'], { timeout: 4000 })
     const globalRoot = String(stdout || '').trim()
     if (globalRoot) searchRoots.push(globalRoot)
   } catch { }
@@ -740,7 +749,9 @@ export async function runFeishuBootstrap({
           }
         }
         // Configure Callback Configuration -> Long Connection + `card.action.trigger`
-        const callbackTab = page.locator('text=回调配置, text=Callback').first()
+        const callbackTab = page.locator(
+          '[role="tab"]:has-text("回调配置"), [role="tab"]:has-text("Callback"), button:has-text("回调配置"), a:has-text("回调配置"), span:text-is("回调配置"), div:text-is("回调配置")',
+        ).first()
         if (await callbackTab.isVisible({ timeout: 4000 }).catch(() => false)) {
           await callbackTab.click().catch(() => { })
           await page.waitForTimeout(1000)
@@ -910,11 +921,12 @@ export async function runFeishuBootstrap({
       stdout(`   如后台有未完成项，可直达检查：权限 ${urls.auth} · 长连接 ${urls.event} · 发布 ${urls.version}`)
     }
 
+    const wsReadyNow = Boolean(verifyRes.wsReady || liveTransport?.connected)
     return {
-      ok: Boolean(verifyRes.tokenOk),
+      ok: Boolean(verifyRes.tokenOk && wsReadyNow),
       appId,
       envFile,
-      verify: verifyRes,
+      verify: { ...verifyRes, wsReady: wsReadyNow },
       boundOpenId,
       testCardSent,
       completedStages: autoConfiguredStages,

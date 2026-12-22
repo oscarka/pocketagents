@@ -279,15 +279,16 @@ export const VOICE_PROVIDER_PRESETS = [
     key: 'dashscope',
     icon: '☁️',
     title: '阿里云百炼',
-    sub: '千问实时听写 / 1-Key Omni 通话',
+    sub: '千问听写 + 播报 + Omni 1-Key 全包',
     provider: 'dashscope',
     label: '阿里云百炼',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     defaultModel: 'qwen3-asr-flash-realtime',
-    defaultVoice: 'Tina',
+    defaultVoice: 'Cherry',
     resourceId: '',
     modelChips: [
       { label: '千问纯实时听写 (qwen3-asr-flash-realtime)', value: 'qwen3-asr-flash-realtime' },
+      { label: '千问语音播报 (qwen3-tts-flash)', value: 'qwen3-tts-flash' },
       { label: '千问一键实时通话 (qwen3.8-omni-flash-realtime)', value: 'qwen3.8-omni-flash-realtime' },
       { label: '千问极速大脑 (qwen-flash)', value: 'qwen-flash' },
     ],
@@ -383,6 +384,21 @@ export const TTS_VOICE_OPTIONS = {
     { label: 'Puck (轻快)', value: 'Puck' },
     { label: 'Aoede (柔和)', value: 'Aoede' },
     { label: 'Zephyr (清亮)', value: 'Zephyr' },
+  ],
+  openai_compat: [
+    { label: 'shimmer (自然)', value: 'shimmer' },
+    { label: 'alloy (中性)', value: 'alloy' },
+    { label: 'nova (清晰女声)', value: 'nova' },
+    { label: 'coral (自然)', value: 'coral' },
+  ],
+};
+
+export const REALTIME_VOICE_OPTIONS = {
+  dashscope: [
+    { label: 'Tina (千问 Omni 拟真女声)', value: 'Tina' },
+    { label: 'Cherry (清甜女声)', value: 'Cherry' },
+    { label: 'Serena (知性女声)', value: 'Serena' },
+    { label: 'Ethan (温和男声)', value: 'Ethan' },
   ],
   openai_compat: [
     { label: 'shimmer (自然)', value: 'shimmer' },
@@ -687,6 +703,7 @@ export function inferStageModelForCred(cred, stage) {
   }
   if (cred.provider === 'dashscope') {
     if (stage === 'stt') return /asr/i.test(m) ? m : 'qwen3-asr-flash-realtime';
+    if (stage === 'tts') return /tts/i.test(m) ? m : 'qwen3-tts-flash';
     if (stage === 'realtime') return /omni/i.test(m) ? m : 'qwen3.8-omni-flash-realtime';
     return inferDefaultBrainModel(cred);
   }
@@ -722,8 +739,11 @@ export function inferStageVoiceForCred(cred, prevVoice = '', modelId = '') {
     if (match?.voice) return String(match.voice).trim();
   }
   const v = String(cred.defaultVoice || '').trim();
-  if (v) return v;
+  if (v && !(cred.provider === 'dashscope' && /^(?:tina|alloy|system-default)$/i.test(v))) return v;
   const pv = String(prevVoice || '').trim();
+  if (cred.provider === 'dashscope') {
+    return pv && !/^(?:tina|alloy|system-default)$/i.test(pv) ? pv : 'Cherry';
+  }
   if (cred.provider === 'volcengine_tts' || cred.provider === 'volcengine_voice') {
     const isV3 = /3\.0/i.test(String(modelId || cred.resourceId || cred.defaultModel || '')) || /voice\.cn-beijing\.volces\.com|text-to-speech/i.test(String(cred.baseUrl || ''));
     if (isV3) {
@@ -1281,6 +1301,7 @@ export function getCredentialCapabilityBadges(cred) {
   }
   if (cred.provider === 'dashscope') {
     badges.push({ key: 'stream_stt', label: '⚡ 流式听写', tone: 'ok' });
+    badges.push({ key: 'tts', label: '🔊 播报', tone: 'ok' });
     badges.push({ key: 'realtime', label: '⚡ 一键全包', tone: 'ok' });
     badges.push({ key: 'brain', label: '🧠 大脑', tone: 'ok' });
     return badges;

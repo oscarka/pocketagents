@@ -105,9 +105,9 @@ export const VOICE_PROVIDER_CATALOG = [
   },
   {
     id: 'dashscope',
-    name: '阿里云百炼（千问实时听写 / Omni 通话）',
+    name: '阿里云百炼（千问实时听写 / 语音播报 / Omni 通话）',
     shortName: '阿里云百炼',
-    capabilities: ['stt', 'brain', 'realtime'],
+    capabilities: ['stt', 'tts', 'brain', 'realtime'],
     authMode: 'apiKey',
     defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     baseUrlExamples: [
@@ -116,11 +116,12 @@ export const VOICE_PROVIDER_CATALOG = [
     ],
     sampleModels: {
       stt: ['qwen3-asr-flash-realtime'],
+      tts: ['qwen3-tts-flash'],
       realtime: ['qwen3.8-omni-flash-realtime', 'qwen-omni-turbo-realtime'],
       brain: ['qwen-flash', 'qwen-turbo', 'qwen-plus'],
     },
-    sampleVoices: ['Tina', 'Cherry', 'Serena', 'Ethan', 'Chelsie'],
-    hint: '1 把百炼 Key 两种用法：① 只当实时打字员（qwen3-asr-flash-realtime，大脑照用 DeepSeek/Claude）；② 一键全包实时通话（Qwen Omni）',
+    sampleVoices: ['Cherry', 'Serena', 'Ethan', 'Tina'],
+    hint: '1 把百炼 Key 全包：千问实时听写（qwen3-asr-flash-realtime）、语音播报（qwen3-tts-flash）、极速大脑（qwen-flash）与 Omni 实时通话',
   },
   {
     id: 'deepgram',

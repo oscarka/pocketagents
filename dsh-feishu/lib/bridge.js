@@ -61,6 +61,7 @@ export class FeishuBridge {
     this.bridgeBusy = new Map()
     this.notifiedApprovals = new Map()
     this.notifiedExternalApprovals = new Map()
+    this.settledExternalApprovals = new Map()
     this.externalTaskStatuses = new Map()
     this.externalTasksSnapshot = []
     this.notifyTimer = null
@@ -1059,7 +1060,11 @@ export class FeishuBridge {
       const items = this.externalTasksSnapshot.slice(0, showAll ? 12 : 6)
       const running = items.filter(t => t?.status === 'running').length
       const lines = items.map((t, i) => {
-        const mark = t?.status === 'running' ? '🟢 运行中' : t?.status === 'waiting_approval' ? '🔔 待审批' : '⚪ 空闲'
+        const mark = t?.status === 'running'
+          ? '🟢 运行中'
+          : (t?.status === 'approval' || t?.status === 'waiting_approval')
+            ? '🔔 待审批'
+            : '⚪ 空闲'
         const harness = t?.harness ? `[${t.harness}] ` : ''
         return `${i + 1}. ${mark} · ${harness}${cleanForChat(t?.title || t?.id || '未命名会话', 40)}`
       })
@@ -1078,22 +1083,29 @@ export class FeishuBridge {
    */
   async notifyExternalHostState({ tasks = [], approvals = [] } = {}) {
     if (this.disposed) return
-    const safeTasks = Array.isArray(tasks) ? tasks : []
-    const safeApprovals = Array.isArray(approvals) ? approvals : []
+    // Defense-in-depth member isolation: NEVER forward shared-member tasks or approvals to admin Feishu.
+    const safeTasks = (Array.isArray(tasks) ? tasks : []).filter(t => t && !t.ownerMemberId)
+    const safeApprovals = (Array.isArray(approvals) ? approvals : []).filter(a => a && !a.ownerMemberId)
     this.externalTasksSnapshot = safeTasks
 
     if (!this.transport || this.feishuStandby || !this.controlChatId) return
     const chatId = this.controlChatId
     const nowTs = this.now()
     const shouldNotifyApprovals = this.isRemoteActive() || Boolean(this.config?.notify && this.config?.notifyApprovals !== false)
-    const shouldNotifyCompletions = this.isRemoteActive() || Boolean(this.config?.notify && this.config?.notifyCompletions !== false)
+    // Honor remote disconnect ("完成不再推送；审批仍会提醒"): only push completion alerts while remote mode is active.
+    const shouldNotifyCompletions = this.isRemoteActive()
 
     const liveApprovalCodes = new Set()
     for (const appr of safeApprovals) {
       const code = String(appr?.code || '').trim().toUpperCase()
       if (!code) continue
       liveApprovalCodes.add(code)
+      const settledAt = this.settledExternalApprovals.get(code)
+      if (settledAt && nowTs - settledAt < 60_000) continue
       if (this.pending.has(code) || this.notifiedExternalApprovals.has(code)) continue
+      const isPlainQuestion = String(appr.kind || 'approval') === 'question'
+        && !appr.isCuaApproval
+        && !appr.isPlanReview
       this.notifiedExternalApprovals.set(code, {
         code,
         chatId,
@@ -1101,9 +1113,12 @@ export class FeishuBridge {
         toolName: String(appr.toolName || 'tool'),
         title: String(appr.title || appr.project || appr.harness || '外部任务'),
         harness: String(appr.harness || 'external'),
+        kind: String(appr.kind || 'approval'),
+        isPlainQuestion,
         at: nowTs,
       })
       if (shouldNotifyApprovals) {
+        const cwdVal = String(appr.cwd || '')
         const entry = {
           code,
           agentId: String(appr.agentId || ''),
@@ -1113,28 +1128,48 @@ export class FeishuBridge {
           project: String(appr.project || appr.harness || 'workspace'),
           reason: String(appr.reason || appr.command || appr.promptTitle || '请求执行工具操作'),
           kind: String(appr.kind || 'approval'),
+          isCuaApproval: Boolean(appr.isCuaApproval),
+          isPlanReview: Boolean(appr.isPlanReview),
           chatId,
           createdAt: Number(appr.createdAt) || nowTs,
           expiresAt: Number(appr.expiresAt) || (nowTs + 24 * 60 * 60 * 1000),
         }
-        const synthReq = {
-          agent: { id: entry.agentId, cwd: appr.cwd || '' },
-          toolName: entry.toolName,
-          callId: entry.callId,
-          reason: entry.reason,
+        if (isPlainQuestion) {
+          const questionText = [
+            `❓ [${appr.harness || 'AI'}] 需要你在界面上选择：${entry.title}`,
+            cleanForChat(entry.reason, 400),
+            '该交互包含多个选项，请打开手机网页端或电脑端选择对应选项。',
+          ].join('\n')
+          void this.safeSend(chatId, questionText)
+        } else {
+          const synthReq = {
+            agent: {
+              id: entry.agentId,
+              cwd: cwdVal,
+              session: { header: { cwd: cwdVal } },
+            },
+            toolName: entry.toolName,
+            callId: entry.callId,
+            reason: entry.reason,
+          }
+          const fallbackText = [
+            `🔔 [${appr.harness || 'AI'}] 需要你审批：${entry.title}`,
+            `工具：${entry.toolName}`,
+            `说明：${cleanForChat(entry.reason, 400)}`,
+            `回复 /approve ${code} 批准，或 /deny ${code} 拒绝。`,
+          ].join('\n')
+          void this.safeSendCard(chatId, this.approvalCard(entry, synthReq), fallbackText)
         }
-        const fallbackText = [
-          `🔔 [${appr.harness || 'AI'}] 需要你审批：${entry.title}`,
-          `工具：${entry.toolName}`,
-          `说明：${cleanForChat(entry.reason, 400)}`,
-          `回复 /approve ${code} 批准，或 /deny ${code} 拒绝。`,
-        ].join('\n')
-        void this.safeSendCard(chatId, this.approvalCard(entry, synthReq), fallbackText)
       }
     }
     for (const [oldCode, meta] of this.notifiedExternalApprovals.entries()) {
       if (!liveApprovalCodes.has(oldCode) && nowTs - (meta?.at || 0) > 60_000) {
         this.notifiedExternalApprovals.delete(oldCode)
+      }
+    }
+    for (const [settledCode, settledTs] of this.settledExternalApprovals.entries()) {
+      if ((!liveApprovalCodes.has(settledCode) && nowTs - settledTs > 60_000) || nowTs - settledTs > 5 * 60_000) {
+        this.settledExternalApprovals.delete(settledCode)
       }
     }
 
@@ -1802,8 +1837,8 @@ export class FeishuBridge {
         }
         case 'approve':
         case 'approve_always':
-        case 'deny':
-          await this.resolveApproval({
+        case 'deny': {
+          const apprRes = await this.resolveApproval({
             chatId,
             openId,
             code: String(value.code ?? '').toUpperCase(),
@@ -1815,10 +1850,14 @@ export class FeishuBridge {
                   : 'rejected',
             eventId: event?.messageId,
           })
+          if (apprRes && apprRes.ok === false) {
+            return toast('error', apprRes.message || '处理审批失败，该审批可能已结束或过期')
+          }
           return toast(
             'success',
             action === 'approve_always' ? '已设为总是允许' : action === 'approve' ? '已批准一次' : '已拒绝',
           )
+        }
         case 'help':
           await this.safeSendCard(chatId, this.helpCard(), HELP)
           return toast('success', '已发送帮助')
@@ -2322,7 +2361,7 @@ export class FeishuBridge {
   async resolveApproval({ chatId, openId, code, decision, eventId }) {
     if (!code) {
       await this.safeSend(chatId, '用法：/approve <code> 或 /deny <code>')
-      return
+      return { ok: false, message: '缺少审批码' }
     }
     const entry = this.pending.get(code)
     if (!entry) {
@@ -2331,7 +2370,11 @@ export class FeishuBridge {
         if (extEntry.chatId && extEntry.chatId !== chatId) {
           await this.audit?.write('approval_wrong_chat', { eventId, openId, chatId, code })
           await this.safeSend(chatId, '这个审批不属于当前聊天。')
-          return
+          return { ok: false, message: '这个审批不属于当前聊天' }
+        }
+        if (extEntry.isPlainQuestion) {
+          await this.safeSend(chatId, '该交互属于多选确认，请在手机网页端或电脑端选择对应选项。')
+          return { ok: false, message: '请在网页端或电脑端选择选项' }
         }
         const hubRes = await this.hubAgent.handleHubCommand({
           type: decision === 'rejected' ? 'deny' : 'approve',
@@ -2343,6 +2386,8 @@ export class FeishuBridge {
         })
         if (hubRes?.ok) {
           this.notifiedExternalApprovals.delete(code)
+          // 60s tombstone prevents re-sending the approval card before external harness deletes its request file
+          this.settledExternalApprovals.set(code, this.now())
           await this.safeSend(
             chatId,
             decision === 'allowed-always'
@@ -2351,18 +2396,19 @@ export class FeishuBridge {
                 ? `已批准 ${code}（仅这一次）。`
                 : `已拒绝 ${code}。`,
           )
-        } else {
-          await this.safeSend(chatId, `处理审批 ${code} 失败：${hubRes?.error || '该审批可能已结束或过期'}`)
+          return { ok: true }
         }
-        return
+        const errMsg = hubRes?.error || '该审批可能已结束或过期'
+        await this.safeSend(chatId, `处理审批 ${code} 失败：${errMsg}`)
+        return { ok: false, message: errMsg }
       }
       await this.safeSend(chatId, '这个审批码不存在或已过期。')
-      return
+      return { ok: false, message: '这个审批码不存在或已过期' }
     }
     if (entry.chatId !== chatId) {
       await this.audit?.write('approval_wrong_chat', { eventId, openId, chatId, code })
       await this.safeSend(chatId, '这个审批不属于当前聊天。')
-      return
+      return { ok: false, message: '这个审批不属于当前聊天' }
     }
     const before = entry.settled
     if (entry.kind === 'question' && entry.cuaIntent && entry.questions?.[0]?.id) {
@@ -2375,13 +2421,13 @@ export class FeishuBridge {
       this.settle(entry, { answers: [{ id: entry.questions[0].id, selected: [val] }] }, 'user')
     } else if (entry.kind === 'question') {
       await this.safeSend(chatId, '该交互属于选项确认，请在手机网页端或电脑端选择对应选项。')
-      return
+      return { ok: false, message: '请在网页端选择对应选项' }
     } else {
       this.settle(entry, decision, 'user')
     }
     if (before) {
       await this.safeSend(chatId, '这个审批已经处理过了。')
-      return
+      return { ok: false, message: '这个审批已经处理过了' }
     }
     await this.audit?.write('approval_decided', {
       eventId,
@@ -2399,6 +2445,7 @@ export class FeishuBridge {
           ? `已批准 ${code}（仅这一次）。`
           : `已拒绝 ${code}。`,
     )
+    return { ok: true }
   }
 
   settle(entry, outcome, reason) {

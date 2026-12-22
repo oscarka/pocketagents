@@ -933,6 +933,15 @@ export function createHubServer({
     return false
   }
 
+  const effectiveTrustProxy = trustProxy !== undefined
+    ? Boolean(trustProxy)
+    : (
+      process.env.TRUST_PROXY === '1'
+      || process.env.TRUST_PROXY === 'true'
+      || Boolean(process.env.K_SERVICE)
+      || Boolean(process.env.RAILWAY_ENVIRONMENT)
+    )
+
   async function dispatchRequest({
     method = 'GET',
     url = '/',
@@ -943,9 +952,12 @@ export function createHubServer({
     remoteAddress = '',
     signal = null,
   }) {
-    const protoHeader = String(headers['x-forwarded-proto'] ?? headers['X-Forwarded-Proto'] ?? '')
-      .split(',')[0]
-      .trim()
+    const protoHeader = effectiveTrustProxy
+      ? String(headers['x-forwarded-proto'] ?? headers['X-Forwarded-Proto'] ?? '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase()
+      : ''
     const scheme = protoHeader === 'https' ? 'https' : 'http'
     const urlObj = new URL(url || '/', `${scheme}://${headers.host || 'localhost'}`)
     const pathname = urlObj.pathname
@@ -1343,7 +1355,7 @@ export function createHubServer({
     }
 
     // One-line Host Install Script served directly from the Hub (pre-fills this Hub's origin URL)
-    if (method === 'GET' && (pathname === '/install.sh' || pathname === '/connect-host.sh')) {
+    if (readMethod === 'GET' && (pathname === '/install.sh' || pathname === '/connect-host.sh')) {
       const rawPub = String(process.env.PUBLIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN || '').trim().replace(/\/+$/, '')
       const configuredPublicUrl = rawPub
         ? (/^https?:\/\//i.test(rawPub) ? rawPub : `https://${rawPub}`)
@@ -1361,15 +1373,15 @@ export function createHubServer({
         return {
           status: 200,
           headers: { 'content-type': 'text/x-shellscript; charset=utf-8', 'cache-control': 'no-store' },
-          body: injected,
+          body: method === 'HEAD' ? '' : injected,
         }
       } catch {
-        return { status: 404, body: '#!/usr/bin/env bash\necho "install script not found"\nexit 1\n' }
+        return { status: 404, body: method === 'HEAD' ? '' : '#!/usr/bin/env bash\necho "install script not found"\nexit 1\n' }
       }
     }
 
     // One-line Windows PowerShell Host Install Script (supports both `-Code` scriptblock & legacy `?code=`)
-    if (method === 'GET' && (pathname === '/install.ps1' || pathname === '/connect-host.ps1')) {
+    if (readMethod === 'GET' && (pathname === '/install.ps1' || pathname === '/connect-host.ps1')) {
       const rawPub = String(process.env.PUBLIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN || '').trim().replace(/\/+$/, '')
       const configuredPublicUrl = rawPub
         ? (/^https?:\/\//i.test(rawPub) ? rawPub : `https://${rawPub}`)
@@ -1381,17 +1393,17 @@ export function createHubServer({
       const rawCode = String(urlObj.searchParams.get('code') || '').trim().toUpperCase()
       const safeCode = /^[A-Z0-9-]{4,32}$/.test(rawCode) ? rawCode : ''
       try {
-        const rawScript = (await readFile(CONNECT_PS1_SCRIPT_PATH, 'utf8')).replace(/^\uFEFF/, '')
+        const rawScript = (await readFile(CONNECT_PS1_SCRIPT_PATH, 'utf8')).replace(/^\uFEFF+/, '')
         const injected = rawScript
           .replace('$DEFAULT_HUB_URL = ""', `$DEFAULT_HUB_URL = "${originUrl}"`)
           .replace('$DEFAULT_JOIN_CODE = ""', `$DEFAULT_JOIN_CODE = "${safeCode}"`)
         return {
           status: 200,
           headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-          body: injected,
+          body: method === 'HEAD' ? '' : injected,
         }
       } catch {
-        return { status: 404, body: 'Write-Host "install.ps1 not found" -ForegroundColor Red\n' }
+        return { status: 404, body: method === 'HEAD' ? '' : 'Write-Host "install.ps1 not found" -ForegroundColor Red\n' }
       }
     }
 
@@ -4418,7 +4430,7 @@ export function createHubServer({
       }).finally(() => {
         res.removeListener('close', abortOnClientClose)
       })
-      const baseSecHeaders = buildSecurityResponseHeaders(req.headers)
+      const baseSecHeaders = buildSecurityResponseHeaders(req.headers, { trustProxy: effectiveTrustProxy })
       const isHeadReq = req.method === 'HEAD'
       if (result.json !== undefined) {
         await sendJson(res, result.status, result.json, req.headers, result.headers)
@@ -4596,7 +4608,7 @@ export function createHubServer({
             return {
               status: 413,
               ok: false,
-              headers: new Headers(buildSecurityResponseHeaders(headers)),
+              headers: new Headers(buildSecurityResponseHeaders(headers, { trustProxy: effectiveTrustProxy })),
               async json() { return { ok: false, error: 'Payload too large' } },
               async text() { return JSON.stringify({ ok: false, error: 'Payload too large' }) },
               async arrayBuffer() { return new ArrayBuffer(0) },
@@ -4610,7 +4622,7 @@ export function createHubServer({
             return {
               status: 400,
               ok: false,
-              headers: new Headers(buildSecurityResponseHeaders(headers)),
+              headers: new Headers(buildSecurityResponseHeaders(headers, { trustProxy: effectiveTrustProxy })),
               async json() { return { ok: false, error: 'Invalid JSON body' } },
               async text() { return JSON.stringify({ ok: false, error: 'Invalid JSON body' }) },
               async arrayBuffer() { return new ArrayBuffer(0) },
@@ -4624,7 +4636,7 @@ export function createHubServer({
           return {
             status,
             ok: false,
-            headers: new Headers(buildSecurityResponseHeaders(headers)),
+            headers: new Headers(buildSecurityResponseHeaders(headers, { trustProxy: effectiveTrustProxy })),
             async json() { return { ok: false, error: msg } },
             async text() { return JSON.stringify({ ok: false, error: msg }) },
             async arrayBuffer() { return new ArrayBuffer(0) },
@@ -4678,7 +4690,7 @@ export function createHubServer({
       return {
         status: out.status,
         ok: out.status >= 200 && out.status < 300,
-        headers: new Headers({ ...buildSecurityResponseHeaders(headers), ...(out.headers || {}) }),
+        headers: new Headers({ ...buildSecurityResponseHeaders(headers, { trustProxy: effectiveTrustProxy }), ...(out.headers || {}) }),
         async json() {
           if (out.json !== undefined) return out.json
           return JSON.parse(out.body || '{}')
@@ -5268,11 +5280,21 @@ function renderShareReplayHtml(share) {
 </html>`
 }
 
-function buildSecurityResponseHeaders(reqHeaders = {}) {
-  const proto = String(reqHeaders?.['x-forwarded-proto'] ?? reqHeaders?.['X-Forwarded-Proto'] ?? '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase()
+function buildSecurityResponseHeaders(reqHeaders = {}, { trustProxy } = {}) {
+  const allowProxy = trustProxy !== undefined
+    ? Boolean(trustProxy)
+    : (
+      process.env.TRUST_PROXY === '1'
+      || process.env.TRUST_PROXY === 'true'
+      || Boolean(process.env.K_SERVICE)
+      || Boolean(process.env.RAILWAY_ENVIRONMENT)
+    )
+  const proto = allowProxy
+    ? String(reqHeaders?.['x-forwarded-proto'] ?? reqHeaders?.['X-Forwarded-Proto'] ?? '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase()
+    : ''
   return {
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'DENY',

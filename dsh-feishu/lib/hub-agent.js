@@ -2529,6 +2529,7 @@ export class HubAgent {
       }
       bridgeState.supportsMemberIsolation = true
       const adminOnlyTasks = (bridgeState.tasks || []).filter(t => !t?.ownerMemberId)
+      const adminOnlyApprovals = (bridgeState.approvals || []).filter(a => !a?.ownerMemberId)
       bridgeState.taskCount = adminOnlyTasks.length
       bridgeState.runningCount = adminOnlyTasks.filter(t => t.status === 'running').length
       bridgeState.workspaces = [...wsSet]
@@ -2656,11 +2657,6 @@ export class HubAgent {
           execImpl: this.execImpl,
         })
       } catch { }
-      // Forward external-harness tasks & approvals to standalone FeishuBridge when FeishuTransport is active
-      void this.bridge?.notifyExternalHostState?.({
-        tasks: bridgeState.tasks || [],
-        approvals: bridgeState.approvals || [],
-      })
       // Fast pre-check BEFORE compacting + 19-regex redaction: if nothing in raw bridgeState changed
       // within the 5-min safety resync window, skip compaction & redaction completely (saves ~90% idle CPU).
       const rawBridgeSig = this.computeBridgeStateSig(bridgeState)
@@ -2926,6 +2922,12 @@ export class HubAgent {
         this.cachedPushSubscriptions = data.pushSubscriptionsBackup
       }
       await this.reconcileFeishuActiveState(data.shouldConnectFeishu !== false, data.activeHostId)
+      // Forward admin-only external-harness tasks & approvals AFTER active/standby Feishu state is reconciled
+      // (prevents standby multi-host boot race and prevents leaking member-isolated sessions/approvals to admin Feishu).
+      void this.bridge?.notifyExternalHostState?.({
+        tasks: adminOnlyTasks,
+        approvals: adminOnlyApprovals,
+      })
       if (Array.isArray(data.commands) && data.commands.length > 0) {
         let hasFastReadCmd = false
         const receivedCmdIds = []

@@ -7,6 +7,9 @@ function extractWavPcm16(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 44) return null
   if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null
   let offset = 12
+  let hasFmt = false
+  let audioFormat = 0
+  let bitsPerSample = 0
   let sampleRate = 24000
   let numChannels = 1
   while (offset + 8 <= buf.length) {
@@ -14,9 +17,13 @@ function extractWavPcm16(buf) {
     const chunkSize = buf.readUInt32LE(offset + 4)
     const dataStart = offset + 8
     if (chunkId === 'fmt ' && dataStart + 16 <= buf.length) {
+      hasFmt = true
+      audioFormat = buf.readUInt16LE(dataStart)
       numChannels = Math.max(1, buf.readUInt16LE(dataStart + 2))
       sampleRate = Math.max(8000, buf.readUInt32LE(dataStart + 4))
+      bitsPerSample = buf.readUInt16LE(dataStart + 14)
     } else if (chunkId === 'data') {
+      if (!hasFmt || audioFormat !== 1 || bitsPerSample !== 16) return null
       const end = Math.min(buf.length, dataStart + chunkSize)
       let pcm = buf.subarray(dataStart, end)
       if (numChannels > 1) {
@@ -34,13 +41,16 @@ function extractWavPcm16(buf) {
   return null
 }
 
-function resolveDashScopeTtsUrl(rawBaseUrl = '') {
+export function resolveDashScopeMultimodalUrl(rawBaseUrl = '') {
   const clean = String(rawBaseUrl || '').trim().replace(/\/+$/, '')
   if (clean && /\/multimodal-generation\/generation$/i.test(clean)) return clean
   if (clean && /dashscope-intl\.aliyuncs\.com/i.test(clean)) {
     return 'https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
   }
-  if (clean && !/dashscope\.aliyuncs\.com/i.test(clean)) {
+  if (clean && /dashscope-us\.aliyuncs\.com/i.test(clean)) {
+    return 'https://dashscope-us.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+  }
+  if (clean && !/^https?:\/\/dashscope\.aliyuncs\.com(?:\/|$)/i.test(clean)) {
     try {
       const u = new URL(clean)
       return `${u.origin}/api/v1/services/aigc/multimodal-generation/generation`
@@ -48,6 +58,8 @@ function resolveDashScopeTtsUrl(rawBaseUrl = '') {
   }
   return 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
 }
+
+const resolveDashScopeTtsUrl = resolveDashScopeMultimodalUrl
 
 const DASHSCOPE_AUDIO_HOST_RE = /(?:^|\.)(?:oss-[a-z0-9-]+\.aliyuncs\.com|dashscope[a-z0-9-]*\.aliyuncs\.com)$/i
 
@@ -74,27 +86,43 @@ export function validateAndUpgradeDashScopeAudioUrl(rawUrl = '') {
   return { ok: true, url: parsed.toString() }
 }
 
-export function splitDashScopeTtsText(text = '', maxChars = 540) {
+export function splitDashScopeTtsText(text = '', maxChars = 540, maxSegments = 12) {
   const clean = String(text || '').trim()
   if (!clean) return []
-  if (clean.length <= maxChars) return [clean]
+  const safeMaxChars = Math.max(16, Number(maxChars) || 540)
+  const safeMaxSegments = Math.max(1, Number(maxSegments) || 12)
+  if (clean.length <= safeMaxChars) return [clean]
   const chunks = []
   let rest = clean
-  while (rest.length > maxChars) {
-    const windowStr = rest.slice(0, maxChars)
+  while (rest.length > safeMaxChars && chunks.length < safeMaxSegments) {
+    const windowStr = rest.slice(0, safeMaxChars)
     let cut = -1
     for (const sep of ['\n', '。', '！', '？', '；', '. ', '! ', '? ', '，', ', ', ' ']) {
       const idx = windowStr.lastIndexOf(sep)
-      if (idx >= Math.floor(maxChars * 0.45)) {
+      if (idx >= Math.floor(safeMaxChars * 0.45)) {
         cut = idx + sep.length
         break
       }
     }
-    if (cut <= 0) cut = maxChars
+    if (cut <= 0) cut = safeMaxChars
+    // Never bisect a UTF-16 surrogate pair (e.g., emoji at boundary)
+    if (cut > 1 && cut < rest.length) {
+      const code = rest.charCodeAt(cut - 1)
+      if (code >= 0xD800 && code <= 0xDBFF) cut -= 1
+    }
     chunks.push(rest.slice(0, cut).trim())
     rest = rest.slice(cut).trim()
   }
-  if (rest) chunks.push(rest)
+  if (rest && chunks.length < safeMaxSegments) {
+    let tail = rest
+    if (tail.length > safeMaxChars) {
+      let cut = safeMaxChars
+      const code = tail.charCodeAt(cut - 1)
+      if (code >= 0xD800 && code <= 0xDBFF) cut -= 1
+      tail = tail.slice(0, cut).trim()
+    }
+    if (tail) chunks.push(tail)
+  }
   return chunks.filter(Boolean)
 }
 
@@ -681,7 +709,7 @@ async function synthesizeCloudTts({
           return { ok: false, error: this._explainVoiceError(`DashScope TTS HTTP ${resp.status}: ${errText.slice(0, 220)}`, 'dashscope') }
         }
         const data = await resp.json().catch(() => ({}))
-        const errCode = data?.code || ''
+        const errCode = data?.code !== undefined && data?.code !== null ? String(data.code).trim() : ''
         if (errCode && errCode !== '200' && errCode !== '0') {
           return { ok: false, error: this._explainVoiceError(`DashScope TTS ${errCode}: ${data?.message || ''}`.trim(), 'dashscope') }
         }

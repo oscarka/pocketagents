@@ -4,6 +4,7 @@ import { applyLangToDom, getLangPref, translateZhStringToEn } from '../utils/i18
 import {
   BUILTIN_PROVIDER_DIRECTORY,
   PROTOCOL_LABELS,
+  REALTIME_VOICE_OPTIONS,
   TTS_VOICE_OPTIONS,
   buildRoutingProfilePayload,
   computeSelectionAfterDelete,
@@ -346,7 +347,7 @@ function cloneModels(models: ModelCatalogEntry[] = []): ModelCatalogEntry[] {
   }));
 }
 
-function makeDraftFromBuiltinPreset(presetKey = 'volcengine_voice', apiKey = ''): ProviderDraft {
+function makeDraftFromBuiltinPreset(presetKey = 'dashscope', apiKey = ''): ProviderDraft {
   const preset = BUILTIN_PROVIDER_DIRECTORY.find(p => p.key === presetKey) || BUILTIN_PROVIDER_DIRECTORY[0];
   const isEn = getLangPref() === 'en';
   const baseModels = cloneModels(preset.defaultModels as ModelCatalogEntry[]);
@@ -509,7 +510,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
 
   // Quick-add inline panel state on Model Library home
   const [quickTab, setQuickTab] = useState<'builtin' | 'custom'>('builtin');
-  const [quickPresetKey, setQuickPresetKey] = useState('volcengine_voice');
+  const [quickPresetKey, setQuickPresetKey] = useState('dashscope');
   const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [quickApiKey, setQuickApiKey] = useState('');
   const [quickCustomUrl, setQuickCustomUrl] = useState('');
@@ -517,7 +518,7 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
   const [quickHelpOpen, setQuickHelpOpen] = useState(false);
 
   // Editor state
-  const [draft, setDraft] = useState<ProviderDraft>(() => makeDraftFromBuiltinPreset('volcengine_voice'));
+  const [draft, setDraft] = useState<ProviderDraft>(() => makeDraftFromBuiltinPreset('dashscope'));
   const [editingCredSummary, setEditingCredSummary] = useState('');
   const [expandedModelId, setExpandedModelId] = useState('');
   const [editorHelpOpen, setEditorHelpOpen] = useState(false);
@@ -2026,8 +2027,8 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
                         onChange={(e: any) => void onUpdatePrefs({ realtimeVoice: e.target.value })}
                       >
                         {(activeRealtimeCred.provider === 'dashscope'
-                          ? TTS_VOICE_OPTIONS.dashscope
-                          : TTS_VOICE_OPTIONS.openai_compat
+                          ? REALTIME_VOICE_OPTIONS.dashscope
+                          : REALTIME_VOICE_OPTIONS.openai_compat
                         ).map(v => (
                           <option key={v.value} value={v.value}>{v.label}</option>
                         ))}

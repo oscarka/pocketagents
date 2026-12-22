@@ -7,6 +7,7 @@
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -17,12 +18,52 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   evaluateApprovalWithPolicy,
   loadPermissionPolicySync,
 } from './permission-policy.js'
+
+const WIN_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const SYNC_SLEEP_BUF = typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null
+
+function sleepSyncBrief(ms) {
+  if (SYNC_SLEEP_BUF && typeof Atomics?.wait === 'function') {
+    try {
+      Atomics.wait(SYNC_SLEEP_BUF, 0, 0, ms)
+      return
+    } catch { }
+  }
+  const end = Date.now() + ms
+  while (Date.now() < end) { /* short fallback backoff */ }
+}
+
+export function renameSyncResilient(src, dest, { renameImpl = renameSync, copyImpl = copyFileSync, unlinkImpl = unlinkSync } = {}) {
+  const delays = [15, 35, 70, 120]
+  for (let i = 0; i <= delays.length; i += 1) {
+    try {
+      renameImpl(src, dest)
+      return
+    } catch (err) {
+      if (!WIN_RENAME_RETRY_CODES.has(err?.code)) throw err
+      if (i < delays.length) {
+        sleepSyncBrief(delays[i])
+        continue
+      }
+      copyImpl(src, dest)
+      try { unlinkImpl(src) } catch { }
+      return
+    }
+  }
+}
+
+export function isSameScriptEntryPath(scriptPath, argvPath, platform = process.platform) {
+  if (!scriptPath || !argvPath) return false
+  const a = resolve(String(scriptPath))
+  const b = resolve(String(argvPath))
+  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
 import { redactText } from './redact.js'
 
 const UNSAFE_BASH_WILDCARD_FIRST_TOKENS = new Set([
@@ -95,7 +136,7 @@ export function touchClaudeWatcherHeartbeat({
     const targetPath = join(dir, CLAUDE_WATCHER_HEARTBEAT_FILE)
     const tmpPath = `${targetPath}.tmp-${pid}-${randomBytes(6).toString('hex')}`
     writeFileSync(tmpPath, JSON.stringify({ pid, updatedAt: now }) + '\n', { mode: 0o600 })
-    renameSync(tmpPath, targetPath)
+    renameSyncResilient(tmpPath, targetPath)
     return true
   } catch {
     return false
@@ -533,7 +574,7 @@ export async function runClaudePermissionHookProcess({
   const resPath = join(dir, `res-${descriptor.code}.json`)
   const reqTmp = `${reqPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
   writeFileSync(reqTmp, JSON.stringify(descriptor, null, 2), { mode: 0o600 })
-  renameSync(reqTmp, reqPath)
+  renameSyncResilient(reqTmp, reqPath)
 
   const cleanup = () => {
     safeUnlink(reqPath)
@@ -608,7 +649,7 @@ async function readStdinAll(maxBytes = 1024 * 1024) {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
+const isMain = isSameScriptEntryPath(fileURLToPath(import.meta.url), process.argv[1])
 if (isMain) {
   const args = new Set(process.argv.slice(2))
   const fromPlugin = args.has('--from-plugin')

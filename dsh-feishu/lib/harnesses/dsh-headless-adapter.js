@@ -215,12 +215,14 @@ export function killProcessTree(proc, { platform = process.platform, spawnSyncIm
   const pid = Number(proc.pid)
   if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
     try {
-      spawnSyncImpl('taskkill', ['/F', '/T', '/PID', String(pid)], {
+      const res = spawnSyncImpl('taskkill', ['/F', '/T', '/PID', String(pid)], {
         stdio: 'ignore',
         timeout: 4000,
         windowsHide: true,
       })
-      return true
+      if (!res?.error && res?.status === 0) {
+        return true
+      }
     } catch { }
   }
   try {

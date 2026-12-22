@@ -7,6 +7,7 @@ import {
   formatFetchError,
   normalizeOpenAiCompatBaseUrl,
 } from './provider-helpers.js'
+import { resolveDashScopeMultimodalUrl } from './tts-driver.js'
 
 export const sttAndBrainDriverMethods = {
   async runSingleStt(stageCfg, { audioBase64, mimeType = 'audio/wav', language = 'zh-CN', hotwords = [], credOverride = null } = {}) {
@@ -364,12 +365,12 @@ export const sttAndBrainDriverMethods = {
       const model = rawModel && !/realtime|omni/i.test(rawModel)
         ? rawModel
         : 'qwen3-asr-flash'
-      const rawBase = String(cred.baseUrl || '').trim().replace(/\/+$/, '')
-      const url = /dashscope-intl\.aliyuncs\.com/i.test(rawBase)
-        ? 'https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
-        : 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+      const url = resolveDashScopeMultimodalUrl(cred.baseUrl)
       const audioMime = String(mimeType || 'audio/wav').split(';')[0].trim() || 'audio/wav'
-      const langCode = /^en/i.test(String(language || '')) ? 'en' : 'zh'
+      const rawLang = String(language || '').trim()
+      const explicitLang = !rawLang || /^auto$/i.test(rawLang)
+        ? ''
+        : (/^en/i.test(rawLang) ? 'en' : /^zh/i.test(rawLang) ? 'zh' : rawLang.slice(0, 8))
       let resp
       try {
         resp = await fetchWithTimeout(this.fetch, url, {
@@ -394,7 +395,7 @@ export const sttAndBrainDriverMethods = {
             parameters: {
               asr_options: {
                 enable_itn: true,
-                language: langCode,
+                ...(explicitLang ? { language: explicitLang } : {}),
               },
             },
           }),
@@ -410,8 +411,27 @@ export const sttAndBrainDriverMethods = {
         }
       }
       const latencyMs = this.now() - t0
-      const data = await resp.json().catch(() => ({}))
-      const errCode = data?.code || ''
+      const rawBody = await resp.text().catch(() => '')
+      let data = null
+      try {
+        data = rawBody ? JSON.parse(rawBody) : null
+      } catch {
+        data = null
+      }
+      if (!data || typeof data !== 'object') {
+        return {
+          ok: false,
+          provider,
+          model,
+          credId: cred.id,
+          latencyMs,
+          error: this._explainVoiceError(
+            `DashScope STT 返回非 JSON 响应 (HTTP ${resp.status}): ${rawBody.slice(0, 140)}`,
+            'dashscope',
+          ),
+        }
+      }
+      const errCode = data?.code !== undefined && data?.code !== null ? String(data.code).trim() : ''
       if (!resp.ok || (errCode && errCode !== '200' && errCode !== '0')) {
         return {
           ok: false,

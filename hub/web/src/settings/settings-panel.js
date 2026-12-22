@@ -88,6 +88,9 @@ export function computePushBadgeMeta(statusText = '') {
   if (s.includes('飞书')) {
     return { text: '飞书提醒', tone: 'amber' };
   }
+  if (s.includes('不支持') && (s.includes('华为') || s.includes('安卓'))) {
+    return { text: '暂不支持', tone: 'amber' };
+  }
   if (s.includes('不支持')) {
     return { text: '需主屏幕', tone: 'amber' };
   }

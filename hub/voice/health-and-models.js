@@ -153,33 +153,38 @@ export const healthAndModelMethods = {
       const ttsEntry = models.find(m => m && m.kind === 'tts' && m.model) || null
       const testStt = stage !== 'tts'
       const testTts = stage === 'tts' || (!stage && Boolean(ttsEntry))
-      let sttRes = null
-      let ttsRes = null
 
-      if (testStt) {
-        const { probeStreamingCredential } = await import('../voice-stream-gateway.js')
-        const sttModel = String(sttEntry?.model || 'qwen3-asr-flash-realtime').trim() || 'qwen3-asr-flash-realtime'
-        sttRes = await probeStreamingCredential(cred, {
-          modelOverride: sttModel,
-          ...(this.connectWs ? { connectWs: this.connectWs } : {}),
-          now: this.now,
-        })
-      }
-      if (testTts) {
-        const ttsModel = String(ttsEntry?.model || 'qwen3-tts-flash').trim() || 'qwen3-tts-flash'
-        const rawTtsVoice = String(ttsEntry?.voice || cred.defaultVoice || '').trim()
-        const ttsVoice = !rawTtsVoice || /^tina$/i.test(rawTtsVoice) ? 'Cherry' : rawTtsVoice
-        ttsRes = await this.runTts({
-          text: '测试成功',
-          stageOverride: {
-            provider: 'dashscope',
-            credId: cred.id,
-            model: ttsModel,
-            voice: ttsVoice,
-          },
-          credOverride: cred,
-        })
-      }
+      const sttPromise = testStt
+        ? (async () => {
+          const { probeStreamingCredential } = await import('../voice-stream-gateway.js')
+          const sttModel = String(sttEntry?.model || 'qwen3-asr-flash-realtime').trim() || 'qwen3-asr-flash-realtime'
+          return probeStreamingCredential(cred, {
+            modelOverride: sttModel,
+            ...(this.connectWs ? { connectWs: this.connectWs } : {}),
+            now: this.now,
+          })
+        })()
+        : Promise.resolve(null)
+
+      const ttsPromise = testTts
+        ? (async () => {
+          const ttsModel = String(ttsEntry?.model || 'qwen3-tts-flash').trim() || 'qwen3-tts-flash'
+          const rawTtsVoice = String(ttsEntry?.voice || cred.defaultVoice || '').trim()
+          const ttsVoice = !rawTtsVoice || /^tina$/i.test(rawTtsVoice) || /^alloy$/i.test(rawTtsVoice) ? 'Cherry' : rawTtsVoice
+          return this.runTts({
+            text: '测试成功',
+            stageOverride: {
+              provider: 'dashscope',
+              credId: cred.id,
+              model: ttsModel,
+              voice: ttsVoice,
+            },
+            credOverride: cred,
+          })
+        })()
+        : Promise.resolve(null)
+
+      const [sttRes, ttsRes] = await Promise.all([sttPromise, ttsPromise])
 
       const sttErr = sttRes && !sttRes.ok ? this._explainVoiceError(sttRes.error, 'dashscope') : ''
       const ttsErr = ttsRes && !ttsRes.ok ? this._explainVoiceError(ttsRes.error, 'dashscope') : ''
@@ -209,19 +214,22 @@ export const healthAndModelMethods = {
             summary: `听写连通 (${sttRes.latencyMs}ms)，但播报失败：${ttsErr}`,
           }
         }
+        const combinedErr = ttsRes.ok
+          ? sttErr
+          : `听写失败：${sttErr}${ttsErr ? `；播报失败：${ttsErr}` : ''}`
         return {
           ok: false,
           partialOk: Boolean(ttsRes.ok),
           provider,
-          latencyMs: sttRes.latencyMs || ttsRes.latencyMs || 0,
+          latencyMs: Math.max(sttRes.latencyMs || 0, ttsRes.latencyMs || 0),
           asrOk: false,
           ttsOk: Boolean(ttsRes.ok),
           audioBase64: ttsRes.ok ? (ttsRes.audioBase64 || '') : '',
           mimeType: ttsRes.ok ? (ttsRes.mimeType || 'audio/wav') : '',
-          error: sttErr,
+          error: combinedErr,
           summary: ttsRes.ok
             ? `播报连通 (${ttsRes.latencyMs}ms)，但听写失败：${sttErr}`
-            : `听写失败：${sttErr}`,
+            : combinedErr,
         }
       }
       if (ttsRes) {

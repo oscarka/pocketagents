@@ -1,4 +1,4 @@
-﻿﻿# PocketAgents — Windows Native Host Enrollment & Background Daemon Setup
+﻿# PocketAgents — Windows Native Host Enrollment & Background Daemon Setup
 # Recommended 1-line PowerShell (keeps pairing code out of URL access logs):
 #   & ([scriptblock]::Create((irm "https://<your-hub>/install.ps1"))) -Code "ABCD-1234"
 # Or local execution:
@@ -16,18 +16,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$Script:IsFileRun = [bool]$PSCommandPath
 try {
   [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
   $OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 
-# Clear transient sandbox/IDE proxy variables so the daemon connects directly to Hub & local harnesses
-foreach ($proxyVar in @(
-  "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
-  "ALL_PROXY", "all_proxy", "RPC_PROXY_DEST_OVERRIDE",
-  "RPC_PROXY_HEADER_AS_EXTENSION", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"
+# Only clear transient IDE RPC overrides at top; preserve HTTP_PROXY/HTTPS_PROXY so git clone & npm install work behind proxies
+foreach ($ideVar in @(
+  "RPC_PROXY_DEST_OVERRIDE", "RPC_PROXY_HEADER_AS_EXTENSION",
+  "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"
 )) {
-  Remove-Item "Env:$proxyVar" -ErrorAction SilentlyContinue
+  Remove-Item "Env:$ideVar" -ErrorAction SilentlyContinue
+}
+
+function Fail-Setup([string]$Message, [int]$ExitCode = 1) {
+  Write-Host "❌ $Message" -ForegroundColor Red
+  if ($Script:IsFileRun) {
+    exit $ExitCode
+  }
+  $global:LASTEXITCODE = $ExitCode
+  throw $Message
 }
 
 # Dynamically injected by GET /install.ps1 (never hardcode private Hub URLs in source)
@@ -106,7 +115,7 @@ if (Test-Path $EnvFile) {
     if ($line -match '^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
       $k = $Matches[1]
       $v = $Matches[2].Trim()
-      if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+      if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
         $v = $v.Substring(1, $v.Length - 2)
       }
       $Existing[$k] = $v
@@ -142,9 +151,8 @@ $HubUrl = (Strip-Newlines $(
 )).TrimEnd("/")
 
 if (-not $HubUrl) {
-  Write-Host "❌ 未指定总控台地址 (FEISHU_HUB_URL)。" -ForegroundColor Red
   Write-Host "   请打开总控台网页 →「添加电脑」→ 切换到「Windows (PowerShell)」复制一键安装命令。"
-  exit 1
+  Fail-Setup "未指定总控台地址 (FEISHU_HUB_URL)。"
 }
 
 $JoinCode = Strip-Newlines $(
@@ -175,24 +183,21 @@ if ($JoinCode) {
   try {
     $joinResp = Invoke-RestMethod -Uri "$HubUrl/api/hosts/join" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($joinPayload)) -TimeoutSec 20
   } catch {
-    Write-Host "❌ 配对码接入失败：$($_.Exception.Message)" -ForegroundColor Red
-    exit 1
+    Fail-Setup "配对码接入失败：$($_.Exception.Message)"
   }
 
   $extracted = Strip-Newlines ([string]$joinResp.hostToken)
   if (-not $extracted -or ($extracted -notmatch '^hst_[0-9a-f]{48}$')) {
     $errDetail = if ($joinResp.error) { $joinResp.error } else { "返回凭证格式异常" }
-    Write-Host "❌ 配对码接入失败：$errDetail" -ForegroundColor Red
-    exit 1
+    Fail-Setup "配对码接入失败：$errDetail"
   }
   $HubToken = $extracted
   Write-Host "✅ 配对成功！已获取本机专属独立凭证 ($($HubToken.Substring(0, 10))...)" -ForegroundColor Green
 }
 
 if (-not $HubToken) {
-  Write-Host "❌ 未提供配对码 (-Code) 或访问凭证 (-Token)。" -ForegroundColor Red
   Write-Host "   推荐用法: powershell -ExecutionPolicy Bypass -File .\connect-host.ps1 -Url $HubUrl -Code 网页上的配对码"
-  exit 1
+  Fail-Setup "未提供配对码 (-Code) 或访问凭证 (-Token)。"
 }
 
 # Detect installed AI coding harnesses on Windows
@@ -299,8 +304,7 @@ if (-not $ScriptDir) {
   $RepoUrl = if ($env:DSH_REPO_URL) { $env:DSH_REPO_URL } else { "https://github.com/oscarka/pocketagents.git" }
   $GitCmd = Get-Command git -ErrorAction SilentlyContinue
   if (-not $GitCmd) {
-    Write-Host "❌ 未找到 git，请先安装 Git for Windows 或运行 winget install Git.Git" -ForegroundColor Red
-    exit 1
+    Fail-Setup "未找到 git，请先安装 Git for Windows 或运行 winget install Git.Git"
   }
   if (Test-Path (Join-Path $RepoDir ".git")) {
     Write-Host "📦 正在更新本地客户端仓库 ($RepoDir)..."
@@ -313,8 +317,7 @@ if (-not $ScriptDir) {
     if (Test-Path $RepoDir) { Remove-Item $RepoDir -Recurse -Force }
     & git clone --depth 1 $RepoUrl $RepoDir
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $RepoDir "dsh-feishu\daemon.mjs"))) {
-      Write-Host "❌ 下载 PocketAgents 代码失败（git clone exit $LASTEXITCODE）。请检查网络或代理设置后重试。" -ForegroundColor Red
-      exit 1
+      Fail-Setup "下载 PocketAgents 代码失败（git clone exit $LASTEXITCODE）。请检查网络或代理设置后重试。"
     }
   }
   $ScriptDir = $RepoDir
@@ -366,8 +369,7 @@ if (-not $NodeBin) {
   }
 }
 if (-not $NodeBin) {
-  Write-Host "❌ 未找到 Node.js 或 DeepSeek Harness 桌面端。请先安装 Node.js (>=20)：winget install OpenJS.NodeJS.LTS" -ForegroundColor Red
-  exit 1
+  Fail-Setup "未找到 Node.js 或 DeepSeek Harness 桌面端。请先安装 Node.js (>=20)：winget install OpenJS.NodeJS.LTS"
 }
 
 # Register DSH Desktop bidirectional bridge (uses NTFS junction on Windows — zero Admin required)
@@ -397,16 +399,26 @@ foreach ($staleVar in @("FEISHU_HUB_URL", "FEISHU_HUB_TOKEN", "FEISHU_HOST_ID", 
 
 # Verify one-shot sync before backgrounding (must succeed before reporting victory)
 Write-Host "🔄 正在验证与总控台的首次状态同步..."
+$SavedProxyVars = @{}
+foreach ($pVar in @("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")) {
+  $curVal = [Environment]::GetEnvironmentVariable($pVar, "Process")
+  if ($null -ne $curVal) {
+    $SavedProxyVars[$pVar] = $curVal
+    Remove-Item "Env:$pVar" -ErrorAction SilentlyContinue
+  }
+}
 try {
   if ($UseElectronNode) { $env:ELECTRON_RUN_AS_NODE = "1" }
   & $NodeBin $DaemonScript --once
   $onceExit = $LASTEXITCODE
 } finally {
   if ($UseElectronNode) { Remove-Item "Env:ELECTRON_RUN_AS_NODE" -ErrorAction SilentlyContinue }
+  foreach ($kv in $SavedProxyVars.GetEnumerator()) {
+    [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "Process")
+  }
 }
 if ($onceExit -ne 0) {
-  Write-Host "❌ 首次连接总控台失败 (exit $onceExit)，请检查上方日志与网络连通性。" -ForegroundColor Red
-  exit $onceExit
+  Fail-Setup "首次连接总控台失败 (exit $onceExit)，请检查上方日志与网络连通性。" $onceExit
 }
 
 if ($NoService) {
@@ -441,15 +453,25 @@ WshShell.Run """$SafeVbsCmd""", 0, False
 "@
 [System.IO.File]::WriteAllText($VbsLauncher, $VbsContent, [System.Text.Encoding]::Unicode)
 
-# Register login auto-start: prefer Register-ScheduledTask (native space/Unicode-safe), fallback to Startup folder
+# Register login auto-start: prefer Register-ScheduledTask (native space/Unicode-safe, scoped to current non-admin user), fallback to Startup folder
 $AutoStartMode = "Startup 文件夹"
 $TaskRegistered = $false
 try {
   if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
+    $CurrentTaskUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$VbsLauncher`""
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $trigger = if ($CurrentTaskUser) {
+      New-ScheduledTaskTrigger -AtLogOn -User $CurrentTaskUser
+    } else {
+      New-ScheduledTaskTrigger -AtLogOn
+    }
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force -ErrorAction Stop | Out-Null
+    if ($CurrentTaskUser) {
+      $principal = New-ScheduledTaskPrincipal -UserId $CurrentTaskUser -LogonType Interactive -RunLevel Limited
+      Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+    } else {
+      Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force -ErrorAction Stop | Out-Null
+    }
     $TaskRegistered = $true
     $AutoStartMode = "Windows 计划任务 ($TaskName)"
   }

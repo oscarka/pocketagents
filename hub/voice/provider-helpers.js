@@ -3,29 +3,60 @@ import dns from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
-import { assertSafeVoiceTargetUrl, getCachedSafeVoiceIpv4, isBlockedVoiceBaseUrl } from '../voice-vault.js'
+import {
+  assertSafeVoiceTargetUrl,
+  getCachedSafeVoiceIpv4,
+  isBlockedVoiceBaseUrl,
+  isBlockedVoiceIp,
+} from '../voice-vault.js'
 import { DEFAULT_HTTP_TIMEOUT_MS } from './audio-and-pin.js'
 
-function ipv4FirstCachedLookup(hostname, options, callback) {
-  const cb = typeof options === 'function' ? options : callback
-  const opts = typeof options === 'function' ? {} : (options || {})
-  const cachedIpv4 = getCachedSafeVoiceIpv4(hostname)
-  if (cachedIpv4) {
-    if (opts.all) {
-      queueMicrotask(() => cb(null, [{ address: cachedIpv4, family: 4 }]))
-    } else {
-      queueMicrotask(() => cb(null, cachedIpv4, 4))
-    }
-    return
-  }
-  dns.lookup(hostname, { ...opts, family: 4 }, (err4, addr4, fam4) => {
-    if (!err4) {
-      cb(null, addr4, fam4)
+function makeIpv4FirstCachedLookup(allowLocalOverride) {
+  return function ipv4FirstCachedLookup(hostname, options, callback) {
+    const cb = typeof options === 'function' ? options : callback
+    const opts = typeof options === 'function' ? {} : (options || {})
+    const lookupOpts = allowLocalOverride === undefined ? undefined : { allowLocal: allowLocalOverride }
+    const cachedIpv4 = getCachedSafeVoiceIpv4(hostname, lookupOpts)
+    if (cachedIpv4) {
+      if (allowLocalOverride === false && isBlockedVoiceIp(cachedIpv4, { allowLocal: false })) {
+        queueMicrotask(() => cb(new Error(`Blocked Voice API URL resolving to disallowed IP (${cachedIpv4})`)))
+        return
+      }
+      if (opts.all) {
+        queueMicrotask(() => cb(null, [{ address: cachedIpv4, family: 4 }]))
+      } else {
+        queueMicrotask(() => cb(null, cachedIpv4, 4))
+      }
       return
     }
-    dns.lookup(hostname, opts, cb)
-  })
+    const validateAndCallback = (err, addr, fam) => {
+      if (err) {
+        cb(err)
+        return
+      }
+      if (allowLocalOverride === false) {
+        const list = Array.isArray(addr) ? addr.map(a => a?.address) : [addr]
+        for (const ip of list) {
+          if (ip && isBlockedVoiceIp(ip, { allowLocal: false })) {
+            cb(new Error(`Blocked Voice API URL resolving to disallowed IP (${ip})`))
+            return
+          }
+        }
+      }
+      cb(null, addr, fam)
+    }
+    dns.lookup(hostname, { ...opts, family: 4 }, (err4, addr4, fam4) => {
+      if (!err4) {
+        validateAndCallback(null, addr4, fam4)
+        return
+      }
+      dns.lookup(hostname, opts, validateAndCallback)
+    })
+  }
 }
+
+const ipv4FirstCachedLookup = makeIpv4FirstCachedLookup(undefined)
+const ipv4FirstPublicOnlyLookup = makeIpv4FirstCachedLookup(false)
 
 const VOICE_HTTP_AGENT = new http.Agent({
   keepAlive: true,
@@ -44,6 +75,25 @@ const VOICE_HTTPS_AGENT = new https.Agent({
   maxCachedSessions: 64,
   timeout: 90_000,
   lookup: ipv4FirstCachedLookup,
+})
+
+const VOICE_PUBLIC_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+  timeout: 90_000,
+  lookup: ipv4FirstPublicOnlyLookup,
+})
+
+const VOICE_PUBLIC_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+  maxCachedSessions: 32,
+  timeout: 90_000,
+  lookup: ipv4FirstPublicOnlyLookup,
 })
 
 const prewarmLastAt = new Map()
@@ -88,7 +138,9 @@ function sendKeepAliveHttpRequest(urlStr, options = {}, timeoutMs = DEFAULT_HTTP
     }
 
     const mod = isHttps ? https : http
-    const agent = isHttps ? VOICE_HTTPS_AGENT : VOICE_HTTP_AGENT
+    const agent = options.allowLocal === false
+      ? (isHttps ? VOICE_PUBLIC_HTTPS_AGENT : VOICE_PUBLIC_HTTP_AGENT)
+      : (isHttps ? VOICE_HTTPS_AGENT : VOICE_HTTP_AGENT)
     let settled = false
     let timer = null
 
@@ -298,6 +350,67 @@ export function formatFetchError(err) {
   return String(detail)
 }
 
+function wrapResponseWithMaxBytes(resp, maxBytes) {
+  if (!resp || !(Number(maxBytes) > 0)) return resp
+  const limit = Number(maxBytes)
+  const contentLen = Number(resp.headers?.get?.('content-length') || 0)
+  if (Number.isFinite(contentLen) && contentLen > limit) {
+    try { void resp.body?.cancel?.() } catch { }
+    throw new Error(`Voice API response exceeds ${limit} bytes limit`)
+  }
+  let cachedBufPromise = null
+  const readBoundedBuffer = async () => {
+    if (cachedBufPromise) return cachedBufPromise
+    cachedBufPromise = (async () => {
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader()
+        const chunks = []
+        let total = 0
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value)
+            total += chunk.length
+            if (total > limit) {
+              await reader.cancel().catch(() => { })
+              throw new Error(`Voice API response exceeds ${limit} bytes limit`)
+            }
+            chunks.push(chunk)
+          }
+        } finally {
+          reader.releaseLock?.()
+        }
+        return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+      }
+      const ab = await resp.arrayBuffer()
+      const buf = Buffer.from(ab)
+      if (buf.length > limit) {
+        throw new Error(`Voice API response exceeds ${limit} bytes limit`)
+      }
+      return buf
+    })()
+    return cachedBufPromise
+  }
+  return {
+    ok: resp.ok,
+    status: resp.status,
+    headers: resp.headers,
+    async arrayBuffer() {
+      const buf = await readBoundedBuffer()
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+    },
+    async text() {
+      const buf = await readBoundedBuffer()
+      return buf.toString('utf8')
+    },
+    async json() {
+      const buf = await readBoundedBuffer()
+      return JSON.parse(buf.toString('utf8'))
+    },
+  }
+}
+
 export async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
   const isLiveFetch = fetchImpl === globalThis.fetch
   const ssrfOpts = {
@@ -313,8 +426,9 @@ export async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs =
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   timer.unref?.()
   try {
-    const { allowLocal: _al, maxBytes: _mb, ...fetchOpts } = options || {}
-    return await fetchImpl(url, { ...fetchOpts, redirect: 'error', signal: ctrl.signal })
+    const { allowLocal: _al, maxBytes, ...fetchOpts } = options || {}
+    const resp = await fetchImpl(url, { ...fetchOpts, redirect: 'error', signal: ctrl.signal })
+    return Number(maxBytes) > 0 ? wrapResponseWithMaxBytes(resp, Number(maxBytes)) : resp
   } finally {
     clearTimeout(timer)
   }

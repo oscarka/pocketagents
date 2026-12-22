@@ -7,12 +7,11 @@ export function TopBar() {
     active: Boolean((window as any).__dshWalkModeOpen),
     phase: 'idle',
   });
-  const [hubStateLoaded, setHubStateLoaded] = useState<boolean>(() =>
-    Boolean((window as any).__dshLastHubState),
+  const [hubRole, setHubRole] = useState<string>(() =>
+    String((window as any).__dshLastHubState?.role || ''),
   );
-  const [isMemberRole, setIsMemberRole] = useState<boolean>(() =>
-    (window as any).__dshLastHubState?.role === 'member',
-  );
+  const isMemberRole = hubRole === 'member';
+  const isAdminRole = hubRole === 'admin';
   const [memberHostCount, setMemberHostCount] = useState<number>(() =>
     Array.isArray((window as any).__dshLastHubState?.hosts) ? (window as any).__dshLastHubState.hosts.length : 0,
   );
@@ -36,8 +35,7 @@ export function TopBar() {
     };
     const onHubState = (ev: any) => {
       const st = ev?.detail || (window as any).__dshLastHubState;
-      if (st) setHubStateLoaded(true);
-      setIsMemberRole(st?.role === 'member');
+      setHubRole(String(st?.role || ''));
       setMemberHostCount(Array.isArray(st?.hosts) ? st.hosts.length : 0);
     };
     window.addEventListener('dsh:walk-state', onWalkState);
@@ -51,10 +49,12 @@ export function TopBar() {
   useEffect(() => {
     const lang = getLangPref();
     if (lang === 'en') {
-      const el = document.getElementById('mobileTopHostBtn');
-      if (el) applyLangToDom(el, lang);
+      for (const id of ['mobileTopHostBtn', 'wechatBrowserBanner', 'lanModeBanner']) {
+        const el = document.getElementById(id);
+        if (el) applyLangToDom(el, lang);
+      }
     }
-  }, [isMemberRole, memberHostCount]);
+  }, [hubRole, memberHostCount, lanBannerDismissed]);
 
   return (
     <Fragment>
@@ -168,8 +168,8 @@ export function TopBar() {
         </div>
       )}
 
-      {/* 仅局域网模式红绿灯状态条（确认非共享成员后显示，不向成员闪出管理员提示） */}
-      {isPlainHttpLan && !lanBannerDismissed && hubStateLoaded && !isMemberRole && (
+      {/* 仅局域网模式红绿灯状态条（仅已登录管理员且非微信叠层时显示，退登或共享成员绝不闪出） */}
+      {isPlainHttpLan && !isWechatInApp && !lanBannerDismissed && isAdminRole && (
         <div id="lanModeBanner" class="lan-mode-banner">
           <span class="lan-mode-text">
             🏠 <strong>仅局域网模式</strong>（同 Wi-Fi 看任务与审批 · 手机语音与锁屏推送需升级 Railway 固定公网）
