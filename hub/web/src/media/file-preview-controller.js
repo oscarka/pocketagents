@@ -1311,7 +1311,7 @@ export function createFilePreviewController(deps = {}) {
         ? buildSandboxedHtmlSrcdoc(preview.content || '', {
           hostId: host.hostId,
           relPath: preview.relPath || preview.name || '',
-          cwd: fileProjectCwd || found.session?.cwd || '',
+          cwd: preview.cwd || found.session?.cwd || fileProjectCwd || '',
           agentId: preview.agentId || found.session?.id || '',
           mediaTicket: preview._sandboxMediaTicket || preview.sandboxMediaTicket || '',
           origin: locationRef ? locationRef.origin : '',

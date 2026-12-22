@@ -10,7 +10,65 @@ import {
   sign,
   verify,
 } from 'node:crypto'
-import { assertSafeVoiceTargetUrl } from './voice-vault.js'
+import { fetchWithTimeout } from './voice/provider-helpers.js'
+
+const ALLOWED_WEB_PUSH_HOST_PATTERNS = [
+  /^fcm\.googleapis\.com$/,
+  /^[a-z0-9.-]+\.fcm\.googleapis\.com$/,
+  /^[a-z0-9.-]+\.push\.apple\.com$/,
+  /^push\.apple\.com$/,
+  /^[a-z0-9.-]+\.push\.services\.mozilla\.com$/,
+  /^push\.services\.mozilla\.com$/,
+  /^[a-z0-9.-]+\.notify\.windows\.com$/,
+  /^[a-z0-9.-]+\.push\.samsungosp\.com$/,
+  /^[a-z0-9.-]+\.push\.hicloud\.com$/,
+  /^push-api\.cloud\.huawei\.com$/,
+  /^android\.googleapis\.com$/,
+]
+
+export function isAllowedWebPushHost(host = '') {
+  const clean = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!clean) return false
+  if (ALLOWED_WEB_PUSH_HOST_PATTERNS.some(re => re.test(clean))) return true
+  const extraRaw = String(process.env.HUB_ALLOWED_PUSH_HOSTS || '').trim()
+  if (extraRaw) {
+    for (const part of extraRaw.split(',')) {
+      const rule = part.trim().toLowerCase().replace(/\.+$/, '')
+      if (!rule) continue
+      if (rule.startsWith('*.')) {
+        const suffix = rule.slice(1)
+        if (clean.endsWith(suffix) && clean.length > suffix.length) return true
+      } else if (clean === rule) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function isAllowedWebPushEndpointUrl(endpoint = '') {
+  let parsedEp = null
+  try {
+    parsedEp = new URL(String(endpoint || '').trim())
+  } catch {
+    return false
+  }
+  if (parsedEp.protocol !== 'https:' || parsedEp.username || parsedEp.password) {
+    return false
+  }
+  const epHost = String(parsedEp.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (
+    !epHost
+    || epHost === 'localhost'
+    || epHost.endsWith('.local')
+    || epHost.endsWith('.internal')
+    || /^(?:127\.|10\.|169\.254\.|192\.168\.|0\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(epHost)
+    || /^(?:::1|::|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|::ffff:)/i.test(epHost)
+  ) {
+    return false
+  }
+  return isAllowedWebPushHost(epHost)
+}
 
 /**
  * Generate or restore VAPID ECDSA P-256 keypair for W3C Web Push (RFC 8292).
@@ -296,38 +354,39 @@ export async function sendWebPushNotification(
   if (!subscription?.endpoint || !subscription?.keys) {
     return { ok: false, status: 400, error: 'Invalid push subscription object' }
   }
-  if (fetchImpl === globalThis.fetch) {
-    try {
-      await assertSafeVoiceTargetUrl(subscription.endpoint, { allowLocal: false, resolveDns: true })
-    } catch {
-      return { ok: false, status: 403, expired: false, reason: '', error: 'Blocked unsafe push endpoint' }
-    }
+  if (fetchImpl === globalThis.fetch && !isAllowedWebPushEndpointUrl(subscription.endpoint)) {
+    return { ok: false, status: 403, expired: false, reason: '', error: 'Blocked unsafe push endpoint' }
   }
   const payloadStr = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj)
   const { body } = encryptWebPushPayload(payloadStr, subscription.keys)
   const { authorization } = createVapidHeaders(subscription.endpoint, vapidKeys)
 
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, Number(timeoutMs) || 8000))
-  timer.unref?.()
   let res
   try {
-    res = await fetchImpl(subscription.endpoint, {
-      method: 'POST',
-      redirect: 'error',
-      signal: ctrl.signal,
-      headers: {
-        authorization,
-        'content-encoding': 'aes128gcm',
-        'content-type': 'application/octet-stream',
-        'content-length': String(body.length),
-        ttl: String(ttl),
-        urgency,
+    res = await fetchWithTimeout(
+      fetchImpl,
+      subscription.endpoint,
+      {
+        method: 'POST',
+        allowLocal: false,
+        maxBytes: 64 * 1024,
+        headers: {
+          authorization,
+          'content-encoding': 'aes128gcm',
+          'content-type': 'application/octet-stream',
+          'content-length': String(body.length),
+          ttl: String(ttl),
+          urgency,
+        },
+        body,
       },
-      body,
-    })
-  } finally {
-    clearTimeout(timer)
+      Math.max(1000, Number(timeoutMs) || 8000),
+    )
+  } catch (err) {
+    if (fetchImpl === globalThis.fetch && /Blocked|SSRF|redirect|disallowed IP/i.test(String(err?.message || ''))) {
+      return { ok: false, status: 403, expired: false, reason: '', error: 'Blocked unsafe push endpoint' }
+    }
+    throw err
   }
 
   const ok = res.status >= 200 && res.status < 300

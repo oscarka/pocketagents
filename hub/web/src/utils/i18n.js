@@ -1352,6 +1352,34 @@ const EXACT_ZH_TO_EN = {
   '🎙️ 局域网 http:// 地址被手机浏览器禁用麦克风：升级 Railway https:// 公网后可用，或先用系统键盘语音输入': '🎙️ LAN http:// blocks browser mic: upgrade to Railway HTTPS, or use keyboard mic',
   '🎙️ 当前浏览器不支持直接语音识别，请点输入框用系统键盘「🎤」说话': '🎙️ Direct speech recognition unsupported here; use your keyboard mic',
   '🎙️ 当前浏览器不支持直接语音识别，请配置百炼/Gemini/火山语音，或点输入框用系统键盘「🎤」说话': '🎙️ Direct speech unsupported; configure DashScope/Gemini/Doubao in Settings, or use keyboard mic',
+  '🔐 新设备请求访问你的总控台': '🔐 New Device Requesting Access',
+  '💻 新电脑请求接入总控台': '💻 New Computer Requesting to Join',
+  '✓ 允许此设备登录': '✓ Approve Device',
+  '✓ 允许此电脑接入': '✓ Approve Computer',
+  '🚫 拒绝并拉黑': '🚫 Deny & Block',
+  '🚫 拒绝': '🚫 Deny',
+  '① 一步命令接入（支持 macOS / Linux / Windows）': '① One-Command Connect (macOS / Linux / Windows)',
+  '📋 复制 macOS/Linux 接入命令': '📋 Copy macOS/Linux Connect Command',
+  '② macOS 勾选「辅助功能」权限（Windows 无需此步骤）': '② Enable macOS Accessibility Permission (Not Needed on Windows)',
+  '若 macOS 手机点审批时电脑未自动响应，点上方「🔓 在电脑弹出辅助功能授权框」打开开关；Windows 直接通过原生协议与后台服务运行，无需额外授权。': 'If macOS doesn’t respond to phone approvals, tap "Open macOS Accessibility Prompt" above; Windows runs natively via background service without extra permissions.',
+  '双机自动闭环': 'Dual-Host Auto Relay',
+  '📊 总览进度': '📊 Overview',
+  '🔵 开发原文': '🔵 Builder Chat',
+  '🟣 验收原文': '🟣 Verifier Chat',
+  '随时插话纠偏（最高优先级发给两台电脑）...': 'Intervene with highest priority for both hosts...',
+  '✓ 无缝续跑（绝不从头重来）：': '✓ Seamless Continuation (No Reset):',
+  '选择本次追加轮数': 'Add More Rounds',
+  '+2 轮': '+2 Rounds',
+  '微调收尾': 'Quick polish',
+  '+5 轮': '+5 Rounds',
+  '常规续跑': 'Standard run',
+  '+10 轮': '+10 Rounds',
+  '深度攻克': 'Deep iteration',
+  '自定义': 'Custom',
+  '输入数字': 'Enter count',
+  '输入追加轮数 (1-30)': 'Extra rounds (1-30)',
+  '顺手给下一轮带句话（可选，例如：重点修性能，别动样式）...': 'Optional note for next round (e.g. focus on perf, keep layout)...',
+  '🛡 仍受「连续 3 轮无进展熔断」保护': '🛡 Protected by 3-round stall circuit breaker',
   'Tina (千问 Omni 拟真女声)': 'Tina (Qwen Omni Natural)',
   '硅基流动': 'SiliconFlow',
   '硅基流动（OpenAI 兼容）': 'SiliconFlow (OpenAI-Compatible)',
@@ -2620,6 +2648,7 @@ const COMPOUND_ZH_TO_EN_PAIRS = [
   [' · 音色：', ' · Voice: '],
   ['已加密保存 (', 'Encrypted ('],
   [') · 留空保持原密钥', ') · leave blank to keep'],
+  ['核对码 ', 'Code '],
 ];
 
 function cacheTranslatedEn(key, value) {
@@ -2680,6 +2709,7 @@ export function registerExactZhToEn(entries = {}) {
 
 if (typeof window !== 'undefined') {
   window.__dshTranslateZhToEn = translateZhStringToEn;
+  window.__dshApplyLangToDom = applyLangToDom;
 }
 
 export function registerPatternZhToEn(patterns = []) {
@@ -2731,7 +2761,10 @@ export function applyLangToDom(root = typeof document !== 'undefined' ? document
     } else {
       if (el.dataset[enKey] !== undefined && cur === el.dataset[enKey]) {
         const orig = el.dataset[origKey] ?? cur;
-        if (cur !== orig && (!skipActive || document.activeElement !== el)) {
+        if (skipActive && document.activeElement === el) {
+          return;
+        }
+        if (cur !== orig) {
           el.setAttribute(attrName, orig);
         }
       } else {

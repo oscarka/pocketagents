@@ -1,49 +1,62 @@
-// Lightweight cold-boot check for whether cloud AI voice is configured.
-// Kept dependency-free so BottomTabs.tsx never pulls the 62 KB provider-routing.js into the entry chunk.
+// Lightweight, zero-dependency cold-boot readiness check for whether cloud AI voice is configured.
+// Single source of truth shared by BottomTabs.tsx (entry bundle) and provider-routing.js (lazy chunk)
+// so BottomTabs never pulls the 62 KB provider-routing.js into the entry bundle AND never drifts.
 
-function hasUsableSecret(cred) {
-  if (!cred || cred.enabled === false) return false;
-  return Boolean(
-    cred.hasApiKey
-    || cred.hasAppToken
-    || cred.apiKey
-    || cred.appToken
-    || cred.accessToken
-    || (cred.apiKeyMasked && String(cred.apiKeyMasked).trim())
-    || (cred.appTokenMasked && String(cred.appTokenMasked).trim())
-  );
+function extractHostFromUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    return new URL(s).hostname || '';
+  } catch {
+    return s.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0] || '';
+  }
 }
 
-function isRealtimeCapable(cred) {
-  if (!hasUsableSecret(cred)) return false;
-  const prov = String(cred.provider || '').toLowerCase();
-  if (prov === 'openai_compat' || prov === 'openai' || prov === 'gemini' || prov === 'dashscope') {
-    if (Array.isArray(cred.models) && cred.models.length > 0) {
-      return cred.models.some(m => m && (m.kind === 'realtime' || /realtime|omni/i.test(String(m.model || ''))));
-    }
-    return prov === 'openai_compat' || prov === 'openai' || prov === 'dashscope';
+function isCredentialRealtimeCapable(cred) {
+  if (!cred) return false;
+  if (cred.provider === 'dashscope') return true;
+  if (cred.provider === 'openai_compat') {
+    if (extractHostFromUrl(cred.baseUrl).toLowerCase() === 'api.openai.com') return true;
+    return Array.isArray(cred.models) && cred.models.some(m => m && m.kind === 'realtime');
   }
   return false;
 }
 
-function resolveStageHasCred(stage, creds) {
-  if (!stage || !stage.provider || stage.provider === 'native') return false;
-  if (stage.credId) {
-    return creds.some(c => c.id === stage.credId);
+function resolveStageCred(stageCfg, credentials = []) {
+  if (!stageCfg || !stageCfg.provider || stageCfg.provider === 'native') return null;
+  const list = Array.isArray(credentials) ? credentials : [];
+  if (stageCfg.credId) {
+    const exact = list.find(c => c.id === stageCfg.credId);
+    if (exact) return exact;
   }
-  return creds.some(c => c.provider === stage.provider);
+  const active = list.find(c => c.provider === stageCfg.provider && c.active);
+  if (active) return active;
+  return list.find(c => c.provider === stageCfg.provider) || null;
 }
 
+function hasUsableCredentialSecret(cred) {
+  if (!cred || cred.enabled === false) return false;
+  if (cred.hasApiKey === false && cred.hasAccessToken === false) return false;
+  if (cred.hasApiKey || (cred.hasAppId && cred.hasAccessToken) || cred.hasAccessToken) return true;
+  if (cred.apiKey || cred.accessToken) return true;
+  const hasExplicitFlags = 'hasApiKey' in cred || 'hasAccessToken' in cred || 'apiKey' in cred || 'accessToken' in cred;
+  return !hasExplicitFlags;
+}
+
+/**
+ * Returns true only when the user has a complete, enabled cloud AI voice setup backing the
+ * active mode/profile (so bottom center tab upgrades from classic "Files" to the AI Command Orb).
+ */
 export function hasReadyCloudVoiceConfig(voiceCfg) {
   if (!voiceCfg || typeof voiceCfg !== 'object') return false;
-  const creds = (Array.isArray(voiceCfg.credentials) ? voiceCfg.credentials : []).filter(hasUsableSecret);
+  const creds = (Array.isArray(voiceCfg.credentials) ? voiceCfg.credentials : []).filter(hasUsableCredentialSecret);
   if (creds.length === 0) return false;
 
   const prefs = voiceCfg.prefs || {};
   const mode = String(prefs.voiceMode || 'pipeline').toLowerCase();
   if (mode === 'realtime') {
-    const rtCred = (prefs.realtimeCredId && creds.find(c => c.id === prefs.realtimeCredId && isRealtimeCapable(c)))
-      || creds.find(c => isRealtimeCapable(c))
+    const rtCred = (prefs.realtimeCredId && creds.find(c => c.id === prefs.realtimeCredId && isCredentialRealtimeCapable(c)))
+      || creds.find(c => isCredentialRealtimeCapable(c))
       || null;
     return Boolean(rtCred);
   }
@@ -53,7 +66,8 @@ export function hasReadyCloudVoiceConfig(voiceCfg) {
   let hasResolvedCloudStage = false;
   for (const st of [prof.stt, prof.brain, prof.tts]) {
     if (!st || !st.provider || st.provider === 'native') continue;
-    if (!resolveStageHasCred(st, creds)) {
+    const resolved = resolveStageCred(st, creds);
+    if (!resolved) {
       return false;
     }
     hasResolvedCloudStage = true;

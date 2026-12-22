@@ -558,7 +558,39 @@ export function VoiceProviderSheet(props: VoiceProviderSheetProps) {
     if (!open) return;
     const el = document.getElementById('voiceLabSheet');
     if (el) applyLangToDom(el, getLangPref());
-  }, [open, viewMode, langTick, draft.provider, draft.models.length, expandedModelId, guideOpen, quickHelpOpen, editorHelpOpen, geekOpen]);
+  }, [
+    open,
+    viewMode,
+    langTick,
+    capFilter,
+    quickTab,
+    quickPresetKey,
+    quickPickerOpen,
+    quickHelpOpen,
+    config.prefs?.voiceMode,
+    draft.provider,
+    draft.authMode,
+    draft.models,
+    expandedModelId,
+    customSettingsOpen,
+    guideOpen,
+    editorHelpOpen,
+    geekOpen,
+    savingEditor,
+    editorError,
+    testingDraft,
+    draftTestRes,
+    fetchingModels,
+    fetchModelsMsg,
+    routingSaving,
+    routingMsg,
+    healthRunning,
+    healthResult,
+    chatTestingTts,
+    chatTtsMsg,
+    benchRunning,
+    benchReport,
+  ]);
 
   useEffect(() => {
     if (!open) return;

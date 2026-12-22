@@ -85,12 +85,21 @@ const SANDBOX_SAFE_SINGLE_BINARIES = new Set([
 ])
 
 // Strictly read-only / basic file inspection binaries allowed in `sandbox_auto` when confined to a shared member workspace
-// (NO unsandboxed code/script/test/build runners like node/npm/python/make/cargo/go/npx).
+// (NO unsandboxed code/script/test/build runners like node/npm/python/make/cargo/go/npx, and NO interactive pagers like less/more).
 const CONFINED_SAFE_SINGLE_BINARIES = new Set([
-  'ls', 'll', 'la', 'pwd', 'cat', 'head', 'tail', 'less', 'more', 'wc', 'stat', 'file',
+  'ls', 'll', 'la', 'pwd', 'cat', 'head', 'tail', 'wc', 'stat', 'file',
   'rg', 'grep', 'egrep', 'fgrep', 'ag', 'fd', 'tree', 'date', 'echo', 'printf',
-  'diff', 'cmp', 'comm', 'sort', 'uniq', 'cut', 'tr', 'jq', 'yq',
+  'diff', 'cmp', 'comm', 'sort', 'uniq', 'cut', 'tr', 'jq',
   'mkdir', 'touch',
+])
+
+// Unsandboxed interpreters, script/build runners, and symlink/archive tools that MUST be hard-denied
+// in confined shared-member sessions (cannot be self-approved on phone either).
+const CONFINED_HARD_DENIED_BINARIES = new Set([
+  ...UNSAFE_WILDCARD_BINARIES,
+  'npm', 'pnpm', 'yarn', 'npx', 'make', 'cmake', 'cargo', 'go', 'swift', 'swiftc',
+  'gcc', 'clang', 'c++', 'g++', 'java', 'javac', 'gradle', 'mvn', 'pytest', 'vitest', 'jest', 'mocha',
+  'ln', 'tar', 'zip', 'unzip', 'less', 'more', 'yq',
 ])
 
 const CONFINED_SAFE_TWO_TOKEN_FAMILIES = new Set([
@@ -347,14 +356,141 @@ function isConfinedForbiddenPath(rawPath = '') {
     norm.endsWith('/.claude') ||
     norm.includes('/.gemini/') ||
     norm.endsWith('/.gemini') ||
+    norm.includes('/.git/') ||
+    norm.endsWith('/.git') ||
     norm.includes('/members/')
   )
+}
+
+function hasLeadingEnvAssignment(command = '') {
+  const first = String(command || '').trim().split(/\s+/)[0] || ''
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(first)
+}
+
+/**
+ * Strict POSIX-aware tokenizer for confined shared-member commands.
+ * Unquotes adjacent/paired quotes (so `""/etc/."passwd"` resolves to `/etc/.passwd`)
+ * and fails closed on unbalanced quotes, shell globs, brace expansion, or backslash escapes.
+ */
+function tokenizeConfinedCommand(command = '') {
+  const s = String(command || '').trim()
+  if (!s) return { ok: false, tokens: [] }
+  const tokens = []
+  let cur = ''
+  let inToken = false
+  let quote = ''
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (quote) {
+      if (ch === quote) {
+        quote = ''
+        continue
+      }
+      if (quote === '"' && ch === '\\') {
+        return { ok: false, tokens: [] }
+      }
+      cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      inToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur)
+        cur = ''
+        inToken = false
+      }
+      continue
+    }
+    // Reject unquoted globs, brace expansions, and POSIX backslash escapes (`\/etc`, `\"`, `\.`)
+    if (ch === '*' || ch === '?' || ch === '[' || ch === ']' || ch === '{' || ch === '}' || ch === '\\') {
+      return { ok: false, tokens: [] }
+    }
+    cur += ch
+    inToken = true
+  }
+  if (quote) return { ok: false, tokens: [] }
+  if (inToken) tokens.push(cur)
+  return { ok: tokens.length > 0, tokens }
+}
+
+function hasShortFlagLetter(tok, letters) {
+  if (!tok.startsWith('-') || tok.startsWith('--') || tok.length < 2) return false
+  const body = tok.slice(1)
+  for (const ch of letters) {
+    if (body.includes(ch)) return true
+  }
+  return false
+}
+
+function hasUnsafeConfinedFlags(bin = '', tokens = []) {
+  const args = tokens.slice(1)
+  for (const raw of args) {
+    const tok = String(raw || '')
+    const lower = tok.toLowerCase()
+    if (bin === 'rg' || bin === 'ag') {
+      if (
+        lower === '--pre' || lower.startsWith('--pre=') ||
+        lower === '--pre-glob' || lower.startsWith('--pre-glob=') ||
+        lower === '--follow' || lower === '--file' || lower.startsWith('--file=') ||
+        lower === '--ignore-file' || lower.startsWith('--ignore-file=') ||
+        hasShortFlagLetter(tok, ['L', 'f'])
+      ) return true
+    } else if (bin === 'fd') {
+      if (
+        lower === '--exec' || lower.startsWith('--exec=') ||
+        lower === '--exec-batch' || lower.startsWith('--exec-batch=') ||
+        lower === '--follow' ||
+        hasShortFlagLetter(tok, ['x', 'X', 'L'])
+      ) return true
+    } else if (bin === 'sort') {
+      if (
+        lower === '--compress-program' || lower.startsWith('--compress-program=') ||
+        lower === '--output' || lower.startsWith('--output=') ||
+        lower === '--files0-from' || lower.startsWith('--files0-from=') ||
+        hasShortFlagLetter(tok, ['o'])
+      ) return true
+    } else if (bin === 'grep' || bin === 'egrep' || bin === 'fgrep') {
+      if (
+        lower === '--dereference-recursive' ||
+        lower === '--file' || lower.startsWith('--file=') ||
+        hasShortFlagLetter(tok, ['R', 'L', 'f'])
+      ) return true
+    } else if (bin === 'tree') {
+      if (hasShortFlagLetter(tok, ['l'])) return true
+    } else if (bin === 'jq') {
+      if (
+        lower === '--from-file' || lower.startsWith('--from-file=') ||
+        lower === '--slurpfile' || lower.startsWith('--slurpfile=') ||
+        lower === '--rawfile' || lower.startsWith('--rawfile=') ||
+        hasShortFlagLetter(tok, ['f', 'L'])
+      ) return true
+    } else if (bin === 'git') {
+      if (
+        tok === '-c' || tok.startsWith('-c') ||
+        tok === '-C' || tok.startsWith('-C') ||
+        tok === '-p' ||
+        lower === '--paginate' ||
+        lower === '--config-env' || lower.startsWith('--config-env=') ||
+        lower === '--git-dir' || lower.startsWith('--git-dir=') ||
+        lower === '--work-tree' || lower.startsWith('--work-tree=') ||
+        lower === '--exec-path' || lower.startsWith('--exec-path=') ||
+        lower === '--upload-pack' || lower.startsWith('--upload-pack=') ||
+        lower === '--ext-diff' || lower === '--no-index' ||
+        lower === '--output' || lower.startsWith('--output=')
+      ) return true
+    }
+  }
+  return false
 }
 
 function areCommandArgsConfinedToRoot(tokens = [], cwd = '', confinedRoot = '') {
   const effectiveCwd = cwd && isPathInsideWorkspace(cwd, confinedRoot) ? cwd : confinedRoot
   for (const rawTok of tokens.slice(1)) {
-    const tok = String(rawTok || '').trim().replace(/^['"]|['"]$/g, '')
+    const tok = String(rawTok || '').trim().replace(/['"]/g, '')
     if (!tok) continue
     // Extract value after `--flag=value` or attached short-flag path argument (`-C/etc`, `-f../secret`, `-o~/x`)
     let cand = tok
@@ -369,7 +505,7 @@ function areCommandArgsConfinedToRoot(tokens = [], cwd = '', confinedRoot = '') 
       }
     }
     if (!cand) continue
-    if (cand.startsWith('~') || cand.includes('..') || isConfinedForbiddenPath(cand)) {
+    if (cand.startsWith('~') || cand.includes('..') || isSensitivePath(cand) || isConfinedForbiddenPath(cand)) {
       return false
     }
     const looksLikeAbsPath = cand.startsWith('/') || /^[A-Za-z]:[/\\]/.test(cand)
@@ -709,11 +845,25 @@ export function isSafeForSandboxAuto({
     if (isSensitivePath(tok)) return false
   }
   if (cleanConfined) {
-    if (!areCommandArgsConfinedToRoot(tokens, cwd, cleanConfined)) return false
+    if (hasLeadingEnvAssignment(innerCmd)) return false
+    const parsedConfined = tokenizeConfinedCommand(innerCmd)
+    if (!parsedConfined.ok) return false
+    const cTokens = parsedConfined.tokens
+    const cBin = basename(cTokens[0]).toLowerCase()
+    const cSecond = String(cTokens[1] || '').toLowerCase()
+    if (
+      HIGH_RISK_BINARIES.has(cBin) ||
+      NETWORK_OR_EXFIL_BINARIES.has(cBin) ||
+      CONFINED_HARD_DENIED_BINARIES.has(cBin) ||
+      hasUnsafeConfinedFlags(cBin, cTokens) ||
+      !areCommandArgsConfinedToRoot(cTokens, cwd, cleanConfined)
+    ) {
+      return false
+    }
     // In confined shared-member sessions (without OS-level sandbox), ONLY auto-approve safe read-only / basic utilities,
     // NEVER unsandboxed code/test/build runners (node/npm/python/make/cargo/go/npx).
-    if (CONFINED_SAFE_SINGLE_BINARIES.has(bin)) return true
-    if (second && CONFINED_SAFE_TWO_TOKEN_FAMILIES.has(`${bin} ${second}`)) return true
+    if (CONFINED_SAFE_SINGLE_BINARIES.has(cBin)) return true
+    if (cSecond && CONFINED_SAFE_TWO_TOKEN_FAMILIES.has(`${cBin} ${cSecond}`)) return true
     return false
   }
 
@@ -789,13 +939,18 @@ export function evaluateApprovalWithPolicy(policy = null, request = {}) {
   })) {
     if (rawCmdLine) {
       const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmdLine, confinedWorkspaceRoot)
-      const tokens = stripSimpleEnvAssignments(innerCmd)
+      const parsedConfined = tokenizeConfinedCommand(innerCmd)
+      const tokens = parsedConfined.ok ? parsedConfined.tokens : []
       const bin = tokens.length > 0 ? basename(tokens[0]).toLowerCase() : ''
       if (
         cdUnsafe ||
         hasUnsafeShellMetachars(innerCmd) ||
+        hasLeadingEnvAssignment(innerCmd) ||
+        !parsedConfined.ok ||
         HIGH_RISK_BINARIES.has(bin) ||
         NETWORK_OR_EXFIL_BINARIES.has(bin) ||
+        CONFINED_HARD_DENIED_BINARIES.has(bin) ||
+        hasUnsafeConfinedFlags(bin, tokens) ||
         !areCommandArgsConfinedToRoot(tokens, request.cwd || confinedWorkspaceRoot, confinedWorkspaceRoot)
       ) {
         commandEscapesConfined = true

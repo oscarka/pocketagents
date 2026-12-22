@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { generateOrLoadVapidKeys } from '../web-push.js'
+import { generateOrLoadVapidKeys, isAllowedWebPushEndpointUrl } from '../web-push.js'
 import { normalizeSessionSyncPolicy } from '../shared/session-policy.js'
 import {
   APPROVAL_SETTLING_TTL_MS,
@@ -23,7 +23,7 @@ export const persistenceAndFileMethods = {
       }
       if (Array.isArray(data.pushSubscriptions)) {
         for (const sub of data.pushSubscriptions) {
-          if (sub?.endpoint && sub?.keys?.p256dh && sub?.keys?.auth) {
+          if (sub?.endpoint && sub?.keys?.p256dh && sub?.keys?.auth && isAllowedWebPushEndpointUrl(sub.endpoint)) {
             this.pushSubscriptions.set(sub.endpoint, sub)
           }
         }

@@ -12965,12 +12965,17 @@
 /* Prevent iOS Safari auto-zoom on form fields (<16px) on touch viewports */
 @media (pointer: coarse) and (max-width: 768px) {
   .text-input,
+  .vp-input,
+  .vp-select-ctrl,
   .vp-m-id-input,
   .vp-m-mini-in,
-  .vp-field-input,
+  .walk-text-input,
+  #renameInlineInput,
   #memberInviteOriginInput,
-  #relayExtendCustomInput,
-  .nr-intervene-input {
+  #relayExtendCustomNum,
+  #relayExtendNote,
+  .nr-composer-input,
+  #relayInterveneInput {
     font-size: max(16px, 1em) !important;
   }
 }

@@ -183,6 +183,35 @@ export const DSH_SAFE_PROFILE_PATCH_IDS = new Set([
   'storage-json',
 ])
 
+// Strictly minimal profile patch IDs inherited by confined shared members (ONLY LLM/provider/auth/loop/persistence;
+// excludes approval/permission/sandbox overrides, shell-env, mcp-resources, admin instructions, and admin skills).
+export const MEMBER_SAFE_DSH_PATCH_IDS = new Set([
+  'llm-pi-ai',
+  'llm-deepseek',
+  'llm-deepseek-account',
+  'agent-default-model',
+  'deepseek-account',
+  'credentials',
+  'authorization',
+  'llm-retry',
+  'web',
+  'web-search-deepseek',
+  'web-deepseek-api',
+  'web-fetch-http',
+  'tool-web',
+  'agent-loop',
+  'subagent',
+  'ptc-runtime',
+  'timeout-policy',
+  'compaction-basic',
+  'tool-result-pruner',
+  'session-log-deepseek',
+  'session-persistence-jsonl',
+  'session-query-sqlite',
+  'attachment-local',
+  'storage-json',
+])
+
 function isExecutableBinaryFile(filePath) {
   try {
     const st = statSync(filePath)
@@ -196,12 +225,31 @@ function isExecutableBinaryFile(filePath) {
   }
 }
 
+function quoteWindowsSegment(seg = '') {
+  if (!seg) return ''
+  // Escape backslashes preceding `"` and double `"` (MSVC CommandLineToArgvW + cmd.exe safe),
+  // and double trailing backslashes so the closing quote is never escaped.
+  const escaped = seg
+    .replace(/(\\*)"/g, '$1$1""')
+    .replace(/(\\+)$/, '$1$1')
+  return `"${escaped}"`
+}
+
 export function quoteWindowsCmdArg(arg = '') {
   const s = String(arg ?? '').replace(/[\r\n]+/g, ' ')
   if (!s) return '""'
-  // Escape double quotes and neutralize cmd.exe meta-characters & env expansion
-  const safe = s.replace(/"/g, '""').replace(/%/g, '%%')
-  return /[ \t"&|<>^()!%]/.test(s) ? `"${safe}"` : safe
+  // Neutralize `%` outside double quotes using `^%` so `cmd.exe /d /s /c` NEVER expands `%ENVVAR%`
+  // and never corrupts literal `50%` into `50%%`.
+  if (s.includes('%')) {
+    return s
+      .split('%')
+      .map(part => quoteWindowsSegment(part))
+      .join('^%')
+  }
+  if (/[ \t"&|<>^()!]/.test(s)) {
+    return quoteWindowsSegment(s)
+  }
+  return s
 }
 
 /**
@@ -812,6 +860,15 @@ export function buildDshApprovalBridgeJs(engineTag = 'dsh-headless', { onlyWhenC
     const codePrefix = engineTag === "dsh-headless" ? "DSHHL-A-" : "DSHACP-A-";
     const code = codePrefix + cleanSid + "-" + cleanCid;
     const reason = extractReason(request).slice(0, 400);
+    const reqArgs = request?.args || request?.input || request?.params || {};
+    const commandLine = typeof reqArgs?.command === "string"
+      ? reqArgs.command
+      : (typeof reqArgs?.cmd === "string" ? reqArgs.cmd : (typeof request?.command === "string" ? request.command : ""));
+    const targetPath = typeof reqArgs?.path === "string"
+      ? reqArgs.path
+      : (typeof reqArgs?.file_path === "string"
+        ? reqArgs.file_path
+        : (typeof reqArgs?.filePath === "string" ? reqArgs.filePath : (typeof request?.targetPath === "string" ? request.targetPath : "")));
     const now = Date.now();
     const ttlMs = 24 * 60 * 60 * 1000;
     const proj = path.basename(cwd) || "dsh";
@@ -826,6 +883,8 @@ export function buildDshApprovalBridgeJs(engineTag = 'dsh-headless', { onlyWhenC
       agentId,
       callId,
       toolName,
+      ...(commandLine ? { commandLine: String(commandLine).slice(0, 600) } : {}),
+      ...(targetPath ? { targetPath: String(targetPath).slice(0, 600) } : {}),
       title: proj,
       project: proj,
       cwd,

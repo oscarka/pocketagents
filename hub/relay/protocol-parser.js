@@ -103,10 +103,10 @@ export function extractRelayBlock(text = '', expectedKinds = []) {
       ? [String(expectedKinds).toLowerCase()]
       : []
 
-  // Slice from TAIL when output exceeds MAX_SCAN_CHARS so trailing <<<RELAY_HANDOFF/REVIEW>>> blocks are never truncated
+  // Scan marker blocks directly across full output via index lookup (O(n), zero regex backtracking)
+  // so blocks straddling 256 KB or followed by huge trailing logs are never missed.
+  const lastMatch = findLastMarkerBlock(raw)
   const src = raw.length > MAX_SCAN_CHARS ? raw.slice(-MAX_SCAN_CHARS) : raw
-
-  const lastMatch = findLastMarkerBlock(src)
   if (lastMatch) {
     const parsed = tryParseJson(lastMatch.body)
     if (!parsed) {

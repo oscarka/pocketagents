@@ -329,6 +329,12 @@ async function discoverSrflxCandidate(udpSocket, timeoutMs = 180) {
   return new Promise(resolve => {
     let settled = false
     const txId = randomBytes(12)
+    this.sentStunTxIds.add(txId.toString('hex'))
+    while (this.sentStunTxIds.size > 32) {
+      const oldest = this.sentStunTxIds.values().next().value
+      if (!oldest) break
+      this.sentStunTxIds.delete(oldest)
+    }
     const req = Buffer.allocUnsafe(20)
     req.writeUInt16BE(0x0001, 0)
     req.writeUInt16BE(0, 2)
@@ -494,6 +500,8 @@ class WebRtcPeerSession {
     this.socket = null
     this.localPort = 0
     this.remoteEndpoint = null
+    this.stunAuthed = false
+    this.sentStunTxIds = new Set()
     this.closed = false
     this.lastActiveAt = Date.now()
 
@@ -633,6 +641,12 @@ class WebRtcPeerSession {
   sendStunBindingCheck(address, port) {
     if (!this.offerInfo.ufrag || !this.offerInfo.pwd) return
     const txId = randomBytes(12)
+    this.sentStunTxIds.add(txId.toString('hex'))
+    while (this.sentStunTxIds.size > 32) {
+      const oldest = this.sentStunTxIds.values().next().value
+      if (!oldest) break
+      this.sentStunTxIds.delete(oldest)
+    }
     const username = Buffer.from(`${this.offerInfo.ufrag}:${this.localUfrag}`, 'utf8')
     const prioBuf = Buffer.allocUnsafe(4)
     prioBuf.writeUInt32BE(0x6e001eff, 0)
@@ -647,11 +661,17 @@ class WebRtcPeerSession {
 
   onUdpDatagram(msg, rinfo) {
     if (this.closed || !msg || msg.length === 0) return
-    this.touch()
     const firstByte = msg[0]
     if (firstByte <= 3) {
       this.handleStunDatagram(msg, rinfo)
     } else if (firstByte >= 20 && firstByte <= 63) {
+      // Drop pre-auth DTLS datagrams until ICE STUN authentication completes so an on-LAN
+      // attacker cannot latch remoteEndpoint or poison ClientHello / idle timers before auth.
+      if (!this.stunAuthed) {
+        this.onDebug?.(`Ignored pre-auth DTLS datagram from ${rinfo.address}:${rinfo.port}`)
+        return
+      }
+      this.touch()
       if (!this.remoteEndpoint) {
         this.remoteEndpoint = { address: rinfo.address, port: rinfo.port }
       }
@@ -662,6 +682,18 @@ class WebRtcPeerSession {
   handleStunDatagram(msg, rinfo) {
     const parsed = parseStunPacket(msg)
     if (!parsed) return
+    // STUN Binding Success Response to our proactive outbound connectivity check
+    if (parsed.msgType === 0x0101) {
+      const txHex = parsed.txId.toString('hex')
+      if (this.sentStunTxIds.has(txHex)) {
+        this.stunAuthed = true
+        this.touch()
+        if (!this.remoteEndpoint) {
+          this.remoteEndpoint = { address: rinfo.address, port: rinfo.port }
+        }
+      }
+      return
+    }
     // STUN Binding Request
     if (parsed.msgType === 0x0001) {
       const expectedUser = `${this.localUfrag}:${this.offerInfo.ufrag}`
@@ -669,6 +701,8 @@ class WebRtcPeerSession {
         this.onDebug?.(`Rejected unauthenticated STUN Binding Request from ${rinfo.address}:${rinfo.port}`)
         return
       }
+      this.stunAuthed = true
+      this.touch()
       const hasUseCandidate = parsed.attrs.some(a => a.type === 0x0025)
       if (!this.remoteEndpoint || hasUseCandidate) {
         this.remoteEndpoint = { address: rinfo.address, port: rinfo.port }
@@ -743,6 +777,10 @@ class WebRtcPeerSession {
 
       let state = this.hsFragments.get(msgSeq)
       if (!state) {
+        if (totalLen > 64 * 1024 || this.hsFragments.size >= 32) {
+          this.onDebug?.(`Rejected oversized/excessive DTLS handshake fragment: seq=${msgSeq} len=${totalLen} count=${this.hsFragments.size}`)
+          break
+        }
         const bufAlloc = Buffer.alloc(totalLen)
         state = { msgType, totalLen, buf: bufAlloc, body: bufAlloc, receivedRanges: [], done: false, fullMsg: null }
         this.hsFragments.set(msgSeq, state)

@@ -91,8 +91,7 @@ function normalizeMemberScopePath(rawPath = '') {
 export function normalizeMemberPermissionMode(raw, fallback = 'sandbox_auto') {
   const clean = String(raw ?? '').trim().toLowerCase()
   if (VALID_MEMBER_PERMISSION_MODES.has(clean)) return clean
-  if (clean === 'auto' || clean === 'sandbox' || clean === 'sandbox-auto') return 'sandbox_auto'
-  if (clean === 'full' || clean === 'allow_all') return 'turbo'
+  if (clean === 'auto' || clean === 'sandbox' || clean === 'sandbox-auto' || clean === 'full' || clean === 'allow_all') return 'sandbox_auto'
   if (clean === 'strict' || clean === 'ask') return 'strict'
   return VALID_MEMBER_PERMISSION_MODES.has(fallback) ? fallback : 'sandbox_auto'
 }

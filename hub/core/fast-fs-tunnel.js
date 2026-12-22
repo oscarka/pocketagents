@@ -110,8 +110,9 @@ export const fastFsTunnelMethods = {
       const normReqPath = normalizeScopePath(scope?.path ?? '')
       if (normReqPath === null || !normReqPath) return false
       if (!ticketPrefix) {
-        // Workspace root relative preview: allow relative paths under workspace root (no leading `/` escape)
-        return !normReqPath.startsWith('/')
+        // Workspace root relative preview: allow ONLY clean relative paths under workspace root
+        // (reject leading `/`, `~`, `file:`, or Windows drive prefixes like `C:`)
+        return !/^(?:\/|~|file:|[a-z]:)/i.test(normReqPath)
       }
       if (ticketPrefix === '/') {
         return normReqPath.startsWith('/')
@@ -179,7 +180,7 @@ export const fastFsTunnelMethods = {
     return hit.value
   },
 
-  buildMediaStreamCacheKey(hostId, { cwd = '', path = '', thumb = false, raw = false, ownerMemberId = '' } = {}) {
+  buildMediaStreamCacheKey(hostId, { cwd = '', path = '', thumb = false, raw = false, ownerMemberId = '', scopedTicket = false } = {}) {
     const cleanHost = String(hostId ?? '').trim()
     const cleanCwd = String(cwd ?? '').trim().replace(/\/+$/, '')
     const cleanPath = String(path ?? '').trim()
@@ -187,7 +188,8 @@ export const fastFsTunnelMethods = {
     if (!cleanHost || !cleanPath) return ''
     const variant = raw ? 'raw' : thumb ? 'th' : 'orig'
     const scopePart = cleanOwner ? `m:${cleanOwner}::` : ''
-    return `${cleanHost}::${scopePart}${cleanCwd}::${cleanPath}::${variant}`
+    const ticketPart = scopedTicket ? 'sc::' : ''
+    return `${cleanHost}::${scopePart}${ticketPart}${cleanCwd}::${cleanPath}::${variant}`
   },
 
   storeMediaStreamCache(key, entry, ttlMs = 90_000, maxItemBytes = 2 * 1024 * 1024) {
@@ -486,6 +488,7 @@ export const fastFsTunnelMethods = {
       ...(reqSpec.sdp ? { sdp: String(reqSpec.sdp) } : {}),
       ...(reqSpec.ownerMemberId ? { ownerMemberId: String(reqSpec.ownerMemberId).trim() } : {}),
       ...(reqSpec.memberSlug ? { memberSlug: String(reqSpec.memberSlug).trim() } : {}),
+      ...(reqSpec.scopedTicket ? { scopedTicket: true } : {}),
       createdAt: now,
     }
     return new Promise(resolve => {

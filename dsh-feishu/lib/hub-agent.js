@@ -1821,6 +1821,7 @@ export class HubAgent {
           sessionReferencedFiles,
           strictRootDenied,
           strictWorkspaceOnly,
+          scopedTicket,
           execImpl: this.execImpl,
         })
         await this.fetch(targetUrl, {
@@ -1848,6 +1849,7 @@ export class HubAgent {
           sessionReferencedFiles,
           strictRootDenied,
           strictWorkspaceOnly,
+          scopedTicket,
           execImpl: this.execImpl,
         })
         if (this.abortedFsReqIds.has(reqId)) return

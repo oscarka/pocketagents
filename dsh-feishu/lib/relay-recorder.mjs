@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPlatformSpawnSpec, killProcessTree } from './harnesses/dsh-headless-adapter.js';
 const DEFAULT_MEDIA_DIR = process.env.POCKETAGENTS_RELAY_MEDIA_DIR
   ? path.resolve(process.env.POCKETAGENTS_RELAY_MEDIA_DIR)
   : path.join(os.homedir(), 'Documents', 'deepseek-harness', 'relay-media');
@@ -267,7 +268,11 @@ async function launchHeadlessChrome(chromeBin, width, height) {
     'about:blank',
   ];
 
-  const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const chromeSpec = buildPlatformSpawnSpec(chromeBin, args);
+  const proc = spawn(chromeSpec.command, chromeSpec.args, {
+    ...chromeSpec.spawnOptions,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
   const cleanup = async () => {
     const exited = new Promise((resolve) => {
@@ -275,7 +280,7 @@ async function launchHeadlessChrome(chromeBin, width, height) {
       proc.once('exit', () => resolve());
     });
     try {
-      proc.kill('SIGTERM');
+      killProcessTree(proc);
     } catch {
       // ignore
     }
@@ -369,41 +374,43 @@ function encodeFramesToMp4({ ffmpegBin, frames, outMp4Path, workDir, targetWidth
   lines.push(`file '${safeNames[safeNames.length - 1]}'`);
   fs.writeFileSync(concatFile, `${lines.join('\n')}\n`, 'utf8');
 
+  const ffmpegArgs = [
+    '-y',
+    '-f',
+    'concat',
+    '-i',
+    'concat.txt',
+    '-vf',
+    `fps=15,scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease,pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p`,
+    '-c:v',
+    'libx264',
+    '-profile:v',
+    'main',
+    '-level:v',
+    '3.1',
+    '-pix_fmt',
+    'yuv420p',
+    '-color_range',
+    'tv',
+    '-colorspace',
+    'bt709',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-preset',
+    'fast',
+    '-crf',
+    '23',
+    '-movflags',
+    '+faststart',
+    outMp4Path,
+  ];
+  const ffmpegSpec = buildPlatformSpawnSpec(ffmpegBin, ffmpegArgs);
   const res = spawnSync(
-    ffmpegBin,
-    [
-      '-y',
-      '-f',
-      'concat',
-      '-i',
-      'concat.txt',
-      '-vf',
-      `fps=15,scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease,pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p`,
-      '-c:v',
-      'libx264',
-      '-profile:v',
-      'main',
-      '-level:v',
-      '3.1',
-      '-pix_fmt',
-      'yuv420p',
-      '-color_range',
-      'tv',
-      '-colorspace',
-      'bt709',
-      '-color_primaries',
-      'bt709',
-      '-color_trc',
-      'bt709',
-      '-preset',
-      'fast',
-      '-crf',
-      '23',
-      '-movflags',
-      '+faststart',
-      outMp4Path,
-    ],
-    { cwd: realWorkDir, encoding: 'utf8', timeout: 60000 }
+    ffmpegSpec.command,
+    ffmpegSpec.args,
+    { ...ffmpegSpec.spawnOptions, cwd: realWorkDir, encoding: 'utf8', timeout: 60000 }
   );
 
   if (res.status !== 0) {

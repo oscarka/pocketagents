@@ -1,41 +1,9 @@
 import { randomBytes } from 'node:crypto'
-import { sendWebPushNotification } from '../web-push.js'
+import { isAllowedWebPushEndpointUrl, isAllowedWebPushHost, sendWebPushNotification } from '../web-push.js'
 import { getApnsPublicStatus } from '../apns-push.js'
 import { formatWebPushNotification, shouldSuppressTaskPush } from '../push-formatter.js'
 
-const ALLOWED_WEB_PUSH_HOST_PATTERNS = [
-  /^fcm\.googleapis\.com$/,
-  /^[a-z0-9-]+\.fcm\.googleapis\.com$/,
-  /^[a-z0-9-]+\.push\.apple\.com$/,
-  /^push\.apple\.com$/,
-  /^[a-z0-9-]+\.push\.services\.mozilla\.com$/,
-  /^push\.services\.mozilla\.com$/,
-  /^[a-z0-9.-]+\.notify\.windows\.com$/,
-  /^[a-z0-9.-]+\.push\.samsungosp\.com$/,
-  /^[a-z0-9.-]+\.push\.hicloud\.com$/,
-  /^push-api\.cloud\.huawei\.com$/,
-  /^android\.googleapis\.com$/,
-]
-
-function isAllowedWebPushHost(host = '') {
-  const clean = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-  if (!clean) return false
-  if (ALLOWED_WEB_PUSH_HOST_PATTERNS.some(re => re.test(clean))) return true
-  const extraRaw = String(process.env.HUB_ALLOWED_PUSH_HOSTS || '').trim()
-  if (extraRaw) {
-    for (const part of extraRaw.split(',')) {
-      const rule = part.trim().toLowerCase().replace(/\.+$/, '')
-      if (!rule) continue
-      if (rule.startsWith('*.')) {
-        const suffix = rule.slice(1)
-        if (clean.endsWith(suffix) && clean.length > suffix.length) return true
-      } else if (clean === rule) {
-        return true
-      }
-    }
-  }
-  return false
-}
+export { isAllowedWebPushEndpointUrl, isAllowedWebPushHost }
 
 export const pushServiceMethods = {
   getVapidPublicKey() {
@@ -53,16 +21,7 @@ export const pushServiceMethods = {
     } catch {
       return { ok: false, error: '无效的 Web Push 订阅地址' }
     }
-    const epHost = String(parsedEp.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-    const isUnsafePushHost =
-      parsedEp.protocol !== 'https:'
-      || !epHost
-      || epHost === 'localhost'
-      || epHost.endsWith('.local')
-      || epHost.endsWith('.internal')
-      || /^(?:127\.|10\.|169\.254\.|192\.168\.|0\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(epHost)
-      || /^(?:::1|::|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|::ffff:)/i.test(epHost)
-    if (isUnsafePushHost || !isAllowedWebPushHost(epHost)) {
+    if (!isAllowedWebPushEndpointUrl(endpoint)) {
       return { ok: false, error: 'Web Push 订阅地址仅允许标准浏览器推送服务商（Apple / Google FCM / Mozilla / Windows / Huawei）的 HTTPS 端点' }
     }
     const endpointHost = parsedEp.host || 'push-service'

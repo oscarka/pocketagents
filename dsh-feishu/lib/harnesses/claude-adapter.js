@@ -680,15 +680,18 @@ export class ClaudeAdapter {
       return { ok: false, error: '无效的 Claude 模型名称' }
     }
     const modelFlags = cleanModel ? ['--model', cleanModel] : []
+    const isConfined = Boolean(this.permissionPolicyStore?.getPolicy?.()?.confinedWorkspaceRoot)
     const effectivePolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
       harness: 'claude',
       conversationId: '',
     })
-    const permFlags = effectivePolicy?.mode === 'turbo'
-      ? ['--dangerously-skip-permissions']
-      : effectivePolicy?.mode === 'sandbox_auto'
-        ? ['--permission-mode', 'acceptEdits']
-        : []
+    const permFlags = isConfined
+      ? []
+      : effectivePolicy?.mode === 'turbo'
+        ? ['--dangerously-skip-permissions']
+        : effectivePolicy?.mode === 'sandbox_auto'
+          ? ['--permission-mode', 'acceptEdits']
+          : []
     const promptArgs = text.startsWith('-') ? ['--', text] : [text]
     const args = [...permFlags, ...modelFlags, '-p', ...promptArgs]
     if (runExec) {
@@ -753,15 +756,18 @@ export class ClaudeAdapter {
       return { ok: false, error: '无效的 Claude 模型名称' }
     }
     const modelFlags = cleanModel ? ['--model', cleanModel] : []
+    const isConfined = Boolean(this.permissionPolicyStore?.getPolicy?.()?.confinedWorkspaceRoot)
     const effectivePolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
       harness: 'claude',
       conversationId: `${CLAUDE_SESSION_PREFIX}${rawId}`,
     })
-    const permFlags = effectivePolicy?.mode === 'turbo'
-      ? ['--dangerously-skip-permissions']
-      : effectivePolicy?.mode === 'sandbox_auto'
-        ? ['--permission-mode', 'acceptEdits']
-        : []
+    const permFlags = isConfined
+      ? []
+      : effectivePolicy?.mode === 'turbo'
+        ? ['--dangerously-skip-permissions']
+        : effectivePolicy?.mode === 'sandbox_auto'
+          ? ['--permission-mode', 'acceptEdits']
+          : []
     const promptArgs = prompt.startsWith('-') ? ['--', prompt] : [prompt]
     const args = ['--resume', rawId, ...permFlags, ...modelFlags, '-p', ...promptArgs]
     if (runExec) {
@@ -803,7 +809,7 @@ export class ClaudeAdapter {
     const child = this.activeRuns.get(rawId)
     if (child && typeof child.kill === 'function') {
       try {
-        child.kill('SIGTERM')
+        killProcessTree(child)
       } catch { }
       this.activeRuns.delete(rawId)
       return { ok: true, agentId: sessionId, message: '已中止 Claude Code 后台任务' }

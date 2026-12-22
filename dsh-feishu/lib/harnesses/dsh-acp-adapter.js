@@ -253,6 +253,7 @@ export class DshAcpRunner {
         binaryPath: this.binaryPath,
         onTurnSettled,
         onApprovalRequested,
+        permissionPolicyStore: this.permissionPolicyStore,
       })
 
     this.proc = null
@@ -832,9 +833,12 @@ export class DshAcpRunner {
       const cleanSid = sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
       const cleanCid = callId.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || String(msg.id)
       const code = `DSHACP-${cleanSid}-${cleanCid}`
-      const toolName = toolInfo?.toolName || 'tool'
-      const commandLine = toolInfo?.commandLine || ''
-      const targetPath = toolInfo?.targetPath || extractTargetPathFromRawInput(msg.params?.toolCall?.rawInput)
+      const rawInput = msg.params?.toolCall?.rawInput || null
+      const toolName = toolInfo?.toolName || String(msg.params?.toolCall?.title || msg.params?.toolCall?.kind || 'tool')
+      const commandLine =
+        toolInfo?.commandLine ||
+        (rawInput && typeof rawInput === 'object' ? String(rawInput.command || rawInput.cmd || rawInput.commandLine || '') : '')
+      const targetPath = toolInfo?.targetPath || extractTargetPathFromRawInput(rawInput)
       const reason = toolInfo?.reason || commandLine || '请求执行越权工具操作'
       const cwd = sessMeta.cwd || ''
       const project = cwd ? basename(cwd) : 'dsh'

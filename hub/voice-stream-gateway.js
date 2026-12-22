@@ -417,7 +417,15 @@ class VolcengineSaucAdapter {
     this.pcmPending = Buffer.alloc(0)
     this.emittedUtterances = new Set()
     this.lastPartial = ''
+    this.finishing = false
+    this.finishedEmitted = false
     this.closed = false
+  }
+
+  _emitFinished(text = '') {
+    if (this.finishedEmitted) return
+    this.finishedEmitted = true
+    this.cb.onFinished?.(String(text || '').trim())
   }
 
   async connect() {
@@ -440,7 +448,11 @@ class VolcengineSaucAdapter {
       if (!this.closed) this.cb.onError?.(err)
     })
     this.ws.on('close', (code, reason) => {
-      if (!this.closed) this.cb.onClose?.(code, reason)
+      if (!this.closed && this.finishing && !this.finishedEmitted) {
+        this._emitFinished(this.lastPartial)
+        return
+      }
+      if (!this.closed && !this.finishedEmitted) this.cb.onClose?.(code, reason)
     })
 
     const formattedHotwords = [...new Set(
@@ -488,7 +500,7 @@ class VolcengineSaucAdapter {
 
   _handleResultPayload(payload, isLastFrame = false) {
     if (!payload || typeof payload !== 'object') {
-      if (isLastFrame) this.cb.onFinished?.(this.cumulativeFull ? this.lastPartial : '')
+      if (isLastFrame) this._emitFinished(this.cumulativeFull ? this.lastPartial : '')
       return
     }
     const result = payload.result || payload
@@ -510,7 +522,7 @@ class VolcengineSaucAdapter {
       }
       if (isLastFrame) {
         this.cb.onSpeechStopped?.()
-        this.cb.onFinished?.(fullText || this.lastPartial || '')
+        this._emitFinished(fullText || this.lastPartial || '')
       }
       return
     }
@@ -544,7 +556,7 @@ class VolcengineSaucAdapter {
         this.cb.onPartial?.(liveTail)
       }
       if (isLastFrame) {
-        this.cb.onFinished?.(String(result?.text || '').trim())
+        this._emitFinished(String(result?.text || '').trim())
       }
       return
     }
@@ -556,7 +568,7 @@ class VolcengineSaucAdapter {
       this.cb.onPartial?.(fallbackText)
     }
     if (isLastFrame) {
-      this.cb.onFinished?.(fallbackText)
+      this._emitFinished(fallbackText)
     }
   }
 
@@ -572,7 +584,11 @@ class VolcengineSaucAdapter {
   }
 
   finish() {
-    if (!this.ws || this.ws.readyState !== WS_OPEN) return
+    this.finishing = true
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      this._emitFinished(this.lastPartial)
+      return
+    }
     const tail = this.pcmPending
     this.pcmPending = Buffer.alloc(0)
     this.ws.sendBinary(buildVolcSaucAudioPacket(tail, { isLast: true, compress: false }))
@@ -641,7 +657,7 @@ class QwenAsrRealtimeAdapter {
         clearTimeout(this.finishFallbackTimer)
         this.finishFallbackTimer = null
       }
-      if (this.finishing && !this.finishedEmitted) {
+      if (!this.closed && this.finishing && !this.finishedEmitted) {
         this._emitFinished()
         return
       }
@@ -779,8 +795,17 @@ class DeepgramStreamingAdapter {
       clearTimeout(this.finishFallbackTimer)
       this.finishFallbackTimer = null
     }
-    const all = [...this.committedParts, ...this.finalParts]
-    const joined = all.join(' ').trim() || this.lastPartial.trim()
+    const all = [...this.committedParts]
+    const liveTail = this.lastPartial.trim()
+    const finalizedTail = this.finalParts.join(' ').trim()
+    // Preserve trailing uncommitted interim clause even when earlier sentences are already in committedParts
+    const tailSegment = liveTail && (!finalizedTail || liveTail.length > finalizedTail.length)
+      ? liveTail
+      : (finalizedTail || liveTail)
+    if (tailSegment && (all.length === 0 || all[all.length - 1] !== tailSegment)) {
+      all.push(tailSegment)
+    }
+    const joined = all.join(' ').trim()
     this.cb.onFinished?.(joined)
   }
 
@@ -812,7 +837,7 @@ class DeepgramStreamingAdapter {
     })
     this.ws.on('close', (code, reason) => {
       this._clearTimer()
-      if (this.finishing && !this.finishedEmitted) {
+      if (!this.closed && this.finishing && !this.finishedEmitted) {
         this._emitFinished()
         return
       }
@@ -912,6 +937,8 @@ class OpenAiRealtimeTranscriptionAdapter {
     this.pcmPending = Buffer.alloc(0)
     this.partialAcc = ''
     this.finalParts = []
+    this.uncommittedBytes = 0
+    this.pendingTranscriptions = 0
     this.finishing = false
     this.finishedEmitted = false
     this.finishFallbackTimer = null
@@ -954,7 +981,7 @@ class OpenAiRealtimeTranscriptionAdapter {
         clearTimeout(this.finishFallbackTimer)
         this.finishFallbackTimer = null
       }
-      if (this.finishing && !this.finishedEmitted) {
+      if (!this.closed && this.finishing && !this.finishedEmitted) {
         this._emitFinished()
         return
       }
@@ -989,6 +1016,10 @@ class OpenAiRealtimeTranscriptionAdapter {
       case 'input_audio_buffer.speech_stopped':
         this.cb.onSpeechStopped?.()
         break
+      case 'input_audio_buffer.committed':
+        this.uncommittedBytes = 0
+        this.pendingTranscriptions += 1
+        break
       case 'conversation.item.input_audio_transcription.delta': {
         const delta = String(ev.delta || '')
         if (delta) {
@@ -999,19 +1030,30 @@ class OpenAiRealtimeTranscriptionAdapter {
       }
       case 'conversation.item.input_audio_transcription.completed': {
         this.partialAcc = ''
+        this.pendingTranscriptions = Math.max(0, this.pendingTranscriptions - 1)
         const text = String(ev.transcript || '').trim()
         if (text) {
           this.finalParts.push(text)
           this.cb.onFinal?.(text)
         }
-        if (this.finishing && !this.finishedEmitted) {
+        if (this.finishing && this.pendingTranscriptions === 0 && !this.finishedEmitted) {
           this._emitFinished()
         }
         break
       }
-      case 'error':
-        this.cb.onError?.(new Error(ev.error?.message || 'OpenAI 实时听写错误'))
+      case 'error': {
+        const errCode = String(ev.error?.code || '')
+        const errMsg = String(ev.error?.message || 'OpenAI 实时听写错误')
+        if (this.finishing && /commit_empty|buffer.*small|input_audio_buffer/i.test(`${errCode} ${errMsg}`)) {
+          this.uncommittedBytes = 0
+          if (this.pendingTranscriptions === 0 && !this.finishedEmitted) {
+            this._emitFinished()
+          }
+          break
+        }
+        this.cb.onError?.(new Error(errMsg))
         break
+      }
       default:
         break
     }
@@ -1025,6 +1067,7 @@ class OpenAiRealtimeTranscriptionAdapter {
     while (this.pcmPending.length >= 4800) {
       const chunk = this.pcmPending.subarray(0, 4800)
       this.pcmPending = this.pcmPending.subarray(4800)
+      this.uncommittedBytes += chunk.length
       this.ws.sendJson({
         type: 'input_audio_buffer.append',
         audio: chunk.toString('base64'),
@@ -1041,9 +1084,17 @@ class OpenAiRealtimeTranscriptionAdapter {
     if (this.pcmPending.length > 0) {
       const tail = this.pcmPending
       this.pcmPending = Buffer.alloc(0)
+      this.uncommittedBytes += tail.length
       this.ws.sendJson({ type: 'input_audio_buffer.append', audio: tail.toString('base64') })
     }
-    this.ws.sendJson({ type: 'input_audio_buffer.commit' })
+    // OpenAI Realtime rejects commits with <100ms audio (4800 bytes @ 24kHz PCM16), e.g. when server_vad already committed.
+    if (this.uncommittedBytes >= 4800) {
+      this.uncommittedBytes = 0
+      this.ws.sendJson({ type: 'input_audio_buffer.commit' })
+    } else if (this.pendingTranscriptions === 0) {
+      this._emitFinished()
+      return
+    }
     if (!this.finishFallbackTimer) {
       this.finishFallbackTimer = setTimeout(() => {
         this._emitFinished()
@@ -2002,7 +2053,7 @@ export class VoiceStreamGateway {
             const estMs = Math.min(25_000, Math.max(2_000, session.lastSpokenReply.length * 240))
             session.estimatedAudioEndAt = this.now() + estMs
           }
-          sendClient({ type: 'audio_done', epoch: turnEpoch })
+          sendClient({ type: 'audio_done', epoch: turnEpoch, ...(sentAnyAudio ? {} : { useNativeTts: true }) })
         }
       } else {
         sendClient({ type: 'audio_done', epoch: turnEpoch, useNativeTts: !useCloudTts })
@@ -2154,28 +2205,35 @@ export class VoiceStreamGateway {
           connectWs: this.connectWs,
           callbacks: {
             onSpeechStarted: () => {
+              if (!isCurrentConn()) return
               session.lastActivityAt = this.now()
               sendClient({ type: 'speech_started', epoch: session.epoch })
             },
             onSpeechStopped: () => {
+              if (!isCurrentConn()) return
               sendClient({ type: 'speech_stopped', epoch: session.epoch })
             },
             onPartial: text => {
+              if (!isCurrentConn()) return
               session.lastActivityAt = this.now()
               sendClient({ type: 'transcript_partial', text, epoch: session.epoch })
             },
             onUserFinal: text => {
+              if (!isCurrentConn()) return
               session.lastActivityAt = this.now()
               sendClient({ type: 'transcript_final', text, sttMs: 0, epoch: session.epoch })
             },
             onAssistantDelta: delta => {
+              if (!isCurrentConn()) return
               session.isSpeaking = true
               sendClient({ type: 'assistant_delta', delta, epoch: session.epoch })
             },
             onAssistantDone: text => {
+              if (!isCurrentConn()) return
               sendClient({ type: 'assistant_done', text, epoch: session.epoch })
             },
             onAudioDelta: audioBase64 => {
+              if (!isCurrentConn()) return
               session.isSpeaking = true
               sendClient({
                 type: 'audio_chunk',
@@ -2186,15 +2244,18 @@ export class VoiceStreamGateway {
               })
             },
             onAudioDone: () => {
+              if (!isCurrentConn()) return
               session.isSpeaking = false
               sendClient({ type: 'audio_done', epoch: session.epoch })
             },
             onClearOutput: reason => {
+              if (!isCurrentConn()) return
               session.epoch += 1
               session.isSpeaking = false
               sendClient({ type: 'clear_output', epoch: session.epoch, reason })
             },
             onToolCall: async (name, args) => {
+              if (!isCurrentConn()) return { ok: false, error: 'Stale connection' }
               session.lastActivityAt = this.now()
               if (name === 'get_pocketagents_status') {
                 const liveCtx = buildDynamicVoiceContext(this.hub, {
@@ -2270,14 +2331,17 @@ export class VoiceStreamGateway {
         let speechStartedAt = 0
         const asrCallbacks = {
           onSpeechStarted: () => {
+            if (!isCurrentConn()) return
             session.lastActivityAt = this.now()
             speechStartedAt = this.now()
             sendClient({ type: 'speech_started', epoch: session.epoch })
           },
           onSpeechStopped: () => {
+            if (!isCurrentConn()) return
             sendClient({ type: 'speech_stopped', epoch: session.epoch })
           },
           onPartial: text => {
+            if (!isCurrentConn()) return
             session.lastActivityAt = this.now()
             if (plan.mode === 'stt_only') {
               session.sttPartials += 1
@@ -2304,6 +2368,7 @@ export class VoiceStreamGateway {
             sendClient({ type: 'transcript_partial', text, epoch: session.epoch })
           },
           onFinal: text => {
+            if (!isCurrentConn()) return
             session.lastActivityAt = this.now()
             const sttMs = speechStartedAt > 0 ? Math.max(0, this.now() - speechStartedAt) : 0
             speechStartedAt = 0
@@ -2351,6 +2416,7 @@ export class VoiceStreamGateway {
               .then(() => runPipelineUtterance(text, sttMs))
           },
           onFinished: fullText => {
+            if (!isCurrentConn()) return
             if (plan.mode === 'stt_only') {
               const cleanFinal = String(fullText || '').trim()
               session.sttDoneLogged = true
@@ -2471,7 +2537,9 @@ export class VoiceStreamGateway {
         return
       }
       if (msg.type === 'start') {
+        const targetSeq = (session.connectSeq || 0) + 1
         void startUpstream(msg).catch(err => {
+          if (session.closed || session.connectSeq !== targetSeq) return
           this.logger?.warn?.(`[voice-stream] start failed sid=${session.id} err=${err?.message || err}`)
           sendClient({
             type: 'error',

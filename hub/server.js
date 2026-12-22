@@ -2366,18 +2366,21 @@ export function createHubServer({
         const tokenParam = String(urlObj.searchParams.get('token') ?? '').trim()
         // Never upgrade a directory-scoped `mt2.` or `mt4.` ticket to a global admin `mt1.` ticket!
         let effectiveMt = ''
+        let isScopedHlsTicket = false
         if (activeMediaMember) {
           if (
             mtParam &&
             (mtParam.startsWith('mt3.') || mtParam.startsWith('mt4.')) &&
-            hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })
+            hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath, cwd })
           ) {
             effectiveMt = mtParam
+            isScopedHlsTicket = mtParam.startsWith('mt4.')
           } else {
             effectiveMt = hub.issueMemberMediaTicket(activeMediaMember.id)
           }
-        } else if (mtParam && mtParam.startsWith('mt2.') && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath })) {
+        } else if (mtParam && mtParam.startsWith('mt2.') && hub.verifyMediaTicket(mtParam, undefined, { hostId, path: reqPath, cwd })) {
           effectiveMt = mtParam
+          isScopedHlsTicket = true
         } else if (mtParam && mtParam.startsWith('mt1.') && hub.verifyMediaTicket(mtParam)) {
           effectiveMt = mtParam
         } else if (isAdminReq) {
@@ -2462,6 +2465,7 @@ export function createHubServer({
               agentId,
               raw,
               ...(quality ? { quality } : {}),
+              ...(isScopedHlsTicket && !isAdminReq ? { scopedTicket: true } : {}),
               ...(hlsOwnerMemberId ? { ownerMemberId: hlsOwnerMemberId, memberSlug: hlsMemberSlug } : {}),
             },
             { timeoutMs: 18_000, signal },
@@ -2842,8 +2846,9 @@ export function createHubServer({
           'content-range, content-length, accept-ranges, etag, x-dsh-resolved-path, x-dsh-sandbox-mt, x-dsh-media-variant, x-dsh-thumb, x-dsh-orig-size, x-dsh-hub-cache, x-dsh-remuxed, x-dsh-transcoded, x-dsh-transcode-unavailable'
         const mediaCacheEligible = (isImagePath || isHtmlPath || isPdfPath || isOfficeDocPath) && !transcode && !fastPreview
         const htmlCompressible = isHtmlPath && !rangeHeader && !download
+        const isScopedStreamReq = Boolean(hasValidScopedMt && !isAdminReq)
         const mediaCacheKey = mediaCacheEligible
-          ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw, ownerMemberId: fsOwnerMemberId })
+          ? hub.buildMediaStreamCacheKey(hostId, { cwd, path: reqPath, thumb, raw, ownerMemberId: fsOwnerMemberId, scopedTicket: isScopedStreamReq })
           : ''
         if (mediaCacheKey && !bypassCache) {
           const cachedMedia = hub.getMediaStreamCache(mediaCacheKey)

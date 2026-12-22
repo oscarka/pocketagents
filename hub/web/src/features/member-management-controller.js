@@ -69,6 +69,8 @@ function ensureMemberI18nRegistered() {
     '▶️ 已恢复该成员的共享权限': '▶️ Member access resumed',
     '⏸ 已暂停该成员权限并断开在线会话': '⏸ Member paused and active sessions disconnected',
     '⚠️ 该二维码/邀请码已过期，请点击下方重新生成': '⚠️ Invite QR expired — tap New QR Code below',
+    '用手机相机或 Safari / Chrome 浏览器': 'your phone camera or Safari / Chrome',
+    '扫码即可免输密码直接登录（避免微信内置浏览器拦截麦克风与推送），仅能看到分配给对方的电脑和对话。': 'to sign in without a password (avoid WeChat in-app browser which blocks mic & push); they will only see assigned computers and chats.',
     '挑选任意一台电脑（比如空余的 Mac mini）共享给家人或搭档。': 'Pick any connected computer (such as a clean Mac mini) to share with family or teammates.',
     '每个人的对话、文件和消息提醒都会自动物理隔离开，且完全看不到你其他主力电脑。': 'Chats, files, and push alerts are isolated per member, and your other computers stay completely hidden.',
   });
@@ -359,7 +361,7 @@ export function createMemberManagementController(deps = {}) {
         name: existing.name || '',
         allowedHostIds: [...(existing.allowedHostIds || [])],
         allowedHarnesses: cleanHarnesses.length > 0 ? cleanHarnesses : ['dsh'],
-        permissionMode: existing.permissionMode || 'sandbox_auto',
+        permissionMode: existing.permissionMode === 'strict' ? 'strict' : 'sandbox_auto',
         password: '',
         submitting: false,
       };

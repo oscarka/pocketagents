@@ -404,7 +404,13 @@ export function connectWebSocket(rawUrl, { headers = {}, timeoutMs = 15_000, max
     }
 
     const allowLocal = shouldAllowLocalVoiceUrls()
-    const cachedAddr = net.isIP(host) === 0 ? getCachedSafeVoiceAddress(host, { allowLocal }) : null
+    const bareHost = String(host || '').replace(/^\[|\]$/g, '')
+    const isIpLiteral = net.isIP(bareHost) !== 0
+    if (isIpLiteral && isBlockedVoiceIp(bareHost, { allowLocal })) {
+      fail(new Error(`Blocked WebSocket URL resolving to disallowed IP (${bareHost})`))
+      return
+    }
+    const cachedAddr = !isIpLiteral ? getCachedSafeVoiceAddress(bareHost, { allowLocal }) : null
     const wsLookup = (hostname, opts, cb) => {
       const fn = typeof opts === 'function' ? opts : cb
       const lookupOpts = typeof opts === 'function' ? {} : (opts || {})
@@ -444,13 +450,13 @@ export function connectWebSocket(rawUrl, { headers = {}, timeoutMs = 15_000, max
       })
     }
 
-    const connectHost = cachedAddr ? cachedAddr.address : host
+    const connectHost = cachedAddr ? cachedAddr.address : bareHost
     socket = isSecure
       ? tls.connect(
           {
             host: connectHost,
             port,
-            servername: host,
+            ...(!isIpLiteral ? { servername: bareHost } : {}),
             rejectUnauthorized: true,
             ...(cachedAddr ? {} : { lookup: wsLookup }),
           },

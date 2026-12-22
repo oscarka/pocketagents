@@ -56,6 +56,7 @@ function makeIpv4FirstCachedLookup(allowLocalOverride) {
 
 const ipv4FirstCachedLookup = makeIpv4FirstCachedLookup(undefined)
 const ipv4FirstPublicOnlyLookup = makeIpv4FirstCachedLookup(false)
+const ipv4FirstLocalOkLookup = makeIpv4FirstCachedLookup(true)
 
 const VOICE_HTTP_AGENT = new http.Agent({
   keepAlive: true,
@@ -94,6 +95,35 @@ const VOICE_PUBLIC_HTTPS_AGENT = new https.Agent({
   timeout: 90_000,
   lookup: ipv4FirstPublicOnlyLookup,
 })
+
+const VOICE_LOCAL_OK_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+  timeout: 90_000,
+  lookup: ipv4FirstLocalOkLookup,
+})
+
+const VOICE_LOCAL_OK_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+  maxCachedSessions: 32,
+  timeout: 90_000,
+  lookup: ipv4FirstLocalOkLookup,
+})
+
+export function getPinnedHttpAgent({ isHttps = true, allowLocal = undefined } = {}) {
+  if (allowLocal === true) {
+    return isHttps ? VOICE_LOCAL_OK_HTTPS_AGENT : VOICE_LOCAL_OK_HTTP_AGENT
+  }
+  if (allowLocal === false) {
+    return isHttps ? VOICE_PUBLIC_HTTPS_AGENT : VOICE_PUBLIC_HTTP_AGENT
+  }
+  return isHttps ? VOICE_HTTPS_AGENT : VOICE_HTTP_AGENT
+}
 
 const prewarmLastAt = new Map()
 const PREWARM_MIN_INTERVAL_MS = 35_000
@@ -137,9 +167,8 @@ function sendKeepAliveHttpRequest(urlStr, options = {}, timeoutMs = DEFAULT_HTTP
     }
 
     const mod = isHttps ? https : http
-    const agent = options.allowLocal === false
-      ? (isHttps ? VOICE_PUBLIC_HTTPS_AGENT : VOICE_PUBLIC_HTTP_AGENT)
-      : (isHttps ? VOICE_HTTPS_AGENT : VOICE_HTTP_AGENT)
+    const agent = getPinnedHttpAgent({ isHttps, allowLocal: options.allowLocal })
+    const bareHost = String(parsed.hostname || '').replace(/^\[|\]$/g, '')
     let settled = false
     let timer = null
 
@@ -154,13 +183,13 @@ function sendKeepAliveHttpRequest(urlStr, options = {}, timeoutMs = DEFAULT_HTTP
     const req = mod.request(
       {
         protocol: parsed.protocol,
-        hostname: parsed.hostname,
+        hostname: bareHost,
         port: parsed.port || (isHttps ? 443 : 80),
         path: `${parsed.pathname || '/'}${parsed.search || ''}`,
         method: String(options.method || 'GET').toUpperCase(),
         headers: reqHeaders,
         agent,
-        ...(isHttps && isIP(parsed.hostname) === 0 ? { servername: parsed.hostname } : {}),
+        ...(isHttps && isIP(bareHost) === 0 ? { servername: bareHost } : {}),
       },
       res => {
         const status = Number(res.statusCode) || 0
@@ -451,7 +480,16 @@ export async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs =
       const serialized = new Response(options.body)
       const boundaryContentType = serialized.headers.get('content-type') || ''
       const bodyBuf = Buffer.from(await serialized.arrayBuffer())
-      const mergedHeaders = { ...(options.headers || {}) }
+      const mergedHeaders = {}
+      if (options.headers && typeof options.headers === 'object') {
+        if (typeof options.headers.forEach === 'function') {
+          options.headers.forEach((v, k) => { mergedHeaders[k] = v })
+        } else {
+          for (const [k, v] of Object.entries(options.headers)) {
+            if (v !== undefined && v !== null) mergedHeaders[k] = v
+          }
+        }
+      }
       if (boundaryContentType && !Object.keys(mergedHeaders).some(k => k.toLowerCase() === 'content-type')) {
         mergedHeaders['Content-Type'] = boundaryContentType
       }

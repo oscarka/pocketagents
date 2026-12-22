@@ -252,9 +252,13 @@ export function buildClaudeApprovalDescriptor(hookInput = {}, { code = generateC
     // Never persist full file bodies (`content`, `new_string`, `old_string`) into disk approval descriptors
     safeToolInput = target ? { file_path: target } : {}
   } else {
+    const target = String(toolInput.file_path || toolInput.path || toolInput.notebook_path || '').trim()
     const compactArgs = redactText(JSON.stringify(toolInput).slice(0, 140))
     commandLine = `${toolName}${compactArgs && compactArgs !== '{}' ? ` ${compactArgs}` : ''}`
     reason = `Claude Code requests permission for ${toolName}`
+    if (target) {
+      safeToolInput = { file_path: target }
+    }
   }
 
   const allowWildcard =

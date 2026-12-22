@@ -3104,7 +3104,7 @@ function shortId(id) {
 
 function projectName(cwd) {
   if (!cwd) return '未知项目'
-  const parts = String(cwd).split('/').filter(Boolean)
+  const parts = String(cwd).split(/[/\\]+/).filter(Boolean)
   const name = parts.at(-1) || '未知项目'
   return name === 'default-workspace' ? '默认工作区' : name
 }

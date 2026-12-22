@@ -816,7 +816,7 @@ export class CodexAppServerClient {
     this.proc = null
     if (p) {
       try {
-        p.kill('SIGTERM')
+        killProcessTree(p)
       } catch { }
     }
     this.handleDisconnect(new Error('closed'))
@@ -993,6 +993,23 @@ export class CodexAppServerClient {
         commandLine: cmdStr,
         cwd: effectiveCwd,
       }) || null
+      if (policyDecision?.hardDenied) {
+        const denyDecision = method === 'execCommandApproval' ? 'denied' : 'decline'
+        this.sendRpcResult(jsonRpcId, { decision: denyDecision })
+        this.logger?.warn?.(
+          `[dsh-feishu] 🚫 Hard-denied confined Codex command: ${cmdStr.slice(0, 120)}`,
+        )
+        if (state) {
+          state.status = 'running'
+          state.turnState = 'thinking'
+          state.pendingApproval = null
+          state.runningSummary = '🚫 已拦截越界或高危命令'
+          state.updatedAt = now
+        }
+        this.touchIdleTimer()
+        this.notifyStateChange()
+        return
+      }
       if (policyDecision?.autoApprove) {
         const autoDecision = method === 'execCommandApproval' ? 'approved' : 'accept'
         this.sendRpcResult(jsonRpcId, { decision: autoDecision })
@@ -1095,6 +1112,7 @@ export class CodexAppServerClient {
             ? `申请目录写入权限: ${params.grantRoot}`
             : '请求修改工作区文件')
       const agentId = `${CODEX_SESSION_PREFIX}${threadId}`
+      const grantTargetPath = String(params.grantRoot || params.path || params.filePath || '').trim()
       const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
         harness: 'codex',
         conversationId: agentId,
@@ -1102,9 +1120,26 @@ export class CodexAppServerClient {
         toolName: toolLabel,
         acpKind: isMcp ? 'other' : 'edit',
         commandLine: reason,
-        targetPath: String(params.grantRoot || '').trim(),
+        targetPath: grantTargetPath,
         cwd: state?.cwd || '',
       }) || null
+      if (policyDecision?.hardDenied) {
+        const denyDecision = method === 'applyPatchApproval' ? 'denied' : 'decline'
+        this.sendRpcResult(jsonRpcId, { decision: denyDecision })
+        this.logger?.warn?.(
+          `[dsh-feishu] 🚫 Hard-denied confined Codex ${toolLabel}: ${grantTargetPath || reason.slice(0, 100)}`,
+        )
+        if (state) {
+          state.status = 'running'
+          state.turnState = 'thinking'
+          state.pendingApproval = null
+          state.runningSummary = '🚫 已拦截越界目录修改'
+          state.updatedAt = now
+        }
+        this.touchIdleTimer()
+        this.notifyStateChange()
+        return
+      }
       if (policyDecision?.autoApprove) {
         const autoDecision = method === 'applyPatchApproval' ? 'approved' : 'accept'
         this.sendRpcResult(jsonRpcId, { decision: autoDecision })
@@ -1149,6 +1184,7 @@ export class CodexAppServerClient {
         toolName: toolLabel,
         promptTitle: isMcp ? 'Codex 请求调用 MCP 工具' : 'Codex 请求修改文件',
         reason,
+        targetPath: grantTargetPath,
         cwd: state?.cwd || '',
         createdAt: now,
         options,
@@ -2902,7 +2938,7 @@ export class CodexAdapter {
     const child = this.activeRuns.get(rawId)
     if (child && typeof child.kill === 'function') {
       try {
-        child.kill('SIGTERM')
+        killProcessTree(child)
       } catch { }
       this.activeRuns.delete(rawId)
       if (this.appServer) {

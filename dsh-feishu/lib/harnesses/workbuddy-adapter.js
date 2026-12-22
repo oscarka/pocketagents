@@ -7,7 +7,7 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { execFile, execFileSync, spawn as cpSpawn } from 'node:child_process'
 import { decorateTaskMetadata, DEFAULT_HARNESS_CAPABILITIES } from '../harness-router.js'
-import { buildPlatformSpawnSpec } from './dsh-headless-adapter.js'
+import { buildPlatformSpawnSpec, killProcessTree } from './dsh-headless-adapter.js'
 import {
   capSessionsPreservingImportant,
   getSessionSyncHarnessLimit,
@@ -996,7 +996,7 @@ export class WorkBuddyAdapter {
     for (const srv of this.spawnedServersByCwd.values()) {
       if (srv.proc && typeof srv.proc.kill === 'function') {
         try {
-          srv.proc.kill()
+          killProcessTree(srv.proc)
         } catch {
           // ignore
         }
@@ -1006,7 +1006,7 @@ export class WorkBuddyAdapter {
     this.spawnedEndpoint = ''
     if (this.spawnedServeProc && typeof this.spawnedServeProc.kill === 'function') {
       try {
-        this.spawnedServeProc.kill()
+        killProcessTree(this.spawnedServeProc)
       } catch {
         // ignore
       }
@@ -1218,7 +1218,7 @@ export class WorkBuddyAdapter {
       if (srv.endpoint === endpoint) {
         this.spawnedServersByCwd.delete(cwdKey)
         try {
-          srv.proc?.kill?.()
+          if (srv.proc) killProcessTree(srv.proc)
         } catch {
           // ignore
         }

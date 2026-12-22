@@ -248,6 +248,7 @@ export class NativeRelayStore {
         verifyMode: String(verifier.verifyMode || 'auto'),
       },
       contract: {
+        confirmed: startMode !== 'scoping',
         acceptanceCriteria: normalizeStringList(contract?.acceptanceCriteria || contract?.acceptance_criteria || []),
         nonGoals: normalizeStringList(contract?.nonGoals || contract?.non_goals || []),
         aestheticAnchor: String(contract?.aestheticAnchor || contract?.aesthetic_anchor || '').trim().slice(0, 240),
@@ -326,6 +327,7 @@ export class NativeRelayStore {
       throw new RelayGuardError('CONTRACT_INVALID', '验收标准不能为空，请至少列出 1 条具体可核验标准')
     }
     relay.contract = {
+      confirmed: false,
       acceptanceCriteria: criteria,
       nonGoals: normalizeStringList([...relay.contract.nonGoals, ...nonGoals]),
       aestheticAnchor: String(aestheticAnchor || relay.contract.aestheticAnchor || '').trim().slice(0, 240),
@@ -363,6 +365,7 @@ export class NativeRelayStore {
     if (String(note || '').trim()) {
       relay.humanNotes.push({ text: String(note).trim().slice(0, 600), at: this.now() })
     }
+    relay.contract.confirmed = true
     relay.status = RELAY_STATUS.ACTIVE
     relay.nextTurnRole = 'builder'
     relay.activeTurnStartedAt = this.now()

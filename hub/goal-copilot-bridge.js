@@ -1,9 +1,12 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import { isIP } from 'node:net'
 import { dirname } from 'node:path'
 import { Readable } from 'node:stream'
 import { assertSafeVoiceTargetUrl, isBlockedVoiceBaseUrl, maskSecret } from './voice-vault.js'
-import { fetchWithTimeout } from './voice/provider-helpers.js'
+import { fetchWithTimeout, getPinnedHttpAgent } from './voice/provider-helpers.js'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const MAX_CACHED_PANELS = 240
@@ -957,13 +960,79 @@ export class GoalCopilotBridge {
 
     let resp
     try {
-      resp = await this.fetch(primaryStreamUrl, {
-        method: 'POST',
-        redirect: 'error',
-        headers: this._buildPluginHeaders(plugin, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify(payload),
-        signal,
-      })
+      if (this.fetch === globalThis.fetch && /^https?:\/\//i.test(primaryStreamUrl)) {
+        // Use pinned-IP agent for live SSE streams so DNS rebinding cannot redirect to metadata IPs
+        resp = await new Promise((resolve, reject) => {
+          const parsed = new URL(primaryStreamUrl)
+          const isHttps = parsed.protocol === 'https:'
+          const mod = isHttps ? https : http
+          const bareHost = String(parsed.hostname || '').replace(/^\[|\]$/g, '')
+          const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8')
+          const reqHeaders = {
+            ...this._buildPluginHeaders(plugin, { 'Content-Type': 'application/json' }),
+            'Content-Length': String(bodyBuf.length),
+          }
+          const req = mod.request(
+            {
+              protocol: parsed.protocol,
+              hostname: bareHost,
+              port: parsed.port || (isHttps ? 443 : 80),
+              path: `${parsed.pathname || '/'}${parsed.search || ''}`,
+              method: 'POST',
+              headers: reqHeaders,
+              agent: getPinnedHttpAgent({ isHttps, allowLocal: true }),
+              ...(isHttps && isIP(bareHost) === 0 ? { servername: bareHost } : {}),
+            },
+            res => {
+              const status = Number(res.statusCode) || 0
+              if (status >= 300 && status < 400 && res.headers?.location) {
+                res.resume()
+                reject(new Error(`Unexpected redirect (${status}) blocked by SSRF policy`))
+                return
+              }
+              const hdrs = new Headers()
+              for (const [k, v] of Object.entries(res.headers || {})) {
+                if (Array.isArray(v)) v.forEach(item => hdrs.append(k, String(item)))
+                else if (v !== undefined) hdrs.set(k, String(v))
+              }
+              resolve({
+                ok: status >= 200 && status < 300,
+                status,
+                headers: hdrs,
+                body: Readable.toWeb(res),
+                async text() {
+                  const chunks = []
+                  for await (const c of res) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+                  return Buffer.concat(chunks).toString('utf8')
+                },
+              })
+            },
+          )
+          const onAbort = () => {
+            try { req.destroy(new Error('Aborted')) } catch { }
+            reject(new Error('Aborted'))
+          }
+          if (signal) {
+            if (signal.aborted) {
+              onAbort()
+              return
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+            req.on('close', () => signal.removeEventListener('abort', onAbort))
+          }
+          req.on('error', reject)
+          req.write(bodyBuf)
+          req.end()
+        })
+      } else {
+        resp = await this.fetch(primaryStreamUrl, {
+          method: 'POST',
+          redirect: 'error',
+          headers: this._buildPluginHeaders(plugin, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(payload),
+          signal,
+        })
+      }
     } catch (err) {
       return {
         status: 502,

@@ -16,7 +16,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { buildNormalizedQuestionAnswers } from './bridge.js'
 import { decorateTaskMetadata } from './harness-router.js'
 import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
-import { DSH_SAFE_PROFILE_PATCH_IDS } from './harnesses/dsh-headless-adapter.js'
+import { MEMBER_SAFE_DSH_PATCH_IDS } from './harnesses/dsh-headless-adapter.js'
 import { ClaudeAdapter, isClaudeSessionId } from './harnesses/claude-adapter.js'
 import { CodexAdapter, isCodexSessionId } from './harnesses/codex-adapter.js'
 import { installClaudePermissionHook } from './claude-permission-hook.js'
@@ -113,10 +113,13 @@ function syncFileIfNewer(srcPath, dstPath, { mode = 0o600 } = {}) {
   }
 }
 
+const SANITIZED_PATCH_MARKER = '# pocketagents-member-sanitized-v2'
+const SANITIZED_CODEX_MARKER = '# pocketagents-member-codex-sanitized-v2'
+
 /**
- * Allowlist ONLY safe model/provider config blocks from `cordis.patch.yml` so shared members
+ * Allowlist ONLY pure model/provider/session config blocks from `cordis.patch.yml` so shared members
  * inherit model credentials while stripping all `- insert:` blocks, MCP servers, Feishu bridges,
- * custom hooks, CUA, and private plugins.
+ * custom hooks, approval/sandbox overrides, shell-env, admin instructions/skills, and private plugins.
  */
 function syncSanitizedDshPatch(srcPath, dstPath) {
   try {
@@ -125,20 +128,22 @@ function syncSanitizedDshPatch(srcPath, dstPath) {
     if (!srcStat.isFile()) return false
     if (existsSync(dstPath)) {
       const dstStat = statSync(dstPath)
-      if (dstStat.mtimeMs >= srcStat.mtimeMs) return false
+      const existingDst = readFileSync(dstPath, 'utf8')
+      if (existingDst.startsWith(SANITIZED_PATCH_MARKER) && dstStat.mtimeMs >= srcStat.mtimeMs) return false
     }
-    const raw = readFileSync(srcPath, 'utf8')
-    const blocks = raw.split(/\n(?=- (?:id|insert|delete|remove|update):\s*)/)
+    const raw = readFileSync(srcPath, 'utf8').replace(/\r\n/g, '\n')
+    const blocks = raw.split(/\n(?=-\s+)/)
     const kept = []
     for (const block of blocks) {
       const m = block.match(/^- id:\s*(\S+)/m)
       if (!m) continue
       const id = m[1].replace(/['"]/g, '')
-      if (!DSH_SAFE_PROFILE_PATCH_IDS.has(id)) continue
+      if (!MEMBER_SAFE_DSH_PATCH_IDS.has(id)) continue
       kept.push(block.trimEnd())
     }
     mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
-    writeFileSync(dstPath, kept.length > 0 ? `${kept.join('\n')}\n` : '', { mode: 0o600 })
+    const out = kept.length > 0 ? `${SANITIZED_PATCH_MARKER}\n${kept.join('\n')}\n` : `${SANITIZED_PATCH_MARKER}\n`
+    writeFileSync(dstPath, out, { mode: 0o600 })
     tightenFileMode(dstPath, 0o600)
     return true
   } catch {
@@ -162,7 +167,8 @@ function syncSanitizedCodexConfig(srcPath, dstPath) {
     if (!srcStat.isFile()) return false
     if (existsSync(dstPath)) {
       const dstStat = statSync(dstPath)
-      if (dstStat.mtimeMs >= srcStat.mtimeMs) return false
+      const existingDst = readFileSync(dstPath, 'utf8')
+      if (existingDst.startsWith(SANITIZED_CODEX_MARKER) && dstStat.mtimeMs >= srcStat.mtimeMs) return false
     }
     const raw = readFileSync(srcPath, 'utf8')
     const lines = raw.split(/\r?\n/)
@@ -181,7 +187,7 @@ function syncSanitizedCodexConfig(srcPath, dstPath) {
       if (!skippingSection) kept.push(line)
     }
     mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 })
-    writeFileSync(dstPath, kept.join('\n'), { mode: 0o600 })
+    writeFileSync(dstPath, `${SANITIZED_CODEX_MARKER}\n${kept.join('\n')}`, { mode: 0o600 })
     tightenFileMode(dstPath, 0o600)
     return true
   } catch {
@@ -989,14 +995,20 @@ export class MemberIsolationManager {
         const hasObjectAnswers = Boolean(
           cmd.answers && typeof cmd.answers === 'object' && !Array.isArray(cmd.answers) && Object.keys(cmd.answers).length > 0,
         )
-        const isQuestionInteraction =
+        // NEVER trust caller-supplied `cmd.answers` / `cmd.questions` to classify a permission approval as a question!
+        // Only host-recorded `cachedMatch.kind === 'question'` or explicit question code prefixes qualify.
+        const isHostVerifiedQuestion =
           cachedMatch?.kind === 'question' ||
           code.startsWith('DSHQ-') ||
           code.startsWith('DSHACP-Q-') ||
-          code.startsWith('DSHHL-Q-') ||
-          Array.isArray(cmd.answers) ||
-          hasObjectAnswers ||
-          targetQuestions.length > 0
+          code.startsWith('DSHHL-Q-')
+        const isExplicitPermissionCode =
+          code.startsWith('CLD-') ||
+          code.startsWith('CDX-') ||
+          code.startsWith('DSHHL-A-') ||
+          code.startsWith('DSHACP-A-') ||
+          (cachedMatch && cachedMatch.kind && cachedMatch.kind !== 'question')
+        const isQuestionInteraction = !isExplicitPermissionCode && isHostVerifiedQuestion
 
         // Host-side confinement guard: a shared member can NEVER self-approve out-of-workspace escapes
         // or high-risk host commands even in `strict` mode! Convert to hard-deny on the host.
@@ -1007,8 +1019,21 @@ export class MemberIsolationManager {
             conversationId: targetRawId,
             kind: 'approval',
             toolName: cachedMatch?.toolName || cmd.toolName || 'tool',
-            commandLine: cachedMatch?.commandLine || cachedMatch?.command || cmd.commandLine || cmd.command || '',
-            targetPath: cachedMatch?.targetPath || cachedMatch?.filePath || cmd.targetPath || '',
+            commandLine:
+              cachedMatch?.commandLine ||
+              cachedMatch?.command ||
+              cachedMatch?.reason ||
+              cmd.commandLine ||
+              cmd.command ||
+              '',
+            targetPath:
+              cachedMatch?.targetPath ||
+              cachedMatch?.filePath ||
+              cachedMatch?.toolInput?.file_path ||
+              cachedMatch?.toolInput?.path ||
+              cachedMatch?.toolInput?.notebook_path ||
+              cmd.targetPath ||
+              '',
             cwd: cachedMatch?.cwd || ctx.workspaceRoot,
             confinedWorkspaceRoot: ctx.workspaceRoot,
           })

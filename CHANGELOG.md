@@ -2,6 +2,20 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.22] - 2026-12-22
+
+### Security
+
+- **共享成员纵深隔离二轮封堵**：新增严格 POSIX 引号与转义解析器，封堵 `rg --pre` / `fd -x` / `sort --compress-program` / `grep -R` / `git -c`、前导环境变量注入、`.git/config` 写入、多引号/反斜杠/通配符路径绕过，并将非沙箱解释器与运行器纳入受限硬拒绝；封堵审批接口通过伪造 `answers: []` / `questions` 绕过宿主机 `MEMBER_CONFINEMENT_DENIED`；补齐 Codex `hardDenied` 与 `grantRoot` 透传、Claude `Read`/`Glob`/`Grep` `targetPath` 提取（受限模式下禁用 `--permission-mode acceptEdits`）及 DSH Headless 回退策略注入；移除 `normalizeMemberPermissionMode('full'|'allow_all')` 残留 `'turbo'` 映射，收窄成员专用 DSH 配置白名单 `MEMBER_SAFE_DSH_PATCH_IDS` 并对旧文件强制重洗。
+- **Windows `.cmd` 参数转义防注入**：重构 `quoteWindowsCmdArg`，正确加倍引号前及末尾反斜杠防止 `\"` 标志注入与路径粘连，并用 `^%` 拆段转义替代 `%%`，彻底阻断 `cmd.exe /c` 下 `%ENVVAR%` 展开泄漏及普通百分号损坏。
+- **沙箱票据与 SSRF 闭环补齐**：`dispatchFastFsRequest` 正确透传 `scopedTicket: true`，工作区根级 `mt2` 拒绝 `~/`、`file://` 与 `C:/`，HLS 校验补传 `cwd` 并隔离 `mediaStreamCache`；`sendWebPushNotification` 与 `GoalCopilotBridge.streamPanel` 切换固定 IP 代理防 DNS 重绑定，重载持久化订阅时同步过推送域名白名单；修复 `provider-helpers` 忽略显式 `allowLocal: true` 导致生产环境本地插件被拦的回归；修补 IPv6 字面量 TLS SNI、WebSocket 裸私网 IP 校验及 WebRTC 未认证 DTLS 防投毒与 64 KiB 分片上限。
+
+### Fixed
+
+- **修复底部中间 AI 语音球变回「项目文件」的回归**：将 `voice-ready.js` 与 `provider-routing.js` 合并为单一真相源，修复 `hasAccessToken` 字段误写导致火山 AppID+Token 用户无法点亮 AI 语音球的问题，并阻止非实时 OpenAI 兼容密钥误判就绪。
+- **语音网关与双机闭环稳定性**：补全 `connectSeq` 在全量实时/ASR 回调与启动失败路径上的守卫，阻断同步 `close()` 误发 `stt_done`；修复 Deepgram 多句按住说话丢尾词、OpenAI Realtime `server_vad` 空提交报错卡顿 2.2 秒、火山 SAUC 结束态防重及全云端 TTS 失败自动回退原生播报；修复双机闭环 `SCOPING` 恢复误发 `buildBuilderPrompt` 死循环、`RelayGuardError` 回滚重入死循环、`PAUSED_MAX_ROUNDS` 被覆盖及空 `builder.sessionId` 无法恢复问题；`protocol-parser` 全量定位最后一个协议块不再受 256 KB 尾日志截断。
+- **Windows 进程树与移动端体验**：`relay-recorder.mjs` 改走 `buildPlatformSpawnSpec`，Codex / WorkBuddy / Claude 停止与关闭统一改用 `killProcessTree` 杜绝僵尸进程；修复 `bridge.js` `projectName(cwd)` Windows 反斜杠拆分与 `hub-rpc.js` 缓存门控对称性；修正 iOS 防放大 CSS 选择器名（`.vp-input`、`#relayExtendCustomNum`、`#relayInterveneInput` 等）、补全双机闭环 `@media (prefers-color-scheme: dark)` 系统深色对比度、修复 `VoiceProviderSheet` / `useVoiceInput` EN↔ZH 往返切换与缺失英文词条，以及聊天打开 HTML 预览的 `cwd` 优先级。
+
 ## [1.2.21] - 2026-12-22
 
 ### Security

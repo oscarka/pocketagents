@@ -724,9 +724,11 @@ export async function discoverAntigravityModelCatalog({
 } = {}) {
   const now = Date.now()
   const isDefaultExec = execImpl === execFileAsync && !agyBin
-  const isDefaultRuntime = isDefaultExec && fetchImpl === globalThis.fetch
+  const hasAcpLiveModels = Boolean(acpClient?.liveModelCatalog?.models?.length > 0)
   if (!forceRefresh && isDefaultExec && cachedAgyModelCatalog && now - cachedAgyModelCatalogAt < 60_000) {
-    return cachedAgyModelCatalog
+    if (!hasAcpLiveModels || cachedAgyModelCatalog._source !== 'fallback') {
+      return cachedAgyModelCatalog
+    }
   }
   if (typeof fetchImpl === 'function') {
     try {
@@ -772,7 +774,7 @@ export async function discoverAntigravityModelCatalog({
                 defaultLabel: defaultEntry.label,
                 models,
               }
-              if (isDefaultRuntime) {
+              if (isDefaultExec) {
                 cachedAgyModelCatalog = result
                 cachedAgyModelCatalogAt = now
               }
@@ -794,7 +796,7 @@ export async function discoverAntigravityModelCatalog({
       defaultLabel: acpModels[0].label,
       models: acpModels,
     }
-    if (isDefaultRuntime) {
+    if (isDefaultExec) {
       cachedAgyModelCatalog = result
       cachedAgyModelCatalogAt = now
     }
@@ -833,7 +835,7 @@ export async function discoverAntigravityModelCatalog({
             defaultLabel: cliModels[0].label,
             models: cliModels,
           }
-          if (isDefaultRuntime) {
+          if (isDefaultExec) {
             cachedAgyModelCatalog = result
             cachedAgyModelCatalogAt = now
           }
@@ -850,7 +852,7 @@ export async function discoverAntigravityModelCatalog({
   }
   if (isDefaultExec) {
     // Negative-cache fallback for 30s (out of 60s TTL -> offset 30s) so closed IDE never spawns `ps`/`lsof` every tick
-    cachedAgyModelCatalog = fallbackResult
+    cachedAgyModelCatalog = Object.assign({}, fallbackResult, { _source: 'fallback' })
     cachedAgyModelCatalogAt = now - 30_000
   }
   return fallbackResult

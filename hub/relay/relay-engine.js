@@ -50,8 +50,13 @@ function makeReplyPrefix(text = '') {
 }
 
 function extractRawRelayBlockText(text = '') {
-  const m = /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/i.exec(String(text || ''))
-  return m ? m[0].replace(/\s+/g, ' ').trim() : ''
+  const re = /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+[\s\S]*?>>>/gi
+  let last = ''
+  let m
+  while ((m = re.exec(String(text || ''))) !== null) {
+    last = m[0].replace(/\s+/g, ' ').trim()
+  }
+  return last
 }
 
 function isReplyAlreadyConsumed(relay, role, text = '') {
@@ -621,20 +626,27 @@ export class NativeRelayEngine {
           },
           65_000,
         )
-        if (prepV?.ok === false && prepV?.code === 'GIT_AUTH_REQUIRED') {
+        if (prepV?.ok === false) {
+          const isAuth = prepV?.code === 'GIT_AUTH_REQUIRED'
           this.store.pause(relay.id, {
-            status: RELAY_STATUS.PAUSED_AUTH_OR_ENV,
-            code: 'GIT_AUTH_REQUIRED',
-            reason: `${slot.hostName} 首次拉取私有仓库缺少 GitHub 权限`,
-            detail: prepV.error || '请在验收电脑执行一次 gh auth login 或配置 SSH 密钥后点击「继续」。',
+            status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_MANUAL,
+            code: String(prepV.code || 'VERIFIER_PREP_FAILED'),
+            reason: isAuth
+              ? `${slot.hostName} 首次拉取私有仓库缺少 GitHub 权限`
+              : `${slot.hostName} 准备工作区失败：${prepV.error || '克隆仓库失败'}`,
+            detail: isAuth
+              ? (prepV.error || '请在验收电脑执行一次 gh auth login 或配置 SSH 密钥后点击「继续」。')
+              : (prepV.error || '请检查仓库远端地址与网络后点击「继续」。'),
           })
           this._pushPhoneAlert({
-            title: `🔑 验收机缺私有仓权限 · ${relay.title}`,
-            body: `${slot.hostName} 无法拉取私有仓，补一次授权后点继续即可无缝续跑。`,
+            title: isAuth ? `🔑 验收机缺私有仓权限 · ${relay.title}` : `⚠️ 验收机工作区准备失败 · ${relay.title}`,
+            body: isAuth
+              ? `${slot.hostName} 无法拉取私有仓，补一次授权后点继续即可无缝续跑。`
+              : `${slot.hostName} 克隆或切分支失败：${String(prepV.error || '').slice(0, 120)}`,
             relayId: relay.id,
           })
           this._notifyStateChanged('relay_paused')
-          return { ok: false, paused: true }
+          return { ok: false, paused: true, error: prepV.error || '验收机工作区准备失败' }
         }
         verifierCwd = String(prepV?.cwd || defaultClonePath)
         this.store.update(relay.id, r => {
@@ -674,6 +686,44 @@ export class NativeRelayEngine {
       if (spawnRes?.agentId) {
         this.store.update(fresh.id, r => {
           r.verifier.sessionId = String(spawnRes.agentId)
+        })
+      }
+      this._notifyStateChanged('relay_dispatched')
+      return { ok: true, spawned: true }
+    }
+
+    // If Builder doesn't have a bound session yet (e.g. initial spawn timed out or failed), re-spawn cleanly on resume!
+    if (role === 'builder' && !slot.sessionId) {
+      const builderCwd = slot.worktreePath || slot.cwd
+      const bTitle = `[接力·开发] ${relay.title}`.slice(0, 42)
+      const spawnRes = await this._sendHostCommandAndWait(
+        slot.hostId,
+        {
+          type: 'new_session',
+          harness: slot.harness,
+          cwd: builderCwd,
+          createDir: false,
+          title: bTitle,
+          prompt,
+          ...(slot.model ? { model: slot.model } : {}),
+          fromRelay: true,
+          relayId: relay.id,
+          relayRole: 'builder',
+        },
+        12_000,
+      )
+      if (spawnRes?.ok === false && spawnRes?.error) {
+        this.store.pause(relay.id, {
+          status: RELAY_STATUS.PAUSED_MANUAL,
+          code: 'BUILDER_SPAWN_FAILED',
+          reason: `开发机创建新对话失败：${spawnRes.error}`,
+        })
+        this._notifyStateChanged('relay_paused')
+        return { ok: false, paused: true, error: spawnRes.error }
+      }
+      if (spawnRes?.agentId) {
+        this.store.update(relay.id, r => {
+          r.builder.sessionId = String(spawnRes.agentId)
         })
       }
       this._notifyStateChanged('relay_dispatched')
@@ -983,7 +1033,9 @@ export class NativeRelayEngine {
       ) {
         const role = relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
         this.store.update(relay.id, r => {
-          r.status = RELAY_STATUS.ACTIVE
+          const resumeInScoping =
+            r.startMode === 'scoping' && !r.contract?.confirmed && r.currentRound === 0 && (r.turns || []).length === 0
+          r.status = resumeInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
           r.pauseCode = ''
           r.pauseReason = ''
           r.waitingForHostId = ''
@@ -992,9 +1044,11 @@ export class NativeRelayEngine {
         const fresh = this.store.get(relay.id)
         const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
         const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
-        const prompt = role === 'verifier'
-          ? buildVerifierPrompt(fresh, { latestHandoff })
-          : buildBuilderPrompt(fresh, { latestReview })
+        const prompt = fresh.status === RELAY_STATUS.SCOPING
+          ? buildScopingPrompt(fresh)
+          : role === 'verifier'
+            ? buildVerifierPrompt(fresh, { latestHandoff })
+            : buildBuilderPrompt(fresh, { latestReview })
         void this._dispatchToRole(fresh, role, prompt)
       }
     }
@@ -1151,15 +1205,23 @@ export class NativeRelayEngine {
       } catch (err) {
         const errCode = String(err?.code || 'RELAY_GUARD_ERROR')
         const errMsg = String(err?.message || '双机接力校验异常，已安全暂停')
+        const isDeterministicGuard = err instanceof RelayGuardError
         this.logger?.warn?.(`[relay] turn guard/process error relay=${freshRelay.id} role=${role} code=${errCode}: ${errMsg}`)
-        this.store.update(freshRelay.id, r => {
-          r.lastTurnSignature = prevSig
-          if (r.lastConsumedReplyByRole && typeof r.lastConsumedReplyByRole === 'object') {
-            r.lastConsumedReplyByRole[role] = prevConsumedEntry
-          }
-        })
+        // Only roll back consumed fingerprint on transient non-guard failures; keep deterministic
+        // RelayGuardError replies marked consumed so clicking Resume won't loop on the exact same bad reply.
+        if (!isDeterministicGuard) {
+          this.store.update(freshRelay.id, r => {
+            r.lastTurnSignature = prevSig
+            if (r.lastConsumedReplyByRole && typeof r.lastConsumedReplyByRole === 'object') {
+              r.lastConsumedReplyByRole[role] = prevConsumedEntry
+            }
+          })
+        }
+        const pauseStatus = errCode === 'MAX_ROUNDS_REACHED'
+          ? RELAY_STATUS.PAUSED_MAX_ROUNDS
+          : RELAY_STATUS.PAUSED_MANUAL
         this.store.pause(freshRelay.id, {
-          status: RELAY_STATUS.PAUSED_MANUAL,
+          status: pauseStatus,
           code: errCode,
           reason: errMsg,
         })
@@ -1511,12 +1573,14 @@ export class NativeRelayEngine {
       r.activeTurnStartedAt = this.now()
     })
     const fresh = this.store.get(id)
-    const targetRole = fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+    const targetRole = fresh.status === RELAY_STATUS.SCOPING ? 'builder' : (fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder')
     const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
     const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
-    const prompt = targetRole === 'verifier'
-      ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: cleanMsg })
-      : buildBuilderPrompt(fresh, { latestReview, humanNote: cleanMsg })
+    const prompt = fresh.status === RELAY_STATUS.SCOPING
+      ? `${buildScopingPrompt(fresh)}${cleanMsg ? `\n\n【用户补充要求】：${cleanMsg}` : ''}`
+      : targetRole === 'verifier'
+        ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: cleanMsg })
+        : buildBuilderPrompt(fresh, { latestReview, humanNote: cleanMsg })
     await this._dispatchToRole(fresh, targetRole, prompt)
     return { ok: true, relay: this.getRelayDetail(id), toast: '💬 已向双机下发最高优先级插话' }
   }
@@ -1618,6 +1682,14 @@ export class NativeRelayEngine {
               task: existingTask,
               lastOutput: existingReply,
             })
+            if (consumed?.paused) {
+              return {
+                ok: false,
+                relay: this.getRelayDetail(id),
+                paused: consumed.paused,
+                error: consumed.error || '接力规则拦截已暂停',
+              }
+            }
             if (consumed?.handled) {
               return {
                 ok: true,
@@ -1634,10 +1706,22 @@ export class NativeRelayEngine {
 
     const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
     const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
-    const prompt = targetRole === 'verifier'
-      ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: note })
-      : buildBuilderPrompt(fresh, { latestReview, humanNote: note })
-    await this._dispatchToRole(fresh, targetRole, prompt)
+    const dispatchRole = fresh.status === RELAY_STATUS.SCOPING ? 'builder' : targetRole
+    const prompt = fresh.status === RELAY_STATUS.SCOPING
+      ? `${buildScopingPrompt(fresh)}${note ? `\n\n【用户补充要求】：${note}` : ''}`
+      : dispatchRole === 'verifier'
+        ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: note })
+        : buildBuilderPrompt(fresh, { latestReview, humanNote: note })
+    const dispatchRes = await this._dispatchToRole(fresh, dispatchRole, prompt)
+    if (dispatchRes?.ok === false) {
+      return {
+        ok: false,
+        relay: this.getRelayDetail(id),
+        ...(dispatchRes.waitingOnline ? { waitingOnline: true } : {}),
+        ...(dispatchRes.paused ? { paused: true } : {}),
+        error: dispatchRes.error || '恢复自动接力失败，请检查电脑状态',
+      }
+    }
     return { ok: true, relay: this.getRelayDetail(id), toast: '▶ 已恢复自动接力' }
   }
 

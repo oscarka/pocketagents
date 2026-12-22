@@ -55,6 +55,9 @@ function ensureRelayI18nRegistered() {
     [/^🛡 后台静默护栏已触发 (\d+) 次（不白烧轮次）$/, '🛡 Silent Guards Triggered $1x (No Rounds Wasted)'],
     [/^(\d+) \/ (\d+) 轮$/, 'Round $1 / $2'],
     [/^🎬 第 (\d+) 轮操作录屏$/, '🎬 Round $1 Operation Recording'],
+    [/^核对码 (.+)$/, 'Code $1'],
+    [/^上限 (\d+) → (.+)$/, 'Cap $1 → $2'],
+    [/^🚀 追加 (.+) 轮并继续跑$/, '🚀 Add $1 Rounds & Resume'],
   ]);
 }
 
@@ -1622,6 +1625,10 @@ export function createNativeRelayController(deps = {}) {
       </div>
       <button type="button" class="primary-block-btn" onclick="submitRelayExtend()">🚀 追加 ${addPreview} 轮并继续跑</button>
     `;
+    if (getLangPref() === 'en') {
+      ensureRelayI18nRegistered();
+      applyLangToDom(el, 'en');
+    }
   }
 
   async function submitRelayExtend() {

@@ -88,7 +88,10 @@ describe('Gate 2: Windows runtime bug fixes (spawn EINVAL, process-tree kill, AC
   it('routes Windows .cmd/.bat binaries safely, strips newlines, kills full process tree via taskkill, and double-quotes Claude hooks on win32', () => {
     assert.equal(quoteWindowsCmdArg('plain'), 'plain')
     assert.equal(quoteWindowsCmdArg('C:\\Program Files\\DeepSeek Harness\\dsh.cmd'), '"C:\\Program Files\\DeepSeek Harness\\dsh.cmd"')
-    assert.equal(quoteWindowsCmdArg('100% & calc | whoami'), '"100%% & calc | whoami"')
+    assert.equal(quoteWindowsCmdArg('100% & calc | whoami'), '"100"^%" & calc | whoami"')
+    assert.equal(quoteWindowsCmdArg('%OPENAI_API_KEY%'), '^%"OPENAI_API_KEY"^%')
+    assert.equal(quoteWindowsCmdArg('C:\\My Dir\\'), '"C:\\My Dir\\\\"')
+    assert.equal(quoteWindowsCmdArg('a\\" --dangerously-skip-permissions \\"x'), '"a\\\\"" --dangerously-skip-permissions \\\\""x"')
     assert.equal(quoteWindowsCmdArg('line1\r\nline2'), '"line1 line2"')
     assert.equal(quoteWindowsCmdArg('say "hi"'), '"say ""hi"""')
     assert.equal(quoteWindowsCmdArg(''), '""')
