@@ -82,7 +82,7 @@ import {
   getDoubaoChatsDir,
   getDoubaoDataRoot,
 } from './harnesses/doubao-adapter.js'
-import { discoverDshModels } from './harnesses/dsh-headless-adapter.js'
+import { discoverDshModels, findDshBinary } from './harnesses/dsh-headless-adapter.js'
 import { DshAcpRunner } from './harnesses/dsh-acp-adapter.js'
 import { discoverWorkBuddyModels, WorkBuddyAdapter } from './harnesses/workbuddy-adapter.js'
 import {
@@ -3744,10 +3744,25 @@ export class HubAgent {
             const isSameDshCallAcrossChannels = Boolean(
               incomingCallId && diskPendingCallId && incomingCallId === diskPendingCallId,
             )
+            const diskCodeUpper = String(agentDiskSess?.pendingApproval?.code || '').toUpperCase()
+            const isSameDshChannelDifferentCode =
+              (code.startsWith('DSHA-') && diskCodeUpper.startsWith('DSHA-')) ||
+              (code.startsWith('DSHACP-A-') && diskCodeUpper.startsWith('DSHACP-A-')) ||
+              (code.startsWith('DSHHL-A-') && diskCodeUpper.startsWith('DSHHL-A-'))
+            const isCallIdLessSameAgentApproval = Boolean(
+              !isSameDshChannelDifferentCode &&
+                (!incomingCallId || !diskPendingCallId) &&
+                agentDiskSess?.pendingApproval?.kind === 'approval' &&
+                (code.startsWith('DSHACP-A-') ||
+                  code.startsWith('DSHHL-A-') ||
+                  code.startsWith('DSHA-') ||
+                  diskCodeUpper.startsWith('DSHA-')),
+            )
             if (
-              agentDiskSess?.pendingApproval?.code &&
-              agentDiskSess.pendingApproval.code.toUpperCase() !== code &&
-              !isSameDshCallAcrossChannels
+              diskCodeUpper &&
+              diskCodeUpper !== code &&
+              !isSameDshCallAcrossChannels &&
+              !isCallIdLessSameAgentApproval
             ) {
               return {
                 ok: false,
@@ -3775,6 +3790,16 @@ export class HubAgent {
               : matchedDshApproval?.questions || []
           const hasObjectAnswers = Boolean(
             cmd.answers && typeof cmd.answers === 'object' && !Array.isArray(cmd.answers) && Object.keys(cmd.answers).length > 0,
+          )
+          const isCuaApproval = Boolean(
+            /^cua_/i.test(String(targetToolName || '')) ||
+              targetQuestions.some(
+                q =>
+                  q?.intentKind === 'approval' ||
+                  q?.id === 'cua-app-access' ||
+                  q?.id === 'cua-mouse-control' ||
+                  q?.id === 'cua-system-input',
+              ),
           )
           const isQuestionInteraction =
             matchedDshApproval?.kind === 'question' ||
@@ -3863,15 +3888,20 @@ export class HubAgent {
             return acpRes
           }
 
-          // Channel 2: Same-process FeishuBridge (when running inside DSH Desktop host directly)
-          const bridgeRes = await this.bridge.executeHubCommand({
-            ...cmd,
-            type: effectiveType,
-            agentId: targetDshAgentId,
-            callId: targetCallId,
-            questions: targetQuestions,
-            ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
-          })
+          // Channel 2: Same-process FeishuBridge (when running inside DSH Desktop host directly).
+          // Skip for external child-process prefixes (`DSHHL-*` / `DSHACP-*`) so in-process Desktop
+          // bridge never steals responses meant for an external headless/ACP child process.
+          const isExternalChildDshCode = code.startsWith('DSHHL-') || code.startsWith('DSHACP-')
+          const bridgeRes = isExternalChildDshCode
+            ? { ok: false, error: 'external_child_dsh_code' }
+            : await this.bridge.executeHubCommand({
+              ...cmd,
+              type: effectiveType,
+              agentId: targetDshAgentId,
+              callId: targetCallId,
+              questions: targetQuestions,
+              ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
+            })
           if (bridgeRes?.ok) {
             await markDshInteractionSettled([bridgeRes.code])
             return bridgeRes
@@ -3904,7 +3934,11 @@ export class HubAgent {
             })
             const waitBudgetMs = Math.max(
               200,
-              Number(isQuestionInteraction ? Math.min(this.dshApprovalAckTimeoutMs || 1600, 900) : this.dshApprovalAckTimeoutMs || 1600),
+              Number(
+                isQuestionInteraction && !isCuaApproval
+                  ? Math.min(this.dshApprovalAckTimeoutMs || 1600, 900)
+                  : this.dshApprovalAckTimeoutMs || 1600,
+              ),
             )
             const deadline = Date.now() + waitBudgetMs
             while (Date.now() < deadline) {
@@ -3929,7 +3963,9 @@ export class HubAgent {
                 decision: effectiveType === 'approve' ? 'answered' : 'rejected',
                 answers: normalizedAnswers || [],
                 engine: ackEngine,
-                message: effectiveType === 'approve' ? '✅ 电脑端 DSH 已收到选择并继续执行' : '已跳过该选择弹窗',
+                message: isCuaApproval
+                  ? (effectiveType === 'approve' ? '✅ 电脑端 DSH 已收到并放行该电脑控制授权' : '已拒绝该电脑控制授权')
+                  : (effectiveType === 'approve' ? '✅ 电脑端 DSH 已收到选择并继续执行' : '已跳过该选择弹窗'),
               }
             }
             return {
@@ -3944,7 +3980,7 @@ export class HubAgent {
             }
           }
 
-          if (isQuestionInteraction) {
+          if (isQuestionInteraction && !isCuaApproval) {
             if (effectiveType !== 'approve') {
               await markDshInteractionSettled()
               return {
@@ -4553,12 +4589,12 @@ export class HubAgent {
             if (
               !this.execImpl &&
               existsSync(regScript) &&
-              (existsSync(join(dshHomeDir, 'profiles', 'desktop')) || existsSync('/Applications/DeepSeek Harness.app'))
+              (existsSync(join(dshHomeDir, 'profiles', 'desktop')) || Boolean(findDshBinary()))
             ) {
               await runExec(
                 process.execPath,
                 [regScript, '--dsh-home', dshHomeDir, '--plugin-dir', join(REPO_ROOT, 'dsh-feishu')],
-                { timeout: 10_000 },
+                { timeout: 10_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } },
               )
             }
           } catch { }

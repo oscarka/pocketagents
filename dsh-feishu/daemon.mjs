@@ -40,10 +40,6 @@ import { HubAgent } from './lib/hub-agent.js'
 import { listWorkspaceFiles, readWorkspaceFile } from './lib/workspace-ops.js'
 import { findDshBinary } from './lib/harnesses/dsh-headless-adapter.js'
 import { WorkBuddyAdapter } from './lib/harnesses/workbuddy-adapter.js'
-import {
-  isDshDesktopBridgeRegistered,
-  registerDshDesktopBridge,
-} from '../scripts/register-dsh-desktop-bridge.mjs'
 
 const DAEMON_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -131,20 +127,35 @@ if (!once) {
   })
 }
 
-if (!once && config.dshHome && existsSync(join(DAEMON_DIR, 'package.json'))) {
+const skipDshBridgeAutoReg =
+  process.argv.includes('--no-dsh-bridge') ||
+  process.env.DSH_AUTO_REGISTER_BRIDGE === '0' ||
+  process.env.POCKETAGENTS_NO_DSH_BRIDGE === '1'
+const enabledHarnessList = Array.isArray(config.enabledHarnesses)
+  ? config.enabledHarnesses.map(h => String(h || '').trim().toLowerCase()).filter(Boolean)
+  : []
+const dshHarnessEnabled = enabledHarnessList.length === 0 || enabledHarnessList.includes('dsh')
+
+if (!once && !skipDshBridgeAutoReg && dshHarnessEnabled && config.dshHome && existsSync(join(DAEMON_DIR, 'package.json'))) {
   const hasLocalDsh =
     existsSync(join(config.dshHome, 'profiles', 'desktop')) || Boolean(findDshBinary())
   if (hasLocalDsh) {
     try {
-      if (!isDshDesktopBridgeRegistered({ dshHome: config.dshHome, pluginDir: DAEMON_DIR })) {
-        const regRes = registerDshDesktopBridge({
-          dshHome: config.dshHome,
-          pluginDir: DAEMON_DIR,
-        })
-        if (regRes?.ok && !regRes.alreadyProvidedByPocketAgents) {
-          console.log(
-            `🔌 已自动注册 DeepSeek Harness 桌面审批桥接 (${regRes.profileDir})；若桌面端正在运行，重启一次桌面端即可生效。`,
-          )
+      const regModulePath = join(DAEMON_DIR, '..', 'scripts', 'register-dsh-desktop-bridge.mjs')
+      if (existsSync(regModulePath)) {
+        const { isDshDesktopBridgeRegistered, registerDshDesktopBridge } = await import(
+          new URL('../scripts/register-dsh-desktop-bridge.mjs', import.meta.url)
+        )
+        if (!isDshDesktopBridgeRegistered({ dshHome: config.dshHome, pluginDir: DAEMON_DIR })) {
+          const regRes = registerDshDesktopBridge({
+            dshHome: config.dshHome,
+            pluginDir: DAEMON_DIR,
+          })
+          if (regRes?.ok && !regRes.alreadyProvidedByPocketAgents && !regRes.skippedEphemeralOverwrite) {
+            console.log(
+              `🔌 已自动注册 DeepSeek Harness 桌面审批桥接 (${regRes.profileDir})；若桌面端正在运行，重启一次桌面端即可生效。`,
+            )
+          }
         }
       }
     } catch {

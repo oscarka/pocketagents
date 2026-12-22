@@ -126,6 +126,22 @@ export function classifyApprovalRisk(approval = {}) {
     .replace(/\\\r?\n\s*/g, ' ')
     .replace(/\s+/g, ' ')
 
+  const isCuaApproval =
+    toolName === 'cua_mouse_control' ||
+    toolName === 'cua_system_input' ||
+    toolName === 'cua_app_access' ||
+    (Array.isArray(approval.questions) &&
+      approval.questions.some(
+        q =>
+          q?.intentKind === 'approval' ||
+          q?.id === 'cua-mouse-control' ||
+          q?.id === 'cua-app-access' ||
+          q?.id === 'cua-system-input',
+      ))
+  if (isCuaApproval) {
+    return { level: 'L2', reason: '电脑桌面/键鼠接管高危授权' }
+  }
+
   for (const re of L2_HIGH_RISK_PATTERNS) {
     const m = re.exec(rawBlob)
     if (m) {

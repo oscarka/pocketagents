@@ -102,13 +102,13 @@ test('v1218 1: extractPendingDshInteractionFromEvents prefers active approval/as
     ageMs: 45 * 60_000,
     now,
   })
-  assert.ok(withLock, 'Active approval must be materialized even after 45 min when session.lock is held')
+  assert.ok(withLock, 'Active approval must be materialized at 45 min with session.lock')
   assert.equal(withLock.kind, 'approval')
   assert.match(withLock.code, /^DSHA-/)
   assert.equal(withLock.callId, 'call_bash_99')
 
-  // Without session.lock and stale >5min, approval expires and historical continued question can still surface
-  const withoutLock = extractPendingDshInteractionFromEvents(lines, {
+  // Windows has no session.lock file (named semaphore): 45 min approval must still surface without 5m regression
+  const withoutLockWindows = extractPendingDshInteractionFromEvents(lines, {
     sessionId: 'sess-123456',
     title: '测试会话',
     project: 'demo',
@@ -117,7 +117,37 @@ test('v1218 1: extractPendingDshInteractionFromEvents prefers active approval/as
     ageMs: 45 * 60_000,
     now,
   })
-  assert.equal(withoutLock?.kind, 'question')
+  assert.equal(withoutLockWindows?.kind, 'approval')
+
+  // After 60 min (even if stale macOS/Linux session.lock remains on disk), disk-fallback approval expires so no 24h phantom sticks
+  const expiredStaleLock = extractPendingDshInteractionFromEvents(
+    lines.map(l => (l.type === 'approval/asked' ? { ...l, time: now - 75 * 60_000 } : l)),
+    {
+      sessionId: 'sess-123456',
+      title: '测试会话',
+      project: 'demo',
+      cwd: '/tmp/demo',
+      hasLock: true,
+      ageMs: 75 * 60_000,
+      now,
+    },
+  )
+  assert.equal(expiredStaleLock?.kind, 'question')
+
+  // Explicit turn/end immediately clears any pending approval/asked from that turn
+  const afterTurnEnd = extractPendingDshInteractionFromEvents(
+    [...lines, { type: 'turn/end', time: appTime + 5000, data: {} }],
+    {
+      sessionId: 'sess-123456',
+      title: '测试会话',
+      project: 'demo',
+      cwd: '/tmp/demo',
+      hasLock: true,
+      ageMs: 5 * 60_000,
+      now,
+    },
+  )
+  assert.equal(afterTurnEnd?.kind, 'question')
 })
 
 test('v1218 2: buildDshApprovalBridgeJs bridges headless approval/request over IPC and settles via HubAgent', async () => {
@@ -273,9 +303,13 @@ test('v1218 4: buildDshAcpPatchFile & buildDshHeadlessPatchFile strip Desktop-on
         '  name: "@deepseek-ai/dsh-agent-preset"',
         '- id: tool-executor-native',
         '  disabled: false',
-        '- id: agent-loop',
+        '- id: sandbox-policy',
         '  config:',
-        '    agents: []',
+        '    workspaceRoot: /desktop-only',
+        '- id: session-log-deepseek',
+        '  config:',
+        '    enabled: false',
+        '- delete: some-desktop-only-row',
         '- id: cua-runtime',
         '  disabled: false',
         '- id: llm-pi-ai',
@@ -296,12 +330,14 @@ test('v1218 4: buildDshAcpPatchFile & buildDshHeadlessPatchFile strip Desktop-on
     for (const content of [acpPatch, hlPatch]) {
       assert.match(content, /- id: llm-pi-ai/)
       assert.match(content, /- id: agent-default-model/)
+      assert.match(content, /- id: session-log-deepseek/)
       assert.match(content, /- id: approval\n  disabled: !!js /)
       assert.match(content, /- id: user-questions\n  disabled: !!js /)
       assert.doesNotMatch(content, /- id: ui-chat/)
       assert.doesNotMatch(content, /- id: preset-standard/)
       assert.doesNotMatch(content, /- id: tool-executor-native/)
-      assert.doesNotMatch(content, /- id: agent-loop/)
+      assert.doesNotMatch(content, /- id: sandbox-policy/)
+      assert.doesNotMatch(content, /- delete: some-desktop-only-row/)
       assert.doesNotMatch(content, /- id: cua-runtime/)
     }
   } finally {

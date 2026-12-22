@@ -308,6 +308,8 @@ export function cleanCommandForPush(rawCmd = '', cwd = '') {
 export function formatHumanToolLabel(toolName = '') {
   const raw = String(toolName || '').trim()
   if (!raw || raw === 'unknown') return '操作'
+  if (/cua_mouse_control|cua_system_input/i.test(raw)) return '键鼠接管授权'
+  if (/cua_app_access/i.test(raw)) return '应用控制授权'
   if (/run_command|bash|sh|zsh|terminal|permission\s*\(/i.test(raw)) return '终端命令'
   if (/write_file|write/i.test(raw)) return '写入文件'
   if (/edit_file|edit|replace/i.test(raw)) return '修改文件'
@@ -318,6 +320,13 @@ export function formatHumanToolLabel(toolName = '') {
 }
 
 export function extractCleanApprovalPushContent(app = {}, { cwd = '', maxChars = 84 } = {}) {
+  const firstQ = Array.isArray(app?.questions) ? app.questions[0] : null
+  const isCuaApproval =
+    /^cua_/i.test(String(app?.toolName || '')) ||
+    firstQ?.intentKind === 'approval' ||
+    firstQ?.id === 'cua-app-access' ||
+    firstQ?.id === 'cua-mouse-control' ||
+    firstQ?.id === 'cua-system-input'
   const isQuestion =
     app?.kind === 'question' ||
     Array.isArray(app?.questions) ||
@@ -326,14 +335,14 @@ export function extractCleanApprovalPushContent(app = {}, { cwd = '', maxChars =
   if (isQuestion) {
     const isPlan =
       app?.toolName === 'exit_plan_mode' ||
-      app?.questions?.[0]?.id === 'plan-review'
-    let qText = String(app?.questions?.[0]?.question || app?.promptTitle || app?.reason || '').trim()
+      firstQ?.id === 'plan-review'
+    let qText = String(firstQ?.question || app?.promptTitle || app?.reason || '').trim()
     if (/^Allow agent question\??$/i.test(qText) || !qText) {
       qText = String(app?.reason || '需要你确认选项以继续').trim()
     }
     qText = shortenPathInText(qText, cwd).replace(/\s+/g, ' ').trim()
-    const opts = Array.isArray(app?.questions?.[0]?.options)
-      ? app.questions[0].options
+    const opts = Array.isArray(firstQ?.options)
+      ? firstQ.options
           .map(o => String(o?.label || '').replace(/^\(Recommended\)\s*/i, '').trim())
           .filter(Boolean)
       : []
@@ -345,7 +354,8 @@ export function extractCleanApprovalPushContent(app = {}, { cwd = '', maxChars =
     return {
       isQuestion: true,
       isPlan,
-      badge: isPlan ? '📋 待确认方案' : '💬 待你选择',
+      isCuaApproval,
+      badge: isCuaApproval ? '🖥 电脑控制授权' : isPlan ? '📋 待确认方案' : '💬 待你选择',
       body: combined.length > maxChars ? `${combined.slice(0, maxChars - 1).trim()}…` : combined,
     }
   }

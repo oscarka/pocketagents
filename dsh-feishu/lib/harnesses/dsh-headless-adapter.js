@@ -1,6 +1,16 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join, resolve, sep } from 'node:path'
 import * as zlib from 'node:zlib'
@@ -143,7 +153,6 @@ export const DSH_SAFE_PROFILE_PATCH_IDS = new Set([
   'llm-deepseek',
   'llm-deepseek-account',
   'agent-default-model',
-  'deepseek-auth',
   'deepseek-account',
   'credentials',
   'authorization',
@@ -152,10 +161,20 @@ export const DSH_SAFE_PROFILE_PATCH_IDS = new Set([
   'web-search-deepseek',
   'web-deepseek-api',
   'web-fetch-http',
+  'tool-web',
   'shell-env',
+  'bash-sandbox',
+  'pwsh-sandbox',
   'mcp-resources',
   'agent-instructions',
-  'sandbox-policy',
+  'agent-loop',
+  'subagent',
+  'ptc-runtime',
+  'timeout-policy',
+  'compaction-basic',
+  'tool-result-pruner',
+  'skill-filesystem',
+  'session-log-deepseek',
   'approval',
   'permission',
   'session-persistence-jsonl',
@@ -163,6 +182,19 @@ export const DSH_SAFE_PROFILE_PATCH_IDS = new Set([
   'attachment-local',
   'storage-json',
 ])
+
+function isExecutableBinaryFile(filePath) {
+  try {
+    const st = statSync(filePath)
+    if (!st.isFile()) return false
+    if (process.platform !== 'win32') {
+      accessSync(filePath, fsConstants.X_OK)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
 
 export function findDshBinary() {
   const home = homedir()
@@ -186,20 +218,18 @@ export function findDshBinary() {
   ].filter(Boolean)
 
   for (const c of candidates) {
-    try {
-      if (existsSync(c)) return c
-    } catch { }
+    if (isExecutableBinaryFile(c)) return c
   }
 
   // Fallback: search system PATH (supports npm global `dsh`, Linux AppImage/CLI, nvm/volta, Windows PATH)
+  // Skip `/usr/bin/dsh` and `/bin/dsh` which on Linux/Unix typically belong to Dancer's Shell.
   const pathDirs = String(process.env.PATH || '').split(delimiter).filter(Boolean)
   const binNames = isWin ? ['dsh.cmd', 'dsh.exe', 'dsh'] : ['dsh']
   for (const dir of pathDirs) {
     for (const binName of binNames) {
       const candidate = join(dir, binName)
-      try {
-        if (existsSync(candidate)) return candidate
-      } catch { }
+      if (!isWin && (candidate === '/usr/bin/dsh' || candidate === '/bin/dsh')) continue
+      if (isExecutableBinaryFile(candidate)) return candidate
     }
   }
   return ''
@@ -384,19 +414,26 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
       if (!q || typeof q !== "object") return null;
       const id = String(q.id || ("q-" + (idx + 1))).trim();
       const intent = q.intent && typeof q.intent === "object" ? q.intent : null;
-      const isCuaApproval = intent?.kind === "approval" || id === "cua-app-access" || id === "cua-system-input";
+      const isCuaApproval = intent?.kind === "approval" || id === "cua-app-access" || id === "cua-mouse-control" || id === "cua-system-input";
+      const isMouseOrSystemCua = id === "cua-mouse-control" || id === "cua-system-input";
+      const subjectName = isCuaApproval ? String(intent?.subject?.name || "").trim() : "";
       const localizedQ = isCuaApproval ? resolveLocalized(intent?.display?.question) : "";
-      const question = String(localizedQ || q.question || q.title || "").trim();
+      const rawQuestion = String(q.question || q.title || "").trim();
+      const question = localizedQ
+        ? (subjectName && !localizedQ.includes(subjectName) ? ("【" + subjectName + "】" + localizedQ) : localizedQ)
+        : rawQuestion;
       if (!question) return null;
-      const header = String(q.header || (isCuaApproval ? (id === "cua-system-input" ? "系统键鼠授权" : "应用操作授权") : "")).trim();
+      const header = String(q.header || (isCuaApproval ? (isMouseOrSystemCua ? "系统键鼠授权" : "应用操作授权") : "")).trim();
       const localizedDetail = isCuaApproval ? resolveLocalized(intent?.display?.detail) : "";
       const detail = String(localizedDetail || q.detail || "").trim();
       const multiSelect = Boolean(q.multiSelect ?? q.multi_select);
       const approveVal = isCuaApproval ? String(intent?.approve || "").trim() : "";
-      const rejectVal = isCuaApproval ? String(intent?.reject || "").trim() : "";
-      const remApproveVal = isCuaApproval ? String(intent?.remember?.approve || "").trim() : "";
+      const rejectVal = isCuaApproval ? (String(intent?.reject || "").trim() || "Deny") : "";
+      const remApproveVal = isCuaApproval ? String(intent?.always || intent?.remember?.approve || "").trim() : "";
       const remRejectVal = isCuaApproval ? String(intent?.remember?.reject || "").trim() : "";
       const localizedApproveHint = isCuaApproval ? resolveLocalized(intent?.display?.approve) : "";
+      const localizedAlwaysHint = isCuaApproval ? resolveLocalized(intent?.display?.always) : "";
+      const localizedRejectHint = isCuaApproval ? resolveLocalized(intent?.display?.reject) : "";
       const options = Array.isArray(q.options) ? q.options.map((o) => {
         if (typeof o === "string") { const lbl = o.trim(); return lbl ? { label: lbl, description: "" } : null; }
         if (!o || typeof o !== "object") return null;
@@ -405,8 +442,8 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
         let description = String(o.description || o.desc || "").trim();
         if (isCuaApproval && !description) {
           if (approveVal && label === approveVal) description = localizedApproveHint && localizedApproveHint !== label ? localizedApproveHint : "允许本次/本会话操作";
-          else if (remApproveVal && label === remApproveVal) description = "记住选择，以后自动允许此应用";
-          else if (rejectVal && label === rejectVal) description = "拒绝本次操作";
+          else if (remApproveVal && label === remApproveVal) description = localizedAlwaysHint && localizedAlwaysHint !== label ? localizedAlwaysHint : (subjectName ? ("记住选择，以后自动允许 " + subjectName) : "记住选择，以后自动允许此应用");
+          else if (rejectVal && label === rejectVal) description = localizedRejectHint && localizedRejectHint !== label ? localizedRejectHint : "拒绝本次操作";
           else if (remRejectVal && label === remRejectVal) description = "记住选择，以后自动拒绝此应用";
         }
         return { label, description };
@@ -415,14 +452,16 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
         const seenLabels = new Set(options.map((o) => o.label));
         const ensureOpt = (val, desc) => { if (val && !seenLabels.has(val)) { seenLabels.add(val); options.push({ label: val, description: desc }); } };
         ensureOpt(approveVal, localizedApproveHint && localizedApproveHint !== approveVal ? localizedApproveHint : "允许本次/本会话操作");
-        ensureOpt(remApproveVal, "记住选择，以后自动允许此应用");
-        ensureOpt(rejectVal, "拒绝本次操作");
+        ensureOpt(remApproveVal, localizedAlwaysHint && localizedAlwaysHint !== remApproveVal ? localizedAlwaysHint : (subjectName ? ("记住选择，以后自动允许 " + subjectName) : "记住选择，以后自动允许此应用"));
+        ensureOpt(rejectVal, localizedRejectHint && localizedRejectHint !== rejectVal ? localizedRejectHint : "拒绝本次操作");
         ensureOpt(remRejectVal, "记住选择，以后自动拒绝此应用");
       }
       return {
         id, header, question, ...(detail ? { detail } : {}), multiSelect, options,
         ...(isCuaApproval ? {
           intentKind: "approval",
+          allowCustom: false,
+          ...(subjectName ? { subjectName } : {}),
           ...(approveVal ? { approveValue: approveVal } : {}),
           ...(rejectVal ? { rejectValue: rejectVal } : {}),
           ...(remApproveVal ? { rememberApproveValue: remApproveVal } : {}),
@@ -491,8 +530,9 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
     const cwd = String(request?.agent?.session?.header?.cwd || request?.agent?.cwd || process.cwd()).trim();
     const firstQ = questions[0];
     const isPlanReview = firstQ?.id === "plan-review" || request?.questions?.[0]?.intent?.kind === "plan-review";
-    const isCuaApproval = firstQ?.intentKind === "approval" || firstQ?.id === "cua-app-access" || firstQ?.id === "cua-system-input";
-    const toolName = isPlanReview ? "exit_plan_mode" : isCuaApproval ? (firstQ?.id === "cua-system-input" ? "cua_system_input" : "cua_app_access") : "ask_user_question";
+    const isCuaApproval = firstQ?.intentKind === "approval" || firstQ?.id === "cua-app-access" || firstQ?.id === "cua-mouse-control" || firstQ?.id === "cua-system-input";
+    const isMouseOrSystemCua = firstQ?.id === "cua-mouse-control" || firstQ?.id === "cua-system-input";
+    const toolName = isPlanReview ? "exit_plan_mode" : isCuaApproval ? (isMouseOrSystemCua ? "cua_mouse_control" : "cua_app_access") : "ask_user_question";
     const cleanSid = agentId.replace(/[^A-Za-z0-9]/g, "").slice(-6).toUpperCase() || "SESS";
     const cleanCid = callId.replace(/[^A-Za-z0-9]/g, "").slice(-6).toUpperCase() || String(Date.now()).slice(-6);
     const codePrefix = engineTag === "dsh-headless" ? "DSHHL-Q-" : "DSHACP-Q-";
@@ -539,9 +579,11 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
     return new Promise((resolvePromise, rejectPromise) => {
       let settled = false;
       let pollTimer = null;
+      let ttlTimer = null;
       let abortHandler = null;
       const cleanup = () => {
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (ttlTimer) { clearTimeout(ttlTimer); ttlTimer = null; }
         if (abortHandler && request?.signal) { try { request.signal.removeEventListener("abort", abortHandler); } catch {} }
         removePending();
         try { process.stderr.write(settledPrefix + JSON.stringify({ code, agentId, callId }) + "\\n"); } catch {}
@@ -563,6 +605,10 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
         if (request.signal.aborted) { abortHandler(); return; }
         request.signal.addEventListener("abort", abortHandler, { once: true });
       }
+      ttlTimer = setTimeout(() => {
+        finishReject(makeQuestionError("ASK_TIMED_OUT", "ask_user_question timed out before the user answered"));
+      }, ttlMs);
+      ttlTimer.unref?.();
       pollTimer = setInterval(() => {
         if (settled) return;
         const tsNow = Date.now();
@@ -570,6 +616,10 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
         let matched = null;
         const remaining = [];
         for (const it of resps) {
+          if (it.targetEngine && String(it.targetEngine).trim() !== engineTag) {
+            remaining.push(it);
+            continue;
+          }
           const cMatch = String(it.code || "").trim().toUpperCase() === code;
           const callMatch = Boolean(callId && it.callId && it.callId === callId) && (!agentId || !it.agentId || it.agentId === agentId);
           if (!matched && (cMatch || callMatch)) matched = it;
@@ -592,8 +642,8 @@ export function buildDshUserQuestionBridgeJs(engineTag = 'dsh-acp') {
         if (isRejected) {
           if (isPlanReview) {
             finishReject(makeQuestionError("ASK_CANCELLED", "the user cancelled ask_user_question"));
-          } else if (isCuaApproval && firstQ?.rejectValue) {
-            finishResolve({ answers: [{ id: firstQ.id, selected: [firstQ.rejectValue] }] });
+          } else if (isCuaApproval) {
+            finishResolve({ answers: [{ id: firstQ.id, selected: [firstQ?.rejectValue || "Deny"] }] });
           } else {
             finishResolve({ answers: questions.map((q) => ({ id: q.id, selected: [] })) });
           }
@@ -733,6 +783,10 @@ export function buildDshApprovalBridgeJs(engineTag = 'dsh-headless', { onlyWhenC
         let matched = null;
         const remaining = [];
         for (const it of resps) {
+          if (it.targetEngine && String(it.targetEngine).trim() !== engineTag) {
+            remaining.push(it);
+            continue;
+          }
           const cMatch = String(it.code || "").trim().toUpperCase() === code;
           const callMatch = Boolean(callId && it.callId && it.callId === callId) && (!agentId || !it.agentId || it.agentId === agentId);
           const agentToolMatch = !it.callId && Boolean(agentId && it.agentId === agentId && (!it.toolName || it.toolName === toolName));
@@ -772,7 +826,7 @@ export function buildDshHeadlessPatchFile(dshHome) {
     try {
       if (!existsSync(pFile)) continue
       const raw = readFileSync(pFile, 'utf8')
-      const blocks = raw.split(/\n(?=- (?:id|insert):\s*)/)
+      const blocks = raw.split(/\n(?=- (?:id|insert|delete|remove|update):\s*)/)
       for (const block of blocks) {
         const m = block.match(/^- id:\s*(\S+)/m)
         if (!m) continue
@@ -1088,6 +1142,7 @@ export class DshHeadlessRunner {
 
       this.activeProcs.set(id, { proc, startedAt: Date.now(), cwd: targetCwd })
 
+      proc.stdout?.setEncoding?.('utf8')
       proc.stdout?.on('data', chunk => {
         stdoutBuf = (stdoutBuf + String(chunk)).slice(-1500)
         if (!settledQuickly && stdoutBuf.includes('[dsh-headless-remote]READY:')) {
@@ -1132,6 +1187,7 @@ export class DshHeadlessRunner {
         stderrBuf = `${stderrBuf}${trimmed}\n`.slice(-1500)
       }
 
+      proc.stderr?.setEncoding?.('utf8')
       proc.stderr?.on('data', chunk => {
         stderrLineBuf += String(chunk)
         let nlIdx

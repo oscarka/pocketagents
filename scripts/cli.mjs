@@ -242,6 +242,11 @@ export async function runCli(argv = process.argv.slice(2)) {
         dshHome: baseConfig.dshHome,
         pluginDir: join(__dirname, '..', 'dsh-feishu'),
       })
+      if (res.skippedEphemeralPath) {
+        console.log('ℹ️ Running from temporary npx cache — skipped writing an ephemeral symlink into DSH Desktop.')
+        console.log('   Install PocketAgents globally (`npm i -g pocketagents`) or via your Hub `/install.sh` script, then re-run `--install-dsh-bridge`.')
+        return 0
+      }
       console.log(`✅ DeepSeek Harness desktop approval bridge registered (${res.profileDir})`)
       console.log('   Restart DeepSeek Harness Desktop once to enable live mobile & Feishu approvals.')
       return 0
@@ -269,7 +274,10 @@ export async function runCli(argv = process.argv.slice(2)) {
     Boolean(baseConfig.dshHome) &&
     existsSync(join(dshPluginDir, 'package.json')) &&
     (existsSync(join(baseConfig.dshHome, 'profiles', 'desktop')) || Boolean(findDshBinary()))
-  if (!opts.hubOnly && !opts.noDshBridge && hasLocalDshProfileOrBin) {
+  const skipDshBridgeEnv =
+    process.env.DSH_AUTO_REGISTER_BRIDGE === '0' ||
+    process.env.POCKETAGENTS_NO_DSH_BRIDGE === '1'
+  if (!opts.hubOnly && !opts.noDshBridge && !skipDshBridgeEnv && hasLocalDshProfileOrBin) {
     try {
       if (!isDshDesktopBridgeRegistered({ dshHome: baseConfig.dshHome, pluginDir: dshPluginDir })) {
         const dshRes = registerDshDesktopBridge({
@@ -279,7 +287,11 @@ export async function runCli(argv = process.argv.slice(2)) {
         if (dshRes.ok) {
           dshBridgeStatusNote = dshRes.alreadyProvidedByPocketAgents
             ? '✅ DeepSeek Harness desktop approval bridge active (via pocketagents plugin)'
-            : '✅ Auto-enabled DeepSeek Harness desktop approvals (restart DSH Desktop once if currently open)'
+            : dshRes.skippedEphemeralOverwrite
+              ? '✅ DeepSeek Harness desktop approvals active'
+              : '✅ Auto-enabled DeepSeek Harness desktop approvals (restart DSH Desktop once if currently open)'
+        } else if (dshRes.skippedEphemeralPath) {
+          dshBridgeStatusNote = 'ℹ️ DSH Desktop approvals: install permanently (`npm i -g pocketagents` or `/install.sh`) to enable bridge'
         }
       } else {
         dshBridgeStatusNote = '✅ DeepSeek Harness desktop approvals active'

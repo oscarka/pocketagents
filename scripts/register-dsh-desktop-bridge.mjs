@@ -1,5 +1,17 @@
 #!/usr/bin/env node
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,13 +22,53 @@ const REPO_ROOT = resolve(__dirname, '..')
 const BUNDLE_NAME = '@local/dsh-feishu'
 const DEFAULT_DESKTOP_BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
 
+function expandHomePath(p = '') {
+  const raw = String(p || '').trim()
+  if (!raw) return raw
+  if (raw === '~') return homedir()
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    return join(homedir(), raw.slice(2))
+  }
+  return raw
+}
+
+function safeRealpath(p) {
+  try {
+    return realpathSync(p)
+  } catch {
+    return resolve(p)
+  }
+}
+
+export function isEphemeralPluginPath(targetPath = '') {
+  const normalized = String(targetPath || '').replace(/\\/g, '/')
+  return /(?:^|\/)(?:_npx|_cacache|\.pnpm-store|pnpm\/dlx|yarn\/dlx|dlx-[^/]+|bunx-[^/]+)(?:\/|$)/i.test(
+    normalized,
+  )
+}
+
+export function findPermanentPluginDir(dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+  const resolvedHome = resolve(expandHomePath(dshHome))
+  const candidates = [
+    join(resolvedHome, 'remotecontrol', 'dsh-feishu'),
+    join(resolvedHome, 'pocketagents', 'dsh-feishu'),
+    join(resolvedHome, 'deepseekharness-remote', 'dsh-feishu'),
+  ]
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'package.json')) && !isEphemeralPluginPath(dir)) {
+      return dir
+    }
+  }
+  return ''
+}
+
 export function isDshDesktopBridgeRegistered({
   dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
   pluginDir = join(REPO_ROOT, 'dsh-feishu'),
   profileName = 'desktop',
 } = {}) {
   try {
-    const resolvedHome = resolve(dshHome)
+    const resolvedHome = resolve(expandHomePath(dshHome))
     const profileDir = join(resolvedHome, 'profiles', profileName)
     const manifestPath = join(profileDir, 'package.json')
     if (!existsSync(manifestPath)) return false
@@ -27,10 +79,19 @@ export function isDshDesktopBridgeRegistered({
     const linkPath = join(profileDir, 'node_modules', '@local', 'dsh-feishu')
     if (!existsSync(linkPath)) return false
     if (pluginDir) {
-      const desiredDep = `link:${resolve(pluginDir)}`
-      if (manifest?.dependencies?.[BUNDLE_NAME] && manifest.dependencies[BUNDLE_NAME] !== desiredDep) {
-        return false
+      const resolvedPluginDir = resolve(expandHomePath(pluginDir))
+      // Never treat an existing valid permanent registration as invalid just because the caller
+      // is running transiently from an ephemeral npx/dlx cache directory.
+      if (isEphemeralPluginPath(resolvedPluginDir)) {
+        return true
       }
+      const currentDep = String(manifest?.dependencies?.[BUNDLE_NAME] || '').trim()
+      if (!currentDep) return false
+      const currentReal = safeRealpath(linkPath)
+      const desiredReal = safeRealpath(resolvedPluginDir)
+      if (currentReal !== desiredReal) return false
+      const depTarget = currentDep.startsWith('link:') ? currentDep.slice(5) : currentDep
+      if (safeRealpath(depTarget) !== desiredReal) return false
     }
     return true
   } catch {
@@ -44,17 +105,54 @@ export function registerDshDesktopBridge({
   profileName = 'desktop',
   forceLocal = false,
 } = {}) {
-  const resolvedHome = resolve(dshHome)
-  const resolvedPluginDir = resolve(pluginDir)
+  const resolvedHome = resolve(expandHomePath(dshHome))
+  let resolvedPluginDir = resolve(expandHomePath(pluginDir))
+  const profileDir = join(resolvedHome, 'profiles', profileName)
+  const manifestPath = join(profileDir, 'package.json')
+  const scopeDir = join(profileDir, 'node_modules', '@local')
+  const linkPath = join(scopeDir, 'dsh-feishu')
+
+  if (!forceLocal && isEphemeralPluginPath(resolvedPluginDir)) {
+    const permanentCandidate = findPermanentPluginDir(resolvedHome)
+    if (permanentCandidate) {
+      resolvedPluginDir = resolve(permanentCandidate)
+    } else {
+      if (isDshDesktopBridgeRegistered({ dshHome: resolvedHome, pluginDir: '', profileName })) {
+        return {
+          ok: true,
+          profileDir,
+          manifestPath,
+          linkPath,
+          pluginDir: safeRealpath(linkPath),
+          bundleAdded: false,
+          depUpdated: false,
+          skippedEphemeralOverwrite: true,
+          alreadyRegistered: true,
+          bundles: [],
+        }
+      }
+      return {
+        ok: false,
+        profileDir,
+        manifestPath,
+        linkPath,
+        pluginDir: resolvedPluginDir,
+        bundleAdded: false,
+        depUpdated: false,
+        skippedEphemeralPath: true,
+        reason: 'ephemeral_npx_path',
+        bundles: [],
+      }
+    }
+  }
+
   const pluginPkgPath = join(resolvedPluginDir, 'package.json')
   if (!existsSync(pluginPkgPath)) {
     throw new Error(`找不到插件目录或 package.json: ${resolvedPluginDir}`)
   }
 
-  const profileDir = join(resolvedHome, 'profiles', profileName)
   mkdirSync(profileDir, { recursive: true })
 
-  const manifestPath = join(profileDir, 'package.json')
   let manifest
   if (existsSync(manifestPath)) {
     manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
@@ -102,25 +200,42 @@ export function registerDshDesktopBridge({
   const depChanged = manifest.dependencies[BUNDLE_NAME] !== desiredDep
   manifest.dependencies[BUNDLE_NAME] = desiredDep
 
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 })
-
-  // Ensure direct symlink inside profile node_modules/@local/dsh-feishu so DSH loads it immediately
-  // without requiring an online pnpm install pass.
-  const scopeDir = join(profileDir, 'node_modules', '@local')
+  // Create/update the symlink BEFORE writing package.json so a symlink error (e.g. Windows EPERM)
+  // never leaves profiles/desktop/package.json referencing a missing bundle.
+  // Use 'junction' on Windows so registration succeeds without Administrator or Developer Mode.
   mkdirSync(scopeDir, { recursive: true })
-  const linkPath = join(scopeDir, 'dsh-feishu')
+  const desiredReal = safeRealpath(resolvedPluginDir)
   let needsLink = true
   try {
     const st = lstatSync(linkPath)
-    if (st.isSymbolicLink() || st.isFile()) {
+    if (st.isSymbolicLink()) {
+      if (safeRealpath(linkPath) === desiredReal) {
+        needsLink = false
+      } else {
+        try {
+          unlinkSync(linkPath)
+        } catch {
+          rmdirSync(linkPath)
+        }
+      }
+    } else if (st.isFile()) {
       unlinkSync(linkPath)
     } else if (st.isDirectory()) {
-      needsLink = false
+      if (safeRealpath(linkPath) === desiredReal) {
+        needsLink = false
+      } else {
+        rmSync(linkPath, { recursive: true, force: true })
+      }
     }
   } catch { }
   if (needsLink) {
-    symlinkSync(resolvedPluginDir, linkPath, 'dir')
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    symlinkSync(resolvedPluginDir, linkPath, linkType)
   }
+
+  const tmpManifest = `${manifestPath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
+  writeFileSync(tmpManifest, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 })
+  renameSync(tmpManifest, manifestPath)
 
   // Ensure cordis.patch.yml exists (empty array template) if this profile was just initialized
   const patchPath = join(profileDir, 'cordis.patch.yml')
@@ -158,8 +273,19 @@ function parseCliArgs(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === resolve(__filename)) {
   try {
     const res = registerDshDesktopBridge(parseCliArgs(process.argv.slice(2)))
+    if (res.skippedEphemeralPath || !res.ok) {
+      console.log('ℹ️ 当前在临时 npx/dlx 缓存目录中运行，已跳过写入易失效的临时软链。')
+      console.log('   请先永久安装（如 `npm i -g pocketagents` 或使用 Hub `/install.sh` 脚本）后再执行注册。')
+      process.exit(0)
+    }
+    if (res.skippedEphemeralOverwrite) {
+      console.log(`✅ DeepSeek Harness 桌面审批桥接已处于永久注册状态 (${res.pluginDir})，无需覆盖。`)
+      process.exit(0)
+    }
     console.log(`✅ 已为 DeepSeek Harness (${res.profileDir}) 注册并启用桌面审批桥接插件 (${BUNDLE_NAME})`)
-    console.log(`📦 当前启用 bundles: ${res.bundles.join(', ')}`)
+    if (Array.isArray(res.bundles) && res.bundles.length > 0) {
+      console.log(`📦 当前启用 bundles: ${res.bundles.join(', ')}`)
+    }
     console.log('ℹ️ 如果 DeepSeek Harness 桌面端当前正开着，请重启一次桌面端即可生效（支持手机/电脑双向审批同步）。')
   } catch (err) {
     console.error(`❌ 注册 DSH 桌面审批桥接失败: ${err?.message || err}`)

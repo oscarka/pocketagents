@@ -941,22 +941,34 @@ export function normalizeUserQuestionsList(rawQuestions) {
       const id = String(q.id || `q-${idx + 1}`).trim()
       const intent = q.intent && typeof q.intent === 'object' ? q.intent : null
       const isCuaApproval =
-        intent?.kind === 'approval' || id === 'cua-app-access' || id === 'cua-system-input'
+        intent?.kind === 'approval' ||
+        id === 'cua-app-access' ||
+        id === 'cua-mouse-control' ||
+        id === 'cua-system-input'
+      const isMouseOrSystemCua = id === 'cua-mouse-control' || id === 'cua-system-input'
+      const subjectName = isCuaApproval ? String(intent?.subject?.name || '').trim() : ''
       const localizedQ = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.question) : ''
-      const question = String(localizedQ || q.question || q.title || '').trim()
+      const rawQuestionText = String(q.question || q.title || '').trim()
+      const question = localizedQ
+        ? (subjectName && !localizedQ.includes(subjectName) ? `【${subjectName}】${localizedQ}` : localizedQ)
+        : rawQuestionText
       if (!question) return null
       const header = String(
-        q.header || (isCuaApproval ? (id === 'cua-system-input' ? '系统键鼠授权' : '应用操作授权') : ''),
+        q.header || (isCuaApproval ? (isMouseOrSystemCua ? '系统键鼠授权' : '应用操作授权') : ''),
       ).trim()
       const localizedDetail = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.detail) : ''
       const detail = String(localizedDetail || q.detail || '').trim()
       const multiSelect = Boolean(q.multi_select ?? q.multiSelect)
 
       const approveVal = isCuaApproval ? String(intent?.approve || '').trim() : ''
-      const rejectVal = isCuaApproval ? String(intent?.reject || '').trim() : ''
-      const remApproveVal = isCuaApproval ? String(intent?.remember?.approve || '').trim() : ''
+      const rejectVal = isCuaApproval ? String(intent?.reject || '').trim() || 'Deny' : ''
+      const remApproveVal = isCuaApproval
+        ? String(intent?.always || intent?.remember?.approve || '').trim()
+        : ''
       const remRejectVal = isCuaApproval ? String(intent?.remember?.reject || '').trim() : ''
       const localizedApproveHint = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.approve) : ''
+      const localizedAlwaysHint = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.always) : ''
+      const localizedRejectHint = isCuaApproval ? resolveLocalizedDisplayText(intent?.display?.reject) : ''
 
       let options = Array.isArray(q.options)
         ? q.options
@@ -972,9 +984,13 @@ export function normalizeUserQuestionsList(rawQuestions) {
                   ? localizedApproveHint
                   : '允许本次/本会话操作'
               } else if (remApproveVal && label === remApproveVal) {
-                description = '记住选择，以后自动允许此应用'
+                description = localizedAlwaysHint && localizedAlwaysHint !== label
+                  ? localizedAlwaysHint
+                  : (subjectName ? `记住选择，以后自动允许 ${subjectName}` : '记住选择，以后自动允许此应用')
               } else if (rejectVal && label === rejectVal) {
-                description = '拒绝本次操作'
+                description = localizedRejectHint && localizedRejectHint !== label
+                  ? localizedRejectHint
+                  : '拒绝本次操作'
               } else if (remRejectVal && label === remRejectVal) {
                 description = '记住选择，以后自动拒绝此应用'
               }
@@ -991,9 +1007,20 @@ export function normalizeUserQuestionsList(rawQuestions) {
           seenLabels.add(val)
           options.push({ label: val, description: desc })
         }
-        ensureOpt(approveVal, localizedApproveHint && localizedApproveHint !== approveVal ? localizedApproveHint : '允许本次/本会话操作')
-        ensureOpt(remApproveVal, '记住选择，以后自动允许此应用')
-        ensureOpt(rejectVal, '拒绝本次操作')
+        ensureOpt(
+          approveVal,
+          localizedApproveHint && localizedApproveHint !== approveVal ? localizedApproveHint : '允许本次/本会话操作',
+        )
+        ensureOpt(
+          remApproveVal,
+          localizedAlwaysHint && localizedAlwaysHint !== remApproveVal
+            ? localizedAlwaysHint
+            : (subjectName ? `记住选择，以后自动允许 ${subjectName}` : '记住选择，以后自动允许此应用'),
+        )
+        ensureOpt(
+          rejectVal,
+          localizedRejectHint && localizedRejectHint !== rejectVal ? localizedRejectHint : '拒绝本次操作',
+        )
         ensureOpt(remRejectVal, '记住选择，以后自动拒绝此应用')
       }
 
@@ -1007,6 +1034,8 @@ export function normalizeUserQuestionsList(rawQuestions) {
         ...(isCuaApproval
           ? {
             intentKind: 'approval',
+            allowCustom: false,
+            ...(subjectName ? { subjectName } : {}),
             ...(approveVal ? { approveValue: approveVal } : {}),
             ...(rejectVal ? { rejectValue: rejectVal } : {}),
             ...(remApproveVal ? { rememberApproveValue: remApproveVal } : {}),
@@ -1193,6 +1222,8 @@ function extractRawPendingDshInteraction(lines = []) {
       })
     } else if (e.type === 'approval/decided' && e.data?.id) {
       approvalsById.delete(String(e.data.id).trim())
+    } else if (e.type === 'turn/end' || e.type === 'turn/error' || e.type === 'agent/error') {
+      approvalsById.clear()
     } else if (e.type === 'user/message') {
       const srcKind = e.data?.source?.kind
       if (srcKind === 'user-question-reply') {
@@ -1265,9 +1296,11 @@ function materializePendingDshInteraction(
       Number(app.time) > 1_000_000_000_000
         ? Math.max(ageMs, Math.max(0, now - Number(app.time)))
         : ageMs
-    // While DSH holds `session.lock`, keep pending approvals visible up to 24h (matching open questions)
-    // instead of dropping them after 15 minutes while the user is away from their desk.
-    const isFreshApp = hasLock ? appAgeMs <= 24 * 60 * 60_000 : ageMs <= 5 * 60_000
+    // NOTE: On macOS/Linux DSH uses flock(2) and never deletes `session.lock` on exit,
+    // while on Windows DSH uses a named semaphore and never creates `session.lock` at all.
+    // Therefore use a uniform cross-platform 60-minute disk-fallback window regardless of `hasLock`
+    // (live Desktop Bridge / ACP / Headless IPC entries independently track 24h TTL + PID liveness).
+    const isFreshApp = appAgeMs <= 60 * 60_000
     if (isFreshApp) {
       freshApproval = app
     }
@@ -1444,7 +1477,7 @@ export async function writePendingDshInteractionResponse(dshHome, respEntry) {
 
 export async function consumePendingDshInteractionResponse(
   dshHome,
-  { code = '', callId = '', agentId = '', toolName = '' } = {},
+  { code = '', callId = '', agentId = '', toolName = '', consumerEngine = '' } = {},
 ) {
   if (!dshHome) return null
   try {
@@ -1452,10 +1485,24 @@ export async function consumePendingDshInteractionResponse(
     const existing = await readPendingDshInteractionResponses(dshHome)
     const cleanCode = String(code || '').trim().toUpperCase()
     const cleanTool = String(toolName || '').trim().toLowerCase()
+    const cleanConsumer = String(consumerEngine || '').trim()
     let matched = null
     const remaining = []
     for (const item of existing) {
-      const codeMatch = cleanCode && String(item.code || '').toUpperCase() === cleanCode
+      const itemCodeUpper = String(item?.code || '').trim().toUpperCase()
+      const itemTargetEngine = String(item?.targetEngine || '').trim()
+      if (cleanConsumer && itemTargetEngine && itemTargetEngine !== cleanConsumer) {
+        remaining.push(item)
+        continue
+      }
+      if (
+        cleanConsumer === 'dsh-desktop-bridge' &&
+        (itemCodeUpper.startsWith('DSHACP-') || itemCodeUpper.startsWith('DSHHL-'))
+      ) {
+        remaining.push(item)
+        continue
+      }
+      const codeMatch = cleanCode && itemCodeUpper === cleanCode
       const callMatch =
         Boolean(callId && item.callId && item.callId === callId) &&
         (!agentId || !item.agentId || item.agentId === agentId)

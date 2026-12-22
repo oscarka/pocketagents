@@ -235,7 +235,11 @@ export class FeishuBridge {
     const now = this.now()
     const approvals = [...this.pending.values()]
       .filter(entry => !entry.settled && entry.chatId === chatId)
-      .filter(entry => now - entry.createdAt <= this.config.approvalTtlSeconds * 1000)
+      .filter(entry => entry.kind !== 'question' || Boolean(entry.isCuaApproval))
+      .filter(entry => {
+        const expiresAt = Number(entry.expiresAt) || (entry.createdAt + this.config.approvalTtlSeconds * 1000)
+        return now <= expiresAt
+      })
       .slice(-2)
     const recent = [...this.recentCompletions.values()]
       .filter(entry => now - entry.at < 30 * 60_000)
@@ -1073,7 +1077,7 @@ export class FeishuBridge {
   }
 
   async sendTaskVideos(chatId, agent, videos) {
-    if (typeof this.transport.sendVideo !== 'function') return
+    if (!this.transport || typeof this.transport.sendVideo !== 'function') return
     for (const video of videos) {
       const videoKey = `${agent.id}:${video.path}`
       if (this.sentVideos.has(videoKey)) continue
@@ -1200,7 +1204,7 @@ export class FeishuBridge {
         const info = await stat(real)
         if (!info.isFile()) continue
         if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(candidate.ext)) {
-          if (info.size > 10 * 1024 * 1024 || typeof this.transport.uploadImage !== 'function') continue
+          if (info.size > 10 * 1024 * 1024 || !this.transport || typeof this.transport.uploadImage !== 'function') continue
           const imgKey = await this.transport.uploadImage(real)
           if (imgKey) images.push({ imgKey, name: candidate.name })
         } else if (info.size <= 30 * 1024 * 1024) {
@@ -1438,20 +1442,27 @@ export class FeishuBridge {
       },
       { cwd, maxChars: 280 },
     )
-    const title = this.taskTitle(request?.agent)
+    const title = entry.title || this.taskTitle(request?.agent)
+    const cardActions = [
+      cardButton('批准一次', 'primary', { action: 'approve', code: entry.code }),
+      ...(entry.isCuaApproval && entry.cuaIntent?.rememberApprove
+        ? [cardButton('总是允许', 'default', { action: 'approve_always', code: entry.code })]
+        : []),
+      cardButton('拒绝', 'danger', { action: 'deny', code: entry.code }),
+    ]
     return {
       config: { wide_screen_mode: true },
-      header: { template: 'orange', title: { tag: 'plain_text', content: '⏳ 需要审批' } },
+      header: {
+        template: 'orange',
+        title: { tag: 'plain_text', content: entry.isCuaApproval ? '🖥 需要电脑控制授权' : '⏳ 需要审批' },
+      },
       elements: [
         { tag: 'div', text: { tag: 'lark_md', content: `**${escapeCard(title)}**` } },
         { tag: 'note', elements: [{ tag: 'plain_text', content: `${formatHumanToolLabel(entry.toolName)} · ${projectName(cwd)}` }] },
         { tag: 'div', text: { tag: 'lark_md', content: escapeCard(cleanForChat(cleanApp.body, 320)) } },
         {
           tag: 'action',
-          actions: [
-            cardButton('批准一次', 'primary', { action: 'approve', code: entry.code }),
-            cardButton('拒绝', 'danger', { action: 'deny', code: entry.code }),
-          ],
+          actions: cardActions,
         },
       ],
     }
@@ -1505,7 +1516,7 @@ export class FeishuBridge {
   }
 
   async safeSendCard(chatId, card, fallbackText = '') {
-    if (this.disposed) return false
+    if (this.disposed || !this.transport) return false
     if (typeof this.transport.sendCard !== 'function') {
       return fallbackText ? this.safeSend(chatId, fallbackText) : false
     }
@@ -1527,7 +1538,7 @@ export class FeishuBridge {
   }
 
   async sendTrackedCard(chatId, card, key, fallbackText = '', preferredMessageId = '') {
-    if (this.disposed) return { ok: false, messageId: '', updated: false }
+    if (this.disposed || !this.transport) return { ok: false, messageId: '', updated: false }
     if (!key) return { ok: await this.safeSendCard(chatId, card, fallbackText), messageId: '', updated: false }
     const stored = this.taskCards.get(key) ?? (preferredMessageId ? { messageId: preferredMessageId, chatId } : undefined)
     if (stored?.messageId && typeof this.transport.updateCard === 'function') {
@@ -1557,7 +1568,7 @@ export class FeishuBridge {
   }
 
   async sendNewCard(chatId, card, fallbackText = '') {
-    if (this.disposed) return { ok: false, messageId: '' }
+    if (this.disposed || !this.transport) return { ok: false, messageId: '' }
     if (typeof this.transport.sendCard !== 'function') {
       const ok = fallbackText ? await this.safeSend(chatId, fallbackText) : false
       return { ok, messageId: '' }
@@ -1575,7 +1586,7 @@ export class FeishuBridge {
   async quietUpdateTaskCard(chatId, agent, card) {
     const key = this.cardKey(chatId, agent.id)
     const stored = this.taskCards.get(key)
-    if (!stored?.messageId || typeof this.transport.updateCard !== 'function') return false
+    if (!stored?.messageId || !this.transport || typeof this.transport.updateCard !== 'function') return false
     try {
       await this.transport.updateCard(stored.messageId, card)
       return true
@@ -1681,15 +1692,24 @@ export class FeishuBridge {
           return toast('success', '已请求停止')
         }
         case 'approve':
+        case 'approve_always':
         case 'deny':
           await this.resolveApproval({
             chatId,
             openId,
             code: String(value.code ?? '').toUpperCase(),
-            decision: action === 'approve' ? 'allowed-once' : 'rejected',
+            decision:
+              action === 'approve_always'
+                ? 'allowed-always'
+                : action === 'approve'
+                  ? 'allowed-once'
+                  : 'rejected',
             eventId: event?.messageId,
           })
-          return toast('success', action === 'approve' ? '已批准一次' : '已拒绝')
+          return toast(
+            'success',
+            action === 'approve_always' ? '已设为总是允许' : action === 'approve' ? '已批准一次' : '已拒绝',
+          )
         case 'help':
           await this.safeSendCard(chatId, this.helpCard(), HELP)
           return toast('success', '已发送帮助')
@@ -1791,7 +1811,7 @@ export class FeishuBridge {
         if (this.config.notify && this.config.notifyApprovals) void this.notifyApproval(request, chatId)
         return next()
       }
-    } else if (chatId && !this.isRemoteActive() && this.config.notify && this.config.notifyApprovals) {
+    } else if (chatId && this.transport && !this.isRemoteActive() && this.config.notify && this.config.notifyApprovals) {
       void this.notifyApproval(request, chatId)
     }
     const code = this.newCode()
@@ -1854,6 +1874,7 @@ export class FeishuBridge {
           callId: entry.callId,
           agentId: entry.agentId,
           toolName: entry.toolName,
+          consumerEngine: 'dsh-desktop-bridge',
         })
         if (resp && !entry.settled) {
           const decision = resp.allow === false || resp.decision === 'rejected' ? 'rejected' : 'allowed-once'
@@ -1942,8 +1963,10 @@ export class FeishuBridge {
     const isCuaApproval =
       firstQ?.intentKind === 'approval' ||
       firstQ?.id === 'cua-app-access' ||
+      firstQ?.id === 'cua-mouse-control' ||
       firstQ?.id === 'cua-system-input' ||
       request?.questions?.[0]?.intent?.kind === 'approval'
+    const isMouseOrSystemCua = firstQ?.id === 'cua-mouse-control' || firstQ?.id === 'cua-system-input'
     const cuaIntent = isCuaApproval
       ? {
         approve:
@@ -1957,18 +1980,26 @@ export class FeishuBridge {
           'Deny',
         rememberApprove:
           firstQ?.rememberApproveValue ||
-          String(request?.questions?.[0]?.intent?.remember?.approve || '').trim() ||
+          String(
+            request?.questions?.[0]?.intent?.always ||
+              request?.questions?.[0]?.intent?.remember?.approve ||
+              '',
+          ).trim() ||
           '',
         rememberReject:
           firstQ?.rememberRejectValue ||
           String(request?.questions?.[0]?.intent?.remember?.reject || '').trim() ||
+          '',
+        subjectName:
+          firstQ?.subjectName ||
+          String(request?.questions?.[0]?.intent?.subject?.name || '').trim() ||
           '',
       }
       : null
     const toolName = isPlanReview
       ? 'exit_plan_mode'
       : isCuaApproval
-        ? (firstQ?.id === 'cua-system-input' ? 'cua_system_input' : 'cua_app_access')
+        ? (isMouseOrSystemCua ? 'cua_mouse_control' : 'cua_app_access')
         : 'ask_user_question'
     const promptTitle = isPlanReview
       ? '📋 计划审批：是否批准该方案并退出计划模式？'
@@ -2056,6 +2087,7 @@ export class FeishuBridge {
           code,
           callId: entry.callId,
           agentId: entry.agentId,
+          consumerEngine: 'dsh-desktop-bridge',
         })
         if (resp && !entry.settled) {
           const decision = resp.allow === false || resp.decision === 'rejected' ? 'rejected' : 'answered'
@@ -2195,8 +2227,16 @@ export class FeishuBridge {
     }
     const before = entry.settled
     if (entry.kind === 'question' && entry.cuaIntent && entry.questions?.[0]?.id) {
-      const val = decision === 'allowed-once' ? entry.cuaIntent.approve : entry.cuaIntent.reject
+      const val =
+        decision === 'allowed-always' && entry.cuaIntent.rememberApprove
+          ? entry.cuaIntent.rememberApprove
+          : decision === 'allowed-once' || decision === 'allowed-always'
+            ? entry.cuaIntent.approve
+            : entry.cuaIntent.reject
       this.settle(entry, { answers: [{ id: entry.questions[0].id, selected: [val] }] }, 'user')
+    } else if (entry.kind === 'question') {
+      await this.safeSend(chatId, '该交互属于选项确认，请在手机网页端或电脑端选择对应选项。')
+      return
     } else {
       this.settle(entry, decision, 'user')
     }
@@ -2212,7 +2252,14 @@ export class FeishuBridge {
       toolName: entry.toolName,
       decision,
     })
-    await this.safeSend(chatId, decision === 'allowed-once' ? `已批准 ${code}（仅这一次）。` : `已拒绝 ${code}。`)
+    await this.safeSend(
+      chatId,
+      decision === 'allowed-always'
+        ? `已设为总是允许 ${code}。`
+        : decision === 'allowed-once'
+          ? `已批准 ${code}（仅这一次）。`
+          : `已拒绝 ${code}。`,
+    )
   }
 
   settle(entry, outcome, reason) {
@@ -2264,7 +2311,7 @@ export class FeishuBridge {
   }
 
   async safeSend(chatId, text) {
-    if (this.disposed) return false
+    if (this.disposed || !this.transport || typeof this.transport.sendText !== 'function') return false
     try {
       await this.transport.sendText(chatId, text)
       return true
@@ -2643,6 +2690,9 @@ export class FeishuBridge {
       case 'deny':
       case 'approval': {
         const code = String(cmd.code ?? '').trim().toUpperCase()
+        if (code.startsWith('DSHHL-') || code.startsWith('DSHACP-')) {
+          return { ok: false, error: '审批属于外部子进程通道，交由 IPC 处理' }
+        }
         const isAllow = type === 'approval' ? cmd.allow !== false : type === 'approve'
         let entry = this.pending.get(code)
         if (!entry) {
@@ -2705,7 +2755,8 @@ export class FeishuBridge {
           Array.isArray(cmd.answers) ||
           (cmd.answers && typeof cmd.answers === 'object' && Object.keys(cmd.answers).length > 0) ||
           code.startsWith('DSHQ-') ||
-          code.startsWith('DSHACP-Q-')
+          code.startsWith('DSHACP-Q-') ||
+          code.startsWith('DSHHL-Q-')
         if (
           isAllow &&
           hasQuestionAnswers &&

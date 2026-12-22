@@ -1482,21 +1482,40 @@ export function createChatStageRenderer(deps = {}) {
     const qDraft = isQuestionApproval
       ? getDshQuestionDraft(s.approvalObj.code, s.approvalObj.questions)
       : null;
+    const isCuaQuestionApproval = Boolean(
+      isQuestionApproval &&
+        (/^cua_/i.test(String(s.approvalObj?.toolName || '')) ||
+          (Array.isArray(s.approvalObj?.questions) &&
+            s.approvalObj.questions.some(
+              q =>
+                q?.intentKind === 'approval' ||
+                q?.id === 'cua-app-access' ||
+                q?.id === 'cua-mouse-control' ||
+                q?.id === 'cua-system-input',
+            ))),
+    );
     const approvalCardHtml = s.approvalObj ? (isQuestionApproval ? `
         <div class="dsh-question-card" data-question-code="${esc(s.approvalObj.code)}">
           <div class="dsh-question-card-header">
-            <span class="dsh-question-badge-icon">💬</span>
+            <span class="dsh-question-badge-icon">${isCuaQuestionApproval ? '🖥' : '💬'}</span>
             <div class="dsh-question-card-title">${esc(s.approvalObj.promptTitle || '请做出选择以继续')}</div>
           </div>
           ${approvalStatusNoticeHtml}
           <div class="dsh-question-list">
             ${(Array.isArray(s.approvalObj.questions) ? s.approvalObj.questions : []).map((q, qIdx) => {
       const qId = String(q.id || `q_${qIdx + 1}`);
+      const isCuaItem = Boolean(
+        isCuaQuestionApproval ||
+          q?.intentKind === 'approval' ||
+          qId === 'cua-app-access' ||
+          qId === 'cua-mouse-control' ||
+          qId === 'cua-system-input',
+      );
       const draftItem = qDraft?.[qId] || { selected: [], customText: '', useCustom: false };
       const selectedSet = new Set(Array.isArray(draftItem.selected) ? draftItem.selected : []);
-      const customTrimmed = String(draftItem.customText || '').trim();
+      const customTrimmed = isCuaItem ? '' : String(draftItem.customText || '').trim();
       const isCustomActive = Boolean(
-        customTrimmed && (q.multiSelect || draftItem.useCustom !== false || selectedSet.size === 0)
+        !isCuaItem && customTrimmed && (q.multiSelect || draftItem.useCustom !== false || selectedSet.size === 0)
       );
       const opts = Array.isArray(q.options) ? q.options : [];
       const detailId = `q-detail-${esc(s.approvalObj.code)}-${qIdx}`;
@@ -1509,7 +1528,7 @@ export function createChatStageRenderer(deps = {}) {
                   </div>
                   ${q.detail ? `
                     <details class="thought-box thinking-details" data-detail-id="${detailId}" ${openDetailIds.has(detailId) ? 'open' : ''} style="margin:6px 0 8px;">
-                      <summary>📄 查看完整方案内容 (点击展开)</summary>
+                      <summary>${isCuaItem ? '📄 查看授权详情 (点击展开)' : '📄 查看完整方案内容 (点击展开)'}</summary>
                       <div class="md-body" style="margin-top:8px;max-height:260px;overflow-y:auto;">${formatAssistantText(String(q.detail))}</div>
                     </details>
                   ` : ''}
@@ -1534,7 +1553,7 @@ export function createChatStageRenderer(deps = {}) {
                       `;
       }).join('')}
                   </div>
-                  <label class="dsh-question-custom-wrap ${isCustomActive ? 'is-active' : ''}" data-q-id="${esc(qId)}">
+                  ${isCuaItem ? '' : `<label class="dsh-question-custom-wrap ${isCustomActive ? 'is-active' : ''}" data-q-id="${esc(qId)}">
                     <span class="dsh-question-opt-check dsh-question-custom-check">${q.multiSelect ? (isCustomActive ? '☑' : '☐') : (isCustomActive ? '◉' : '○')}</span>
                     <input
                       type="text"
@@ -1544,7 +1563,7 @@ export function createChatStageRenderer(deps = {}) {
                       value="${esc(draftItem.customText || '')}"
                       ${s.approvalObj.settling ? 'disabled' : `onfocus="onDshQuestionCustomInput('${escJsStr(s.approvalObj.code)}', '${escJsStr(qId)}', this.value, ${Boolean(q.multiSelect)}, true)" oninput="onDshQuestionCustomInput('${escJsStr(s.approvalObj.code)}', '${escJsStr(qId)}', this.value, ${Boolean(q.multiSelect)})"`}
                     />
-                  </label>
+                  </label>`}
                 </div>
               `;
     }).join('')}
@@ -1554,12 +1573,12 @@ export function createChatStageRenderer(deps = {}) {
               type="button"
               class="dsh-question-btn-skip"
               ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="sendApprovalDecision('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', false, 4, '${escJsStr(s.id)}')"`}
-            >跳过 / 取消</button>
+            >${isCuaQuestionApproval ? '拒绝' : '跳过 / 取消'}</button>
             <button
               type="button"
               class="dsh-question-btn-submit"
               ${s.approvalObj.settling ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : `onclick="submitDshQuestionAnswers('${escJsStr(s.hostId)}', '${escJsStr(s.approvalObj.code)}', '${escJsStr(s.id)}')"`}
-            >${s.approvalObj.settling ? '⏳ 正在提交...' : '提交选择 ↵'}</button>
+            >${s.approvalObj.settling ? '⏳ 正在提交...' : (isCuaQuestionApproval ? '确认授权 ↵' : '提交选择 ↵')}</button>
           </div>
         </div>
       ` : isAgyApproval ? (() => {

@@ -292,17 +292,23 @@ export function buildTriageCardViewModel(s, shortHostMap = {}, lang = 'zh') {
     const extraCount = questions.length > 1
       ? (en ? ` (${questions.length} questions)` : `（共 ${questions.length} 个问题）`)
       : '';
+    const isCuaApproval =
+      /^cua_/i.test(String(app.toolName || '')) ||
+      primaryQ.intentKind === 'approval' ||
+      primaryQ.id === 'cua-app-access' ||
+      primaryQ.id === 'cua-mouse-control' ||
+      primaryQ.id === 'cua-system-input';
     return {
       cardKey: `q:${s.id}:${app.code || ''}`,
       sessionId: s.id,
       hostId: s.hostId,
       harness: s.harness,
       title: cleanTitle,
-      sub: `${hostShort} · ${projShort} · ${en ? 'Needs Input' : '待你选择'}`,
+      sub: `${hostShort} · ${projShort} · ${isCuaApproval ? (en ? 'Computer Use Auth' : '电脑控制授权') : (en ? 'Needs Input' : '待你选择')}`,
       promptInfo,
       diffInfo,
       kind: 'question',
-      risk: 'normal',
+      risk: isCuaApproval ? 'high' : 'normal',
       code: app.code || '',
       qId,
       questions,
@@ -313,7 +319,7 @@ export function buildTriageCardViewModel(s, shortHostMap = {}, lang = 'zh') {
       replyPreview: '',
       fullReplyMarkdown: latestAssistantMsg?.text || '',
       options,
-      canCustom: true,
+      canCustom: !isCuaApproval,
       customLabel: en ? 'Other plan / Add note…' : '其他方案 / 补充说明…',
     };
   }

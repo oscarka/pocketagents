@@ -76,7 +76,7 @@ export function buildDshAcpPatchFile(dshHome) {
     try {
       if (!existsSync(pFile)) continue
       const raw = readFileSync(pFile, 'utf8')
-      const blocks = raw.split(/\n(?=- (?:id|insert):\s*)/)
+      const blocks = raw.split(/\n(?=- (?:id|insert|delete|remove|update):\s*)/)
       for (const block of blocks) {
         const m = block.match(/^- id:\s*(\S+)/m)
         if (!m) continue
@@ -332,6 +332,42 @@ export class DshAcpRunner {
         if (!code || !sessionId) return
         const sessMeta = this.loadedSessions.get(sessionId) || this.activeTurns.get(sessionId) || {}
         const cwd = parsed.cwd || sessMeta.cwd || ''
+        const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+          harness: 'dsh',
+          conversationId: sessionId,
+          kind: 'approval',
+          toolName: parsed.toolName || 'tool',
+          commandLine: parsed.reason || '',
+          cwd,
+        }) || null
+        if (policyDecision?.autoApprove) {
+          const written = this._writeQuestionResponseSync({
+            code,
+            targetEngine: 'dsh-acp',
+            callId: String(parsed.callId || ''),
+            agentId: sessionId,
+            toolName: parsed.toolName || 'tool',
+            allow: true,
+            decision: 'allowed-once',
+            optionIndex: 1,
+          })
+          if (written) {
+            this.permissionPolicyStore?.recordAutoApproval?.({
+              harness: 'dsh',
+              conversationId: sessionId,
+              toolName: parsed.toolName || 'tool',
+              commandLine: parsed.reason || parsed.toolName || 'tool',
+              reason: policyDecision.autoReason,
+              mode: policyDecision.effectiveMode,
+            })
+            this._removePendingQuestionFromDiskSync({
+              code,
+              callId: String(parsed.callId || ''),
+              agentId: sessionId,
+            })
+            return
+          }
+        }
         const approval = {
           ...parsed,
           code,

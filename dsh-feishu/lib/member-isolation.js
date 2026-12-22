@@ -21,6 +21,7 @@ import { CodexAdapter, isCodexSessionId } from './harnesses/codex-adapter.js'
 import { installClaudePermissionHook } from './claude-permission-hook.js'
 import { HostPermissionPolicyStore, normalizePermissionMode } from './permission-policy.js'
 import {
+  consumePendingDshInteractionResponse,
   deleteAgentSession,
   findPendingDshInteractionAck,
   formatUserQuestionReplyText,
@@ -1006,9 +1007,16 @@ export class MemberIsolationManager {
           cachedMatch?.kind === 'question' ||
           code.startsWith('DSHQ-') ||
           code.startsWith('DSHACP-Q-') ||
+          code.startsWith('DSHHL-Q-') ||
           Array.isArray(cmd.answers) ||
           hasObjectAnswers ||
           targetQuestions.length > 0
+        const isHeadlessIpcApproval =
+          !isQuestionInteraction &&
+          (code.startsWith('DSHHL-') ||
+            code.startsWith('DSHACP-A-') ||
+            cachedMatch?.ipcOnly === true ||
+            cachedMatch?.engine === 'dsh-headless')
         const normalizedAnswers = isQuestionInteraction
           ? (allow ? buildNormalizedQuestionAnswers(targetQuestions, cmd.answers, cmd.optionIndex) : [])
           : undefined
@@ -1017,7 +1025,13 @@ export class MemberIsolationManager {
           if (targetRawId && targetCallId) {
             const cleanSid = String(targetRawId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'SESS'
             const cleanCid = String(targetCallId).replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || 'CALL'
-            siblingCodes.push(`DSHQ-${cleanSid}-${cleanCid}`, `DSHACP-Q-${cleanSid}-${cleanCid}`)
+            siblingCodes.push(
+              `DSHQ-${cleanSid}-${cleanCid}`,
+              `DSHACP-Q-${cleanSid}-${cleanCid}`,
+              `DSHHL-Q-${cleanSid}-${cleanCid}`,
+              `DSHACP-A-${cleanSid}-${cleanCid}`,
+              `DSHHL-A-${cleanSid}-${cleanCid}`,
+            )
             ctx.settledDshCallKeys?.add(`${targetRawId}:${targetCallId}`)
             while ((ctx.settledDshCallKeys?.size || 0) > 200) {
               ctx.settledDshCallKeys.delete(ctx.settledDshCallKeys.values().next().value)
@@ -1053,12 +1067,64 @@ export class MemberIsolationManager {
             ownerMemberId: memberId,
           }
         }
-        // Member Channel 2: Headless / IPC question bridge over isolated memberDshHome
+        // Member Channel 2a: Headless / IPC tool approval (`DSHHL-A-*` / `DSHACP-A-*`) over isolated memberDshHome
+        if (isHeadlessIpcApproval) {
+          const targetEngine = code.startsWith('DSHACP-') ? 'dsh-acp' : 'dsh-headless'
+          const decision = allow ? 'allowed-once' : 'rejected'
+          const writeStartedAt = Date.now()
+          await writePendingDshInteractionResponse(ctx.dshHome, {
+            code,
+            targetEngine,
+            callId: targetCallId,
+            agentId: targetRawId,
+            toolName: cachedMatch?.toolName || cmd.toolName || 'tool',
+            allow,
+            decision,
+            optionIndex: cmd.optionIndex,
+          })
+          let ipcAck = null
+          const deadline = Date.now() + 1600
+          while (Date.now() < deadline) {
+            ipcAck = await findPendingDshInteractionAck(ctx.dshHome, {
+              code,
+              callId: targetCallId,
+              agentId: targetRawId,
+              since: writeStartedAt - 500,
+            })
+            if (ipcAck) break
+            await new Promise(r => setTimeout(r, 80))
+          }
+          if (ipcAck) {
+            await markMemberDshSettled([ipcAck.code, ipcAck.bridgeCode])
+            return {
+              ok: true,
+              code,
+              agentId: targetRawId ? prefixMemberSessionId(memberId, targetRawId) : '',
+              ownerMemberId: memberId,
+              decision,
+              engine: ipcAck.appliedBy || targetEngine,
+              message: allow ? '✅ 已批准执行该工具调用' : '已拒绝该工具调用',
+            }
+          }
+          await consumePendingDshInteractionResponse(ctx.dshHome, {
+            code,
+            callId: targetCallId,
+            agentId: targetRawId,
+            consumerEngine: targetEngine,
+          }).catch(() => {})
+          return {
+            ok: false,
+            code,
+            ownerMemberId: memberId,
+            error: '⚠️ 成员后台进程未确认收到该审批（可能已退出或超时），请刷新会话状态',
+          }
+        }
+        // Member Channel 2b: Headless / IPC question bridge over isolated memberDshHome
         if (isQuestionInteraction) {
           const writeStartedAt = Date.now()
           await writePendingDshInteractionResponse(ctx.dshHome, {
             code,
-            targetEngine: 'dsh-headless',
+            targetEngine: code.startsWith('DSHACP-') ? 'dsh-acp' : 'dsh-headless',
             callId: targetCallId,
             agentId: targetRawId,
             toolName: cachedMatch?.toolName || 'ask_user_question',
@@ -1089,7 +1155,7 @@ export class MemberIsolationManager {
               ownerMemberId: memberId,
               decision: allow ? 'answered' : 'rejected',
               answers: normalizedAnswers || [],
-              engine: 'dsh-headless',
+              engine: ipcAck.appliedBy || 'dsh-headless',
               message: allow ? '✅ 已提交选择并继续执行' : '已跳过该选择弹窗',
             }
           }
@@ -1114,7 +1180,12 @@ export class MemberIsolationManager {
               answers: normalizedAnswers || [],
             }
             const replyPreview = formatUserQuestionReplyText(JSON.stringify(questionReplyPayload))
-            const targetCwd = this.resolveMemberSafeCwd(ctx, cachedMatch?.cwd || cmd.cwd || '')
+            const cwdCheck = this.resolveConfinedWorkspaceCwd(
+              memberId,
+              cachedMatch?.cwd || cmd.cwd || '',
+              memberSlug,
+            )
+            const targetCwd = cwdCheck?.ok && cwdCheck.rootCwd ? cwdCheck.rootCwd : ctx.workspaceRoot
             const hlRes = await runner.runTurn({
               sessionId: targetRawId,
               text: replyPreview,
