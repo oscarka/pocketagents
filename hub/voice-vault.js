@@ -802,6 +802,57 @@ export class VoiceVault {
     }
   }
 
+  toMemberPublicCredential(cred) {
+    if (!cred) return null
+    const hasApiKey = Boolean(cred.apiKey)
+    const hasAppId = Boolean(cred.appId)
+    const hasAccessToken = Boolean(cred.accessToken)
+    let safePublicBaseUrl = ''
+    try {
+      const host = new URL(String(cred.baseUrl || '').trim()).hostname.toLowerCase()
+      if (
+        host === 'api.openai.com' ||
+        host === 'dashscope.aliyuncs.com' ||
+        host === 'dashscope-intl.aliyuncs.com' ||
+        host === 'api.deepgram.com' ||
+        host === 'openspeech.bytedance.com' ||
+        host === 'generativelanguage.googleapis.com'
+      ) {
+        safePublicBaseUrl = `https://${host}`
+      }
+    } catch { }
+    return {
+      id: cred.id,
+      provider: cred.provider,
+      label: cred.label,
+      baseUrl: safePublicBaseUrl,
+      resourceId: cred.resourceId,
+      defaultModel: cred.defaultModel,
+      defaultVoice: cred.defaultVoice,
+      models: Array.isArray(cred.models) ? cred.models.map(m => ({ ...m })) : [],
+      enabled: cred.enabled !== false,
+      active: Boolean(cred.active),
+      hasApiKey,
+      hasAppId,
+      hasAccessToken,
+    }
+  }
+
+  toMemberPublicState() {
+    return {
+      schemaVersion: 1,
+      memberSharedVoice: true,
+      storageMode: 'shared',
+      catalog: VOICE_PROVIDER_CATALOG,
+      credentials: this.state.credentials
+        .filter(c => c && c.enabled !== false)
+        .map(c => this.toMemberPublicCredential(c)),
+      profiles: this.state.profiles.map(p => structuredClone(p)),
+      prefs: { ...this.state.prefs },
+      activeProfile: structuredClone(this.getActiveProfile()),
+    }
+  }
+
   toPublicState() {
     return {
       schemaVersion: 1,

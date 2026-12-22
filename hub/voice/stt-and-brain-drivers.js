@@ -484,9 +484,9 @@ export const sttAndBrainDriverMethods = {
     return { ok: false, provider, error: `不支持的 STT 服务商：${provider}`, latencyMs: this.now() - t0 }
   },
 
-  async runStt({ audioBase64, mimeType = 'audio/wav', profileId = '', stageOverride = null, language = '', lang = '' } = {}) {
+  async runStt({ audioBase64, mimeType = 'audio/wav', profileId = '', stageOverride = null, language = '', lang = '', member = null } = {}) {
     const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { stt: stageOverride } : null)
-    const ctx = buildDynamicVoiceContext(this.hub)
+    const ctx = buildDynamicVoiceContext(this.hub, { member })
     const chain = [profile.stt, ...(Array.isArray(profile.stt?.fallbackChain) ? profile.stt.fallbackChain : [])]
     const attempts = []
     const uiFallbackLang = normalizeVoiceLang(lang) === 'en' ? 'en-US' : 'zh-CN'

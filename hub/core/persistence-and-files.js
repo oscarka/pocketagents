@@ -171,7 +171,10 @@ export const persistenceAndFileMethods = {
               devicesRevokedAt: Number(m.devicesRevokedAt) || 0,
               allowedHostIds: Array.isArray(m.allowedHostIds) ? m.allowedHostIds.map(x => String(x)).filter(Boolean) : [],
               allowedHarnesses: Array.isArray(m.allowedHarnesses) && m.allowedHarnesses.length > 0
-                ? m.allowedHarnesses.map(x => String(x)).filter(x => x !== 'workbuddy')
+                ? m.allowedHarnesses
+                  .map(x => String(x).trim().toLowerCase())
+                  .map(x => (x === 'antigravity' || x === 'agy' || x === 'ide' ? 'antigravity-ide' : x === 'codebuddy' ? 'workbuddy' : x))
+                  .filter(x => ['dsh', 'claude', 'codex', 'antigravity-ide', 'workbuddy'].includes(x))
                 : ['dsh'],
               permissionMode: String(m.permissionMode || 'sandbox_auto'),
               workspaceFolderName: String(m.workspaceFolderName || m.id),

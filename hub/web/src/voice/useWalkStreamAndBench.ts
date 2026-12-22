@@ -614,6 +614,36 @@ export function useWalkStreamAndBench(bag: WalkSessionBag) {
   };
 
   const updatePrefPatch = async (patch: Partial<VoicePrefs>) => {
+    const isMemberRole = (window as any).__dshLastHubState?.role === 'member';
+    if (isMemberRole) {
+      const allowedLocalKeys: Array<keyof VoicePrefs> = [
+        'speechRate',
+        'briefingDetail',
+        'proactiveBriefing',
+        'autoListenAfterBriefing',
+        'duckMusicMode',
+        'autoVad',
+        'autoPlayWalkReplies',
+      ];
+      const safePatch: Partial<VoicePrefs> = {};
+      for (const k of allowedLocalKeys) {
+        if (patch[k] !== undefined) (safePatch as any)[k] = patch[k];
+      }
+      try {
+        const prevLocal = JSON.parse(localStorage.getItem('dsh_member_voice_prefs') || '{}') || {};
+        localStorage.setItem('dsh_member_voice_prefs', JSON.stringify({ ...prevLocal, ...safePatch }));
+      } catch { }
+      const nextCfg: VoiceConfigState = {
+        ...configRef.current,
+        prefs: { ...configRef.current.prefs, ...safePatch },
+      };
+      configRef.current = nextCfg;
+      setConfig(nextCfg);
+      (window as any).__dshVoiceConfig = nextCfg;
+      window.dispatchEvent(new CustomEvent('dsh:voice-config', { detail: nextCfg }));
+      toast('✅ 已保存本机语音偏好');
+      return;
+    }
     const res = await apiCall('/api/voice/prefs', {
       method: 'POST',
       body: JSON.stringify(patch),

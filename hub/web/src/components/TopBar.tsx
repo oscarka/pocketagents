@@ -1,5 +1,6 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { hasReadyCloudVoiceConfig } from '../voice/voice-ready.js';
 import { applyLangToDom, getLangPref } from '../utils/i18n.js';
 
 export function TopBar() {
@@ -7,6 +8,9 @@ export function TopBar() {
     active: Boolean((window as any).__dshWalkModeOpen),
     phase: 'idle',
   });
+  const [voiceReady, setVoiceReady] = useState<boolean>(() =>
+    hasReadyCloudVoiceConfig((window as any).__dshVoiceConfig),
+  );
   const [hubRole, setHubRole] = useState<string>(() =>
     String((window as any).__dshLastHubState?.role || ''),
   );
@@ -38,11 +42,16 @@ export function TopBar() {
       setHubRole(String(st?.role || ''));
       setMemberHostCount(Array.isArray(st?.hosts) ? st.hosts.length : 0);
     };
+    const onVoiceCfg = (ev: any) => {
+      setVoiceReady(hasReadyCloudVoiceConfig(ev?.detail || (window as any).__dshVoiceConfig));
+    };
     window.addEventListener('dsh:walk-state', onWalkState);
     window.addEventListener('dsh:hub-state', onHubState);
+    window.addEventListener('dsh:voice-config', onVoiceCfg);
     return () => {
       window.removeEventListener('dsh:walk-state', onWalkState);
       window.removeEventListener('dsh:hub-state', onHubState);
+      window.removeEventListener('dsh:voice-config', onVoiceCfg);
     };
   }, []);
 
@@ -87,7 +96,7 @@ export function TopBar() {
           )}
         </div>
         <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-          {!isMemberRole && (
+          {(!isMemberRole || voiceReady || walkState.active) && (
             <button
               type="button"
               id="topWalkModeBtn"

@@ -48,7 +48,19 @@ import {
 const SAFE_MEMBER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$/
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/
 const SUPPORTED_ISOLATED_HARNESSES = new Set(['dsh', 'claude', 'codex'])
+export const SHARED_DESKTOP_HARNESSES = new Set(['antigravity-ide', 'workbuddy'])
+const SUPPORTED_MEMBER_HARNESSES = new Set([...SUPPORTED_ISOLATED_HARNESSES, ...SHARED_DESKTOP_HARNESSES])
 const IDLE_COLLECT_TTL_MS = 12_000
+
+function canonicalizeHostMemberHarness(raw = '') {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'antigravity' || s === 'antigravity-ide' || s === 'agy' || s === 'ide') return 'antigravity-ide'
+  if (s === 'workbuddy' || s === 'codebuddy') return 'workbuddy'
+  if (s === 'claude-code' || s === 'claudecode') return 'claude'
+  if (s === 'codex-cli') return 'codex'
+  if (s === 'deepseek-harness' || s === 'dsh-acp') return 'dsh'
+  return s
+}
 
 function isSafeMemberId(id = '') {
   const s = String(id ?? '').trim()
@@ -312,6 +324,132 @@ export class MemberIsolationManager {
     this.assignedMembers = new Map()
     this.contexts = new Map()
     this.lastSyncSig = ''
+    this.sharedSessionOwnersFile = resolve(this.baseDshHome, 'members', 'shared-session-owners.json')
+    this.sharedSessionOwners = this._loadSharedSessionOwners()
+  }
+
+  _loadSharedSessionOwners() {
+    const map = new Map()
+    try {
+      if (!existsSync(this.sharedSessionOwnersFile)) return map
+      const raw = JSON.parse(readFileSync(this.sharedSessionOwnersFile, 'utf8'))
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [sid, meta] of Object.entries(raw)) {
+          const cleanSid = String(sid || '').trim()
+          const ownerMemberId = String(meta?.ownerMemberId || '').trim()
+          if (!cleanSid || !isSafeMemberId(ownerMemberId)) continue
+          map.set(cleanSid, {
+            ownerMemberId,
+            memberSlug: sanitizeSafeSlug(meta?.memberSlug || ownerMemberId, ownerMemberId),
+            workspaceRoot: String(meta?.workspaceRoot || '').trim(),
+            harness: canonicalizeHostMemberHarness(meta?.harness || ''),
+            createdAt: Number(meta?.createdAt) || Date.now(),
+          })
+        }
+      }
+    } catch {
+      // ignore missing or corrupt shared-session ownership registry
+    }
+    return map
+  }
+
+  _persistSharedSessionOwners() {
+    try {
+      mkdirSync(dirname(this.sharedSessionOwnersFile), { recursive: true, mode: 0o700 })
+      const obj = {}
+      for (const [sid, meta] of this.sharedSessionOwners.entries()) {
+        obj[sid] = meta
+      }
+      writeFileSync(this.sharedSessionOwnersFile, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 })
+    } catch {
+      // ignore non-fatal disk persistence errors
+    }
+  }
+
+  registerSharedSessionOwner(sessionId = '', { ownerMemberId = '', memberSlug = '', workspaceRoot = '', harness = '' } = {}) {
+    const cleanSid = String(sessionId || '').trim()
+    const cleanMember = String(ownerMemberId || '').trim()
+    if (!cleanSid || !isSafeMemberId(cleanMember)) return false
+    const resolvedRoot = workspaceRoot || this.getMemberWorkspaceRoot(cleanMember, memberSlug)
+    const spec = this.assignedMembers.get(cleanMember)
+    const slug = sanitizeSafeSlug(memberSlug || spec?.slug || cleanMember, cleanMember)
+    this.sharedSessionOwners.set(cleanSid, {
+      ownerMemberId: cleanMember,
+      memberSlug: slug,
+      workspaceRoot: resolvedRoot,
+      harness: canonicalizeHostMemberHarness(harness),
+      createdAt: Date.now(),
+    })
+    while (this.sharedSessionOwners.size > 600) {
+      const oldest = this.sharedSessionOwners.keys().next().value
+      if (!oldest) break
+      this.sharedSessionOwners.delete(oldest)
+    }
+    this._persistSharedSessionOwners()
+    return true
+  }
+
+  unregisterSharedSessionOwner(sessionId = '') {
+    const cleanSid = String(sessionId || '').trim()
+    if (!cleanSid || !this.sharedSessionOwners.has(cleanSid)) return false
+    this.sharedSessionOwners.delete(cleanSid)
+    this._persistSharedSessionOwners()
+    return true
+  }
+
+  getSharedSessionOwner(sessionId = '', sessionCwd = '') {
+    const cleanSid = String(sessionId || '').trim()
+    if (cleanSid) {
+      const direct = this.sharedSessionOwners.get(cleanSid)
+      if (direct && isSafeMemberId(direct.ownerMemberId)) {
+        const spec = this.assignedMembers.get(direct.ownerMemberId)
+        const wsRoot = direct.workspaceRoot || this.getMemberWorkspaceRoot(direct.ownerMemberId, direct.memberSlug)
+        return {
+          ...direct,
+          memberSlug: spec?.slug || direct.memberSlug,
+          workspaceRoot: wsRoot,
+        }
+      }
+    }
+    // Fallback attribution by confined member workspace root (survives cache resets or restarts)
+    const rawCwd = String(sessionCwd || '').trim()
+    if (rawCwd && this.assignedMembers.size > 0) {
+      let resolvedCwd = ''
+      try {
+        resolvedCwd = existsSync(rawCwd) ? realpathSync(rawCwd) : resolve(rawCwd)
+      } catch {
+        resolvedCwd = resolve(rawCwd)
+      }
+      for (const spec of this.assignedMembers.values()) {
+        const wsRoot = this.getMemberWorkspaceRoot(spec.id, spec.slug)
+        if (!wsRoot) continue
+        let resolvedWsRoot = wsRoot
+        try {
+          if (existsSync(wsRoot)) resolvedWsRoot = realpathSync(wsRoot)
+        } catch { }
+        const matches = process.platform === 'win32'
+          ? (resolvedCwd.toLowerCase() === resolvedWsRoot.toLowerCase() || resolvedCwd.toLowerCase().startsWith(`${resolvedWsRoot.toLowerCase()}${sep}`))
+          : (resolvedCwd === resolvedWsRoot || resolvedCwd.startsWith(`${resolvedWsRoot}${sep}`))
+        if (matches) {
+          return {
+            ownerMemberId: spec.id,
+            memberSlug: spec.slug,
+            workspaceRoot: wsRoot,
+            harness: '',
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  isSharedDesktopHarnessAllowed(memberId = '', harness = '') {
+    const cleanId = String(memberId || '').trim()
+    const norm = canonicalizeHostMemberHarness(harness)
+    if (!isSafeMemberId(cleanId) || !SHARED_DESKTOP_HARNESSES.has(norm)) return false
+    const spec = this.assignedMembers.get(cleanId)
+    if (!spec || !spec.enabled) return false
+    return Array.isArray(spec.allowedHarnesses) && spec.allowedHarnesses.includes(norm)
   }
 
   getMemberWorkspaceRoot(memberId = '', fallbackSlug = '') {
@@ -336,7 +474,7 @@ export class MemberIsolationManager {
       const slug = sanitizeSafeSlug(raw.slug || raw.workspaceFolderName || id, id)
       const enabled = raw.enabled !== false
       const rawHarnesses = Array.isArray(raw.allowedHarnesses) && raw.allowedHarnesses.length > 0
-        ? raw.allowedHarnesses.map(h => String(h || '').trim().toLowerCase()).filter(h => SUPPORTED_ISOLATED_HARNESSES.has(h))
+        ? raw.allowedHarnesses.map(h => canonicalizeHostMemberHarness(h)).filter(h => SUPPORTED_MEMBER_HARNESSES.has(h))
         : ['dsh']
       const allowedHarnesses = rawHarnesses.length > 0 ? [...new Set(rawHarnesses)] : ['dsh']
       const permissionMode = clampMemberPermissionMode(raw.permissionMode, 'sandbox_auto')
@@ -570,7 +708,8 @@ export class MemberIsolationManager {
         }),
       )
     }
-    // WorkBuddy is intentionally NOT enabled for shared members until isolated sidecar mode exists.
+    // Note: `antigravity-ide` and `workbuddy` run via the host's shared desktop app/adapter
+    // with per-member default workspace folders and session ownership isolation in hub-agent.js.
   }
 
   resolveConfinedWorkspaceCwd(memberId = '', requestedCwd = '', fallbackSlug = '') {

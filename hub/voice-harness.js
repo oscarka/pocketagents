@@ -645,8 +645,23 @@ export class VoiceNewTaskDraftManager {
     return `${pre}在 ${draft.hostName} ${wsDesc}，用 ${harnessDesc} 执行「${promptShort}」，确认创建吗？`
   }
 
+  _pickDefaultHarness(hostId, ctx) {
+    const allowed = Array.isArray(ctx?.allowedHarnesses) && ctx.allowedHarnesses.length > 0
+      ? ctx.allowedHarnesses
+      : null
+    const preferred = pickDefaultHarnessForHost(hostId, ctx?.tasks)
+    if (!allowed) return preferred
+    if (allowed.includes(preferred)) return preferred
+    if (allowed.includes('antigravity-ide')) return 'antigravity-ide'
+    return allowed[0] || 'dsh'
+  }
+
   _applyExtractedSlots(draft, utter, ctx, { allowBareWorkspaceName = false, allowBarePrompt = false } = {}) {
     const hosts = this._buildHostList(ctx)
+    const isMemberCtx = Boolean(ctx?.isMember)
+    const allowedHarnesses = Array.isArray(ctx?.allowedHarnesses) && ctx.allowedHarnesses.length > 0
+      ? ctx.allowedHarnesses
+      : null
     const matchedHost = matchHostInText(utter, hosts, draft.presentedHosts)
     let changed = false
     if (matchedHost && matchedHost.hostId !== draft.hostId) {
@@ -654,7 +669,7 @@ export class VoiceNewTaskDraftManager {
       draft.hostName = matchedHost.hostName || matchedHost.hostId
       draft.presentedWorkspaces = this._buildWorkspaceOptions(matchedHost)
       if (!draft.harness || draft.harnessAutoDefault) {
-        draft.harness = pickDefaultHarnessForHost(draft.hostId, ctx?.tasks)
+        draft.harness = this._pickDefaultHarness(draft.hostId, ctx)
         draft.harnessAutoDefault = true
       }
       // If switching host while an existing cwd belonged to another host, clear cwd so we re-validate
@@ -674,7 +689,7 @@ export class VoiceNewTaskDraftManager {
       draft.hostName = hosts[0].hostName || hosts[0].hostId
       draft.presentedWorkspaces = this._buildWorkspaceOptions(hosts[0])
       if (!draft.harness) {
-        draft.harness = pickDefaultHarnessForHost(draft.hostId, ctx?.tasks)
+        draft.harness = this._pickDefaultHarness(draft.hostId, ctx)
         draft.harnessAutoDefault = true
       }
     }
@@ -686,63 +701,77 @@ export class VoiceNewTaskDraftManager {
     }
 
     const matchedHarness = matchHarnessInText(utter)
-    if (matchedHarness) {
+    if (matchedHarness && (!allowedHarnesses || allowedHarnesses.includes(matchedHarness))) {
       draft.harness = matchedHarness
       draft.harnessAutoDefault = false
       changed = true
     }
+    if (allowedHarnesses && draft.harness && !allowedHarnesses.includes(draft.harness)) {
+      draft.harness = this._pickDefaultHarness(draft.hostId, ctx)
+      draft.harnessAutoDefault = true
+    }
 
-    const newWsReq = extractNewWorkspaceRequest(utter)
-    if (newWsReq) {
-      draft.workspaceMode = 'new'
-      draft.createDir = true
-      if (newWsReq.newWorkspaceName) {
-        draft.newWorkspaceName = newWsReq.newWorkspaceName
-        draft.workspaceLabel = newWsReq.newWorkspaceName
-        draft.cwd = resolveNewWorkspacePath(hostWorkspaces, newWsReq.newWorkspaceName)
-      }
-      changed = true
-    } else if (allowBareWorkspaceName && draft.workspaceMode === 'new' && !draft.newWorkspaceName) {
-      const bareName = sanitizeWorkspaceFolderName(utter)
-      if (bareName) {
-        draft.newWorkspaceName = bareName
-        draft.workspaceLabel = bareName
-        draft.cwd = resolveNewWorkspacePath(hostWorkspaces, bareName)
-        changed = true
-      }
+    // Shared members always run inside their dedicated member workspace folder (never create/browse arbitrary admin dirs)
+    if (isMemberCtx && hostObj) {
+      const memCwd = String(hostWorkspaces[0] || '').trim()
+      draft.workspaceMode = 'existing'
+      draft.createDir = false
+      draft.newWorkspaceName = ''
+      draft.cwd = memCwd || 'member-workspace'
+      draft.workspaceLabel = memCwd ? (basename(memCwd) || memCwd) : (draft.lang === 'en' ? 'My Workspace' : '专属空间')
     } else {
-      const existingWs = matchExistingWorkspaceInText(utter, hostWorkspaces, draft.presentedWorkspaces)
-      if (existingWs) {
-        draft.workspaceMode = 'existing'
-        draft.createDir = false
-        draft.newWorkspaceName = ''
-        draft.cwd = existingWs.cwd
-        draft.workspaceLabel = existingWs.label
-        changed = true
-      } else if ((!draft.hostId || (!matchedHost && !draft.workspaceMode)) && hosts.length > 1) {
-        // Cross-host unique workspace lookup: if the user names a folder that lives uniquely on
-        // one online Mac (e.g. "在 CC1129 里面新建任务"), auto-select that Mac + workspace!
-        const crossHits = []
-        for (const candidateHost of hosts) {
-          if (candidateHost.hostId === draft.hostId) continue
-          const hit = matchExistingWorkspaceInText(utter, candidateHost.workspaces || [], [])
-          if (hit) crossHits.push({ host: candidateHost, ws: hit })
+      const newWsReq = extractNewWorkspaceRequest(utter)
+      if (newWsReq) {
+        draft.workspaceMode = 'new'
+        draft.createDir = true
+        if (newWsReq.newWorkspaceName) {
+          draft.newWorkspaceName = newWsReq.newWorkspaceName
+          draft.workspaceLabel = newWsReq.newWorkspaceName
+          draft.cwd = resolveNewWorkspacePath(hostWorkspaces, newWsReq.newWorkspaceName)
         }
-        if (crossHits.length === 1) {
-          const picked = crossHits[0]
-          draft.hostId = picked.host.hostId
-          draft.hostName = picked.host.hostName || picked.host.hostId
-          draft.presentedWorkspaces = this._buildWorkspaceOptions(picked.host)
-          if (!draft.harness || draft.harnessAutoDefault) {
-            draft.harness = pickDefaultHarnessForHost(draft.hostId, ctx?.tasks)
-            draft.harnessAutoDefault = true
-          }
+        changed = true
+      } else if (allowBareWorkspaceName && draft.workspaceMode === 'new' && !draft.newWorkspaceName) {
+        const bareName = sanitizeWorkspaceFolderName(utter)
+        if (bareName) {
+          draft.newWorkspaceName = bareName
+          draft.workspaceLabel = bareName
+          draft.cwd = resolveNewWorkspacePath(hostWorkspaces, bareName)
+          changed = true
+        }
+      } else {
+        const existingWs = matchExistingWorkspaceInText(utter, hostWorkspaces, draft.presentedWorkspaces)
+        if (existingWs) {
           draft.workspaceMode = 'existing'
           draft.createDir = false
           draft.newWorkspaceName = ''
-          draft.cwd = picked.ws.cwd
-          draft.workspaceLabel = picked.ws.label
+          draft.cwd = existingWs.cwd
+          draft.workspaceLabel = existingWs.label
           changed = true
+        } else if ((!draft.hostId || (!matchedHost && !draft.workspaceMode)) && hosts.length > 1) {
+          // Cross-host unique workspace lookup: if the user names a folder that lives uniquely on
+          // one online Mac (e.g. "在 CC1129 里面新建任务"), auto-select that Mac + workspace!
+          const crossHits = []
+          for (const candidateHost of hosts) {
+            if (candidateHost.hostId === draft.hostId) continue
+            const hit = matchExistingWorkspaceInText(utter, candidateHost.workspaces || [], [])
+            if (hit) crossHits.push({ host: candidateHost, ws: hit })
+          }
+          if (crossHits.length === 1) {
+            const picked = crossHits[0]
+            draft.hostId = picked.host.hostId
+            draft.hostName = picked.host.hostName || picked.host.hostId
+            draft.presentedWorkspaces = this._buildWorkspaceOptions(picked.host)
+            if (!draft.harness || draft.harnessAutoDefault) {
+              draft.harness = this._pickDefaultHarness(draft.hostId, ctx)
+              draft.harnessAutoDefault = true
+            }
+            draft.workspaceMode = 'existing'
+            draft.createDir = false
+            draft.newWorkspaceName = ''
+            draft.cwd = picked.ws.cwd
+            draft.workspaceLabel = picked.ws.label
+            changed = true
+          }
         }
       }
     }
@@ -756,7 +785,7 @@ export class VoiceNewTaskDraftManager {
     }
 
     if (draft.hostId && !draft.harness) {
-      draft.harness = pickDefaultHarnessForHost(draft.hostId, ctx?.tasks)
+      draft.harness = this._pickDefaultHarness(draft.hostId, ctx)
       draft.harnessAutoDefault = true
     }
 
@@ -963,9 +992,9 @@ export class VoiceNewTaskDraftManager {
         const payload = {
           type: 'new_session',
           prompt: draft.prompt,
-          cwd: draft.cwd,
-          createDir: Boolean(draft.createDir),
-          harness: draft.harness || 'antigravity-ide',
+          cwd: ctx?.isMember ? '' : draft.cwd,
+          createDir: ctx?.isMember ? false : Boolean(draft.createDir),
+          harness: draft.harness || this._pickDefaultHarness(draft.hostId, ctx),
         }
         const hostId = draft.hostId
         const hostName = draft.hostName

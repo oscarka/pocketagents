@@ -36,7 +36,7 @@ function ensureMemberI18nRegistered() {
     '选择': 'Select',
     '⚠️ 当前暂无已接入电脑，请先在设置页接入一台电脑后再共享。': '⚠️ No computers connected yet. Connect a computer in Settings first.',
     '3. 允许使用的 AI 工具（可多选）': '3. Allowed AI Harnesses',
-    '注：Antigravity IDE 与 WorkBuddy 桌面端强绑定本机账号，默认仅限主账号使用，不向成员开放。': 'Note: Antigravity IDE and WorkBuddy Desktop are bound to the host desktop account and remain Admin-only.',
+    '注：DSH / Claude / Codex 为独立沙箱隔离；Antigravity IDE 与 WorkBuddy 共用本机桌面端账号，仅在手机端按成员隔离对话与默认文件夹（适合家人共享）。': 'Note: DSH, Claude, and Codex run in isolated drawers; Antigravity IDE and WorkBuddy share the host desktop account while keeping chats and default folders separated per member on mobile (ideal for family sharing).',
     '4. 默认操作审批档位': '4. Default Permission Mode',
     '🛡️ 严格确认': '🛡️ Strict Approval',
     '每次操作前弹出确认框': 'Prompt for approval before every tool action',
@@ -96,6 +96,8 @@ function ensureMemberI18nRegistered() {
 }
 
 const HARNESS_CHOICES = [
+  { id: 'antigravity-ide', label: 'Antigravity IDE', short: 'Antigravity' },
+  { id: 'workbuddy', label: 'WorkBuddy', short: 'WorkBuddy' },
   { id: 'dsh', label: 'DeepSeek Harness (DSH)', short: 'DSH' },
   { id: 'claude', label: 'Claude Code', short: 'Claude' },
   { id: 'codex', label: 'Codex', short: 'Codex' },
@@ -218,7 +220,6 @@ export function createMemberManagementController(deps = {}) {
         const anyNeedsUpgrade = assignedHosts.some(x => x.needsUpgrade);
         const upgradeTarget = assignedHosts.find(x => x.needsUpgrade);
         const harnessesLabel = (m.allowedHarnesses || ['dsh'])
-          .filter(hid => hid !== 'workbuddy')
           .map(hid => HARNESS_CHOICES.find(c => c.id === hid)?.short || hid)
           .join(' · ') || 'DSH';
         const permLabel = getMemberPermLabel(m.permissionMode);
@@ -354,7 +355,7 @@ export function createMemberManagementController(deps = {}) {
     const hosts = getHubState()?.hosts || [];
     const existing = memberId ? getMembersList().find(m => m.id === memberId) : null;
     if (existing) {
-      const cleanHarnesses = (existing.allowedHarnesses || ['dsh']).filter(h => h !== 'workbuddy');
+      const cleanHarnesses = [...(existing.allowedHarnesses || ['dsh'])];
       editorState = {
         mode: 'edit',
         memberId: existing.id,
@@ -458,7 +459,7 @@ export function createMemberManagementController(deps = {}) {
             }).join('')}
           </div>
           <div style="font-size:11px;color:var(--muted);margin-top:5px;">
-            注：Antigravity IDE 与 WorkBuddy 桌面端强绑定本机账号，默认仅限主账号使用，不向成员开放。
+            注：DSH / Claude / Codex 为独立沙箱隔离；Antigravity IDE 与 WorkBuddy 共用本机桌面端账号，仅在手机端按成员隔离对话与默认文件夹（适合家人共享）。
           </div>
         </div>
 

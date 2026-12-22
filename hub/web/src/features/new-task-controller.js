@@ -169,7 +169,7 @@ export function createNewTaskController(deps = {}) {
     const isMemberMode = hubState?.role === 'member';
     const memberInfo = isMemberMode ? (hubState.currentMember || {}) : null;
     const allowedHarnesses = isMemberMode && Array.isArray(memberInfo?.allowedHarnesses) && memberInfo.allowedHarnesses.length > 0
-      ? memberInfo.allowedHarnesses.filter(h => h !== 'workbuddy')
+      ? memberInfo.allowedHarnesses
       : isMemberMode
         ? ['dsh']
         : null;

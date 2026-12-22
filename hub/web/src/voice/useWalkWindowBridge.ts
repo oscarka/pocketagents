@@ -114,7 +114,7 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
 
   const refreshConfig = async (silent = false) => {
     const lastRole = (window as any).__dshLastHubState?.role;
-    if (lastRole === 'member' || (silent && lastRole !== 'admin')) {
+    if (silent && lastRole !== 'admin' && lastRole !== 'member') {
       return;
     }
     if (refreshConfigInFlightRef.current) {
@@ -126,12 +126,19 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
         const res = await apiCall(`/api/voice/config?sessionId=${encodeURIComponent(voiceSessionIdRef.current)}`);
         const data = await res.json().catch(() => null);
         if (res.ok && data?.ok) {
+          let localMemberPrefs: Record<string, any> = {};
+          if (lastRole === 'member' || data.memberSharedVoice) {
+            try {
+              const saved = JSON.parse(localStorage.getItem('dsh_member_voice_prefs') || 'null');
+              if (saved && typeof saved === 'object') localMemberPrefs = saved;
+            } catch { }
+          }
           const next: VoiceConfigState = {
             storageMode: data.storageMode || 'memory',
             catalog: Array.isArray(data.catalog) ? data.catalog : [],
             credentials: Array.isArray(data.credentials) ? data.credentials : [],
             profiles: Array.isArray(data.profiles) && data.profiles.length ? data.profiles : DEFAULT_CONFIG.profiles,
-            prefs: { ...DEFAULT_CONFIG.prefs, ...(data.prefs || {}) },
+            prefs: { ...DEFAULT_CONFIG.prefs, ...(data.prefs || {}), ...localMemberPrefs },
             activeProfile: data.activeProfile || DEFAULT_CONFIG.activeProfile,
             streamCapability: data.streamCapability || undefined,
             activePin: data.activePin || null,
@@ -305,7 +312,6 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
   // Expose global openers & chat BYOK helpers on window
   useEffect(() => {
     (window as any).openWalkMode = (opts?: { minimized?: boolean }) => {
-      if ((window as any).__dshLastHubState?.role === 'member') return;
       setWalkOpen(true);
       if (opts?.minimized) {
         setWalkExpanded(false);
@@ -1100,21 +1106,27 @@ export function useWalkWindowBridge(bag: WalkSessionBag) {
       return true;
     };
 
-    // Initial background sync once confirmed as Admin (never triggers 403 for shared members)
-    let voiceBootSynced = false;
+    // Initial background sync once authenticated as Admin or Shared Member
+    let voiceBootSyncedRole = '';
     const tryBootRefresh = () => {
-      if (voiceBootSynced) return;
-      if ((window as any).__dshLastHubState?.role === 'admin') {
-        voiceBootSynced = true;
-        void refreshConfig(true);
+      const role = String((window as any).__dshLastHubState?.role || '');
+      if (role !== 'admin' && role !== 'member') return;
+      if (voiceBootSyncedRole === role) return;
+      voiceBootSyncedRole = role;
+      if (role === 'member') {
+        setLabOpen(false);
       }
+      void refreshConfig(true);
     };
     const onHubStateForVoice = (ev: any) => {
-      const role = ev?.detail?.role || (window as any).__dshLastHubState?.role;
-      if (role === 'admin') {
+      const role = String(ev?.detail?.role || (window as any).__dshLastHubState?.role || '');
+      if (role === 'admin' || role === 'member') {
         tryBootRefresh();
-      } else if (role === 'member') {
-        voiceBootSynced = false;
+      } else if (!role) {
+        voiceBootSyncedRole = '';
+        configLoadedRef.current = false;
+        configRef.current = DEFAULT_CONFIG;
+        setConfig(DEFAULT_CONFIG);
         setWalkOpen(false);
         setWalkExpanded(false);
         setLabOpen(false);

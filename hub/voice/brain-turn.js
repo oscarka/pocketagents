@@ -30,20 +30,22 @@ export const brainTurnMethods = {
     dryRun = false,
     skipTaskConfirm = false,
     lang = '',
+    member = null,
   } = {}) {
     const t0 = this.now()
+    const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
     const userText = String(text || '').trim()
     const effectiveLang = resolveVoiceLang(lang, userText)
     const isEn = effectiveLang === 'en'
-    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId, activeSessionId })
-    const activeFocus = this.getFreshFocusedApproval(voiceSessionId, focusedApproval)
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId, activeSessionId, member })
+    const activeFocus = this.getFreshFocusedApproval(scopedSid, focusedApproval)
     const prefs = this.vault.state.prefs
     const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { brain: stageOverride } : null)
 
     // 0. 0ms Deterministic Playback & Queue Control Fast-Path (speed up/down, next/prev/repeat/pause)
     const playbackCtrl = parsePlaybackControlFastPath(userText, prefs.speechRate || 1.0, effectiveLang)
     if (playbackCtrl) {
-      if (playbackCtrl.kind === 'set_speed' && !dryRun) {
+      if (playbackCtrl.kind === 'set_speed' && !dryRun && !member) {
         await this.vault.updatePrefs({ speechRate: playbackCtrl.speechRate }).catch(() => { })
       }
       return {
@@ -59,13 +61,13 @@ export const brainTurnMethods = {
         playbackControl: playbackCtrl,
         execution: { executed: !dryRun, dryRun, type: 'playback_control', playbackControl: playbackCtrl },
         expectReply: false,
-        draftCard: this.getActiveDraft(voiceSessionId),
-        pinChallenge: this.pinStore.getActive(voiceSessionId),
+        draftCard: this.getActiveDraft(scopedSid),
+        pinChallenge: this.pinStore.getActive(scopedSid),
       }
     }
 
     // 1. 1ms Deterministic Hub-Side L2 PIN Fast-Path (Zero LLM hallucination, zero latency!)
-    const pinVerdict = this.pinStore.verify(voiceSessionId, userText)
+    const pinVerdict = this.pinStore.verify(scopedSid, userText)
     if (pinVerdict.status === 'matched') {
       const ch = pinVerdict.challenge
       if (prefs.l2Policy === 'screen_only') {
@@ -89,7 +91,7 @@ export const brainTurnMethods = {
       const isDeletePin = String(ch.code || '').startsWith('DEL:')
       if (isDeletePin) {
         const cmdPayload = { type: 'delete_session', agentId: ch.agentId }
-        const outcome = dryRun ? null : this.hub.queueCommand(ch.hostId, cmdPayload)
+        const outcome = dryRun ? null : this._queueScopedCommand(ch.hostId, cmdPayload, { member })
         const spokenReply = dryRun
           ? (isEn
               ? `PIN ${formatPinForSpeech(ch.pin, 'en')} verified (dry run — not deleted).`
@@ -131,7 +133,7 @@ export const brainTurnMethods = {
         }
       }
       const cmdPayload = { type: 'approve', code: ch.code, agentId: ch.agentId, optionIndex: 1 }
-      const outcome = dryRun ? null : this.hub.queueCommand(ch.hostId, cmdPayload)
+      const outcome = dryRun ? null : this._queueScopedCommand(ch.hostId, cmdPayload, { member })
       const spokenReply = dryRun
         ? (isEn
             ? `PIN ${formatPinForSpeech(ch.pin, 'en')} verified (dry run — approval not sent).`
@@ -163,7 +165,7 @@ export const brainTurnMethods = {
     if (pinVerdict.status === 'rejected') {
       const ch = pinVerdict.challenge
       const cmdPayload = { type: 'deny', code: ch.code, agentId: ch.agentId, optionIndex: 4 }
-      const outcome = dryRun ? null : this.hub.queueCommand(ch.hostId, cmdPayload)
+      const outcome = dryRun ? null : this._queueScopedCommand(ch.hostId, cmdPayload, { member })
       const spokenReply = dryRun
         ? (isEn ? 'Cancelled high-risk approval (dry run).' : `已取消高危放行（试跑模式，未真实拒绝）。`)
         : (isEn ? `Rejected high-risk action ${ch.summary || ch.code}.` : `已拒绝高危操作 ${ch.summary || ch.code}。`)
@@ -266,12 +268,12 @@ export const brainTurnMethods = {
     // 1.5. Voice Harness Multi-Turn New-Task Draft Machine (validates host + existing/new workspace + prompt before creating!)
     let draftPreface = ''
     if (!skipTaskConfirm && !dryRun) {
-      const activeDraft = this.draftManager.getActive(voiceSessionId)
+      const activeDraft = this.draftManager.getActive(scopedSid)
       if (activeDraft) {
-        const dRes = this.draftManager.handleTurn(voiceSessionId, userText, ctx, { lang: effectiveLang })
+        const dRes = this.draftManager.handleTurn(scopedSid, userText, ctx, { lang: effectiveLang })
         if (dRes.handled) {
           if (dRes.commit) {
-            const outcome = this.hub.queueCommand(dRes.hostId, dRes.payload)
+            const outcome = this._queueScopedCommand(dRes.hostId, dRes.payload, { member })
             const okQueued = Boolean(outcome?.ok)
             const finalReply = okQueued
               ? dRes.spokenReply
@@ -322,7 +324,7 @@ export const brainTurnMethods = {
           draftPreface = dRes.preface
         }
       } else if (detectNewTaskIntent(userText)) {
-        const started = this.draftManager.startDraft(voiceSessionId, { userText, ctx, lang: effectiveLang })
+        const started = this.draftManager.startDraft(scopedSid, { userText, ctx, lang: effectiveLang })
         return {
           ok: true,
           fastPath: 'draft_start',
@@ -374,7 +376,7 @@ export const brainTurnMethods = {
       })
       brainLatencyMs = this.now() - t0
     } else {
-      const history = this.turnHistory.get(voiceSessionId) || []
+      const history = this.turnHistory.get(scopedSid) || []
       const systemPrompt = buildVoiceSystemPrompt(ctx, prefs.l2Policy, activeFocus, effectiveLang, { userText })
       const llmRes = await this._callBrainModel(profile.brain, { systemPrompt, history, userText, jsonMode: true })
       brainLatencyMs = llmRes.latencyMs
@@ -443,7 +445,7 @@ export const brainTurnMethods = {
       const candidatePrompt = String(action.prompt || action.text || '').trim()
       if (candidatePrompt) {
         const guarded = guardVoiceActionPrompt(candidatePrompt, userText, {
-          recentUserHistory: this.turnHistory.get(voiceSessionId) || [],
+          recentUserHistory: this.turnHistory.get(scopedSid) || [],
         })
         if (guarded.guarded) {
           action.prompt = guarded.prompt
@@ -456,7 +458,7 @@ export const brainTurnMethods = {
 
     // Harness Guardrail: NEVER let the LLM blind-create a task without host + workspace (existing or new) confirmation!
     if (!skipTaskConfirm && !dryRun && action.type === 'create_task') {
-      const staged = this.draftManager.startDraft(voiceSessionId, { userText, seedAction: action, ctx, lang: effectiveLang })
+      const staged = this.draftManager.startDraft(scopedSid, { userText, seedAction: action, ctx, lang: effectiveLang })
       const replyWithPreface = draftPreface ? `${draftPreface} ${staged.spokenReply}` : staged.spokenReply
       return {
         ok: true,
@@ -476,16 +478,17 @@ export const brainTurnMethods = {
         },
         expectReply: true,
         draftCard: staged.draftCard,
-        pinChallenge: this.pinStore.getActive(voiceSessionId),
+        pinChallenge: this.pinStore.getActive(scopedSid),
       }
     }
 
     const execution = this._executeValidatedAction(action, ctx, {
-      voiceSessionId,
+      voiceSessionId: scopedSid,
       dryRun,
       l2Policy: prefs.l2Policy,
       focusedApproval: activeFocus,
       lang: effectiveLang,
+      member,
     })
     if (promptGuardMeta) {
       execution.promptGuarded = true
@@ -562,7 +565,7 @@ export const brainTurnMethods = {
       const remaining = ctx.pendingApprovals.filter(a => !(a.code === handledCode && a.hostId === handledHost))
       if (remaining.length > 0) {
         const nextApp = remaining[0]
-        nextFocusedApproval = this.setFocusedApproval(voiceSessionId, nextApp)
+        nextFocusedApproval = this.setFocusedApproval(scopedSid, nextApp)
         const nextExplained = await this.explainApprovalForVoice(nextApp, { profileId, lang: effectiveLang })
         const nextBrief = formatApprovalBriefingSpeech(nextApp, {
           totalCount: remaining.length,
@@ -571,17 +574,17 @@ export const brainTurnMethods = {
         })
         spokenReply = isEn ? `${spokenReply} Next up: ${nextBrief}` : `${spokenReply} 还有下一条：${nextBrief}`
       } else {
-        this.setFocusedApproval(voiceSessionId, null)
+        this.setFocusedApproval(scopedSid, null)
       }
     } else if (execution.requiresPin && execution.approval) {
-      nextFocusedApproval = this.setFocusedApproval(voiceSessionId, execution.approval)
+      nextFocusedApproval = this.setFocusedApproval(scopedSid, execution.approval)
     } else if (activeFocus && (!action?.type || action.type === 'none' || action.type === 'inspect_session')) {
       const stillPending = ctx.pendingApprovals.find(
         a => a.code === activeFocus.code && (!activeFocus.hostId || a.hostId === activeFocus.hostId),
       )
       if (stillPending) {
         // Keep focus fresh and reopen mic when user asked about or hesitated on the focused approval
-        nextFocusedApproval = this.setFocusedApproval(voiceSessionId, stillPending)
+        nextFocusedApproval = this.setFocusedApproval(scopedSid, stillPending)
         shouldReopenFocusMic = true
       }
     }
@@ -595,10 +598,10 @@ export const brainTurnMethods = {
       || shouldReopenFocusMic,
     )
 
-    const historyList = this.turnHistory.get(voiceSessionId) || []
+    const historyList = this.turnHistory.get(scopedSid) || []
     historyList.push({ role: 'user', text: userText }, { role: 'assistant', text: spokenReply })
     if (historyList.length > 12) historyList.splice(0, historyList.length - 12)
-    this.turnHistory.set(voiceSessionId, historyList)
+    this.turnHistory.set(scopedSid, historyList)
     while (this.turnHistory.size > 30) {
       const oldest = this.turnHistory.keys().next().value
       this.turnHistory.delete(oldest)
@@ -619,8 +622,8 @@ export const brainTurnMethods = {
       expectReply,
       nextFocusedApproval,
       focusedSession: execution.focusedSession || null,
-      draftCard: this.getActiveDraft(voiceSessionId),
-      pinChallenge: execution.pinChallenge || this.pinStore.getActive(voiceSessionId),
+      draftCard: this.getActiveDraft(scopedSid),
+      pinChallenge: execution.pinChallenge || this.pinStore.getActive(scopedSid),
       contextSummary: {
         pendingApprovals: ctx.pendingApprovals.length,
         runningTasks: ctx.tasks.filter(t => t.status === 'running').length,

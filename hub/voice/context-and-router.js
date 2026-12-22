@@ -17,8 +17,17 @@ import {
   sanitizeTextForVoiceBriefing,
 } from './approval-briefing.js'
 
-export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSessionId = '' } = {}) {
-  const state = typeof hub?.getFullState === 'function' ? hub.getFullState() : { hosts: [], activeHostId: '' }
+export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSessionId = '', member = null } = {}) {
+  let state = { hosts: [], activeHostId: '' }
+  let activeMember = null
+  if (member && member.id) {
+    activeMember = typeof hub?.getActiveMember === 'function' ? hub.getActiveMember(member.id) : member
+    if (activeMember && typeof hub?.getFullStateForMember === 'function') {
+      state = hub.getFullStateForMember(activeMember, { lite: false, activeSessionId }) || { hosts: [], activeHostId: '' }
+    }
+  } else if (typeof hub?.getFullState === 'function') {
+    state = hub.getFullState()
+  }
   const hosts = Array.isArray(state?.hosts) ? state.hosts : []
   const effectiveActiveHostId = activeHostId || state?.activeHostId || hosts[0]?.hostId || ''
 
@@ -160,6 +169,11 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
   return {
     activeHostId: effectiveActiveHostId,
     activeSessionId: String(activeSessionId || ''),
+    isMember: Boolean(activeMember),
+    memberId: activeMember?.id || '',
+    allowedHarnesses: activeMember && Array.isArray(activeMember.allowedHarnesses) && activeMember.allowedHarnesses.length > 0
+      ? [...activeMember.allowedHarnesses]
+      : null,
     hosts: hosts.map(h => ({
       hostId: h.hostId,
       hostName: h.hostName || h.hostId,

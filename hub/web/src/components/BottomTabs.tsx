@@ -60,7 +60,7 @@ export function BottomTabs() {
     };
   }, []);
 
-  const showAiOrb = !isMemberRole && (voiceReady || activeTab === 'ai');
+  const showAiOrb = voiceReady || activeTab === 'ai';
 
   useEffect(() => {
     if (footerRef.current) {

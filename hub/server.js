@@ -894,6 +894,15 @@ export function createHubServer({
       pathname === '/api/push/apns/unsubscribe' ||
       pathname === '/api/push/apns/test'
     )) return true
+    if (method === 'GET' && pathname === '/api/voice/config') return true
+    if (method === 'POST' && (
+      pathname === '/api/voice/stt' ||
+      pathname === '/api/voice/tts' ||
+      pathname === '/api/voice/turn' ||
+      pathname === '/api/voice/briefing' ||
+      pathname === '/api/voice/pin/clear' ||
+      pathname === '/api/voice/draft/action'
+    )) return true
     return false
   }
 
@@ -3301,9 +3310,22 @@ export function createHubServer({
         return { status: 200, json: outcome }
       }
 
-      // BYOK Voice Copilot & Walking Headphones Mode APIs (strictly behind admin HUB_TOKEN)
+      // BYOK Voice Copilot & Walking Headphones Mode APIs (Admin full control; shared members use read-only capability + member-scoped voice turns)
       if (pathname.startsWith('/api/voice/')) {
         await voiceVault.init()
+        const voiceMember = callerAuth.isMember ? callerAuth.member : null
+        const sanitizeMemberStageOverride = rawOverride => {
+          if (!voiceMember) return rawOverride
+          if (!rawOverride || typeof rawOverride !== 'object') return null
+          return {
+            ...(rawOverride.provider ? { provider: String(rawOverride.provider) } : {}),
+            ...(rawOverride.credId ? { credId: String(rawOverride.credId) } : {}),
+            ...(rawOverride.model ? { model: String(rawOverride.model) } : {}),
+            ...(rawOverride.resourceId ? { resourceId: String(rawOverride.resourceId) } : {}),
+            ...(rawOverride.voice ? { voice: String(rawOverride.voice) } : {}),
+            ...(rawOverride.language ? { language: String(rawOverride.language) } : {}),
+          }
+        }
 
         if (method === 'GET' && pathname === '/api/voice/config') {
           const voiceSessionId = urlObj.searchParams.get('sessionId') || 'default'
@@ -3312,7 +3334,7 @@ export function createHubServer({
             status: 200,
             json: {
               ok: true,
-              ...voiceVault.toPublicState(),
+              ...(voiceMember ? voiceVault.toMemberPublicState() : voiceVault.toPublicState()),
               streamCapability: {
                 supported: Boolean(plan.supported),
                 mode: plan.mode || 'pipeline',
@@ -3322,8 +3344,8 @@ export function createHubServer({
                 voice: plan.voice || '',
                 reason: plan.supported ? '' : (plan.reason || ''),
               },
-              activePin: voiceCopilot.getActivePinChallenge(voiceSessionId),
-              activeDraft: voiceCopilot.getActiveDraft(voiceSessionId),
+              activePin: voiceCopilot.getActivePinChallenge(voiceSessionId, { member: voiceMember }),
+              activeDraft: voiceCopilot.getActiveDraft(voiceSessionId, { member: voiceMember }),
             },
           }
         }
@@ -3388,7 +3410,10 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/stt') {
-          const outcome = await voiceCopilot.runStt(body || {})
+          const sttBody = voiceMember
+            ? { ...(body || {}), stageOverride: sanitizeMemberStageOverride(body?.stageOverride), member: voiceMember }
+            : (body || {})
+          const outcome = await voiceCopilot.runStt(sttBody)
           if (!outcome.ok) {
             logger?.warn?.(
               `[voice] stt failed provider=${outcome.provider || '?'} model=${outcome.model || ''} latency=${outcome.latencyMs ?? 0}ms err=${String(outcome.error || '').slice(0, 260)}`,
@@ -3402,7 +3427,10 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/turn') {
-          const outcome = await voiceCopilot.runBrainTurn(body || {})
+          const turnBody = voiceMember
+            ? { ...(body || {}), stageOverride: sanitizeMemberStageOverride(body?.stageOverride), member: voiceMember }
+            : (body || {})
+          const outcome = await voiceCopilot.runBrainTurn(turnBody)
           if (!outcome.ok) {
             logger?.warn?.(
               `[voice] turn failed provider=${outcome.provider || '?'} model=${outcome.model || ''} latency=${outcome.latencyMs ?? 0}ms err=${String(outcome.error || '').slice(0, 260)}`,
@@ -3416,7 +3444,10 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/tts') {
-          const outcome = await voiceCopilot.runTts(body || {})
+          const ttsBody = voiceMember
+            ? { ...(body || {}), stageOverride: sanitizeMemberStageOverride(body?.stageOverride) }
+            : (body || {})
+          const outcome = await voiceCopilot.runTts(ttsBody)
           if (!outcome.ok) {
             logger?.warn?.(
               `[voice] tts failed provider=${outcome.provider || '?'} model=${outcome.model || ''} latency=${outcome.latencyMs ?? 0}ms err=${String(outcome.error || '').slice(0, 260)}`,
@@ -3426,7 +3457,8 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/briefing') {
-          const outcome = await voiceCopilot.buildProactiveBriefing(body || {})
+          const briefBody = voiceMember ? { ...(body || {}), member: voiceMember } : (body || {})
+          const outcome = await voiceCopilot.buildProactiveBriefing(briefBody)
           return { status: outcome.ok ? 200 : 404, json: outcome }
         }
 
@@ -3480,12 +3512,14 @@ export function createHubServer({
         }
 
         if (method === 'POST' && pathname === '/api/voice/pin/clear') {
-          voiceCopilot.pinStore.clear(body?.sessionId || 'default')
+          const scopedPinSid = voiceCopilot._scopeVoiceSessionId(body?.sessionId || 'default', voiceMember)
+          voiceCopilot.pinStore.clear(scopedPinSid)
           return { status: 200, json: { ok: true } }
         }
 
         if (method === 'POST' && pathname === '/api/voice/draft/action') {
-          const outcome = voiceCopilot.resolveDraftAction(body || {})
+          const draftBody = voiceMember ? { ...(body || {}), member: voiceMember } : (body || {})
+          const outcome = voiceCopilot.resolveDraftAction(draftBody)
           return { status: outcome.ok ? 200 : 400, json: outcome }
         }
       }
@@ -4731,7 +4765,9 @@ export function createHubServer({
       rejectUpgradeSocket(socket, 404, 'Not Found')
       return
     }
-    if (!checkAuth(req.headers, urlObj)) {
+    const isAdminWs = checkAuth(req.headers, urlObj)
+    const wsMember = !isAdminWs ? getAuthenticatedMember(req.headers, urlObj) : null
+    if (!isAdminWs && !wsMember) {
       const wsClientIp = resolveClientIp(req.headers, req.socket?.remoteAddress || '', {
         ...(trustProxy !== undefined ? { trustProxy } : {}),
       })
@@ -4743,7 +4779,7 @@ export function createHubServer({
       rejectUpgradeSocket(socket, 401, 'Unauthorized: valid HUB_TOKEN required')
       return
     }
-    voiceStreamGateway.handleUpgrade(req, socket, head)
+    voiceStreamGateway.handleUpgrade(req, socket, head, { member: wsMember })
   })
 
   return { server, hub, voiceVault, voiceCopilot, voiceStreamGateway, dispatchRequest, fetchAdapter }

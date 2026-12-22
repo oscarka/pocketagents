@@ -3,9 +3,10 @@ import { formatPinForSpeech, splitIntoProgressiveTtsChunks } from './audio-and-p
 import { buildAmbiguousApprovalsReply, computeDenyOptionIndex } from './approval-briefing.js'
 
 export const actionExecutorMethods = {
-  resolveDraftAction({ voiceSessionId = 'default', action = 'confirm', dryRun = false, lang = '' } = {}) {
+  resolveDraftAction({ voiceSessionId = 'default', action = 'confirm', dryRun = false, lang = '', member = null } = {}) {
     const isEn = normalizeVoiceLang(lang) === 'en'
-    const res = this.draftManager.resolveCardAction(voiceSessionId, action, { lang })
+    const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
+    const res = this.draftManager.resolveCardAction(scopedSid, action, { lang })
     if (!res.ok) return res
     if (res.cancelled) {
       return {
@@ -17,7 +18,7 @@ export const actionExecutorMethods = {
         execution: { executed: false, dryRun, type: 'cancel_draft' },
       }
     }
-    const outcome = dryRun ? null : this.hub.queueCommand(res.hostId, res.payload)
+    const outcome = dryRun ? null : this._queueScopedCommand(res.hostId, res.payload, { member })
     if (!dryRun && !outcome?.ok) {
       const failMsg = isEn
         ? `Failed to dispatch the new task (${outcome?.error || 'computer offline'}). Nothing was created — please check that your computer is online.`
@@ -58,7 +59,8 @@ export const actionExecutorMethods = {
     }
   },
 
-  _executeValidatedAction(action, ctx, { voiceSessionId = 'default', dryRun = false, l2Policy = 'pin', focusedApproval = null, lang = 'zh' } = {}) {
+  _executeValidatedAction(action, ctx, { voiceSessionId = 'default', dryRun = false, l2Policy = 'pin', focusedApproval = null, lang = 'zh', member = null } = {}) {
+    const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
     const isEn = normalizeVoiceLang(lang) === 'en'
     const type = String(action?.type || 'none').trim()
     const defaultHostId = ctx.activeHostId || ctx.hosts?.[0]?.hostId || ''
@@ -147,7 +149,7 @@ export const actionExecutorMethods = {
                   : `这是高危操作（${approval.riskReason}），当前安全策略禁止语音放行，请在手机屏幕上手动点按确认。`),
           }
         }
-        const challenge = this.pinStore.issue(voiceSessionId, {
+        const challenge = this.pinStore.issue(scopedSid, {
           hostId: approval.hostId,
           code: approval.code,
           agentId: approval.agentId,
@@ -185,7 +187,7 @@ export const actionExecutorMethods = {
       if (dryRun) {
         return { executed: false, dryRun: true, type, hostId: approval.hostId, commandPayload: cmdPayload, approval }
       }
-      const outcome = this.hub.queueCommand(approval.hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(approval.hostId, cmdPayload, { member })
       return {
         executed: Boolean(outcome?.ok),
         dryRun: false,
@@ -215,7 +217,7 @@ export const actionExecutorMethods = {
       if (dryRun) {
         return { executed: false, dryRun: true, type, hostId: task.hostId, commandPayload: cmdPayload }
       }
-      const outcome = this.hub.queueCommand(task.hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(task.hostId, cmdPayload, { member })
       return { executed: Boolean(outcome?.ok), dryRun: false, type, hostId: task.hostId, commandPayload: cmdPayload, outcome }
     }
 
@@ -240,7 +242,7 @@ export const actionExecutorMethods = {
       if (dryRun) {
         return { executed: false, dryRun: true, type, hostId, commandPayload: cmdPayload }
       }
-      const outcome = this.hub.queueCommand(hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(hostId, cmdPayload, { member })
       return { executed: Boolean(outcome?.ok), dryRun: false, type, hostId, commandPayload: cmdPayload, outcome }
     }
 
@@ -270,7 +272,7 @@ export const actionExecutorMethods = {
       const pinned = action?.pinned !== false
       const cmdPayload = { type: 'pin_session', agentId: task.agentId, pinned }
       if (dryRun) return { executed: false, dryRun: true, type, hostId: task.hostId, commandPayload: cmdPayload }
-      const outcome = this.hub.queueCommand(task.hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(task.hostId, cmdPayload, { member })
       return { executed: Boolean(outcome?.ok), dryRun: false, type, hostId: task.hostId, commandPayload: cmdPayload, outcome }
     }
 
@@ -285,7 +287,7 @@ export const actionExecutorMethods = {
       }
       const cmdPayload = { type: 'rename_session', agentId: task.agentId, title }
       if (dryRun) return { executed: false, dryRun: true, type, hostId: task.hostId, commandPayload: cmdPayload }
-      const outcome = this.hub.queueCommand(task.hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(task.hostId, cmdPayload, { member })
       return { executed: Boolean(outcome?.ok), dryRun: false, type, hostId: task.hostId, commandPayload: cmdPayload, outcome }
     }
 
@@ -300,7 +302,7 @@ export const actionExecutorMethods = {
       }
       const cmdPayload = { type: 'prompt', agentId: task.agentId, text: '', model: targetModel, switchModelOnly: true }
       if (dryRun) return { executed: false, dryRun: true, type, hostId: task.hostId, commandPayload: cmdPayload }
-      const outcome = this.hub.queueCommand(task.hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(task.hostId, cmdPayload, { member })
       return { executed: Boolean(outcome?.ok), dryRun: false, type, hostId: task.hostId, commandPayload: cmdPayload, outcome }
     }
 
@@ -352,7 +354,7 @@ export const actionExecutorMethods = {
       if (dryRun) {
         return { executed: false, dryRun: true, type, hostId: task.hostId, commandPayload: cmdPayload }
       }
-      const outcome = this.hub.queueCommand(task.hostId, cmdPayload)
+      const outcome = this._queueScopedCommand(task.hostId, cmdPayload, { member })
       return { executed: Boolean(outcome?.ok), dryRun: false, type, hostId: task.hostId, commandPayload: cmdPayload, outcome }
     }
 

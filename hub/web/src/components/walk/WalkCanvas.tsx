@@ -16,6 +16,7 @@ import { WalkPrefsDrawer } from './WalkPrefsSheet';
 
 export interface WalkCanvasProps {
   aiTabActive: boolean;
+  isMemberRole?: boolean;
   walkPhase: WalkPhase;
   currentSpeed: number;
   activeProfName: string;
@@ -72,6 +73,7 @@ export interface WalkCanvasProps {
 
 export function WalkCanvas({
   aiTabActive,
+  isMemberRole = false,
   walkPhase,
   currentSpeed,
   activeProfName,
@@ -163,37 +165,51 @@ export function WalkCanvas({
           </button>
         )}
 
-        <button
-          type="button"
-          class="walk-profile-trigger"
-          onClick={() => onOpenLab()}
-          title="点击切换语音配置"
-        >
-          <span class="walk-profile-title-row">
-            <span class="walk-profile-name">{activeProfName}</span>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
-              <path d="M6 9l6 6 6-6" />
-            </svg>
-          </span>
-          <span class={`walk-profile-subline phase-${walkPhase}`}>
-            <span class={`walk-status-dot phase-${walkPhase}`} />
-            <span>{statusSubline}</span>
-          </span>
-        </button>
-
-        <div class="walk-top-right-group">
+        {isMemberRole ? (
+          <div class="walk-profile-trigger" style="cursor:default;">
+            <span class="walk-profile-title-row">
+              <span class="walk-profile-name">{activeProfName}</span>
+            </span>
+            <span class={`walk-profile-subline phase-${walkPhase}`}>
+              <span class={`walk-status-dot phase-${walkPhase}`} />
+              <span>{statusSubline}</span>
+            </span>
+          </div>
+        ) : (
           <button
             type="button"
-            class="walk-circle-nav-btn"
-            id="walkOpenLabBtn"
-            aria-label="语音配置"
-            title="语音配置"
+            class="walk-profile-trigger"
             onClick={() => onOpenLab()}
+            title="点击切换语音配置"
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
-              <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
-            </svg>
+            <span class="walk-profile-title-row">
+              <span class="walk-profile-name">{activeProfName}</span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </span>
+            <span class={`walk-profile-subline phase-${walkPhase}`}>
+              <span class={`walk-status-dot phase-${walkPhase}`} />
+              <span>{statusSubline}</span>
+            </span>
           </button>
+        )}
+
+        <div class="walk-top-right-group">
+          {!isMemberRole && (
+            <button
+              type="button"
+              class="walk-circle-nav-btn"
+              id="walkOpenLabBtn"
+              aria-label="语音配置"
+              title="语音配置"
+              onClick={() => onOpenLab()}
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             class="walk-circle-nav-btn danger"
@@ -244,7 +260,7 @@ export function WalkCanvas({
           </button>
         )}
 
-        {!activeDraft && !activePin && comboDiag?.shortBanner && (
+        {!isMemberRole && !activeDraft && !activePin && comboDiag?.shortBanner && (
           <button
             type="button"
             id="walkCompatBanner"

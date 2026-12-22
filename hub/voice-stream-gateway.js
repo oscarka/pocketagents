@@ -1886,21 +1886,22 @@ export class VoiceStreamGateway {
     }
   }
 
-  handleUpgrade(req, socket, head) {
+  handleUpgrade(req, socket, head, { member = null } = {}) {
     if (this.sessions.size >= MAX_ACTIVE_STREAM_SESSIONS) {
       rejectUpgradeSocket(socket, 429, 'Too many concurrent voice stream sessions')
       return false
     }
     const clientWs = acceptWebSocketUpgrade(req, socket, head)
     if (!clientWs) return false
-    this._attachClient(clientWs)
+    this._attachClient(clientWs, { member })
     return true
   }
 
-  _attachClient(clientWs) {
+  _attachClient(clientWs, { member = null } = {}) {
     const session = {
       id: `vs_${randomUUID().slice(0, 8)}`,
       ws: clientWs,
+      memberId: member?.id ? String(member.id) : '',
       adapter: null,
       plan: null,
       voiceSessionId: `walk_${randomUUID().slice(0, 8)}`,
@@ -1935,6 +1936,19 @@ export class VoiceStreamGateway {
       if (!session.closed && clientWs.readyState === WS_OPEN) {
         clientWs.sendJson(obj)
       }
+    }
+
+    const resolveLiveMemberOrAbort = () => {
+      if (!session.memberId) return { ok: true, member: null }
+      const live = typeof this.hub?.getActiveMember === 'function'
+        ? this.hub.getActiveMember(session.memberId)
+        : null
+      if (!live) {
+        sendClient({ type: 'error', code: 'member_revoked', message: '该共享访问权限已暂停或失效', fatal: true })
+        try { clientWs.close(4003, 'member_revoked') } catch { }
+        return { ok: false, member: null }
+      }
+      return { ok: true, member: live }
     }
 
     const isAiSpeakingNow = () => {
@@ -2101,6 +2115,8 @@ export class VoiceStreamGateway {
           }
         }
 
+        const memCheck = resolveLiveMemberOrAbort()
+        if (!memCheck.ok) return
         const turnRes = await this.voiceCopilot.runBrainTurn({
           text: clean,
           voiceSessionId: session.voiceSessionId,
@@ -2110,6 +2126,7 @@ export class VoiceStreamGateway {
           profileId: session.profileId,
           lang: session.lang,
           dryRun: false,
+          member: memCheck.member,
         })
         if (session.closed || session.epoch !== turnEpoch) return
         session.isThinking = false
@@ -2173,10 +2190,23 @@ export class VoiceStreamGateway {
       session.triagePending = Boolean(startMsg?.triagePending)
       this._prewarmProfileUpstreams(session.profileId)
 
+      const memCheck = resolveLiveMemberOrAbort()
+      if (!memCheck.ok) return
+      const safeSttOverride = startMsg?.sttOverride && typeof startMsg.sttOverride === 'object'
+        ? (session.memberId
+          ? {
+            ...(startMsg.sttOverride.provider ? { provider: String(startMsg.sttOverride.provider) } : {}),
+            ...(startMsg.sttOverride.credId ? { credId: String(startMsg.sttOverride.credId) } : {}),
+            ...(startMsg.sttOverride.model ? { model: String(startMsg.sttOverride.model) } : {}),
+            ...(startMsg.sttOverride.resourceId ? { resourceId: String(startMsg.sttOverride.resourceId) } : {}),
+            ...(startMsg.sttOverride.language ? { language: String(startMsg.sttOverride.language) } : {}),
+          }
+          : startMsg.sttOverride)
+        : null
       const plan = resolveVoiceStreamPlan(this.vault, {
         requestedMode: startMsg?.mode || 'auto',
         profileId: session.profileId,
-        sttOverride: startMsg?.sttOverride && typeof startMsg.sttOverride === 'object' ? startMsg.sttOverride : null,
+        sttOverride: safeSttOverride,
         lang: session.lang,
       })
       if (!plan.supported) {
@@ -2193,6 +2223,7 @@ export class VoiceStreamGateway {
       const ctx = buildDynamicVoiceContext(this.hub, {
         activeHostId: session.activeHostId,
         activeSessionId: session.activeSessionId,
+        member: memCheck.member,
       })
 
       if (plan.mode === 'realtime') {
@@ -2256,11 +2287,14 @@ export class VoiceStreamGateway {
             },
             onToolCall: async (name, args) => {
               if (!isCurrentConn()) return { ok: false, error: 'Stale connection' }
+              const toolMemCheck = resolveLiveMemberOrAbort()
+              if (!toolMemCheck.ok) return { ok: false, error: 'Member access revoked' }
               session.lastActivityAt = this.now()
               if (name === 'get_pocketagents_status') {
                 const liveCtx = buildDynamicVoiceContext(this.hub, {
                   activeHostId: session.activeHostId,
                   activeSessionId: session.activeSessionId,
+                  member: toolMemCheck.member,
                 })
                 return {
                   ok: true,
@@ -2273,8 +2307,8 @@ export class VoiceStreamGateway {
                   })),
                   pendingApprovals: liveCtx.pendingApprovals.slice(0, 8),
                   tasks: liveCtx.tasks.slice(0, 10),
-                  activeDraft: this.voiceCopilot.getActiveDraft(session.voiceSessionId),
-                  activePin: this.voiceCopilot.getActivePinChallenge(session.voiceSessionId),
+                  activeDraft: this.voiceCopilot.getActiveDraft(session.voiceSessionId, { member: toolMemCheck.member }),
+                  activePin: this.voiceCopilot.getActivePinChallenge(session.voiceSessionId, { member: toolMemCheck.member }),
                 }
               }
               if (name === 'execute_pocketagents_command') {
@@ -2289,6 +2323,7 @@ export class VoiceStreamGateway {
                   profileId: session.profileId,
                   lang: session.lang,
                   dryRun: false,
+                  member: toolMemCheck.member,
                 })
                 if (turnRes?.nextFocusedApproval !== undefined) {
                   session.focusedApproval = turnRes.nextFocusedApproval || null

@@ -1450,8 +1450,14 @@ export function createSettingsPanel(deps) {
     const nextLangPref = langPref === 'en' ? 'zh' : 'en';
     const langLabel = langPref === 'en' ? 'English' : '简体中文';
     const harnessLabels = (member.allowedHarnesses || ['dsh'])
-      .filter(id => id !== 'workbuddy')
-      .map(id => id === 'dsh' ? 'DeepSeek Harness' : id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id)
+      .map(id => (
+        id === 'antigravity-ide' ? 'Antigravity IDE'
+          : id === 'workbuddy' ? 'WorkBuddy'
+            : id === 'dsh' ? 'DeepSeek Harness'
+              : id === 'claude' ? 'Claude Code'
+                : id === 'codex' ? 'Codex'
+                  : id
+      ))
       .join(' · ') || 'DeepSeek Harness';
     const memberAvatarChar = Array.from(String(member.name || '员').trim())[0] || '员';
 
@@ -1483,8 +1489,20 @@ export function createSettingsPanel(deps) {
         </div>
 
         <section class="ios-section" data-settings-group="general">
-          <div class="ios-group-label settings-group-title">偏好设置</div>
+          <div class="ios-group-label settings-group-title">空间与偏好</div>
           <div class="ios-card">
+            <button
+              type="button"
+              class="ios-row"
+              data-settings-row="files"
+              onclick="switchTab('files')"
+            >
+              <span class="ios-ico blue">📂</span>
+              <span class="ios-row-title">我的文件空间</span>
+              <span class="ios-row-val">浏览与预览</span>
+              <span class="ios-chev">${SVG_ICONS.chev}</span>
+            </button>
+
             <button
               type="button"
               class="ios-row"

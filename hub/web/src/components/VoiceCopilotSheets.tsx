@@ -34,6 +34,18 @@ export function VoiceCopilotSheets() {
   useWalkWindowBridge(bag);
 
   const [ProviderSheetComp, setProviderSheetComp] = useState<any>(() => cachedVoiceProviderSheet);
+  const [isMemberRole, setIsMemberRole] = useState<boolean>(() =>
+    (window as any).__dshLastHubState?.role === 'member',
+  );
+
+  useEffect(() => {
+    const onHub = (ev: any) => {
+      const st = ev?.detail || (window as any).__dshLastHubState;
+      setIsMemberRole(st?.role === 'member');
+    };
+    window.addEventListener('dsh:hub-state', onHub);
+    return () => window.removeEventListener('dsh:hub-state', onHub);
+  }, []);
 
   const {
     walkOpen, walkExpanded, aiTabActive, chatScreenOpen, labOpen, labInitialView, labEditCredId,
@@ -101,6 +113,7 @@ export function VoiceCopilotSheets() {
   const walkCanvasEl = walkOpen && walkExpanded ? (
     <WalkCanvas
       aiTabActive={aiTabActive}
+      isMemberRole={isMemberRole}
       walkPhase={walkPhase}
       currentSpeed={currentSpeed}
       activeProfName={activeProf.name}

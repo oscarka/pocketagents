@@ -138,14 +138,16 @@ export const briefingAndDeviceMethods = {
     detailLevel = '',
     lang = '',
     replyMode = 'live',
+    member = null,
   } = {}) {
     const t0 = this.now()
+    const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
     const effectiveLang = normalizeVoiceLang(lang)
     const isEn = effectiveLang === 'en'
     const cleanReplyMode = ['siri_announce', 'siri_wake', 'live'].includes(String(replyMode || '').trim().toLowerCase())
       ? String(replyMode).trim().toLowerCase()
       : 'live'
-    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: hostId, activeSessionId: agentId })
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: hostId, activeSessionId: agentId, member })
 
     if (kind === 'approval') {
       const cleanCode = String(code || '').trim().toUpperCase()
@@ -164,10 +166,10 @@ export const briefingAndDeviceMethods = {
           latencyMs: this.now() - t0,
         }
       }
-      const focused = this.setFocusedApproval(voiceSessionId, approval)
-      // Also mirror into shared 'siri-bg' focus so Siri AppIntents / Siri Reply Extension
+      const focused = this.setFocusedApproval(scopedSid, approval)
+      // Also mirror into shared 'siri-bg' focus for Admin so Siri AppIntents / Siri Reply Extension
       // invoked right after a background briefing always know the exact announced approval.
-      if (voiceSessionId !== 'siri-bg') {
+      if (!member && scopedSid !== 'siri-bg') {
         this.setFocusedApproval('siri-bg', approval)
       }
       const explained = await this.explainApprovalForVoice(approval, { profileId, lang: effectiveLang })

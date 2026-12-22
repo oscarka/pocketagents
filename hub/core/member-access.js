@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { PAIRING_ALPHABET } from './constants.js'
 
-export const SUPPORTED_MEMBER_HARNESSES = Object.freeze(['dsh', 'claude', 'codex'])
+export const SUPPORTED_MEMBER_HARNESSES = Object.freeze(['dsh', 'claude', 'codex', 'antigravity-ide', 'workbuddy'])
 export const VALID_MEMBER_PERMISSION_MODES = new Set(['strict', 'sandbox_auto'])
 
 export const MEMBER_ALLOWED_COMMANDS = new Set([
@@ -59,6 +59,8 @@ export function canonicalizeMemberHarness(raw = '') {
   if (clean === 'claude-code' || clean === 'claudecode') return 'claude'
   if (clean === 'codex-cli') return 'codex'
   if (clean === 'deepseek-harness' || clean === 'dsh-acp') return 'dsh'
+  if (clean === 'antigravity' || clean === 'antigravity-ide' || clean === 'agy' || clean === 'ide') return 'antigravity-ide'
+  if (clean === 'workbuddy' || clean === 'codebuddy') return 'workbuddy'
   return clean
 }
 
@@ -994,7 +996,7 @@ export const memberAccessMethods = {
         ? memberWorkspacesMap[memberId]
         : []
 
-      // Filter model catalog strictly to allowed harnesses
+      // Filter model catalog & harness health strictly to allowed harnesses
       const rawCatalog = rawBridge.modelCatalog && typeof rawBridge.modelCatalog === 'object'
         ? rawBridge.modelCatalog
         : null
@@ -1002,11 +1004,15 @@ export const memberAccessMethods = {
       if (rawCatalog) {
         filteredCatalog = {}
         for (const [k, v] of Object.entries(rawCatalog)) {
-          if (allowedHarnessSet.has(String(k).toLowerCase())) {
+          if (allowedHarnessSet.has(canonicalizeMemberHarness(k))) {
             filteredCatalog[k] = v
           }
         }
       }
+      const rawHarnesses = Array.isArray(rawBridge.harnesses) ? rawBridge.harnesses : null
+      const filteredHarnesses = rawHarnesses
+        ? rawHarnesses.filter(item => item && allowedHarnessSet.has(canonicalizeMemberHarness(item.id || item.harness || '')))
+        : null
 
       const filteredBridge = {
         agentVersion: rawBridge.agentVersion || '',
@@ -1015,6 +1021,10 @@ export const memberAccessMethods = {
         approvals: memberApprovalsRaw,
         workspaces: memberWorkspaces,
         ...(filteredCatalog ? { modelCatalog: filteredCatalog } : {}),
+        ...(filteredHarnesses ? { harnesses: filteredHarnesses } : {}),
+        ...(allowedHarnessSet.has('antigravity-ide') && rawBridge.antigravityStatus
+          ? { antigravityStatus: rawBridge.antigravityStatus }
+          : {}),
       }
 
       const reconciledBridgeState = this.compactBridgeStateForWire(

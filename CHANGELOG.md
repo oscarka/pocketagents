@@ -2,6 +2,18 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.24] - 2026-12-23
+
+### Added
+
+- **家人共享全面支持 Antigravity IDE 与 WorkBuddy（可按成员勾选开放）**：
+  - 管理员在「共享电脑给他人 → 编辑共享配置」里现可直接为共享成员勾选开放 **Antigravity IDE** 与 **WorkBuddy**（支持与 DSH / Claude Code / Codex 自由组合）。
+  - 电脑端 `hub-agent.js` 与 `member-isolation.js` 通过持久化归属登记表 `shared-session-owners.json` + 成员专属工作区目录匹配，确保共享成员发起的 Antigravity / WorkBuddy 新会话自动落在成员专属目录，且手机端列表、审批卡片与指令操作严格按成员隔离（宿主机侧同步做归属防越权校验，成员无法读写或审批管理员的桌面端会话）。
+- **家人共享同步开放云端 AI 语音与底部中间 AI 语音球（带严格对话隔离）**：
+  - 共享成员登录即可直接复用管理员配好的云端语音能力（底部中间自动点亮 AI 语音球、顶栏随行入口、聊天框云端按住说话 STT、云端朗读 TTS 与 `/api/voice/stream` 实时流式语音），并在「我的」页面保留「📂 我的文件空间」直达入口。
+  - `voice-vault.js` 新增 `toMemberPublicState()` 脱敏下发能力态（绝不向成员暴露 API Key、掩码前缀或私有代理地址），所有密钥/方案/全局偏好管理接口继续严格 403 仅限管理员；成员侧语速/播报偏好保存在本机，不覆盖管理员设置。
+  - `voice-copilot`、`brain-turn`、`action-executor`、`briefing-and-device`、`stt-and-brain-drivers` 与 `voice-stream-gateway` 全面接入 `member` 作用域与命名空间隔离（`m:<memberId>:`），成员通过 AI 语音球查询进度、审批或新建任务时仅读写本人会话与权限，绝不泄露或误操作管理员对话。
+
 ## [1.2.23] - 2026-12-23
 
 ### Fixed

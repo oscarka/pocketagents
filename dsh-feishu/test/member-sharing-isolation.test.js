@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -27,6 +28,7 @@ import { evaluateApprovalWithPolicy, HostPermissionPolicyStore } from '../lib/pe
 import { buildCachedHubStateSnapshot, restoreCachedHubStateSnapshot } from '../../hub/web/src/state/snapshot-cache.js'
 import { translateZhStringToEn } from '../../hub/web/src/utils/i18n.js'
 import { createMemberManagementController } from '../../hub/web/src/features/member-management-controller.js'
+import { hasReadyCloudVoiceConfig } from '../../hub/web/src/voice/voice-ready.js'
 
 const ADMIN_TOKEN = 'admin-secret-master-token-999'
 
@@ -56,7 +58,14 @@ function makeHubHarness(extra = {}) {
       body,
       remoteAddress,
     })
-  return { hub, server: created.server, dispatchRequest: created.dispatchRequest, req }
+  return {
+    hub,
+    server: created.server,
+    voiceVault: created.voiceVault,
+    voiceCopilot: created.voiceCopilot,
+    dispatchRequest: created.dispatchRequest,
+    req,
+  }
 }
 
 function seedTwoHosts(hub) {
@@ -657,19 +666,22 @@ test('Group 4: setHostDefaultMode, adapter.resolveApproval, Claude env/config sa
         }),
       })
 
-      // Sync member with dsh + claude + codex + workbuddy (workbuddy MUST be filtered out!)
+      // Sync member with dsh + claude + codex + workbuddy + antigravity-ide
+      // (dsh/claude/codex run isolated per-member adapters; workbuddy & antigravity-ide use host shared desktop mode!)
       mgr.syncAssignedMembers([
         {
           id: 'mem_alice',
           name: 'Alice',
           slug: 'alice',
           enabled: true,
-          allowedHarnesses: ['dsh', 'claude', 'codex', 'workbuddy'],
+          allowedHarnesses: ['dsh', 'claude', 'codex', 'workbuddy', 'antigravity-ide'],
           permissionMode: 'sandbox_auto',
         },
       ])
       const ctx = mgr.ensureMemberContext('mem_alice')
-      assert.equal(ctx.adapters.has('workbuddy'), false, 'WorkBuddy MUST NOT be enabled for shared members')
+      assert.equal(ctx.adapters.has('workbuddy'), false, 'WorkBuddy uses shared desktop routing instead of spawning an isolated per-member adapter')
+      assert.equal(mgr.isSharedDesktopHarnessAllowed('mem_alice', 'workbuddy'), true)
+      assert.equal(mgr.isSharedDesktopHarnessAllowed('mem_alice', 'antigravity-ide'), true)
       assert.equal(ctx.adapters.has('claude'), true)
       assert.equal(ctx.adapters.has('codex'), true)
 
@@ -1028,7 +1040,8 @@ test('Group 6: Bundle size budget (<1050KB / <340KB gz), lazy chunks, snapshot-c
 
   ctrl.openMemberEditorSheet('')
   assert.ok(fakeElements.memberEditorBody.innerHTML.includes('font-size:16px'), 'Inputs must use 16px font-size to prevent iOS auto-zoom')
-  assert.ok(!fakeElements.memberEditorBody.innerHTML.includes("toggleMemberEditorHarness('workbuddy')"), 'WorkBuddy must not appear as a selectable member harness')
+  assert.ok(fakeElements.memberEditorBody.innerHTML.includes("toggleMemberEditorHarness('antigravity-ide')"), 'Antigravity IDE must be selectable for family sharing')
+  assert.ok(fakeElements.memberEditorBody.innerHTML.includes("toggleMemberEditorHarness('workbuddy')"), 'WorkBuddy must be selectable for family sharing')
   assert.ok(fakeElements.memberEditorBody.innerHTML.includes('white-space:nowrap'), 'Selected badge must not wrap on 390px screens')
 
   // 4. EN i18n coverage check (login screen, member home, bottom tabs, settings row, member editor/invite strings)
@@ -1112,4 +1125,338 @@ test('v1.2.4 audit regressions: host reboot preserves member pin scope & delta t
     },
   })
   assert.equal(hub.hosts.get('mac-mini').bridgeState.taskCount, 0)
+})
+
+test('v1.2.24 family sharing: opt-in Antigravity IDE & WorkBuddy ownership isolation + on-host guard', async () => {
+  const { hub, req } = makeHubHarness()
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: '客厅 Mac mini',
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      agentVersion: '1.2.24',
+      supportsMemberIsolation: true,
+      workspaces: ['/Users/cc/admin-project'],
+      modelCatalog: {
+        dsh: { defaultModel: 'deepseek-chat', models: [{ id: 'deepseek-chat', label: 'DeepSeek' }] },
+        'antigravity-ide': { defaultModel: 'MODEL_M37', models: [{ id: 'MODEL_M37', label: 'Gemini Pro' }] },
+        workbuddy: { defaultModel: 'auto', models: [{ id: 'auto', label: 'Auto' }] },
+      },
+      antigravityStatus: { installed: true, authenticated: true },
+      tasks: [
+        { id: 'agy-ide:admin-secret-conv', harness: 'antigravity-ide', title: '管理员机密 IDE', status: 'idle', cwd: '/Users/cc/admin-project' },
+        { id: 'workbuddy:admin-wb-1', harness: 'workbuddy', title: '管理员 WorkBuddy', status: 'idle', cwd: '/Users/cc/admin-project' },
+      ],
+      approvals: [],
+    },
+  })
+
+  // 1. Admin creates a family member with Antigravity IDE + WorkBuddy enabled
+  const createRes = await req('POST', '/api/members', {
+    body: {
+      name: '家人',
+      allowedHostIds: ['mac-mini'],
+      allowedHarnesses: ['dsh', 'antigravity-ide', 'workbuddy'],
+      permissionMode: 'sandbox_auto',
+    },
+  })
+  assert.equal(createRes.status, 200)
+  const family = createRes.json.member
+  assert.deepEqual(family.allowedHarnesses, ['dsh', 'antigravity-ide', 'workbuddy'])
+
+  const memAuth = await req('POST', '/api/auth/verify', {
+    token: family.accessPassword,
+    body: { deviceId: 'family-phone-v1224-1' },
+  })
+  const memberToken = memAuth.json.deviceToken
+  assert.ok(memberToken, 'Member deviceToken must be minted')
+
+  // 2. Member /api/state gets antigravity-ide & workbuddy catalogs, but ZERO admin desktop sessions!
+  const stRes = await req('GET', '/api/state', { token: memberToken })
+  assert.equal(stRes.status, 200)
+  assert.ok(stRes.json.hosts[0].bridgeState.modelCatalog['antigravity-ide'])
+  assert.ok(stRes.json.hosts[0].bridgeState.modelCatalog.workbuddy)
+  assert.ok(stRes.json.hosts[0].bridgeState.antigravityStatus?.installed)
+  assert.equal(stRes.json.hosts[0].bridgeState.tasks.length, 0)
+
+  // 3. Hub allows member new_session for antigravity-ide and workbuddy, and blocks accessing admin desktop sessions
+  const newAgy = await req('POST', '/api/hosts/mac-mini/command', {
+    token: memberToken,
+    body: { type: 'new_session', harness: 'antigravity-ide', prompt: '帮我查一下今天的菜谱' },
+  })
+  assert.equal(newAgy.status, 200)
+  const newWb = await req('POST', '/api/hosts/mac-mini/command', {
+    token: memberToken,
+    body: { type: 'new_session', harness: 'workbuddy', prompt: '帮我写一份周计划' },
+  })
+  assert.equal(newWb.status, 200)
+
+  const stealAdminAgy = await req('POST', '/api/hosts/mac-mini/command', {
+    token: memberToken,
+    body: { type: 'prompt', agentId: 'agy-ide:admin-secret-conv', text: '泄密' },
+  })
+  assert.equal(stealAdminAgy.status, 403)
+  const stealAdminWb = await req('POST', '/api/hosts/mac-mini/command', {
+    token: memberToken,
+    body: { type: 'prompt', agentId: 'workbuddy:admin-wb-1', text: '泄密' },
+  })
+  assert.equal(stealAdminWb.status, 403)
+
+  // 4. On-host MemberIsolationManager + HubAgent shared-desktop ownership & confinement
+  const rootTmp = mkdtempSync(join(tmpdir(), 'pa-v1224-desktop-'))
+  try {
+    const baseDshHome = join(rootTmp, 'dsh-home')
+    const sharedRoot = join(rootTmp, 'shared-ws')
+    mkdirSync(baseDshHome, { recursive: true })
+    mkdirSync(sharedRoot, { recursive: true })
+
+    const createdSessions = []
+    const fakeWbAdapter = {
+      id: 'workbuddy',
+      label: 'WorkBuddy',
+      async createSession({ prompt, cwd }) {
+        const id = `workbuddy:mem-wb-${createdSessions.length + 1}`
+        createdSessions.push({ id, prompt, cwd })
+        return { ok: true, agentId: id, sessionId: id, cwd }
+      },
+      async sendPrompt({ sessionId, text, cwd }) {
+        return { ok: true, agentId: sessionId, echoed: text, cwd }
+      },
+      async deleteSession({ sessionId }) {
+        return { ok: true, agentId: sessionId }
+      },
+    }
+    const agent = new HubAgent({
+      bridge: { executeHubCommand: async () => ({ ok: false, error: 'unused' }) },
+      config: {
+        hubUrl: 'http://127.0.0.1:9999',
+        hostId: 'mac-mini',
+        hostName: '客厅 Mac mini',
+        dshHome: baseDshHome,
+        sharedWorkspacesRoot: sharedRoot,
+        enableAntigravityIde: false,
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    })
+    agent.harnessRouter = {
+      getAdapter: id => (id === 'workbuddy' || String(id).startsWith('workbuddy:') ? fakeWbAdapter : null),
+      getAdaptersHealth: async () => [],
+    }
+    agent.memberIsolation.syncAssignedMembers([
+      {
+        id: family.id,
+        name: family.name,
+        slug: family.workspaceFolderName,
+        enabled: true,
+        allowedHarnesses: ['dsh', 'antigravity-ide', 'workbuddy'],
+        permissionMode: 'sandbox_auto',
+      },
+    ])
+
+    // Member creates a WorkBuddy session -> lands strictly in member's confined workspace folder & registers ownership!
+    const wbRes = await agent.handleHubCommand({
+      type: 'new_session',
+      harness: 'workbuddy',
+      prompt: '帮我规划周末旅行',
+      cwd: '/Users/cc/admin-project',
+      ownerMemberId: family.id,
+      memberSlug: family.workspaceFolderName,
+      memberPermissionMode: 'sandbox_auto',
+    })
+    assert.equal(wbRes.ok, true)
+    assert.equal(wbRes.ownerMemberId, family.id)
+    assert.ok(wbRes.agentId.startsWith('workbuddy:'))
+    const expectedMemberRoot = agent.memberIsolation.getMemberWorkspaceRoot(family.id, family.workspaceFolderName)
+    assert.equal(realpathSync(createdSessions[0].cwd), realpathSync(expectedMemberRoot), 'Shared desktop new_session must lock cwd to member workspace')
+
+    // Ownership persists on disk across MemberIsolationManager reloads
+    const reloadedMgr = new MemberIsolationManager({ baseDshHome, sharedWorkspacesRoot: sharedRoot })
+    reloadedMgr.syncAssignedMembers([
+      { id: family.id, name: family.name, slug: family.workspaceFolderName, enabled: true, allowedHarnesses: ['workbuddy', 'antigravity-ide'], permissionMode: 'sandbox_auto' },
+    ])
+    assert.equal(reloadedMgr.getSharedSessionOwner(wbRes.agentId)?.ownerMemberId, family.id)
+    // Workspace fallback also attributes an unregistered agy-ide session residing inside member's folder
+    assert.equal(reloadedMgr.getSharedSessionOwner('agy-ide:fallback-1', expectedMemberRoot)?.ownerMemberId, family.id)
+    assert.equal(reloadedMgr.getSharedSessionOwner('agy-ide:admin-secret-conv', '/Users/cc/admin-project'), null)
+
+    // Defense-in-depth on host: member prompt to own WorkBuddy session succeeds, prompt to Admin WorkBuddy session returns 403!
+    const ownPrompt = await agent.handleHubCommand({
+      type: 'prompt',
+      agentId: wbRes.agentId,
+      text: '补充预算表',
+      ownerMemberId: family.id,
+      memberSlug: family.workspaceFolderName,
+    })
+    assert.equal(ownPrompt.ok, true)
+
+    const forgedAdminPrompt = await agent.handleHubCommand({
+      type: 'prompt',
+      agentId: 'workbuddy:admin-wb-1',
+      text: '越权访问管理员会话',
+      ownerMemberId: family.id,
+      memberSlug: family.workspaceFolderName,
+    })
+    assert.equal(forgedAdminPrompt.ok, false)
+    assert.equal(forgedAdminPrompt.statusCode, 403)
+
+    agent.memberIsolation.shutdown()
+  } finally {
+    rmSync(rootTmp, { recursive: true, force: true })
+  }
+})
+
+test('v1.2.24 family sharing: shared cloud voice + AI Orb readiness + strict member voice isolation', async () => {
+  const { hub, voiceVault, voiceCopilot, req } = makeHubHarness()
+  seedTwoHosts(hub)
+
+  // Seed Admin Voice Vault with cloud credential (including sensitive apiKey + private custom proxy baseUrl)
+  await voiceVault.init()
+  const upsertRes = await voiceVault.upsertCredential({
+    provider: 'openai_compat',
+    label: '家庭云端大脑',
+    baseUrl: 'http://10.0.0.88:8000/v1',
+    apiKey: 'sk-super-secret-admin-key-1234567890',
+    defaultModel: 'gpt-4o-mini',
+    models: [
+      { kind: 'stt', model: 'whisper-1', label: 'Whisper' },
+      { kind: 'brain', model: 'gpt-4o-mini', label: 'GPT-4o mini' },
+      { kind: 'tts', model: 'tts-1', label: 'TTS-1', voice: 'alloy' },
+    ],
+  })
+  assert.equal(upsertRes.ok, true)
+  const credId = upsertRes.credential.id
+  const profRes = await voiceVault.upsertProfile({
+    name: '家庭云端语音',
+    activate: true,
+    stt: { provider: 'openai_compat', credId, model: 'whisper-1' },
+    brain: { provider: 'native', model: 'rule-router' },
+    tts: { provider: 'openai_compat', credId, model: 'tts-1', voice: 'alloy' },
+  })
+  assert.equal(profRes.ok, true)
+  await voiceVault.updatePrefs({ activeProfileId: profRes.profile.id, speechRate: 1.0 })
+
+  // Create family member assigned ONLY to mac-mini
+  const createRes = await req('POST', '/api/members', {
+    body: { name: '老婆', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh', 'antigravity-ide'] },
+  })
+  const wife = createRes.json.member
+  const wifeAuth = await req('POST', '/api/auth/verify', {
+    token: wife.accessPassword,
+    body: { deviceId: 'wife-phone-voice-v1224' },
+  })
+  const memberToken = wifeAuth.json.deviceToken
+  assert.ok(memberToken, 'Member deviceToken must be minted')
+
+  // Seed one Admin approval on mac-mini and one Member task + approval on mac-mini
+  const wifeSessId = `m_${wife.id}__wife-sess-1`
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: '客厅 Mac mini',
+    platform: 'darwin',
+    arch: 'arm64',
+    bridgeState: {
+      agentVersion: '1.2.24',
+      supportsMemberIsolation: true,
+      workspaces: ['/Users/cc/admin-secret-repo'],
+      memberWorkspaces: { [wife.id]: ['/Users/cc/PocketAgents-Shared/wife'] },
+      tasks: [
+        {
+          id: 'admin-task-on-mini',
+          harness: 'dsh',
+          title: '管理员绝密财务分析',
+          status: 'approval',
+          cwd: '/Users/cc/admin-secret-repo',
+          lastOutput: '管理员绝密结论',
+          pendingApproval: { code: 'ADM-1001', agentId: 'admin-task-on-mini', toolName: 'run_command', commandLine: 'echo admin' },
+        },
+        {
+          id: wifeSessId,
+          harness: 'dsh',
+          title: '周末旅行攻略',
+          status: 'approval',
+          cwd: '/Users/cc/PocketAgents-Shared/wife',
+          ownerMemberId: wife.id,
+          lastOutput: '已经整理好三亚 3 日游路线',
+          pendingApproval: { code: 'MEM-2002', agentId: wifeSessId, ownerMemberId: wife.id, toolName: 'run_command', commandLine: 'ls .' },
+        },
+      ],
+      approvals: [
+        { code: 'ADM-1001', agentId: 'admin-task-on-mini', toolName: 'run_command', commandLine: 'echo admin' },
+        { code: 'MEM-2002', agentId: wifeSessId, ownerMemberId: wife.id, toolName: 'run_command', commandLine: 'ls .' },
+      ],
+    },
+  })
+
+  // 1. Member GET /api/voice/config succeeds, enables BottomTabs AI Orb (`hasReadyCloudVoiceConfig`), and leaks ZERO secrets/URLs!
+  const cfgRes = await req('GET', '/api/voice/config?sessionId=walk-1', { token: memberToken })
+  assert.equal(cfgRes.status, 200)
+  assert.equal(cfgRes.json.memberSharedVoice, true)
+  assert.equal(hasReadyCloudVoiceConfig(cfgRes.json), true, 'Member config must satisfy AI Command Orb readiness check')
+  const rawCfgStr = JSON.stringify(cfgRes.json)
+  assert.ok(!rawCfgStr.includes('sk-super-secret'), 'Raw API key must never leak')
+  assert.ok(!rawCfgStr.includes('maskedApiKey'), 'Masked API key preview must not leak to members')
+  assert.ok(!rawCfgStr.includes('10.0.0.88'), 'Private custom baseUrl must not leak to members')
+
+  // 2. Admin-only voice management routes remain 403 for members
+  for (const [m, p, b] of [
+    ['POST', '/api/voice/credentials', { provider: 'gemini', apiKey: 'hack' }],
+    ['DELETE', `/api/voice/credentials/${credId}`, {}],
+    ['POST', '/api/voice/profiles', { name: 'hack' }],
+    ['POST', '/api/voice/prefs', { speechRate: 2.0 }],
+    ['POST', '/api/voice/test', { credId }],
+    ['GET', '/api/voice/diag', {}],
+  ]) {
+    const r = await req(m, p, { token: memberToken, body: b })
+    assert.equal(r.status, 403, `Member must be blocked from ${m} ${p}`)
+  }
+
+  // 3. Member POST /api/voice/turn sees ONLY member tasks & approvals (zero Admin leakage!)
+  const statusTurn = await req('POST', '/api/voice/turn', {
+    token: memberToken,
+    body: { text: '现在有哪些任务', voiceSessionId: 'default' },
+  })
+  assert.equal(statusTurn.status, 200)
+  assert.ok(!statusTurn.json.spokenReply.includes('管理员绝密财务分析'), 'Member voice turn must never leak Admin task titles')
+  assert.ok(!statusTurn.json.spokenReply.includes('主力电脑机密任务'), 'Member voice turn must never leak unassigned host tasks')
+  assert.equal(statusTurn.json.contextSummary.pendingApprovals, 1, 'Member must see only their own 1 pending approval')
+
+  // 4. Member voice playback speed adjustment does NOT mutate Admin global vault prefs
+  const speedTurn = await req('POST', '/api/voice/turn', {
+    token: memberToken,
+    body: { text: '说快一点', voiceSessionId: 'default' },
+  })
+  assert.equal(speedTurn.status, 200)
+  assert.equal(speedTurn.json.fastPath, 'playback_control')
+  assert.equal(voiceVault.state.prefs.speechRate, 1.0, 'Member voice speed must not overwrite Admin global vault prefs')
+
+  // 5. Member cannot brief or approve Admin's approval code (`ADM-1001`) via voice, CAN approve own (`MEM-2002`)
+  const stealBrief = await req('POST', '/api/voice/briefing', {
+    token: memberToken,
+    body: { kind: 'approval', hostId: 'mac-mini', code: 'ADM-1001', voiceSessionId: 'default' },
+  })
+  assert.equal(stealBrief.status, 404, 'Member must not be able to brief Admin approval')
+
+  const ownApprove = await req('POST', '/api/voice/turn', {
+    token: memberToken,
+    body: { text: '批准 MEM-2002', voiceSessionId: 'default' },
+  })
+  assert.equal(ownApprove.status, 200)
+  assert.equal(ownApprove.json.execution?.executed, true)
+  const queuedCmds = hub.hosts.get('mac-mini').commands
+  const memApproveCmd = queuedCmds.find(c => c.type === 'approve' && c.code === 'MEM-2002')
+  assert.ok(memApproveCmd, 'Member voice approval must queue approve command for own approval')
+  assert.equal(memApproveCmd.ownerMemberId, wife.id, 'Member voice command must carry ownerMemberId via canMemberUseCommand')
+  assert.equal(queuedCmds.some(c => c.code === 'ADM-1001'), false, 'Admin approval must never be queued by member')
+
+  // 6. Member voice new-task draft auto-locks to member workspace and isolates voiceSessionId from Admin's `default`
+  const draftTurn = await req('POST', '/api/voice/turn', {
+    token: memberToken,
+    body: { text: '新建任务帮我写个周末菜单', voiceSessionId: 'default' },
+  })
+  assert.equal(draftTurn.status, 200)
+  assert.equal(draftTurn.json.draftCard?.status, 'awaiting_confirm')
+  assert.equal(draftTurn.json.draftCard?.createDir, false)
+  assert.equal(voiceCopilot.getActiveDraft('default'), null, 'Member voice draft must be namespaced and never pollute Admin default voiceSessionId')
+  assert.ok(voiceCopilot.getActiveDraft('default', { member: wife }), 'Member scoped draft must exist under member namespace')
 })

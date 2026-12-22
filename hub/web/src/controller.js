@@ -259,6 +259,9 @@ export function initHubController() {
         { reconcilePins: false },
       );
       window.__dshLastHubState = null;
+      window.__dshVoiceConfig = null;
+      window.dispatchEvent(new CustomEvent('dsh:hub-state', { detail: { role: '' } }));
+      window.dispatchEvent(new CustomEvent('dsh:voice-config', { detail: null }));
       currentTab = 'chats';
       currentHostId = 'ALL_HOSTS';
       currentProject = 'ALL';
@@ -2201,9 +2204,6 @@ export function initHubController() {
   }
 
   function switchTab(tab, opts = {}) {
-    if (tab === 'ai' && hubState?.role === 'member') {
-      tab = 'files';
-    }
     if (!opts?.fromPushSync && tab !== currentTab) {
       markUserNavigated();
     }

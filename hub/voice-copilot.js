@@ -82,8 +82,42 @@ export class VoiceCopilotEngine {
     this.ttsAudioCache = new Map() // cacheKey -> { at, payload } (bounded short-phrase LRU)
   }
 
-  getActiveDraft(voiceSessionId = 'default') {
-    const d = this.draftManager.getActive(voiceSessionId)
+  _scopeVoiceSessionId(voiceSessionId = 'default', member = null) {
+    const base = String(voiceSessionId || 'default').trim() || 'default'
+    const memberId = String(member?.id || '').trim()
+    if (!memberId) return base
+    const prefix = `m:${memberId}:`
+    return base.startsWith(prefix) ? base : `${prefix}${base}`
+  }
+
+  _queueScopedCommand(hostId, cmdPayload, { member = null } = {}) {
+    if (!member || !member.id) {
+      return this.hub.queueCommand(hostId, cmdPayload)
+    }
+    const activeMember = typeof this.hub?.getActiveMember === 'function'
+      ? this.hub.getActiveMember(member.id)
+      : member
+    if (!activeMember || activeMember.enabled === false) {
+      return { ok: false, statusCode: 403, code: 'MEMBER_DISABLED', error: '该共享访问权限已暂停' }
+    }
+    if (typeof this.hub?.canMemberUseCommand !== 'function') {
+      return { ok: false, statusCode: 403, code: 'MEMBER_COMMAND_FORBIDDEN', error: '该操作仅限管理员执行' }
+    }
+    const authz = this.hub.canMemberUseCommand(activeMember, hostId, cmdPayload)
+    if (!authz?.ok) {
+      return {
+        ok: false,
+        statusCode: authz?.statusCode || 403,
+        code: authz?.code || 'MEMBER_COMMAND_FORBIDDEN',
+        error: authz?.error || '无权执行该操作',
+      }
+    }
+    return this.hub.queueCommand(hostId, authz.sanitizedPayload)
+  }
+
+  getActiveDraft(voiceSessionId = 'default', { member = null } = {}) {
+    const sid = this._scopeVoiceSessionId(voiceSessionId, member)
+    const d = this.draftManager.getActive(sid)
     return d ? this.draftManager.toPublicCard(d) : null
   }
 
@@ -129,8 +163,9 @@ export class VoiceCopilotEngine {
     return null
   }
 
-  getActivePinChallenge(voiceSessionId = 'default') {
-    return this.pinStore.getActive(voiceSessionId)
+  getActivePinChallenge(voiceSessionId = 'default', { member = null } = {}) {
+    const sid = this._scopeVoiceSessionId(voiceSessionId, member)
+    return this.pinStore.getActive(sid)
   }
 
   _resolveEffectiveProfile(profileId = '', stageOverrides = null) {
