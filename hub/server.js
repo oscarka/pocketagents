@@ -1981,6 +1981,8 @@ export function createHubServer({
           json: {
             ok: true,
             members: hub.listMembersForAdmin(),
+            archivedMembers: hub.listArchivedMembersForAdmin(),
+            orphanMembers: hub.listOrphanMembersForAdmin(),
           },
         }
       }
@@ -2014,6 +2016,26 @@ export function createHubServer({
         const outcome = hub.revokeMemberDevices(memberId)
         return { status: 200, json: outcome }
       }
+      const memberRestoreMatch = /^\/api\/members\/([^/]+)\/restore$/.exec(pathname)
+      if (method === 'POST' && memberRestoreMatch) {
+        const memberId = decodeURIComponent(memberRestoreMatch[1])
+        const outcome = hub.restoreMember(memberId)
+        return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+      }
+      const memberTransferMatch = /^\/api\/members\/([^/]+)\/transfer-to-admin$/.exec(pathname)
+      if (method === 'POST' && memberTransferMatch) {
+        const memberId = decodeURIComponent(memberTransferMatch[1])
+        const outcome = hub.transferMemberSessionsToAdmin(memberId)
+        return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+      }
+      const memberPurgeMatch = /^\/api\/members\/([^/]+)\/purge$/.exec(pathname)
+      if (method === 'POST' && memberPurgeMatch) {
+        const memberId = decodeURIComponent(memberPurgeMatch[1])
+        const outcome = hub.purgeMember(memberId, {
+          deleteWorkspaceFiles: Boolean(body?.deleteWorkspaceFiles),
+        })
+        return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
+      }
       const memberItemMatch = /^\/api\/members\/([^/]+)$/.exec(pathname)
       if (memberItemMatch) {
         const memberId = decodeURIComponent(memberItemMatch[1])
@@ -2022,7 +2044,9 @@ export function createHubServer({
           return { status: outcome.ok ? 200 : outcome.statusCode || 400, json: outcome }
         }
         if (method === 'DELETE') {
-          const outcome = hub.deleteMember(memberId)
+          const permanent = urlObj.searchParams.get('permanent') === '1' || body?.permanent === true
+          const deleteWorkspaceFiles = urlObj.searchParams.get('deleteWorkspaceFiles') === '1' || body?.deleteWorkspaceFiles === true
+          const outcome = hub.deleteMember(memberId, { permanent, deleteWorkspaceFiles })
           return { status: outcome.ok ? 200 : outcome.statusCode || 404, json: outcome }
         }
       }

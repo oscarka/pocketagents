@@ -1761,3 +1761,204 @@ test('v1.2.26 audit hardening: read_file isolation, desktop policy scoping, dept
   assert.equal(delMem.status, 200)
   assert.equal(hub.sessionPinState.has(dadSessId), false, 'deleteMember must clean shared desktop pins from sessionPinState')
 })
+
+test('v1.2.27 Archived Members Bin: soft-archive, restore, transfer-to-admin, purge, orphan rescue & persistence', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'pa-v1227-archive-'))
+  const stateFile = join(tmpRoot, 'hub-state.json')
+  const baseDshHome = join(tmpRoot, 'dsh-home')
+  const sharedRoot = join(tmpRoot, 'PocketAgents-Shared')
+
+  const { hub, req } = makeHubHarness({ stateFile })
+
+  // Create two members: QA (to be archived/restored/transferred/purged) + Buddy (active member checking 403)
+  const qa = (await req('POST', '/api/members', {
+    body: {
+      name: 'QA验收',
+      allowedHostIds: ['mac-mini'],
+      allowedHarnesses: ['antigravity-ide', 'workbuddy', 'dsh'],
+      permissionMode: 'sandbox_auto',
+    },
+  })).json.member
+  const buddy = (await req('POST', '/api/members', {
+    body: { name: '活跃成员', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh'] },
+  })).json.member
+
+  // Log both members in
+  const qaLogin = (await req('POST', '/api/auth/verify', { token: qa.accessPassword, body: { deviceId: 'qa-dev-1' } })).json
+  const buddyLogin = (await req('POST', '/api/auth/verify', { token: buddy.accessPassword, body: { deviceId: 'buddy-dev-1' } })).json
+  assert.equal(qaLogin.ok, true)
+  assert.equal(buddyLogin.ok, true)
+
+  // Register live tasks on mac-mini including QA's desktop sessions AND a pre-v1.2.27 orphan member's session
+  const orphanId = 'mem_deadbeef01'
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      agentVersion: '1.2.27',
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: 'agy-ide:qa-hello', harness: 'antigravity-ide', title: 'QA 彩虹页面', status: 'idle', ownerMemberId: qa.id },
+        { id: 'workbuddy:qa-wb', harness: 'workbuddy', title: 'QA WorkBuddy', status: 'idle', ownerMemberId: qa.id },
+        { id: 'agy-ide:orphan-1', harness: 'antigravity-ide', title: '早先已删 QA 遗留任务', status: 'idle', ownerMemberId: orphanId },
+      ],
+      approvals: [],
+    },
+  })
+  hub.setSessionOwner('mac-mini', 'agy-ide:qa-hello', qa.id)
+
+  // Security: active member cannot invoke archive/restore/transfer/purge routes
+  for (const [m, p] of [
+    ['POST', `/api/members/${qa.id}/restore`],
+    ['POST', `/api/members/${qa.id}/transfer-to-admin`],
+    ['POST', `/api/members/${qa.id}/purge`],
+  ]) {
+    const r = await req(m, p, { token: buddyLogin.deviceToken, body: {} })
+    assert.equal(r.status, 403, `Member must get 403 on ${m} ${p}`)
+  }
+
+  // Cannot transfer an ACTIVE non-archived member's sessions before archiving
+  const badTransfer = await req('POST', `/api/members/${qa.id}/transfer-to-admin`, { body: {} })
+  assert.equal(badTransfer.status, 400)
+
+  // 1. Soft-archive QA via DELETE /api/members/:id
+  let sseKicked = false
+  hub.registerMemberSseDisconnector(qa.id, () => { sseKicked = true })
+  const archRes = await req('DELETE', `/api/members/${qa.id}`)
+  assert.equal(archRes.status, 200)
+  assert.equal(archRes.json.archived, true)
+  assert.equal(sseKicked, true, 'Soft-archiving must disconnect SSE/WS immediately')
+
+  // Archived member cannot log in with old password or old dev_ token, and is excluded from host sync
+  const retryPwd = await req('POST', '/api/auth/verify', { token: qa.accessPassword, body: { deviceId: 'qa-dev-2' } })
+  assert.equal(retryPwd.status, 403)
+  const retryOldTok = await req('GET', '/api/state', { token: qaLogin.deviceToken })
+  assert.equal(retryOldTok.status, 401)
+  assert.equal(hub.getAssignedMembersForHost('mac-mini').some(m => m.id === qa.id), false)
+
+  // Archived member appears in archivedMembers (not active members), AND orphan member appears in orphanMembers
+  const listAfterArch = (await req('GET', '/api/members')).json
+  assert.equal(listAfterArch.members.some(m => m.id === qa.id), false)
+  const archivedQa = listAfterArch.archivedMembers.find(m => m.id === qa.id)
+  assert.ok(archivedQa, 'Archived QA must appear in archivedMembers')
+  assert.equal(archivedQa.sessionCount, 2)
+  const orphanEntry = listAfterArch.orphanMembers.find(o => o.id === orphanId)
+  assert.ok(orphanEntry, 'Pre-v1.2.27 orphan sessions must surface in orphanMembers')
+  assert.equal(orphanEntry.sessionCount, 1)
+
+  // While archived, QA's sessions remain hidden from Admin list
+  const adminTasksWhileArchived = hub.getFullState().hosts[0].bridgeState.tasks
+  assert.equal(adminTasksWhileArchived.some(t => t.id === 'agy-ide:qa-hello'), false)
+
+  // Persistence check: reload HubCore from disk -> QA stays archived (never resurrects as active!)
+  await hub.persist()
+  const hubReloaded = new HubCore({ stateFile, tokenSecret: ADMIN_TOKEN })
+  await hubReloaded.init()
+  assert.equal(hubReloaded.getActiveMember(qa.id), null)
+  assert.equal(hubReloaded.listArchivedMembersForAdmin().some(m => m.id === qa.id), true)
+
+  // 2. Restore QA -> returns to active members & host sync, can sign in again and see original sessions!
+  const restoreRes = await req('POST', `/api/members/${qa.id}/restore`, { body: {} })
+  assert.equal(restoreRes.status, 200)
+  assert.equal(restoreRes.json.restored, true)
+  assert.equal(hub.getAssignedMembersForHost('mac-mini').some(m => m.id === qa.id), true)
+  const qaRelogin = (await req('POST', '/api/auth/verify', { token: qa.accessPassword, body: { deviceId: 'qa-dev-restored' } })).json
+  assert.equal(qaRelogin.ok, true)
+  const qaRestoredState = (await req('GET', '/api/state', { token: qaRelogin.deviceToken })).json
+  assert.equal(qaRestoredState.hosts[0].bridgeState.tasks.some(t => t.id === 'agy-ide:qa-hello'), true)
+
+  // 3. Archive QA again, then Transfer QA's sessions to Admin!
+  assert.equal((await req('DELETE', `/api/members/${qa.id}`)).status, 200)
+  const transferRes = await req('POST', `/api/members/${qa.id}/transfer-to-admin`, { body: {} })
+  assert.equal(transferRes.status, 200)
+  assert.equal(transferRes.json.transferred, true)
+  assert.ok(transferRes.json.queuedHostIds.includes('mac-mini'))
+  const queuedTransferCmd = hub.hosts.get('mac-mini').commands.find(c => c.type === 'member_transfer_to_admin' && c.memberId === qa.id)
+  assert.ok(queuedTransferCmd, 'Must queue member_transfer_to_admin command to host')
+
+  // Admin now sees QA's transferred sessions in Admin list immediately!
+  const adminTasksAfterTransfer = hub.getFullState().hosts[0].bridgeState.tasks
+  assert.equal(adminTasksAfterTransfer.some(t => t.id === 'agy-ide:qa-hello'), true)
+  assert.equal(adminTasksAfterTransfer.some(t => t.id === 'workbuddy:qa-wb'), true)
+
+  // 4. Orphan rescue: claim pre-v1.2.27 orphan sessions directly to Admin!
+  const claimOrphan = await req('POST', `/api/members/${orphanId}/transfer-to-admin`, { body: {} })
+  assert.equal(claimOrphan.status, 200)
+  assert.equal(hub.getFullState().hosts[0].bridgeState.tasks.some(t => t.id === 'agy-ide:orphan-1'), true)
+  assert.equal(hub.listOrphanMembersForAdmin().some(o => o.id === orphanId), false)
+
+  // 5. Host-side MemberIsolationManager: transfer + permanent ownership (survives restart & member restore) + purge
+  const iso = new MemberIsolationManager({ baseDshHome, sharedWorkspacesRoot: sharedRoot })
+  iso.syncAssignedMembers([{ id: qa.id, name: 'QA验收', slug: qa.workspaceFolderName, enabled: true, allowedHarnesses: ['antigravity-ide', 'dsh'] }])
+  const qaWsRoot = iso.getMemberWorkspaceRoot(qa.id, qa.workspaceFolderName)
+  iso.registerSharedSessionOwner('agy-ide:qa-hello', {
+    ownerMemberId: qa.id,
+    memberSlug: qa.workspaceFolderName,
+    workspaceRoot: qaWsRoot,
+    harness: 'antigravity-ide',
+  })
+  // Seed a DSH session inside QA's isolated home to verify CLI session migration
+  const qaDshProj = join(baseDshHome, 'members', qa.id, 'sessions', 'proj_qa')
+  mkdirSync(qaDshProj, { recursive: true })
+  writeFileSync(join(qaDshProj, 'sess-1.json'), JSON.stringify({ id: 'sess-1', title: 'QA DSH 历史' }))
+
+  const hostTransferOut = iso.transferMemberSessionsToAdmin(qa.id, qa.workspaceFolderName)
+  assert.equal(hostTransferOut.ok, true)
+  assert.equal(hostTransferOut.transferredDesktopCount, 1)
+  assert.ok(hostTransferOut.transferredCliCount >= 1)
+  assert.equal(existsSync(join(baseDshHome, 'sessions', 'proj_qa', 'sess-1.json')), true, 'DSH session must migrate to Admin home')
+
+  // Reload MemberIsolationManager from disk & keep QA assigned: transferred session MUST stay Admin's (never recaptured by cwd fallback!)
+  const isoReloaded = new MemberIsolationManager({ baseDshHome, sharedWorkspacesRoot: sharedRoot })
+  isoReloaded.syncAssignedMembers([{ id: qa.id, name: 'QA验收', slug: qa.workspaceFolderName, enabled: true, allowedHarnesses: ['antigravity-ide', 'dsh'] }])
+  assert.equal(isoReloaded.getSharedSessionOwner('agy-ide:qa-hello', qaWsRoot), null, 'Transferred session must remain Admin-owned even after member restore & restart')
+
+  // 6. Permanent purge on Hub + Host (with deleteWorkspaceFiles: false keeping folder, then true removing folder)
+  const purgeRes = await req('POST', `/api/members/${qa.id}/purge`, { body: { deleteWorkspaceFiles: false } })
+  assert.equal(purgeRes.status, 200)
+  assert.equal(purgeRes.json.purged, true)
+  assert.equal(hub.listArchivedMembersForAdmin().some(m => m.id === qa.id), false)
+
+  isoReloaded.registerSharedSessionOwner('workbuddy:qa-purge-me', {
+    ownerMemberId: qa.id,
+    memberSlug: qa.workspaceFolderName,
+    workspaceRoot: qaWsRoot,
+    harness: 'workbuddy',
+  })
+  writeFileSync(join(qaWsRoot, 'keep_check.txt'), 'hello')
+  const purgeKeepWs = isoReloaded.purgeMemberData(qa.id, qa.workspaceFolderName, { deleteWorkspaceFiles: false })
+  assert.equal(purgeKeepWs.ok, true)
+  assert.equal(purgeKeepWs.suppressedDesktopCount, 1)
+  assert.equal(purgeKeepWs.purgedDshHome, true)
+  assert.equal(purgeKeepWs.deletedWorkspace, false)
+  assert.equal(isoReloaded.getSharedSessionOwner('workbuddy:qa-purge-me', qaWsRoot)?.deleted, true)
+  assert.equal(existsSync(join(baseDshHome, 'members', qa.id)), false)
+  assert.equal(existsSync(join(qaWsRoot, 'keep_check.txt')), true, 'Workspace folder preserved when deleteWorkspaceFiles=false')
+
+  const purgeWithWs = isoReloaded.purgeMemberData(qa.id, qa.workspaceFolderName, { deleteWorkspaceFiles: true })
+  assert.equal(purgeWithWs.deletedWorkspace, true)
+  assert.equal(existsSync(qaWsRoot), false, 'Workspace folder removed when deleteWorkspaceFiles=true')
+
+  // 7. Frontend MemberManagementController renders archived & orphan sections cleanly
+  const ctrl = createMemberManagementController({
+    getHubState: () => ({
+      hosts: [{ hostId: 'mac-mini', hostName: 'Mac mini', online: true }],
+      members: [],
+      archivedMembers: [{ id: 'mem_arch11', name: '旧测试', archivedAt: Date.now(), sessionCount: 2, allowedHostIds: ['mac-mini'], workspaceFolderName: 'qa-arch11', sampleTitles: ['QA 彩虹页面'] }],
+      orphanMembers: [{ id: 'mem_orph22', isOrphan: true, name: '已删成员 (mem_orph22)', sessionCount: 1, allowedHostIds: ['mac-mini'], sampleTitles: ['早先遗留'] }],
+    }),
+    getLangPref: () => 'zh',
+    formatTime: () => '刚刚',
+  })
+  const html = ctrl.renderSettingsSubpageHtml()
+  assert.ok(html.includes('data-archived-members-section="1"'))
+  assert.ok(html.includes('data-archived-member-card="mem_arch11"'))
+  assert.ok(html.includes('♻️ 恢复成员'))
+  assert.ok(html.includes('📥 移交对话给我'))
+  assert.ok(html.includes('🗑 彻底清除'))
+  assert.ok(html.includes('data-orphan-member-card="mem_orph22"'))
+  assert.ok(html.includes('📥 认领对话给我'))
+  assert.equal(translateZhStringToEn('♻️ 恢复成员'), '♻️ Restore')
+  assert.equal(translateZhStringToEn('📥 移交对话给我'), '📥 Transfer Chats to Me')
+  assert.equal(translateZhStringToEn('🗑 彻底清除'), '🗑 Purge Permanently')
+})

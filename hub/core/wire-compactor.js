@@ -1014,6 +1014,8 @@ export const wireCompactorMethods = {
       ...(this.buildInfo ? { build: this.buildInfo } : {}),
       role: 'admin',
       members: this.listMembersForAdmin ? this.listMembersForAdmin() : [],
+      archivedMembers: this.listArchivedMembersForAdmin ? this.listArchivedMembersForAdmin() : [],
+      orphanMembers: this.listOrphanMembersForAdmin ? this.listOrphanMembersForAdmin() : [],
       activeHostId: this.activeHostId,
       mediaTicket: this.issueMediaTicket(now),
       vapidPublicKey: this.vapidKeys.publicKey,

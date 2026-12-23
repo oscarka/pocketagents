@@ -1210,6 +1210,10 @@ export function initHubController() {
   const toggleMemberEnabledAction = (...a) => runMemberAction('toggleMemberEnabledAction', ...a);
   const rotateMemberPasswordAction = (...a) => runMemberAction('rotateMemberPasswordAction', ...a);
   const deleteMemberAction = (...a) => runMemberAction('deleteMemberAction', ...a);
+  const restoreMemberAction = (...a) => runMemberAction('restoreMemberAction', ...a);
+  const transferMemberToAdminAction = (...a) => runMemberAction('transferMemberToAdminAction', ...a);
+  const purgeMemberAction = (...a) => runMemberAction('purgeMemberAction', ...a);
+  const toggleArchivedMembersSection = (...a) => runMemberAction('toggleArchivedMembersSection', ...a);
   const logoutCurrentMember = () => {
     if (memberMgmtCtrl) return memberMgmtCtrl.logoutCurrentMember();
     if (!confirm('确定要退出当前登录吗？')) return;
@@ -2794,6 +2798,10 @@ export function initHubController() {
     toggleMemberEnabledAction,
     rotateMemberPasswordAction,
     deleteMemberAction,
+    restoreMemberAction,
+    transferMemberToAdminAction,
+    purgeMemberAction,
+    toggleArchivedMembersSection,
     logoutCurrentMember,
     ensureMemberMgmtLoaded,
     openHostSheet,

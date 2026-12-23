@@ -2,6 +2,17 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.27] - 2026-12-23
+
+### Added
+
+- **共享成员软删除归档回收站（一键恢复 / 历史对话移交管理员 / 彻底清除）**：
+  - 移除共享成员（`DELETE /api/members/:id`）不再直接让旧对话掉进“谁也看不见的黑洞”：对方设备与语音通道依然毫秒级强断下线、旧密码立刻作废，成员档案自动收进「设置 → 共享电脑给他人」底部的 **「🗂 已移除成员归档」** 区。
+  - **♻️ 恢复成员**（`POST /api/members/:id/restore`）：手滑误删随时一键恢复，原编号、专属目录与全部手机端历史对话立刻找回。
+  - **📥 移交对话给我**（`POST /api/members/:id/transfer-to-admin`）：把已移除成员的 Antigravity IDE / WorkBuddy（持久化标为 `transferredToAdmin: true`，即使后续恢复该成员也不会被抢回）及 DSH / Claude / Codex 历史对话无损移交给管理员，直接出现在管理员对话列表中可查看、续聊或删除。
+  - **🗑 彻底清除**（`POST /api/members/:id/purge` 或 `DELETE /api/members/:id?permanent=1`）：彻底删除归档并通知电脑端永久抑制历史桌面会话、清理隔离抽屉（默认保留 `PocketAgents-Shared/<slug>` 文件夹防误删，支持可选清理）。
+  - **历史遗留孤儿会话自动识别**：针对升级前已删除成员（如早先删掉的测试号）留在主机上的无主会话，自动在归档区列出并支持一键「📥 认领对话给我」或「🗑 彻底清除」。
+
 ## [1.2.26] - 2026-12-23
 
 ### Security & Isolation

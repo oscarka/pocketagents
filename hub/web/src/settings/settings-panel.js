@@ -236,6 +236,12 @@ export function createSettingsPanel(deps) {
       membersSig: Array.isArray(hubState.members)
         ? hubState.members.map(m => `${m.id}:${m.name}:${m.enabled ? 1 : 0}:${(m.allowedHostIds || []).join(',')}:${(m.allowedHarnesses || []).join(',')}:${m.permissionMode}:${m.deviceCount}:${m.sessionCount}:${m.passwordUpdatedAt || 0}`).join('|')
         : '',
+      archivedMembersSig: Array.isArray(hubState.archivedMembers)
+        ? hubState.archivedMembers.map(m => `${m.id}:${m.archivedAt || 0}:${m.transferredToAdminAt || 0}:${m.sessionCount || 0}`).join('|')
+        : '',
+      orphanMembersSig: Array.isArray(hubState.orphanMembers)
+        ? hubState.orphanMembers.map(m => `${m.id}:${m.sessionCount || 0}`).join('|')
+        : '',
       subpage: activeSubpage,
       activeHostId,
       themePref,

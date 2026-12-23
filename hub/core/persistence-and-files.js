@@ -165,7 +165,9 @@ export const persistenceAndFileMethods = {
             this.members.set(String(m.id), {
               id: String(m.id),
               name: String(m.name || '共享成员').slice(0, 40),
-              enabled: m.enabled !== false,
+              enabled: m.enabled !== false && !(Number(m.archivedAt) > 0),
+              archivedAt: Number(m.archivedAt) || 0,
+              transferredToAdminAt: Number(m.transferredToAdminAt) || 0,
               accessPassword: String(m.accessPassword),
               passwordUpdatedAt: Number(m.passwordUpdatedAt) || Number(m.createdAt) || now,
               devicesRevokedAt: Number(m.devicesRevokedAt) || 0,

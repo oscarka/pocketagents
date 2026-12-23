@@ -1,12 +1,14 @@
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -336,8 +338,19 @@ export class MemberIsolationManager {
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         for (const [sid, meta] of Object.entries(raw)) {
           const cleanSid = String(sid || '').trim()
+          if (!cleanSid) continue
+          if (meta?.transferredToAdmin === true) {
+            map.set(cleanSid, {
+              ownerMemberId: '',
+              transferredToAdmin: true,
+              transferredFromMemberId: String(meta?.transferredFromMemberId || '').trim(),
+              transferredAt: Number(meta?.transferredAt) || Date.now(),
+              harness: canonicalizeHostMemberHarness(meta?.harness || ''),
+            })
+            continue
+          }
           const ownerMemberId = String(meta?.ownerMemberId || '').trim()
-          if (!cleanSid || !isSafeMemberId(ownerMemberId)) continue
+          if (!isSafeMemberId(ownerMemberId)) continue
           map.set(cleanSid, {
             ownerMemberId,
             memberSlug: sanitizeSafeSlug(meta?.memberSlug || ownerMemberId, ownerMemberId),
@@ -408,10 +421,204 @@ export class MemberIsolationManager {
     return this.markSharedSessionDeleted(sessionId)
   }
 
+  _mergeDirNonDestructive(srcDir, dstDir) {
+    let copied = 0
+    if (!existsSync(srcDir)) return copied
+    try {
+      const st = lstatSync(srcDir)
+      if (st.isSymbolicLink() || !st.isDirectory()) return copied
+      mkdirSync(dstDir, { recursive: true, mode: 0o700 })
+      for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+        if (!entry || entry.isSymbolicLink()) continue
+        const sPath = join(srcDir, entry.name)
+        const dPath = join(dstDir, entry.name)
+        if (entry.isDirectory()) {
+          if (!existsSync(dPath)) {
+            cpSync(sPath, dPath, { recursive: true, errorOnExist: true, force: false })
+            copied += 1
+          } else {
+            copied += this._mergeDirNonDestructive(sPath, dPath)
+          }
+        } else if (entry.isFile() && !existsSync(dPath)) {
+          copyFileSync(sPath, dPath)
+          copied += 1
+        }
+      }
+    } catch {
+      // best effort non-destructive session migration
+    }
+    return copied
+  }
+
+  transferMemberSessionsToAdmin(memberId = '', memberSlug = '') {
+    const cleanId = String(memberId ?? '').trim()
+    if (!isSafeMemberId(cleanId)) {
+      return { ok: false, error: '无效的成员 ID' }
+    }
+    // Tear down any live member context first
+    const existingCtx = this.contexts.get(cleanId)
+    if (existingCtx) {
+      this._shutdownContext(existingCtx)
+      this.contexts.delete(cleanId)
+    }
+    // 1. Transfer shared desktop (Antigravity IDE / WorkBuddy) ownership permanently to Admin
+    let transferredDesktopCount = 0
+    let changedRegistry = false
+    for (const [sid, meta] of [...this.sharedSessionOwners.entries()]) {
+      if (meta?.ownerMemberId !== cleanId) continue
+      if (meta.deleted) continue
+      this.sharedSessionOwners.set(sid, {
+        ownerMemberId: '',
+        transferredToAdmin: true,
+        transferredFromMemberId: cleanId,
+        transferredAt: Date.now(),
+        harness: meta.harness || '',
+      })
+      transferredDesktopCount += 1
+      changedRegistry = true
+    }
+    if (changedRegistry) {
+      this._persistSharedSessionOwners()
+    }
+    // 2. Non-destructively migrate isolated CLI sessions (DSH / Claude / Codex) into host Admin homes
+    const membersRoot = resolve(this.baseDshHome, 'members')
+    const memberDshHome = resolve(membersRoot, cleanId)
+    let transferredCliCount = 0
+    if (memberDshHome.startsWith(`${membersRoot}${sep}`) && existsSync(memberDshHome)) {
+      transferredCliCount += this._mergeDirNonDestructive(
+        join(memberDshHome, 'sessions'),
+        join(this.baseDshHome, 'sessions'),
+      )
+      // Merge custom session titles without overwriting Admin's titles
+      try {
+        const memTitlesFile = join(memberDshHome, 'session-titles.json')
+        const hostTitlesFile = join(this.baseDshHome, 'session-titles.json')
+        if (existsSync(memTitlesFile)) {
+          const memTitles = JSON.parse(readFileSync(memTitlesFile, 'utf8'))
+          let hostTitles = {}
+          if (existsSync(hostTitlesFile)) {
+            try { hostTitles = JSON.parse(readFileSync(hostTitlesFile, 'utf8')) || {} } catch { hostTitles = {} }
+          }
+          let merged = false
+          for (const [k, v] of Object.entries(memTitles || {})) {
+            if (k && v && !(k in hostTitles)) {
+              hostTitles[k] = v
+              merged = true
+            }
+          }
+          if (merged) {
+            writeFileSync(hostTitlesFile, JSON.stringify(hostTitles, null, 2), { encoding: 'utf8', mode: 0o600 })
+          }
+        }
+      } catch { }
+      const hostClaudeHome = process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), '.claude')
+      transferredCliCount += this._mergeDirNonDestructive(
+        join(memberDshHome, 'claude-home', 'projects'),
+        join(hostClaudeHome, 'projects'),
+      )
+      const hostCodexHome = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(homedir(), '.codex')
+      transferredCliCount += this._mergeDirNonDestructive(
+        join(memberDshHome, 'codex-home', 'sessions'),
+        join(hostCodexHome, 'sessions'),
+      )
+      try { invalidateDshSessionParseCache?.() } catch { }
+    }
+    return {
+      ok: true,
+      memberId: cleanId,
+      memberSlug: String(memberSlug || ''),
+      transferredDesktopCount,
+      transferredCliCount,
+    }
+  }
+
+  purgeMemberData(memberId = '', memberSlug = '', { deleteWorkspaceFiles = false } = {}) {
+    const cleanId = String(memberId ?? '').trim()
+    if (!isSafeMemberId(cleanId)) {
+      return { ok: false, error: '无效的成员 ID' }
+    }
+    const existingCtx = this.contexts.get(cleanId)
+    if (existingCtx) {
+      this._shutdownContext(existingCtx)
+      this.contexts.delete(cleanId)
+    }
+    // 1. Suppress all shared desktop (Antigravity IDE / WorkBuddy) sessions permanently from heartbeats
+    let suppressedDesktopCount = 0
+    let changedRegistry = false
+    let inferredSlug = ''
+    for (const [sid, meta] of [...this.sharedSessionOwners.entries()]) {
+      if (meta?.ownerMemberId !== cleanId) continue
+      if (!inferredSlug && meta.memberSlug) inferredSlug = meta.memberSlug
+      if (!meta.deleted) {
+        this.sharedSessionOwners.set(sid, {
+          ...meta,
+          deleted: true,
+          deletedAt: Date.now(),
+        })
+        suppressedDesktopCount += 1
+        changedRegistry = true
+      }
+    }
+    if (changedRegistry) {
+      this._persistSharedSessionOwners()
+    }
+    // 2. Remove isolated ~/.dsh/members/<memberId> drawer strictly inside members root
+    let purgedDshHome = false
+    const membersRoot = resolve(this.baseDshHome, 'members')
+    const memberDshHome = resolve(membersRoot, cleanId)
+    if (
+      memberDshHome !== membersRoot &&
+      memberDshHome.startsWith(`${membersRoot}${sep}`) &&
+      existsSync(memberDshHome)
+    ) {
+      try {
+        const st = lstatSync(memberDshHome)
+        if (!st.isSymbolicLink()) {
+          rmSync(memberDshHome, { recursive: true, force: true })
+          purgedDshHome = true
+        }
+      } catch { }
+    }
+    // 3. Optionally remove ~/PocketAgents-Shared/<slug> folder ONLY when explicitly requested
+    let deletedWorkspace = false
+    const rawSlug = String(memberSlug || inferredSlug || '').trim()
+    if (deleteWorkspaceFiles && rawSlug && SAFE_SLUG_RE.test(rawSlug)) {
+      const wsCandidate = resolve(this.sharedWorkspacesRoot, rawSlug)
+      if (
+        wsCandidate !== this.sharedWorkspacesRoot &&
+        wsCandidate.startsWith(`${this.sharedWorkspacesRoot}${sep}`) &&
+        existsSync(wsCandidate)
+      ) {
+        try {
+          const st = lstatSync(wsCandidate)
+          if (!st.isSymbolicLink()) {
+            const realBase = existsSync(this.sharedWorkspacesRoot) ? realpathSync(this.sharedWorkspacesRoot) : this.sharedWorkspacesRoot
+            const realTarget = realpathSync(wsCandidate)
+            if (realTarget !== realBase && realTarget.startsWith(`${realBase}${sep}`)) {
+              rmSync(realTarget, { recursive: true, force: true })
+              deletedWorkspace = true
+            }
+          }
+        } catch { }
+      }
+    }
+    try { invalidateDshSessionParseCache?.() } catch { }
+    return {
+      ok: true,
+      memberId: cleanId,
+      suppressedDesktopCount,
+      purgedDshHome,
+      deletedWorkspace,
+    }
+  }
+
   getSharedSessionOwner(sessionId = '', sessionCwd = '') {
     const cleanSid = String(sessionId || '').trim()
     if (cleanSid) {
       const direct = this.sharedSessionOwners.get(cleanSid)
+      if (direct?.transferredToAdmin === true) {
+        return null
+      }
       if (direct && isSafeMemberId(direct.ownerMemberId)) {
         const spec = this.assignedMembers.get(direct.ownerMemberId)
         const wsRoot = direct.workspaceRoot || this.getMemberWorkspaceRoot(direct.ownerMemberId, direct.memberSlug)

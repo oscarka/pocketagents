@@ -73,6 +73,18 @@ function ensureMemberI18nRegistered() {
     '扫码即可免输密码直接登录（避免微信内置浏览器拦截麦克风与推送），仅能看到分配给对方的电脑和对话。': 'to sign in without a password (avoid WeChat in-app browser which blocks mic & push); they will only see assigned computers and chats.',
     '挑选任意一台电脑（比如空余的 Mac mini）共享给家人或搭档。': 'Pick any connected computer (such as a clean Mac mini) to share with family or teammates.',
     '每个人的对话、文件和消息提醒都会自动物理隔离开，且完全看不到你其他主力电脑。': 'Chats, files, and push alerts are isolated per member, and your other computers stay completely hidden.',
+    '🗑 移除': '🗑 Archive',
+    '已移除': 'Archived',
+    '历史遗留': 'Legacy Orphan',
+    '已移除成员归档': 'Archived Members',
+    '♻️ 恢复成员': '♻️ Restore',
+    '📥 移交对话给我': '📥 Transfer Chats to Me',
+    '📥 认领对话给我': '📥 Claim Chats to Me',
+    '🗑 彻底清除': '🗑 Purge Permanently',
+    '✅ 历史对话已移交管理员': '✅ Chats transferred to Admin',
+    '收起 ▴': 'Hide ▴',
+    '展开 ▾': 'Show ▾',
+    '移除后对方立即下线，随时可恢复、把历史对话移交给你，或彻底清除不留残留。': 'Removed members lose access immediately. Restore anytime, transfer chats to Admin, or purge permanently.',
   });
   registerPatternZhToEn([
     [/^✏️ 编辑共享配置 · (.+)$/, '✏️ Edit Sharing · $1'],
@@ -84,6 +96,13 @@ function ensureMemberI18nRegistered() {
     [/^✅ 已添加成员「(.+)」$/, '✅ Added member "$1"'],
     [/^🔄 已更换「(.+)」的新密码并复制到剪贴板（旧设备已全部下线）$/, '🔄 Rotated password for "$1" & copied (old devices signed out)'],
     [/^🗑 已删除成员「(.+)」并回收全部权限$/, '🗑 Deleted member "$1" and revoked access'],
+    [/^🗂 已移除「(.+)」并立即下线（可在下方归档中恢复、移交对话或彻底清除）$/, '🗂 Archived "$1" & signed out (restore, transfer chats, or purge below)'],
+    [/^♻️ 已恢复成员「(.+)」，原历史对话已重新可见$/, '♻️ Restored "$1" — previous chats are visible again'],
+    [/^📥 已将「(.+)」的历史对话移交到管理员列表$/, '📥 Transferred "$1"\'s chats to Admin list'],
+    [/^🗑 已彻底清除「(.+)」的归档与历史对话$/, '🗑 Permanently purged "$1" and historical chats'],
+    [/^🗂 已移除成员归档 \((\d+)\)$/, '🗂 Archived Members ($1)'],
+    [/^(\d+) 条保留对话 · 移除于 (.+)$/, '$1 chats · Archived $2'],
+    [/^(\d+) 条遗留对话 · 可认领给我或彻底清除$/, '$1 legacy orphan chats · Claim or purge'],
     [/^📋 已复制 (.+) 的专属登录密码$/, '📋 Copied password for $1'],
     [/^📋 已复制免密邀请链接，请用系统浏览器打开！$/, '📋 Copied invite link — open in Safari/Chrome!'],
     [/^📋 已复制访问网址与专属密码，请用系统浏览器打开！$/, '📋 Copied URL & password — open in Safari/Chrome!'],
@@ -160,6 +179,7 @@ export function createMemberManagementController(deps = {}) {
 
   let inviteCountdownTimer = null;
   const revealedPasswordIds = new Set();
+  let archivedSectionExpanded = true;
 
   function clearInviteTimer() {
     if (inviteCountdownTimer) {
@@ -171,6 +191,22 @@ export function createMemberManagementController(deps = {}) {
   function getMembersList() {
     const raw = getHubState()?.members;
     return Array.isArray(raw) ? raw : [];
+  }
+
+  function getArchivedMembersList() {
+    const raw = getHubState()?.archivedMembers;
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  function getOrphanMembersList() {
+    const raw = getHubState()?.orphanMembers;
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  function toggleArchivedMembersSection() {
+    archivedSectionExpanded = !archivedSectionExpanded;
+    invalidateSettingsKey();
+    renderSettingsTab();
   }
 
   function getHostsMap() {
@@ -289,7 +325,7 @@ export function createMemberManagementController(deps = {}) {
               <button type="button" class="pill-action-btn" style="font-size:12px;padding:5px 10px;" onclick="openMemberEditorSheet('${escJsStr(m.id)}')">✏️ 配置电脑/权限</button>
               <button type="button" class="pill-action-btn" style="font-size:12px;padding:5px 10px;" onclick="rotateMemberPasswordAction('${escJsStr(m.id)}', '${escJsStr(m.name)}')">🔄 换密码</button>
               <button type="button" class="pill-action-btn" style="font-size:12px;padding:5px 10px;" onclick="toggleMemberEnabledAction('${escJsStr(m.id)}', ${enabled ? 'false' : 'true'})">${enabled ? '⏸ 暂停' : '▶️ 恢复'}</button>
-              <button type="button" class="pill-action-btn" style="font-size:12px;padding:5px 10px;color:var(--red);" onclick="deleteMemberAction('${escJsStr(m.id)}', '${escJsStr(m.name)}')">🗑 删除</button>
+              <button type="button" class="pill-action-btn" style="font-size:12px;padding:5px 10px;color:var(--red);" onclick="deleteMemberAction('${escJsStr(m.id)}', '${escJsStr(m.name)}')">🗑 移除</button>
             </div>
           </div>
         `;
@@ -311,6 +347,112 @@ export function createMemberManagementController(deps = {}) {
         </div>
       `;
 
+    const archivedMembers = getArchivedMembersList();
+    const orphanMembers = getOrphanMembersList();
+    const totalArchivedCount = archivedMembers.length + orphanMembers.length;
+    const archivedCardsHtml = [
+      ...archivedMembers.map(am => {
+        const archivedHosts = (am.allowedHostIds || []).map(hid => hostsMap.get(hid)?.hostName || hid);
+        const archivedWhen = am.archivedAt > 0 ? formatTime(am.archivedAt) : '';
+        const transferred = Number(am.transferredToAdminAt) > 0;
+        const sampleText = Array.isArray(am.sampleTitles) && am.sampleTitles.length > 0
+          ? am.sampleTitles.join(' · ')
+          : '';
+        return `
+          <div class="ios-card" style="padding:12px 14px;margin-bottom:10px;border:1px dashed var(--border);background:var(--surface);" data-archived-member-card="${esc(am.id)}">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+                <span style="width:30px;height:30px;border-radius:9px;background:var(--subtle);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;">
+                  ${esc(getAvatarChar(am.name))}
+                </span>
+                <div style="min-width:0;flex:1;">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <strong style="font-size:14px;color:var(--text);">${esc(am.name)}</strong>
+                    <span class="settings-mini-tag tone-muted">已移除</span>
+                    ${transferred ? `<span class="settings-mini-tag tone-green">✅ 历史对话已移交管理员</span>` : ''}
+                  </div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">
+                    ${Number(am.sessionCount || 0)} 条保留对话 · 移除于 ${esc(archivedWhen || '刚刚')}
+                  </div>
+                </div>
+              </div>
+            </div>
+            ${(archivedHosts.length > 0 || am.workspaceFolderName) ? `
+              <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px;">
+                ${archivedHosts.map(hn => `<span style="font-size:11px;padding:2px 7px;border-radius:999px;background:var(--subtle);color:var(--text-secondary);">💻 ${esc(hn)}</span>`).join('')}
+                ${am.workspaceFolderName ? `<span style="font-size:11px;padding:2px 7px;border-radius:999px;background:var(--subtle);color:var(--text-secondary);">📁 PocketAgents-Shared/${esc(am.workspaceFolderName)}</span>` : ''}
+              </div>
+            ` : ''}
+            ${sampleText ? `
+              <div style="font-size:11.5px;color:var(--text-secondary);background:var(--subtle);padding:6px 9px;border-radius:8px;margin-bottom:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                💬 ${esc(sampleText)}
+              </div>
+            ` : ''}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="pill-action-btn primary" style="font-size:12px;padding:6px 11px;" onclick="restoreMemberAction('${escJsStr(am.id)}', '${escJsStr(am.name)}')">♻️ 恢复成员</button>
+              <button type="button" class="pill-action-btn" style="font-size:12px;padding:6px 11px;" onclick="transferMemberToAdminAction('${escJsStr(am.id)}', '${escJsStr(am.name)}')">📥 移交对话给我</button>
+              <button type="button" class="pill-action-btn" style="font-size:12px;padding:6px 11px;color:var(--red);" onclick="purgeMemberAction('${escJsStr(am.id)}', '${escJsStr(am.name)}', '${escJsStr(am.workspaceFolderName || '')}')">🗑 彻底清除</button>
+            </div>
+          </div>
+        `;
+      }),
+      ...orphanMembers.map(om => {
+        const orphanHosts = (om.allowedHostIds || []).map(hid => hostsMap.get(hid)?.hostName || hid);
+        const sampleText = Array.isArray(om.sampleTitles) && om.sampleTitles.length > 0
+          ? om.sampleTitles.join(' · ')
+          : '';
+        return `
+          <div class="ios-card" style="padding:12px 14px;margin-bottom:10px;border:1px dashed var(--border);background:var(--surface);" data-orphan-member-card="${esc(om.id)}">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+              <span style="width:30px;height:30px;border-radius:9px;background:var(--amber-soft);color:var(--amber);display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;">🗂</span>
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:14px;color:var(--text);">${esc(om.name)}</strong>
+                  <span class="settings-mini-tag tone-muted">历史遗留</span>
+                </div>
+                <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">
+                  ${Number(om.sessionCount || 0)} 条遗留对话 · 可认领给我或彻底清除
+                </div>
+              </div>
+            </div>
+            ${orphanHosts.length > 0 ? `
+              <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px;">
+                ${orphanHosts.map(hn => `<span style="font-size:11px;padding:2px 7px;border-radius:999px;background:var(--subtle);color:var(--text-secondary);">💻 ${esc(hn)}</span>`).join('')}
+              </div>
+            ` : ''}
+            ${sampleText ? `
+              <div style="font-size:11.5px;color:var(--text-secondary);background:var(--subtle);padding:6px 9px;border-radius:8px;margin-bottom:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                💬 ${esc(sampleText)}
+              </div>
+            ` : ''}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="pill-action-btn primary" style="font-size:12px;padding:6px 11px;" onclick="transferMemberToAdminAction('${escJsStr(om.id)}', '${escJsStr(om.name)}')">📥 认领对话给我</button>
+              <button type="button" class="pill-action-btn" style="font-size:12px;padding:6px 11px;color:var(--red);" onclick="purgeMemberAction('${escJsStr(om.id)}', '${escJsStr(om.name)}', '')">🗑 彻底清除</button>
+            </div>
+          </div>
+        `;
+      }),
+    ].join('');
+
+    const archivedSectionHtml = totalArchivedCount > 0 ? `
+      <div style="margin-top:16px;" data-archived-members-section="1">
+        <button
+          type="button"
+          onclick="toggleArchivedMembersSection()"
+          style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--subtle);color:var(--text);font-size:13px;font-weight:700;cursor:pointer;margin-bottom:${archivedSectionExpanded ? '10px' : '0'};"
+        >
+          <span>🗂 已移除成员归档 (${totalArchivedCount})</span>
+          <span style="font-size:12px;color:var(--muted);">${archivedSectionExpanded ? '收起 ▴' : '展开 ▾'}</span>
+        </button>
+        ${archivedSectionExpanded ? `
+          <div style="font-size:11.5px;color:var(--muted);line-height:1.5;margin:0 4px 10px;">
+            移除后对方立即下线，随时可恢复、把历史对话移交给你，或彻底清除不留残留。
+          </div>
+          ${archivedCardsHtml}
+        ` : ''}
+      </div>
+    ` : '';
+
     return `
       <div class="ios-card" style="padding:12px 14px;margin-bottom:12px;background:var(--primary-soft);border:1px solid var(--border);">
         <div style="font-size:13px;font-weight:700;color:var(--primary);margin-bottom:4px;">
@@ -331,6 +473,8 @@ export function createMemberManagementController(deps = {}) {
           onclick="openMemberEditorSheet('')"
         >＋ 添加新的共享成员</button>
       ` : ''}
+
+      ${archivedSectionHtml}
     `;
   }
 
@@ -897,7 +1041,7 @@ export function createMemberManagementController(deps = {}) {
   }
 
   async function deleteMemberAction(memberId, memberName) {
-    if (!confirmFn(`确定要删除共享成员「${memberName || memberId}」吗？\n删除后将立即吊销对方的全部登录权限（本地隔离文件夹会保留在电脑硬盘上以便备份）。`)) {
+    if (!confirmFn(`确定要移除共享成员「${memberName || memberId}」吗？\n\n移除后对方设备将立即下线、密码立刻失效，账号会收进下方「已移除成员归档」：\n• 手滑误删随时可一键恢复\n• 可将 Ta 的历史对话移交给管理员接管\n• 也可选择彻底清除不留残留`)) {
       return;
     }
     try {
@@ -906,15 +1050,85 @@ export function createMemberManagementController(deps = {}) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        showToast('❌ ' + (data?.error || '删除失败'));
+        showToast('❌ ' + (data?.error || '移除失败'));
         return;
       }
-      showToast(`🗑 已删除成员「${memberName}」并回收全部权限`);
+      archivedSectionExpanded = true;
+      showToast(`🗂 已移除「${memberName}」并立即下线（可在下方归档中恢复、移交对话或彻底清除）`);
       invalidateSettingsKey();
       await fetchState({ forceFresh: true });
       renderSettingsTab();
     } catch (err) {
-      showToast('❌ 删除失败：' + (err?.message || err));
+      showToast('❌ 移除失败：' + (err?.message || err));
+    }
+  }
+
+  async function restoreMemberAction(memberId, memberName) {
+    try {
+      const res = await apiFetch(`/api/members/${encodeURIComponent(memberId)}/restore`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        showToast('❌ ' + (data?.error || '恢复失败'));
+        return;
+      }
+      showToast(`♻️ 已恢复成员「${memberName}」，原历史对话已重新可见`);
+      invalidateSettingsKey();
+      await fetchState({ forceFresh: true });
+      renderSettingsTab();
+    } catch (err) {
+      showToast('❌ 恢复失败：' + (err?.message || err));
+    }
+  }
+
+  async function transferMemberToAdminAction(memberId, memberName) {
+    if (!confirmFn(`确定要将「${memberName || memberId}」的历史对话移交给管理员吗？\n\n移交后，Ta 之前的对话会出现在你的管理员对话列表中，你可以继续查看、对话或手动删除。`)) {
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/members/${encodeURIComponent(memberId)}/transfer-to-admin`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        showToast('❌ ' + (data?.error || '移交失败'));
+        return;
+      }
+      showToast(`📥 已将「${memberName}」的历史对话移交到管理员列表`);
+      invalidateSettingsKey();
+      await fetchState({ forceFresh: true });
+      renderSettingsTab();
+    } catch (err) {
+      showToast('❌ 移交失败：' + (err?.message || err));
+    }
+  }
+
+  async function purgeMemberAction(memberId, memberName, workspaceSlug = '') {
+    const folderNote = workspaceSlug
+      ? `\n\n（注：电脑硬盘上的专属文件夹 PocketAgents-Shared/${workspaceSlug} 默认保留以防误删；对话记录和隔离抽屉将被彻底清理，不可恢复。）`
+      : '\n\n（清理后归档记录与历史隔离对话将彻底清除，不可恢复。）';
+    if (!confirmFn(`确定要彻底清除「${memberName || memberId}」吗？${folderNote}`)) {
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/members/${encodeURIComponent(memberId)}/purge`, {
+        method: 'POST',
+        body: JSON.stringify({ deleteWorkspaceFiles: false }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        showToast('❌ ' + (data?.error || '清除失败'));
+        return;
+      }
+      showToast(`🗑 已彻底清除「${memberName}」的归档与历史对话`);
+      invalidateSettingsKey();
+      await fetchState({ forceFresh: true });
+      renderSettingsTab();
+    } catch (err) {
+      showToast('❌ 清除失败：' + (err?.message || err));
     }
   }
 
@@ -940,6 +1154,10 @@ export function createMemberManagementController(deps = {}) {
     toggleMemberEnabledAction,
     rotateMemberPasswordAction,
     deleteMemberAction,
+    restoreMemberAction,
+    transferMemberToAdminAction,
+    purgeMemberAction,
+    toggleArchivedMembersSection,
     logoutCurrentMember,
   };
 }

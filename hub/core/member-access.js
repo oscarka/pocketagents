@@ -153,7 +153,7 @@ export const memberAccessMethods = {
     const cleanId = String(memberId ?? '').trim()
     if (!cleanId || !this.members) return null
     const m = this.members.get(cleanId)
-    if (!m || m.enabled === false) return null
+    if (!m || m.enabled === false || Number(m.archivedAt) > 0) return null
     return m
   },
 
@@ -180,6 +180,9 @@ export const memberAccessMethods = {
     for (const member of this.members.values()) {
       if (!member?.accessPassword) continue
       if (timingSafeTextEqual(candidate, member.accessPassword)) {
+        if (Number(member.archivedAt) > 0) {
+          return { ok: false, disabled: true, archived: true, member }
+        }
         if (member.enabled === false) {
           return { ok: false, disabled: true, member }
         }
@@ -305,7 +308,7 @@ export const memberAccessMethods = {
   },
 
   canMemberAccessHost(member, hostId = '') {
-    if (!member || member.enabled === false) return false
+    if (!member || member.enabled === false || Number(member.archivedAt) > 0) return false
     const cleanHost = String(hostId ?? '').trim()
     if (!cleanHost) return false
     if (!Array.isArray(member.allowedHostIds) || !member.allowedHostIds.includes(cleanHost)) return false
@@ -331,8 +334,7 @@ export const memberAccessMethods = {
     }
   },
 
-  listMembersForAdmin() {
-    if (!this.members || this.members.size === 0) return []
+  _buildMemberAdminStatsMap() {
     const deviceByMember = new Map()
     for (const dev of this.trustedDevices?.values() || []) {
       if (dev?.scope === 'member' && dev.memberId) {
@@ -348,19 +350,66 @@ export const memberAccessMethods = {
       }
     }
     const statsByMember = new Map()
+    const seenSessionsByMember = new Map()
+    const addSessionStat = (owner, hostId, taskId, t = null) => {
+      if (!owner) return
+      let seen = seenSessionsByMember.get(owner)
+      if (!seen) {
+        seen = new Set()
+        seenSessionsByMember.set(owner, seen)
+      }
+      const key = `${hostId}:${taskId}`
+      if (seen.has(key)) return
+      seen.add(key)
+      const cur = statsByMember.get(owner) || {
+        sessionCount: 0,
+        runningCount: 0,
+        approvalCount: 0,
+        hostIds: new Set(),
+        harnesses: new Set(),
+        sampleTitles: [],
+      }
+      cur.sessionCount += 1
+      if (hostId) cur.hostIds.add(hostId)
+      if (t) {
+        if (t.status === 'running') cur.runningCount += 1
+        if (t.status === 'approval' || t.pendingApproval) cur.approvalCount += 1
+        if (t.harness) cur.harnesses.add(String(t.harness))
+        const title = String(t.title || '').trim()
+        if (title && cur.sampleTitles.length < 3) cur.sampleTitles.push(title.slice(0, 48))
+      }
+      statsByMember.set(owner, cur)
+    }
     for (const host of this.hosts?.values() || []) {
       const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
       for (const t of tasks) {
         const owner = String(t?.ownerMemberId || (t?.id ? this.sessionOwners?.get(`${host.hostId}:${t.id}`) : '') || '').trim()
         if (!owner) continue
-        const cur = statsByMember.get(owner) || { sessionCount: 0, runningCount: 0, approvalCount: 0 }
-        cur.sessionCount += 1
-        if (t.status === 'running') cur.runningCount += 1
-        if (t.status === 'approval' || t.pendingApproval) cur.approvalCount += 1
-        statsByMember.set(owner, cur)
+        addSessionStat(owner, host.hostId, t.id || '', t)
       }
     }
+    for (const [sessKey, owner] of this.sessionOwners?.entries() || []) {
+      const cleanOwner = String(owner || '').trim()
+      if (!cleanOwner) continue
+      const sep = sessKey.indexOf(':')
+      if (sep <= 0) continue
+      const hostId = sessKey.slice(0, sep)
+      const taskId = sessKey.slice(sep + 1)
+      if (!taskId) continue
+      // Only count sessionOwners fallback when member is archived or orphaned (live tasks already counted above)
+      const mem = this.members?.get(cleanOwner)
+      if (!mem || Number(mem.archivedAt) > 0) {
+        addSessionStat(cleanOwner, hostId, taskId, null)
+      }
+    }
+    return { deviceByMember, statsByMember }
+  },
+
+  listMembersForAdmin({ includeArchived = false } = {}) {
+    if (!this.members || this.members.size === 0) return []
+    const { deviceByMember, statsByMember } = this._buildMemberAdminStatsMap()
     return [...this.members.values()]
+      .filter(m => includeArchived || !(Number(m?.archivedAt) > 0))
       .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
       .map(m => {
         const devs = deviceByMember.get(m.id) || []
@@ -368,8 +417,10 @@ export const memberAccessMethods = {
         return {
           id: m.id,
           name: m.name,
-          enabled: m.enabled !== false,
-          accessPassword: m.accessPassword,
+          enabled: m.enabled !== false && !(Number(m.archivedAt) > 0),
+          archivedAt: Number(m.archivedAt) || 0,
+          transferredToAdminAt: Number(m.transferredToAdminAt) || 0,
+          accessPassword: Number(m.archivedAt) > 0 ? '' : m.accessPassword,
           passwordUpdatedAt: Number(m.passwordUpdatedAt) || Number(m.createdAt) || 0,
           allowedHostIds: [...(m.allowedHostIds || [])],
           allowedHarnesses: [...(m.allowedHarnesses || ['dsh'])],
@@ -388,12 +439,58 @@ export const memberAccessMethods = {
       })
   },
 
+  listArchivedMembersForAdmin() {
+    if (!this.members || this.members.size === 0) return []
+    const { statsByMember } = this._buildMemberAdminStatsMap()
+    return [...this.members.values()]
+      .filter(m => Number(m?.archivedAt) > 0)
+      .sort((a, b) => (Number(b.archivedAt) || 0) - (Number(a.archivedAt) || 0))
+      .map(m => {
+        const st = statsByMember.get(m.id) || { sessionCount: 0, runningCount: 0, approvalCount: 0, sampleTitles: [] }
+        return {
+          id: m.id,
+          name: m.name,
+          enabled: false,
+          archivedAt: Number(m.archivedAt) || 0,
+          transferredToAdminAt: Number(m.transferredToAdminAt) || 0,
+          allowedHostIds: [...(m.allowedHostIds || [])],
+          allowedHarnesses: [...(m.allowedHarnesses || ['dsh'])],
+          permissionMode: normalizeMemberPermissionMode(m.permissionMode),
+          workspaceFolderName: m.workspaceFolderName || m.id,
+          createdAt: Number(m.createdAt) || 0,
+          updatedAt: Number(m.updatedAt) || 0,
+          lastSeen: Number(m.lastSeen) || 0,
+          sessionCount: st.sessionCount,
+          sampleTitles: st.sampleTitles || [],
+        }
+      })
+  },
+
+  listOrphanMembersForAdmin() {
+    const { statsByMember } = this._buildMemberAdminStatsMap()
+    const orphans = []
+    for (const [ownerId, st] of statsByMember.entries()) {
+      if (!ownerId || this.members?.has(ownerId)) continue
+      if (st.sessionCount <= 0) continue
+      orphans.push({
+        id: ownerId,
+        isOrphan: true,
+        name: `已删成员 (${ownerId.slice(0, 10)})`,
+        sessionCount: st.sessionCount,
+        allowedHostIds: [...(st.hostIds || [])],
+        allowedHarnesses: [...(st.harnesses || [])],
+        sampleTitles: st.sampleTitles || [],
+      })
+    }
+    return orphans.sort((a, b) => b.sessionCount - a.sessionCount)
+  },
+
   getAssignedMembersForHost(hostId = '') {
     const cleanHost = String(hostId ?? '').trim()
     if (!cleanHost || !this.members || this.members.size === 0) return []
     const out = []
     for (const m of this.members.values()) {
-      if (!m || !Array.isArray(m.allowedHostIds) || !m.allowedHostIds.includes(cleanHost)) continue
+      if (!m || Number(m.archivedAt) > 0 || !Array.isArray(m.allowedHostIds) || !m.allowedHostIds.includes(cleanHost)) continue
       out.push({
         id: m.id,
         name: m.name,
@@ -445,6 +542,8 @@ export const memberAccessMethods = {
       id,
       name: cleanName,
       enabled: true,
+      archivedAt: 0,
+      transferredToAdminAt: 0,
       accessPassword,
       passwordUpdatedAt: now,
       devicesRevokedAt: 0,
@@ -480,6 +579,9 @@ export const memberAccessMethods = {
     const existing = this.members?.get(cleanId)
     if (!existing) {
       return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    if (Number(existing.archivedAt) > 0) {
+      return { ok: false, statusCode: 400, error: '该成员已移除归档，请先恢复成员后再修改配置' }
     }
     const now = this.now()
     const prevHosts = new Set(existing.allowedHostIds || [])
@@ -532,6 +634,9 @@ export const memberAccessMethods = {
     const existing = this.members?.get(cleanId)
     if (!existing) {
       return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    if (Number(existing.archivedAt) > 0) {
+      return { ok: false, statusCode: 400, error: '该成员已移除归档，请先恢复成员后再更换密码' }
     }
     const customPassword = String(password ?? '').trim()
     if (customPassword && customPassword.length < 6) {
@@ -591,27 +696,10 @@ export const memberAccessMethods = {
     return { ok: true, memberId: cleanId, revokedCount }
   },
 
-  deleteMember(memberId = '') {
-    const cleanId = String(memberId ?? '').trim()
-    const existing = this.members?.get(cleanId)
-    if (!existing) {
-      return { ok: false, statusCode: 404, error: '未找到指定成员' }
-    }
-    const affectedHosts = [...(existing.allowedHostIds || [])]
-    this.members.delete(cleanId)
-    this.revokeMemberDevices(cleanId, { skipPersist: true })
-    // Remove push subscriptions belonging to this member
-    for (const [ep, sub] of this.pushSubscriptions?.entries() || []) {
-      if (sub?.ownerMemberId === cleanId) this.pushSubscriptions.delete(ep)
-    }
-    for (const [tok, dev] of this.apnsDevices?.entries() || []) {
-      if (dev?.ownerMemberId === cleanId) this.apnsDevices.delete(tok)
-    }
-    // Purge historical session ownership pointers & pin states for the deleted member
+  _cleanupMemberPins(cleanId) {
     const deletedSessionIds = new Set()
     for (const [sessKey, owner] of this.sessionOwners?.entries() || []) {
       if (owner === cleanId) {
-        this.sessionOwners.delete(sessKey)
         const dblIdx = sessKey.indexOf('::')
         const sglIdx = sessKey.indexOf(':')
         const rawSid = dblIdx >= 0
@@ -640,12 +728,211 @@ export const memberAccessMethods = {
         this.lastObservedHarnessPin.delete(sid)
       }
     }
+    return deletedSessionIds
+  },
+
+  _collectAffectedHostIdsForMember(cleanId, existing = null) {
+    const ids = new Set(existing?.allowedHostIds || [])
+    for (const host of this.hosts?.values() || []) {
+      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      if (tasks.some(t => t && String(t.ownerMemberId || '').trim() === cleanId)) {
+        ids.add(host.hostId)
+      }
+    }
+    for (const [sessKey, owner] of this.sessionOwners?.entries() || []) {
+      if (owner === cleanId) {
+        const sep = sessKey.indexOf(':')
+        if (sep > 0) ids.add(sessKey.slice(0, sep))
+      }
+    }
+    return [...ids].filter(hId => this.hosts?.has(hId))
+  },
+
+  deleteMember(memberId = '', { permanent = false, deleteWorkspaceFiles = false } = {}) {
+    const cleanId = String(memberId ?? '').trim()
+    if (permanent) {
+      return this.purgeMember(cleanId, { deleteWorkspaceFiles })
+    }
+    const existing = this.members?.get(cleanId)
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    if (Number(existing.archivedAt) > 0) {
+      return {
+        ok: true,
+        archived: true,
+        deletedId: cleanId,
+        member: this.listArchivedMembersForAdmin().find(m => m.id === cleanId) || existing,
+      }
+    }
+    const now = this.now()
+    const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
+    existing.enabled = false
+    existing.archivedAt = now
+    existing.updatedAt = now
+    this.revokeMemberDevices(cleanId, { skipPersist: true })
+    // Remove push subscriptions belonging to this member
+    for (const [ep, sub] of this.pushSubscriptions?.entries() || []) {
+      if (sub?.ownerMemberId === cleanId) this.pushSubscriptions.delete(ep)
+    }
+    for (const [tok, dev] of this.apnsDevices?.entries() || []) {
+      if (dev?.ownerMemberId === cleanId) this.apnsDevices.delete(tok)
+    }
+    // Clear pin states immediately while preserving sessionOwners so historical chats stay safely isolated & restorable
+    this._cleanupMemberPins(cleanId)
     for (const hId of affectedHosts) {
       if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
     }
     void this.persist()
-    this.emitStateChange('member_deleted')
-    return { ok: true, deletedId: cleanId }
+    this.emitStateChange('member_archived')
+    return {
+      ok: true,
+      archived: true,
+      deletedId: cleanId,
+      member: this.listArchivedMembersForAdmin().find(m => m.id === cleanId) || existing,
+    }
+  },
+
+  restoreMember(memberId = '') {
+    const cleanId = String(memberId ?? '').trim()
+    const existing = this.members?.get(cleanId)
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: '未找到指定成员' }
+    }
+    if (!(Number(existing.archivedAt) > 0)) {
+      return {
+        ok: true,
+        restored: false,
+        member: this.listMembersForAdmin().find(m => m.id === cleanId) || existing,
+      }
+    }
+    const now = this.now()
+    existing.archivedAt = 0
+    existing.enabled = true
+    existing.updatedAt = now
+    const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
+    for (const hId of affectedHosts) {
+      if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
+    }
+    void this.persist()
+    this.emitStateChange('member_restored')
+    return {
+      ok: true,
+      restored: true,
+      member: this.listMembersForAdmin().find(m => m.id === cleanId) || existing,
+    }
+  },
+
+  transferMemberSessionsToAdmin(memberId = '') {
+    const cleanId = String(memberId ?? '').trim()
+    if (!/^mem_[a-f0-9]{6,32}$/i.test(cleanId)) {
+      return { ok: false, statusCode: 400, error: '无效的成员 ID' }
+    }
+    const existing = this.members?.get(cleanId) || null
+    if (existing && !(Number(existing.archivedAt) > 0)) {
+      return { ok: false, statusCode: 400, error: '请先移除该成员进入归档，再将历史对话移交给管理员' }
+    }
+    const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
+    let transferredCount = 0
+    for (const [sessKey, owner] of [...(this.sessionOwners?.entries() || [])]) {
+      if (owner === cleanId) {
+        this.sessionOwners.delete(sessKey)
+        transferredCount += 1
+      }
+    }
+    for (const host of this.hosts?.values() || []) {
+      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+      for (const t of tasks) {
+        if (t && String(t.ownerMemberId || '').trim() === cleanId) {
+          delete t.ownerMemberId
+          delete t.memberWorkspaceRoot
+          if (existing?.name) t.transferredFromMemberName = existing.name
+          transferredCount += 1
+        }
+      }
+    }
+    const now = this.now()
+    if (existing) {
+      existing.transferredToAdminAt = now
+      existing.updatedAt = now
+    }
+    const queuedHostIds = []
+    for (const hId of affectedHosts) {
+      const q = this.queueCommand?.(hId, {
+        type: 'member_transfer_to_admin',
+        memberId: cleanId,
+        memberSlug: existing?.workspaceFolderName || cleanId,
+        memberName: existing?.name || '',
+      })
+      if (q?.ok) queuedHostIds.push(hId)
+    }
+    void this.persist()
+    this.emitStateChange('member_sessions_transferred')
+    return {
+      ok: true,
+      transferred: true,
+      memberId: cleanId,
+      transferredCount,
+      queuedHostIds,
+    }
+  },
+
+  purgeMember(memberId = '', { deleteWorkspaceFiles = false } = {}) {
+    const cleanId = String(memberId ?? '').trim()
+    if (!/^mem_[a-f0-9]{6,32}$/i.test(cleanId)) {
+      return { ok: false, statusCode: 400, error: '无效的成员 ID' }
+    }
+    const existing = this.members?.get(cleanId) || null
+    const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
+    if (!existing && affectedHosts.length === 0) {
+      return { ok: false, statusCode: 404, error: '未找到指定成员或遗留记录' }
+    }
+    const slug = existing?.workspaceFolderName || ''
+    if (existing) {
+      this.members.delete(cleanId)
+    }
+    this.revokeMemberDevices(cleanId, { skipPersist: true })
+    for (const [ep, sub] of this.pushSubscriptions?.entries() || []) {
+      if (sub?.ownerMemberId === cleanId) this.pushSubscriptions.delete(ep)
+    }
+    for (const [tok, dev] of this.apnsDevices?.entries() || []) {
+      if (dev?.ownerMemberId === cleanId) this.apnsDevices.delete(tok)
+    }
+    this._cleanupMemberPins(cleanId)
+    for (const [sessKey, owner] of [...(this.sessionOwners?.entries() || [])]) {
+      if (owner === cleanId) this.sessionOwners.delete(sessKey)
+    }
+    for (const host of this.hosts?.values() || []) {
+      if (Array.isArray(host?.bridgeState?.tasks)) {
+        host.bridgeState.tasks = host.bridgeState.tasks.filter(
+          t => !t || String(t.ownerMemberId || '').trim() !== cleanId,
+        )
+      }
+      if (Array.isArray(host?.bridgeState?.approvals)) {
+        host.bridgeState.approvals = host.bridgeState.approvals.filter(
+          a => !a || String(a.ownerMemberId || '').trim() !== cleanId,
+        )
+      }
+    }
+    const queuedHostIds = []
+    for (const hId of affectedHosts) {
+      const q = this.queueCommand?.(hId, {
+        type: 'member_purge',
+        memberId: cleanId,
+        memberSlug: slug,
+        deleteWorkspaceFiles: Boolean(deleteWorkspaceFiles && slug),
+      })
+      if (q?.ok) queuedHostIds.push(hId)
+    }
+    void this.persist()
+    this.emitStateChange('member_purged')
+    return {
+      ok: true,
+      purged: true,
+      deletedId: cleanId,
+      deleteWorkspaceFiles: Boolean(deleteWorkspaceFiles && slug),
+      queuedHostIds,
+    }
   },
 
   createMemberPairingCode(memberId = '', { hostId = '', ttlMs = 30 * 60_000 } = {}) {
