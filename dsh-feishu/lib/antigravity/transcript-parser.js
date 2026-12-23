@@ -854,6 +854,7 @@ export function parseAntigravityTranscript(jsonlText, {
           lastConclusionAt = stepTime || lastActivity
           lastConclusionText = asstText.slice(0, 600)
           lastResponseWasInterimWaiting = false
+          runningSummary = ''
         }
       } else if (thinkingText) {
         lastConclusionAt = 0
@@ -1776,7 +1777,7 @@ export function parseAntigravityTranscript(jsonlText, {
     lastOutput: trailingErrorBubbleText
       ? trailingErrorBubbleText.slice(0, 400)
       : (lastConclusionText || lastOutput || String(slicedTranscript.at(-1)?.text || '').slice(0, 400) || (revertedToEmpty ? '↩ 已撤回到对话起点，可重新输入指令' : '')),
-    runningSummary: runningSummary || lastOutput,
+    runningSummary: status === 'running' ? (runningSummary || lastOutput) : '',
     queuedSteers: [],
     changedFiles,
     artifacts,

@@ -2,6 +2,15 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.30] - 2026-12-23
+
+### Fixed
+
+- **彻底根治 5G 切后台点推送后卡顿 19 秒未刷新与 `v1.2.29` iOS 后台态误杀回归**：
+  - **唤醒首包阶梯短超时破局 5G 半开黑洞**（`hub/web/src/state/sync-engine.js`）：点推送与切前台唤醒（`wakeRetry: true`）改用 `[4s, 7s, 15s]` 阶梯超时（实测黑洞恢复从 `20.36s` 降至 `4.36s`），强制 `cache: 'no-store'` 并在重试时附加 `&_w=` 防连接池/缓存复挂；普通非唤醒请求保持 `20s` 跨洋容错。
+  - **修复 `v1.2.29` iOS 点推送瞬间 `visibilityState === 'hidden'` 误杀重试与 SSE 的回归**（`hub/web/src/state/sync-engine.js`）：点推送及原生切前台唤醒开启 `15s` 唤醒宽限期（真切后台 `hidden`/`pagehide` 时立即清零），不再在 WKWebView 尚未翻转 `visible` 前中断重试或跳过 `connectSSE()`；推送首拉失败时自动清零 `lastPushTapSyncAt` 避免挡住后续补救，同时为 `scheduleFallbackStateSync()` 补齐断流后 SSE 自动自愈。
+  - **清理结论态残留旧进度文案并新增「正在同步最新结论…」提示**（`dsh-feishu/lib/antigravity/transcript-parser.js`、`hub/web/src/state/session-store.js`、`hub/web/src/controller.js`、`hub/web/src/chat/chat-stage-renderer.js`）：对话出结论后清空上一轮 `runningSummary`，下一轮乐观发消息不再误显旧工具步骤；点「已出结论」推送进来等待状态回传期间，底部清晰提示 `🔄 正在同步最新结论…`。
+
 ## [1.2.29] - 2026-12-23
 
 ### Fixed

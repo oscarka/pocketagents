@@ -50,6 +50,7 @@ export function createSyncEngine(deps = {}) {
     navigatorRef = typeof navigator !== 'undefined' ? navigator : null,
     now = () => Date.now(),
     retryDelaysMs = [350, 900],
+    wakeTimeoutsMs = [4000, 7000, 15000],
   } = deps;
 
   let initialUiBuild = detectLoadedBundleBuild(documentRef);
@@ -94,8 +95,21 @@ export function createSyncEngine(deps = {}) {
   let sseRotatingUntil = 0;
   let wasHiddenSinceLastSync = Boolean(documentRef && documentRef.visibilityState === 'hidden');
   let lastWentHiddenAt = wasHiddenSinceLastSync ? now() : 0;
+  let wakeGraceUntil = 0;
   let watchdogTimer = null;
   const STALE_SSE_TIMEOUT_MS = 18000;
+
+  function markWakeIntent(durationMs = 15000) {
+    wakeGraceUntil = Math.max(wakeGraceUntil, now() + Math.max(0, Number(durationMs) || 0));
+  }
+
+  function clearWakeIntent() {
+    wakeGraceUntil = 0;
+  }
+
+  function isWakeGraceActive() {
+    return wakeGraceUntil > 0 && now() < wakeGraceUntil;
+  }
 
   let lastConnBannerVisible = null;
   let lastConnBannerMsg = '';
@@ -325,7 +339,7 @@ export function createSyncEngine(deps = {}) {
     }
   }
 
-  async function fetchStateOnceWithTimeout(timeoutMs = 20000, { preferFull = false } = {}) {
+  async function fetchStateOnceWithTimeout(timeoutMs = 20000, { preferFull = false, noStore = false, cacheBust = false } = {}) {
     if (!hasLoadedInitialState && !preferFull) {
       const preloaded = windowRef ? windowRef.__dshPreloadState : null;
       if (preloaded) {
@@ -357,17 +371,20 @@ export function createSyncEngine(deps = {}) {
     // Always fetch canonical `/api/state` (or `/api/state?lite=1`) without `?activeSession=` so
     // the local wire projection matches `/api/events?delta=1&tp=1` bit-for-bit; cold chats hydrate
     // via `/transcript?compact=1` into an isolated overlay without mutating `hubState`.
-    const stateUrl = useFullEndpoint ? '/api/state' : '/api/state?lite=1';
+    const baseStateUrl = useFullEndpoint ? '/api/state' : '/api/state?lite=1';
+    const stateUrl = cacheBust
+      ? `${baseStateUrl}${baseStateUrl.includes('?') ? '&' : '?'}_w=${now()}`
+      : baseStateUrl;
     const canAbort = typeof AbortController === 'function';
     const ctrl = canAbort ? new AbortController() : null;
     activeFetchController = ctrl;
     activeFetchStartedAt = now();
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { } }, timeoutMs) : null;
     try {
-      const res = await apiFetch(
-        stateUrl,
-        ctrl ? { signal: ctrl.signal } : {}
-      );
+      const fetchOpts = {};
+      if (ctrl) fetchOpts.signal = ctrl.signal;
+      if (noStore) fetchOpts.cache = 'no-store';
+      const res = await apiFetch(stateUrl, fetchOpts);
       const json = await res.json();
       if (json && typeof json === 'object' && useFullEndpoint) {
         json.__isFullState = true;
@@ -388,10 +405,20 @@ export function createSyncEngine(deps = {}) {
       let data = null;
       let lastErr = null;
       const delays = Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0 ? retryDelaysMs : [350, 900];
+      const timeouts = Array.isArray(wakeTimeoutsMs) && wakeTimeoutsMs.length > 0
+        ? wakeTimeoutsMs
+        : [4000, 7000, 15000];
       const maxAttempts = wakeRetry ? Math.max(3, delays.length + 1) : 2;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const attemptTimeoutMs = wakeRetry
+          ? (Number(timeouts[Math.min(attempt, timeouts.length - 1)]) || 7000)
+          : 20000;
         try {
-          data = await fetchStateOnceWithTimeout(20000, { preferFull });
+          data = await fetchStateOnceWithTimeout(attemptTimeoutMs, {
+            preferFull,
+            noStore: wakeRetry,
+            cacheBust: wakeRetry && attempt > 0,
+          });
           lastErr = null;
           break;
         } catch (err) {
@@ -401,7 +428,7 @@ export function createSyncEngine(deps = {}) {
           if (mySeq < stateFetchSeq) {
             return { ok: true, superseded: true };
           }
-          if (attempt < maxAttempts - 1 && !isBackgroundSyncPaused()) {
+          if (attempt < maxAttempts - 1 && !isBackgroundSyncPaused({ allowWakeGrace: wakeRetry })) {
             const waitMs = Number(delays[Math.min(attempt, delays.length - 1)]) || 350;
             await new Promise(r => setTimeout(r, waitMs));
             if (mySeq < stateFetchSeq) {
@@ -442,7 +469,7 @@ export function createSyncEngine(deps = {}) {
         const needSseReanchor = Boolean(
           !willRunFollowup &&
           sseSource &&
-          !isBackgroundSyncPaused() &&
+          !isBackgroundSyncPaused({ allowWakeGrace: wakeRetry }) &&
           (
             sseDesyncPendingReanchor ||
             (fetchedSeq > 0 && sseAnchoredSeq > 0 && fetchedSeq !== sseAnchoredSeq)
@@ -573,8 +600,15 @@ export function createSyncEngine(deps = {}) {
   function scheduleFallbackStateSync() {
     const triggeredAt = now();
     if (!sseConnected) {
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 250);
-      setTimeout(() => { void fetchState({ silent: true, forceFresh: true }); }, 900);
+      const runFallbackAndHeal = () => {
+        void fetchState({ silent: true, forceFresh: true }).finally(() => {
+          if (!isBackgroundSyncPaused({ allowWakeGrace: true }) && !sseConnected && !sseSource) {
+            connectSSE();
+          }
+        });
+      };
+      setTimeout(runFallbackAndHeal, 250);
+      setTimeout(runFallbackAndHeal, 900);
       return;
     }
     setTimeout(() => {
@@ -616,7 +650,8 @@ export function createSyncEngine(deps = {}) {
     }
   }
 
-  function isBackgroundSyncPaused() {
+  function isBackgroundSyncPaused({ allowWakeGrace = false } = {}) {
+    if (allowWakeGrace && isWakeGraceActive()) return false;
     return Boolean(
       documentRef &&
       documentRef.visibilityState === 'hidden' &&
@@ -843,6 +878,9 @@ export function createSyncEngine(deps = {}) {
     }
     const resumedFromHidden = Boolean(fromBackground || wasHiddenSinceLastSync);
     wasHiddenSinceLastSync = false;
+    if (resumedFromHidden || force) {
+      markWakeIntent(15000);
+    }
     if (!getToken() || isAuthLockConfirmed()) return;
     // Deduplicate iOS native wake burst: WebShellView invokes flushPendingTapIfPossible()
     // followed milliseconds later by __dshOnAppForeground() and WebKit visibilitychange.
@@ -871,7 +909,7 @@ export function createSyncEngine(deps = {}) {
         wakeRetry: true,
         preferFull: hasLoadedInitialState || Boolean(getActiveSessionId()),
       }).finally(() => {
-        if (isBackgroundSyncPaused()) return;
+        if (isBackgroundSyncPaused({ allowWakeGrace: true })) return;
         if (shouldReconnect || !sseConnected) {
           connectSSE();
         }
@@ -888,6 +926,7 @@ export function createSyncEngine(deps = {}) {
     preferFull = false,
   } = {}) {
     wasHiddenSinceLastSync = false;
+    markWakeIntent(15000);
     if (forceReconnect) {
       lastPushTapSyncAt = now();
     }
@@ -903,20 +942,25 @@ export function createSyncEngine(deps = {}) {
       if (needSse || typeof onAfterFetch === 'function') {
         void inFlightStatePromise?.finally(() => {
           if (typeof onAfterFetch === 'function') onAfterFetch();
-          if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
+          if (!isBackgroundSyncPaused({ allowWakeGrace: true }) && (needSse || !sseConnected)) connectSSE();
         });
       }
       return;
     }
+    const tapStamp = lastPushTapSyncAt;
     void fetchState({
       silent: true,
       forceFresh: true,
       abortStale: true,
       wakeRetry: true,
       preferFull: Boolean(preferFull || forceReconnect),
+    }).then(res => {
+      if (forceReconnect && res && !res.ok && !res.superseded && lastPushTapSyncAt === tapStamp) {
+        lastPushTapSyncAt = 0;
+      }
     }).finally(() => {
       if (typeof onAfterFetch === 'function') onAfterFetch();
-      if (!isBackgroundSyncPaused() && (needSse || !sseConnected)) connectSSE();
+      if (!isBackgroundSyncPaused({ allowWakeGrace: true }) && (needSse || !sseConnected)) connectSSE();
     });
   }
 
@@ -962,6 +1006,7 @@ export function createSyncEngine(deps = {}) {
       windowRef.addEventListener('pagehide', () => {
         wasHiddenSinceLastSync = true;
         lastWentHiddenAt = now();
+        clearWakeIntent();
         saveCachedHubStateSnapshot(getHubState(), { force: true });
       });
       windowRef.addEventListener('focus', () => {
@@ -982,6 +1027,7 @@ export function createSyncEngine(deps = {}) {
         } else {
           wasHiddenSinceLastSync = true;
           lastWentHiddenAt = now();
+          clearWakeIntent();
           saveCachedHubStateSnapshot(getHubState(), { force: true });
           // Never call reloadWithFreshAppShell while entering background on iOS: WKWebView suspends
           // mid-reload and leaves the freshly booted page stranded with dead SSE. Defer until visible.

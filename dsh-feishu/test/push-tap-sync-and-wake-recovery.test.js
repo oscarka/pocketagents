@@ -5,10 +5,12 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { createSyncEngine } from '../../hub/web/src/state/sync-engine.js'
+import { createSessionStore } from '../../hub/web/src/state/session-store.js'
 import { applyStateDelta } from '../../hub/web/src/state/delta-merge.js'
 import { captureStateDigest, buildStateDelta } from '../../hub/delta-state.js'
 import { HubCore } from '../../hub/hub-core.js'
 import { createChatReadingAndNavController } from '../../hub/web/src/chat/chat-reading-and-nav.js'
+import { parseAntigravityTranscript } from '../lib/antigravity/transcript-parser.js'
 
 function createFakeEventTarget() {
   const listeners = new Map()
@@ -659,4 +661,194 @@ test('v1.2.29 serverBootId detects Hub restart even when curSeq - nextSeq <= 16 
   const ctrlSrc = await readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
   assert.match(ctrlSrc, /lastPushTapDedupKey/)
   assert.match(ctrlSrc, /tapDedupKey === lastPushTapDedupKey/)
+})
+
+test('v1.2.30 push-tap wake aborts silent half-open blackhole socket fast via wakeTimeoutsMs ladder and cache-busts retry', async () => {
+  let hubState = { ok: true, stateSeq: 208, hosts: [] }
+  const calls = []
+  let abortedFirst = false
+  const { FakeEventSource, instances } = createFakeEventSourceFactory()
+
+  const engine = createSyncEngine({
+    getToken: () => 'tok-blackhole',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    retryDelaysMs: [10, 15],
+    wakeTimeoutsMs: [60, 120, 200],
+    apiFetch: (url, init = {}) => {
+      const idx = calls.length
+      calls.push({ url, cache: init.cache })
+      if (idx === 0) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            abortedFirst = true
+            reject(new Error('AbortError'))
+          })
+        })
+      }
+      return Promise.resolve({
+        json: async () => ({ ok: true, stateSeq: 223, hosts: [] }),
+      })
+    },
+    EventSourceImpl: FakeEventSource,
+    documentRef: { visibilityState: 'visible', getElementById: () => null, querySelectorAll: () => [] },
+    windowRef: { dispatchEvent: () => {} },
+    storage: null,
+    sessionStoreRef: null,
+  })
+
+  const t0 = Date.now()
+  let afterCalled = false
+  engine.handlePushNotificationSync({
+    forceReconnect: true,
+    preferFull: true,
+    onAfterFetch: () => { afterCalled = true },
+  })
+  await new Promise(r => setTimeout(r, 140))
+
+  assert.equal(abortedFirst, true, 'Attempt 0 hanging on a half-open socket must abort quickly via wakeTimeoutsMs[0]')
+  assert.equal(calls.length, 2, 'must retry after fast blackhole abort')
+  assert.equal(calls[0].url, '/api/state')
+  assert.equal(calls[0].cache, 'no-store')
+  assert.match(calls[1].url, /^\/api\/state\?_w=\d+$/, 'retry after wake abort must append cache-bust _w param')
+  assert.equal(hubState.stateSeq, 223)
+  assert.equal(afterCalled, true)
+  assert.equal(instances.length, 1, 'must reconnect SSE after recovery')
+  assert.ok(Date.now() - t0 < 500, 'fast ladder must recover well below legacy 20s timeout')
+})
+
+test('v1.2.30 iOS push tap while visibilityState===hidden still retries Load failed, reconnects SSE, and respects explicit re-hide', async () => {
+  let attempts = 0
+  let hubState = { ok: true, stateSeq: 208, hosts: [] }
+  const docTarget = createFakeEventTarget()
+  const winTarget = createFakeEventTarget()
+  const doc = {
+    visibilityState: 'hidden', // NativePushBridge.handleNotificationTap fires before WKWebView flips visible
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  }
+  const win = {
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+    dispatchEvent: () => {},
+  }
+  const { FakeEventSource, instances } = createFakeEventSourceFactory()
+
+  const engine = createSyncEngine({
+    getToken: () => 'tok-hidden-tap',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    retryDelaysMs: [15, 20],
+    wakeTimeoutsMs: [100, 150, 200],
+    apiFetch: async () => {
+      attempts += 1
+      if (attempts === 1) {
+        await new Promise(r => setTimeout(r, 20))
+        throw new TypeError('Load failed')
+      }
+      return { json: async () => ({ ok: true, stateSeq: 223, hosts: [] }) }
+    },
+    EventSourceImpl: FakeEventSource,
+    documentRef: doc,
+    windowRef: win,
+    storage: null,
+    sessionStoreRef: null,
+  })
+  engine.attachLifecycleListeners()
+
+  let afterCalled = false
+  engine.handlePushNotificationSync({
+    forceReconnect: true,
+    preferFull: true,
+    onAfterFetch: () => { afterCalled = true },
+  })
+  // Simulate didBecomeActive arriving 10ms later while Attempt 0 is still in-flight (deduped)
+  setTimeout(() => {
+    engine.resumeForegroundSync({ fromBackground: true, force: true })
+  }, 10)
+
+  await new Promise(r => setTimeout(r, 90))
+  assert.equal(attempts, 2, 'must NOT abort retry just because document.visibilityState has not flipped from hidden yet')
+  assert.equal(hubState.stateSeq, 223)
+  assert.equal(afterCalled, true)
+  assert.equal(instances.length, 1, 'must still establish SSE during wake grace window')
+})
+
+test('v1.2.30 scheduleFallbackStateSync self-heals SSE when disconnected, and concluded sessions never leak stale runningSummary', async () => {
+  // 1. scheduleFallbackStateSync SSE heal
+  const { FakeEventSource, instances } = createFakeEventSourceFactory()
+  let hubState = { ok: true, stateSeq: 208, hosts: [] }
+  const engine = createSyncEngine({
+    getToken: () => 'tok-fallback-sse',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    apiFetch: async () => ({ json: async () => ({ ok: true, stateSeq: 223, hosts: [] }) }),
+    EventSourceImpl: FakeEventSource,
+    documentRef: { visibilityState: 'visible', getElementById: () => null, querySelectorAll: () => [] },
+    windowRef: { dispatchEvent: () => {} },
+    storage: null,
+    sessionStoreRef: null,
+  })
+  engine.scheduleFallbackStateSync()
+  await new Promise(r => setTimeout(r, 320))
+  assert.equal(hubState.stateSeq, 223)
+  assert.equal(instances.length, 1, 'scheduleFallbackStateSync must restore SSE when !sseConnected')
+  engine.closeSSE()
+
+  // 2. parseAntigravityTranscript clears runningSummary on conclusion & session-store ignores stale runningSummary on idle tasks
+  const t0 = Date.now() - 60_000
+  const jsonl = [
+    JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', created_at: new Date(t0).toISOString(), content: '<USER_REQUEST>\n整理文档\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 1000).toISOString(), content: '', tool_calls: [{ name: 'write_file', arguments: { Path: '/tmp/report.md', Content: 'ok' } }] }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 5000).toISOString(), content: '已完成全部整理。' }),
+  ].join('\n')
+  const parsed = parseAntigravityTranscript(jsonl, {
+    conversationId: 'conv-clean-summary',
+    mtimeMs: t0 + 5000,
+    now: t0 + 6000,
+    liveStatus: 'CASCADE_RUN_STATUS_IDLE',
+    hasLiveSummary: true,
+  })
+  assert.equal(parsed.status, 'idle')
+  assert.equal(parsed.runningSummary, '', 'concluded idle session must clear previous tool runningSummary')
+
+  // Even if an un-restarted daemon sends stale runningSummary on an idle task, optimistic send must NOT show it
+  const store = createSessionStore({ isDemoMode: true, now: () => t0 + 20_000 })
+  store.setHubState({
+    ok: true,
+    stateSeq: 10,
+    hosts: [{
+      hostId: 'air',
+      hostName: 'Air',
+      online: true,
+      activelyConnected: true,
+      lastSeen: t0 + 20_000,
+      bridgeState: {
+        tasks: [{ ...parsed, runningSummary: '🔧 正在执行: Created old_doc.md' }],
+        approvals: [],
+      },
+    }],
+  })
+  const optMap = store.ensureOptimisticMsgsMap()
+  optMap[parsed.id] = [{
+    id: 'opt_clean',
+    cmdId: 'cmd-1',
+    text: '再改一版',
+    rawText: '再改一版',
+    time: t0 + 20_000,
+    baselineSameUserCount: 0,
+    baselineTotalCount: parsed.transcript.length,
+  }]
+  const norm = store.getNormalizedSessions()[0]
+  assert.equal(norm.status, 'running')
+  assert.doesNotMatch(norm.lastPreview, /Created old_doc\.md/, 'optimistic send on idle task must never reuse stale runningSummary')
+
+  // 3. Completed push syncing indicator hooks wired in controller + chat-stage-renderer
+  const [ctrlSrc, rendererSrc] = await Promise.all([
+    readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8'),
+    readFile(join(process.cwd(), 'hub/web/src/chat/chat-stage-renderer.js'), 'utf8'),
+  ])
+  assert.match(ctrlSrc, /isCompletedPushSyncingForSession/)
+  assert.match(rendererSrc, /data-syncing-completed="1"/)
+  assert.match(rendererSrc, /正在同步最新结论/)
 })

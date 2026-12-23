@@ -687,8 +687,9 @@ export function createSessionStore(deps = {}) {
             : 'idle';
 
     const latestMsgText = String(lastMsg?.text || '').trim();
+    const serverRunningSummary = t.status === 'running' ? String(t.runningSummary || '').trim() : '';
     const rawPreview = status === 'running'
-      ? (t.runningSummary || latestMsgText || t.lastOutput || '正在思考与执行任务...')
+      ? (serverRunningSummary || (hasActiveInflight ? '💭 已发送，等待电脑端开始执行…' : '') || latestMsgText || t.lastOutput || '正在思考与执行任务...')
       : status === 'approval'
         ? (pendingApp?.promptTitle || pendingApp?.reason || latestMsgText || t.lastOutput || '等待你批准工具执行')
         : (latestMsgText || t.lastOutput || t.cwd || '点击查看对话详情');

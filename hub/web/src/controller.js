@@ -174,6 +174,7 @@ export function initHubController() {
   let pendingDeepLinkTaskId = (urlParams.get('task') || urlParams.get('session') || '').trim();
   let pendingDeepLinkFromApprovalJump = false;
   let pendingApprovalPushSync = { agentId: '', at: 0 };
+  let pendingCompletedPushSync = { agentId: '', at: 0 };
   let userNavigationEpoch = 0;
   let latestPushSyncSeq = 0;
   function markUserNavigated() {
@@ -187,6 +188,15 @@ export function initHubController() {
     if (pendingApprovalPushSync.agentId !== String(sessionId)) return false;
     if (Date.now() - pendingApprovalPushSync.at > 15000) {
       pendingApprovalPushSync = { agentId: '', at: 0 };
+      return false;
+    }
+    return true;
+  }
+  function isCompletedPushSyncingForSession(sessionId) {
+    if (!sessionId || !pendingCompletedPushSync.agentId) return false;
+    if (pendingCompletedPushSync.agentId !== String(sessionId)) return false;
+    if (Date.now() - pendingCompletedPushSync.at > 15000) {
+      pendingCompletedPushSync = { agentId: '', at: 0 };
       return false;
     }
     return true;
@@ -978,6 +988,7 @@ export function initHubController() {
     getLangPref: () => langPref,
     hasLoadedFullState: () => syncEngine.hasLoadedFullState(),
     isApprovalPushSyncingForSession,
+    isCompletedPushSyncingForSession,
     getGoalCopilotUi: () => goalCopilotUi,
     getTriageCtrl: () => triageCtrl,
     getInstallingAgyCliMap: () => hostMgmtCtrl?.installingAgyCliMap || {},
@@ -2400,6 +2411,7 @@ export function initHubController() {
     const targetHostId = String(payload?.hostId || '').trim();
     const targetAgentId = String(payload?.agentId || '').trim();
     const isApprovalPush = payload?.type === 'approval' || payload?.type === 'question';
+    const isCompletedPush = payload?.type === 'completed' || payload?.type === 'task_concluded' || payload?.type === 'interrupted';
     const syncToken = Date.now();
     // Deduplicate rapid identical push-tap bursts from iOS WebShellView (handleNotificationTap +
     // didBecomeActive flushPendingTapIfPossible firing within milliseconds for the same tap).
@@ -2452,6 +2464,9 @@ export function initHubController() {
         });
       }
     }
+    if (isCompletedPush && targetAgentId) {
+      pendingCompletedPushSync = { agentId: targetAgentId, at: syncToken };
+    }
     if (targetAgentId || targetHostId) {
       const openedNow = tryOpenDeepLinkTarget({
         hostId: targetHostId,
@@ -2475,6 +2490,9 @@ export function initHubController() {
         }
         if (pendingApprovalPushSync.at === syncToken) {
           pendingApprovalPushSync = { agentId: '', at: 0 };
+        }
+        if (pendingCompletedPushSync.at === syncToken) {
+          pendingCompletedPushSync = { agentId: '', at: 0 };
         }
         if (pushSyncSeq !== latestPushSyncSeq || userNavigationEpoch !== pushNavEpoch) {
           return;

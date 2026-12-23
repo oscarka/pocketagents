@@ -207,6 +207,7 @@ export function createChatStageRenderer(deps = {}) {
     getLangPref = () => 'zh',
     hasLoadedFullState = () => false,
     isApprovalPushSyncingForSession = () => false,
+    isCompletedPushSyncingForSession = () => false,
     getGoalCopilotUi = () => null,
     getTriageCtrl = () => null,
     getInstallingAgyCliMap = () => ({}),
@@ -1144,12 +1145,15 @@ export function createChatStageRenderer(deps = {}) {
       }
       syncWechatHoldBtnState();
     }
+    const syncingCompleted = Boolean(isCompletedPushSyncingForSession(s.id));
     const runningBarLabelEl = documentRef?.getElementById('runningControlBarLabel');
     if (runningBarLabelEl && s.status === 'running') {
       const hasSubagentRunning = Array.isArray(s.activeSubagents) && s.activeSubagents.length > 0;
-      const nextRunningLabel = hasSubagentRunning && s.runningSummary
-        ? `🟢 ${String(s.runningSummary).slice(0, 120)}`
-        : (langPref === 'en' ? '🟢 AI is working on your computer...' : '🟢 AI 正在电脑上执行任务...');
+      const nextRunningLabel = syncingCompleted
+        ? (langPref === 'en' ? '🔄 Syncing latest reply...' : '🔄 正在同步最新结论…')
+        : (hasSubagentRunning && s.runningSummary
+          ? `🟢 ${String(s.runningSummary).slice(0, 120)}`
+          : (langPref === 'en' ? '🟢 AI is working on your computer...' : '🟢 AI 正在电脑上执行任务...'));
       if (runningBarLabelEl.textContent !== nextRunningLabel) {
         runningBarLabelEl.textContent = nextRunningLabel;
       }
@@ -1180,7 +1184,7 @@ export function createChatStageRenderer(deps = {}) {
       ? s.approvalObj.options.map(o => `${o?.index || ''}:${String(o?.label || '').length}:${o?.isSyntheticAlways ? 1 : 0}`).join(',')
       : '';
     const approvalMetaSig = `${String(s.approvalObj?.promptTitle || '').length}:${String(s.approvalObj?.commandLine || '').length}:${approvalOptsSig}`;
-    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.kind || ''}:${approvalQCount}:${approvalQOptSig}:${approvalMetaSig}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
+    const chatKey = `${s.id}:${s.status}:${hostOnline ? 1 : 0}:${s.isStalledMidTurn ? 1 : 0}:${s.sessionRev || ''}:${s.transcript.length}:${totalTrTextLen}:${hydratingWireSessionIds.has(s.id) ? 1 : 0}:${trSig}:${s.approvalObj?.code || ''}:${s.approvalObj?.kind || ''}:${approvalQCount}:${approvalQOptSig}:${approvalMetaSig}:${s.approvalObj?.settling ? 1 : 0}:${s.approvalObj?.lastError || ''}:${syncingApproval ? 1 : 0}:${syncingCompleted ? 1 : 0}:${(s.changedFiles || []).length}:${fcMeta.sig}:${fcCollapsed ? 1 : 0}:${fcReviewed ? 1 : 0}:${artCollapsed ? 1 : 0}:${(s.artifacts || []).length}`;
     const nextPluginsSig = `${s.hostId || ''}|${computeHostPluginsSig(found.host)}`;
     if (chatKey === lastRenderedChatKey) {
       if (nextPluginsSig !== lastHydratedPluginsSig) {
@@ -1681,7 +1685,11 @@ export function createChatStageRenderer(deps = {}) {
         <div class="inline-approval-card" data-syncing-approval="1" style="text-align:center;padding:12px 14px;opacity:0.88;">
           <div class="inline-approval-title" style="margin:0;">${langPref === 'en' ? '⏳ Syncing latest approval...' : '⏳ 正在同步最新审批…'}</div>
         </div>
-      ` : '');
+      ` : (syncingCompleted && s.status !== 'running' ? `
+        <div class="inline-approval-card" data-syncing-completed="1" style="text-align:center;padding:10px 14px;opacity:0.9;">
+          <div class="inline-approval-title" style="margin:0;">${langPref === 'en' ? '🔄 Syncing latest reply...' : '🔄 正在同步最新结论…'}</div>
+        </div>
+      ` : ''));
 
     const isHydratingColdNow = Boolean(
       hydratingWireSessionIds.has(s.id) &&
