@@ -215,6 +215,12 @@ export const commandsAndSharesMethods = {
       }
     }
     const existed = this.hosts.delete(hostId)
+    if (this.sessionOwners && hostId) {
+      const hostPrefix = `${hostId}:`
+      for (const k of [...this.sessionOwners.keys()]) {
+        if (k.startsWith(hostPrefix)) this.sessionOwners.delete(k)
+      }
+    }
     if (this.activeHostId === hostId) {
       const next = this.hosts.keys().next().value || ''
       this.activeHostId = next

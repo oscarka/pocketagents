@@ -693,6 +693,51 @@ export const sessionSyncMethods = {
 
     let urgentStateTransition = false
     const effectiveBridgeState = payload.bridgeState || (deltaApplied ? record.bridgeState : null)
+    if (effectiveBridgeState && !isStaleSnapshot) {
+      // Apply member purge / transfer barriers BEFORE updating sessionOwners or push triggers
+      // so stale in-flight or post-reconnect heartbeats can never resurrect purged orphans or reclaim transferred chats.
+      const pendingPurgeIds = new Set(this.purgedMemberIds || [])
+      const pendingTransferIds = new Set(Array.isArray(record.pendingTransferMemberIds) ? record.pendingTransferMemberIds : [])
+      for (const cmd of [...(record.commands || []), ...(record.inflightCommands || [])]) {
+        const mid = String(cmd?.memberId || '').trim()
+        if (!mid) continue
+        if (cmd.type === 'member_purge') pendingPurgeIds.add(mid)
+        else if (cmd.type === 'member_transfer_to_admin') pendingTransferIds.add(mid)
+      }
+      if (Array.isArray(effectiveBridgeState.tasks)) {
+        const nextTasks = []
+        for (const t of effectiveBridgeState.tasks) {
+          if (!t) continue
+          const owner = String(t.ownerMemberId || '').trim()
+          if (owner && pendingPurgeIds.has(owner)) {
+            continue
+          }
+          if (owner && pendingTransferIds.has(owner)) {
+            if (String(t.id || '').startsWith(`m_${owner}__`)) continue
+            delete t.ownerMemberId
+            delete t.memberWorkspaceRoot
+          }
+          nextTasks.push(t)
+        }
+        effectiveBridgeState.tasks = nextTasks
+      }
+      if (Array.isArray(effectiveBridgeState.approvals)) {
+        const nextApps = []
+        for (const a of effectiveBridgeState.approvals) {
+          if (!a) continue
+          const owner = String(a.ownerMemberId || '').trim()
+          if (owner && pendingPurgeIds.has(owner)) {
+            continue
+          }
+          if (owner && pendingTransferIds.has(owner)) {
+            if (String(a.agentId || '').startsWith(`m_${owner}__`)) continue
+            delete a.ownerMemberId
+          }
+          nextApps.push(a)
+        }
+        effectiveBridgeState.approvals = nextApps
+      }
+    }
     if ((effectiveBridgeState || Array.isArray(payload.liveApprovalCodes)) && !isStaleSnapshot) {
       const rawCodes = effectiveBridgeState
         ? (Array.isArray(effectiveBridgeState.approvals) ? effectiveBridgeState.approvals.map(a => a?.code) : [])
@@ -710,14 +755,36 @@ export const sessionSyncMethods = {
         }
       }
       if (effectiveBridgeState) {
+        const hostSupportsIsolation = effectiveBridgeState.supportsMemberIsolation === true
         if (Array.isArray(effectiveBridgeState.tasks)) {
           for (const t of effectiveBridgeState.tasks) {
-            if (t?.id && t.ownerMemberId && String(t.ownerMemberId).trim()) {
-              this.setSessionOwner?.(hostId, t.id, String(t.ownerMemberId).trim())
+            if (!t?.id) continue
+            const owner = String(t.ownerMemberId || '').trim()
+            if (owner) {
+              this.setSessionOwner?.(hostId, t.id, owner)
+            } else if (hostSupportsIsolation && this.sessionOwners?.has(`${hostId}:${t.id}`)) {
+              // Host is authoritative for desktop session ownership; clear stale owner after transfer-to-admin
+              this.setSessionOwner?.(hostId, t.id, '')
             }
           }
         }
         urgentStateTransition = Boolean(this.detectAndTriggerWebPush(hostId, hostName, effectiveBridgeState))
+      }
+    }
+    if (
+      Array.isArray(record.pendingTransferMemberIds)
+      && record.pendingTransferMemberIds.length > 0
+      && Array.isArray(payload.commandResults)
+      && payload.commandResults.length > 0
+    ) {
+      const doneTransfers = new Set()
+      for (const res of payload.commandResults) {
+        if (res?.ok && res.type === 'member_transfer_to_admin' && res.memberId) {
+          doneTransfers.add(String(res.memberId).trim())
+        }
+      }
+      if (doneTransfers.size > 0) {
+        record.pendingTransferMemberIds = record.pendingTransferMemberIds.filter(id => !doneTransfers.has(id))
       }
     }
 

@@ -3467,21 +3467,23 @@ export class HubAgent {
       switch (type) {
         case 'member_transfer_to_admin': {
           const out = this.memberIsolation.transferMemberSessionsToAdmin(cmd.memberId, cmd.memberSlug)
-          this.lastAgyScanAt = 0
-          this.lastExternalScanAt = 0
-          this._lastBridgeStateSig = ''
-          this.scheduleFollowUpTick?.(150)
-          return out
+          this.forceRefreshDshNextTick = true
+          this.outboundTaskCache?.clear?.()
+          await this.refreshDshStats(true).catch(() => {})
+          this.resetHeartbeatSyncAnchor()
+          this.scheduleFollowUpTick?.(80)
+          return { ...out, type: 'member_transfer_to_admin' }
         }
         case 'member_purge': {
           const out = this.memberIsolation.purgeMemberData(cmd.memberId, cmd.memberSlug, {
             deleteWorkspaceFiles: Boolean(cmd.deleteWorkspaceFiles),
           })
-          this.lastAgyScanAt = 0
-          this.lastExternalScanAt = 0
-          this._lastBridgeStateSig = ''
-          this.scheduleFollowUpTick?.(150)
-          return out
+          this.forceRefreshDshNextTick = true
+          this.outboundTaskCache?.clear?.()
+          await this.refreshDshStats(true).catch(() => {})
+          this.resetHeartbeatSyncAnchor()
+          this.scheduleFollowUpTick?.(80)
+          return { ...out, type: 'member_purge' }
         }
         case 'export_snapshot': {
           const { buffer, meta } = await createSnapshotBuffer(this.config.dshHome, {

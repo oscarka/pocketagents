@@ -99,8 +99,12 @@ function ensureMemberI18nRegistered() {
     [/^🗂 已移除「(.+)」并立即下线（可在下方归档中恢复、移交对话或彻底清除）$/, '🗂 Archived "$1" & signed out (restore, transfer chats, or purge below)'],
     [/^♻️ 已恢复成员「(.+)」，原历史对话已重新可见$/, '♻️ Restored "$1" — previous chats are visible again'],
     [/^📥 已将「(.+)」的历史对话移交到管理员列表$/, '📥 Transferred "$1"\'s chats to Admin list'],
+    [/^📥 已将「(.+)」的历史对话移交到管理员列表（另有 (\d+) 条命令行对话将在电脑同步后自动迁入）$/, '📥 Transferred "$1"\'s chats to Admin ($2 CLI chats will arrive once computer syncs)'],
     [/^🗑 已彻底清除「(.+)」的归档与历史对话$/, '🗑 Permanently purged "$1" and historical chats'],
     [/^🗂 已移除成员归档 \((\d+)\)$/, '🗂 Archived Members ($1)'],
+    [/^已删成员 \(([^)]+)\)$/, 'Deleted member ($1)'],
+    [/^(\d+) 位成员 · (\d+) 归档$/, '$1 members · $2 archived'],
+    [/^(\d+) 项归档待处理$/, '$1 archived'],
     [/^(\d+) 条保留对话 · 移除于 (.+)$/, '$1 chats · Archived $2'],
     [/^(\d+) 条遗留对话 · 可认领给我或彻底清除$/, '$1 legacy orphan chats · Claim or purge'],
     [/^📋 已复制 (.+) 的专属登录密码$/, '📋 Copied password for $1'],
@@ -1016,7 +1020,11 @@ export function createMemberManagementController(deps = {}) {
   }
 
   async function rotateMemberPasswordAction(memberId, memberName) {
-    if (!confirmFn(`确定要重置「${memberName || memberId}」的专属密码吗？\n重置后对方之前已登录的手机会立即下线，需要用新密码或新二维码重新登录。`)) {
+    const isEn = getLangPref() === 'en';
+    const msg = isEn
+      ? `Reset the password for "${memberName || memberId}"?\nAll signed-in devices will be signed out immediately and must re-login with the new password or QR code.`
+      : `确定要重置「${memberName || memberId}」的专属密码吗？\n重置后对方之前已登录的手机会立即下线，需要用新密码或新二维码重新登录。`;
+    if (!confirmFn(msg)) {
       return;
     }
     try {
@@ -1041,7 +1049,11 @@ export function createMemberManagementController(deps = {}) {
   }
 
   async function deleteMemberAction(memberId, memberName) {
-    if (!confirmFn(`确定要移除共享成员「${memberName || memberId}」吗？\n\n移除后对方设备将立即下线、密码立刻失效，账号会收进下方「已移除成员归档」：\n• 手滑误删随时可一键恢复\n• 可将 Ta 的历史对话移交给管理员接管\n• 也可选择彻底清除不留残留`)) {
+    const isEn = getLangPref() === 'en';
+    const confirmMsg = isEn
+      ? `Archive shared member "${memberName || memberId}"?\n\nTheir devices will be signed out and password revoked immediately. You can still:\n• Restore the member anytime if removed by mistake\n• Transfer their chat history to your Admin list\n• Permanently purge their record and chats`
+      : `确定要移除共享成员「${memberName || memberId}」吗？\n\n移除后对方设备将立即下线、密码立刻失效，账号会收进下方「已移除成员归档」：\n• 手滑误删随时可一键恢复\n• 可将 Ta 的历史对话移交给管理员接管\n• 也可选择彻底清除不留残留`;
+    if (!confirmFn(confirmMsg)) {
       return;
     }
     try {
@@ -1050,7 +1062,7 @@ export function createMemberManagementController(deps = {}) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        showToast('❌ ' + (data?.error || '移除失败'));
+        showToast('❌ ' + (data?.error || (isEn ? 'Failed to archive member' : '移除失败')));
         return;
       }
       archivedSectionExpanded = true;
@@ -1059,11 +1071,12 @@ export function createMemberManagementController(deps = {}) {
       await fetchState({ forceFresh: true });
       renderSettingsTab();
     } catch (err) {
-      showToast('❌ 移除失败：' + (err?.message || err));
+      showToast('❌ ' + (isEn ? 'Archive failed: ' : '移除失败：') + (err?.message || err));
     }
   }
 
   async function restoreMemberAction(memberId, memberName) {
+    const isEn = getLangPref() === 'en';
     try {
       const res = await apiFetch(`/api/members/${encodeURIComponent(memberId)}/restore`, {
         method: 'POST',
@@ -1071,7 +1084,7 @@ export function createMemberManagementController(deps = {}) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        showToast('❌ ' + (data?.error || '恢复失败'));
+        showToast('❌ ' + (data?.error || (isEn ? 'Failed to restore member' : '恢复失败')));
         return;
       }
       showToast(`♻️ 已恢复成员「${memberName}」，原历史对话已重新可见`);
@@ -1079,12 +1092,16 @@ export function createMemberManagementController(deps = {}) {
       await fetchState({ forceFresh: true });
       renderSettingsTab();
     } catch (err) {
-      showToast('❌ 恢复失败：' + (err?.message || err));
+      showToast('❌ ' + (isEn ? 'Restore failed: ' : '恢复失败：') + (err?.message || err));
     }
   }
 
   async function transferMemberToAdminAction(memberId, memberName) {
-    if (!confirmFn(`确定要将「${memberName || memberId}」的历史对话移交给管理员吗？\n\n移交后，Ta 之前的对话会出现在你的管理员对话列表中，你可以继续查看、对话或手动删除。`)) {
+    const isEn = getLangPref() === 'en';
+    const confirmMsg = isEn
+      ? `Transfer "${memberName || memberId}"'s chat history to Admin?\n\nTheir chats will move into your Admin chat list so you can view, continue, or delete them.`
+      : `确定要将「${memberName || memberId}」的历史对话移交给管理员吗？\n\n移交后，Ta 之前的对话会出现在你的管理员对话列表中，你可以继续查看、对话或手动删除。`;
+    if (!confirmFn(confirmMsg)) {
       return;
     }
     try {
@@ -1094,23 +1111,33 @@ export function createMemberManagementController(deps = {}) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        showToast('❌ ' + (data?.error || '移交失败'));
+        showToast('❌ ' + (data?.error || (isEn ? 'Transfer failed' : '移交失败')));
         return;
       }
-      showToast(`📥 已将「${memberName}」的历史对话移交到管理员列表`);
+      const pendingCli = Number(data.pendingCliTransferCount || 0);
+      showToast(
+        pendingCli > 0
+          ? `📥 已将「${memberName}」的历史对话移交到管理员列表（另有 ${pendingCli} 条命令行对话将在电脑同步后自动迁入）`
+          : `📥 已将「${memberName}」的历史对话移交到管理员列表`,
+      );
       invalidateSettingsKey();
       await fetchState({ forceFresh: true });
       renderSettingsTab();
     } catch (err) {
-      showToast('❌ 移交失败：' + (err?.message || err));
+      showToast('❌ ' + (isEn ? 'Transfer failed: ' : '移交失败：') + (err?.message || err));
     }
   }
 
   async function purgeMemberAction(memberId, memberName, workspaceSlug = '') {
-    const folderNote = workspaceSlug
-      ? `\n\n（注：电脑硬盘上的专属文件夹 PocketAgents-Shared/${workspaceSlug} 默认保留以防误删；对话记录和隔离抽屉将被彻底清理，不可恢复。）`
-      : '\n\n（清理后归档记录与历史隔离对话将彻底清除，不可恢复。）';
-    if (!confirmFn(`确定要彻底清除「${memberName || memberId}」吗？${folderNote}`)) {
+    const isEn = getLangPref() === 'en';
+    const confirmMsg = isEn
+      ? (workspaceSlug
+          ? `Permanently purge "${memberName || memberId}"?\n\n(Note: folder PocketAgents-Shared/${workspaceSlug} stays on disk to prevent accidental data loss; archived profile and isolated chat history will be permanently removed.)`
+          : `Permanently purge "${memberName || memberId}"?\n\n(Archived record and isolated chat history will be permanently removed and cannot be undone.)`)
+      : (workspaceSlug
+          ? `确定要彻底清除「${memberName || memberId}」吗？\n\n（注：电脑硬盘上的专属文件夹 PocketAgents-Shared/${workspaceSlug} 默认保留以防误删；对话记录和隔离抽屉将被彻底清理，不可恢复。）`
+          : `确定要彻底清除「${memberName || memberId}」吗？\n\n（清理后归档记录与历史隔离对话将彻底清除，不可恢复。）`);
+    if (!confirmFn(confirmMsg)) {
       return;
     }
     try {
@@ -1120,7 +1147,7 @@ export function createMemberManagementController(deps = {}) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        showToast('❌ ' + (data?.error || '清除失败'));
+        showToast('❌ ' + (data?.error || (isEn ? 'Purge failed' : '清除失败')));
         return;
       }
       showToast(`🗑 已彻底清除「${memberName}」的归档与历史对话`);
@@ -1128,12 +1155,13 @@ export function createMemberManagementController(deps = {}) {
       await fetchState({ forceFresh: true });
       renderSettingsTab();
     } catch (err) {
-      showToast('❌ 清除失败：' + (err?.message || err));
+      showToast('❌ ' + (isEn ? 'Purge failed: ' : '清除失败：') + (err?.message || err));
     }
   }
 
   function logoutCurrentMember() {
-    if (!confirmFn('确定要退出当前登录吗？')) return;
+    const isEn = getLangPref() === 'en';
+    if (!confirmFn(isEn ? 'Sign out of this account?' : '确定要退出当前登录吗？')) return;
     onMemberLogout();
   }
 

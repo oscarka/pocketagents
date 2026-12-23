@@ -421,12 +421,12 @@ export class MemberIsolationManager {
     return this.markSharedSessionDeleted(sessionId)
   }
 
-  _mergeDirNonDestructive(srcDir, dstDir) {
-    let copied = 0
-    if (!existsSync(srcDir)) return copied
+  _moveDirNonDestructive(srcDir, dstDir) {
+    let moved = 0
+    if (!existsSync(srcDir)) return moved
     try {
       const st = lstatSync(srcDir)
-      if (st.isSymbolicLink() || !st.isDirectory()) return copied
+      if (st.isSymbolicLink() || !st.isDirectory()) return moved
       mkdirSync(dstDir, { recursive: true, mode: 0o700 })
       for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
         if (!entry || entry.isSymbolicLink()) continue
@@ -435,19 +435,27 @@ export class MemberIsolationManager {
         if (entry.isDirectory()) {
           if (!existsSync(dPath)) {
             cpSync(sPath, dPath, { recursive: true, errorOnExist: true, force: false })
-            copied += 1
+            rmSync(sPath, { recursive: true, force: true })
+            moved += 1
           } else {
-            copied += this._mergeDirNonDestructive(sPath, dPath)
+            moved += this._moveDirNonDestructive(sPath, dPath)
+            try {
+              if (readdirSync(sPath).length === 0) rmSync(sPath, { recursive: true, force: true })
+            } catch { }
           }
-        } else if (entry.isFile() && !existsSync(dPath)) {
-          copyFileSync(sPath, dPath)
-          copied += 1
+        } else if (entry.isFile()) {
+          if (!existsSync(dPath)) {
+            copyFileSync(sPath, dPath)
+            moved += 1
+          }
+          // Always remove from member's isolated drawer after migration so restoring the member never duplicates chats
+          try { rmSync(sPath, { force: true }) } catch { }
         }
       }
     } catch {
       // best effort non-destructive session migration
     }
-    return copied
+    return moved
   }
 
   transferMemberSessionsToAdmin(memberId = '', memberSlug = '') {
@@ -480,16 +488,16 @@ export class MemberIsolationManager {
     if (changedRegistry) {
       this._persistSharedSessionOwners()
     }
-    // 2. Non-destructively migrate isolated CLI sessions (DSH / Claude / Codex) into host Admin homes
+    // 2. Move isolated CLI sessions (DSH / Claude / Codex) into host Admin homes (never leaving duplicates behind)
     const membersRoot = resolve(this.baseDshHome, 'members')
     const memberDshHome = resolve(membersRoot, cleanId)
     let transferredCliCount = 0
     if (memberDshHome.startsWith(`${membersRoot}${sep}`) && existsSync(memberDshHome)) {
-      transferredCliCount += this._mergeDirNonDestructive(
+      transferredCliCount += this._moveDirNonDestructive(
         join(memberDshHome, 'sessions'),
         join(this.baseDshHome, 'sessions'),
       )
-      // Merge custom session titles without overwriting Admin's titles
+      // Merge custom session titles without overwriting Admin's titles, then clear migrated keys from member file
       try {
         const memTitlesFile = join(memberDshHome, 'session-titles.json')
         const hostTitlesFile = join(this.baseDshHome, 'session-titles.json')
@@ -509,15 +517,16 @@ export class MemberIsolationManager {
           if (merged) {
             writeFileSync(hostTitlesFile, JSON.stringify(hostTitles, null, 2), { encoding: 'utf8', mode: 0o600 })
           }
+          try { rmSync(memTitlesFile, { force: true }) } catch { }
         }
       } catch { }
       const hostClaudeHome = process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), '.claude')
-      transferredCliCount += this._mergeDirNonDestructive(
+      transferredCliCount += this._moveDirNonDestructive(
         join(memberDshHome, 'claude-home', 'projects'),
         join(hostClaudeHome, 'projects'),
       )
       const hostCodexHome = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(homedir(), '.codex')
-      transferredCliCount += this._mergeDirNonDestructive(
+      transferredCliCount += this._moveDirNonDestructive(
         join(memberDshHome, 'codex-home', 'sessions'),
         join(hostCodexHome, 'sessions'),
       )
@@ -525,6 +534,7 @@ export class MemberIsolationManager {
     }
     return {
       ok: true,
+      type: 'member_transfer_to_admin',
       memberId: cleanId,
       memberSlug: String(memberSlug || ''),
       transferredDesktopCount,
@@ -1179,7 +1189,19 @@ export class MemberIsolationManager {
     const memberId = String(cmd.ownerMemberId ?? '').trim()
     const memberSlug = String(cmd.memberSlug ?? '').trim()
     const memberPermMode = String(cmd.memberPermissionMode ?? 'sandbox_auto').trim()
-    const ctx = this.ensureMemberContext(memberId, memberSlug, memberPermMode, { instantiateRunners: true })
+    if (!isSafeMemberId(memberId)) {
+      return { ok: false, statusCode: 403, error: '无效的成员身份' }
+    }
+    const assignedSpec = this.assignedMembers.get(memberId)
+    if (!assignedSpec || !assignedSpec.enabled) {
+      return {
+        ok: false,
+        statusCode: 403,
+        ownerMemberId: memberId,
+        error: '该共享成员权限已被暂停或移除，拒绝执行排队指令',
+      }
+    }
+    const ctx = this.ensureMemberContext(assignedSpec, memberSlug, memberPermMode, { instantiateRunners: true })
     if (!ctx) {
       return { ok: false, error: '无效的成员隔离环境' }
     }

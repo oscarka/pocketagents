@@ -79,7 +79,7 @@ test('v1.2.22 P0 Confinement: blocks rg/fd/sort exec flags, leading env vars, .g
     assert.equal(safeRes.autoApprove, true)
     assert.equal(safeRes.hardDenied, false)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
   }
 })
 
@@ -164,7 +164,7 @@ test('v1.2.22 P0 Bypass Fixes: answers:[] cannot bypass MEMBER_CONFINEMENT_DENIE
     assert.equal(adapterSawAllow, false)
     mgr.shutdown()
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
   }
 })
 
@@ -319,6 +319,6 @@ test('v1.2.23 Hub restart recovery: drops persisted _lastBridgeStateSig to force
     assert.equal(pinnedTask.wireTruncated, true)
     assert.equal(isLikelyTruncatedReplyText(pinnedTask.transcript), true)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
   }
 })

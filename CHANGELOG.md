@@ -2,6 +2,22 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.28] - 2026-12-23
+
+### Security & Fixed
+
+- **彻底封堵归档移交/彻底清除的心跳竞态与刷新失效**：
+  - `hub/core/session-sync.js` 与 `hub/core/member-access.js` 新增持久化的 `purgedMemberIds` 墓碑与每主机 `pendingTransferMemberIds` 竞态屏障：旧心跳或离线重连首包绝不会再让已清除成员“诈尸”成遗留卡片，也不会把刚移交给管理员的对话重新认回旧成员或被后续恢复抢回；主机确认完成移交后，Hub 同步清除对应 `sessionOwners` 脏记录。
+  - `dsh-feishu/lib/hub-agent.js` 修复 `member_transfer_to_admin` / `member_purge` 完成后使用真实的 `refreshDshStats(true)` + `resetHeartbeatSyncAnchor()` + `outboundTaskCache.clear()` 强制立即回推最新状态。
+- **彻底堵住离线排队成员指令绕过踢人/暂停的安全漏洞**：
+  - Hub 在暂停、移除、彻底清除成员及移除成员绑定电脑时，立即清理 `host.commands` 与 `approvalLedger` 中该成员全部未执行排队指令。
+  - 电脑端 `dsh-feishu/lib/member-isolation.js` `executeMemberCommand` 在创建任何目录前强制二次校验 `assignedMembers` 启用状态，已停用/已移除成员的残留指令直接返回 `403` 且绝不重建目录。
+- **修复 DSH / Claude / Codex 移交重复副本与离线假对话**：
+  - 电脑端 `transferMemberSessionsToAdmin` 将 CLI 历史文件改为真正的移动（`_moveDirNonDestructive`），恢复成员不再出现“一人一份”双副本；Hub 侧移交不再把未迁移的 `m_<memberId>__` 前缀任务暴露进管理员列表，待电脑在线迁入后自动以正常原生 ID 呈现。
+- **修复旧电脑解绑后历史遗留卡片 404 删不掉及 4 处体验细节**：
+  - `removeHost` 同步清理对应 `sessionOwners`，`purgeMember` 支持清理已解绑旧主机残留的 `sessionOwners` 记录。
+  - `restoreMember` 重置 `transferredToAdminAt = 0`（防止二次移除误亮已移交绿标）；移交对话同步释放对应待审批卡片 `ownerMemberId`；设置页「共享电脑给他人」右侧值在存在归档/遗留时提示「N 项归档待处理 / M 位成员 · N 归档」；补全英文版移除/移交/彻底清除确认弹窗及「已删成员」翻译。
+
 ## [1.2.27] - 2026-12-23
 
 ### Added

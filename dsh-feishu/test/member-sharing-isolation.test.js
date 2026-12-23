@@ -1962,3 +1962,185 @@ test('v1.2.27 Archived Members Bin: soft-archive, restore, transfer-to-admin, pu
   assert.equal(translateZhStringToEn('📥 移交对话给我'), '📥 Transfer Chats to Me')
   assert.equal(translateZhStringToEn('🗑 彻底清除'), '🗑 Purge Permanently')
 })
+
+test('v1.2.28 audit regressions: heartbeat race barriers, offline queued cmd revocation, CLI move-not-copy, deleted-host orphan purge & UX/i18n', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'pa-v1228-audit-'))
+  const stateFile = join(tmpRoot, 'hub-state.json')
+  const baseDshHome = join(tmpRoot, 'dsh-home')
+  const sharedRoot = join(tmpRoot, 'PocketAgents-Shared')
+
+  const { hub, req } = makeHubHarness({ stateFile })
+  const bob = (await req('POST', '/api/members', {
+    body: {
+      name: 'Bob',
+      allowedHostIds: ['mac-mini'],
+      allowedHarnesses: ['antigravity-ide', 'workbuddy', 'dsh'],
+      permissionMode: 'sandbox_auto',
+    },
+  })).json.member
+  const bobLogin = (await req('POST', '/api/auth/verify', { token: bob.accessPassword, body: { deviceId: 'bob-dev-1' } })).json
+
+  // Seed online host with desktop session + pending approval + prefixed CLI session
+  const cliSid = prefixMemberSessionId(bob.id, 'dsh-sess-99')
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      agentVersion: '1.2.28',
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: 'agy-ide:bob-app', harness: 'antigravity-ide', title: 'Bob 待审批任务', status: 'approval', ownerMemberId: bob.id },
+        { id: cliSid, harness: 'dsh', title: 'Bob CLI 任务', status: 'idle', ownerMemberId: bob.id },
+      ],
+      approvals: [
+        { code: 'AGY-BOB-01', agentId: 'agy-ide:bob-app', title: '运行测试', ownerMemberId: bob.id },
+      ],
+    },
+  })
+
+  // --- #2: Offline queued commands MUST be pruned on pause/archive/purge, and host MUST refuse disabled/removed member ---
+  const qOffline = hub.queueCommand('mac-mini', {
+    type: 'new_session',
+    harness: 'dsh',
+    prompt: 'stealth offline task',
+    ownerMemberId: bob.id,
+    memberSlug: bob.workspaceFolderName,
+  })
+  assert.equal(qOffline.ok, true)
+  assert.equal(hub.hosts.get('mac-mini').commands.some(c => c.ownerMemberId === bob.id), true)
+  // Pause member -> queued commands immediately pruned!
+  assert.equal((await req('PATCH', `/api/members/${bob.id}`, { body: { enabled: false } })).status, 200)
+  assert.equal(hub.hosts.get('mac-mini').commands.some(c => c.ownerMemberId === bob.id), false, 'Pausing member must prune queued offline commands')
+  assert.equal((await req('PATCH', `/api/members/${bob.id}`, { body: { enabled: true } })).status, 200)
+
+  // Host-side executeMemberCommand MUST reject removed/disabled member without recreating directories!
+  const iso = new MemberIsolationManager({ baseDshHome, sharedWorkspacesRoot: sharedRoot })
+  iso.syncAssignedMembers([{ id: bob.id, name: 'Bob', slug: bob.workspaceFolderName, enabled: false, allowedHarnesses: ['dsh'] }])
+  const blockedDisabled = await iso.executeMemberCommand({
+    type: 'new_session',
+    harness: 'dsh',
+    prompt: 'should fail',
+    ownerMemberId: bob.id,
+    memberSlug: bob.workspaceFolderName,
+  })
+  assert.equal(blockedDisabled.ok, false)
+  assert.equal(blockedDisabled.statusCode, 403)
+  assert.equal(existsSync(join(baseDshHome, 'members', bob.id)), false, 'Rejected disabled member must NOT create member drawer on disk')
+
+  // --- #1 & #3 & #5b: Archive -> Transfer (with pending approval + CLI session) -> In-flight stale heartbeat race -> Restore ---
+  assert.equal((await req('DELETE', `/api/members/${bob.id}`)).status, 200)
+  const trRes = await req('POST', `/api/members/${bob.id}/transfer-to-admin`, { body: {} })
+  assert.equal(trRes.status, 200)
+  assert.equal(trRes.json.pendingCliTransferCount, 1, 'Prefixed CLI task must wait for host migration instead of exposing broken m_ ID')
+
+  // Desktop task AND its pending approval are immediately visible to Admin, while broken m_ CLI ID is NOT exposed
+  const trCmd = hub.hosts.get('mac-mini').commands.find(c => c.type === 'member_transfer_to_admin')
+  assert.ok(trCmd, 'transfer-to-admin must queue member_transfer_to_admin command')
+  const adminAfterTr = hub.getFullState().hosts[0].bridgeState
+  assert.equal(adminAfterTr.tasks.some(t => t.id === 'agy-ide:bob-app'), true)
+  assert.equal(adminAfterTr.tasks.some(t => t.id === cliSid), false, 'Admin list must NOT expose broken m_<id>__ CLI task before host migration')
+  assert.equal(adminAfterTr.approvals.some(a => a.code === 'AGY-BOB-01'), true, 'Pending approval of transferred desktop task must appear in Admin approvals')
+
+  // Simulate an in-flight STALE heartbeat arriving BEFORE host runs member_transfer_to_admin!
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    supportsCommandAck: true,
+    bridgeState: {
+      agentVersion: '1.2.28',
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: 'agy-ide:bob-app', harness: 'antigravity-ide', title: 'Bob 待审批任务', status: 'approval', ownerMemberId: bob.id },
+        { id: cliSid, harness: 'dsh', title: 'Bob CLI 任务', status: 'idle', ownerMemberId: bob.id },
+      ],
+      approvals: [
+        { code: 'AGY-BOB-01', agentId: 'agy-ide:bob-app', title: '运行测试', ownerMemberId: bob.id },
+      ],
+    },
+  })
+  assert.equal(hub.getFullState().hosts[0].bridgeState.tasks.some(t => t.id === 'agy-ide:bob-app'), true, 'Stale in-flight heartbeat must NOT make transferred chat vanish')
+  assert.equal(hub.sessionOwners.has(`mac-mini:agy-ide:bob-app`), false, 'Stale heartbeat must NOT re-write sessionOwners during pending transfer')
+
+  // Host completes transfer and reports post-transfer heartbeat (unowned desktop + migrated unprefixed DSH session)
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    supportsCommandAck: true,
+    ackedCommandIds: [trCmd.id],
+    commandResults: [{ id: trCmd.id, ok: true, type: 'member_transfer_to_admin', memberId: bob.id }],
+    bridgeState: {
+      agentVersion: '1.2.28',
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: 'agy-ide:bob-app', harness: 'antigravity-ide', title: 'Bob 待审批任务', status: 'idle' },
+        { id: 'dsh-sess-99', harness: 'dsh', title: 'Bob CLI 任务', status: 'idle' },
+      ],
+      approvals: [],
+    },
+  })
+  assert.equal((hub.hosts.get('mac-mini').pendingTransferMemberIds || []).includes(bob.id), false)
+  assert.equal(hub.getFullState().hosts[0].bridgeState.tasks.some(t => t.id === 'dsh-sess-99'), true)
+
+  // #5a: Restore Bob -> resets transferredToAdminAt=0, and Bob does NOT steal back transferred agy-ide:bob-app!
+  const restoreBob = await req('POST', `/api/members/${bob.id}/restore`, { body: {} })
+  assert.equal(restoreBob.status, 200)
+  assert.equal(restoreBob.json.member.transferredToAdminAt, 0, 'restoreMember must clear transferredToAdminAt so a second archive never shows stale badge')
+  const bobRelogin = (await req('POST', '/api/auth/verify', { token: bob.accessPassword, body: { deviceId: 'bob-dev-2' } })).json
+  const bobState = (await req('GET', '/api/state', { token: bobRelogin.deviceToken })).json
+  assert.equal(bobState.hosts[0].bridgeState.tasks.some(t => t.id === 'agy-ide:bob-app'), false, 'Restored member must NOT reclaim already-transferred chats')
+
+  // --- #3a: Host CLI transfer MOVES files out of member drawer (no duplicate copy left behind!) ---
+  const bobDshFile = join(baseDshHome, 'members', bob.id, 'sessions', 'proj_b', 'sess-99.json')
+  mkdirSync(join(baseDshHome, 'members', bob.id, 'sessions', 'proj_b'), { recursive: true })
+  writeFileSync(bobDshFile, JSON.stringify({ id: 'sess-99' }))
+  const moveOut = iso.transferMemberSessionsToAdmin(bob.id, bob.workspaceFolderName)
+  assert.equal(moveOut.ok, true)
+  assert.equal(existsSync(join(baseDshHome, 'sessions', 'proj_b', 'sess-99.json')), true, 'Moved CLI session must exist in Admin home')
+  assert.equal(existsSync(bobDshFile), false, 'Moved CLI session must be removed from member drawer so restore never creates duplicate copies')
+
+  // --- #1c: Purge member -> persisted purgedMemberIds prevents stale/reconnecting heartbeat from resurrecting orphan card ---
+  assert.equal((await req('DELETE', `/api/members/${bob.id}`)).status, 200)
+  assert.equal((await req('POST', `/api/members/${bob.id}/purge`, { body: {} })).status, 200)
+  await hub.persist()
+  const hubAfterRestart = new HubCore({ stateFile, tokenSecret: ADMIN_TOKEN })
+  await hubAfterRestart.init()
+  hubAfterRestart.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      agentVersion: '1.2.28',
+      supportsMemberIsolation: true,
+      tasks: [{ id: 'agy-ide:bob-ghost', harness: 'antigravity-ide', title: 'Ghost', status: 'idle', ownerMemberId: bob.id }],
+      approvals: [],
+    },
+  })
+  assert.equal(hubAfterRestart.listOrphanMembersForAdmin().some(o => o.id === bob.id), false, 'Purged member must NEVER resurrect as orphan card on stale/reconnecting heartbeat')
+  assert.equal(hubAfterRestart.sessionOwners.has('mac-mini:agy-ide:bob-ghost'), false)
+
+  // --- #4: Orphan sessionOwners from an already-deleted/unbound host can be purged cleanly (no 404!) & removeHost cleans sessionOwners ---
+  hub.sessionOwners.set('ghost-deleted-host:agy-ide:old1', 'mem_aabbccdd')
+  assert.equal(hub.listOrphanMembersForAdmin().some(o => o.id === 'mem_aabbccdd'), true)
+  const purgeOrphanUnbound = await req('POST', '/api/members/mem_aabbccdd/purge', { body: {} })
+  assert.equal(purgeOrphanUnbound.status, 200, 'Purging orphan from already-removed host must succeed instead of 404')
+  assert.equal(hub.listOrphanMembersForAdmin().some(o => o.id === 'mem_aabbccdd'), false)
+
+  hub.sessionOwners.set('mac-mini:agy-ide:cleanup-on-remove', 'mem_11223344')
+  hub.removeHost('mac-mini')
+  assert.equal(hub.sessionOwners.has('mac-mini:agy-ide:cleanup-on-remove'), false, 'removeHost must clean sessionOwners for deleted host')
+
+  // --- #5d: EN i18n translations for new badge labels, orphan names & EN confirm prompts ---
+  assert.equal(translateZhStringToEn('已删成员 (mem_aabbcc)'), 'Deleted member (mem_aabbcc)')
+  assert.equal(translateZhStringToEn('2 位成员 · 1 归档'), '2 members · 1 archived')
+  assert.equal(translateZhStringToEn('3 项归档待处理'), '3 archived')
+  const seenConfirms = []
+  const enCtrl = createMemberManagementController({
+    getHubState: () => ({ hosts: [], members: [], archivedMembers: [], orphanMembers: [] }),
+    getLangPref: () => 'en',
+    confirmFn: msg => { seenConfirms.push(msg); return false },
+  })
+  await enCtrl.deleteMemberAction('mem_x1', 'Alice')
+  await enCtrl.transferMemberToAdminAction('mem_x1', 'Alice')
+  await enCtrl.purgeMemberAction('mem_x1', 'Alice', 'alice-1')
+  assert.equal(seenConfirms.length, 3)
+  assert.ok(seenConfirms.every(m => !/[\u4e00-\u9fff]/.test(m)), `EN confirm dialogs must not contain Chinese: ${seenConfirms.join(' | ')}`)
+})

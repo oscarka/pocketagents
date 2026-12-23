@@ -213,6 +213,9 @@ test('v1219 3: Shared Member resolves DSHHL-A-* headless tool approvals over iso
       baseWorkspacesRoot: join(tmp, 'member-workspaces'),
       logger: { info() {}, warn() {}, error() {} },
     })
+    mgr.syncAssignedMembers([
+      { id: memberId, name: 'Alice', slug: 'alice', enabled: true, allowedHarnesses: ['dsh'], permissionMode: 'sandbox_auto' },
+    ])
     const ctx = mgr.ensureMemberContext(memberId, 'alice', 'sandbox_auto', { instantiateRunners: false })
     const code = 'DSHHL-A-MEM001-CALL88'
     await upsertPendingDshInteraction(ctx.dshHome, {

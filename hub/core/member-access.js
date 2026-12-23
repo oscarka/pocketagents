@@ -471,6 +471,7 @@ export const memberAccessMethods = {
     const orphans = []
     for (const [ownerId, st] of statsByMember.entries()) {
       if (!ownerId || this.members?.has(ownerId)) continue
+      if (this.purgedMemberIds?.has(ownerId)) continue
       if (st.sessionCount <= 0) continue
       orphans.push({
         id: ownerId,
@@ -615,7 +616,14 @@ export const memberAccessMethods = {
     existing.updatedAt = now
 
     if (justDisabled) {
+      this._prunePendingMemberCommands(cleanId)
       this._disconnectMemberSseStreams(cleanId, 'member_disabled')
+    } else if (patch.allowedHostIds !== undefined) {
+      const nextHostSet = new Set(existing.allowedHostIds || [])
+      const removedHosts = [...prevHosts].filter(hId => !nextHostSet.has(hId))
+      if (removedHosts.length > 0) {
+        this._prunePendingMemberCommands(cleanId, { onlyHostIds: removedHosts })
+      }
     }
     const touchedHosts = new Set([...prevHosts, ...(existing.allowedHostIds || [])])
     for (const hId of touchedHosts) {
@@ -696,6 +704,25 @@ export const memberAccessMethods = {
     return { ok: true, memberId: cleanId, revokedCount }
   },
 
+  _prunePendingMemberCommands(cleanId, { onlyHostIds = null } = {}) {
+    const hostFilter = Array.isArray(onlyHostIds) && onlyHostIds.length > 0 ? new Set(onlyHostIds) : null
+    let prunedCount = 0
+    for (const host of this.hosts?.values() || []) {
+      if (hostFilter && !hostFilter.has(host.hostId)) continue
+      if (Array.isArray(host.commands) && host.commands.length > 0) {
+        const before = host.commands.length
+        host.commands = host.commands.filter(c => !c || String(c.ownerMemberId || '').trim() !== cleanId)
+        prunedCount += before - host.commands.length
+      }
+    }
+    for (const [key, entry] of [...(this.approvalLedger?.entries() || [])]) {
+      if (String(entry?.ownerMemberId || '').trim() !== cleanId) continue
+      if (hostFilter && !hostFilter.has(entry.hostId)) continue
+      this.approvalLedger.delete(key)
+    }
+    return prunedCount
+  },
+
   _cleanupMemberPins(cleanId) {
     const deletedSessionIds = new Set()
     for (const [sessKey, owner] of this.sessionOwners?.entries() || []) {
@@ -771,6 +798,7 @@ export const memberAccessMethods = {
     existing.archivedAt = now
     existing.updatedAt = now
     this.revokeMemberDevices(cleanId, { skipPersist: true })
+    this._prunePendingMemberCommands(cleanId)
     // Remove push subscriptions belonging to this member
     for (const [ep, sub] of this.pushSubscriptions?.entries() || []) {
       if (sub?.ownerMemberId === cleanId) this.pushSubscriptions.delete(ep)
@@ -808,11 +836,20 @@ export const memberAccessMethods = {
     }
     const now = this.now()
     existing.archivedAt = 0
+    existing.transferredToAdminAt = 0
     existing.enabled = true
     existing.updatedAt = now
     const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
     for (const hId of affectedHosts) {
-      if (this.hosts.has(hId)) this.emitHostCommand(hId, (this.hosts.get(hId)?.commands || []).length)
+      const host = this.hosts.get(hId)
+      if (!host) continue
+      if (Array.isArray(host.pendingTransferMemberIds)) {
+        host.pendingTransferMemberIds = host.pendingTransferMemberIds.filter(id => id !== cleanId)
+      }
+      if (Array.isArray(host.commands)) {
+        host.commands = host.commands.filter(c => !(c?.type === 'member_transfer_to_admin' && c.memberId === cleanId))
+      }
+      this.emitHostCommand(hId, (host.commands || []).length)
     }
     void this.persist()
     this.emitStateChange('member_restored')
@@ -833,7 +870,10 @@ export const memberAccessMethods = {
       return { ok: false, statusCode: 400, error: '请先移除该成员进入归档，再将历史对话移交给管理员' }
     }
     const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
+    this._prunePendingMemberCommands(cleanId)
     let transferredCount = 0
+    let pendingCliTransferCount = 0
+    const cliPrefix = `m_${cleanId}__`
     for (const [sessKey, owner] of [...(this.sessionOwners?.entries() || [])]) {
       if (owner === cleanId) {
         this.sessionOwners.delete(sessKey)
@@ -841,13 +881,47 @@ export const memberAccessMethods = {
       }
     }
     for (const host of this.hosts?.values() || []) {
-      const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
-      for (const t of tasks) {
-        if (t && String(t.ownerMemberId || '').trim() === cleanId) {
-          delete t.ownerMemberId
-          delete t.memberWorkspaceRoot
-          if (existing?.name) t.transferredFromMemberName = existing.name
-          transferredCount += 1
+      let hostMutated = false
+      if (Array.isArray(host?.bridgeState?.tasks)) {
+        const nextTasks = []
+        for (const t of host.bridgeState.tasks) {
+          if (t && String(t.ownerMemberId || '').trim() === cleanId) {
+            hostMutated = true
+            // Prefixed CLI sessions (`m_<memberId>__*`) cannot be operated under Admin until the host
+            // moves them into Admin's home and reports their real unprefixed IDs.
+            if (String(t.id || '').startsWith(cliPrefix)) {
+              pendingCliTransferCount += 1
+              continue
+            }
+            delete t.ownerMemberId
+            delete t.memberWorkspaceRoot
+            if (existing?.name) t.transferredFromMemberName = existing.name
+            transferredCount += 1
+          }
+          nextTasks.push(t)
+        }
+        host.bridgeState.tasks = nextTasks
+      }
+      if (Array.isArray(host?.bridgeState?.approvals)) {
+        const nextApprovals = []
+        for (const a of host.bridgeState.approvals) {
+          if (a && String(a.ownerMemberId || '').trim() === cleanId) {
+            hostMutated = true
+            if (String(a.agentId || '').startsWith(cliPrefix)) continue
+            delete a.ownerMemberId
+          }
+          nextApprovals.push(a)
+        }
+        host.bridgeState.approvals = nextApprovals
+      }
+      if (hostMutated) {
+        host._lastBridgeStateSig = ''
+      }
+    }
+    for (const entry of this.approvalLedger?.values() || []) {
+      if (entry && String(entry.ownerMemberId || '').trim() === cleanId) {
+        if (!String(entry.agentId || '').startsWith(cliPrefix)) {
+          delete entry.ownerMemberId
         }
       }
     }
@@ -858,6 +932,13 @@ export const memberAccessMethods = {
     }
     const queuedHostIds = []
     for (const hId of affectedHosts) {
+      const host = this.hosts.get(hId)
+      if (host) {
+        host._lastBridgeStateSig = ''
+        const set = new Set(Array.isArray(host.pendingTransferMemberIds) ? host.pendingTransferMemberIds : [])
+        set.add(cleanId)
+        host.pendingTransferMemberIds = [...set]
+      }
       const q = this.queueCommand?.(hId, {
         type: 'member_transfer_to_admin',
         memberId: cleanId,
@@ -873,6 +954,7 @@ export const memberAccessMethods = {
       transferred: true,
       memberId: cleanId,
       transferredCount,
+      pendingCliTransferCount,
       queuedHostIds,
     }
   },
@@ -884,14 +966,29 @@ export const memberAccessMethods = {
     }
     const existing = this.members?.get(cleanId) || null
     const affectedHosts = this._collectAffectedHostIdsForMember(cleanId, existing)
-    if (!existing && affectedHosts.length === 0) {
+    let hasOrphanSessionOwners = false
+    for (const owner of this.sessionOwners?.values() || []) {
+      if (owner === cleanId) {
+        hasOrphanSessionOwners = true
+        break
+      }
+    }
+    if (!existing && affectedHosts.length === 0 && !hasOrphanSessionOwners) {
       return { ok: false, statusCode: 404, error: '未找到指定成员或遗留记录' }
     }
     const slug = existing?.workspaceFolderName || ''
     if (existing) {
       this.members.delete(cleanId)
     }
+    if (!this.purgedMemberIds) this.purgedMemberIds = new Set()
+    this.purgedMemberIds.add(cleanId)
+    while (this.purgedMemberIds.size > 200) {
+      const oldest = this.purgedMemberIds.values().next().value
+      if (!oldest) break
+      this.purgedMemberIds.delete(oldest)
+    }
     this.revokeMemberDevices(cleanId, { skipPersist: true })
+    this._prunePendingMemberCommands(cleanId)
     for (const [ep, sub] of this.pushSubscriptions?.entries() || []) {
       if (sub?.ownerMemberId === cleanId) this.pushSubscriptions.delete(ep)
     }
@@ -903,19 +1000,27 @@ export const memberAccessMethods = {
       if (owner === cleanId) this.sessionOwners.delete(sessKey)
     }
     for (const host of this.hosts?.values() || []) {
+      let hostMutated = false
       if (Array.isArray(host?.bridgeState?.tasks)) {
+        const before = host.bridgeState.tasks.length
         host.bridgeState.tasks = host.bridgeState.tasks.filter(
           t => !t || String(t.ownerMemberId || '').trim() !== cleanId,
         )
+        if (host.bridgeState.tasks.length !== before) hostMutated = true
       }
       if (Array.isArray(host?.bridgeState?.approvals)) {
+        const before = host.bridgeState.approvals.length
         host.bridgeState.approvals = host.bridgeState.approvals.filter(
           a => !a || String(a.ownerMemberId || '').trim() !== cleanId,
         )
+        if (host.bridgeState.approvals.length !== before) hostMutated = true
       }
+      if (hostMutated) host._lastBridgeStateSig = ''
     }
     const queuedHostIds = []
     for (const hId of affectedHosts) {
+      const host = this.hosts.get(hId)
+      if (host) host._lastBridgeStateSig = ''
       const q = this.queueCommand?.(hId, {
         type: 'member_purge',
         memberId: cleanId,

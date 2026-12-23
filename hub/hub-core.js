@@ -95,6 +95,7 @@ export class HubCore {
     this.pendingDeviceLogins = new Map()
     this.members = new Map()
     this.sessionOwners = new Map()
+    this.purgedMemberIds = new Set()
     this.commandOwnersById = new Map()
     this.memberSseDisconnectors = new Map()
     this.sseListeners = new Set()

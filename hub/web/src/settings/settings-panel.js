@@ -723,7 +723,14 @@ export function createSettingsPanel(deps) {
             >
               <span class="ios-ico blue">${SVG_ICONS.users}</span>
               <span class="ios-row-title">共享电脑给他人</span>
-              <span class="ios-row-val ${(hubState.members || []).length > 0 ? 'tone-green' : 'tone-blue'}">${(hubState.members || []).length > 0 ? `${(hubState.members || []).length} 位成员` : '去开启'}</span>
+              <span class="ios-row-val ${(hubState.members || []).length > 0 ? 'tone-green' : ((hubState.archivedMembers || []).length + (hubState.orphanMembers || []).length) > 0 ? 'tone-amber' : 'tone-blue'}">${(() => {
+                const activeN = (hubState.members || []).length;
+                const archN = (hubState.archivedMembers || []).length + (hubState.orphanMembers || []).length;
+                if (activeN > 0 && archN > 0) return `${activeN} 位成员 · ${archN} 归档`;
+                if (activeN > 0) return `${activeN} 位成员`;
+                if (archN > 0) return `${archN} 项归档待处理`;
+                return '去开启';
+              })()}</span>
               <span class="ios-chev">${SVG_ICONS.chev}</span>
             </button>
 

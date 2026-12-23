@@ -195,6 +195,11 @@ export const persistenceAndFileMethods = {
           }
         }
       }
+      if (Array.isArray(data.purgedMemberIds)) {
+        for (const mid of data.purgedMemberIds.slice(-200)) {
+          if (typeof mid === 'string' && mid.trim()) this.purgedMemberIds.add(mid.trim())
+        }
+      }
       if (Array.isArray(data.revokedHostTokens)) {
         for (const tk of data.revokedHostTokens.slice(-500)) {
           if (typeof tk === 'string' && tk.trim()) this.revokedHostTokens.add(tk.trim())
@@ -700,6 +705,7 @@ export const persistenceAndFileMethods = {
             trustedDevices: [...this.trustedDevices.values()],
             members: [...(this.members?.values() || [])],
             sessionOwners: this.sessionOwners ? Object.fromEntries(this.sessionOwners) : {},
+            purgedMemberIds: [...(this.purgedMemberIds || [])].slice(-200),
             revokedHostTokens: [...this.revokedHostTokens].slice(-500),
             enrollment: this.enrollment,
           }
