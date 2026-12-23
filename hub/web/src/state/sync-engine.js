@@ -49,6 +49,7 @@ export function createSyncEngine(deps = {}) {
     windowRef = typeof window !== 'undefined' ? window : null,
     navigatorRef = typeof navigator !== 'undefined' ? navigator : null,
     now = () => Date.now(),
+    retryDelaysMs = [350, 900],
   } = deps;
 
   let initialUiBuild = detectLoadedBundleBuild(documentRef);
@@ -91,7 +92,8 @@ export function createSyncEngine(deps = {}) {
   let lastSseEventAt = 0;
   let lastSseStateAt = 0;
   let sseRotatingUntil = 0;
-  let wasHiddenSinceLastSync = false;
+  let wasHiddenSinceLastSync = Boolean(documentRef && documentRef.visibilityState === 'hidden');
+  let lastWentHiddenAt = wasHiddenSinceLastSync ? now() : 0;
   let watchdogTimer = null;
   const STALE_SSE_TIMEOUT_MS = 18000;
 
@@ -229,10 +231,10 @@ export function createSyncEngine(deps = {}) {
   }
 
   function reloadWithFreshAppShell(targetBuild = '') {
-    if (!windowRef || !windowRef.location) return;
+    if (!windowRef || !windowRef.location) return false;
     if (targetBuild) {
       try {
-        if (sessionStoreRef && sessionStoreRef.getItem('dsh_reloaded_ui_build') === targetBuild) return;
+        if (sessionStoreRef && sessionStoreRef.getItem('dsh_reloaded_ui_build') === targetBuild) return false;
         if (sessionStoreRef) sessionStoreRef.setItem('dsh_reloaded_ui_build', targetBuild);
       } catch { }
     }
@@ -242,22 +244,38 @@ export function createSyncEngine(deps = {}) {
       const nextUrl = new URL(windowRef.location.href);
       nextUrl.searchParams.set('_r', String(now()));
       windowRef.location.replace(nextUrl.toString());
-      return;
+      return true;
     } catch { }
     if (typeof windowRef.location.reload === 'function') {
       windowRef.location.reload();
+      return true;
     }
+    return false;
   }
 
   function triggerAppShellUpgradeReload(nextBuild) {
     if (!nextBuild || nextBuild === 'dev') return;
     pendingTargetUiBuild = nextBuild;
+    const isHidden = Boolean(documentRef && documentRef.visibilityState === 'hidden');
     const walkBusy = Boolean(windowRef && (windowRef.__dshWalkModeOpen || windowRef.__dshWalkKeepAliveActive));
-    if (!hasActiveUserInputInProgress() && !walkBusy) {
-      reloadWithFreshAppShell(nextBuild);
-      return;
+    if (!isHidden && !hasActiveUserInputInProgress() && !walkBusy) {
+      if (reloadWithFreshAppShell(nextBuild)) {
+        pendingBackgroundUiReload = false;
+        return;
+      }
     }
     pendingBackgroundUiReload = true;
+  }
+
+  function maybeApplyPendingForegroundUiReload() {
+    if (!pendingBackgroundUiReload || !pendingTargetUiBuild) return false;
+    if (documentRef && documentRef.visibilityState === 'hidden') return false;
+    const walkBusy = Boolean(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen));
+    if (hasActiveUserInputInProgress() || walkBusy) return false;
+    if (lastPushTapSyncAt > 0 && now() - lastPushTapSyncAt < 2500) return false;
+    const target = pendingTargetUiBuild;
+    pendingBackgroundUiReload = false;
+    return reloadWithFreshAppShell(target);
   }
 
   function handleSwUpdated(nextBuild) {
@@ -277,12 +295,17 @@ export function createSyncEngine(deps = {}) {
         initialUiBuild = incomingBuild;
         const isHidden = Boolean(documentRef && documentRef.visibilityState === 'hidden');
         const walkKeepAlive = Boolean(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen));
-        if ((staleBootMismatch || isHidden) && !hasActiveUserInputInProgress() && !walkKeepAlive) {
-          reloadWithFreshAppShell(incomingBuild);
-          return;
+        const recentPushTap = Boolean(lastPushTapSyncAt > 0 && now() - lastPushTapSyncAt < 2500);
+        // Never trigger a page reload while transitioning/running in background: iOS freezes WKWebView
+        // mid-boot, stranding the reloaded page with dead SSE until the user forces a refresh.
+        if (staleBootMismatch && !isHidden && !recentPushTap && !hasActiveUserInputInProgress() && !walkKeepAlive) {
+          if (reloadWithFreshAppShell(incomingBuild)) {
+            return;
+          }
+        } else {
+          pendingTargetUiBuild = incomingBuild;
+          pendingBackgroundUiReload = true;
         }
-        pendingTargetUiBuild = incomingBuild;
-        pendingBackgroundUiReload = true;
       }
     }
     preservePreviewUiState(nextState);
@@ -358,13 +381,15 @@ export function createSyncEngine(deps = {}) {
     }
   }
 
-  async function runSingleStateFetch({ silent = false, preferFull = false } = {}) {
+  async function runSingleStateFetch({ silent = false, preferFull = false, wakeRetry = false } = {}) {
     const mySeq = ++stateFetchSeq;
     stateFetchInFlight = true;
     try {
       let data = null;
       let lastErr = null;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      const delays = Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0 ? retryDelaysMs : [350, 900];
+      const maxAttempts = wakeRetry ? Math.max(3, delays.length + 1) : 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           data = await fetchStateOnceWithTimeout(20000, { preferFull });
           lastErr = null;
@@ -376,8 +401,14 @@ export function createSyncEngine(deps = {}) {
           if (mySeq < stateFetchSeq) {
             return { ok: true, superseded: true };
           }
-          if (attempt === 0) {
-            await new Promise(r => setTimeout(r, 350));
+          if (attempt < maxAttempts - 1 && !isBackgroundSyncPaused()) {
+            const waitMs = Number(delays[Math.min(attempt, delays.length - 1)]) || 350;
+            await new Promise(r => setTimeout(r, waitMs));
+            if (mySeq < stateFetchSeq) {
+              return { ok: true, superseded: true };
+            }
+          } else {
+            break;
           }
         }
       }
@@ -468,15 +499,22 @@ export function createSyncEngine(deps = {}) {
     const forceFresh = Boolean(opts && typeof opts === 'object' && opts.forceFresh);
     const abortStale = Boolean(opts && typeof opts === 'object' && opts.abortStale);
     const preferFull = Boolean(opts && typeof opts === 'object' && opts.preferFull);
+    const wakeRetry = Boolean(opts && typeof opts === 'object' && opts.wakeRetry);
     const minSeq = Number(opts && typeof opts === 'object' ? opts.minSeq : 0) || 0;
     const reqToken = getToken();
     if (inFlightStatePromise) {
+      const preSleepSocketFetch = Boolean(
+        abortStale &&
+        activeFetchStartedAt > 0 &&
+        lastWentHiddenAt > 0 &&
+        activeFetchStartedAt <= lastWentHiddenAt
+      );
       const stalledTooLong = Boolean(
         abortStale &&
         activeFetchStartedAt > 0 &&
         now() - activeFetchStartedAt >= 6000
       );
-      if (reqToken !== inFlightStateToken || stalledTooLong) {
+      if (reqToken !== inFlightStateToken || stalledTooLong || preSleepSocketFetch) {
         stateFetchSeq += 1;
         try { activeFetchController?.abort(); } catch { }
         activeFetchController = null;
@@ -508,14 +546,14 @@ export function createSyncEngine(deps = {}) {
     inFlightStateToken = reqToken;
     inFlightPreferFull = Boolean(preferFull || hasLoadedInitialState);
     const currentPromise = (async () => {
-      let res = await runSingleStateFetch({ silent, preferFull });
+      let res = await runSingleStateFetch({ silent, preferFull, wakeRetry });
       const latestSeq = Number(getHubState()?.stateSeq || 0);
       const alreadyCaughtUp = inFlightFollowupMinSeq > 0 && latestSeq >= inFlightFollowupMinSeq;
       if (inFlightNeedsFollowup && !alreadyCaughtUp && res?.ok && getToken() === reqToken) {
         const followupPreferFull = Boolean(preferFull || inFlightPreferFull);
         inFlightNeedsFollowup = false;
         inFlightFollowupMinSeq = 0;
-        res = await runSingleStateFetch({ silent: true, preferFull: followupPreferFull });
+        res = await runSingleStateFetch({ silent: true, preferFull: followupPreferFull, wakeRetry });
       }
       inFlightNeedsFollowup = false;
       inFlightFollowupMinSeq = 0;
@@ -597,6 +635,7 @@ export function createSyncEngine(deps = {}) {
     const tk = getToken();
     const currentState = getHubState();
     const knownSeq = hasLoadedInitialState ? Number(currentState?.stateSeq || 0) : 0;
+    const knownBootId = hasLoadedInitialState ? String(currentState?.serverBootId || '').trim() : '';
     sseAnchoredSeq = knownSeq;
     sseDesyncPendingReanchor = false;
     sseUsingLite = !hasLoadedFullState;
@@ -604,6 +643,7 @@ export function createSyncEngine(deps = {}) {
       '/api/events?initial=0&delta=1&tp=1&resync=1' +
       (sseUsingLite ? '&lite=1' : '') +
       (knownSeq > 0 ? '&seq=' + encodeURIComponent(String(knownSeq)) : '') +
+      (knownBootId ? '&boot=' + encodeURIComponent(knownBootId) : '') +
       (tk ? '&token=' + encodeURIComponent(tk) : '');
     try {
       lastSseConnectAttemptAt = now();
@@ -611,6 +651,7 @@ export function createSyncEngine(deps = {}) {
       sseSource = thisSource;
       thisSource.onopen = () => {
         if (sseSource !== thisSource) return;
+        const hadRecentFetchFailure = consecutiveStateFetchFailures > 0;
         sseConnected = true;
         sseRotatingUntil = 0;
         sseErrorCount = 0;
@@ -620,9 +661,10 @@ export function createSyncEngine(deps = {}) {
         if (
           !stateFetchInFlight &&
           (!hasLoadedInitialState ||
+            hadRecentFetchFailure ||
             (prevSseEventAt > 0 && now() - prevSseEventAt > 15000 && now() - lastStateFetchAt > 4000))
         ) {
-          void fetchState({ silent: hasLoadedInitialState });
+          void fetchState({ silent: hasLoadedInitialState, forceFresh: hadRecentFetchFailure });
         }
       };
       thisSource.onerror = () => {
@@ -652,8 +694,16 @@ export function createSyncEngine(deps = {}) {
           if (evt?.data && hasLoadedInitialState && !stateFetchInFlight && now() - lastPingSeqResyncAt > 1500) {
             const pingData = JSON.parse(evt.data);
             const serverSeq = Number(pingData?.stateSeq || 0);
-            const localSeq = Number(getHubState()?.stateSeq || 0);
-            if (serverSeq > 0 && localSeq > 0 && serverSeq === localSeq) {
+            const serverBootId = String(pingData?.serverBootId || '').trim();
+            const curState = getHubState();
+            const localSeq = Number(curState?.stateSeq || 0);
+            const localBootId = String(curState?.serverBootId || '').trim();
+            const bootChanged = Boolean(serverBootId && localBootId && serverBootId !== localBootId);
+            if (bootChanged) {
+              sseDesyncPendingReanchor = true;
+              lastPingSeqResyncAt = now();
+              void fetchState({ silent: true, forceFresh: true });
+            } else if (serverSeq > 0 && localSeq > 0 && serverSeq === localSeq) {
               sseAnchoredSeq = serverSeq;
             } else if (serverSeq > 0 && localSeq > 0 && serverSeq !== localSeq) {
               sseDesyncPendingReanchor = true;
@@ -803,6 +853,9 @@ export function createSyncEngine(deps = {}) {
     ) {
       return;
     }
+    if (maybeApplyPendingForegroundUiReload()) {
+      return;
+    }
     const idleMs = now() - lastSseEventAt;
     const needReconnect = !sseConnected || idleMs > 5000;
     const shouldReconnect = needReconnect || resumedFromHidden || (Boolean(force) && idleMs > 3000);
@@ -815,6 +868,7 @@ export function createSyncEngine(deps = {}) {
         silent: true,
         forceFresh: true,
         abortStale: true,
+        wakeRetry: true,
         preferFull: hasLoadedInitialState || Boolean(getActiveSessionId()),
       }).finally(() => {
         if (isBackgroundSyncPaused()) return;
@@ -858,6 +912,7 @@ export function createSyncEngine(deps = {}) {
       silent: true,
       forceFresh: true,
       abortStale: true,
+      wakeRetry: true,
       preferFull: Boolean(preferFull || forceReconnect),
     }).finally(() => {
       if (typeof onAfterFetch === 'function') onAfterFetch();
@@ -906,6 +961,7 @@ export function createSyncEngine(deps = {}) {
       });
       windowRef.addEventListener('pagehide', () => {
         wasHiddenSinceLastSync = true;
+        lastWentHiddenAt = now();
         saveCachedHubStateSnapshot(getHubState(), { force: true });
       });
       windowRef.addEventListener('focus', () => {
@@ -925,15 +981,10 @@ export function createSyncEngine(deps = {}) {
           resumeForegroundSync({ fromBackground: cameFromHidden });
         } else {
           wasHiddenSinceLastSync = true;
+          lastWentHiddenAt = now();
           saveCachedHubStateSnapshot(getHubState(), { force: true });
-          if (
-            pendingBackgroundUiReload &&
-            !hasActiveUserInputInProgress() &&
-            !(windowRef && (windowRef.__dshWalkKeepAliveActive || windowRef.__dshWalkModeOpen))
-          ) {
-            pendingBackgroundUiReload = false;
-            reloadWithFreshAppShell(pendingTargetUiBuild);
-          }
+          // Never call reloadWithFreshAppShell while entering background on iOS: WKWebView suspends
+          // mid-reload and leaves the freshly booted page stranded with dead SSE. Defer until visible.
         }
       });
     }

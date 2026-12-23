@@ -2393,11 +2393,32 @@ export function initHubController() {
     }
   }
 
+  let lastPushTapDedupKey = '';
+  let lastPushTapDedupAt = 0;
+
   function handlePushTargetOpenAndSync(payload = {}) {
     const targetHostId = String(payload?.hostId || '').trim();
     const targetAgentId = String(payload?.agentId || '').trim();
     const isApprovalPush = payload?.type === 'approval' || payload?.type === 'question';
     const syncToken = Date.now();
+    // Deduplicate rapid identical push-tap bursts from iOS WebShellView (handleNotificationTap +
+    // didBecomeActive flushPendingTapIfPossible firing within milliseconds for the same tap).
+    const tapDedupKey = [
+      String(payload?.type || '').trim(),
+      targetHostId,
+      targetAgentId,
+      String(payload?.code || '').trim().toUpperCase(),
+      String(payload?.turnKey || '').trim(),
+    ].join('|');
+    if (
+      tapDedupKey &&
+      tapDedupKey === lastPushTapDedupKey &&
+      syncToken - lastPushTapDedupAt < 1200
+    ) {
+      return;
+    }
+    lastPushTapDedupKey = tapDedupKey;
+    lastPushTapDedupAt = syncToken;
     const pushSyncSeq = ++latestPushSyncSeq;
     const beforeSess = targetAgentId ? findSessionGlobal(targetAgentId)?.session : null;
     const beforeMsgCount = Array.isArray(beforeSess?.transcript) ? beforeSess.transcript.length : 0;

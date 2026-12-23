@@ -118,6 +118,7 @@ export class HubCore {
     this.hlsPlaylistCache = new Map()
     this.hlsPlaylistCacheMaxEntries = 80
     this.lastHostLivenessSig = new Map()
+    this.serverBootId = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`
     this.stateSeq = 1
     this._persistInFlight = null
     this._persistQueued = false

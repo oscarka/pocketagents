@@ -2152,7 +2152,7 @@ export function createHubServer({
           }
         }
         const stateEtag = !activeSessionId
-          ? `W/"st-${hub.stateSeq}-${lite ? 'L' : 'F'}-${buildInfo.uiBuild || '0'}-${curDev?.id || 'adm'}"`
+          ? `W/"st-${hub.serverBootId || '0'}-${hub.stateSeq}-${lite ? 'L' : 'F'}-${buildInfo.uiBuild || '0'}-${curDev?.id || 'adm'}"`
           : ''
         const inm = String(headers['if-none-match'] ?? headers['If-None-Match'] ?? '').trim()
         if (stateEtag && inm && inm === stateEtag) {
@@ -4136,6 +4136,9 @@ export function createHubServer({
         const wantResyncSignal = wantDelta && urlObj.searchParams.get('resync') === '1'
         const useLite = urlObj.searchParams.get('lite') === '1'
         const clientSeq = Number(urlObj.searchParams.get('seq') || 0)
+        const clientBootId = String(urlObj.searchParams.get('boot') || '').trim()
+        const serverBootId = String(hub.serverBootId || '').trim()
+        const bootJsonSuffix = serverBootId ? `,"serverBootId":${JSON.stringify(serverBootId)}` : ''
         const getEventState = () => {
           if (isMemberReq) {
             const freshMem = hub.getActiveMember?.(sseMemberId)
@@ -4200,7 +4203,19 @@ export function createHubServer({
               disconnectRevokedMember('member_revoked')
               return
             }
-            if (clientSeq > 0 && clientSeq !== curState.stateSeq) {
+            const bootMismatch = Boolean(clientBootId && serverBootId && clientBootId !== serverBootId)
+            if (bootMismatch) {
+              if (isMemberReq) {
+                sendEvent(curState)
+              } else if (wantResyncSignal) {
+                prevDigest = computeDigestForConn(curState)
+                safeWrite(
+                  `event: resync\ndata: {"reason":"boot_mismatch","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0}${bootJsonSuffix},"ts":${Date.now()}}\n\n`,
+                )
+              } else {
+                sendEvent(curState)
+              }
+            } else if (clientSeq > 0 && clientSeq !== curState.stateSeq) {
               const cachedClientDigest = isMemberReq
                 ? lookupMemberServedStateDigest(sseMemberId, clientSeq, { lite: useLite })
                 : lookupServedStateDigest(clientSeq, { lite: useLite })
@@ -4215,7 +4230,7 @@ export function createHubServer({
                   // Only admin/other-tenant seq advanced since member fetched /api/state; anchor without resync!
                   prevDigest = cachedClientDigest
                   safeWrite(
-                    `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(cachedClientDigest.stateSeq) || clientSeq}}\n\n`,
+                    `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(cachedClientDigest.stateSeq) || clientSeq}${bootJsonSuffix}}\n\n`,
                   )
                   sentCatchupDelta = true
                 } else if (catchup.hasChanges && catchup.delta) {
@@ -4236,7 +4251,7 @@ export function createHubServer({
                 } else if (wantResyncSignal) {
                   prevDigest = computeDigestForConn(curState)
                   safeWrite(
-                    `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0},"ts":${Date.now()}}\n\n`,
+                    `event: resync\ndata: {"reason":"seq_gap","clientSeq":${clientSeq},"stateSeq":${Number(curState.stateSeq) || 0}${bootJsonSuffix},"ts":${Date.now()}}\n\n`,
                   )
                 } else {
                   sendEvent(curState)
@@ -4245,7 +4260,7 @@ export function createHubServer({
             } else {
               prevDigest = computeDigestForConn(curState)
               safeWrite(
-                `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(curState.stateSeq) || 0}}\n\n`,
+                `event: ping\ndata: {"ts":${Date.now()},"stateSeq":${Number(curState.stateSeq) || 0}${bootJsonSuffix}}\n\n`,
               )
             }
           } else {
@@ -4327,7 +4342,7 @@ export function createHubServer({
           const pingSeq = wantDelta && prevDigest
             ? (Number(prevDigest.stateSeq) || 0)
             : (Number(hub.stateSeq) || 0)
-          safeWrite(`event: ping\ndata: {"ts":${Date.now()},"stateSeq":${pingSeq}}\n\n`)
+          safeWrite(`event: ping\ndata: {"ts":${Date.now()},"stateSeq":${pingSeq}${bootJsonSuffix}}\n\n`)
         }, ssePingIntervalMs)
         keepAlive.unref?.()
         cleanupClientSse = () => {

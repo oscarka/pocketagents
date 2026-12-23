@@ -5,6 +5,9 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { createSyncEngine } from '../../hub/web/src/state/sync-engine.js'
+import { applyStateDelta } from '../../hub/web/src/state/delta-merge.js'
+import { captureStateDigest, buildStateDelta } from '../../hub/delta-state.js'
+import { HubCore } from '../../hub/hub-core.js'
 import { createChatReadingAndNavController } from '../../hub/web/src/chat/chat-reading-and-nav.js'
 
 function createFakeEventTarget() {
@@ -399,4 +402,261 @@ test('optional local iOS shell WebShellView flushes pending push taps and invoke
   assert.match(webShellSrc, /NativePushBridge\.shared\.flushPendingTapIfPossible\(\)/)
   assert.match(webShellSrc, /window\.__dshOnAppForeground/)
   assert.match(pushBridgeSrc, /retryRemaining:\s*Int\s*=\s*2/)
+  assert.match(pushBridgeSrc, /isFlushingTap/)
+  assert.match(pushBridgeSrc, /pendingTapSeq/)
+})
+
+test('v1.2.29 OTA reload never fires while entering background (hidden), reloads safely on idle foreground resume, and never drops state when sessionStorage dedupes reload', async () => {
+  let clock = 600_000
+  let hubState = { ok: true, stateSeq: 1, build: { uiBuild: 'OLD111' }, hosts: [] }
+  const replacedUrls = []
+  let typingBusy = true
+  const docTarget = createFakeEventTarget()
+  const winTarget = createFakeEventTarget()
+  const doc = {
+    visibilityState: 'visible',
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    getElementById: () => null,
+    querySelectorAll: () => [{ getAttribute: () => '/assets/index-OLD111.js' }],
+  }
+  const win = {
+    location: {
+      href: 'https://harness.agentrun.vip/',
+      replace: u => { replacedUrls.push(u) },
+    },
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+    dispatchEvent: () => {},
+  }
+  const sessMap = new Map()
+  const sessionStoreRef = {
+    getItem: k => (sessMap.has(k) ? sessMap.get(k) : null),
+    setItem: (k, v) => { sessMap.set(k, String(v)) },
+  }
+  const { FakeEventSource } = createFakeEventSourceFactory()
+
+  const engine = createSyncEngine({
+    getToken: () => 'tok-ota',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    hasActiveUserInputInProgress: () => typingBusy,
+    apiFetch: async () => ({ json: async () => ({ ok: true, stateSeq: 2, build: { uiBuild: 'NEW222' }, hosts: [] }) }),
+    EventSourceImpl: FakeEventSource,
+    documentRef: doc,
+    windowRef: win,
+    storage: null,
+    sessionStoreRef,
+    now: () => clock,
+  })
+  engine.attachLifecycleListeners()
+
+  // 1. New build arrives while user has chat open -> deferred
+  engine.applyHubState({ ok: true, stateSeq: 2, build: { uiBuild: 'NEW222' }, hosts: [] })
+  assert.equal(replacedUrls.length, 0)
+  assert.equal(engine.isPendingBackgroundUiReload(), true)
+  assert.equal(hubState.stateSeq, 2)
+
+  // 2. User closes chat and puts app into background -> MUST NOT reload while hidden!
+  typingBusy = false
+  doc.visibilityState = 'hidden'
+  docTarget.emit('visibilitychange')
+  assert.equal(replacedUrls.length, 0, 'must never trigger OTA page reload while entering background (iOS freezes WKWebView mid-boot)')
+  assert.equal(engine.isPendingBackgroundUiReload(), true)
+
+  // 3. User returns to idle foreground list -> now reloads cleanly with fresh network & SSE
+  clock += 5000
+  doc.visibilityState = 'visible'
+  docTarget.emit('visibilitychange')
+  assert.equal(replacedUrls.length, 1, 'must apply deferred OTA reload once visible and idle')
+  assert.match(replacedUrls[0], /\?_r=/)
+  assert.equal(engine.isPendingBackgroundUiReload(), false)
+
+  // 4. If sessionStorage already recorded target build (reload blocked), applyHubState MUST NOT drop nextState!
+  const engine2 = createSyncEngine({
+    getToken: () => 'tok-ota2',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    hasActiveUserInputInProgress: () => false,
+    EventSourceImpl: FakeEventSource,
+    documentRef: doc,
+    windowRef: win,
+    storage: null,
+    sessionStoreRef, // already contains dsh_reloaded_ui_build = 'NEW222'
+    now: () => clock,
+  })
+  engine2.applyHubState({ ok: true, stateSeq: 99, build: { uiBuild: 'NEW222' }, hosts: [{ hostId: 'h1' }] })
+  assert.equal(hubState.stateSeq, 99, 'must still apply fresh state when reloadWithFreshAppShell is deduped by sessionStorage')
+  assert.equal(hubState.hosts.length, 1)
+})
+
+test('v1.2.29 page booted while hidden initializes wasHiddenSinceLastSync=true and forces fetch+SSE on first visible wake', async () => {
+  let clock = 700_000
+  let hubState = { ok: true, stateSeq: 10, hosts: [] }
+  const fetchCalls = []
+  const docTarget = createFakeEventTarget()
+  const winTarget = createFakeEventTarget()
+  const doc = {
+    visibilityState: 'hidden', // booted in background!
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  }
+  const win = {
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+    dispatchEvent: () => {},
+  }
+  const { FakeEventSource, instances } = createFakeEventSourceFactory()
+  const engine = createSyncEngine({
+    getToken: () => 'tok-bg-boot',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    apiFetch: async url => {
+      fetchCalls.push(url)
+      return { json: async () => ({ ok: true, stateSeq: 10 + fetchCalls.length, hosts: [] }) }
+    },
+    EventSourceImpl: FakeEventSource,
+    documentRef: doc,
+    windowRef: win,
+    storage: null,
+    sessionStoreRef: null,
+    now: () => clock,
+  })
+  engine.attachLifecycleListeners()
+  await engine.fetchState({ silent: true })
+  const fetchesBeforeWake = fetchCalls.length
+
+  // First visibilitychange -> visible (no prior hidden event ever fired after boot!)
+  clock += 300
+  doc.visibilityState = 'visible'
+  docTarget.emit('visibilitychange')
+  await new Promise(r => setTimeout(r, 15))
+
+  assert.equal(fetchCalls.length, fetchesBeforeWake + 1, 'must force fresh fetch on first visible wake after background boot')
+  assert.equal(instances.length, 1, 'must establish SSE connection on first visible wake')
+})
+
+test('v1.2.29 foreground wake aborts pre-sleep fetch immediately (<6s), retries cellular-thaw failures, and self-heals on SSE onopen', async () => {
+  let clock = 800_000
+  let hubState = { ok: true, stateSeq: 5, hosts: [] }
+  const calls = []
+  let abortedPreSleep = false
+  const docTarget = createFakeEventTarget()
+  const winTarget = createFakeEventTarget()
+  const doc = {
+    visibilityState: 'visible',
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  }
+  const win = {
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+    dispatchEvent: () => {},
+  }
+  const { FakeEventSource, instances } = createFakeEventSourceFactory()
+
+  const engine = createSyncEngine({
+    getToken: () => 'tok-wake',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    retryDelaysMs: [5, 5],
+    apiFetch: (url, init = {}) => {
+      const idx = calls.length
+      calls.push({ url, signal: init.signal })
+      if (idx === 0) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            abortedPreSleep = true
+            reject(new Error('AbortError'))
+          })
+        })
+      }
+      // Attempts 1 & 2 fail immediately (simulating iOS cellular IPv6 thaw), attempt 3 succeeds!
+      if (idx === 1 || idx === 2) {
+        return Promise.reject(new Error('Load failed'))
+      }
+      return Promise.resolve({
+        json: async () => ({ ok: true, stateSeq: 77, hosts: [] }),
+      })
+    },
+    EventSourceImpl: FakeEventSource,
+    documentRef: doc,
+    windowRef: win,
+    storage: null,
+    sessionStoreRef: null,
+    now: () => clock,
+  })
+  engine.attachLifecycleListeners()
+
+  // Start fetch right before entering background
+  const preSleepPromise = engine.fetchState({ silent: true })
+  clock += 500
+  doc.visibilityState = 'hidden'
+  docTarget.emit('visibilitychange')
+
+  // Only 1.5s later (< 6s threshold!), user unlocks phone -> MUST abort pre-sleep socket immediately & succeed on 3rd wake retry!
+  clock += 1500
+  doc.visibilityState = 'visible'
+  docTarget.emit('visibilitychange')
+  await new Promise(r => setTimeout(r, 40))
+  await preSleepPromise.catch(() => {})
+
+  assert.equal(abortedPreSleep, true, 'must immediately abort pre-sleep fetch on foreground wake even under 6s')
+  assert.equal(calls.length, 4, 'initial pre-sleep + 2 transient Load failed + 3rd wake retry success')
+  assert.equal(hubState.stateSeq, 77)
+  assert.equal(instances.length, 1)
+})
+
+test('v1.2.29 serverBootId detects Hub restart even when curSeq - nextSeq <= 16 or seqs collide, and controller deduplicates duplicate native push taps', async () => {
+  const hub1 = new HubCore({ now: () => 1000 })
+  const hub2 = new HubCore({ now: () => 2000 })
+  assert.ok(hub1.serverBootId && hub2.serverBootId)
+  assert.notEqual(hub1.serverBootId, hub2.serverBootId)
+
+  // Client holds seq=10 from hub1; hub2 restarts and emits delta seq=1->2 (diff 8 <= 16, previously misclassified as stale!)
+  const st1 = { ...hub1.getFullState(), stateSeq: 10 }
+  const d2 = buildStateDelta(captureStateDigest(hub2.getFullState()), { ...hub2.getFullState(), stateSeq: 2 })
+  assert.equal(d2.delta.serverBootId, hub2.serverBootId)
+  const resLowDiff = applyStateDelta(st1, d2.delta)
+  assert.equal(resLowDiff.ok, false, 'different serverBootId must never be swallowed as stale')
+  assert.equal(resLowDiff.reason, 'seq_reset')
+
+  // Even exact stateSeq collision across Hub restarts MUST trigger seq_reset!
+  const resSameSeq = applyStateDelta(st1, { prevSeq: 9, stateSeq: 10, serverBootId: hub2.serverBootId })
+  assert.equal(resSameSeq.ok, false)
+  assert.equal(resSameSeq.reason, 'seq_reset')
+
+  // SSE ping with changed serverBootId immediately triggers full resync even when stateSeq matches
+  let hubState = { ok: true, stateSeq: 10, serverBootId: hub1.serverBootId, hosts: [] }
+  const fetchCalls = []
+  const { FakeEventSource, instances } = createFakeEventSourceFactory()
+  const engine = createSyncEngine({
+    getToken: () => 'tok-boot',
+    getHubState: () => hubState,
+    setHubState: next => { hubState = next },
+    apiFetch: async url => {
+      fetchCalls.push(url)
+      return {
+        json: async () => ({ ok: true, stateSeq: 10, serverBootId: fetchCalls.length === 1 ? hub1.serverBootId : hub2.serverBootId, hosts: [] }),
+      }
+    },
+    EventSourceImpl: FakeEventSource,
+    documentRef: { visibilityState: 'visible', getElementById: () => null, querySelectorAll: () => [] },
+    windowRef: { dispatchEvent: () => {} },
+    storage: null,
+    sessionStoreRef: null,
+    now: () => 900_000,
+  })
+  await engine.fetchState({ silent: true })
+  engine.connectSSE()
+  assert.match(instances[0].url, new RegExp(`boot=${encodeURIComponent(hub1.serverBootId)}`))
+  instances[0].emitOpen()
+  const beforePingFetches = fetchCalls.length
+  instances[0].emitEvent('ping', { ts: 900_000, stateSeq: 10, serverBootId: hub2.serverBootId })
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(fetchCalls.length, beforePingFetches + 1, 'ping with new serverBootId must force resync even if stateSeq matches')
+  assert.equal(hubState.serverBootId, hub2.serverBootId)
+
+  // Controller deduplicates duplicate push-tap calls for the same target within 1.2s
+  const ctrlSrc = await readFile(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
+  assert.match(ctrlSrc, /lastPushTapDedupKey/)
+  assert.match(ctrlSrc, /tapDedupKey === lastPushTapDedupKey/)
 })

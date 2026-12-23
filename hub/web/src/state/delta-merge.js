@@ -87,7 +87,12 @@ export function applyStateDelta(prevState, delta) {
   const curSeq = Number(prevState.stateSeq) || 0;
   const prevSeq = Number(delta.prevSeq) || 0;
   const nextSeq = Number(delta.stateSeq) || 0;
+  const prevBootId = String(prevState.serverBootId || '');
+  const deltaBootId = String(delta.serverBootId || '');
 
+  if (prevBootId && deltaBootId && prevBootId !== deltaBootId) {
+    return { ok: false, reason: 'seq_reset', curSeq, prevSeq, nextSeq, prevBootId, deltaBootId };
+  }
   if (!curSeq || !nextSeq) {
     return { ok: false, reason: 'uninitialized_seq' };
   }
@@ -114,6 +119,9 @@ export function applyStateDelta(prevState, delta) {
     }
   }
   nextState.stateSeq = nextSeq;
+  if (deltaBootId) {
+    nextState.serverBootId = deltaBootId;
+  }
   if (delta.now !== undefined) {
     nextState.now = delta.now;
   }

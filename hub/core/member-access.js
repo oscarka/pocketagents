@@ -1543,6 +1543,7 @@ export const memberAccessMethods = {
     const resultState = {
       now,
       stateSeq: this.stateSeq,
+      serverBootId: this.serverBootId,
       ...(this.buildInfo ? { build: this.buildInfo } : {}),
       role: 'member',
       currentMember: this.getPublicMemberProfile(member),

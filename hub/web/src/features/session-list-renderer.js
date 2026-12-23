@@ -85,6 +85,14 @@ export function createSessionListRenderer(deps = {}) {
   function scheduleListScrollFlush() {
     clearPendingListFlush();
     const setT = windowRef?.setTimeout || setTimeout;
+    const nowMs = now();
+    const activeScrollOrTouch = Boolean(
+      listTouchActive ||
+      (lastListScrollAt > 0 && nowMs - lastListScrollAt < LIST_SCROLL_SETTLE_MS)
+    );
+    const delayMs = !activeScrollOrTouch && exitTransitionFreezeUntil > nowMs
+      ? Math.max(40, Math.min(LIST_SCROLL_SETTLE_MS + 40, exitTransitionFreezeUntil - nowMs + 20))
+      : LIST_SCROLL_SETTLE_MS + 40;
     pendingListFlushTimer = setT(() => {
       pendingListFlushTimer = null;
       if (!pendingListRenderAfterScroll) return;
@@ -100,7 +108,7 @@ export function createSessionListRenderer(deps = {}) {
       } else {
         renderSessionList();
       }
-    }, LIST_SCROLL_SETTLE_MS + 40);
+    }, delayMs);
     if (typeof pendingListFlushTimer?.unref === 'function') {
       pendingListFlushTimer.unref();
     }

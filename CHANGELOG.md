@@ -2,6 +2,16 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.29] - 2026-12-23
+
+### Fixed
+
+- **修复推送弹窗点进来后列表未更新 / 切后台热更新假死的 4 处根因**：
+  - **禁止在切入后台瞬间重载新版页面**（`hub/web/src/state/sync-engine.js`）：`visibilitychange -> hidden` 与后台状态下不再调用 `reloadWithFreshAppShell`（避免 iOS 挂起 WebView 导致新页停在旧快照且 SSE 彻底断连）；改为切回前台且处于空闲列表（非推送跳转窗口）时平滑重载；按 `document.visibilityState === 'hidden'` 初始化 `wasHiddenSinceLastSync`，且当 `reloadWithFreshAppShell` 因同版本去重未发生跳转时不再丢弃刚拉回的 `nextState`。
+  - **唤醒立即打断休眠前残留请求并增强网络复苏重试**（`hub/web/src/state/sync-engine.js`）：记录 `lastWentHiddenAt`，切回前台或点推送唤醒时立刻中止休眠前发起的半死 `/api/state`（不再干等 6 秒阈值或 20 秒超时）；唤醒首包遇到蜂窝/IPv6 刚恢复的瞬断（`Load failed`）时支持 `[350ms, 900ms]` 阶梯重试；若唤醒拉取失败，SSE 连上瞬间（`onopen`）立即自动补拉最新状态；关闭聊天返回列表后的退场冻结刷新延迟从 640ms 缩短至贴合退场动画结束（~310ms）。
+  - **消除 iOS 原生壳点推送重复连发竞态**（`NativePushBridge.swift`、`hub/web/src/controller.js`）：原生壳派发 JS 前加 `isFlushingTap` / `pendingTapSeq` 原子锁，避免 `handleNotificationTap` 与 `didBecomeActive` 在几毫秒内连发 2~3 次同一点击；前端 `handlePushTargetOpenAndSync` 同步加 `1.2s` 同目标去重，热更新即刻生效。
+  - **服务端重启 `serverBootId` 防误吞**（`hub/hub-core.js`、`hub/delta-state.js`、`hub/server.js`、`hub/web/src/state/delta-merge.js`）：状态快照、SSE `ping`/`resync` 与 `state_delta` 统一携带 `serverBootId`（并在 `/api/events?boot=...` 与 `/api/state` ETag 校验），彻底解决 Hub 重启后 `curSeq - nextSeq <= 16` 或 `stateSeq` 恰好撞号时被误判为 `stale` 吞掉更新的隐藏问题。
+
 ## [1.2.28] - 2026-12-23
 
 ### Security & Fixed

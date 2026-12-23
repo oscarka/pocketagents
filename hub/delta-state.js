@@ -3,7 +3,7 @@
 // only transmit changed host metadata and changed session tasks (~1-3 KB gzipped)
 // instead of re-broadcasting the entire multi-host state (~360+ KB gzipped).
 
-const OMITTED_TOP_KEYS = new Set(['hosts', 'now', 'stateSeq'])
+const OMITTED_TOP_KEYS = new Set(['hosts', 'now', 'stateSeq', 'serverBootId'])
 
 function captureObjectKeyStrings(obj, omitKeys = null) {
   const map = new Map()
@@ -77,6 +77,7 @@ export function captureStateDigest(fullState) {
   }
   return {
     stateSeq: Number(state.stateSeq) || 0,
+    serverBootId: String(state.serverBootId || ''),
     topStrings: captureObjectKeyStrings(state, OMITTED_TOP_KEYS),
     hostOrder,
     hostOrderJson: JSON.stringify(hostOrder),
@@ -299,6 +300,7 @@ export function buildStateDelta(prevDigest, nextState, { granularTasks = false, 
   const delta = {
     prevSeq,
     stateSeq,
+    ...(nextDigest.serverBootId ? { serverBootId: nextDigest.serverBootId } : {}),
     now: Number(nextState?.now) || Date.now(),
   }
 

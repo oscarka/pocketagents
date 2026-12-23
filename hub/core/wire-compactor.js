@@ -1011,6 +1011,7 @@ export const wireCompactorMethods = {
     const stateObj = {
       now,
       stateSeq: this.stateSeq,
+      serverBootId: this.serverBootId,
       ...(this.buildInfo ? { build: this.buildInfo } : {}),
       role: 'admin',
       members: this.listMembersForAdmin ? this.listMembersForAdmin() : [],
