@@ -1296,6 +1296,64 @@ test('v1.2.10 Session-state-driven Relay: never kills active 35-min builder or p
     },
   })
   await new Promise(r => setTimeout(r, 20))
+  // First idle-without-handoff triggers 0-round protocol self-heal (keeps ACTIVE, 0 rounds burned!)
+  const afterFirstIdle = hub.nativeRelay.store.get(relay.id)
+  assert.equal(afterFirstIdle.status, RELAY_STATUS.ACTIVE)
+  assert.equal(afterFirstIdle.metrics.autoHealCount, 1)
+
+  // If Builder STILL finishes a 2nd time without <<<RELAY_HANDOFF>>> -> pauses cleanly with MISSING_HANDOFF!
+  fakeNow += 5_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'running',
+        turnState: 'running',
+        sessionRev: '11:179:running:running:',
+        lastOutput: 'retrying without block',
+        transcript: [{ role: 'assistant', text: 'retrying without block' }],
+      }],
+      approvals: [],
+    },
+  })
+  fakeNow += 5_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'idle',
+        turnState: 'concluded',
+        sessionRev: '12:180:idle:concluded:',
+        lastOutput: '第二次依然忘了写交棒区块',
+        transcript: [{ role: 'assistant', text: '第二次依然忘了写交棒区块' }],
+      }],
+      approvals: [],
+    },
+  })
+  fakeNow += 50_000
+  hub.handleHeartbeat({
+    hostId: 'mac-air',
+    hostName: 'Air',
+    bridgeState: {
+      tasks: [{
+        id: 'agy-ide:long-b1',
+        harness: 'antigravity-ide',
+        status: 'idle',
+        turnState: 'concluded',
+        sessionRev: '12:180:idle:concluded:',
+        lastOutput: '第二次依然忘了写交棒区块',
+        transcript: [{ role: 'assistant', text: '第二次依然忘了写交棒区块' }],
+      }],
+      approvals: [],
+    },
+  })
+  await new Promise(r => setTimeout(r, 20))
   const afterIdle = hub.nativeRelay.store.get(relay.id)
   assert.equal(afterIdle.status, RELAY_STATUS.PAUSED_MANUAL)
   assert.equal(afterIdle.pauseCode, 'MISSING_HANDOFF')

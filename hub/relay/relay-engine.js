@@ -6,7 +6,13 @@
 import path from 'node:path'
 import { ONLINE_TTL_MS } from '../core/constants.js'
 import { detectQuotaOrAuthFailureText, extractRelayBlock } from './protocol-parser.js'
-import { buildBuilderPrompt, buildScopingPrompt, buildVerifierPrompt } from './relay-prompts.js'
+import {
+  buildBuilderPrompt,
+  buildProtocolHealPrompt,
+  buildScopingPrompt,
+  buildStreamCrashResumePrompt,
+  buildVerifierPrompt,
+} from './relay-prompts.js'
 import {
   AUTO_SETTLE_AFTER_MS,
   NativeRelayStore,
@@ -22,6 +28,13 @@ const IDLE_NO_HANDOFF_GRACE_MS = 45 * 1000 // 45s grace after running->idle with
 const CATCHUP_SETTLE_MS = 20 * 1000 // 20s settle window after dispatch so stale idle heartbeats never re-fire
 const ACTIVITY_PERSIST_INTERVAL_MS = 30 * 1000 // throttle persisting live running progress into relay.lastActivityAt
 const GIT_CHECK_CACHE_TTL_MS = 15 * 1000
+const DISPATCH_DEDUP_WINDOW_MS = 3000 // Block accidental 1s double-dispatch races (e.g. extend + intervene)
+const MAX_PROTOCOL_SELF_HEALS_PER_TURN = 1 // Max free 0-round missing-block reminders per turn
+const MAX_STREAM_CRASH_AUTO_RESUMES_PER_TURN = 2 // Max free auto-resumes after EOF/stream idle crash
+const STREAM_CRASH_AUTO_RESUME_DELAY_MS = 30 * 1000 // 30s cooldown before auto-nudging crashed stream
+const CONTEXT_RESET_AFTER_BUILDER_TURNS = 4 // Auto-spawn fresh clean Builder session on post-approval new wave after N turns
+const MAX_FORWARDED_SCREENSHOTS = 3
+const MAX_FORWARDED_SCREENSHOT_BYTES = 2 * 1024 * 1024
 
 function extractMergeCommitSha(text = '', prevCommitSha = '') {
   const raw = String(text || '')
@@ -129,20 +142,26 @@ function inferHostHarnesses(host) {
   return set
 }
 
+function isTemporaryRelayPath(p = '') {
+  return /(?:^|[\\/])relay-(?:workspaces|worktrees)(?:[\\/]|$)/i.test(String(p || '').trim())
+}
+
 function findMatchingProjectOnHost(host, projectKey = '') {
   if (!host || !projectKey) return null
   const workspaces = Array.isArray(host?.bridgeState?.workspaces) ? host.bridgeState.workspaces : []
   for (const w of workspaces) {
     const cwd = String(w?.cwd || w?.path || '').trim()
+    if (!cwd || isTemporaryRelayPath(cwd)) continue
     const proj = normalizeProjectKey(w?.project || w?.name || cwd)
-    if (cwd && proj === projectKey) return { cwd, project: w?.project || path.basename(cwd) }
+    if (proj === projectKey) return { cwd, project: w?.project || path.basename(cwd) }
   }
   const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
   for (const t of tasks) {
     if (!t || t.ownerMemberId) continue
     const cwd = String(t?.cwd || '').trim()
+    if (!cwd || isTemporaryRelayPath(cwd)) continue
     const proj = normalizeProjectKey(t?.project || cwd)
-    if (cwd && proj === projectKey) return { cwd, project: t?.project || path.basename(cwd) }
+    if (proj === projectKey) return { cwd, project: t?.project || path.basename(cwd) }
   }
   return null
 }
@@ -159,10 +178,23 @@ function shouldAutoScopeGoal(goal = '', explicitStartMode = 'auto') {
 }
 
 export class NativeRelayEngine {
-  constructor({ hub, stateFile = '', now = () => Date.now(), turnTimeoutMs = TURN_TIMEOUT_MS } = {}) {
+  constructor({
+    hub,
+    stateFile = '',
+    now = () => Date.now(),
+    turnTimeoutMs = TURN_TIMEOUT_MS,
+    streamCrashAutoResumeDelayMs = STREAM_CRASH_AUTO_RESUME_DELAY_MS,
+    contextResetAfterBuilderTurns = CONTEXT_RESET_AFTER_BUILDER_TURNS,
+    enableHostGitPush = true,
+    enableScreenshotForwarding = true,
+  } = {}) {
     this.hub = hub
     this.now = now
     this.turnTimeoutMs = turnTimeoutMs
+    this.streamCrashAutoResumeDelayMs = Math.max(0, Number(streamCrashAutoResumeDelayMs) || 0)
+    this.contextResetAfterBuilderTurns = Math.max(1, Number(contextResetAfterBuilderTurns) || CONTEXT_RESET_AFTER_BUILDER_TURNS)
+    this.enableHostGitPush = enableHostGitPush !== false
+    this.enableScreenshotForwarding = enableScreenshotForwarding !== false
     const relayStateFile = stateFile
       ? path.join(path.dirname(path.resolve(stateFile)), 'relay-state.json')
       : ''
@@ -170,6 +202,195 @@ export class NativeRelayEngine {
     this._gitCheckCache = new Map()
     this._turnActivityMap = new Map()
     this._completingRelays = new Set()
+    this._dispatchLocks = new Set()
+    this._autoResumeTimers = new Map()
+  }
+
+  _cancelAutoResumeTimer(relayId = '') {
+    const key = String(relayId || '').trim()
+    const timer = this._autoResumeTimers.get(key)
+    if (timer) {
+      clearTimeout(timer)
+      this._autoResumeTimers.delete(key)
+    }
+  }
+
+  _getLiveRoleTask(relay, role) {
+    const slot = role === 'verifier' ? relay?.verifier : relay?.builder
+    if (!slot?.hostId || !slot?.sessionId) return null
+    const host = this.hub?.hosts?.get?.(slot.hostId)
+    const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : []
+    return tasks.find(t => t && !t.ownerMemberId && String(t.id) === String(slot.sessionId)) || null
+  }
+
+  _isRoleTaskCurrentlyRunning(relay, role) {
+    const task = this._getLiveRoleTask(relay, role)
+    if (!task) return false
+    const st = String(task.status || '').toLowerCase()
+    return st === 'running' || st === 'approval' || Boolean(task.pendingApproval)
+  }
+
+  _buildContextResetSummary(relay) {
+    const handoffs = (relay?.turns || []).filter(t => t && t.kind === 'handoff').slice(-4)
+    const lines = []
+    if (handoffs.length > 0) {
+      lines.push('此前已完成的关键提交（请先 `git log -n 6 --oneline` 确认当前分支状态，切勿推倒重做）：')
+      for (const h of handoffs) {
+        lines.push(`- 第 ${h.round} 轮${h.commitSha ? ` (\`${h.commitSha}\`)` : ''}：${h.summary}`)
+      }
+    }
+    const locked = (relay?.lockedPasses || []).map(p => p.title)
+    if (locked.length > 0) {
+      lines.push(`已累计锁定 ${locked.length} 项达标功能（绝对禁止回归破坏）。`)
+    }
+    return lines.join('\n')
+  }
+
+  async _pushBuilderBranchFromHost(relay) {
+    if (!this.enableHostGitPush) return { ok: true, skipped: true }
+    if (!relay || relay.mode !== 'dual_host') return { ok: true, skipped: true }
+    if (relay.builder?.isGitRepo === false || !relay.gitBranch) return { ok: true, skipped: true }
+    const hostId = relay.builder?.hostId
+    const cwd = relay.builder?.worktreePath || relay.builder?.cwd
+    if (!hostId || !cwd) return { ok: true, skipped: true }
+    const hostRecord = this.hub?.hosts?.get(hostId)
+    const hostSupportsPush = Boolean(
+      relay.builder?.supportsHostGitPush ||
+      hostRecord?.bridgeState?.supportsRelayHostPush,
+    )
+    if (!hostSupportsPush) {
+      return { ok: true, skipped: true }
+    }
+
+    const res = await this._sendHostCommandAndWait(
+      hostId,
+      {
+        type: 'relay_git_push',
+        relayId: relay.id,
+        cwd,
+        branch: relay.gitBranch,
+      },
+      45_000,
+    )
+    if (!res || res.timedOut || res.queued) {
+      this.store.recordEvent(relay.id, {
+        level: 'info',
+        code: 'HOST_GIT_PUSH_SKIPPED',
+        role: 'builder',
+        message: '开发机守护进程未返回代推结果（可能为旧版守护进程），保持原流程交棒验收机',
+      })
+      return { ok: true, skipped: true }
+    }
+    if (res.ok === true) {
+      this.store.incrementMetric(relay.id, 'hostGitPushCount', 1, { persist: false })
+      this.store.recordEvent(relay.id, {
+        level: 'info',
+        code: 'HOST_GIT_PUSH_OK',
+        role: 'builder',
+        message: `宿主机后台已自动推送分支 ${relay.gitBranch}${res.commitSha ? ` (${res.commitSha})` : ''}，零沙箱弹窗`,
+        meta: { commitSha: res.commitSha || '', alreadyUpToDate: Boolean(res.alreadyUpToDate) },
+      })
+      if (res.commitSha) {
+        this.store.update(relay.id, r => {
+          r.lastCommitSha = String(res.commitSha).slice(0, 40)
+        })
+      }
+      return { ok: true, commitSha: res.commitSha || '' }
+    }
+    // Legacy daemon that doesn't recognize relay_git_push -> degrade gracefully without breaking old hosts
+    const errText = String(res.error || '')
+    const isUnknownLegacy =
+      res.code === 'UNKNOWN_COMMAND' ||
+      /unknown command|不支持|unsupported/i.test(errText)
+    if (isUnknownLegacy) {
+      this.store.recordEvent(relay.id, {
+        level: 'info',
+        code: 'HOST_GIT_PUSH_LEGACY_FALLBACK',
+        role: 'builder',
+        message: '开发机为旧版守护进程，跳过后台代推直接交棒验收机',
+      })
+      return { ok: true, skipped: true }
+    }
+    this.store.incrementMetric(relay.id, 'hostGitPushFailures', 1, { persist: false })
+    this.store.recordEvent(relay.id, {
+      level: 'error',
+      code: 'HOST_GIT_PUSH_FAILED',
+      role: 'builder',
+      message: `宿主机后台推送分支 ${relay.gitBranch} 失败：${errText.slice(0, 180)}`,
+    })
+    const isAuth = res.code === 'GIT_AUTH_REQUIRED' || /permission denied|authentication failed|could not read username/i.test(errText)
+    this.store.pause(relay.id, {
+      status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_MANUAL,
+      code: String(res.code || 'HOST_GIT_PUSH_FAILED'),
+      reason: `开发机后台推送独立分支 ${relay.gitBranch} 失败，已暂停防止验收机拉取旧代码：${errText.slice(0, 180)}`,
+      detail: isAuth ? '请在开发机检查 GitHub SSH / gh auth 权限后点击「继续」。' : errText.slice(0, 320),
+    })
+    this._pushPhoneAlert({
+      title: `⚠️ 后台推送分支失败 · ${relay.title}`,
+      body: errText.slice(0, 160) || '推送分支失败，已暂停等待重试。',
+      relayId: relay.id,
+    })
+    this._notifyStateChanged('relay_paused')
+    return { ok: false, error: errText }
+  }
+
+  async _fetchForwardedVerifierScreenshots(relay, screenshots = []) {
+    if (!this.enableScreenshotForwarding) return []
+    if (!relay || relay.mode !== 'dual_host') return []
+    const vHostId = relay.verifier?.hostId
+    const bHostId = relay.builder?.hostId
+    if (!vHostId || !bHostId || vHostId === bHostId) return []
+    if (typeof this.hub?.dispatchFastFsRequest !== 'function') return []
+
+    const imgPaths = (Array.isArray(screenshots) ? screenshots : [])
+      .map(p => String(p || '').trim())
+      .filter(p => /\.(png|jpe?g|webp)$/i.test(p))
+      .slice(0, MAX_FORWARDED_SCREENSHOTS)
+    if (imgPaths.length === 0) return []
+
+    const attachments = []
+    for (const sp of imgPaths) {
+      try {
+        const res = await this.hub.dispatchFastFsRequest(
+          vHostId,
+          {
+            op: 'stream',
+            path: sp,
+            cwd: relay.verifier?.clonedPath || relay.verifier?.cwd || '',
+            agentId: relay.verifier?.sessionId || '',
+            thumb: true,
+          },
+          { timeoutMs: 6000 },
+        )
+        if (
+          res?.ok &&
+          Buffer.isBuffer(res.buffer) &&
+          res.buffer.length > 0 &&
+          res.buffer.length <= MAX_FORWARDED_SCREENSHOT_BYTES
+        ) {
+          const ext = path.extname(sp).toLowerCase()
+          const mimeType = String(res.meta?.mime || (ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png'))
+          attachments.push({
+            name: path.basename(sp),
+            dataBase64: res.buffer.toString('base64'),
+            mimeType,
+          })
+        }
+      } catch {
+        // Non-fatal: still dispatch Builder with text evidence
+      }
+    }
+
+    if (attachments.length > 0) {
+      this.store.incrementMetric(relay.id, 'screenshotForwardCount', attachments.length, { persist: false })
+      this.store.recordEvent(relay.id, {
+        level: 'info',
+        code: 'SCREENSHOTS_FORWARDED',
+        role: 'builder',
+        message: `已跨机自动将验收机 ${attachments.length} 张报错截图传给开发机（${attachments.map(a => a.name).join('、')}）`,
+      })
+    }
+    return attachments
   }
 
   _extractLatestAssistantFromTranscript(transcript) {
@@ -515,12 +736,24 @@ export class NativeRelayEngine {
         this.store.update(relay.id, r => {
           if (prepRes.gitRepoUrl) r.gitRepoUrl = String(prepRes.gitRepoUrl)
           if (prepRes.baseBranch) r.baseBranch = String(prepRes.baseBranch)
+          if (typeof prepRes.isGitRepo === 'boolean') r.builder.isGitRepo = prepRes.isGitRepo
+          if (prepRes.supportsHostGitPush === true) r.builder.supportsHostGitPush = true
+          if (prepRes.hostEnv && typeof prepRes.hostEnv === 'object') {
+            r.builder.hostEnv = { ...prepRes.hostEnv }
+          }
           if (prepRes.worktreePath) {
             r.builder.worktreePath = String(prepRes.worktreePath)
             r.builder.usedWorktree = Boolean(prepRes.usedWorktree)
             r.builder.prepared = true
           }
-          if (prepRes.hasGitRemote === false && r.mode === 'dual_host') {
+          if (prepRes.isGitRepo === false) {
+            r.mode = 'same_host'
+            r.verifier.hostId = r.builder.hostId
+            r.verifier.hostName = r.builder.hostName
+            r.verifier.cwd = r.builder.cwd
+            r.verifier.autoClonePlanned = false
+            worktreeNotice = '当前目录为非 Git 本地文件夹，已按本地同机模式运行（无需 git commit/push）。'
+          } else if (prepRes.hasGitRemote === false && r.mode === 'dual_host') {
             r.mode = 'same_host'
             r.verifier.hostId = r.builder.hostId
             r.verifier.hostName = r.builder.hostName
@@ -530,6 +763,17 @@ export class NativeRelayEngine {
           } else if (prepRes.usedWorktree && prepRes.wasDirty) {
             worktreeNotice = `检测到原目录有未提交改动，已自动在平行 worktree（${prepRes.worktreePath}）拉出独立分支，原目录草稿纹丝不动。`
           }
+        })
+        this.store.recordEvent(relay.id, {
+          level: 'info',
+          code: 'WORKTREE_PREPARED',
+          role: 'builder',
+          round: 0,
+          message: prepRes.usedWorktree
+            ? `开发机已就绪独立 worktree（${prepRes.worktreePath}）`
+            : prepRes.isGitRepo === false
+              ? `开发机以非 Git 本地目录就绪（${resolvedBuilderCwd}）`
+              : `开发机目录已就绪（${resolvedBuilderCwd}）`,
         })
       }
     }
@@ -541,6 +785,7 @@ export class NativeRelayEngine {
       : buildBuilderPrompt(freshRelay, { worktreeNotice })
     const builderTitle = `[接力·开发] ${freshRelay.title}`.slice(0, 42)
     const builderCwd = freshRelay.builder.worktreePath || freshRelay.builder.cwd
+    const relayIsolatedRoot = freshRelay.builder.usedWorktree ? freshRelay.builder.worktreePath : ''
 
     const spawnRes = await this._sendHostCommandAndWait(
       freshRelay.builder.hostId,
@@ -554,6 +799,8 @@ export class NativeRelayEngine {
         fromRelay: true,
         relayId: freshRelay.id,
         relayRole: 'builder',
+        relayAutoApproveSafe: Boolean(freshRelay.autoApproveSafeCommands && relayIsolatedRoot),
+        ...(relayIsolatedRoot ? { relayWorktreeRoot: relayIsolatedRoot } : {}),
       },
       12_000,
     )
@@ -584,9 +831,43 @@ export class NativeRelayEngine {
     }
   }
 
-  async _dispatchToRole(relay, role, prompt) {
+  async _dispatchToRole(relay, role, prompt, { attachments = [], allowWhileRunning = false, dispatchTag = 'turn' } = {}) {
     const slot = role === 'verifier' ? relay.verifier : relay.builder
     const host = this.hub?.hosts?.get(slot.hostId)
+    const now = this.now()
+
+    // Guard A: Never fire duplicate prompt into a session that is ALREADY actively running!
+    if (!allowWhileRunning && slot.sessionId && this._isRoleTaskCurrentlyRunning(relay, role)) {
+      this.store.incrementMetric(relay.id, 'duplicateBlockedCount', 1, { persist: false })
+      this.store.recordEvent(relay.id, {
+        level: 'guard',
+        code: 'DISPATCH_SKIPPED_RUNNING',
+        role,
+        message: `防重拦截：${role === 'verifier' ? '验收机' : '开发机'}当前仍在运行中，已跳过重复派发`,
+        meta: { dispatchTag },
+      })
+      this._notifyStateChanged('relay_dispatch_deduped')
+      return { ok: true, skippedRunning: true }
+    }
+
+    // Guard B: Short-window duplicate dispatch dedup (prevents 1s extend+intervene double-send race!)
+    const dispatchFp = `${relay.currentRound}:${role}:${dispatchTag}:${String(prompt || '').slice(0, 120)}:${String(prompt || '').length}`
+    if (
+      relay.lastDispatchFingerprint === dispatchFp &&
+      relay.lastDispatchedAt > 0 &&
+      now - relay.lastDispatchedAt <= DISPATCH_DEDUP_WINDOW_MS
+    ) {
+      this.store.incrementMetric(relay.id, 'duplicateBlockedCount', 1, { persist: false })
+      this.store.recordEvent(relay.id, {
+        level: 'guard',
+        code: 'DISPATCH_DEDUPED',
+        role,
+        message: `防竞态拦截：${DISPATCH_DEDUP_WINDOW_MS / 1000} 秒内重复派发同一${role === 'verifier' ? '验收' : '开发'}回合，已自动去重`,
+      })
+      return { ok: true, deduped: true }
+    }
+
+    this._cancelAutoResumeTimer(relay.id)
 
     // Edge case #2: target computer slept / went offline -> pause cleanly without burning a round
     if (!host || !this._isHostOnline(host)) {
@@ -604,6 +885,11 @@ export class NativeRelayEngine {
       this._notifyStateChanged('relay_waiting_host')
       return { ok: false, waitingOnline: true }
     }
+
+    this.store.update(relay.id, r => {
+      r.lastDispatchFingerprint = dispatchFp
+      r.lastDispatchedAt = now
+    })
 
     // If Verifier doesn't have its dedicated clean session yet, prepare workspace (auto-clone if missing!) and spawn new_session
     if (role === 'verifier' && !slot.sessionId) {
@@ -653,11 +939,15 @@ export class NativeRelayEngine {
           r.verifier.cwd = verifierCwd
           r.verifier.clonedPath = verifierCwd
           r.verifier.prepared = Boolean(prepV?.ok && !prepV.timedOut && !prepV.queued)
+          if (prepV?.hostEnv && typeof prepV.hostEnv === 'object') {
+            r.verifier.hostEnv = { ...prepV.hostEnv }
+          }
         })
       }
 
       const fresh = this.store.get(relay.id)
       const vTitle = `[接力·验收] ${fresh.title}`.slice(0, 42)
+      const vIsolatedRoot = fresh.verifier.clonedPath || (fresh.mode === 'same_host' && fresh.builder.usedWorktree ? fresh.builder.worktreePath : '')
       const spawnRes = await this._sendHostCommandAndWait(
         fresh.verifier.hostId,
         {
@@ -671,6 +961,8 @@ export class NativeRelayEngine {
           fromRelay: true,
           relayId: fresh.id,
           relayRole: 'verifier',
+          relayAutoApproveSafe: Boolean(fresh.autoApproveSafeCommands && vIsolatedRoot),
+          ...(vIsolatedRoot ? { relayWorktreeRoot: vIsolatedRoot } : {}),
         },
         12_000,
       )
@@ -688,14 +980,22 @@ export class NativeRelayEngine {
           r.verifier.sessionId = String(spawnRes.agentId)
         })
       }
+      this.store.recordEvent(fresh.id, {
+        level: 'info',
+        code: 'DISPATCH_SENT',
+        role: 'verifier',
+        message: `已新建并唤醒验收机对话（${fresh.verifier.hostName}）`,
+        meta: { dispatchTag },
+      })
       this._notifyStateChanged('relay_dispatched')
       return { ok: true, spawned: true }
     }
 
-    // If Builder doesn't have a bound session yet (e.g. initial spawn timed out or failed), re-spawn cleanly on resume!
+    // If Builder doesn't have a bound session yet (e.g. initial spawn timed out or context-reset rotated), re-spawn cleanly!
     if (role === 'builder' && !slot.sessionId) {
       const builderCwd = slot.worktreePath || slot.cwd
       const bTitle = `[接力·开发] ${relay.title}`.slice(0, 42)
+      const bIsolatedRoot = slot.usedWorktree ? slot.worktreePath : ''
       const spawnRes = await this._sendHostCommandAndWait(
         slot.hostId,
         {
@@ -706,9 +1006,12 @@ export class NativeRelayEngine {
           title: bTitle,
           prompt,
           ...(slot.model ? { model: slot.model } : {}),
+          ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
           fromRelay: true,
           relayId: relay.id,
           relayRole: 'builder',
+          relayAutoApproveSafe: Boolean(relay.autoApproveSafeCommands && bIsolatedRoot),
+          ...(bIsolatedRoot ? { relayWorktreeRoot: bIsolatedRoot } : {}),
         },
         12_000,
       )
@@ -726,6 +1029,13 @@ export class NativeRelayEngine {
           r.builder.sessionId = String(spawnRes.agentId)
         })
       }
+      this.store.recordEvent(relay.id, {
+        level: 'info',
+        code: 'DISPATCH_SENT',
+        role: 'builder',
+        message: `已新建并唤醒开发机清爽对话（${slot.hostName || slot.hostId}）`,
+        meta: { dispatchTag },
+      })
       this._notifyStateChanged('relay_dispatched')
       return { ok: true, spawned: true }
     }
@@ -740,16 +1050,31 @@ export class NativeRelayEngine {
       return { ok: false, paused: true }
     }
 
+    const promptIsolatedRoot =
+      role === 'verifier'
+        ? (slot.clonedPath || (relay.mode === 'same_host' && relay.builder.usedWorktree ? relay.builder.worktreePath : ''))
+        : (slot.usedWorktree ? slot.worktreePath : '')
+
     // Standard prompt dispatch into existing bound clean session
     const queued = this.hub.queueCommand(slot.hostId, {
       type: 'prompt',
       agentId: slot.sessionId,
       text: prompt,
       ...(slot.model ? { model: slot.model } : {}),
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
       fromCopilot: true,
       fromRelay: true,
       relayId: relay.id,
       relayRole: role,
+      relayAutoApproveSafe: Boolean(relay.autoApproveSafeCommands && promptIsolatedRoot),
+      ...(promptIsolatedRoot ? { relayWorktreeRoot: promptIsolatedRoot } : {}),
+    })
+    this.store.recordEvent(relay.id, {
+      level: 'info',
+      code: 'DISPATCH_SENT',
+      role,
+      message: `已向${role === 'verifier' ? '验收机' : '开发机'}下发本轮指令${attachments.length > 0 ? `（随附 ${attachments.length} 张报错截图）` : ''}`,
+      meta: { dispatchTag, attachmentCount: attachments.length },
     })
     this._notifyStateChanged('relay_dispatched')
     return queued
@@ -875,19 +1200,23 @@ export class NativeRelayEngine {
                 this._turnActivityMap.set(relay.id, prev)
                 const errGraceMs = isRunning ? RUNNING_STREAM_ERR_FREEZE_MS : STREAM_ERR_GRACE_MS
                 if (now - prev.errorSeenAt >= errGraceMs) {
-                  const isAuth = errHit.code === 'GIT_AUTH_REQUIRED'
-                  this.store.pause(relay.id, {
-                    status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
-                    code: errHit.code,
-                    reason: errHit.message,
-                  })
                   this._turnActivityMap.delete(relay.id)
-                  this._pushPhoneAlert({
-                    title: `⚠️ 本轮执行中断 · ${relay.title}`,
-                    body: errHit.message,
-                    relayId: relay.id,
-                  })
-                  this._notifyStateChanged('relay_stream_error')
+                  if (isIdle && errHit.code === 'STREAM_INTERRUPTED') {
+                    this._pauseIfQuotaOrAuthError(relay, errSourceText, activeRole)
+                  } else {
+                    const isAuth = errHit.code === 'GIT_AUTH_REQUIRED'
+                    this.store.pause(relay.id, {
+                      status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+                      code: errHit.code,
+                      reason: errHit.message,
+                    })
+                    this._pushPhoneAlert({
+                      title: `⚠️ 本轮执行中断 · ${relay.title}`,
+                      body: errHit.message,
+                      relayId: relay.id,
+                    })
+                    this._notifyStateChanged('relay_stream_error')
+                  }
                 }
               }
             } else {
@@ -1044,12 +1373,13 @@ export class NativeRelayEngine {
         const fresh = this.store.get(relay.id)
         const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
         const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
+        const preservedNote = this.store.getPendingHumanNoteText(fresh)
         const prompt = fresh.status === RELAY_STATUS.SCOPING
-          ? buildScopingPrompt(fresh)
+          ? `${buildScopingPrompt(fresh)}${preservedNote ? `\n\n【用户补充要求】：${preservedNote}` : ''}`
           : role === 'verifier'
-            ? buildVerifierPrompt(fresh, { latestHandoff })
-            : buildBuilderPrompt(fresh, { latestReview })
-        void this._dispatchToRole(fresh, role, prompt)
+            ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: preservedNote })
+            : buildBuilderPrompt(fresh, { latestReview, humanNote: preservedNote })
+        void this._dispatchToRole(fresh, role, prompt, { dispatchTag: 'host_back_online' })
       }
     }
   }
@@ -1238,9 +1568,63 @@ export class NativeRelayEngine {
     }
   }
 
-  _pauseIfQuotaOrAuthError(relay, lastOutput) {
+  _pauseIfQuotaOrAuthError(relay, lastOutput, role = '') {
     const infraErr = detectQuotaOrAuthFailureText(lastOutput)
     if (!infraErr) return null
+    const targetRole = role || (relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder')
+    // Stream interruption auto-resume: up to MAX_STREAM_CRASH_AUTO_RESUMES_PER_TURN free nudges
+    // instead of freezing dead for hours when local proxy drops TCP/EOF!
+    if (
+      infraErr.code === 'STREAM_INTERRUPTED' &&
+      Number(relay.turnStreamAutoResumeCount || 0) < MAX_STREAM_CRASH_AUTO_RESUMES_PER_TURN
+    ) {
+      const attempt = Number(relay.turnStreamAutoResumeCount || 0) + 1
+      this.store.update(relay.id, r => {
+        r.turnStreamAutoResumeCount = attempt
+        r.metrics.streamAutoResumeCount = Number(r.metrics.streamAutoResumeCount || 0) + 1
+        r.activeTurnStartedAt = this.now()
+        r.silentGuards.push({
+          round: r.currentRound + 1,
+          code: 'STREAM_CRASH_AUTO_RESUME',
+          message: `检测到上游断流中断（第 ${attempt}/${MAX_STREAM_CRASH_AUTO_RESUMES_PER_TURN} 次），${Math.round(this.streamCrashAutoResumeDelayMs / 1000)} 秒后自动续写未完成部分（不扣轮次）`,
+          at: this.now(),
+        })
+        if (r.silentGuards.length > 20) r.silentGuards = r.silentGuards.slice(-20)
+      })
+      const cleanErrHint = String(infraErr.message || '').replace(/，已自动暂停[；;。]?.*$/, '')
+      this.store.recordEvent(relay.id, {
+        level: 'guard',
+        code: 'STREAM_CRASH_AUTO_RESUME',
+        role: targetRole,
+        message: `触发断流自动续写 #${attempt}（不扣轮次）：${cleanErrHint || '上游模型连接中断'}，已自动续接未完成进度`,
+      })
+      this._notifyStateChanged('relay_stream_auto_resume')
+
+      const runResume = () => {
+        this._autoResumeTimers.delete(relay.id)
+        const latest = this.store.get(relay.id)
+        if (!latest || (latest.status !== RELAY_STATUS.ACTIVE && latest.status !== RELAY_STATUS.SCOPING)) return
+        if (this._isRoleTaskCurrentlyRunning(latest, targetRole)) return
+        const preservedNote = this.store.getPendingHumanNoteText(latest)
+        const nudgePrompt = buildStreamCrashResumePrompt(latest, targetRole, {
+          humanNote: preservedNote,
+          attempt,
+          errHint: infraErr.message,
+        })
+        void this._dispatchToRole(latest, targetRole, nudgePrompt, { dispatchTag: `stream_resume_${attempt}` })
+      }
+
+      this._cancelAutoResumeTimer(relay.id)
+      if (this.streamCrashAutoResumeDelayMs <= 0) {
+        runResume()
+      } else {
+        const timer = setTimeout(runResume, this.streamCrashAutoResumeDelayMs)
+        timer.unref?.()
+        this._autoResumeTimers.set(relay.id, timer)
+      }
+      return { handled: true, action: 'stream_auto_resume', attempt }
+    }
+
     const isAuth = infraErr.code === 'GIT_AUTH_REQUIRED'
     this.store.pause(relay.id, {
       status: isAuth ? RELAY_STATUS.PAUSED_AUTH_OR_ENV : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
@@ -1256,13 +1640,45 @@ export class NativeRelayEngine {
     return { handled: true, paused: infraErr.code }
   }
 
+  async _tryProtocolSelfHeal(relay, role, reason = '') {
+    if (Number(relay.turnProtocolHealCount || 0) >= MAX_PROTOCOL_SELF_HEALS_PER_TURN) {
+      return null
+    }
+    const nextCount = Number(relay.turnProtocolHealCount || 0) + 1
+    const msg = `${role === 'verifier' ? '验收机' : '开发机'}回复遗漏标准交接格式（${reason || 'MISSING_BLOCK'}），已 0 轮次静默提醒补发，未打扰老板`
+    this.store.update(relay.id, r => {
+      r.turnProtocolHealCount = nextCount
+      r.metrics.autoHealCount = Number(r.metrics.autoHealCount || 0) + 1
+      r.activeTurnStartedAt = this.now()
+      r.silentGuards.push({
+        round: r.currentRound + 1,
+        code: 'PROTOCOL_SELF_HEAL',
+        message: msg,
+        at: this.now(),
+      })
+      if (r.silentGuards.length > 20) r.silentGuards = r.silentGuards.slice(-20)
+    })
+    this.store.recordEvent(relay.id, {
+      level: 'guard',
+      code: 'PROTOCOL_SELF_HEAL',
+      role,
+      message: msg,
+    })
+    const fresh = this.store.get(relay.id)
+    const healPrompt = buildProtocolHealPrompt(fresh, role, reason)
+    await this._dispatchToRole(fresh, role, healPrompt, { dispatchTag: `protocol_heal_${nextCount}` })
+    return { handled: true, action: 'protocol_self_heal' }
+  }
+
   async _processCompletedTurn(relay, role, lastOutput) {
     // ---------- Phase 0: Scoping ----------
     if (relay.status === RELAY_STATUS.SCOPING && role === 'builder') {
       const parsed = extractRelayBlock(lastOutput, ['contract', 'blocker'])
       if (!parsed.ok) {
-        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput)
+        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput, 'builder')
         if (infraPaused) return infraPaused
+        const healed = await this._tryProtocolSelfHeal(relay, 'builder', parsed.reason)
+        if (healed) return healed
         this.store.pause(relay.id, {
           status: RELAY_STATUS.PAUSED_MANUAL,
           code: 'MISSING_CONTRACT',
@@ -1306,8 +1722,10 @@ export class NativeRelayEngine {
       }
       const parsed = extractRelayBlock(lastOutput, ['handoff', 'dispute', 'blocker'])
       if (!parsed.ok) {
-        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput)
+        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput, 'builder')
         if (infraPaused) return infraPaused
+        const healed = await this._tryProtocolSelfHeal(relay, 'builder', parsed.reason)
+        if (healed) return healed
         this.store.pause(relay.id, {
           status: RELAY_STATUS.PAUSED_MANUAL,
           code: 'MISSING_HANDOFF',
@@ -1359,10 +1777,19 @@ export class NativeRelayEngine {
         return { handled: true, action: handoffRes.action }
       }
 
-      const fresh = handoffRes.relay
+      // Host-side deterministic git push BEFORE waking Verifier (eliminates SSH sandbox popups & forgotten push!)
+      const pushOut = await this._pushBuilderBranchFromHost(handoffRes.relay)
+      if (!pushOut.ok) {
+        return { handled: true, paused: 'HOST_GIT_PUSH_FAILED', error: pushOut.error }
+      }
+
+      const fresh = this.store.get(relay.id)
       const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
-      const vPrompt = buildVerifierPrompt(fresh, { latestHandoff })
-      await this._dispatchToRole(fresh, 'verifier', vPrompt)
+      const vPrompt = buildVerifierPrompt(fresh, {
+        latestHandoff,
+        humanNote: this.store.getPendingHumanNoteText(fresh),
+      })
+      await this._dispatchToRole(fresh, 'verifier', vPrompt, { dispatchTag: `verify_r${fresh.currentRound + 1}` })
       return { handled: true, action: 'dispatched_verifier' }
     }
 
@@ -1373,8 +1800,10 @@ export class NativeRelayEngine {
       }
       const parsed = extractRelayBlock(lastOutput, ['review', 'dispute', 'blocker'])
       if (!parsed.ok) {
-        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput)
+        const infraPaused = this._pauseIfQuotaOrAuthError(relay, lastOutput, 'verifier')
         if (infraPaused) return infraPaused
+        const healed = await this._tryProtocolSelfHeal(relay, 'verifier', parsed.reason)
+        if (healed) return healed
         this.store.pause(relay.id, {
           status: RELAY_STATUS.PAUSED_MANUAL,
           code: 'MISSING_REVIEW',
@@ -1419,7 +1848,7 @@ export class NativeRelayEngine {
           latestHandoff,
           evidenceRetry: revRes.missingTitles,
         })
-        await this._dispatchToRole(fresh, 'verifier', retryPrompt)
+        await this._dispatchToRole(fresh, 'verifier', retryPrompt, { dispatchTag: `retry_evidence_r${fresh.currentRound + 1}` })
         return { handled: true, action: 'retry_evidence' }
       }
 
@@ -1445,9 +1874,18 @@ export class NativeRelayEngine {
 
       const fresh = revRes.relay
       const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
-      const bPrompt = buildBuilderPrompt(fresh, { latestReview })
-      await this._dispatchToRole(fresh, 'builder', bPrompt)
-      return { handled: true, action: 'dispatched_builder' }
+      // Cross-host screenshot forwarding: fetch Verifier's error screenshots so Builder sees them directly!
+      const forwardedAttachments = await this._fetchForwardedVerifierScreenshots(fresh, parsed.data.screenshots || [])
+      const bPrompt = buildBuilderPrompt(fresh, {
+        latestReview,
+        humanNote: this.store.getPendingHumanNoteText(fresh),
+        forwardedScreenshotCount: forwardedAttachments.length,
+      })
+      await this._dispatchToRole(fresh, 'builder', bPrompt, {
+        attachments: forwardedAttachments,
+        dispatchTag: `fix_r${fresh.currentRound + 1}`,
+      })
+      return { handled: true, action: 'dispatched_builder', forwardedScreenshots: forwardedAttachments.length }
     }
 
     return { handled: false }
@@ -1544,6 +1982,17 @@ export class NativeRelayEngine {
     if (!cleanMsg && !addNonGoal && !extraRounds) {
       return { ok: false, error: '请输入插话内容或选择追加轮数' }
     }
+    if (this._dispatchLocks.has(id)) {
+      if (cleanMsg) this.store.addPendingHumanNote(id, cleanMsg, { source: 'intervene_queued' })
+      this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: true })
+      this.store.recordEvent(id, {
+        level: 'guard',
+        code: 'DISPATCH_LOCKED_RACE',
+        role: 'human',
+        message: '检测到并发操作，已安全记下你的插话并避免重复派发',
+      })
+      return { ok: true, deduped: true, relay: this.getRelayDetail(id), toast: '💬 已记下你的插话，避免与刚发出的指令撞车' }
+    }
 
     // If task was already settled or approved and boss sends a new message, seamlessly reopen + extend!
     if (
@@ -1556,56 +2005,117 @@ export class NativeRelayEngine {
       return await this.extend(id, { extraRounds: add, note: cleanMsg, addNonGoal })
     }
 
-    this.store.update(id, r => {
-      if (addNonGoal && !r.contract.nonGoals.includes(addNonGoal)) {
-        r.contract.nonGoals.push(String(addNonGoal).trim().slice(0, 180))
-      }
+    this._dispatchLocks.add(id)
+    try {
       if (cleanMsg) {
-        r.humanNotes.push({ text: cleanMsg.slice(0, 600), at: this.now() })
+        this.store.addPendingHumanNote(id, cleanMsg, { source: 'intervene', persist: false })
       }
-      const wasPausedInScoping =
-        r.pauseCode === 'MISSING_CONTRACT' ||
-        r.pauseCode === 'CONTRACT_INVALID' ||
-        (r.startMode === 'scoping' && r.contract && !r.contract.confirmed && r.currentRound === 0 && (r.turns || []).length === 0)
-      r.status = wasPausedInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
-      r.pauseCode = ''
-      r.pauseReason = ''
-      r.activeTurnStartedAt = this.now()
-    })
-    const fresh = this.store.get(id)
-    const targetRole = fresh.status === RELAY_STATUS.SCOPING ? 'builder' : (fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder')
-    const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
-    const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
-    const prompt = fresh.status === RELAY_STATUS.SCOPING
-      ? `${buildScopingPrompt(fresh)}${cleanMsg ? `\n\n【用户补充要求】：${cleanMsg}` : ''}`
-      : targetRole === 'verifier'
-        ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: cleanMsg })
-        : buildBuilderPrompt(fresh, { latestReview, humanNote: cleanMsg })
-    await this._dispatchToRole(fresh, targetRole, prompt)
-    return { ok: true, relay: this.getRelayDetail(id), toast: '💬 已向双机下发最高优先级插话' }
+      this.store.update(id, r => {
+        if (addNonGoal && !r.contract.nonGoals.includes(addNonGoal)) {
+          r.contract.nonGoals.push(String(addNonGoal).trim().slice(0, 180))
+        }
+        const wasPausedInScoping =
+          r.pauseCode === 'MISSING_CONTRACT' ||
+          r.pauseCode === 'CONTRACT_INVALID' ||
+          (r.startMode === 'scoping' && r.contract && !r.contract.confirmed && r.currentRound === 0 && (r.turns || []).length === 0)
+        r.status = wasPausedInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
+        r.pauseCode = ''
+        r.pauseReason = ''
+        r.activeTurnStartedAt = this.now()
+      })
+      const fresh = this.store.get(id)
+      const targetRole = fresh.status === RELAY_STATUS.SCOPING ? 'builder' : (fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder')
+      const mergedNote = this.store.getPendingHumanNoteText(fresh) || cleanMsg
+
+      // If target session is actively running, preserve the boss note in pendingHumanNotes for the next handoff/retry
+      // instead of colliding mid-stream (especially critical for Claude Code & proxy stability!).
+      if (this._isRoleTaskCurrentlyRunning(fresh, targetRole)) {
+        this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: false })
+        this.store.recordEvent(id, {
+          level: 'guard',
+          code: 'INTERVENE_QUEUED_WHILE_RUNNING',
+          role: 'human',
+          message: `电脑正在运行本轮，已将老板插话记入最高优先级备忘（本轮结束或重试时必带入，不抢键盘）`,
+        })
+        return {
+          ok: true,
+          queuedForNextTurn: true,
+          relay: this.getRelayDetail(id),
+          toast: '📝 电脑正在干活，已将插话记在最高优先级，交棒/重试时必带入',
+        }
+      }
+
+      const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
+      const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
+      const prompt = fresh.status === RELAY_STATUS.SCOPING
+        ? `${buildScopingPrompt(fresh)}${mergedNote ? `\n\n【用户补充要求】：${mergedNote}` : ''}`
+        : targetRole === 'verifier'
+          ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: mergedNote })
+          : buildBuilderPrompt(fresh, { latestReview, humanNote: mergedNote })
+      await this._dispatchToRole(fresh, targetRole, prompt, { dispatchTag: 'intervene' })
+      return { ok: true, relay: this.getRelayDetail(id), toast: '💬 已向双机下发最高优先级插话' }
+    } finally {
+      this._dispatchLocks.delete(id)
+    }
   }
 
   async extend(id, { extraRounds = 10, note = '', addNonGoal = '' } = {}) {
+    if (this._dispatchLocks.has(id)) {
+      if (note) this.store.addPendingHumanNote(id, note, { source: 'extend_race' })
+      this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: true })
+      this.store.recordEvent(id, {
+        level: 'guard',
+        code: 'EXTEND_RACE_DEDUPED',
+        role: 'human',
+        message: '拦截 1 秒内重复续轮请求，已安全合并你的附带指示',
+      })
+      return { ok: true, deduped: true, relay: this.getRelayDetail(id), toast: '🚀 已合并刚才的续轮请求' }
+    }
+    this._dispatchLocks.add(id)
     try {
+      const before = this.store.get(id)
+      if (!before) return { ok: false, error: '找不到对应接力任务' }
+      const wasPostApprovalWave =
+        before.status === RELAY_STATUS.APPROVED || before.status === RELAY_STATUS.SETTLED
+      let contextResetSummary = ''
+      // Context Reset on post-approval new wave: avoid 972-step context bloat when stacking features!
+      if (
+        wasPostApprovalWave &&
+        before.builder?.sessionId &&
+        Number(before.builder.turnCountInSession || 0) >= this.contextResetAfterBuilderTurns
+      ) {
+        contextResetSummary = this._buildContextResetSummary(before)
+        this.store.rotateRoleSession(id, 'builder', {
+          reason: `已完成 ${before.builder.turnCountInSession} 轮开发，新一波需求自动换清爽新会话接棒`,
+        })
+      }
+
       const relay = this.store.extendRounds(id, { extraRounds, note, addNonGoal })
       const targetRole = relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+      const mergedNote = this.store.getPendingHumanNoteText(relay) || note
       const latestReview = [...relay.turns].reverse().find(t => t.kind === 'review') || null
       const latestHandoff = [...relay.turns].reverse().find(t => t.kind === 'handoff') || null
       const prompt = targetRole === 'verifier'
-        ? buildVerifierPrompt(relay, { latestHandoff, humanNote: note })
-        : buildBuilderPrompt(relay, { latestReview, humanNote: note })
-      await this._dispatchToRole(relay, targetRole, prompt)
+        ? buildVerifierPrompt(relay, { latestHandoff, humanNote: mergedNote })
+        : buildBuilderPrompt(relay, { latestReview, humanNote: mergedNote, contextResetSummary })
+      await this._dispatchToRole(relay, targetRole, prompt, { dispatchTag: `extend_${relay.maxRounds}` })
       return {
         ok: true,
+        contextReset: Boolean(contextResetSummary),
         relay: this.getRelayDetail(id),
-        toast: `🚀 已追加 ${extraRounds} 轮（新上限 ${relay.maxRounds} 轮），从第 ${relay.currentRound + 1} 轮继续`,
+        toast: contextResetSummary
+          ? `✨ 已追加 ${extraRounds} 轮并自动换清爽新会话接棒（保留全部已过项）`
+          : `🚀 已追加 ${extraRounds} 轮（新上限 ${relay.maxRounds} 轮），从第 ${relay.currentRound + 1} 轮继续`,
       }
     } catch (err) {
       return { ok: false, error: err.message, code: err.code || 'ERROR' }
+    } finally {
+      this._dispatchLocks.delete(id)
     }
   }
 
   pauseRelay(id, reason = '已手动暂停自动接力') {
+    this._cancelAutoResumeTimer(id)
     const relay = this.store.pause(id, {
       status: RELAY_STATUS.PAUSED_MANUAL,
       code: 'MANUAL_PAUSE',
@@ -1629,100 +2139,135 @@ export class NativeRelayEngine {
         toast: '✅ 正在自动接住刚完成的交棒，无需重复触发！',
       }
     }
-    this.store.update(id, r => {
-      // Restore proper builder/verifier role when resuming from ESCALATED_TO_HUMAN or PAUSED_MAX_ROUNDS
-      if (r.nextTurnRole !== 'builder' && r.nextTurnRole !== 'verifier') {
-        r.nextTurnRole = inferNextRoleFromTurns(r)
+    if (this._dispatchLocks.has(id)) {
+      return {
+        ok: true,
+        deduped: true,
+        relay: this.getRelayDetail(id),
+        toast: '✅ 正在恢复接力，请勿重复点击',
       }
-      if (verifyMode === 'code_only' || verifyMode === 'auto' || verifyMode === 'ui_video') {
-        r.verifier.verifyMode = verifyMode
-      }
-      if (switchModel) {
-        if (r.nextTurnRole === 'verifier') r.verifier.model = String(switchModel)
-        else r.builder.model = String(switchModel)
-      }
+    }
+    this._dispatchLocks.add(id)
+    try {
       if (note) {
-        r.humanNotes.push({ text: String(note).trim().slice(0, 500), at: this.now() })
+        this.store.addPendingHumanNote(id, note, { source: 'resume', persist: false })
       }
-      const wasPausedInScoping =
-        r.pauseCode === 'MISSING_CONTRACT' ||
-        r.pauseCode === 'CONTRACT_INVALID' ||
-        (r.startMode === 'scoping' && r.contract && !r.contract.confirmed && r.currentRound === 0 && (r.turns || []).length === 0)
-      r.status = wasPausedInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
-      r.pauseCode = ''
-      r.pauseReason = ''
-      r.pauseDetail = ''
-      r.waitingForHostId = ''
-      r.staleRejectStreak = 0
-      r.activeTurnStartedAt = this.now()
-    })
-    const fresh = this.store.get(id)
-    const targetRole = fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
-    const activeSlot = fresh[targetRole]
+      this.store.update(id, r => {
+        // Restore proper builder/verifier role when resuming from ESCALATED_TO_HUMAN or PAUSED_MAX_ROUNDS
+        if (r.nextTurnRole !== 'builder' && r.nextTurnRole !== 'verifier') {
+          r.nextTurnRole = inferNextRoleFromTurns(r)
+        }
+        if (verifyMode === 'code_only' || verifyMode === 'auto' || verifyMode === 'ui_video') {
+          r.verifier.verifyMode = verifyMode
+        }
+        if (switchModel) {
+          if (r.nextTurnRole === 'verifier') r.verifier.model = String(switchModel)
+          else r.builder.model = String(switchModel)
+        }
+        const wasPausedInScoping =
+          r.pauseCode === 'MISSING_CONTRACT' ||
+          r.pauseCode === 'CONTRACT_INVALID' ||
+          (r.startMode === 'scoping' && r.contract && !r.contract.confirmed && r.currentRound === 0 && (r.turns || []).length === 0)
+        r.status = wasPausedInScoping ? RELAY_STATUS.SCOPING : RELAY_STATUS.ACTIVE
+        r.pauseCode = ''
+        r.pauseReason = ''
+        r.pauseDetail = ''
+        r.waitingForHostId = ''
+        r.staleRejectStreak = 0
+        r.turnProtocolHealCount = 0
+        r.turnStreamAutoResumeCount = 0
+        r.activeTurnStartedAt = this.now()
+      })
+      const fresh = this.store.get(id)
+      const targetRole = fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
+      const activeSlot = fresh[targetRole]
 
-    // Smart catch-up on resume: if the active role's session ALREADY finished and emitted an
-    // unprocessed <<<RELAY_*>>> block while paused (e.g. after timeout/escalation), consume it directly
-    // instead of forcing the agent to redo finished work!
-    if (!note && !switchModel && activeSlot?.hostId && activeSlot?.sessionId) {
-      const hostRec = this.hub?.hosts?.get?.(activeSlot.hostId)
-      const existingTask = (hostRec?.bridgeState?.tasks || []).find(t => t && String(t.id) === String(activeSlot.sessionId))
-      const stLower = String(existingTask?.status || '').toLowerCase()
-      if (existingTask && (stLower === 'idle' || stLower === 'completed')) {
-        let existingReply = this._extractFullAssistantReply(activeSlot.hostId, activeSlot.sessionId, { task: existingTask })
-        if (
-          /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(existingReply) &&
-          !isReplyAlreadyConsumed(fresh, targetRole, existingReply)
-        ) {
-          existingReply = await this._hydrateFullReplyIfTruncated(activeSlot.hostId, activeSlot.sessionId, existingReply, existingTask)
-          const parsedCheck = extractRelayBlock(existingReply)
-          if (parsedCheck.ok && !isReplyAlreadyConsumed(fresh, targetRole, existingReply)) {
-            const consumed = await this.handleTaskCompleted({
-              hostId: activeSlot.hostId,
-              agentId: activeSlot.sessionId,
-              task: existingTask,
-              lastOutput: existingReply,
-            })
-            if (consumed?.paused) {
-              return {
-                ok: false,
-                relay: this.getRelayDetail(id),
-                paused: consumed.paused,
-                error: consumed.error || '接力规则拦截已暂停',
+      // Critical fix from Relay #1/#2/#3 logs: NEVER send a duplicate prompt if the target session is STILL running!
+      if (!note && !switchModel && this._isRoleTaskCurrentlyRunning(fresh, targetRole)) {
+        this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: false })
+        this.store.recordEvent(id, {
+          level: 'guard',
+          code: 'DISPATCH_SKIPPED_RUNNING',
+          role: targetRole,
+          message: `点击恢复时检测到${targetRole === 'verifier' ? '验收机' : '开发机'}仍在执行本轮，已切回盯守状态，拦截了重复派活`,
+        })
+        this._notifyStateChanged('relay_resumed_attached')
+        return {
+          ok: true,
+          skippedRunning: true,
+          relay: this.getRelayDetail(id),
+          toast: '✅ 电脑仍在继续跑本轮，已重新接管盯守（未重复派活）',
+        }
+      }
+
+      // Smart catch-up on resume: if the active role's session ALREADY finished and emitted an
+      // unprocessed <<<RELAY_*>>> block while paused (e.g. after timeout/escalation), consume it directly
+      // instead of forcing the agent to redo finished work!
+      if (!note && !switchModel && activeSlot?.hostId && activeSlot?.sessionId) {
+        const hostRec = this.hub?.hosts?.get?.(activeSlot.hostId)
+        const existingTask = (hostRec?.bridgeState?.tasks || []).find(t => t && String(t.id) === String(activeSlot.sessionId))
+        const stLower = String(existingTask?.status || '').toLowerCase()
+        if (existingTask && (stLower === 'idle' || stLower === 'completed')) {
+          let existingReply = this._extractFullAssistantReply(activeSlot.hostId, activeSlot.sessionId, { task: existingTask })
+          if (
+            /<<<(?:RELAY|AGENT_BOARD)_[A-Z_]+/i.test(existingReply) &&
+            !isReplyAlreadyConsumed(fresh, targetRole, existingReply)
+          ) {
+            existingReply = await this._hydrateFullReplyIfTruncated(activeSlot.hostId, activeSlot.sessionId, existingReply, existingTask)
+            const parsedCheck = extractRelayBlock(existingReply)
+            if (parsedCheck.ok && !isReplyAlreadyConsumed(fresh, targetRole, existingReply)) {
+              const consumed = await this.handleTaskCompleted({
+                hostId: activeSlot.hostId,
+                agentId: activeSlot.sessionId,
+                task: existingTask,
+                lastOutput: existingReply,
+              })
+              if (consumed?.paused) {
+                return {
+                  ok: false,
+                  relay: this.getRelayDetail(id),
+                  paused: consumed.paused,
+                  error: consumed.error || '接力规则拦截已暂停',
+                }
               }
-            }
-            if (consumed?.handled) {
-              return {
-                ok: true,
-                relay: this.getRelayDetail(id),
-                toast: targetRole === 'builder'
-                  ? '✅ 已接住开发机刚完成的交棒，直接唤醒验收机！'
-                  : '✅ 已接住验收机刚提交的结论，继续推进！',
+              if (consumed?.handled) {
+                return {
+                  ok: true,
+                  relay: this.getRelayDetail(id),
+                  toast: targetRole === 'builder'
+                    ? '✅ 已接住开发机刚完成的交棒，直接唤醒验收机！'
+                    : '✅ 已接住验收机刚提交的结论，继续推进！',
+                }
               }
             }
           }
         }
       }
-    }
 
-    const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
-    const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
-    const dispatchRole = fresh.status === RELAY_STATUS.SCOPING ? 'builder' : targetRole
-    const prompt = fresh.status === RELAY_STATUS.SCOPING
-      ? `${buildScopingPrompt(fresh)}${note ? `\n\n【用户补充要求】：${note}` : ''}`
-      : dispatchRole === 'verifier'
-        ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: note })
-        : buildBuilderPrompt(fresh, { latestReview, humanNote: note })
-    const dispatchRes = await this._dispatchToRole(fresh, dispatchRole, prompt)
-    if (dispatchRes?.ok === false) {
-      return {
-        ok: false,
-        relay: this.getRelayDetail(id),
-        ...(dispatchRes.waitingOnline ? { waitingOnline: true } : {}),
-        ...(dispatchRes.paused ? { paused: true } : {}),
-        error: dispatchRes.error || '恢复自动接力失败，请检查电脑状态',
+      const latestReview = [...fresh.turns].reverse().find(t => t.kind === 'review') || null
+      const latestHandoff = [...fresh.turns].reverse().find(t => t.kind === 'handoff') || null
+      const dispatchRole = fresh.status === RELAY_STATUS.SCOPING ? 'builder' : targetRole
+      // Preserve any unconsumed boss instruction on retry/resume!
+      const preservedNote = this.store.getPendingHumanNoteText(fresh) || note
+      const prompt = fresh.status === RELAY_STATUS.SCOPING
+        ? `${buildScopingPrompt(fresh)}${preservedNote ? `\n\n【用户补充要求】：${preservedNote}` : ''}`
+        : dispatchRole === 'verifier'
+          ? buildVerifierPrompt(fresh, { latestHandoff, humanNote: preservedNote })
+          : buildBuilderPrompt(fresh, { latestReview, humanNote: preservedNote })
+      const dispatchRes = await this._dispatchToRole(fresh, dispatchRole, prompt, { dispatchTag: 'resume' })
+      if (dispatchRes?.ok === false) {
+        return {
+          ok: false,
+          relay: this.getRelayDetail(id),
+          ...(dispatchRes.waitingOnline ? { waitingOnline: true } : {}),
+          ...(dispatchRes.paused ? { paused: true } : {}),
+          error: dispatchRes.error || '恢复自动接力失败，请检查电脑状态',
+        }
       }
+      return { ok: true, relay: this.getRelayDetail(id), toast: '▶ 已恢复自动接力' }
+    } finally {
+      this._dispatchLocks.delete(id)
     }
-    return { ok: true, relay: this.getRelayDetail(id), toast: '▶ 已恢复自动接力' }
   }
 
   async resolveDispute(id, { side = 'builder', note = '', addNonGoal = '' } = {}) {
@@ -1743,6 +2288,7 @@ export class NativeRelayEngine {
   }
 
   async settleRelay(id, { action = 'archive', cleanupWorkspaces = false } = {}) {
+    this._cancelAutoResumeTimer(id)
     const relay = this.store.get(id)
     if (!relay) return { ok: false, error: '找不到该接力任务' }
 
@@ -1887,6 +2433,10 @@ export class NativeRelayEngine {
   listRelaysForState() {
     this.store.autoSettleExpired(this.now())
     return this.store.listAll().slice(0, 30).map(r => this._buildSummary(r))
+  }
+
+  getRelayDiagnostics(id) {
+    return this.store.getDiagnostics(id, this.now())
   }
 
   getRelayDetail(id) {
@@ -2090,9 +2640,12 @@ export class NativeRelayEngine {
       pauseDetail: relay.pauseDetail,
       waitingForHostId: relay.waitingForHostId,
       humanNotes: relay.humanNotes,
+      pendingHumanNotes: relay.pendingHumanNotes || [],
+      autoApproveSafeCommands: Boolean(relay.autoApproveSafeCommands),
       liveApprovals: this._collectLiveApprovals(relay),
       turns,
       deliveryReport,
+      diagnostics: this.store.getDiagnostics(relay.id, this.now()),
     }
   }
 }

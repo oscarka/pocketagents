@@ -879,6 +879,125 @@ export function isSafeForSandboxAuto({
   return false
 }
 
+const RELAY_SAFE_GIT_SUBCOMMANDS = new Set([
+  'status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'add', 'commit', 'fetch', 'pull', 'checkout', 'switch', 'stash',
+])
+
+/**
+ * Strictly scoped auto-approval evaluator for Owner/Admin Native Relay sessions
+ * running inside an isolated worktree (`~/relay-worktrees/...` or `~/relay-workspaces/...`).
+ * NEVER applies to shared-member confined workspaces or normal non-relay sessions.
+ * Allows local tests/builds, workspace-scoped edits, local git add/commit/fetch,
+ * and built-in `relay-recorder.mjs` — while strictly blocking questions, high-risk commands,
+ * `git push`, sensitive paths, and any path escaping `relayIsolatedRoot`.
+ */
+export function isSafeForRelayIsolatedAuto({
+  kind = '',
+  toolName = '',
+  acpKind = '',
+  commandLine = '',
+  targetPath = '',
+  cwd = '',
+  relayIsolatedRoot = '',
+  confinedWorkspaceRoot = '',
+} = {}) {
+  const cleanRoot = String(relayIsolatedRoot || '').trim()
+  if (!cleanRoot || confinedWorkspaceRoot) return false
+  if (isQuestionInteraction({ kind, toolName })) return false
+  if (targetPath && isSensitivePath(targetPath)) return false
+  if (targetPath && !isPathInsideWorkspace(targetPath, cleanRoot)) return false
+  if (cwd && !isPathInsideWorkspace(cwd, cleanRoot)) return false
+
+  // Reuse core sandbox_auto rules (reads, workspace edits, npm test/build, node --test, etc.)
+  if (
+    isSafeForSandboxAuto({
+      kind,
+      toolName,
+      acpKind,
+      commandLine,
+      targetPath,
+      cwd: cwd || cleanRoot,
+      confinedWorkspaceRoot: '',
+    })
+  ) {
+    return true
+  }
+
+  // Additional strictly safe command checks ONLY inside isolated relay worktrees
+  if (!isCommandTool({ toolName, acpKind, commandLine })) return false
+  const rawCmd = String(commandLine || '').trim()
+  if (!rawCmd || isHighRiskCommand(rawCmd)) return false
+
+  // Helper: allow safe quoted punctuation like `git commit -m "fix(i18n): ..."` while STILL
+  // blocking command substitution (`$`, backticks), newlines, and ANY unquoted shell metacharacters.
+  const hasUnsafeMetacharsAllowingQuotedParens = (cmdStr) => {
+    if (/[`$\r\n]/.test(cmdStr)) return true
+    let quote = ''
+    for (let i = 0; i < cmdStr.length; i += 1) {
+      const ch = cmdStr[i]
+      if (quote) {
+        if (ch === '\\' && quote === '"' && i + 1 < cmdStr.length) {
+          i += 1
+          continue
+        }
+        if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+        continue
+      }
+      if (/[;&|<>()]/.test(ch)) return true
+    }
+    return Boolean(quote) // unclosed quote is unsafe
+  }
+
+  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmd, cleanRoot)
+  if (cdUnsafe) return false
+  const strictlySafeMeta = !hasUnsafeShellMetachars(innerCmd)
+  const quotedSafeMeta = strictlySafeMeta || !hasUnsafeMetacharsAllowingQuotedParens(innerCmd)
+  if (!quotedSafeMeta) return false
+
+  const tokens = stripSimpleEnvAssignments(innerCmd)
+  if (tokens.length === 0) return false
+  const bin = basename(tokens[0]).toLowerCase()
+  const second = String(tokens[1] || '').toLowerCase()
+
+  if (HIGH_RISK_BINARIES.has(bin) || NETWORK_OR_EXFIL_BINARIES.has(bin)) return false
+  for (const tok of tokens.slice(1)) {
+    if (isSensitivePath(tok)) return false
+  }
+
+  // 1. Safe local git workflow inside isolated relay branch (never push, never force, never touch main/master!)
+  if (bin === 'git' && RELAY_SAFE_GIT_SUBCOMMANDS.has(second)) {
+    // Only `git commit` may carry quoted parens like `fix(i18n): ...`; all other git subcommands require strict metachar check.
+    if (second !== 'commit' && !strictlySafeMeta) return false
+    if (/(?:^|\s)(?:--force|-f|--hard|--delete|-D)(?:\s|$)/.test(innerCmd)) return false
+    if (second === 'checkout' || second === 'switch') {
+      if (/\b(?:main|master|production|develop)\b/i.test(innerCmd)) return false
+    }
+    return true
+  }
+
+  // All non-git-commit commands require strictly zero shell metacharacters
+  if (!strictlySafeMeta) return false
+
+  // 2. Built-in headless Chrome recorder (`node .../relay-recorder.mjs ...`)
+  if (bin === 'node' && tokens[1] && /(?:^|[\\/])relay-recorder\.mjs$/i.test(tokens[1])) {
+    return true
+  }
+
+  // 3. Direct local node_modules test/build binaries strictly inside relayIsolatedRoot (`./node_modules/.bin/vite|tsc|vitest|eslint|playwright`)
+  if (
+    /^\.\/node_modules\/\.bin\/(?:vite|tsc|vitest|eslint|playwright|tsx)$/i.test(tokens[0]) &&
+    !/(?:publish|deploy|release)/i.test(innerCmd)
+  ) {
+    return true
+  }
+
+  return false
+}
+
 export function resolveEffectivePolicy(policy = null, { harness = '', conversationId = '' } = {}) {
   const safe = sanitizePermissionPolicy(policy)
   const normHarness = normalizeHarnessKey(harness)
@@ -1026,6 +1145,19 @@ export function evaluateApprovalWithPolicy(policy = null, request = {}) {
       autoReason: 'sandbox_auto',
       effectiveMode,
       source: effective.source,
+      isQuestion: false,
+      isHighRisk: false,
+      hardDenied: false,
+      alwaysAllowCandidate: candidate,
+    }
+  }
+
+  if (!confinedWorkspaceRoot && request.relayIsolatedRoot && isSafeForRelayIsolatedAuto(request)) {
+    return {
+      autoApprove: true,
+      autoReason: 'relay_isolated_safe',
+      effectiveMode: 'relay_isolated_safe',
+      source: 'relay_isolated_safe',
       isQuestion: false,
       isHighRisk: false,
       hardDenied: false,

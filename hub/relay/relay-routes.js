@@ -44,6 +44,12 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
     return { status: 200, json: { ok: true, relay: detail } }
   }
 
+  if (method === 'GET' && subAction === 'diagnostics') {
+    const diag = relayEngine.getRelayDiagnostics(relayId)
+    if (!diag) return { status: 404, json: { ok: false, error: '找不到该双机闭环任务' } }
+    return { status: 200, json: { ok: true, diagnostics: diag } }
+  }
+
   if (method !== 'POST') {
     return { status: 405, json: { ok: false, error: 'Method not allowed' } }
   }

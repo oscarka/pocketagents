@@ -678,19 +678,36 @@ export async function recordUiSession({
       }
     });
 
-    client.on('Network.requestWillBeSent', (_p, sid) => {
-      if (sid === sessionId) pendingRequests += 1;
+    const activeRequestIds = new Set();
+    const isPersistentStreamRequest = (params = {}) => {
+      const reqType = String(params?.type || '').toLowerCase();
+      if (reqType === 'eventsource' || reqType === 'websocket') return true;
+      const reqUrl = String(params?.request?.url || '');
+      if (/\/api\/events(?:$|\?)|\/sse(?:$|\?)/i.test(reqUrl)) return true;
+      return false;
+    };
+
+    client.on('Network.requestWillBeSent', (params, sid) => {
+      if (sid !== sessionId) return;
+      if (isPersistentStreamRequest(params)) return;
+      if (params?.requestId) activeRequestIds.add(params.requestId);
+      pendingRequests = activeRequestIds.size;
     });
-    client.on('Network.loadingFinished', (_p, sid) => {
-      if (sid === sessionId) pendingRequests = Math.max(0, pendingRequests - 1);
+    client.on('Network.loadingFinished', (params, sid) => {
+      if (sid !== sessionId) return;
+      if (params?.requestId) activeRequestIds.delete(params.requestId);
+      pendingRequests = activeRequestIds.size;
     });
     client.on('Network.loadingFailed', (params, sid) => {
       if (sid !== sessionId) return;
-      pendingRequests = Math.max(0, pendingRequests - 1);
+      if (params?.requestId) activeRequestIds.delete(params.requestId);
+      pendingRequests = activeRequestIds.size;
+      if (isPersistentStreamRequest(params) && params.canceled) return;
       failedRequests.push({
         ts: Date.now(),
         errorText: params.errorText,
         type: params.type,
+        canceled: Boolean(params.canceled),
       });
     });
     client.on('Network.responseReceived', (params, sid) => {

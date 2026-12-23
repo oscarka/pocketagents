@@ -120,7 +120,7 @@ export function createNativeRelayController(deps = {}) {
   let selectedVerifierHostId = '';
   let selectedMaxRounds = 10;
   let selectedStartMode = 'auto';
-  let autoApproveSafe = false;
+  let autoApproveSafe = true;
   let draftSourceChat = null;
   let lastPairPlan = null;
   let lastPairPlanKey = '';
@@ -134,6 +134,8 @@ export function createNativeRelayController(deps = {}) {
   let extendPreset = 10;
   let showGuardDetails = false;
   let showChangedFiles = false;
+  let showDiagnostics = false;
+  let showAllDiagEvents = false;
   let refreshInFlight = false;
   let lastRefreshAt = 0;
   let lastRefreshedSig = '';
@@ -411,6 +413,12 @@ export function createNativeRelayController(deps = {}) {
             <button type="button" class="nr-chip ${selectedStartMode === 'auto' ? 'selected' : ''}" onclick="selectRelayStartMode('auto')">智能判断（小修直跑 · 大改先定范围）</button>
             <button type="button" class="nr-chip ${selectedStartMode === 'scoping' ? 'selected' : ''}" onclick="selectRelayStartMode('scoping')">先确认范围再开跑</button>
             <button type="button" class="nr-chip ${selectedStartMode === 'direct' ? 'selected' : ''}" onclick="selectRelayStartMode('direct')">直接开跑第 1 轮</button>
+          </div>
+        </div>
+        <div class="nr-adjust-row">
+          <div class="nr-adjust-label">🛡 隔离区半夜免打扰</div>
+          <div class="nr-adjust-chips">
+            <button type="button" class="nr-chip ${autoApproveSafe ? 'selected' : ''}" onclick="toggleRelayAutoApproveSafe()">${autoApproveSafe ? '✓ 已开启：隔离区常规测试免弹窗（删库/推主干仍拦截）' : '已关闭：每步命令均弹手机审批'}</button>
           </div>
         </div>
       </div>
@@ -895,6 +903,60 @@ export function createNativeRelayController(deps = {}) {
     renderRelayStage({ force: true });
   }
 
+  function toggleDiagnostics() {
+    showDiagnostics = !showDiagnostics;
+    if (!showDiagnostics) showAllDiagEvents = false;
+    renderRelayStage({ force: true });
+  }
+
+  function toggleDiagnosticsAll() {
+    showAllDiagEvents = !showAllDiagEvents;
+    renderRelayStage({ force: true });
+  }
+
+  function formatDurationShort(ms = 0) {
+    const safe = Math.max(0, Math.round(Number(ms) || 0));
+    if (safe < 1000) return '<1秒';
+    const sec = Math.round(safe / 1000);
+    const hrs = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const remSec = sec % 60;
+    if (hrs > 0) return mins > 0 ? `${hrs}小时${mins}分` : `${hrs}小时`;
+    if (mins > 0) return remSec > 0 ? `${mins}分${remSec}秒` : `${mins}分`;
+    return `${remSec}秒`;
+  }
+
+  async function copyRelayDiagnostics() {
+    const r = activeRelayDetail;
+    const text = String(r?.diagnostics?.exportText || '').trim();
+    if (!text) {
+      showToast('暂无可复制的诊断日志');
+      return;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('📋 已复制黑匣子诊断报告');
+        return;
+      }
+    } catch { }
+    try {
+      if (documentRef) {
+        const ta = documentRef.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        documentRef.body.appendChild(ta);
+        ta.select();
+        documentRef.execCommand('copy');
+        ta.remove();
+        showToast('📋 已复制黑匣子诊断报告');
+      }
+    } catch {
+      showToast('复制失败，请手动展开查看');
+    }
+  }
+
   function openRelayScreenshot(index = 0) {
     if (!Array.isArray(lastStageShots) || lastStageShots.length === 0) return;
     const safeIdx = Math.max(0, Math.min(lastStageShots.length - 1, Number(index) || 0));
@@ -1181,6 +1243,9 @@ export function createNativeRelayController(deps = {}) {
       liveApprovals.length,
       showGuardDetails ? 1 : 0,
       showChangedFiles ? 1 : 0,
+      showDiagnostics ? 1 : 0,
+      showAllDiagEvents ? 1 : 0,
+      r.diagnostics?.summary?.totalEvents || 0,
       latestVideoObj?.videoPath || '',
       reportShots.length,
       r.cleanupStatus?.mergedToMain ? 1 : 0,
@@ -1508,13 +1573,13 @@ export function createNativeRelayController(deps = {}) {
       }
     }
 
-    // 8. Quiet collapsible guard log
+    // 8. Quiet collapsible guard log (0-round silent rescues)
     if (silentGuards.length > 0) {
       const lastG = silentGuards[silentGuards.length - 1];
       blocks.push(`
         <div class="nr-quiet-guard" onclick="toggleRelayGuardDetails()" style="cursor:pointer;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span>🛡 后台静默护栏已触发 ${silentGuards.length} 次（不白烧轮次）</span>
+            <span>🛡 后台静默自救 ${silentGuards.length} 次（0 轮次修复，未打扰你）</span>
             <span style="color:#2563eb;font-weight:700;">${showGuardDetails ? '收起' : '详情'}</span>
           </div>
           ${showGuardDetails
@@ -1538,6 +1603,116 @@ export function createNativeRelayController(deps = {}) {
               </div>
             `;
           }).join('')}
+        </div>
+      `);
+    }
+
+    // 10. Black-Box Diagnostics Drawer (always available for post-mortem inspection & one-tap copy)
+    const diag = r.diagnostics || null;
+    if (diag && diag.summary) {
+      const ds = diag.summary;
+      const diagEvents = Array.isArray(diag.events) ? diag.events : [];
+      const shieldCount =
+        (ds.duplicateBlockedCount || 0) +
+        (ds.autoHealCount || 0) +
+        (ds.streamAutoResumeCount || 0) +
+        (ds.contextResetCount || 0);
+      const levelTone = lvl =>
+        lvl === 'error' ? 'err' : lvl === 'warn' ? 'warn' : lvl === 'guard' ? 'guard' : 'info';
+      const diagCodeLabelMap = {
+        RELAY_CREATED: '启动闭环',
+        WORKTREE_PREPARED: '隔离就绪',
+        SCOPE_CONFIRMED: '确认范围',
+        DISPATCH_SENT: '派发指令',
+        DISPATCH_SKIPPED_RUNNING: '防重拦截',
+        DISPATCH_DEDUPED: '防重去重',
+        DISPATCH_LOCKED_RACE: '并发拦截',
+        INTERVENE_QUEUED_WHILE_RUNNING: '插话排队',
+        EXTEND_RACE_DEDUPED: '并发合并',
+        BOSS_NOTE_QUEUED: '记下插话',
+        BOSS_NOTE_CONSUMED: '落实插话',
+        STREAM_CRASH_AUTO_RESUME: '断流续写',
+        PROTOCOL_SELF_HEAL: '0轮自愈',
+        AUTO_HEAL_AFTER_RETRY: '重试自愈',
+        HOST_GIT_PUSH_OK: '后台代推',
+        HOST_GIT_PUSH_FAILED: '代推失败',
+        HOST_GIT_PUSH_SKIPPED: '跳过代推',
+        HOST_GIT_PUSH_LEGACY_FALLBACK: '旧端兼容',
+        SCREENSHOTS_FORWARDED: '跨机传图',
+        SCREENSHOT_FORWARDED: '跨机传图',
+        CONTEXT_RESET_HANDOFF: '清爽换棒',
+        CONTEXT_RESET: '清爽换棒',
+        HANDOFF_ACCEPTED: '开发交棒',
+        REVIEW_REJECTED: '验收打回',
+        REVIEW_APPROVED: '验收通过',
+        EVIDENCE_REQUIRED: '证据补全',
+        EVIDENCE_REJECTED: '证据补全',
+        P2_CANNOT_BLOCK: '小瑕放行',
+        ROUNDS_EXTENDED: '追加续轮',
+        EXTENDED: '追加续轮',
+        PAUSED: '安全暂停',
+        MANUAL_PAUSE: '手动暂停',
+        HOST_OFFLINE: '电脑离线',
+        USER_TAKEOVER: '人工接管',
+        TURN_TIMEOUT: '本轮超时',
+        STREAM_INTERRUPTED: '连接中断',
+        QUOTA_EXCEEDED: '额度受限',
+        GIT_AUTH_REQUIRED: '缺少授权',
+        MISSING_HANDOFF: '缺交棒单',
+        MISSING_REVIEW: '缺验收单',
+        DISPUTE_OPENED: '分歧待裁',
+        DISPUTE_RESOLVED: '分歧已裁',
+        MERGED_TO_MAIN: '已并主干',
+        SETTLED: '已归档',
+      };
+      const formatDiagCode = code => diagCodeLabelMap[String(code || '').trim()] || String(code || '事件');
+      const fmtClock = ts => {
+        try {
+          const d = new Date(ts);
+          return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+        } catch {
+          return '';
+        }
+      };
+      blocks.push(`
+        <div class="nr-card nr-diag-card" data-nr-diag-card="1">
+          <button type="button" class="nr-diag-head" onclick="toggleRelayDiagnostics()">
+            <span class="nr-diag-head-title">🔍 运转黑匣子日志（${diagEvents.length} 条）</span>
+            <span class="nr-diag-head-toggle">${showDiagnostics ? '收起 ▴' : '展开排查 ▾'}</span>
+          </button>
+          <div class="nr-diag-strip">
+            <span>总耗时 <strong>${esc(formatDurationShort(ds.totalElapsedMs))}</strong></span>
+            <span>干活 <strong>${esc(formatDurationShort(ds.activeWorkMs))}</strong></span>
+            <span>等待 <strong>${esc(formatDurationShort(ds.waitingOrIdleMs))}</strong></span>
+            <span>全程护栏 <strong>${shieldCount}次</strong></span>
+          </div>
+          ${showDiagnostics ? `
+            <div class="nr-diag-metrics">
+              <div class="nr-diag-pill">防重派 <strong>${ds.duplicateBlockedCount || 0}</strong></div>
+              <div class="nr-diag-pill">0轮自愈 <strong>${ds.autoHealCount || 0}</strong></div>
+              <div class="nr-diag-pill">断流续写 <strong>${ds.streamAutoResumeCount || 0}</strong></div>
+              <div class="nr-diag-pill">后台代推 <strong>${ds.hostGitPushCount || 0}</strong></div>
+              <div class="nr-diag-pill">跨机传图 <strong>${ds.screenshotForwardCount || 0}</strong></div>
+              <div class="nr-diag-pill">清爽换棒 <strong>${ds.contextResetCount || 0}</strong></div>
+            </div>
+            <div class="nr-diag-events">
+              ${[...diagEvents].reverse().slice(0, showAllDiagEvents ? 40 : 8).map(ev => `
+                <div class="nr-diag-row">
+                  <span class="nr-diag-time">${esc(fmtClock(ev.ts))}</span>
+                  <span class="nr-diag-badge is-${levelTone(ev.level)}">${esc(formatDiagCode(ev.code))}</span>
+                  <span class="nr-diag-msg">${esc(ev.message)}</span>
+                </div>
+              `).join('') || '<div class="nr-diag-empty">暂无事件记录</div>'}
+            </div>
+            ${diagEvents.length > 8 ? `
+              <button type="button" class="nr-diag-more-btn" onclick="toggleRelayDiagnosticsAll()">
+                ${showAllDiagEvents ? '收起至最近 8 条 ▴' : `展开查看全部 ${diagEvents.length} 条记录 ▾`}
+              </button>
+            ` : ''}
+            <div class="nr-btn-row" style="margin-top:4px;">
+              <button type="button" class="nr-btn teal nr-diag-copy-btn" onclick="copyRelayDiagnostics()">📋 复制完整黑匣子诊断单</button>
+            </div>
+          ` : ''}
         </div>
       `);
     }
@@ -1827,6 +2002,9 @@ export function createNativeRelayController(deps = {}) {
     returnToRelayOverview,
     toggleGuardDetails,
     toggleChangedFiles,
+    toggleDiagnostics,
+    toggleDiagnosticsAll,
+    copyRelayDiagnostics,
     openRelayScreenshot,
     openRelayLivePreview,
     openRelayExtendSheet,
