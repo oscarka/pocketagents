@@ -2,9 +2,12 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isIsolatedRelayWorkspacePath } from './relay-host-ops.js'
 
 export const PERMISSION_POLICY_VERSION = 1
 export const PERMISSION_POLICY_FILENAME = 'permission-policy.json'
+export const RELAY_SAFE_ROOTS_FILENAME = 'relay-safe-roots.json'
+export const RELAY_SAFE_ROOT_TTL_MS = 24 * 60 * 60 * 1000
 export const SYNTHETIC_ALWAYS_OPTION_ID = '__pocketagents_always_family__'
 
 export const VALID_PERMISSION_MODES = new Set(['strict', 'sandbox_auto', 'turbo'])
@@ -883,38 +886,103 @@ const RELAY_SAFE_GIT_SUBCOMMANDS = new Set([
   'status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'add', 'commit', 'fetch', 'pull', 'checkout', 'switch', 'stash',
 ])
 
+const MAX_RELAY_SAFE_CHAIN_SEGMENTS = 6
+
+function hasUnsafeMetacharsAllowingQuotedParens(cmdStr) {
+  if (/[`$\r\n]/.test(cmdStr)) return true
+  let quote = ''
+  for (let i = 0; i < cmdStr.length; i += 1) {
+    const ch = cmdStr[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < cmdStr.length) {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/[;&|<>()]/.test(ch)) return true
+  }
+  return Boolean(quote) // unclosed quote is unsafe
+}
+
 /**
- * Strictly scoped auto-approval evaluator for Owner/Admin Native Relay sessions
- * running inside an isolated worktree (`~/relay-worktrees/...` or `~/relay-workspaces/...`).
- * NEVER applies to shared-member confined workspaces or normal non-relay sessions.
- * Allows local tests/builds, workspace-scoped edits, local git add/commit/fetch,
- * and built-in `relay-recorder.mjs` — while strictly blocking questions, high-risk commands,
- * `git push`, sensitive paths, and any path escaping `relayIsolatedRoot`.
+ * Splits a shell command strictly on unquoted `&&` operators into bounded segments.
+ * Rejects command substitution, newlines, unclosed quotes, standalone `&`, `;`, `|`, `<`, `>`, `(`, `)`,
+ * empty segments, or chains longer than MAX_RELAY_SAFE_CHAIN_SEGMENTS.
  */
-export function isSafeForRelayIsolatedAuto({
+function splitSafeAndChain(cmdStr) {
+  const s = String(cmdStr || '').trim()
+  if (!s || /[`$\r\n]/.test(s)) return null
+  const segments = []
+  let quote = ''
+  let start = 0
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < s.length) {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '&') {
+      if (s[i + 1] === '&') {
+        const seg = s.slice(start, i).trim()
+        if (!seg) return null
+        segments.push(seg)
+        if (segments.length >= MAX_RELAY_SAFE_CHAIN_SEGMENTS) return null
+        i += 1
+        start = i + 1
+        continue
+      }
+      return null // single `&` backgrounding is unsafe
+    }
+    if (/[;|<>()]/.test(ch)) return null
+  }
+  if (quote) return null
+  const tail = s.slice(start).trim()
+  if (!tail) return null
+  segments.push(tail)
+  return segments.length <= MAX_RELAY_SAFE_CHAIN_SEGMENTS ? segments : null
+}
+
+function unquoteSimpleShellToken(tok) {
+  const s = String(tok || '').trim()
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1)
+  }
+  return s
+}
+
+function isSingleCommandSafeForRelayIsolatedAuto({
   kind = '',
   toolName = '',
   acpKind = '',
-  commandLine = '',
+  segmentCmd = '',
   targetPath = '',
   cwd = '',
-  relayIsolatedRoot = '',
-  confinedWorkspaceRoot = '',
+  cleanRoot = '',
 } = {}) {
-  const cleanRoot = String(relayIsolatedRoot || '').trim()
-  if (!cleanRoot || confinedWorkspaceRoot) return false
-  if (isQuestionInteraction({ kind, toolName })) return false
-  if (targetPath && isSensitivePath(targetPath)) return false
-  if (targetPath && !isPathInsideWorkspace(targetPath, cleanRoot)) return false
-  if (cwd && !isPathInsideWorkspace(cwd, cleanRoot)) return false
+  const rawSeg = String(segmentCmd || '').trim()
+  if (!rawSeg || isHighRiskCommand(rawSeg)) return false
 
-  // Reuse core sandbox_auto rules (reads, workspace edits, npm test/build, node --test, etc.)
+  // Reuse core sandbox_auto rules (reads, workspace edits, npm test/build, node --test, git status/diff, etc.)
   if (
     isSafeForSandboxAuto({
       kind,
       toolName,
       acpKind,
-      commandLine,
+      commandLine: rawSeg,
       targetPath,
       cwd: cwd || cleanRoot,
       confinedWorkspaceRoot: '',
@@ -923,36 +991,7 @@ export function isSafeForRelayIsolatedAuto({
     return true
   }
 
-  // Additional strictly safe command checks ONLY inside isolated relay worktrees
-  if (!isCommandTool({ toolName, acpKind, commandLine })) return false
-  const rawCmd = String(commandLine || '').trim()
-  if (!rawCmd || isHighRiskCommand(rawCmd)) return false
-
-  // Helper: allow safe quoted punctuation like `git commit -m "fix(i18n): ..."` while STILL
-  // blocking command substitution (`$`, backticks), newlines, and ANY unquoted shell metacharacters.
-  const hasUnsafeMetacharsAllowingQuotedParens = (cmdStr) => {
-    if (/[`$\r\n]/.test(cmdStr)) return true
-    let quote = ''
-    for (let i = 0; i < cmdStr.length; i += 1) {
-      const ch = cmdStr[i]
-      if (quote) {
-        if (ch === '\\' && quote === '"' && i + 1 < cmdStr.length) {
-          i += 1
-          continue
-        }
-        if (ch === quote) quote = ''
-        continue
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch
-        continue
-      }
-      if (/[;&|<>()]/.test(ch)) return true
-    }
-    return Boolean(quote) // unclosed quote is unsafe
-  }
-
-  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawCmd, cleanRoot)
+  const { command: innerCmd, cdUnsafe } = unwrapSafeLeadingCd(rawSeg, cleanRoot)
   if (cdUnsafe) return false
   const strictlySafeMeta = !hasUnsafeShellMetachars(innerCmd)
   const quotedSafeMeta = strictlySafeMeta || !hasUnsafeMetacharsAllowingQuotedParens(innerCmd)
@@ -996,6 +1035,160 @@ export function isSafeForRelayIsolatedAuto({
   }
 
   return false
+}
+
+/**
+ * Strictly scoped auto-approval evaluator for Owner/Admin Native Relay sessions
+ * running inside an isolated worktree (`~/relay-worktrees/...` or `~/relay-workspaces/...`).
+ * NEVER applies to shared-member confined workspaces or normal non-relay sessions.
+ * Allows local tests/builds, workspace-scoped edits, local git add/commit/fetch (including safe `&&`
+ * chains where EVERY segment is individually verified safe), and built-in `relay-recorder.mjs` —
+ * while strictly blocking questions, high-risk commands, `git push`, sensitive paths, and any path
+ * escaping `relayIsolatedRoot`.
+ */
+export function isSafeForRelayIsolatedAuto({
+  kind = '',
+  toolName = '',
+  acpKind = '',
+  commandLine = '',
+  targetPath = '',
+  cwd = '',
+  relayIsolatedRoot = '',
+  confinedWorkspaceRoot = '',
+} = {}) {
+  const cleanRoot = String(relayIsolatedRoot || '').trim()
+  if (!cleanRoot || confinedWorkspaceRoot) return false
+  if (isQuestionInteraction({ kind, toolName })) return false
+  if (targetPath && isSensitivePath(targetPath)) return false
+  if (targetPath && !isPathInsideWorkspace(targetPath, cleanRoot)) return false
+  if (cwd && !isPathInsideWorkspace(cwd, cleanRoot)) return false
+
+  // Reuse core sandbox_auto rules directly for non-command tools (e.g., workspace file reads/edits) and single commands
+  if (
+    isSafeForSandboxAuto({
+      kind,
+      toolName,
+      acpKind,
+      commandLine,
+      targetPath,
+      cwd: cwd || cleanRoot,
+      confinedWorkspaceRoot: '',
+    })
+  ) {
+    return true
+  }
+
+  // Additional strictly safe command checks ONLY inside isolated relay worktrees
+  if (!isCommandTool({ toolName, acpKind, commandLine })) return false
+  const rawCmd = String(commandLine || '').trim()
+  if (!rawCmd || isHighRiskCommand(rawCmd)) return false
+
+  // Split safely on unquoted `&&` so standard relay commands like
+  // `git add -A && git commit -m "..."` or `GIT_TERMINAL_PROMPT=0 git fetch origin && git checkout relay/x && git pull --ff-only`
+  // are evaluated segment-by-segment, rejecting the entire chain if ANY single segment is unsafe.
+  const segments = splitSafeAndChain(rawCmd)
+  if (!segments || segments.length === 0) return false
+
+  let currentCwd = cwd || cleanRoot
+  for (const seg of segments) {
+    const cdMatch = /^cd\s+(.+)$/i.exec(seg)
+    if (cdMatch) {
+      const rawDir = unquoteSimpleShellToken(cdMatch[1])
+      if (!rawDir || isSensitivePath(rawDir) || hasUnsafeShellMetachars(rawDir)) return false
+      const resolvedDir = isAbsolute(rawDir) ? resolve(rawDir) : resolve(currentCwd, rawDir)
+      if (!isPathInsideWorkspace(resolvedDir, cleanRoot)) return false
+      currentCwd = resolvedDir
+      continue
+    }
+    if (
+      !isSingleCommandSafeForRelayIsolatedAuto({
+        kind,
+        toolName,
+        acpKind,
+        segmentCmd: seg,
+        targetPath,
+        cwd: currentCwd,
+        cleanRoot,
+      })
+    ) {
+      return false
+    }
+  }
+
+  return true
+}
+
+export function loadRelaySafeRootsSync(dshHome = '', { now = Date.now(), homeDir = undefined } = {}) {
+  const dir = String(dshHome || '').trim()
+  if (!dir) return []
+  const filePath = join(resolve(dir), RELAY_SAFE_ROOTS_FILENAME)
+  if (!existsSync(filePath)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    const items = Array.isArray(parsed?.items) ? parsed.items : []
+    return items
+      .filter(it => {
+        if (!it || typeof it !== 'object') return false
+        const root = String(it.relayIsolatedRoot || '').trim()
+        const regAt = Number(it.registeredAt || 0)
+        if (!root || !isIsolatedRelayWorkspacePath(root, homeDir)) return false
+        if (regAt > 0 && now - regAt > RELAY_SAFE_ROOT_TTL_MS) return false
+        return true
+      })
+      .map(it => ({
+        relayIsolatedRoot: resolve(String(it.relayIsolatedRoot).trim()),
+        relayId: String(it.relayId || ''),
+        registeredAt: Number(it.registeredAt || now),
+      }))
+  } catch {
+    return []
+  }
+}
+
+export function saveRelaySafeRootsSync(dshHome = '', entries = [], { now = Date.now(), homeDir = undefined } = {}) {
+  const dir = String(dshHome || '').trim()
+  if (!dir) return false
+  try {
+    const resolvedDir = resolve(dir)
+    mkdirSync(resolvedDir, { recursive: true })
+    const cleanItems = []
+    const seen = new Set()
+    for (const it of Array.isArray(entries) ? entries : []) {
+      const root = String(it?.relayIsolatedRoot || '').trim()
+      if (!root || !isIsolatedRelayWorkspacePath(root, homeDir)) continue
+      const regAt = Number(it?.registeredAt || now)
+      if (now - regAt > RELAY_SAFE_ROOT_TTL_MS) continue
+      const norm = resolve(root)
+      if (seen.has(norm)) continue
+      seen.add(norm)
+      cleanItems.push({
+        relayIsolatedRoot: norm,
+        relayId: String(it?.relayId || ''),
+        registeredAt: regAt,
+      })
+    }
+    const targetPath = join(resolvedDir, RELAY_SAFE_ROOTS_FILENAME)
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    writeFileSync(tmpPath, JSON.stringify({ updatedAt: now, items: cleanItems.slice(-64) }, null, 2), { mode: 0o600 })
+    renameSync(tmpPath, targetPath)
+    try { chmodSync(targetPath, 0o600) } catch { }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function matchRelaySafeRootForCwd(entries = [], cwd = '', { homeDir = undefined } = {}) {
+  const cleanCwd = String(cwd || '').trim()
+  if (!cleanCwd || !Array.isArray(entries) || entries.length === 0) return ''
+  for (const it of entries) {
+    const root = String(it?.relayIsolatedRoot || '').trim()
+    if (!root || !isIsolatedRelayWorkspacePath(root, homeDir)) continue
+    if (isPathInsideWorkspace(cleanCwd, root)) {
+      return root
+    }
+  }
+  return ''
 }
 
 export function resolveEffectivePolicy(policy = null, { harness = '', conversationId = '' } = {}) {

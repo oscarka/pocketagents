@@ -92,6 +92,9 @@ import {
   extractAlwaysAllowCandidate,
   hasNativeAlwaysAllowOption,
   HostPermissionPolicyStore,
+  loadRelaySafeRootsSync,
+  matchRelaySafeRootForCwd,
+  saveRelaySafeRootsSync,
 } from './permission-policy.js'
 import { MemberIsolationManager } from './member-isolation.js'
 import { redactText, safeError } from './redact.js'
@@ -548,6 +551,7 @@ export class HubAgent {
             execImpl: this.execImpl,
             logger: this.logger,
             permissionPolicyStore: this.permissionPolicyStore,
+            resolvePolicyContext: (agentId, cwd) => this.resolvePolicyStoreForSession(agentId, cwd),
             onStateChange: () => {
               this.scheduleFollowUpTick(250)
             },
@@ -579,9 +583,11 @@ export class HubAgent {
         this.harnessRouter.registerAdapter(
           new ClaudeAdapter({
             claudeHome: this.config?.claudeHome || undefined,
+            dshHome: this.config?.dshHome || undefined,
             maxSessions: this.config?.maxClaudeSessions || 8,
             execImpl: this.execImpl,
             permissionPolicyStore: this.permissionPolicyStore,
+            resolvePolicyContext: (agentId, cwd) => this.resolvePolicyStoreForSession(agentId, cwd),
           }),
         )
       }
@@ -631,6 +637,10 @@ export class HubAgent {
     this.pendingUserPrompts = new Map()
     this.sessionModelOverrides = new Map()
     this.relaySafeSessions = new Map()
+    this.relaySafeRoots = new Map()
+    for (const item of loadRelaySafeRootsSync(this.config?.dshHome)) {
+      this.relaySafeRoots.set(item.relayIsolatedRoot, item)
+    }
     this.sessionRefPathCache = new Map()
     this.lastStatsAt = 0
     this.lastAckedBridgeStateSig = ''
@@ -665,6 +675,7 @@ export class HubAgent {
       dshHome: this.config?.dshHome,
       logger: this.logger,
       permissionPolicyStore: this.permissionPolicyStore,
+      resolvePolicyContext: (agentId, cwd) => this.resolvePolicyStoreForSession(agentId, cwd),
       onApprovalRequested: () => {
         if (!this.disposed) void this.tick()
       },
@@ -3219,33 +3230,50 @@ export class HubAgent {
   }
 
   registerRelaySafeSession(agentId = '', cmd = null, homeDir = undefined) {
-    const cleanId = String(agentId || '').trim()
-    if (!cleanId || !cmd || typeof cmd !== 'object') return false
+    if (!cmd || typeof cmd !== 'object') return false
     if (cmd._sharedDesktopBypass || cmd.ownerMemberId) return false
     if (!cmd.fromRelay || !cmd.relayAutoApproveSafe) return false
     const root = String(cmd.relayWorktreeRoot || '').trim()
     if (!root || !isIsolatedRelayWorkspacePath(root, homeDir)) return false
-    this.relaySafeSessions.set(cleanId, {
-      relayIsolatedRoot: root,
+    const resolvedRoot = resolve(root)
+    const entry = {
+      relayIsolatedRoot: resolvedRoot,
       relayId: String(cmd.relayId || ''),
       registeredAt: Date.now(),
-    })
-    while (this.relaySafeSessions.size > 64) {
-      const oldest = this.relaySafeSessions.keys().next().value
-      if (!oldest) break
-      this.relaySafeSessions.delete(oldest)
+    }
+    if (!this.relaySafeRoots) this.relaySafeRoots = new Map()
+    this.relaySafeRoots.set(resolvedRoot, entry)
+    while (this.relaySafeRoots.size > 64) {
+      const oldestRoot = this.relaySafeRoots.keys().next().value
+      if (!oldestRoot) break
+      this.relaySafeRoots.delete(oldestRoot)
+    }
+    const cleanId = String(agentId || '').trim()
+    if (cleanId) {
+      this.relaySafeSessions.set(cleanId, entry)
+      while (this.relaySafeSessions.size > 64) {
+        const oldest = this.relaySafeSessions.keys().next().value
+        if (!oldest) break
+        this.relaySafeSessions.delete(oldest)
+      }
+    }
+    if (this.config?.dshHome) {
+      saveRelaySafeRootsSync(this.config.dshHome, [...this.relaySafeRoots.values()], { homeDir })
     }
     return true
   }
 
-  resolvePolicyStoreForSession(agentId = '', cwd = '') {
+  resolvePolicyStoreForSession(agentId = '', cwd = '', homeDir = undefined) {
     const sharedOwner = this.memberIsolation?.getSharedSessionOwner?.(agentId, cwd) || null
     if (!sharedOwner) {
       const cleanId = String(agentId || '').trim()
       const relaySafe = cleanId ? this.relaySafeSessions?.get(cleanId) : null
-      if (relaySafe?.relayIsolatedRoot && this.permissionPolicyStore) {
+      const matchedRootByCwd = !relaySafe?.relayIsolatedRoot && cwd && this.relaySafeRoots?.size
+        ? matchRelaySafeRootForCwd([...this.relaySafeRoots.values()], cwd, { homeDir })
+        : ''
+      const isolatedRoot = relaySafe?.relayIsolatedRoot || matchedRootByCwd || ''
+      if (isolatedRoot && this.permissionPolicyStore) {
         const baseStore = this.permissionPolicyStore
-        const isolatedRoot = relaySafe.relayIsolatedRoot
         return {
           isMember: false,
           disabled: false,
@@ -3255,6 +3283,8 @@ export class HubAgent {
                 ...req,
                 relayIsolatedRoot: isolatedRoot,
               }),
+            resolveEffectivePolicy: (...args) => baseStore.resolveEffectivePolicy?.(...args),
+            getPolicy: (...args) => baseStore.getPolicy?.(...args),
             recordAutoApproval: (...args) => baseStore.recordAutoApproval?.(...args),
             getPublicState: (...args) => baseStore.getPublicState?.(...args),
           },
@@ -4689,6 +4719,11 @@ export class HubAgent {
             effectivePrompt = persisted.enrichPrompt(effectivePrompt)
           }
           const requestedNewModel = String(cmd.model || '').trim()
+          // Pre-register isolated relay root BEFORE spawning any harness (Claude/Codex/DSH/Agy/WorkBuddy)
+          // so even the very first permission check or out-of-process Claude hook recognizes the safe root immediately.
+          if (cmd.fromRelay) {
+            this.registerRelaySafeSession('', cmd)
+          }
           if (cmd.harness === 'antigravity-ide') {
             const agyRes = await executeAntigravityIdeAction(
               {

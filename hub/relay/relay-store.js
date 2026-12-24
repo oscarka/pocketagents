@@ -1002,11 +1002,30 @@ export class NativeRelayStore {
     relay.staleRejectStreak = 0
     relay.turnProtocolHealCount = 0
     relay.turnStreamAutoResumeCount = 0
+    relay.pendingHostGitPush = false
     relay.pauseCode = ''
     relay.pauseReason = ''
     relay.pauseDetail = ''
     relay.completedAt = 0
     relay.settledAt = 0
+    // Clear prior wave's merge status so a post-merge follow-up wave can be merged cleanly once approved!
+    if (relay.cleanupStatus && typeof relay.cleanupStatus === 'object') {
+      if (relay.cleanupStatus.mergedToMain || relay.cleanupStatus.mergeState === 'merged') {
+        const prev = Array.isArray(relay.cleanupStatus.previousMerges) ? relay.cleanupStatus.previousMerges : []
+        prev.push({
+          commitSha: relay.cleanupStatus.mergedCommitSha || '',
+          mergedAt: Number(relay.cleanupStatus.mergedAt || 0),
+          round: Number(relay.currentRound || 0),
+        })
+        relay.cleanupStatus.previousMerges = prev.slice(-10)
+      }
+      relay.cleanupStatus.mergedToMain = false
+      relay.cleanupStatus.mergeState = ''
+      relay.cleanupStatus.mergedCommitSha = ''
+      relay.cleanupStatus.mergedAt = 0
+      relay.cleanupStatus.mergeRequestedAt = 0
+      relay.cleanupStatus.mergeSummary = ''
+    }
     relay.status = RELAY_STATUS.ACTIVE
     // Resume whichever role should act next; if settled/approved/builder-last, let builder incorporate boss note
     if (relay.nextTurnRole !== 'builder' && relay.nextTurnRole !== 'verifier') {

@@ -39,7 +39,7 @@ export const brainTurnMethods = {
     const userText = String(text || '').trim()
     const effectiveLang = resolveVoiceLang(lang, userText)
     const isEn = effectiveLang === 'en'
-    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId, activeSessionId, member })
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId, activeSessionId, member, lang: effectiveLang })
     const activeFocus = this.getFreshFocusedApproval(scopedSid, focusedApproval)
     const prefs = this.vault.state.prefs
     const profile = this._resolveEffectiveProfile(profileId, stageOverride ? { brain: stageOverride } : null)

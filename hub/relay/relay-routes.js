@@ -13,12 +13,14 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
     return { status: 503, json: { ok: false, error: 'Native relay engine not initialized' } }
   }
 
+  const queryLang = urlObj?.searchParams?.get('lang') || body?.lang || 'zh'
+
   // Super-Agent Blackboard Secretary endpoints (strictly behind Admin HUB_TOKEN)
   if (method === 'GET' && pathname === '/api/relay/secretary/brief') {
     const relayId = urlObj?.searchParams?.get('relayId') || ''
     return {
       status: 200,
-      json: buildBlackboardSecretaryBrief(relayEngine, { relayId }),
+      json: buildBlackboardSecretaryBrief(relayEngine, { relayId, lang: queryLang }),
     }
   }
   if (method === 'POST' && pathname === '/api/relay/secretary/ask') {
@@ -28,7 +30,7 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
       question: body?.question || body?.text || '',
       voiceCopilot,
       profileId: body?.profileId || '',
-      lang: body?.lang || 'zh',
+      lang: body?.lang || queryLang || 'zh',
     })
     return { status: out?.ok ? 200 : 400, json: out }
   }
@@ -45,6 +47,11 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
       approvalHostId: body?.approvalHostId || '',
       approvalCode: body?.approvalCode || '',
       approvalAgentId: body?.approvalAgentId || '',
+      answers: body?.answers || null,
+      questions: body?.questions || null,
+      optionIndex: body?.optionIndex,
+      optionLabel: body?.optionLabel || '',
+      lang: body?.lang || queryLang || 'zh',
       source: body?.source || 'secretary_ui',
     })
     return { status: out?.ok ? 200 : 400, json: out }
@@ -63,7 +70,7 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
   if (method === 'GET' && pathname === '/api/relay/tasks') {
     return {
       status: 200,
-      json: { ok: true, relays: relayEngine.listRelaysForState() },
+      json: { ok: true, relays: relayEngine.listRelaysForState({ lang: queryLang }) },
     }
   }
 
@@ -81,7 +88,7 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
   const subAction = taskMatch[2] || ''
 
   if (method === 'GET' && !subAction) {
-    const detail = relayEngine.getRelayDetail(relayId)
+    const detail = relayEngine.getRelayDetail(relayId, { lang: queryLang })
     if (!detail) return { status: 404, json: { ok: false, error: '找不到该双机闭环任务' } }
     return { status: 200, json: { ok: true, relay: detail } }
   }

@@ -23,6 +23,8 @@ import { fileURLToPath } from 'node:url'
 import {
   evaluateApprovalWithPolicy,
   loadPermissionPolicySync,
+  loadRelaySafeRootsSync,
+  matchRelaySafeRootForCwd,
 } from './permission-policy.js'
 
 const WIN_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
@@ -557,6 +559,9 @@ export async function runClaudePermissionHookProcess({
   if (descriptor.kind !== 'question') {
     try {
       const livePolicy = loadPermissionPolicySync(dshHome)
+      const relayIsolatedRoot = !livePolicy?.confinedWorkspaceRoot
+        ? matchRelaySafeRootForCwd(loadRelaySafeRootsSync(dshHome), descriptor.cwd)
+        : ''
       const policyDecision = evaluateApprovalWithPolicy(livePolicy, {
         harness: 'claude',
         conversationId: descriptor.agentId,
@@ -569,6 +574,7 @@ export async function runClaudePermissionHookProcess({
           descriptor.toolInput?.notebook_path ||
           '',
         cwd: descriptor.cwd,
+        ...(relayIsolatedRoot ? { relayIsolatedRoot } : {}),
       })
       if (policyDecision?.hardDenied) {
         return buildClaudeHookDecisionOutput(descriptor, { allow: false })

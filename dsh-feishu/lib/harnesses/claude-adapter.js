@@ -299,6 +299,7 @@ export class ClaudeAdapter {
     execImpl = undefined,
     spawnImpl = spawn,
     permissionPolicyStore = null,
+    resolvePolicyContext = null,
   } = {}) {
     this.id = 'claude'
     this.label = 'Claude Code'
@@ -310,6 +311,7 @@ export class ClaudeAdapter {
     this.execImpl = execImpl
     this.spawnImpl = spawnImpl
     this.permissionPolicyStore = permissionPolicyStore || null
+    this.resolvePolicyContext = typeof resolvePolicyContext === 'function' ? resolvePolicyContext : null
     this.fileCache = new Map()
     this.activeRuns = new Map()
     this.deletedIds = new Set()
@@ -681,6 +683,10 @@ export class ClaudeAdapter {
     }
     const modelFlags = cleanModel ? ['--model', cleanModel] : []
     const isConfined = Boolean(this.permissionPolicyStore?.getPolicy?.()?.confinedWorkspaceRoot)
+    const policyCtx = typeof this.resolvePolicyContext === 'function'
+      ? this.resolvePolicyContext('', cwd || '')
+      : null
+    const isRelayIsolatedSafe = Boolean(!isConfined && !policyCtx?.isMember && policyCtx?.relayIsolatedRoot)
     const effectivePolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
       harness: 'claude',
       conversationId: '',
@@ -689,7 +695,7 @@ export class ClaudeAdapter {
       ? []
       : effectivePolicy?.mode === 'turbo'
         ? ['--dangerously-skip-permissions']
-        : effectivePolicy?.mode === 'sandbox_auto'
+        : (effectivePolicy?.mode === 'sandbox_auto' || isRelayIsolatedSafe)
           ? ['--permission-mode', 'acceptEdits']
           : []
     const promptArgs = text.startsWith('-') ? ['--', text] : [text]
@@ -757,15 +763,20 @@ export class ClaudeAdapter {
     }
     const modelFlags = cleanModel ? ['--model', cleanModel] : []
     const isConfined = Boolean(this.permissionPolicyStore?.getPolicy?.()?.confinedWorkspaceRoot)
+    const convId = `${CLAUDE_SESSION_PREFIX}${rawId}`
+    const policyCtx = typeof this.resolvePolicyContext === 'function'
+      ? this.resolvePolicyContext(convId, cwd || '')
+      : null
+    const isRelayIsolatedSafe = Boolean(!isConfined && !policyCtx?.isMember && policyCtx?.relayIsolatedRoot)
     const effectivePolicy = this.permissionPolicyStore?.resolveEffectivePolicy?.({
       harness: 'claude',
-      conversationId: `${CLAUDE_SESSION_PREFIX}${rawId}`,
+      conversationId: convId,
     })
     const permFlags = isConfined
       ? []
       : effectivePolicy?.mode === 'turbo'
         ? ['--dangerously-skip-permissions']
-        : effectivePolicy?.mode === 'sandbox_auto'
+        : (effectivePolicy?.mode === 'sandbox_auto' || isRelayIsolatedSafe)
           ? ['--permission-mode', 'acceptEdits']
           : []
     const promptArgs = prompt.startsWith('-') ? ['--', prompt] : [prompt]

@@ -234,6 +234,7 @@ export class DshAcpRunner {
     rpcTimeoutMs = 30_000,
     logger = null,
     permissionPolicyStore = null,
+    resolvePolicyContext = null,
   } = {}) {
     this.dshHome = dshHome || join(homedir(), '.dsh')
     this.binaryPath = binaryPath || findDshBinary()
@@ -245,6 +246,7 @@ export class DshAcpRunner {
     this.rpcTimeoutMs = rpcTimeoutMs
     this.logger = logger
     this.permissionPolicyStore = permissionPolicyStore || null
+    this.resolvePolicyContext = typeof resolvePolicyContext === 'function' ? resolvePolicyContext : null
 
     this.fallbackRunner =
       fallbackRunner ||
@@ -366,7 +368,13 @@ export class DshAcpRunner {
         const targetPath = String(
           parsed.targetPath || parsed.filePath || parsed.file_path || parsed.path || '',
         ).trim()
-        const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+        const policyCtx = typeof this.resolvePolicyContext === 'function'
+          ? this.resolvePolicyContext(sessionId, cwd)
+          : null
+        const activePolicyStore = policyCtx?.disabled
+          ? null
+          : (policyCtx?.policyStore || this.permissionPolicyStore)
+        const policyDecision = activePolicyStore?.evaluateApproval?.({
           harness: 'dsh',
           conversationId: sessionId,
           kind: 'approval',
@@ -843,7 +851,13 @@ export class DshAcpRunner {
       const cwd = sessMeta.cwd || ''
       const project = cwd ? basename(cwd) : 'dsh'
 
-      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+      const policyCtx = typeof this.resolvePolicyContext === 'function'
+        ? this.resolvePolicyContext(sessionId, cwd)
+        : null
+      const activePolicyStore = policyCtx?.disabled
+        ? null
+        : (policyCtx?.policyStore || this.permissionPolicyStore)
+      const policyDecision = activePolicyStore?.evaluateApproval?.({
         harness: 'dsh',
         conversationId: sessionId,
         kind: 'approval',

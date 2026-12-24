@@ -611,6 +611,7 @@ export class CodexAppServerClient {
     idleTimeoutMs = 10 * 60 * 1000,
     onStateChange = null,
     logger = null,
+    resolvePolicyContext = null,
   } = {}) {
     this.binaryPath = binaryPath
     this.codexHome = codexHome
@@ -619,6 +620,7 @@ export class CodexAppServerClient {
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
     this.logger = logger
     this.permissionPolicyStore = null
+    this.resolvePolicyContext = typeof resolvePolicyContext === 'function' ? resolvePolicyContext : null
     this.proc = null
     this.connectPromise = null
     this.nextId = 1
@@ -985,7 +987,13 @@ export class CodexAppServerClient {
         : String(params.command || '')
       const agentId = `${CODEX_SESSION_PREFIX}${threadId}`
       const effectiveCwd = params.cwd || state?.cwd || ''
-      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+      const policyCtx = typeof this.resolvePolicyContext === 'function'
+        ? this.resolvePolicyContext(agentId, effectiveCwd)
+        : null
+      const activePolicyStore = policyCtx?.disabled
+        ? null
+        : (policyCtx?.policyStore || this.permissionPolicyStore)
+      const policyDecision = activePolicyStore?.evaluateApproval?.({
         harness: 'codex',
         conversationId: agentId,
         kind: 'permission',
@@ -1113,7 +1121,14 @@ export class CodexAppServerClient {
             : '请求修改工作区文件')
       const agentId = `${CODEX_SESSION_PREFIX}${threadId}`
       const grantTargetPath = String(params.grantRoot || params.path || params.filePath || '').trim()
-      const policyDecision = this.permissionPolicyStore?.evaluateApproval?.({
+      const fileCwd = state?.cwd || ''
+      const policyCtx = typeof this.resolvePolicyContext === 'function'
+        ? this.resolvePolicyContext(agentId, fileCwd)
+        : null
+      const activePolicyStore = policyCtx?.disabled
+        ? null
+        : (policyCtx?.policyStore || this.permissionPolicyStore)
+      const policyDecision = activePolicyStore?.evaluateApproval?.({
         harness: 'codex',
         conversationId: agentId,
         kind: 'permission',
@@ -1121,7 +1136,7 @@ export class CodexAppServerClient {
         acpKind: isMcp ? 'other' : 'edit',
         commandLine: reason,
         targetPath: grantTargetPath,
-        cwd: state?.cwd || '',
+        cwd: fileCwd,
       }) || null
       if (policyDecision?.hardDenied) {
         const denyDecision = method === 'applyPatchApproval' ? 'denied' : 'decline'
@@ -2066,6 +2081,7 @@ export class CodexAdapter {
     onStateChange = null,
     logger = null,
     permissionPolicyStore = null,
+    resolvePolicyContext = null,
   } = {}) {
     this.id = 'codex'
     this.label = 'Codex'
@@ -2079,6 +2095,7 @@ export class CodexAdapter {
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null
     this.logger = logger
     this.permissionPolicyStore = permissionPolicyStore || null
+    this.resolvePolicyContext = typeof resolvePolicyContext === 'function' ? resolvePolicyContext : null
     this.fileCache = new Map()
     this.sessionDiskMap = new Map()
     this.indexCache = { mtimeMs: 0, titles: new Map() }
@@ -2090,6 +2107,7 @@ export class CodexAdapter {
       spawnImpl: this.spawnImpl,
       onStateChange: this.onStateChange,
       logger: this.logger,
+      resolvePolicyContext: this.resolvePolicyContext,
     })
     this.appServer.permissionPolicyStore = this.permissionPolicyStore
   }

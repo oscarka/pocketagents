@@ -187,6 +187,8 @@ export class NativeRelayEngine {
     streamCrashAutoResumeDelayMs = STREAM_CRASH_AUTO_RESUME_DELAY_MS,
     contextResetAfterBuilderTurns = CONTEXT_RESET_AFTER_BUILDER_TURNS,
     enableHostGitPush = true,
+    hostGitPushTimeoutMs = 45_000,
+    hostGitPushRetryTimeoutMs = 60_000,
     enableScreenshotForwarding = true,
   } = {}) {
     this.hub = hub
@@ -195,6 +197,8 @@ export class NativeRelayEngine {
     this.streamCrashAutoResumeDelayMs = Math.max(0, Number(streamCrashAutoResumeDelayMs) || 0)
     this.contextResetAfterBuilderTurns = Math.max(1, Number(contextResetAfterBuilderTurns) || CONTEXT_RESET_AFTER_BUILDER_TURNS)
     this.enableHostGitPush = enableHostGitPush !== false
+    this.hostGitPushTimeoutMs = Math.max(50, Number(hostGitPushTimeoutMs) || 45_000)
+    this.hostGitPushRetryTimeoutMs = Math.max(50, Number(hostGitPushRetryTimeoutMs) || 60_000)
     this.enableScreenshotForwarding = enableScreenshotForwarding !== false
     const relayStateFile = stateFile
       ? path.join(path.dirname(path.resolve(stateFile)), 'relay-state.json')
@@ -205,14 +209,18 @@ export class NativeRelayEngine {
     this._completingRelays = new Set()
     this._dispatchLocks = new Set()
     this._autoResumeTimers = new Map()
+    this._streamAutoResumeMeta = new Map()
   }
 
-  _cancelAutoResumeTimer(relayId = '') {
+  _cancelAutoResumeTimer(relayId = '', { keepMeta = false } = {}) {
     const key = String(relayId || '').trim()
     const timer = this._autoResumeTimers.get(key)
     if (timer) {
       clearTimeout(timer)
       this._autoResumeTimers.delete(key)
+    }
+    if (!keepMeta) {
+      this._streamAutoResumeMeta.delete(key)
     }
   }
 
@@ -263,24 +271,53 @@ export class NativeRelayEngine {
       return { ok: true, skipped: true }
     }
 
-    const res = await this._sendHostCommandAndWait(
-      hostId,
-      {
-        type: 'relay_git_push',
-        relayId: relay.id,
-        cwd,
-        branch: relay.gitBranch,
-      },
-      45_000,
-    )
+    const pushCmd = {
+      type: 'relay_git_push',
+      relayId: relay.id,
+      cwd,
+      branch: relay.gitBranch,
+    }
+    let res = await this._sendHostCommandAndWait(hostId, pushCmd, this.hostGitPushTimeoutMs)
+    // Because hostSupportsPush is already confirmed true, a timeout or queued/offline response
+    // means network slowness or transient disconnect — NEVER silently skip and let Verifier test stale code!
     if (!res || res.timedOut || res.queued) {
       this.store.recordEvent(relay.id, {
-        level: 'info',
-        code: 'HOST_GIT_PUSH_SKIPPED',
+        level: 'warn',
+        code: 'HOST_GIT_PUSH_RETRY',
         role: 'builder',
-        message: '开发机守护进程未返回代推结果（可能为旧版守护进程），保持原流程交棒验收机',
+        message: `宿主机后台推送分支 ${relay.gitBranch} ${res?.queued ? '遇开发机短暂离线' : '响应超时'}，正在自动放宽超时重试 1 次`,
       })
-      return { ok: true, skipped: true }
+      res = await this._sendHostCommandAndWait(hostId, pushCmd, this.hostGitPushRetryTimeoutMs)
+    }
+    if (!res || res.timedOut || res.queued) {
+      const isOffline = Boolean(res?.queued)
+      const errMsg = isOffline
+        ? `开发机暂时离线，分支 ${relay.gitBranch} 尚未推到远端（已自动重试 1 次），已暂停防止验收机验旧代码。`
+        : `开发机后台推送分支 ${relay.gitBranch} 超时（已自动重试 1 次），已暂停防止验收机验旧代码。`
+      this.store.incrementMetric(relay.id, 'hostGitPushFailures', 1, { persist: false })
+      this.store.update(relay.id, r => {
+        r.pendingHostGitPush = true
+      })
+      this.store.recordEvent(relay.id, {
+        level: 'error',
+        code: isOffline ? 'HOST_GIT_PUSH_OFFLINE' : 'HOST_GIT_PUSH_TIMEOUT',
+        role: 'builder',
+        message: errMsg,
+      })
+      this.store.pause(relay.id, {
+        status: isOffline ? RELAY_STATUS.WAITING_HOST_ONLINE : RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA,
+        code: isOffline ? 'HOST_GIT_PUSH_OFFLINE' : 'HOST_GIT_PUSH_TIMEOUT',
+        waitingForHostId: isOffline ? hostId : '',
+        reason: errMsg,
+        detail: '本地代码已安全提交，确认开发机网络通畅后点「恢复自动接力」即可自动补推并立即交棒验收机。',
+      })
+      this._pushPhoneAlert({
+        title: `⚠️ 后台推送分支${isOffline ? '掉线' : '超时'} · ${relay.title}`,
+        body: errMsg,
+        relayId: relay.id,
+      })
+      this._notifyStateChanged('relay_paused')
+      return { ok: false, error: errMsg }
     }
     if (res.ok === true) {
       this.store.incrementMetric(relay.id, 'hostGitPushCount', 1, { persist: false })
@@ -291,11 +328,12 @@ export class NativeRelayEngine {
         message: `宿主机后台已自动推送分支 ${relay.gitBranch}${res.commitSha ? ` (${res.commitSha})` : ''}，零沙箱弹窗`,
         meta: { commitSha: res.commitSha || '', alreadyUpToDate: Boolean(res.alreadyUpToDate) },
       })
-      if (res.commitSha) {
-        this.store.update(relay.id, r => {
+      this.store.update(relay.id, r => {
+        r.pendingHostGitPush = false
+        if (res.commitSha) {
           r.lastCommitSha = String(res.commitSha).slice(0, 40)
-        })
-      }
+        }
+      })
       return { ok: true, commitSha: res.commitSha || '' }
     }
     // Legacy daemon that doesn't recognize relay_git_push -> degrade gracefully without breaking old hosts
@@ -304,6 +342,9 @@ export class NativeRelayEngine {
       res.code === 'UNKNOWN_COMMAND' ||
       /unknown command|不支持|unsupported/i.test(errText)
     if (isUnknownLegacy) {
+      this.store.update(relay.id, r => {
+        r.pendingHostGitPush = false
+      })
       this.store.recordEvent(relay.id, {
         level: 'info',
         code: 'HOST_GIT_PUSH_LEGACY_FALLBACK',
@@ -313,6 +354,9 @@ export class NativeRelayEngine {
       return { ok: true, skipped: true }
     }
     this.store.incrementMetric(relay.id, 'hostGitPushFailures', 1, { persist: false })
+    this.store.update(relay.id, r => {
+      r.pendingHostGitPush = true
+    })
     this.store.recordEvent(relay.id, {
       level: 'error',
       code: 'HOST_GIT_PUSH_FAILED',
@@ -875,7 +919,7 @@ export class NativeRelayEngine {
       return { ok: true, deduped: true }
     }
 
-    this._cancelAutoResumeTimer(relay.id)
+    this._cancelAutoResumeTimer(relay.id, { keepMeta: String(dispatchTag || '').startsWith('stream_resume_') })
 
     // Edge case #2: target computer slept / went offline -> pause cleanly without burning a round
     if (!host || !this._isHostOnline(host)) {
@@ -1182,12 +1226,44 @@ export class NativeRelayEngine {
               !isReplyAlreadyConsumed(relay, activeRole, latestText),
             )
 
+            // Coordinate with pending stream-crash auto-resume timer & post-dispatch settle window:
+            // NEVER burn attempt #2 or false-pause on the exact same stale error while waiting for the
+            // 30s auto-resume countdown or while the freshly dispatched nudge is starting up!
+            const hasPendingAutoResume = this._autoResumeTimers.has(relay.id)
+            const resumeMeta = this._streamAutoResumeMeta.get(relay.id) || null
+            if (hasPendingAutoResume) {
+              if (hasFreshRelayBlock || isRunning) {
+                this._cancelAutoResumeTimer(relay.id)
+              } else {
+                prev.errorSeenAt = 0
+                prev.idleWithoutBlockSince = 0
+                prev.sig = sig
+                this._turnActivityMap.set(relay.id, prev)
+                continue
+              }
+            }
+
             // Only treat error text as an upstream interruption if the task has NOT already produced
             // a valid new relay block (avoid false-pausing summaries that mention "429"/"EOF").
             const errSourceText = isIdle
               ? `${activeTask.lastError || ''}\n${activeTask.lastOutput || ''}`
               : (activeTask.lastOutput || '')
-            const errHit = !hasFreshRelayBlock && !isWaitingApproval
+            const errSig = `${activeTask.sessionRev || ''}|${msgLen}|${errSourceText.slice(-160)}`
+            let suppressStaleResumedErr = false
+            if (resumeMeta) {
+              if (isRunning || hasFreshRelayBlock) {
+                this._streamAutoResumeMeta.delete(relay.id)
+              } else if (
+                isIdle &&
+                errSig === resumeMeta.errSig &&
+                (now - Number(resumeMeta.dispatchedAt || 0)) < Math.max(CATCHUP_SETTLE_MS, STREAM_ERR_GRACE_MS + 15_000)
+              ) {
+                suppressStaleResumedErr = true
+              } else if (errSig !== resumeMeta.errSig) {
+                this._streamAutoResumeMeta.delete(relay.id)
+              }
+            }
+            const errHit = !hasFreshRelayBlock && !isWaitingApproval && !suppressStaleResumedErr
               ? detectQuotaOrAuthFailureText(errSourceText)
               : null
 
@@ -1210,7 +1286,7 @@ export class NativeRelayEngine {
                 if (now - prev.errorSeenAt >= errGraceMs) {
                   this._turnActivityMap.delete(relay.id)
                   if (isIdle && errHit.code === 'STREAM_INTERRUPTED') {
-                    this._pauseIfQuotaOrAuthError(relay, errSourceText, activeRole)
+                    this._pauseIfQuotaOrAuthError(relay, errSourceText, activeRole, { errSig })
                   } else {
                     const isAuth = errHit.code === 'GIT_AUTH_REQUIRED'
                     this.store.pause(relay.id, {
@@ -1576,17 +1652,24 @@ export class NativeRelayEngine {
     }
   }
 
-  _pauseIfQuotaOrAuthError(relay, lastOutput, role = '') {
+  _pauseIfQuotaOrAuthError(relay, lastOutput, role = '', { errSig = '' } = {}) {
     const infraErr = detectQuotaOrAuthFailureText(lastOutput)
     if (!infraErr) return null
     const targetRole = role || (relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder')
     // Stream interruption auto-resume: up to MAX_STREAM_CRASH_AUTO_RESUMES_PER_TURN free nudges
     // instead of freezing dead for hours when local proxy drops TCP/EOF!
+    if (infraErr.code === 'STREAM_INTERRUPTED') {
+      // Never burn another attempt if an auto-resume countdown is already armed for this relay!
+      if (this._autoResumeTimers.has(relay.id)) {
+        return { handled: true, action: 'stream_auto_resume_pending' }
+      }
+    }
     if (
       infraErr.code === 'STREAM_INTERRUPTED' &&
       Number(relay.turnStreamAutoResumeCount || 0) < MAX_STREAM_CRASH_AUTO_RESUMES_PER_TURN
     ) {
       const attempt = Number(relay.turnStreamAutoResumeCount || 0) + 1
+      const capturedErrSig = errSig || String(lastOutput || '').slice(-160)
       this.store.update(relay.id, r => {
         r.turnStreamAutoResumeCount = attempt
         r.metrics.streamAutoResumeCount = Number(r.metrics.streamAutoResumeCount || 0) + 1
@@ -1613,6 +1696,16 @@ export class NativeRelayEngine {
         const latest = this.store.get(relay.id)
         if (!latest || (latest.status !== RELAY_STATUS.ACTIVE && latest.status !== RELAY_STATUS.SCOPING)) return
         if (this._isRoleTaskCurrentlyRunning(latest, targetRole)) return
+        const dispatchNow = this.now()
+        this._turnActivityMap.delete(relay.id)
+        this._streamAutoResumeMeta.set(relay.id, {
+          dispatchedAt: dispatchNow,
+          errSig: capturedErrSig,
+          attempt,
+        })
+        this.store.update(relay.id, r => {
+          r.activeTurnStartedAt = dispatchNow
+        })
         const preservedNote = this.store.getPendingHumanNoteText(latest)
         const nudgePrompt = buildStreamCrashResumePrompt(latest, targetRole, {
           humanNote: preservedNote,
@@ -1938,8 +2031,9 @@ export class NativeRelayEngine {
       const liveStatus = String(liveTask?.status || '').toLowerCase()
       const act = this._turnActivityMap.get(r.id)
 
-      // 1. If PocketAgents reports the session is waiting for human approval on phone, NEVER false-timeout!
-      if (liveStatus === 'approval' || Boolean(liveTask?.pendingApproval) || act?.waitingApproval) {
+      // 1. If PocketAgents reports the session is waiting for human approval on phone OR waiting on
+      //    a scheduled stream-crash auto-resume countdown, NEVER false-timeout!
+      if (liveStatus === 'approval' || Boolean(liveTask?.pendingApproval) || act?.waitingApproval || this._autoResumeTimers.has(r.id)) {
         if (act) act.lastChangedAt = now
         continue
       }
@@ -1980,6 +2074,25 @@ export class NativeRelayEngine {
   // ---------- Boss Actions ----------
 
   async confirmScope(id, params = {}) {
+    if (this._dispatchLocks.has(id)) {
+      this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: true })
+      return {
+        ok: true,
+        deduped: true,
+        relay: this.getRelayDetail(id),
+        toast: '✅ 正在确认范围并启动第 1 轮，请勿重复点击',
+      }
+    }
+    const existing = this.store.get(id)
+    if (existing && existing.status === RELAY_STATUS.ACTIVE && existing.contract?.confirmed) {
+      return {
+        ok: true,
+        deduped: true,
+        relay: this.getRelayDetail(id),
+        toast: '✅ 范围已确认，第 1 轮已在运行中',
+      }
+    }
+    this._dispatchLocks.add(id)
     try {
       const relay = this.store.confirmScope(id, params)
       const prompt = buildBuilderPrompt(relay, { humanNote: params.note || '' })
@@ -1987,12 +2100,21 @@ export class NativeRelayEngine {
       return { ok: true, relay: this.getRelayDetail(id) }
     } catch (err) {
       return { ok: false, error: err.message, code: err.code || 'ERROR' }
+    } finally {
+      this._dispatchLocks.delete(id)
     }
   }
 
   async intervene(id, { message = '', addNonGoal = '', extraRounds = 0 } = {}) {
     const relay = this.store.get(id)
     if (!relay) return { ok: false, error: '找不到该接力任务' }
+    if (relay.cleanupStatus?.mergeState === 'merging') {
+      return {
+        ok: false,
+        code: 'MERGE_IN_PROGRESS',
+        error: `正在将独立分支合并到 ${relay.baseBranch || 'main'}，请等待这几十秒合并完成后再插话或追加修改。`,
+      }
+    }
     const cleanMsg = String(message || '').trim()
     if (!cleanMsg && !addNonGoal && !extraRounds) {
       return { ok: false, error: '请输入插话内容或选择追加轮数' }
@@ -2090,6 +2212,14 @@ export class NativeRelayEngine {
     try {
       const before = this.store.get(id)
       if (!before) return { ok: false, error: '找不到对应接力任务' }
+      if (before.cleanupStatus?.mergeState === 'merging') {
+        return {
+          ok: false,
+          code: 'MERGE_IN_PROGRESS',
+          error: `正在将独立分支合并到 ${before.baseBranch || 'main'}，请等待合并完成后再追加续轮。`,
+        }
+      }
+      this._cancelAutoResumeTimer(id)
       const wasPostApprovalWave =
         before.status === RELAY_STATUS.APPROVED || before.status === RELAY_STATUS.SETTLED
       let contextResetSummary = ''
@@ -2144,6 +2274,13 @@ export class NativeRelayEngine {
   async resumeRelay(id, { verifyMode = '', switchModel = '', note = '' } = {}) {
     const relay = this.store.get(id)
     if (!relay) return { ok: false, error: '找不到该接力任务' }
+    if (relay.cleanupStatus?.mergeState === 'merging') {
+      return {
+        ok: false,
+        code: 'MERGE_IN_PROGRESS',
+        error: `正在将独立分支合并到 ${relay.baseBranch || 'main'}，请等待合并完成后再操作。`,
+      }
+    }
     if (relay.currentRound >= relay.maxRounds) {
       return { ok: false, error: `当前已满 ${relay.maxRounds} 轮，请先点击「＋ 续轮」追加轮数` }
     }
@@ -2164,6 +2301,12 @@ export class NativeRelayEngine {
     }
     this._dispatchLocks.add(id)
     try {
+      this._cancelAutoResumeTimer(id)
+      const hadPendingPush = Boolean(relay.pendingHostGitPush && !note)
+      const wasPostMergeWave = Boolean(
+        (relay.status === RELAY_STATUS.APPROVED || relay.status === RELAY_STATUS.SETTLED) &&
+        (relay.cleanupStatus?.mergedToMain || relay.cleanupStatus?.mergeState === 'merged'),
+      )
       if (note) {
         this.store.addPendingHumanNote(id, note, { source: 'resume', persist: false })
       }
@@ -2171,6 +2314,21 @@ export class NativeRelayEngine {
         // Restore proper builder/verifier role when resuming from ESCALATED_TO_HUMAN or PAUSED_MAX_ROUNDS
         if (r.nextTurnRole !== 'builder' && r.nextTurnRole !== 'verifier') {
           r.nextTurnRole = inferNextRoleFromTurns(r)
+        }
+        if (wasPostMergeWave && r.cleanupStatus && typeof r.cleanupStatus === 'object') {
+          const prev = Array.isArray(r.cleanupStatus.previousMerges) ? r.cleanupStatus.previousMerges : []
+          prev.push({
+            commitSha: r.cleanupStatus.mergedCommitSha || '',
+            mergedAt: Number(r.cleanupStatus.mergedAt || 0),
+            round: Number(r.currentRound || 0),
+          })
+          r.cleanupStatus.previousMerges = prev.slice(-10)
+          r.cleanupStatus.mergedToMain = false
+          r.cleanupStatus.mergeState = ''
+          r.cleanupStatus.mergedCommitSha = ''
+          r.cleanupStatus.mergedAt = 0
+          r.cleanupStatus.mergeRequestedAt = 0
+          r.cleanupStatus.mergeSummary = ''
         }
         if (verifyMode === 'code_only' || verifyMode === 'auto' || verifyMode === 'ui_video') {
           r.verifier.verifyMode = verifyMode
@@ -2194,6 +2352,31 @@ export class NativeRelayEngine {
         r.activeTurnStartedAt = this.now()
       })
       const fresh = this.store.get(id)
+
+      // If we paused specifically because host-side git push timed out / failed after Builder already committed,
+      // re-run host git push FIRST so Verifier immediately gets the freshly pushed code without wasting a Builder turn!
+      if (hadPendingPush) {
+        const pushOut = await this._pushBuilderBranchFromHost(fresh)
+        if (!pushOut.ok) {
+          return {
+            ok: false,
+            relay: this.getRelayDetail(id),
+            paused: true,
+            error: pushOut.error || '后台推送分支仍失败，请检查网络/权限后重试',
+          }
+        }
+        const afterPush = this.store.get(id)
+        const latestHandoff = [...afterPush.turns].reverse().find(t => t.kind === 'handoff') || null
+        const vPrompt = buildVerifierPrompt(afterPush, {
+          latestHandoff,
+          humanNote: this.store.getPendingHumanNoteText(afterPush),
+        })
+        await this._dispatchToRole(afterPush, 'verifier', vPrompt, { dispatchTag: `verify_after_push_r${afterPush.currentRound + 1}` })
+        return { ok: true, relay: this.getRelayDetail(id), toast: '✅ 后台补推分支成功，已唤醒验收机继续验收' }
+      }
+      if (note) {
+        this.store.update(id, r => { r.pendingHostGitPush = false })
+      }
       const targetRole = fresh.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
       const activeSlot = fresh[targetRole]
 
@@ -2286,6 +2469,25 @@ export class NativeRelayEngine {
   }
 
   async resolveDispute(id, { side = 'builder', note = '', addNonGoal = '' } = {}) {
+    if (this._dispatchLocks.has(id)) {
+      this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: true })
+      return {
+        ok: true,
+        deduped: true,
+        relay: this.getRelayDetail(id),
+        toast: '⚖️ 老板裁决正在下发中，请勿重复点击',
+      }
+    }
+    const existing = this.store.get(id)
+    if (existing && existing.status === RELAY_STATUS.ACTIVE && !existing.dispute) {
+      return {
+        ok: true,
+        deduped: true,
+        relay: this.getRelayDetail(id),
+        toast: '⚖️ 分歧已裁决并继续执行中',
+      }
+    }
+    this._dispatchLocks.add(id)
     try {
       const relay = this.store.resolveDispute(id, { side, note, addNonGoal })
       const targetRole = relay.nextTurnRole === 'verifier' ? 'verifier' : 'builder'
@@ -2299,79 +2501,114 @@ export class NativeRelayEngine {
       return { ok: true, relay: this.getRelayDetail(id), toast: '⚖️ 老板裁决已生效，接力继续' }
     } catch (err) {
       return { ok: false, error: err.message, code: err.code || 'ERROR' }
+    } finally {
+      this._dispatchLocks.delete(id)
     }
   }
 
   async settleRelay(id, { action = 'archive', cleanupWorkspaces = false } = {}) {
+    if (this._dispatchLocks.has(id)) {
+      this.store.incrementMetric(id, 'duplicateBlockedCount', 1, { persist: true })
+      return {
+        ok: true,
+        deduped: true,
+        relay: this.getRelayDetail(id),
+        toast: '✅ 正在处理收尾操作，请勿重复点击',
+      }
+    }
     this._cancelAutoResumeTimer(id)
     const relay = this.store.get(id)
     if (!relay) return { ok: false, error: '找不到该接力任务' }
 
-    const cleanupResult = { builderCleaned: false, verifierCleaned: false }
+    if (action === 'merge') {
+      if (relay.cleanupStatus?.mergeState === 'merging') {
+        return {
+          ok: true,
+          deduped: true,
+          relay: this.getRelayDetail(id),
+          toast: `🔀 正在合并到 ${relay.baseBranch || 'main'} 中，请勿重复发起`,
+        }
+      }
+      if (relay.cleanupStatus?.mergeState === 'merged' || relay.cleanupStatus?.mergedToMain) {
+        return {
+          ok: true,
+          deduped: true,
+          relay: this.getRelayDetail(id),
+          toast: `✅ 该分支已安全合并到 ${relay.baseBranch || 'main'}`,
+        }
+      }
+    }
 
-    if (action === 'merge' && relay.builder.hostId && relay.builder.sessionId) {
-      const mergePrompt = `老板已确认本次双机闭环（${relay.title}）验收通过！请把独立分支 \`${relay.gitBranch}\` 安全合并回 \`${relay.baseBranch}\`（或发起 Pull Request，严禁强推覆盖他人提交），完成后汇报最终合并 commit。`
-      this.hub?.queueCommand?.(relay.builder.hostId, {
-        type: 'prompt',
-        agentId: relay.builder.sessionId,
-        text: mergePrompt,
-        fromRelay: true,
-        fromCopilot: true,
-        relayId: relay.id,
-      })
-      // Keep the card visible at the top while merging so the boss sees live progress -> merged commit SHA
-      // instead of the card vanishing the instant they click "合并到 main"!
-      const merging = this.store.markMerging(id)
-      this._notifyStateChanged('relay_merging')
+    this._dispatchLocks.add(id)
+    try {
+      const cleanupResult = { builderCleaned: false, verifierCleaned: false }
+
+      if (action === 'merge' && relay.builder.hostId && relay.builder.sessionId) {
+        const mergePrompt = `老板已确认本次双机闭环（${relay.title}）验收通过！请把独立分支 \`${relay.gitBranch}\` 安全合并回 \`${relay.baseBranch}\`（或发起 Pull Request，严禁强推覆盖他人提交），完成后汇报最终合并 commit。`
+        this.hub?.queueCommand?.(relay.builder.hostId, {
+          type: 'prompt',
+          agentId: relay.builder.sessionId,
+          text: mergePrompt,
+          fromRelay: true,
+          fromCopilot: true,
+          relayId: relay.id,
+        })
+        // Keep the card visible at the top while merging so the boss sees live progress -> merged commit SHA
+        // instead of the card vanishing the instant they click "合并到 main"!
+        const merging = this.store.markMerging(id)
+        this._notifyStateChanged('relay_merging')
+        return {
+          ok: true,
+          relay: this.getRelayDetail(merging.id),
+          toast: `🔀 已通知开发机合并到 ${relay.baseBranch || 'main'}，卡片将留在顶部实时显示合并进度`,
+        }
+      }
+
+      if (action === 'cleanup' || cleanupWorkspaces) {
+        if (relay.builder.usedWorktree && relay.builder.worktreePath && relay.builder.hostId) {
+          const res = await this._sendHostCommandAndWait(
+            relay.builder.hostId,
+            {
+              type: 'relay_cleanup_workspace',
+              relayId: relay.id,
+              targetPath: relay.builder.worktreePath,
+              repoCwd: relay.builder.cwd,
+              kind: 'worktree',
+            },
+            6000,
+          )
+          if (res?.ok) cleanupResult.builderCleaned = true
+        }
+        if (relay.verifier.clonedPath && relay.verifier.hostId) {
+          const res = await this._sendHostCommandAndWait(
+            relay.verifier.hostId,
+            {
+              type: 'relay_cleanup_workspace',
+              relayId: relay.id,
+              targetPath: relay.verifier.clonedPath,
+              kind: 'clone',
+            },
+            6000,
+          )
+          if (res?.ok) cleanupResult.verifierCleaned = true
+        }
+      }
+
+      const settled = this.store.settle(id, { action, cleanupResult })
+      this._notifyStateChanged('relay_settled')
+      const toastMap = {
+        merge: '🔀 已通知开发机合并分支，任务已收起沉入普通列表',
+        cleanup: '🧹 已清理临时副本并收起双机对话',
+        discard: '🗑 已标记放弃分支并撤出顶部列表',
+        archive: '✓ 已收起并沉入普通对话列表',
+      }
       return {
         ok: true,
-        relay: this.getRelayDetail(merging.id),
-        toast: `🔀 已通知开发机合并到 ${relay.baseBranch || 'main'}，卡片将留在顶部实时显示合并进度`,
+        relay: this.getRelayDetail(settled.id),
+        toast: toastMap[action] || '✓ 已完成收尾',
       }
-    }
-
-    if (action === 'cleanup' || cleanupWorkspaces) {
-      if (relay.builder.usedWorktree && relay.builder.worktreePath && relay.builder.hostId) {
-        const res = await this._sendHostCommandAndWait(
-          relay.builder.hostId,
-          {
-            type: 'relay_cleanup_workspace',
-            relayId: relay.id,
-            targetPath: relay.builder.worktreePath,
-            repoCwd: relay.builder.cwd,
-            kind: 'worktree',
-          },
-          6000,
-        )
-        if (res?.ok) cleanupResult.builderCleaned = true
-      }
-      if (relay.verifier.clonedPath && relay.verifier.hostId) {
-        const res = await this._sendHostCommandAndWait(
-          relay.verifier.hostId,
-          {
-            type: 'relay_cleanup_workspace',
-            relayId: relay.id,
-            targetPath: relay.verifier.clonedPath,
-            kind: 'clone',
-          },
-          6000,
-        )
-        if (res?.ok) cleanupResult.verifierCleaned = true
-      }
-    }
-
-    const settled = this.store.settle(id, { action, cleanupResult })
-    this._notifyStateChanged('relay_settled')
-    const toastMap = {
-      merge: '🔀 已通知开发机合并分支，任务已收起沉入普通列表',
-      cleanup: '🧹 已清理临时副本并收起双机对话',
-      discard: '🗑 已标记放弃分支并撤出顶部列表',
-      archive: '✓ 已收起并沉入普通对话列表',
-    }
-    return {
-      ok: true,
-      relay: this.getRelayDetail(settled.id),
-      toast: toastMap[action] || '✓ 已完成收尾',
+    } finally {
+      this._dispatchLocks.delete(id)
     }
   }
 
@@ -2392,7 +2629,8 @@ export class NativeRelayEngine {
     return out
   }
 
-  _buildSummary(relay) {
+  _buildSummary(relay, { lang = 'zh' } = {}) {
+    const isEn = String(lang || '').trim().toLowerCase().startsWith('en')
     const latestTurn = relay.turns[relay.turns.length - 1] || null
     const latestReview = [...relay.turns].reverse().find(t => t.kind === 'review') || null
     const latestVideoTurn = [...relay.turns].reverse().find(t => t.videoPath) || null
@@ -2414,20 +2652,23 @@ export class NativeRelayEngine {
       relay.status === RELAY_STATUS.PAUSED_USER_TAKEOVER ||
       relay.status === RELAY_STATUS.WAITING_HOST_ONLINE ||
       (relay.status === RELAY_STATUS.APPROVED && !relay.cleanupStatus?.mergedToMain && relay.cleanupStatus?.mergeState !== 'merged' && relay.cleanupStatus?.mergeState !== 'merging')
+    const firstApprovalIsQuestion = Boolean(
+      liveApprovals[0] && (liveApprovals[0].kind === 'question' || (Array.isArray(liveApprovals[0].questions) && liveApprovals[0].questions.length > 0)),
+    )
     const yellowTag = liveApprovals.length > 0
-      ? '待确认操作'
+      ? (isEn ? (firstApprovalIsQuestion ? 'AI Question' : 'Approval Needed') : (firstApprovalIsQuestion ? '选择题待选' : '待确认操作'))
       : relay.status === RELAY_STATUS.PAUSED_DISPUTE
-        ? '分歧待裁决'
+        ? (isEn ? 'Dispute Ruling' : '分歧待裁决')
         : relay.status === RELAY_STATUS.WAITING_SCOPE_CONFIRM
-          ? '待确认范围'
+          ? (isEn ? 'Confirm Scope' : '待确认范围')
           : relay.status === RELAY_STATUS.APPROVED && isYellowStatus
-            ? '验完待拍板'
+            ? (isEn ? 'Ready to Settle' : '验完待拍板')
             : relay.status === RELAY_STATUS.PAUSED_MAX_ROUNDS
-              ? '满轮待续'
+              ? (isEn ? 'Max Rounds' : '满轮待续')
               : relay.status === RELAY_STATUS.ESCALATED_TO_HUMAN
-                ? '熔断待定夺'
+                ? (isEn ? 'Loop Guard' : '熔断待定夺')
                 : isYellowStatus
-                  ? '暂停待处理'
+                  ? (isEn ? 'Paused' : '暂停待处理')
                   : ''
 
     return {
@@ -2476,19 +2717,19 @@ export class NativeRelayEngine {
     }
   }
 
-  listRelaysForState() {
+  listRelaysForState({ lang = 'zh' } = {}) {
     this.store.autoSettleExpired(this.now())
-    return this.store.listAll().slice(0, 30).map(r => this._buildSummary(r))
+    return this.store.listAll().slice(0, 30).map(r => this._buildSummary(r, { lang }))
   }
 
   getRelayDiagnostics(id) {
     return this.store.getDiagnostics(id, this.now())
   }
 
-  getRelayDetail(id) {
+  getRelayDetail(id, { lang = 'zh' } = {}) {
     const relay = this.store.get(id)
     if (!relay) return null
-    const summary = this._buildSummary(relay)
+    const summary = this._buildSummary(relay, { lang })
     const mediaTicket = typeof this.hub?.issueMediaTicket === 'function' ? this.hub.issueMediaTicket(this.now()) : ''
     const verifierSid = String(relay.verifier?.sessionId || '').trim()
     const buildStreamUrl = (hostId, filePath, extra = {}) => {
@@ -2695,7 +2936,7 @@ export class NativeRelayEngine {
     }
     return {
       ...detailPayload,
-      secretary: evaluateRelayTrafficLight(relay, detailPayload, this.now()),
+      secretary: evaluateRelayTrafficLight(relay, detailPayload, this.now(), { lang }),
     }
   }
 }

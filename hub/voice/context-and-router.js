@@ -18,7 +18,7 @@ import {
 } from './approval-briefing.js'
 import { buildBlackboardSecretaryBrief } from '../relay/relay-secretary.js'
 
-export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSessionId = '', member = null } = {}) {
+export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSessionId = '', member = null, lang = '' } = {}) {
   let state = { hosts: [], activeHostId: '' }
   let activeMember = null
   if (member && member.id) {
@@ -169,7 +169,7 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
 
   // Strictly Admin-only Blackboard Super-Agent context (zero leakage to shared family members!)
   const relayBrief = !activeMember && hub?.nativeRelay
-    ? buildBlackboardSecretaryBrief(hub.nativeRelay)
+    ? buildBlackboardSecretaryBrief(hub.nativeRelay, { lang: lang || 'zh' })
     : null
   if (relayBrief && Array.isArray(relayBrief.relays)) {
     hotwords.add('双机闭环')
@@ -529,75 +529,199 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
     || relays.find(r => r.trafficLight === 'yellow')
     || relays[0]
     || null
-  const mentionedRelay = relays.find(r =>
-    (r.project && text.toLowerCase().includes(r.project.toLowerCase()))
-    || (r.title && r.title.length >= 2 && text.includes(r.title.slice(0, Math.min(4, r.title.length)))),
-  ) || null
-  const scopeRelay = mentionedRelay || relays.find(r => r.status === 'WAITING_SCOPE_CONFIRM') || topRelay
-  const disputeRelay = mentionedRelay || relays.find(r => r.status === 'PAUSED_DISPUTE') || topRelay
-  const approvedRelay = mentionedRelay || relays.find(r => r.status === 'APPROVED') || topRelay
-  const maxRoundsRelay = mentionedRelay || relays.find(r => r.status === 'PAUSED_MAX_ROUNDS') || topRelay
-  const pausedRelay = mentionedRelay || relays.find(r => String(r.status || '').startsWith('PAUSED_')) || topRelay
-  const activeWorkingRelay = mentionedRelay
-    || relays.find(r => ['ACTIVE', 'SCOPING', 'PAUSED_DISPUTE', 'PAUSED_MANUAL', 'PAUSED_TIMEOUT_OR_QUOTA', 'PAUSED_USER_TAKEOVER'].includes(r.status))
-    || topRelay
+
+  const zhNumMap = { '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6 }
+  const parseExplicitRelaySlot = (s) => {
+    const m = /(?:第\s*([1-9]|[一二两三四五六])\s*个|([1-9]|[一二两三四五六])\s*号|#\s*([1-9]))/i.exec(s)
+    if (!m) return 0
+    const raw = m[1] || m[2] || m[3] || ''
+    const idx = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : (zhNumMap[raw] || 0)
+    return idx >= 1 && idx <= relays.length ? idx : 0
+  }
+
   const mentionsBlackboard = /(黑板|双机|闭环|接力|黑匣子|分歧|拍板|续轮|\brelay\b|\bblackboard\b)/i.test(text)
+  const slotIdx = mentionsBlackboard ? parseExplicitRelaySlot(text) : 0
+  const matchesRelayName = (r) => {
+    const proj = String(r.project || '').trim()
+    const title = String(r.title || '').trim()
+    if (proj && text.toLowerCase().includes(proj.toLowerCase())) return true
+    if (title.length >= 2) {
+      const p4 = title.slice(0, Math.min(4, title.length))
+      const p2 = title.slice(0, 2)
+      if (text.includes(p4) || text.includes(p2)) return true
+    }
+    return false
+  }
+  const nameMatchedRelays = relays.filter(matchesRelayName)
+  const mentionedRelay = (slotIdx > 0 ? relays[slotIdx - 1] : null)
+    || (nameMatchedRelays.length === 1 ? nameMatchedRelays[0] : null)
+
+  const isBlackboardQuestionIntent = (s) => {
+    const t = String(s || '').trim()
+    if (!t) return false
+    if (/[?？]/.test(t)) return true
+    if (/(?:为什么|为啥|咋回事|怎么回事|怎么停|怎么卡|卡在哪|卡哪|怎么还没|怎么还不|怎么变)/.test(t)) return true
+    if (/(?:吗|嘛|么|了吗|了没|没呢|呢)(?:\s*$|[，。！？,.!?])/.test(t)) return true
+    if (/(?:要不要|需不需要|用不用|值不值得|应不应该|该不该|能不能|可不可以|是不是|有没有|对不对|行不行|好不好)/.test(t)) return true
+    if (/(?:说啥|说了啥|说什么|说了什么|干啥|干了啥|做什么|做了什么|改了啥|改了什么|写啥|写了啥|啥情况|什么情况|啥状态|什么状态|啥进度|什么进度|哪一步|第几轮|几轮了|还剩几轮|多少轮|怎么样|如何|查一下|帮我看|问一下|问问|汇报|总结|进展)/.test(t)) return true
+    if (/^(?:why|what|how|when|where|which|who|is|are|did|does|do|has|have|was|were|should|could|would|can)\b/i.test(t)) return true
+    if (/\b(?:why|what happened|did it|has it|should we|how many|status|progress|summary)\b/i.test(t)) return true
+    return false
+  }
+
+  const pickRelayTarget = (candidates = [], actionLabelZh = '执行操作', actionLabelEn = 'run this action') => {
+    if (mentionedRelay) return { target: mentionedRelay }
+    const list = Array.isArray(candidates) ? candidates : []
+    if (list.length === 1) return { target: list[0] }
+    if (list.length > 1) {
+      const choicesZh = list.slice(0, 4).map(r => {
+        const num = relays.findIndex(x => x.relayId === r.relayId) + 1
+        return `${num > 0 ? `${num}号` : ''}「${r.title}」`
+      }).join('、')
+      const choicesEn = list.slice(0, 4).map(r => {
+        const num = relays.findIndex(x => x.relayId === r.relayId) + 1
+        return `${num > 0 ? `#${num} ` : ''}"${r.title}"`
+      }).join(', ')
+      return {
+        ambiguous: true,
+        reply: isEn
+          ? `You have ${list.length} Blackboard tasks eligible to ${actionLabelEn}: ${choicesEn}. Please specify the project name or say #1 / #2.`
+          : `当前有 ${list.length} 个黑板任务可以${actionLabelZh}：${choicesZh}。请点名项目名或说「1号 / 2号」再执行，避免操作错项目。`,
+      }
+    }
+    return {
+      empty: true,
+      reply: isEn
+        ? `No Blackboard task is currently in a state to ${actionLabelEn}. ${ctx.relayOverviewText || ''}`.trim()
+        : `当前没有处于可${actionLabelZh}状态的黑板任务。${ctx.relayOverviewText || ''}`.trim(),
+    }
+  }
+
   if (!ctx.isMember && topRelay) {
-    if (/(?:确认.*范围|范围没问题|按这个范围|开跑第?\s*1\s*轮)/i.test(text) && scopeRelay?.status === 'WAITING_SCOPE_CONFIRM') {
+    // Explicit boss-to-blackboard imperative intervene (deliberately excludes bare "黑板说啥了")
+    const strongInterveneMatch = /(?:^|[\s，,])(?:请|帮我)?(?:(?:给|跟|对)(?:双机|黑板|闭环|接力)(?:插话|插句话|带句话|带个话|交代|告诉它|发指示|留言)说?|(?:双机|黑板|闭环|接力)(?:插话|插句话|带句话|带个话|交代|发指示|留言)说?)[：:，,\s]*(.+)$/i.exec(text)
+    const politeTellMatch = !strongInterveneMatch
+      ? /(?:^|[\s，,])(?:请|帮我)?(?:给|跟|对)(?:双机|黑板|闭环|接力)说[：:，,\s]*(.+)$/i.exec(text)
+      : null
+    const politeTellPayload = politeTellMatch ? politeTellMatch[1].trim() : ''
+    const isPoliteTellSafe = Boolean(
+      politeTellPayload.length >= 2 &&
+      !/^(?:啥|什么|了啥|了什么|吗|呢|为什么|为啥|咋|怎么)/.test(politeTellPayload) &&
+      !isBlackboardQuestionIntent(text),
+    )
+    const explicitInterveneNote = strongInterveneMatch
+      ? strongInterveneMatch[1].trim()
+      : (isPoliteTellSafe ? politeTellPayload : '')
+
+    // Hard Question-Intent Firewall: NEVER trigger mutating commands (pause / merge / extend / intervene)
+    // when the user is asking a question (e.g. "黑板刚才为什么暂停了？" / "黑板合并到主分支了吗？" / "黑板要不要加5轮？" / "黑板说啥了？")!
+    if (mentionsBlackboard && !strongInterveneMatch && isBlackboardQuestionIntent(text)) {
       return {
-        spokenReply: `好的，这就确认「${scopeRelay.title}」的改造范围并启动第 1 轮。`,
-        action: { type: 'relay_confirm_scope', relayId: scopeRelay.relayId },
+        spokenReply: ctx.relayOverviewText || topRelay.headline,
+        action: { type: 'relay_brief', relayId: mentionedRelay ? mentionedRelay.relayId : '', prompt: text },
       }
     }
-    if (/(?:听开发|按开发|支持开发|开发机对)/i.test(text) && (disputeRelay?.status === 'PAUSED_DISPUTE' || mentionsBlackboard)) {
+
+    if (explicitInterveneNote) {
+      const working = relays.filter(r => !['APPROVED', 'SETTLED', 'CANCELLED'].includes(r.status))
+      const eligible = working.length > 0 ? working : relays.filter(r => !['SETTLED', 'CANCELLED'].includes(r.status))
+      const picked = pickRelayTarget(eligible, '发送插话', 'send an instruction')
+      if (!picked.target) {
+        return { spokenReply: picked.reply, action: { type: 'none' } }
+      }
       return {
-        spokenReply: `明白，双机分歧按开发机的意见跳过这项，马上继续跑。`,
-        action: { type: 'relay_resolve_dispute', relayId: disputeRelay.relayId, side: 'builder' },
+        spokenReply: isEn
+          ? `Got it, queued your priority instruction for Blackboard "${picked.target.title}".`
+          : `好的，已经把你的最高优先级插话记给双机黑板「${picked.target.title}」了。`,
+        action: { type: 'relay_intervene', relayId: picked.target.relayId, prompt: explicitInterveneNote },
       }
     }
-    if (/(?:听验收|按验收|支持验收|验收机对)/i.test(text) && (disputeRelay?.status === 'PAUSED_DISPUTE' || mentionsBlackboard)) {
-      return {
-        spokenReply: `明白，双机分歧按验收机的要求让开发机去修，马上继续跑。`,
-        action: { type: 'relay_resolve_dispute', relayId: disputeRelay.relayId, side: 'verifier' },
+
+    if (/(?:确认.*范围|范围没问题|按这个范围|开跑第?\s*1\s*轮|\bconfirm\s+scope\b)/i.test(text) && !isBlackboardQuestionIntent(text)) {
+      const scopeCandidates = relays.filter(r => r.status === 'WAITING_SCOPE_CONFIRM')
+      if (scopeCandidates.length > 0 || mentionsBlackboard) {
+        const picked = pickRelayTarget(scopeCandidates, '确认范围开跑', 'confirm scope')
+        if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
+        return {
+          spokenReply: isEn
+            ? `Confirmed scope for "${picked.target.title}" and starting Round 1.`
+            : `好的，这就确认「${picked.target.title}」的改造范围并启动第 1 轮。`,
+          action: { type: 'relay_confirm_scope', relayId: picked.target.relayId },
+        }
       }
     }
-    const extMatch = /(?:双机|黑板|闭环|接力)?.*(?:追加|再加|加|续)\s*(\d{1,2})\s*轮|(?:双机|黑板|闭环|接力).*续轮/i.exec(text)
-    if (extMatch && (mentionsBlackboard || maxRoundsRelay?.status === 'PAUSED_MAX_ROUNDS' || approvedRelay?.status === 'APPROVED')) {
-      const targetExt = maxRoundsRelay || topRelay
-      const add = Math.max(1, Math.min(30, Number.parseInt(extMatch[1] || '5', 10) || 5))
-      return {
-        spokenReply: `好的，给「${targetExt.title}」追加 ${add} 轮继续跑。`,
-        action: { type: 'relay_extend', relayId: targetExt.relayId, extraRounds: add },
+    if (/(?:听开发|按开发|支持开发|开发机对|\bside\s+with\s+builder\b)/i.test(text) && !isBlackboardQuestionIntent(text)) {
+      const disputeCandidates = relays.filter(r => r.status === 'PAUSED_DISPUTE')
+      if (disputeCandidates.length > 0 || mentionsBlackboard) {
+        const picked = pickRelayTarget(disputeCandidates, '裁决分歧', 'resolve the dispute')
+        if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
+        return {
+          spokenReply: isEn
+            ? `Got it, siding with Builder on "${picked.target.title}" and resuming.`
+            : `明白，「${picked.target.title}」的双机分歧按开发机的意见跳过这项，马上继续跑。`,
+          action: { type: 'relay_resolve_dispute', relayId: picked.target.relayId, side: 'builder' },
+        }
       }
     }
-    if (mentionsBlackboard && /(?:合并|合到\s*main|合回主干|并入主干|\bmerge\b)/i.test(text)) {
-      const targetMerge = approvedRelay || topRelay
-      return {
-        spokenReply: `合并「${targetMerge.title}」到主干属于关键操作，正在启动 3 位语音确认码校验。`,
-        action: { type: 'relay_settle', relayId: targetMerge.relayId, settleAction: 'merge' },
+    if (/(?:听验收|按验收|支持验收|验收机对|\bside\s+with\s+verifier\b)/i.test(text) && !isBlackboardQuestionIntent(text)) {
+      const disputeCandidates = relays.filter(r => r.status === 'PAUSED_DISPUTE')
+      if (disputeCandidates.length > 0 || mentionsBlackboard) {
+        const picked = pickRelayTarget(disputeCandidates, '裁决分歧', 'resolve the dispute')
+        if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
+        return {
+          spokenReply: isEn
+            ? `Got it, siding with Verifier on "${picked.target.title}" so Builder will fix it.`
+            : `明白，「${picked.target.title}」的双机分歧按验收机的要求让开发机去修，马上继续跑。`,
+          action: { type: 'relay_resolve_dispute', relayId: picked.target.relayId, side: 'verifier' },
+        }
       }
     }
-    if (mentionsBlackboard && /(?:暂停|停一下|先停)/i.test(text)) {
-      const targetPause = activeWorkingRelay || topRelay
+    const extMatch = /(?:双机|黑板|闭环|接力)?.*(?:追加|再加|加|续)\s*(\d{1,2})\s*轮|(?:双机|黑板|闭环|接力).*续轮|\b(?:extend|add)\s+(\d{1,2})\s+rounds?\b/i.exec(text)
+    if (extMatch && !isBlackboardQuestionIntent(text) && (mentionsBlackboard || relays.some(r => r.status === 'PAUSED_MAX_ROUNDS' || r.status === 'APPROVED'))) {
+      const preferred = relays.filter(r => ['PAUSED_MAX_ROUNDS', 'ESCALATED_TO_HUMAN', 'APPROVED'].includes(r.status))
+      const candidates = preferred.length > 0 ? preferred : relays.filter(r => !['SETTLED', 'CANCELLED'].includes(r.status))
+      const picked = pickRelayTarget(candidates, '追加续轮', 'add extra rounds')
+      if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
+      const rawNum = extMatch[1] || extMatch[2] || '5'
+      const add = Math.max(1, Math.min(30, Number.parseInt(rawNum, 10) || 5))
       return {
-        spokenReply: `好的，已帮你暂停黑板任务「${targetPause.title}」。`,
-        action: { type: 'relay_pause', relayId: targetPause.relayId },
+        spokenReply: isEn
+          ? `Adding ${add} more rounds to "${picked.target.title}".`
+          : `好的，给「${picked.target.title}」追加 ${add} 轮继续跑。`,
+        action: { type: 'relay_extend', relayId: picked.target.relayId, extraRounds: add },
       }
     }
-    if (mentionsBlackboard && /(?:恢复|继续跑|接着跑|重启)/i.test(text)) {
-      const targetResume = pausedRelay || topRelay
+    if (mentionsBlackboard && !isBlackboardQuestionIntent(text) && /(?:合并|合到\s*main|合回主干|并入主干|\bmerge\b)/i.test(text)) {
+      const approvedCandidates = relays.filter(r => r.status === 'APPROVED')
+      const picked = pickRelayTarget(approvedCandidates, '合并到主分支', 'merge to main')
+      if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
       return {
-        spokenReply: `好的，正在恢复黑板任务「${targetResume.title}」。`,
-        action: { type: 'relay_resume', relayId: targetResume.relayId },
+        spokenReply: isEn
+          ? `Merging "${picked.target.title}" into main is high-risk. Starting 3-digit voice PIN verification.`
+          : `合并「${picked.target.title}」到主干属于关键操作，正在启动 3 位语音确认码校验。`,
+        action: { type: 'relay_settle', relayId: picked.target.relayId, settleAction: 'merge' },
       }
     }
-    const intvMatch = /(?:给|跟|对)?(?:双机|黑板|闭环|接力)(?:插话|带句话|说|交代|告诉它)[：:，,\s]*(.+)$/i.exec(text)
-    if (intvMatch && intvMatch[1].trim()) {
-      const note = intvMatch[1].trim()
-      const targetIntv = activeWorkingRelay || topRelay
+    if (mentionsBlackboard && !isBlackboardQuestionIntent(text) && /(?:暂停|停一下|先停|\bpause\b|\bstop\b)/i.test(text)) {
+      const runningCandidates = relays.filter(r => ['ACTIVE', 'SCOPING'].includes(r.status))
+      const picked = pickRelayTarget(runningCandidates, '暂停', 'pause')
+      if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
       return {
-        spokenReply: `好的，已经把你的最高优先级插话记给双机黑板「${targetIntv.title}」了。`,
-        action: { type: 'relay_intervene', relayId: targetIntv.relayId, prompt: note },
+        spokenReply: isEn
+          ? `Pausing Blackboard task "${picked.target.title}".`
+          : `好的，已帮你暂停黑板任务「${picked.target.title}」。`,
+        action: { type: 'relay_pause', relayId: picked.target.relayId },
+      }
+    }
+    if (mentionsBlackboard && !isBlackboardQuestionIntent(text) && /(?:恢复|继续跑|接着跑|重启|\bresume\b)/i.test(text)) {
+      const pausedCandidates = relays.filter(r => String(r.status || '').startsWith('PAUSED_') || r.status === 'WAITING_HOST_ONLINE')
+      const picked = pickRelayTarget(pausedCandidates, '恢复继续跑', 'resume')
+      if (!picked.target) return { spokenReply: picked.reply, action: { type: 'none' } }
+      return {
+        spokenReply: isEn
+          ? `Resuming Blackboard task "${picked.target.title}".`
+          : `好的，正在恢复黑板任务「${picked.target.title}」。`,
+        action: { type: 'relay_resume', relayId: picked.target.relayId },
       }
     }
     if (mentionsBlackboard) {

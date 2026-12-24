@@ -63,10 +63,32 @@ function ensureRelayI18nRegistered() {
     '展开排查 ▾': 'Inspect ▾',
     '收起 ▴': 'Collapse ▴',
     '管家拍板': 'Manager',
+    '取消任务': 'Cancel Task',
+    '⏸ 暂停': '⏸ Pause',
+    '⏳ 处理中…': '⏳ Working…',
+    '待确认操作': 'Approval Needed',
+    '选择题待选': 'AI Question',
+    '分歧待裁决': 'Dispute Ruling',
+    '验完待拍板': 'Ready to Settle',
+    '满轮待续': 'Max Rounds',
+    '熔断待定夺': 'Loop Guard',
+    '暂停待处理': 'Paused',
+    '＋ 自定义续轮（+2/+5/+10）': '+ Custom Rounds (+2/+5/+10)',
+    '🔄 重试本轮': '🔄 Retry Turn',
+    '进总览 & 看录屏 ›': 'Overview & Video ›',
+    '🔁 双机闭环中': '🔁 Active Relays',
   });
   registerPatternZhToEn([
     [/^📜 接力轨迹（共 (\d+) 条）$/, '📜 Relay Timeline ($1 turns)'],
     [/^🔍 运转黑匣子日志（(\d+) 条）$/, '🔍 Black-Box Diagnostics ($1 events)'],
+    [/^🟡 管家待拍板 · 待确认操作$/, '🟡 Needs Decision · Approval Needed'],
+    [/^🟡 管家待拍板 · 选择题待选$/, '🟡 Needs Decision · AI Question'],
+    [/^🟡 管家待拍板 · 分歧待裁决$/, '🟡 Needs Decision · Dispute Ruling'],
+    [/^🟡 管家待拍板 · 待确认范围$/, '🟡 Needs Decision · Confirm Scope'],
+    [/^🟡 管家待拍板 · 验完待拍板$/, '🟡 Needs Decision · Ready to Settle'],
+    [/^🟡 管家待拍板 · 满轮待续$/, '🟡 Needs Decision · Max Rounds'],
+    [/^🟡 管家待拍板 · 熔断待定夺$/, '🟡 Needs Decision · Loop Guard'],
+    [/^🟡 管家待拍板 · 暂停待处理$/, '🟡 Needs Decision · Paused'],
     [/^🟡 管家待拍板 · (.+)$/, '🟡 Needs Decision · $1'],
     [/^🛡 后台静默护栏已触发 (\d+) 次（不白烧轮次）$/, '🛡 Silent Guards Triggered $1x (No Rounds Wasted)'],
     [/^(\d+) \/ (\d+) 轮$/, 'Round $1 / $2'],
@@ -155,12 +177,21 @@ export function createNativeRelayController(deps = {}) {
   let secretaryAnswer = null; // { question, answer, mode, at }
   let secretaryAsking = false;
   let secretaryPendingConfirmId = '';
+  let secretaryInputDraft = '';
+  let secretaryInputDraftRelayId = '';
+  let relayActionInFlight = '';
+  let mergeConfirmPendingRelayId = '';
+  let lastFetchedLang = '';
   let refreshInFlight = false;
   let lastRefreshAt = 0;
   let lastRefreshedSig = '';
   let lastRenderedStageSig = '';
   let lastStageShots = [];
   let deferredStageRefresh = false;
+
+  function getCurrentLang() {
+    return getLangPref() === 'en' ? 'en' : 'zh';
+  }
 
   function ensureRelayStageDom() {
     if (!documentRef) return;
@@ -768,6 +799,10 @@ export function createNativeRelayController(deps = {}) {
     activeRelayId = '';
     lastRefreshedSig = '';
     lastRenderedStageSig = '';
+    secretaryInputDraft = '';
+    secretaryInputDraftRelayId = '';
+    relayActionInFlight = '';
+    mergeConfirmPendingRelayId = '';
     deferredStageRefresh = false;
     const stage = documentRef?.getElementById('relayFullscreen');
     if (stage) {
@@ -777,6 +812,8 @@ export function createNativeRelayController(deps = {}) {
       stage.classList.remove('open');
       stage.setAttribute('aria-hidden', 'true');
     }
+    const bodyEl = documentRef?.getElementById('relayStageBody');
+    if (bodyEl) bodyEl.innerHTML = '';
   }
 
   async function openRelayStage(relayId, { skipOverlayTrack = false } = {}) {
@@ -790,6 +827,10 @@ export function createNativeRelayController(deps = {}) {
     secretaryAnswer = null;
     secretaryAsking = false;
     secretaryPendingConfirmId = '';
+    secretaryInputDraft = '';
+    secretaryInputDraftRelayId = cleanId;
+    relayActionInFlight = '';
+    mergeConfirmPendingRelayId = '';
     deferredStageRefresh = false;
     updateChatReturnBanner();
     const stage = documentRef?.getElementById('relayFullscreen');
@@ -820,10 +861,12 @@ export function createNativeRelayController(deps = {}) {
     if (refreshInFlight && !force) return;
     refreshInFlight = true;
     const targetId = activeRelayId;
+    const reqLang = getCurrentLang();
     try {
-      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(targetId)}`);
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(targetId)}?lang=${encodeURIComponent(reqLang)}`);
       if (res?.ok && res.relay && activeRelayId === targetId) {
         activeRelayDetail = res.relay;
+        lastFetchedLang = reqLang;
         lastRefreshedSig = getRelayRefreshSig(targetId);
         renderRelayStage();
       }
@@ -941,13 +984,17 @@ export function createNativeRelayController(deps = {}) {
 
   async function askRelaySecretary(presetQuestion = '') {
     if (!activeRelayId || secretaryAsking) return;
+    const isEn = getCurrentLang() === 'en';
     const inputEl = documentRef?.getElementById('relaySecretaryInput');
-    const q = String(presetQuestion || inputEl?.value || '').trim();
+    const q = String(presetQuestion || inputEl?.value || secretaryInputDraft || '').trim();
     if (!q) {
-      showToast('请先输入想问管家的问题，或点上方快捷问题');
+      showToast(isEn ? 'Enter a question for the Manager or tap a quick chip above' : '请先输入想问管家的问题，或点上方快捷问题');
       return;
     }
-    if (!presetQuestion && inputEl) inputEl.value = '';
+    if (!presetQuestion) {
+      secretaryInputDraft = '';
+      if (inputEl) inputEl.value = '';
+    }
     secretaryAsking = true;
     renderRelayStage({ force: true });
     try {
@@ -956,7 +1003,7 @@ export function createNativeRelayController(deps = {}) {
         body: JSON.stringify({
           relayId: activeRelayId,
           question: q,
-          lang: getLangPref() === 'en' ? 'en' : 'zh',
+          lang: isEn ? 'en' : 'zh',
         }),
       });
       if (res?.ok && res.answer) {
@@ -967,10 +1014,10 @@ export function createNativeRelayController(deps = {}) {
           at: Date.now(),
         };
       } else {
-        showToast('❌ 管家暂时没听清：' + (res?.error || '请重试'));
+        showToast((isEn ? '❌ Manager could not answer: ' : '❌ 管家暂时没听清：') + (res?.error || (isEn ? 'Please retry' : '请重试')));
       }
     } catch (err) {
-      showToast('❌ 提问失败：' + (err?.message || '网络异常'));
+      showToast((isEn ? '❌ Ask failed: ' : '❌ 提问失败：') + (err?.message || (isEn ? 'Network error' : '网络异常')));
     } finally {
       secretaryAsking = false;
       renderRelayStage({ force: true });
@@ -978,18 +1025,25 @@ export function createNativeRelayController(deps = {}) {
   }
 
   async function runRelaySecretaryDecision(optionIndex = 0) {
-    if (!activeRelayId) return;
+    if (!activeRelayId || relayActionInFlight) return;
+    const isEn = getCurrentLang() === 'en';
     const sec = activeRelayDetail?.secretary || null;
     const opts = Array.isArray(sec?.decision?.options) ? sec.decision.options : [];
     const opt = opts[Number(optionIndex)] || null;
     if (!opt) return;
+    if (opt.action === 'open_subchat') {
+      openRelaySubChat(opt.payload?.role || 'builder');
+      return;
+    }
     if (opt.requiresConfirm && secretaryPendingConfirmId !== opt.id) {
       secretaryPendingConfirmId = opt.id;
-      showToast('⚠️ 关键操作：请再点一次确认执行');
+      showToast(isEn ? '⚠️ High-impact action: tap once more to confirm' : '⚠️ 关键操作：请再点一次确认执行');
       renderRelayStage({ force: true });
       return;
     }
     secretaryPendingConfirmId = '';
+    relayActionInFlight = `sec:${opt.id || opt.action}`;
+    renderRelayStage({ force: true });
     try {
       const res = await apiJson('/api/relay/secretary/decide', {
         method: 'POST',
@@ -998,21 +1052,25 @@ export function createNativeRelayController(deps = {}) {
           action: opt.action,
           ...(opt.payload || {}),
           ...(opt.action === 'merge' ? { confirmMerge: true } : {}),
+          lang: isEn ? 'en' : 'zh',
           source: 'secretary_ui',
         }),
       });
       if (res?.ok) {
         secretaryAnswer = null;
         if (res.relay) activeRelayDetail = res.relay;
-        showToast(res.toast || '✅ 管家已按你的决定执行');
+        showToast(res.toast || (isEn ? '✅ Manager applied your decision' : '✅ 管家已按你的决定执行'));
         await refreshActiveRelay({ force: true });
         await fetchState();
         renderAll();
       } else {
-        showToast('❌ ' + (res?.error || '管家执行失败'));
+        showToast('❌ ' + (res?.error || (isEn ? 'Manager action failed' : '管家执行失败')));
       }
     } catch (err) {
-      showToast('❌ 执行失败：' + (err?.message || '网络异常'));
+      showToast((isEn ? '❌ Action failed: ' : '❌ 执行失败：') + (err?.message || (isEn ? 'Network error' : '网络异常')));
+    } finally {
+      relayActionInFlight = '';
+      renderRelayStage({ force: true });
     }
   }
 
@@ -1324,13 +1382,24 @@ export function createNativeRelayController(deps = {}) {
       return;
     }
 
+    const curLang = getCurrentLang();
+    const isEn = curLang === 'en';
+    if (activeRelayId && lastFetchedLang && lastFetchedLang !== curLang && !refreshInFlight) {
+      void refreshActiveRelay({ force: true });
+    }
+
     const st = getRelayStatusLabel(r.status, r.cleanupStatus);
     if (titleEl) titleEl.textContent = r.title;
-    if (subEl) subEl.textContent = `🌿 ${r.gitBranch} · 第 ${r.currentRound}/${r.maxRounds} 轮 · ${st.text}`;
+    if (subEl) {
+      subEl.textContent = isEn
+        ? `🌿 ${r.gitBranch} · Round ${r.currentRound}/${r.maxRounds} · ${st.text}`
+        : `🌿 ${r.gitBranch} · 第 ${r.currentRound}/${r.maxRounds} 轮 · ${st.text}`;
+    }
     if (navActEl) {
       const isRunning = r.status === 'ACTIVE' || r.status === 'SCOPING';
+      const isPausing = relayActionInFlight === 'pause';
       navActEl.innerHTML = isRunning
-        ? `<button type="button" class="icon-pill-btn" onclick="pauseActiveRelay()">⏸ 暂停</button>`
+        ? `<button type="button" class="icon-pill-btn" ${relayActionInFlight ? 'disabled' : ''} onclick="pauseActiveRelay()">${isPausing ? (isEn ? '⏳ Pausing…' : '⏳ 暂停中…') : (isEn ? '⏸ Pause' : '⏸ 暂停')}</button>`
         : `<span class="nr-round-badge ${st.tone === 'amber' ? 'amber' : st.tone === 'green' ? 'green' : ''}">${esc(st.text)}</span>`;
     }
 
@@ -1346,6 +1415,7 @@ export function createNativeRelayController(deps = {}) {
     const pct = Math.min(100, Math.round((r.currentRound / Math.max(1, r.maxRounds)) * 100));
 
     const stageSig = [
+      curLang,
       r.id,
       r.status,
       r.currentRound,
@@ -1361,6 +1431,8 @@ export function createNativeRelayController(deps = {}) {
       secretaryAsking ? 1 : 0,
       secretaryAnswer?.at || 0,
       secretaryPendingConfirmId || '',
+      relayActionInFlight || '',
+      mergeConfirmPendingRelayId || '',
       r.diagnostics?.summary?.totalEvents || 0,
       latestVideoObj?.videoPath || '',
       reportShots.length,
@@ -1369,8 +1441,46 @@ export function createNativeRelayController(deps = {}) {
       r.cleanupStatus?.mergedCommitSha || '',
     ].join('|');
 
-    // Never wipe & recreate DOM (and destroy active <video> playback!) when nothing changed
+    // Never wipe & recreate DOM (and destroy active <video> playback or input typing!) when nothing changed
     if (!force && stageSig === lastRenderedStageSig) {
+      return;
+    }
+
+    // Preserve active typing inside #relaySecretaryInput across background SSE refreshes so mobile keyboard
+    // NEVER collapses and typed characters NEVER vanish! Strictly scoped to the SAME relayId so switching
+    // to another relay NEVER bleeds the previous relay's unsent draft!
+    const existingSecInput = bodyEl.querySelector?.('#relaySecretaryInput') || null;
+    const sameRelayInput = Boolean(existingSecInput && existingSecInput.dataset?.relayId === r.id);
+    const secInputFocused = Boolean(sameRelayInput && documentRef?.activeElement === existingSecInput);
+    const secSelStart = secInputFocused ? existingSecInput.selectionStart : null;
+    const secSelEnd = secInputFocused ? existingSecInput.selectionEnd : null;
+    if (sameRelayInput && typeof existingSecInput.value === 'string') {
+      secretaryInputDraft = existingSecInput.value;
+      secretaryInputDraftRelayId = r.id;
+    } else if (secretaryInputDraftRelayId !== r.id) {
+      secretaryInputDraft = '';
+      secretaryInputDraftRelayId = r.id;
+    }
+    if (!force && secInputFocused) {
+      // Gently update non-input status text in-place while keeping the live <input> untouched
+      if (r.secretary) {
+        const headlineEl = bodyEl.querySelector?.('.nr-sec-headline');
+        if (headlineEl && r.secretary.headline) headlineEl.textContent = r.secretary.headline;
+        const pillEl = bodyEl.querySelector?.('.nr-sec-pill');
+        if (pillEl && r.secretary.badgeLabel) pillEl.textContent = r.secretary.badgeLabel;
+      }
+      if (!deferredStageRefresh) {
+        deferredStageRefresh = true;
+        const boundRelayId = r.id;
+        const flushAfterBlur = () => {
+          if (!deferredStageRefresh) return;
+          deferredStageRefresh = false;
+          if (activeRelayId === boundRelayId) {
+            renderRelayStage({ force: true });
+          }
+        };
+        existingSecInput.addEventListener('blur', flushAfterBlur, { once: true });
+      }
       return;
     }
 
@@ -1421,20 +1531,24 @@ export function createNativeRelayController(deps = {}) {
 
     const blocks = [];
 
-    // 0. Super-Agent Blackboard Manager Card (plain-Chinese digest + Yellow-Light 1-tap decision + instant Q&A)
+    // 0. Super-Agent Blackboard Manager Card (plain-language digest + Yellow-Light 1-tap decision + instant Q&A)
     const sec = r.secretary || null;
+    const isActionBusy = Boolean(relayActionInFlight);
     if (sec) {
       const isYellowSec = sec.trafficLight === 'yellow';
       const dec = sec.decision || null;
       const decOpts = Array.isArray(dec?.options) ? dec.options : [];
+      const chipQ1 = isEn ? 'What is stuck? Check the black-box diagnostics' : '现在卡在哪了？帮我查黑匣子';
+      const chipQ2 = isEn ? 'Summarize progress so far and fixed issues' : '帮我总结目前成果和修了哪些坑';
+      const chipQ3 = isEn ? 'What did the Blackboard guards do?' : '黑板护栏刚才都帮我干了啥？';
       blocks.push(`
         <div class="nr-card nr-sec-card ${isYellowSec ? 'is-yellow' : 'is-green'}" data-nr-secretary-card="1">
           <div class="nr-sec-head">
             <div class="nr-sec-head-left">
-              <span class="nr-sec-title">🧠 黑板大管家</span>
-              <span class="nr-sec-pill ${isYellowSec ? 'is-yellow' : 'is-green'}">${esc(sec.badgeLabel || (isYellowSec ? '🟡 待拍板' : '🟢 自动巡航中'))}</span>
+              <span class="nr-sec-title">${isEn ? '🧠 Blackboard Manager' : '🧠 黑板大管家'}</span>
+              <span class="nr-sec-pill ${isYellowSec ? 'is-yellow' : 'is-green'}">${esc(sec.badgeLabel || (isYellowSec ? (isEn ? '🟡 Needs Decision' : '🟡 待拍板') : (isEn ? '🟢 Auto-Cruising' : '🟢 自动巡航中')))}</span>
             </div>
-            <button type="button" class="nr-sec-voice-btn" onclick="openRelayVoiceSecretary()">🎙 语音问</button>
+            <button type="button" class="nr-sec-voice-btn" onclick="openRelayVoiceSecretary()">${isEn ? '🎙 Ask by Voice' : '🎙 语音问'}</button>
           </div>
           <div class="nr-sec-headline">${esc(sec.headline || '')}</div>
           ${dec ? `
@@ -1442,13 +1556,14 @@ export function createNativeRelayController(deps = {}) {
               ${(dec.kind === 'dispute' || dec.kind === 'live_approval') && dec.whyPlain ? `
                 <div class="nr-sec-claims">${esc(dec.whyPlain).replace(/\n/g, '<br>')}</div>
               ` : ''}
-              <div class="nr-sec-advice-title">💡 管家建议</div>
+              <div class="nr-sec-advice-title">${isEn ? '💡 Manager Advice' : '💡 管家建议'}</div>
               <div class="nr-sec-advice-body">${esc(dec.recommendation || dec.whyPlain || '')}</div>
               ${decOpts.length > 0 ? `
                 <div class="nr-btn-row nr-sec-dec-row">
                   ${decOpts.map((opt, idx) => {
                     const isArmed = opt.requiresConfirm && secretaryPendingConfirmId === opt.id;
-                    const isPrimaryFull = decOpts.length >= 3 && idx === 0;
+                    const isThisBusy = relayActionInFlight === `sec:${opt.id || opt.action}`;
+                    const isPrimaryFull = dec.isQuestion || (decOpts.length >= 3 && idx === 0);
                     const cls = opt.tone === 'danger'
                       ? 'danger'
                       : opt.tone === 'primary'
@@ -1458,27 +1573,28 @@ export function createNativeRelayController(deps = {}) {
                           : opt.tone === 'teal'
                             ? 'teal'
                             : '';
-                    const armedLabel = opt.confirmLabel || `⚠️ 再点一次确认：${opt.label}`;
-                    return `<button type="button" class="nr-btn nr-sec-dec-btn ${isPrimaryFull || isArmed ? 'is-full' : ''} ${isArmed ? 'amber' : cls}" data-sec-opt="${esc(opt.id || String(idx))}" onclick="runRelaySecretaryDecision(${idx})">${esc(isArmed ? armedLabel : opt.label)}</button>`;
+                    const armedLabel = opt.confirmLabel || (isEn ? `⚠️ Tap again to confirm: ${opt.label}` : `⚠️ 再点一次确认：${opt.label}`);
+                    const btnText = isThisBusy ? (isEn ? '⏳ Working…' : '⏳ 处理中…') : (isArmed ? armedLabel : opt.label);
+                    return `<button type="button" class="nr-btn nr-sec-dec-btn ${isPrimaryFull || isArmed ? 'is-full' : ''} ${isArmed ? 'amber' : cls}" data-sec-opt="${esc(opt.id || String(idx))}" ${isActionBusy ? 'disabled' : ''} onclick="runRelaySecretaryDecision(${idx})">${esc(btnText)}</button>`;
                   }).join('')}
                 </div>
               ` : ''}
             </div>
           ` : ''}
           <div class="nr-sec-chips">
-            <button type="button" class="nr-sec-chip" onclick="askRelaySecretary('现在卡在哪了？帮我查黑匣子')">🔍 卡在哪了？</button>
-            <button type="button" class="nr-sec-chip" onclick="askRelaySecretary('帮我总结目前成果和修了哪些坑')">✨ 目前成果？</button>
-            <button type="button" class="nr-sec-chip" onclick="askRelaySecretary('黑板护栏刚才都帮我干了啥？')">🛡 护栏干了啥？</button>
+            <button type="button" class="nr-sec-chip" ${secretaryAsking ? 'disabled' : ''} onclick="askRelaySecretary('${escJsStr(chipQ1)}')">${isEn ? '🔍 What’s Stuck?' : '🔍 卡在哪了？'}</button>
+            <button type="button" class="nr-sec-chip" ${secretaryAsking ? 'disabled' : ''} onclick="askRelaySecretary('${escJsStr(chipQ2)}')">${isEn ? '✨ Progress So Far?' : '✨ 目前成果？'}</button>
+            <button type="button" class="nr-sec-chip" ${secretaryAsking ? 'disabled' : ''} onclick="askRelaySecretary('${escJsStr(chipQ3)}')">${isEn ? '🛡 Guard Actions?' : '🛡 护栏干了啥？'}</button>
           </div>
           <div class="nr-sec-ask-row">
-            <input id="relaySecretaryInput" class="nr-sec-input" type="text" placeholder="问进度、分歧或黑匣子（只答不改代码）" onkeydown="if(event.key==='Enter'){event.preventDefault();askRelaySecretary();}" />
-            <button type="button" class="nr-sec-send-btn" onclick="askRelaySecretary()">${secretaryAsking ? '查询中…' : '问管家'}</button>
+            <input id="relaySecretaryInput" data-relay-id="${esc(r.id)}" class="nr-sec-input" type="text" value="${esc(secretaryInputDraft)}" placeholder="${isEn ? 'Ask progress, blockers, or black-box (read-only)' : '问进度、分歧或黑匣子（只答不改代码）'}" onkeydown="if(event.key==='Enter'){event.preventDefault();askRelaySecretary();}" />
+            <button type="button" class="nr-sec-send-btn" ${secretaryAsking ? 'disabled' : ''} onclick="askRelaySecretary()">${secretaryAsking ? (isEn ? 'Checking…' : '查询中…') : (isEn ? 'Ask' : '问管家')}</button>
           </div>
           ${secretaryAnswer ? `
             <div class="nr-sec-answer" data-nr-secretary-answer="1">
               <div class="nr-sec-answer-q">
-                <span>你问：${esc(secretaryAnswer.question)}</span>
-                <span class="nr-sec-mode-tag">${secretaryAnswer.mode === 'cloud_grounded' ? '🧠 云端大脑总结' : '⚡ 黑匣子直答'}</span>
+                <span>${isEn ? 'You asked: ' : '你问：'}${esc(secretaryAnswer.question)}</span>
+                <span class="nr-sec-mode-tag">${secretaryAnswer.mode === 'cloud_grounded' ? (isEn ? '🧠 Cloud Summary' : '🧠 云端大脑总结') : (isEn ? '⚡ Black-Box Direct' : '⚡ 黑匣子直答')}</span>
               </div>
               <div class="nr-sec-answer-body">${esc(secretaryAnswer.answer)}</div>
             </div>
@@ -1496,18 +1612,19 @@ export function createNativeRelayController(deps = {}) {
           <div style="font-size:13px;font-weight:800;color:#92400e;">⚡ ${who}等待你授权一条操作</div>
           <div style="font-size:12px;color:#78350f;line-height:1.45;">${esc(ap.command || ap.summary || ap.promptTitle || '待确认操作')}</div>
           <div class="nr-btn-row">
-            <button type="button" class="nr-btn teal" onclick="approveRelayInlineCommand('${escJsStr(ap.hostId)}','${escJsStr(ap.code || '')}','${escJsStr(ap.agentId || '')}',true)">✓ 允许继续</button>
-            <button type="button" class="nr-btn danger" onclick="approveRelayInlineCommand('${escJsStr(ap.hostId)}','${escJsStr(ap.code || '')}','${escJsStr(ap.agentId || '')}',false)">✕ 拒绝</button>
+            <button type="button" class="nr-btn teal" ${isActionBusy ? 'disabled' : ''} onclick="approveRelayInlineCommand('${escJsStr(ap.hostId)}','${escJsStr(ap.code || '')}','${escJsStr(ap.agentId || '')}',true)">✓ 允许继续</button>
+            <button type="button" class="nr-btn danger" ${isActionBusy ? 'disabled' : ''} onclick="approveRelayInlineCommand('${escJsStr(ap.hostId)}','${escJsStr(ap.code || '')}','${escJsStr(ap.agentId || '')}',false)">✕ 拒绝</button>
           </div>
         </div>
       `);
     }
 
-    // 2. Scope confirmation card (only when WAITING_SCOPE_CONFIRM)
+    // 2. Scope checklist card (deduplicate primary confirm button when Secretary card already owns it!)
     if (r.status === 'WAITING_SCOPE_CONFIRM') {
+      const secOwnsScope = sec?.decision?.kind === 'scope_confirm';
       blocks.push(`
-        <div class="nr-card success">
-          <div style="font-size:14px;font-weight:800;color:#065f46;">📋 请确认本次改造范围（确认后开跑第 1 轮）</div>
+        <div class="nr-card success" data-nr-scope-card="1">
+          <div style="font-size:14px;font-weight:800;color:#065f46;">📋 ${secOwnsScope ? (isEn ? 'Scope & Non-Goals Checklist' : '本次改造范围清单（核对后在上方点开跑）') : '请确认本次改造范围（确认后开跑第 1 轮）'}</div>
           <div style="font-size:12px;color:#0f172a;line-height:1.5;">
             <strong>✅ 验收标准：</strong><br>
             ${criteria.map(c => `• ${esc(c)}`).join('<br>') || '• 按目标完成并自测通过'}
@@ -1517,8 +1634,8 @@ export function createNativeRelayController(deps = {}) {
             ${(r.contract?.nonGoals || []).map(n => `• ${esc(n)}`).join('<br>') || '• 严禁改动 main 主干'}
           </div>
           <div class="nr-btn-row">
-            <button type="button" class="nr-btn primary" onclick="confirmActiveRelayScope()">✅ 确认范围，自动开跑第 1 轮</button>
-            <button type="button" class="nr-btn danger" onclick="settleActiveRelay('discard')">取消任务</button>
+            ${secOwnsScope ? '' : `<button type="button" class="nr-btn primary" ${isActionBusy ? 'disabled' : ''} onclick="confirmActiveRelayScope()">${relayActionInFlight === 'confirm_scope' ? '⏳ 处理中…' : '✅ 确认范围，自动开跑第 1 轮'}</button>`}
+            <button type="button" class="nr-btn danger" ${isActionBusy ? 'disabled' : ''} onclick="settleActiveRelay('discard')">${relayActionInFlight === 'settle:discard' ? '⏳ 处理中…' : '取消任务'}</button>
           </div>
         </div>
       `);
@@ -1534,8 +1651,8 @@ export function createNativeRelayController(deps = {}) {
             <div style="margin-top:6px;"><strong>🟣 ${esc(r.verifier?.hostName || '验收机')} 说：</strong>${esc(r.dispute.verifierClaim)}</div>
           </div>
           <div class="nr-btn-row">
-            <button type="button" class="nr-btn primary" onclick="resolveActiveRelayDispute('builder')">听开发机（记入不做）</button>
-            <button type="button" class="nr-btn teal" onclick="resolveActiveRelayDispute('verifier')">听验收机（补修此项）</button>
+            <button type="button" class="nr-btn primary" ${isActionBusy ? 'disabled' : ''} onclick="resolveActiveRelayDispute('builder')">${relayActionInFlight === 'resolve_dispute' ? '⏳ 处理中…' : '听开发机（记入不做）'}</button>
+            <button type="button" class="nr-btn teal" ${isActionBusy ? 'disabled' : ''} onclick="resolveActiveRelayDispute('verifier')">${relayActionInFlight === 'resolve_dispute' ? '⏳ 处理中…' : '听验收机（补修此项）'}</button>
           </div>
         </div>
       `);
@@ -1544,9 +1661,13 @@ export function createNativeRelayController(deps = {}) {
     const isFinished = r.status === 'APPROVED' || r.status === 'SETTLED';
     const interveneInput = documentRef?.getElementById('relayInterveneInput');
     if (interveneInput) {
-      interveneInput.placeholder = isFinished
-        ? '💬 试玩后还有哪里想微调？直接说一句，自动安排修改…'
-        : '随时插话纠偏（最高优先级发给两台电脑）...';
+      interveneInput.placeholder = isEn
+        ? (isFinished
+            ? '💬 Want any tweaks after testing? Send a note to schedule follow-up changes...'
+            : 'Send a priority steering note to both agents...')
+        : (isFinished
+            ? '💬 试玩后还有哪里想微调？直接说一句，自动安排修改…'
+            : '随时插话纠偏（最高优先级发给两台电脑）...');
     }
 
     // 4. Boss Final Delivery Report Card (100% plain-Chinese summary + live web preview + poster video + annotated shots + plain fixed bugs)
@@ -1681,25 +1802,42 @@ export function createNativeRelayController(deps = {}) {
           ` : (r.cleanupStatus?.mergeState === 'merged' || r.cleanupStatus?.mergedToMain) ? `
             ${r.status !== 'SETTLED' ? `
               <div class="nr-btn-row">
-                <button type="button" class="nr-btn primary" onclick="settleActiveRelay('archive')">✓ 收起归档（可在顶部「🔁 闭环」随时回看）</button>
+                <button type="button" class="nr-btn primary" ${isActionBusy ? 'disabled' : ''} onclick="settleActiveRelay('archive')">${relayActionInFlight === 'settle:archive' ? '⏳ 处理中…' : '✓ 收起归档（可在顶部「🔁 闭环」随时回看）'}</button>
               </div>
             ` : ''}
+            <div class="nr-btn-row">
+              <button type="button" class="nr-btn" ${isActionBusy ? 'disabled' : ''} onclick="openRelayExtendSheet()">＋ 还有想改的（续轮）</button>
+              ${r.status !== 'SETTLED'
+                ? `<button type="button" class="nr-btn" ${isActionBusy ? 'disabled' : ''} onclick="settleActiveRelay('cleanup')">${relayActionInFlight === 'settle:cleanup' ? '⏳ 处理中…' : '🧹 归档并清理临时副本'}</button>`
+                : ''}
+            </div>
+          ` : sec?.decision?.kind === 'ready_to_merge' ? `
+            <div class="nr-btn-row" data-nr-report-deduped="1">
+              <button type="button" class="nr-btn" ${isActionBusy ? 'disabled' : ''} onclick="openRelayExtendSheet()">＋ 自定义续轮（+2/+5/+10）</button>
+            </div>
           ` : `
             <div class="nr-btn-row">
-              <button type="button" class="nr-btn primary" onclick="settleActiveRelay('merge')">🔀 满意，合并到 ${esc(r.baseBranch || 'main')} / 提 PR</button>
+              <button type="button" class="nr-btn ${mergeConfirmPendingRelayId === r.id ? 'amber' : 'primary'}" data-nr-fallback-merge="1" ${isActionBusy ? 'disabled' : ''} onclick="settleActiveRelay('merge')">${
+                relayActionInFlight === 'settle:merge'
+                  ? '⏳ 处理中…'
+                  : mergeConfirmPendingRelayId === r.id
+                    ? `⚠️ 再点一次，确认合并到 ${esc(r.baseBranch || 'main')}`
+                    : `🔀 满意，合并到 ${esc(r.baseBranch || 'main')} / 提 PR`
+              }</button>
+            </div>
+            <div class="nr-btn-row">
+              <button type="button" class="nr-btn" ${isActionBusy ? 'disabled' : ''} onclick="openRelayExtendSheet()">＋ 还有想改的（续轮）</button>
+              ${r.status !== 'SETTLED'
+                ? `<button type="button" class="nr-btn" ${isActionBusy ? 'disabled' : ''} onclick="settleActiveRelay('cleanup')">🧹 归档并清理临时副本</button>`
+                : ''}
             </div>
           `}
-          <div class="nr-btn-row">
-            <button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 还有想改的（续轮）</button>
-            ${r.status !== 'SETTLED'
-              ? `<button type="button" class="nr-btn" onclick="settleActiveRelay('cleanup')">🧹 归档并清理临时副本</button>`
-              : ''}
-          </div>
         </div>
       `);
     }
 
     // 5. Paused / Max Rounds / Escalated / Auth-or-Env / Offline / Timeout card
+    // Deduplicate primary Resume / Extend buttons when the top Secretary card already presents them!
     if ([
       'PAUSED_MAX_ROUNDS',
       'ESCALATED_TO_HUMAN',
@@ -1711,19 +1849,20 @@ export function createNativeRelayController(deps = {}) {
     ].includes(r.status)) {
       const isMax = r.status === 'PAUSED_MAX_ROUNDS';
       const isAuthOrEnv = r.status === 'PAUSED_AUTH_OR_ENV';
+      const secOwnsPause = sec?.decision?.kind === 'paused_blocker' || sec?.decision?.kind === 'max_rounds_or_escalated';
       blocks.push(`
-        <div class="nr-card warning">
+        <div class="nr-card warning" data-nr-paused-card="1">
           <div style="font-size:13.5px;font-weight:800;color:#92400e;">⏸ ${esc(st.text)}</div>
           <div style="font-size:12px;color:#78350f;line-height:1.5;">${esc(r.pauseReason || '任务已暂停，等待你决定下一步。')}</div>
           ${r.pauseDetail ? `<div style="font-size:11.5px;color:var(--amber,#92400e);background:var(--surface,#fff);padding:7px 9px;border-radius:8px;border:1px solid var(--border);">${esc(r.pauseDetail)}</div>` : ''}
           <div class="nr-btn-row">
-            ${isMax
-              ? `<button type="button" class="nr-btn primary" onclick="openRelayExtendSheet()">＋ 追加轮数（+2/+5/+10）</button>`
-              : `<button type="button" class="nr-btn amber" onclick="resumeActiveRelay()">▶ 继续自动接力</button>`}
+            ${secOwnsPause ? '' : (isMax
+              ? `<button type="button" class="nr-btn primary" ${isActionBusy ? 'disabled' : ''} onclick="openRelayExtendSheet()">＋ 追加轮数（+2/+5/+10）</button>`
+              : `<button type="button" class="nr-btn amber" ${isActionBusy ? 'disabled' : ''} onclick="resumeActiveRelay()">${relayActionInFlight === 'resume' ? '⏳ 处理中…' : '▶ 继续自动接力'}</button>`)}
             ${isAuthOrEnv
-              ? `<button type="button" class="nr-btn teal" onclick="resumeActiveRelay({ verifyMode: 'code_only' })">切纯代码+单测验收</button>`
-              : `<button type="button" class="nr-btn" onclick="openRelayExtendSheet()">＋ 续轮</button>`}
-            <button type="button" class="nr-btn danger" onclick="settleActiveRelay('discard')">放弃分支</button>
+              ? `<button type="button" class="nr-btn teal" ${isActionBusy ? 'disabled' : ''} onclick="resumeActiveRelay({ verifyMode: 'code_only' })">切纯代码+单测验收</button>`
+              : `<button type="button" class="nr-btn" ${isActionBusy ? 'disabled' : ''} onclick="openRelayExtendSheet()">＋ 自定义续轮（+2/+5/+10）</button>`}
+            <button type="button" class="nr-btn danger" ${isActionBusy ? 'disabled' : ''} onclick="settleActiveRelay('discard')">放弃分支</button>
           </div>
         </div>
       `);
@@ -1904,6 +2043,24 @@ export function createNativeRelayController(deps = {}) {
 
     bodyEl.innerHTML = blocks.join('');
 
+    // Re-bind Secretary input draft preservation so typed text survives forced renders too!
+    const mountedSecInput = bodyEl.querySelector?.('#relaySecretaryInput') || null;
+    if (mountedSecInput) {
+      mountedSecInput.value = secretaryInputDraftRelayId === r.id ? secretaryInputDraft : '';
+      mountedSecInput.addEventListener('input', () => {
+        secretaryInputDraft = String(mountedSecInput.value || '');
+        secretaryInputDraftRelayId = r.id;
+      });
+      if (secInputFocused) {
+        try {
+          mountedSecInput.focus();
+          if (typeof secSelStart === 'number' && typeof secSelEnd === 'number') {
+            mountedSecInput.setSelectionRange(secSelStart, secSelEnd);
+          }
+        } catch { }
+      }
+    }
+
     // Re-attach preserved video wrap seamlessly (zero HTTP 499 abort!) or mount fresh video element
     const vidSlot = bodyEl.querySelector?.('.nr-video-slot');
     if (existingVideoWrap && vidSlot) {
@@ -1992,7 +2149,7 @@ export function createNativeRelayController(deps = {}) {
   }
 
   async function submitRelayExtend() {
-    if (!extendTargetRelayId) return;
+    if (!extendTargetRelayId || relayActionInFlight) return;
     let extra = 10;
     if (extendPreset === 'custom') {
       const raw = documentRef?.getElementById('relayExtendCustomNum')?.value;
@@ -2002,35 +2159,47 @@ export function createNativeRelayController(deps = {}) {
     }
     const note = String(documentRef?.getElementById('relayExtendNote')?.value || '').trim();
     closeSheet('relayExtendSheet');
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(extendTargetRelayId)}/extend`, {
-      method: 'POST',
-      body: JSON.stringify({ extraRounds: extra, note }),
-    });
-    if (res?.ok) {
-      if (res.relay) activeRelayDetail = res.relay;
-      showToast(res.toast || `🚀 已追加 ${extra} 轮`);
-      renderRelayStage();
-      void fetchState();
-    } else {
-      showToast('❌ 续轮失败：' + (res?.error || '请重试'));
+    relayActionInFlight = 'extend';
+    renderRelayStage({ force: true });
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(extendTargetRelayId)}/extend`, {
+        method: 'POST',
+        body: JSON.stringify({ extraRounds: extra, note }),
+      });
+      if (res?.ok) {
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast(res.toast || `🚀 已追加 ${extra} 轮`);
+        void fetchState();
+      } else {
+        showToast('❌ 续轮失败：' + (res?.error || '请重试'));
+      }
+    } finally {
+      relayActionInFlight = '';
+      renderRelayStage({ force: true });
     }
   }
 
   // ---------- Stage Actions ----------
 
   async function confirmActiveRelayScope() {
-    if (!activeRelayId) return;
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/confirm-scope`, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
-    if (res?.ok) {
-      if (res.relay) activeRelayDetail = res.relay;
-      showToast('✅ 已确认范围，开始第 1 轮开发');
-      renderRelayStage();
-      void fetchState();
-    } else {
-      showToast('❌ ' + (res?.error || '操作失败'));
+    if (!activeRelayId || relayActionInFlight) return;
+    relayActionInFlight = 'confirm_scope';
+    renderRelayStage({ force: true });
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/confirm-scope`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res?.ok) {
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast(res.toast || '✅ 已确认范围，开始第 1 轮开发');
+        void fetchState();
+      } else {
+        showToast('❌ ' + (res?.error || '操作失败'));
+      }
+    } finally {
+      relayActionInFlight = '';
+      renderRelayStage({ force: true });
     }
   }
 
@@ -2078,33 +2247,45 @@ export function createNativeRelayController(deps = {}) {
   }
 
   async function pauseActiveRelay() {
-    if (!activeRelayId) return;
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/pause`, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
-    if (res?.ok) {
-      if (res.relay) activeRelayDetail = res.relay;
-      showToast('⏸ 已暂停自动接力');
-      renderRelayStage();
-      void fetchState();
+    if (!activeRelayId || relayActionInFlight) return;
+    relayActionInFlight = 'pause';
+    renderRelayStage({ force: true });
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/pause`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res?.ok) {
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast('⏸ 已暂停自动接力');
+        void fetchState();
+      }
+    } finally {
+      relayActionInFlight = '';
+      renderRelayStage({ force: true });
     }
   }
 
   async function resumeRelayById(relayId, opts = {}) {
     const cleanId = String(relayId || '').trim();
-    if (!cleanId) return;
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(cleanId)}/resume`, {
-      method: 'POST',
-      body: JSON.stringify(opts || {}),
-    });
-    if (res?.ok) {
-      if (activeRelayId === cleanId && res.relay) activeRelayDetail = res.relay;
-      showToast(res.toast || '▶ 已恢复自动接力');
-      if (activeRelayId === cleanId) renderRelayStage();
-      void fetchState();
-    } else {
-      showToast('❌ ' + (res?.error || '恢复失败'));
+    if (!cleanId || relayActionInFlight) return;
+    relayActionInFlight = 'resume';
+    if (activeRelayId === cleanId) renderRelayStage({ force: true });
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(cleanId)}/resume`, {
+        method: 'POST',
+        body: JSON.stringify(opts || {}),
+      });
+      if (res?.ok) {
+        if (activeRelayId === cleanId && res.relay) activeRelayDetail = res.relay;
+        showToast(res.toast || '▶ 已恢复自动接力');
+        void fetchState();
+      } else {
+        showToast('❌ ' + (res?.error || '恢复失败'));
+      }
+    } finally {
+      relayActionInFlight = '';
+      if (activeRelayId === cleanId) renderRelayStage({ force: true });
     }
   }
 
@@ -2114,35 +2295,56 @@ export function createNativeRelayController(deps = {}) {
   }
 
   async function resolveActiveRelayDispute(side) {
-    if (!activeRelayId) return;
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/resolve-dispute`, {
-      method: 'POST',
-      body: JSON.stringify({ side }),
-    });
-    if (res?.ok) {
-      if (res.relay) activeRelayDetail = res.relay;
-      showToast(res.toast || '⚖️ 裁决已下发');
-      renderRelayStage();
-      void fetchState();
-    } else {
-      showToast('❌ ' + (res?.error || '操作失败'));
+    if (!activeRelayId || relayActionInFlight) return;
+    relayActionInFlight = 'resolve_dispute';
+    renderRelayStage({ force: true });
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/resolve-dispute`, {
+        method: 'POST',
+        body: JSON.stringify({ side }),
+      });
+      if (res?.ok) {
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast(res.toast || '⚖️ 裁决已下发');
+        void fetchState();
+      } else {
+        showToast('❌ ' + (res?.error || '操作失败'));
+      }
+    } finally {
+      relayActionInFlight = '';
+      renderRelayStage({ force: true });
     }
   }
 
   async function settleActiveRelay(action) {
-    if (!activeRelayId) return;
-    const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/settle`, {
-      method: 'POST',
-      body: JSON.stringify({ action, cleanupWorkspaces: action === 'cleanup' }),
-    });
-    if (res?.ok) {
-      if (res.relay) activeRelayDetail = res.relay;
-      showToast(res.toast || '✓ 已完成收尾');
-      renderRelayStage();
-      await fetchState();
-      renderAll();
-    } else {
-      showToast('❌ ' + (res?.error || '操作失败'));
+    if (!activeRelayId || relayActionInFlight) return;
+    const isEn = getCurrentLang() === 'en';
+    // Unified 2-step safety guard for merge from ANY entry point (prevents single-tap accidental merge!)
+    if (action === 'merge' && mergeConfirmPendingRelayId !== activeRelayId) {
+      mergeConfirmPendingRelayId = activeRelayId;
+      showToast(isEn ? '⚠️ High-impact action: tap Merge once more to confirm' : '⚠️ 关键操作：请再点一次确认合并到主分支');
+      renderRelayStage({ force: true });
+      return;
+    }
+    mergeConfirmPendingRelayId = '';
+    relayActionInFlight = `settle:${action}`;
+    renderRelayStage({ force: true });
+    try {
+      const res = await apiJson(`/api/relay/tasks/${encodeURIComponent(activeRelayId)}/settle`, {
+        method: 'POST',
+        body: JSON.stringify({ action, cleanupWorkspaces: action === 'cleanup' }),
+      });
+      if (res?.ok) {
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast(res.toast || '✓ 已完成收尾');
+        await fetchState();
+        renderAll();
+      } else {
+        showToast('❌ ' + (res?.error || '操作失败'));
+      }
+    } finally {
+      relayActionInFlight = '';
+      renderRelayStage({ force: true });
     }
   }
 

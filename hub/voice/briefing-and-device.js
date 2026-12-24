@@ -149,7 +149,7 @@ export const briefingAndDeviceMethods = {
     const cleanReplyMode = ['siri_announce', 'siri_wake', 'live'].includes(String(replyMode || '').trim().toLowerCase())
       ? String(replyMode).trim().toLowerCase()
       : 'live'
-    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: hostId, activeSessionId: agentId, member })
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: hostId, activeSessionId: agentId, member, lang: isEn ? 'en' : 'zh' })
 
     if (kind === 'approval') {
       const cleanCode = String(code || '').trim().toUpperCase()
@@ -329,7 +329,7 @@ export const briefingAndDeviceMethods = {
           latencyMs: this.now() - t0,
         }
       }
-      const brief = buildBlackboardSecretaryBrief(this.hub?.nativeRelay, { relayId: agentId || '', now: this.now() })
+      const brief = buildBlackboardSecretaryBrief(this.hub?.nativeRelay, { relayId: agentId || '', now: this.now(), lang: isEn ? 'en' : 'zh' })
       const top = brief.yellowDecisions?.[0] || null
       if (!top) {
         const calm = isEn
@@ -513,7 +513,7 @@ export const briefingAndDeviceMethods = {
     const cleanAgentId = String(agentId || '').trim()
     const effectiveLang = normalizeVoiceLang(lang || (/[\u3400-\u9fff]/.test(cleanText) ? 'zh' : 'zh'))
     const isEn = effectiveLang === 'en'
-    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: cleanHostId, activeSessionId: cleanAgentId, member })
+    const ctx = buildDynamicVoiceContext(this.hub, { activeHostId: cleanHostId, activeSessionId: cleanAgentId, member, lang: effectiveLang })
 
     const explicitFocus = cleanCode
       ? ctx.pendingApprovals.find(a => a.code === cleanCode && (!cleanHostId || a.hostId === cleanHostId)) || null
