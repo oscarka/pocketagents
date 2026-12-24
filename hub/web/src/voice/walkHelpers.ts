@@ -71,6 +71,8 @@ export interface WalkHubSummary {
   runningSessionKeys: Set<string>;
   readSessionTimestamps: Record<string, number>;
   runningCount: number;
+  activeRelayCount: number;
+  yellowRelayCount: number;
   completedKeys: Array<{ key: string; hostId: string; agentId: string; title: string; hostName: string; conclusionAt: number }>;
 }
 
@@ -236,6 +238,9 @@ export function summarizeHubState(state: any): WalkHubSummary {
     }
   }
   const activeSessionId = typeof window !== 'undefined' ? String((window as any).__dshActiveSessionId || '') : '';
+  const relays = Array.isArray(state?.relays) ? state.relays : [];
+  const activeRelays = relays.filter((r: any) => r && r.status !== 'SETTLED' && r.status !== 'CANCELLED');
+  const yellowRelayCount = activeRelays.filter((r: any) => r.trafficLight === 'yellow').length;
   return {
     activeHostId: String(state?.activeHostId || hosts[0]?.hostId || ''),
     activeSessionId,
@@ -244,6 +249,8 @@ export function summarizeHubState(state: any): WalkHubSummary {
     runningSessionKeys,
     readSessionTimestamps,
     runningCount,
+    activeRelayCount: activeRelays.length,
+    yellowRelayCount,
     completedKeys,
   };
 }

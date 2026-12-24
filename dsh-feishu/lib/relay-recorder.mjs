@@ -868,14 +868,20 @@ export async function recordUiSession({
         maxHeight: castH,
         everyNthFrame: 1,
       });
-      // Nudge one subtle compositor repaint so completely static pages still emit an initial video frame
-      await evalJs('requestAnimationFrame(() => { document.documentElement.style.outlineOffset = "0px"; })').catch(() => {});
-      await sleep(80);
+      // Nudge a real 1-frame compositor commit so static initial pages always emit frame 1 at 00:00
+      await evalJs('new Promise(r => { document.body.style.opacity = "0.998"; requestAnimationFrame(() => { document.body.style.opacity = ""; requestAnimationFrame(r); }); })').catch(() => {});
+      await sleep(140);
     }
 
     // Always capture an initial keyframe screenshot unless user steps immediately start with one
     if (steps.length === 0 || steps[0].action !== 'screenshot') {
-      await captureScreenshot('initial', false);
+      const initShot = await captureScreenshot('initial', false);
+      // Guarantee frame 1 at 00:00 shows the settled initial screen even when headless Chrome delays screencast on static pages
+      if (recordVideo && frames.length === 0 && initShot?.path && fs.existsSync(initShot.path)) {
+        const initFramePath = path.join(framesDir, 'frame-00000.png');
+        fs.copyFileSync(initShot.path, initFramePath);
+        frames.push({ file: initFramePath, ts: Date.now() - 900 });
+      }
     }
 
     // Execute user-defined interaction script

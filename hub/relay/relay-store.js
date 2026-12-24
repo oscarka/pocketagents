@@ -1125,8 +1125,13 @@ export class NativeRelayStore {
     const endTs = relay.settledAt || relay.completedAt || now
     const totalElapsedMs = Math.max(0, endTs - Number(relay.createdAt || endTs))
     const m = relay.metrics || createDefaultMetrics()
-    const activeBuilderMs = Math.max(0, Number(m.activeBuilderMs || 0))
-    const activeVerifierMs = Math.max(0, Number(m.activeVerifierMs || 0))
+    const inFlightMs =
+      (relay.status === RELAY_STATUS.ACTIVE || relay.status === RELAY_STATUS.SCOPING)
+      && Number(relay.activeTurnStartedAt || 0) > 0
+        ? Math.max(0, Math.min(4 * 60 * 60 * 1000, now - Number(relay.activeTurnStartedAt)))
+        : 0
+    const activeBuilderMs = Math.max(0, Number(m.activeBuilderMs || 0)) + (relay.nextTurnRole !== 'verifier' ? inFlightMs : 0)
+    const activeVerifierMs = Math.max(0, Number(m.activeVerifierMs || 0)) + (relay.nextTurnRole === 'verifier' ? inFlightMs : 0)
     const activeWorkMs = Math.min(totalElapsedMs || activeBuilderMs + activeVerifierMs, activeBuilderMs + activeVerifierMs)
     const waitingOrIdleMs = Math.max(0, totalElapsedMs - activeWorkMs)
     const events = Array.isArray(relay.events) ? relay.events : []

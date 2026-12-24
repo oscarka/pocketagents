@@ -16,6 +16,7 @@ import {
   resolveApprovalTarget,
   sanitizeTextForVoiceBriefing,
 } from './approval-briefing.js'
+import { buildBlackboardSecretaryBrief } from '../relay/relay-secretary.js'
 
 export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSessionId = '', member = null } = {}) {
   let state = { hosts: [], activeHostId: '' }
@@ -166,6 +167,20 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
     return tsB - tsA
   })
 
+  // Strictly Admin-only Blackboard Super-Agent context (zero leakage to shared family members!)
+  const relayBrief = !activeMember && hub?.nativeRelay
+    ? buildBlackboardSecretaryBrief(hub.nativeRelay)
+    : null
+  if (relayBrief && Array.isArray(relayBrief.relays)) {
+    hotwords.add('双机闭环')
+    hotwords.add('黑板')
+    hotwords.add('黑匣子')
+    for (const r of relayBrief.relays.slice(0, 6)) {
+      if (r.project) hotwords.add(r.project)
+      if (r.title && r.title.length <= 24) hotwords.add(r.title)
+    }
+  }
+
   return {
     activeHostId: effectiveActiveHostId,
     activeSessionId: String(activeSessionId || ''),
@@ -184,7 +199,11 @@ export function buildDynamicVoiceContext(hub, { activeHostId = '', activeSession
     })),
     pendingApprovals,
     tasks: tasks.slice(0, 12),
-    hotwords: [...hotwords].slice(0, 40),
+    relays: relayBrief ? relayBrief.relays : [],
+    relayDecisions: relayBrief ? relayBrief.yellowDecisions : [],
+    relayCompact: relayBrief ? relayBrief.compactForVoice : [],
+    relayOverviewText: relayBrief ? relayBrief.overviewText : '',
+    hotwords: [...hotwords].slice(0, 44),
   }
 }
 
@@ -290,6 +309,9 @@ export function buildCompactVoiceContextForPrompt(ctx = {}, focusedApproval = nu
     })),
     pendingApprovals: compactApprovals,
     tasks: compactTasks,
+    ...(!ctx.isMember && Array.isArray(ctx.relayCompact) && ctx.relayCompact.length > 0
+      ? { blackboardRelays: ctx.relayCompact }
+      : {}),
   }
 }
 
@@ -307,9 +329,13 @@ export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = 
       '{',
       '  "spokenReply": "Natural, concise spoken English (1-3 short sentences for ears; NEVER read long file paths, hashes, JSON, code blocks, or backticks)",',
       '  "action": {',
-      '    "type": "none | query_status | inspect_session | focus_session | approve | reject | answer_question | send_prompt | create_task | stop_session | pin_session | rename_session | switch_model | delete_session",',
+      '    "type": "none | query_status | inspect_session | focus_session | approve | reject | answer_question | send_prompt | create_task | stop_session | pin_session | rename_session | switch_model | delete_session | relay_brief | relay_confirm_scope | relay_intervene | relay_extend | relay_pause | relay_resume | relay_resolve_dispute | relay_settle",',
       '    "hostId": "target hostId (optional; defaults to active host)",',
       '    "agentId": "target session agentId (required for session-specific actions)",',
+      '    "relayId": "target blackboard relayId from blackboardRelays (for relay_* actions)",',
+      '    "side": "builder | verifier | custom (for relay_resolve_dispute)",',
+      '    "extraRounds": 5,',
+      '    "settleAction": "merge | archive | cleanup (for relay_settle)",',
       '    "code": "approval code from context (required for approve/reject/answer_question)",',
       '    "slot": 1,',
       '    "optionIndex": 1,',
@@ -335,7 +361,8 @@ export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = 
       '5. For status/progress/summary questions, use type="query_status" or "inspect_session" and summarize concisely in natural spoken English.',
       '6. When asked what a pending approval does or whether it is risky, check pendingApprovals.fullCommand, riskLevel, and riskReason truthfully — never downplay deletion, force flags, sudo, or production deploys.',
       '7. To create a new task/session, ALWAYS output action.type="create_task" (the backend runs the confirmation flow). Never verbally claim a task was created when action.type="none".',
-      '8. Faithful prompt relay: for send_prompt or create_task, keep action.prompt faithful to the user\'s actual spoken words without expanding or inventing technical checklists.',
+      '8. Faithful prompt relay: for send_prompt, create_task, or relay_intervene, keep action.prompt faithful to the user\'s actual spoken words without expanding or inventing technical checklists.',
+      '9. Blackboard Super-Agent Manager rules (when blackboardRelays is present): you NEVER edit code directly. For Blackboard progress, bottleneck/black-box questions, or pending Yellow-Light decisions, answer concisely from blackboardRelays (or use type="relay_brief"). For boss decisions, use relay_confirm_scope, relay_resolve_dispute, relay_intervene, relay_extend, relay_pause, relay_resume, or relay_settle (merging to main ALWAYS triggers a 3-digit PIN — never claim it merged before PIN confirmation).',
       '',
       'Live computers and tasks context:',
       contextPayload,
@@ -349,9 +376,13 @@ export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = 
     '{',
     '  "spokenReply": "给耳朵听的自然口语中文回复（简短直接，通常1-3句，严禁读出长文件路径、hash、JSON、代码块或反引号）",',
     '  "action": {',
-    '    "type": "none | query_status | inspect_session | focus_session | approve | reject | answer_question | send_prompt | create_task | stop_session | pin_session | rename_session | switch_model | delete_session",',
+    '    "type": "none | query_status | inspect_session | focus_session | approve | reject | answer_question | send_prompt | create_task | stop_session | pin_session | rename_session | switch_model | delete_session | relay_brief | relay_confirm_scope | relay_intervene | relay_extend | relay_pause | relay_resume | relay_resolve_dispute | relay_settle",',
     '    "hostId": "目标电脑 hostId（可空，默认当前活跃电脑）",',
     '    "agentId": "目标会话 agentId（涉及具体会话时必填）",',
+    '    "relayId": "目标双机黑板任务 ID（来自 blackboardRelays，用于 relay_* 动作）",',
+    '    "side": "builder | verifier | custom（双机分歧裁决 relay_resolve_dispute 必填）",',
+    '    "extraRounds": 5,',
+    '    "settleAction": "merge | archive | cleanup（双机收尾 relay_settle 必填）",',
     '    "code": "审批单号 code（涉及 approve/reject/answer_question 时必填，必须来自上下文真实列表）",',
     '    "slot": 1,',
     '    "optionIndex": 1,',
@@ -377,7 +408,8 @@ export function buildVoiceSystemPrompt(ctx, l2Policy = 'pin', focusedApproval = 
     '5. 如果用户问进度、汇总、某任务结论，使用 type="query_status" 或 "inspect_session"，把关键结论用自然口语念出来；若有待审批，按 1号、2号 简短念出要点和选项。',
     '6. 如果用户追问当前待审批「到底要干嘛 / 具体改了哪 / 原命令是什么 / 有没有风险」，使用 type="inspect_session" 或 "none"，严格对照 pendingApprovals 里的 fullCommand、riskLevel 和 riskReason 用大白话如实解释，绝不隐瞒或淡化删除、强制覆盖、管理员权限或远程部署。',
     '7. 如果用户要新建任务、新建对话或在新/旧项目目录里启动任务，必须把 action.type 设为 "create_task"（填入尽可能提取到的 hostId、cwd、prompt、harness），由后端走多轮确认与真实下发流程；严禁在 action.type="none" 时口头声称「已新建 / 已创建 / 已建立 / 已启动 / 已发给电脑」。',
-    '8. 忠实转达铁律（严禁替用户加话/擅自扩写）：输出 send_prompt 或 create_task 时，action.prompt 必须忠实按用户刚刚说的原话意图，只允许去掉「嗯、那个、就是说、帮我告诉它、让他…」等口语停顿词与转达壳子，或顺一下明显同音错字，长度原则上不超过用户原话；严禁替用户脑补技术排查清单、专业架构名词、额外步骤或修改要求（例如用户只说「查一下图片和视频打不开」，就只写「查一下图片和视频打开经常失败」，绝不要自行加上 media ticket、SSE、CORS、Range 等用户没说过的内容）。',
+    '8. 忠实转达铁律（严禁替用户加话/擅自扩写）：输出 send_prompt、create_task 或 relay_intervene 时，action.prompt 必须忠实按用户刚刚说的原话意图，只允许去掉「嗯、那个、就是说、帮我告诉它、让他…」等口语停顿词与转达壳子，或顺一下明显同音错字，长度原则上不超过用户原话；严禁替用户脑补技术排查清单、专业架构名词、额外步骤或修改要求（例如用户只说「查一下图片和视频打不开」，就只写「查一下图片和视频打开经常失败」，绝不要自行加上 media ticket、SSE、CORS、Range 等用户没说过的内容）。',
+    '9. 黑板 Super-Agent 大管家铁律（当上下文包含 blackboardRelays 时生效）：你是老板的研发大管家，绝不直接改代码。老板问双机黑板进度、卡在哪了、黑匣子护栏或有哪些黄灯待拍板时，直接基于 blackboardRelays 用大白话简明汇报（或输出 action.type="relay_brief"）；老板明确拍板时，才输出 relay_confirm_scope / relay_resolve_dispute / relay_intervene / relay_extend / relay_pause / relay_resume / relay_settle。注意：把分支合并到 main 属于 L2 高危动作，后端会强制生成 3 位语音确认码，绝不要在未核验确认码前口头声称“已经合并好了”。',
     '',
     '当前实时电脑与任务上下文：',
     contextPayload,
@@ -490,6 +522,92 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
     }
   }
 
+  // 0. Super-Agent Blackboard Manager intents (strictly Admin-only when relays exist)
+  const relays = !ctx.isMember && Array.isArray(ctx.relays) ? ctx.relays : []
+  const topDecisionId = !ctx.isMember && Array.isArray(ctx.relayDecisions) ? (ctx.relayDecisions[0]?.relayId || '') : ''
+  const topRelay = (topDecisionId && relays.find(r => r.relayId === topDecisionId))
+    || relays.find(r => r.trafficLight === 'yellow')
+    || relays[0]
+    || null
+  const mentionedRelay = relays.find(r =>
+    (r.project && text.toLowerCase().includes(r.project.toLowerCase()))
+    || (r.title && r.title.length >= 2 && text.includes(r.title.slice(0, Math.min(4, r.title.length)))),
+  ) || null
+  const scopeRelay = mentionedRelay || relays.find(r => r.status === 'WAITING_SCOPE_CONFIRM') || topRelay
+  const disputeRelay = mentionedRelay || relays.find(r => r.status === 'PAUSED_DISPUTE') || topRelay
+  const approvedRelay = mentionedRelay || relays.find(r => r.status === 'APPROVED') || topRelay
+  const maxRoundsRelay = mentionedRelay || relays.find(r => r.status === 'PAUSED_MAX_ROUNDS') || topRelay
+  const pausedRelay = mentionedRelay || relays.find(r => String(r.status || '').startsWith('PAUSED_')) || topRelay
+  const activeWorkingRelay = mentionedRelay
+    || relays.find(r => ['ACTIVE', 'SCOPING', 'PAUSED_DISPUTE', 'PAUSED_MANUAL', 'PAUSED_TIMEOUT_OR_QUOTA', 'PAUSED_USER_TAKEOVER'].includes(r.status))
+    || topRelay
+  const mentionsBlackboard = /(黑板|双机|闭环|接力|黑匣子|分歧|拍板|续轮|\brelay\b|\bblackboard\b)/i.test(text)
+  if (!ctx.isMember && topRelay) {
+    if (/(?:确认.*范围|范围没问题|按这个范围|开跑第?\s*1\s*轮)/i.test(text) && scopeRelay?.status === 'WAITING_SCOPE_CONFIRM') {
+      return {
+        spokenReply: `好的，这就确认「${scopeRelay.title}」的改造范围并启动第 1 轮。`,
+        action: { type: 'relay_confirm_scope', relayId: scopeRelay.relayId },
+      }
+    }
+    if (/(?:听开发|按开发|支持开发|开发机对)/i.test(text) && (disputeRelay?.status === 'PAUSED_DISPUTE' || mentionsBlackboard)) {
+      return {
+        spokenReply: `明白，双机分歧按开发机的意见跳过这项，马上继续跑。`,
+        action: { type: 'relay_resolve_dispute', relayId: disputeRelay.relayId, side: 'builder' },
+      }
+    }
+    if (/(?:听验收|按验收|支持验收|验收机对)/i.test(text) && (disputeRelay?.status === 'PAUSED_DISPUTE' || mentionsBlackboard)) {
+      return {
+        spokenReply: `明白，双机分歧按验收机的要求让开发机去修，马上继续跑。`,
+        action: { type: 'relay_resolve_dispute', relayId: disputeRelay.relayId, side: 'verifier' },
+      }
+    }
+    const extMatch = /(?:双机|黑板|闭环|接力)?.*(?:追加|再加|加|续)\s*(\d{1,2})\s*轮|(?:双机|黑板|闭环|接力).*续轮/i.exec(text)
+    if (extMatch && (mentionsBlackboard || maxRoundsRelay?.status === 'PAUSED_MAX_ROUNDS' || approvedRelay?.status === 'APPROVED')) {
+      const targetExt = maxRoundsRelay || topRelay
+      const add = Math.max(1, Math.min(30, Number.parseInt(extMatch[1] || '5', 10) || 5))
+      return {
+        spokenReply: `好的，给「${targetExt.title}」追加 ${add} 轮继续跑。`,
+        action: { type: 'relay_extend', relayId: targetExt.relayId, extraRounds: add },
+      }
+    }
+    if (mentionsBlackboard && /(?:合并|合到\s*main|合回主干|并入主干|\bmerge\b)/i.test(text)) {
+      const targetMerge = approvedRelay || topRelay
+      return {
+        spokenReply: `合并「${targetMerge.title}」到主干属于关键操作，正在启动 3 位语音确认码校验。`,
+        action: { type: 'relay_settle', relayId: targetMerge.relayId, settleAction: 'merge' },
+      }
+    }
+    if (mentionsBlackboard && /(?:暂停|停一下|先停)/i.test(text)) {
+      const targetPause = activeWorkingRelay || topRelay
+      return {
+        spokenReply: `好的，已帮你暂停黑板任务「${targetPause.title}」。`,
+        action: { type: 'relay_pause', relayId: targetPause.relayId },
+      }
+    }
+    if (mentionsBlackboard && /(?:恢复|继续跑|接着跑|重启)/i.test(text)) {
+      const targetResume = pausedRelay || topRelay
+      return {
+        spokenReply: `好的，正在恢复黑板任务「${targetResume.title}」。`,
+        action: { type: 'relay_resume', relayId: targetResume.relayId },
+      }
+    }
+    const intvMatch = /(?:给|跟|对)?(?:双机|黑板|闭环|接力)(?:插话|带句话|说|交代|告诉它)[：:，,\s]*(.+)$/i.exec(text)
+    if (intvMatch && intvMatch[1].trim()) {
+      const note = intvMatch[1].trim()
+      const targetIntv = activeWorkingRelay || topRelay
+      return {
+        spokenReply: `好的，已经把你的最高优先级插话记给双机黑板「${targetIntv.title}」了。`,
+        action: { type: 'relay_intervene', relayId: targetIntv.relayId, prompt: note },
+      }
+    }
+    if (mentionsBlackboard) {
+      return {
+        spokenReply: ctx.relayOverviewText || topRelay.headline,
+        action: { type: 'relay_brief', relayId: mentionedRelay ? mentionedRelay.relayId : '', prompt: text },
+      }
+    }
+  }
+
   // 1. Check status / briefing queries
   if (/(状态|进度|怎么样|汇报|几个任务|有啥|有什么审批|待审批|念一下|总结|\b(?:status|brief|briefing|progress|pending|what(?:'s| is)\s+running|update)\b)/i.test(text)) {
     const parts = []
@@ -510,17 +628,26 @@ export function runNativeRuleRouter(userText = '', ctx = {}) {
     } else {
       parts.push(isEn ? 'No pending approvals right now.' : '目前没有待审批。')
     }
-    if (runningTasks.length > 0) {
+    const standaloneTasks = (!ctx.isMember && relays.length > 0)
+      ? tasks.filter(t => !/^\[(?:接力|relay)[·\-:\s]/i.test(String(t?.title || '')))
+      : tasks
+    const standaloneRunning = standaloneTasks.filter(t => t.status === 'running')
+    if (standaloneRunning.length > 0) {
       parts.push(isEn
-        ? `${runningTasks.length} task${runningTasks.length > 1 ? 's are' : ' is'} running, including ${runningTasks[0].title}.`
-        : `有 ${runningTasks.length} 个任务正在运行，例如 ${runningTasks[0].title}。`)
-    } else if (tasks.length > 0) {
-      const cleanSummary = sanitizeTextForVoiceBriefing(tasks[0].lastOutput || '', 84)
+        ? `${standaloneRunning.length} task${standaloneRunning.length > 1 ? 's are' : ' is'} running, including ${standaloneRunning[0].title}.`
+        : `有 ${standaloneRunning.length} 个任务正在运行，例如 ${standaloneRunning[0].title}。`)
+    } else if (standaloneTasks.length > 0) {
+      const cleanSummary = sanitizeTextForVoiceBriefing(standaloneTasks[0].lastOutput || '', 84)
       parts.push(isEn
-        ? `Latest finished task is ${tasks[0].title}${cleanSummary ? `: ${cleanSummary}` : ''}.`
-        : `最近完成的任务是 ${tasks[0].title}${cleanSummary ? '，摘要：' + cleanSummary : ''}。`)
-    } else {
+        ? `Latest finished task is ${standaloneTasks[0].title}${cleanSummary ? `: ${cleanSummary}` : ''}.`
+        : `最近完成的任务是 ${standaloneTasks[0].title}${cleanSummary ? '，摘要：' + cleanSummary : ''}。`)
+    } else if (relays.length === 0) {
       parts.push(isEn ? 'No active tasks right now.' : '当前没有活跃任务。')
+    }
+    if (!ctx.isMember && relays.length > 0 && ctx.relayOverviewText) {
+      parts.push(isEn
+        ? `Blackboard status: ${relays.length} active relay${relays.length > 1 ? 's' : ''}, ${ctx.relayDecisions?.length || 0} awaiting your decision.`
+        : `双机黑板这边：${ctx.relayOverviewText}`)
     }
     return {
       spokenReply: parts.join(' '),

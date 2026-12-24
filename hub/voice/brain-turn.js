@@ -17,6 +17,7 @@ import {
   runNativeRuleRouter,
   tryDeterministicByokFastPath,
 } from './context-and-router.js'
+import { executeSecretaryDecision } from '../relay/relay-secretary.js'
 
 export const brainTurnMethods = {
   async runBrainTurn({
@@ -87,6 +88,60 @@ export const brainTurnMethods = {
           spokenChunks: splitIntoProgressiveTtsChunks(spokenReply),
           action: { type: 'none' },
           execution: { executed: false, dryRun, blockedByPolicy: 'screen_only', riskLevel: 'L2' },
+          pinChallenge: null,
+        }
+      }
+      const isRelayMergePin = String(ch.code || '').startsWith('RELAY_MERGE:')
+      if (isRelayMergePin) {
+        if (member) {
+          const denyMsg = isEn ? 'Blackboard merge is admin-only.' : '合并黑板分支仅限管理员执行。'
+          return {
+            ok: true,
+            fastPath: 'l2_pin_policy_blocked',
+            provider: 'hub_pin_guard',
+            model: 'deterministic-1ms',
+            latencyMs: this.now() - t0,
+            userText,
+            spokenReply: denyMsg,
+            spokenChunks: splitIntoProgressiveTtsChunks(denyMsg),
+            action: { type: 'none' },
+            execution: { executed: false, dryRun, blockedByPolicy: 'member_forbidden', riskLevel: 'L2' },
+            pinChallenge: null,
+          }
+        }
+        const mergeRelayId = String(ch.agentId || String(ch.code).slice('RELAY_MERGE:'.length)).trim()
+        const outcome = dryRun
+          ? null
+          : await executeSecretaryDecision({
+              relayEngine: this.hub?.nativeRelay,
+              hub: this.hub,
+              relayId: mergeRelayId,
+              action: 'merge',
+              confirmMerge: true,
+              source: 'voice_pin',
+            })
+        const spokenReply = dryRun
+          ? (isEn
+              ? `PIN ${formatPinForSpeech(ch.pin, 'en')} verified (dry run — not merged).`
+              : `确认码 ${formatPinForSpeech(ch.pin, 'zh')} 验证通过（试跑模式，未真实合并）。`)
+          : outcome?.ok
+            ? (isEn
+                ? `PIN verified. Started merging ${ch.summary || mergeRelayId}.`
+                : `确认码核验通过，已开始${ch.summary || '合并到主干'}。`)
+            : (isEn
+                ? `PIN verified, but merge failed: ${outcome?.error || 'unknown error'}.`
+                : `确认码通过，但发起合并失败：${outcome?.error || '请检查黑板状态'}。`)
+        return {
+          ok: true,
+          fastPath: 'l2_pin_matched',
+          provider: 'hub_pin_guard',
+          model: 'deterministic-1ms',
+          latencyMs: this.now() - t0,
+          userText,
+          spokenReply,
+          spokenChunks: splitIntoProgressiveTtsChunks(spokenReply),
+          action: { type: 'relay_settle', relayId: mergeRelayId, settleAction: 'merge', pinVerified: true },
+          execution: { executed: !dryRun && Boolean(outcome?.ok), dryRun, type: 'relay_settle', relayId: mergeRelayId, outcome },
           pinChallenge: null,
         }
       }
@@ -166,6 +221,24 @@ export const brainTurnMethods = {
     }
     if (pinVerdict.status === 'rejected') {
       const ch = pinVerdict.challenge
+      if (String(ch.code || '').startsWith('RELAY_MERGE:')) {
+        const spokenReply = isEn
+          ? `Cancelled merging ${ch.summary || 'the Blackboard branch'}. The isolated branch was left untouched.`
+          : `已取消${ch.summary || '合并到主干'}，独立分支保持原样不动。`
+        return {
+          ok: true,
+          fastPath: 'l2_pin_rejected',
+          provider: 'hub_pin_guard',
+          model: 'deterministic-1ms',
+          latencyMs: this.now() - t0,
+          userText,
+          spokenReply,
+          spokenChunks: splitIntoProgressiveTtsChunks(spokenReply),
+          action: { type: 'none', cancelledRelayMerge: true },
+          execution: { executed: false, cancelled: true, dryRun, type: 'relay_settle_cancel' },
+          pinChallenge: null,
+        }
+      }
       const cmdPayload = { type: 'deny', code: ch.code, agentId: ch.agentId, optionIndex: 4 }
       const outcome = dryRun ? null : this._queueScopedCommand(ch.hostId, cmdPayload, { member })
       const spokenReply = dryRun
@@ -441,9 +514,9 @@ export const brainTurnMethods = {
     }
 
     // Anti-expansion guard: NEVER let the Voice Brain LLM silently inflate a user's short spoken instruction
-    // into a long invented technical checklist when forwarding `send_prompt` or `create_task`!
+    // into a long invented technical checklist when forwarding `send_prompt`, `create_task`, or `relay_intervene`!
     let promptGuardMeta = null
-    if (action.type === 'send_prompt' || action.type === 'create_task') {
+    if (action.type === 'send_prompt' || action.type === 'create_task' || action.type === 'relay_intervene') {
       const candidatePrompt = String(action.prompt || action.text || '').trim()
       if (candidatePrompt) {
         const guarded = guardVoiceActionPrompt(candidatePrompt, userText, {
@@ -484,14 +557,23 @@ export const brainTurnMethods = {
       }
     }
 
-    const execution = this._executeValidatedAction(action, ctx, {
-      voiceSessionId: scopedSid,
-      dryRun,
-      l2Policy: prefs.l2Policy,
-      focusedApproval: activeFocus,
-      lang: effectiveLang,
-      member,
-    })
+    const execution = String(action?.type || '').startsWith('relay_')
+      ? await this._executeRelaySecretaryAction(action, ctx, {
+          voiceSessionId: scopedSid,
+          dryRun,
+          l2Policy: prefs.l2Policy,
+          lang: effectiveLang,
+          member,
+          userText,
+        })
+      : this._executeValidatedAction(action, ctx, {
+          voiceSessionId: scopedSid,
+          dryRun,
+          l2Policy: prefs.l2Policy,
+          focusedApproval: activeFocus,
+          lang: effectiveLang,
+          member,
+        })
     if (promptGuardMeta) {
       execution.promptGuarded = true
       execution.promptGuardReason = promptGuardMeta.reason

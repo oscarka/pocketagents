@@ -246,7 +246,7 @@ export function WalkCanvas({
         {!activeDraft && (
           <button
             type="button"
-            class={`walk-status-strip ${hubSummary.approvals.length > 0 ? 'has-approvals' : ''}`}
+            class={`walk-status-strip ${(hubSummary.approvals.length > 0 || (!isMemberRole && hubSummary.yellowRelayCount > 0)) ? 'has-approvals' : ''}`}
             onClick={e => {
               e.stopPropagation();
               onRunBriefingTurn();
@@ -257,6 +257,16 @@ export function WalkCanvas({
             </span>
             <span class="walk-strip-sep">·</span>
             <span>{`${hubSummary.runningCount} 个任务运行中`}</span>
+            {!isMemberRole && hubSummary.activeRelayCount > 0 && (
+              <span class="walk-strip-sep">·</span>
+            )}
+            {!isMemberRole && hubSummary.activeRelayCount > 0 && (
+              <span class={hubSummary.yellowRelayCount > 0 ? 'walk-strip-amber' : ''}>
+                {hubSummary.yellowRelayCount > 0
+                  ? `🟡 ${hubSummary.yellowRelayCount} 个黑板待拍板`
+                  : `🔁 ${hubSummary.activeRelayCount} 个双机黑板`}
+              </span>
+            )}
           </button>
         )}
 

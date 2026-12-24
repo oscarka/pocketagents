@@ -20,6 +20,7 @@ import {
   RelayGuardError,
   sanitizeSlug,
 } from './relay-store.js'
+import { evaluateRelayTrafficLight } from './relay-secretary.js'
 
 const TURN_TIMEOUT_MS = 8 * 60 * 1000 // 8 minutes genuine inactivity stall watchdog (when zero session progress)
 const STREAM_ERR_GRACE_MS = 30 * 1000 // 30s grace when idle on upstream stream error before fast-pausing
@@ -820,6 +821,13 @@ export class NativeRelayEngine {
         r.builder.sessionId = String(spawnRes.agentId)
       })
     }
+    this.store.recordEvent(freshRelay.id, {
+      level: 'info',
+      code: 'DISPATCH_SENT',
+      role: 'builder',
+      message: `已新建并唤醒开发机对话（${freshRelay.builder.hostName || freshRelay.builder.hostId}）`,
+      meta: { dispatchTag: freshRelay.status === RELAY_STATUS.SCOPING ? 'scope' : 'initial_builder' },
+    })
 
     this._notifyStateChanged('relay_started')
     return {
@@ -1645,7 +1653,14 @@ export class NativeRelayEngine {
       return null
     }
     const nextCount = Number(relay.turnProtocolHealCount || 0) + 1
-    const msg = `${role === 'verifier' ? '验收机' : '开发机'}回复遗漏标准交接格式（${reason || 'MISSING_BLOCK'}），已 0 轮次静默提醒补发，未打扰老板`
+    const reasonZhMap = {
+      MISSING_BLOCK: '缺少交接卡片',
+      INVALID_JSON: '格式解析失败',
+      MISSING_FIELDS: '缺少必填字段',
+      UNSUPPORTED_VERDICT: '验收结论无效',
+    }
+    const reasonLabel = reasonZhMap[String(reason || '').trim()] || '缺少交接卡片'
+    const msg = `${role === 'verifier' ? '验收机' : '开发机'}回复遗漏标准交接格式（${reasonLabel}），已 0 轮次静默提醒补发，未打扰老板`
     this.store.update(relay.id, r => {
       r.turnProtocolHealCount = nextCount
       r.metrics.autoHealCount = Number(r.metrics.autoHealCount || 0) + 1
@@ -2386,6 +2401,35 @@ export class NativeRelayEngine {
       relay.status !== RELAY_STATUS.CANCELLED &&
       !(relay.status === RELAY_STATUS.APPROVED && relay.completedAt > 0 && this.now() - relay.completedAt >= AUTO_SETTLE_AFTER_MS)
 
+    const liveApprovals = this._collectLiveApprovals(relay)
+    const isYellowStatus =
+      liveApprovals.length > 0 ||
+      relay.status === RELAY_STATUS.PAUSED_DISPUTE ||
+      relay.status === RELAY_STATUS.WAITING_SCOPE_CONFIRM ||
+      relay.status === RELAY_STATUS.PAUSED_MAX_ROUNDS ||
+      relay.status === RELAY_STATUS.ESCALATED_TO_HUMAN ||
+      relay.status === RELAY_STATUS.PAUSED_AUTH_OR_ENV ||
+      relay.status === RELAY_STATUS.PAUSED_TIMEOUT_OR_QUOTA ||
+      relay.status === RELAY_STATUS.PAUSED_MANUAL ||
+      relay.status === RELAY_STATUS.PAUSED_USER_TAKEOVER ||
+      relay.status === RELAY_STATUS.WAITING_HOST_ONLINE ||
+      (relay.status === RELAY_STATUS.APPROVED && !relay.cleanupStatus?.mergedToMain && relay.cleanupStatus?.mergeState !== 'merged' && relay.cleanupStatus?.mergeState !== 'merging')
+    const yellowTag = liveApprovals.length > 0
+      ? '待确认操作'
+      : relay.status === RELAY_STATUS.PAUSED_DISPUTE
+        ? '分歧待裁决'
+        : relay.status === RELAY_STATUS.WAITING_SCOPE_CONFIRM
+          ? '待确认范围'
+          : relay.status === RELAY_STATUS.APPROVED && isYellowStatus
+            ? '验完待拍板'
+            : relay.status === RELAY_STATUS.PAUSED_MAX_ROUNDS
+              ? '满轮待续'
+              : relay.status === RELAY_STATUS.ESCALATED_TO_HUMAN
+                ? '熔断待定夺'
+                : isYellowStatus
+                  ? '暂停待处理'
+                  : ''
+
     return {
       id: relay.id,
       title: relay.title,
@@ -2396,6 +2440,8 @@ export class NativeRelayEngine {
       mode: relay.mode,
       status: relay.status,
       isTopPinned,
+      trafficLight: isYellowStatus ? 'yellow' : 'green',
+      yellowTag,
       currentRound: relay.currentRound,
       maxRounds: relay.maxRounds,
       nextTurnRole: relay.nextTurnRole,
@@ -2418,7 +2464,7 @@ export class NativeRelayEngine {
       },
       lockedPassCount: (relay.lockedPasses || []).length,
       silentGuardCount: (relay.silentGuards || []).length,
-      pendingApprovalCount: this._collectLiveApprovals(relay).length,
+      pendingApprovalCount: liveApprovals.length,
       latestSummary: latestTurn?.summary || '',
       latestBlockingCount: latestReview?.blockingCount ?? null,
       hasVideo: Boolean(latestVideoTurn?.videoPath),
@@ -2628,7 +2674,7 @@ export class NativeRelayEngine {
         : null,
     }
 
-    return {
+    const detailPayload = {
       ...summary,
       gitRepoUrl: relay.gitRepoUrl,
       builder: { ...relay.builder },
@@ -2646,6 +2692,10 @@ export class NativeRelayEngine {
       turns,
       deliveryReport,
       diagnostics: this.store.getDiagnostics(relay.id, this.now()),
+    }
+    return {
+      ...detailPayload,
+      secretary: evaluateRelayTrafficLight(relay, detailPayload, this.now()),
     }
   }
 }
