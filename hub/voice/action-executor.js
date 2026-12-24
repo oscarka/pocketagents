@@ -1,6 +1,7 @@
 import { normalizeVoiceLang } from '../voice-harness.js'
 import { formatPinForSpeech, splitIntoProgressiveTtsChunks } from './audio-and-pin.js'
 import { buildAmbiguousApprovalsReply, computeDenyOptionIndex } from './approval-briefing.js'
+import { answerBlackboardQuestion, executeSecretaryDecision } from '../relay/relay-secretary.js'
 
 export const actionExecutorMethods = {
   resolveDraftAction({ voiceSessionId = 'default', action = 'confirm', dryRun = false, lang = '', member = null } = {}) {
@@ -72,6 +73,19 @@ export const actionExecutorMethods = {
 
     if (!type || type === 'none' || type === 'query_status' || type === 'inspect_session') {
       return { executed: false, type: type || 'none', dryRun }
+    }
+
+    if (type.startsWith('relay_')) {
+      if (member) {
+        return {
+          executed: false,
+          blockedByPolicy: 'member_forbidden',
+          type,
+          dryRun,
+          overrideReply: isEn ? 'Blackboard controls are admin-only.' : '双机黑板控制仅限管理员操作。',
+        }
+      }
+      return { executed: false, type, dryRun }
     }
 
     if (type === 'approve' || type === 'reject' || type === 'answer_question') {
@@ -363,5 +377,184 @@ export const actionExecutorMethods = {
     }
 
     return { executed: false, dryRun, type: 'none' }
+  },
+
+  async _executeRelaySecretaryAction(
+    action,
+    ctx,
+    { voiceSessionId = 'default', dryRun = false, l2Policy = 'pin', lang = 'zh', member = null, userText = '' } = {},
+  ) {
+    const scopedSid = this._scopeVoiceSessionId(voiceSessionId, member)
+    const isEn = normalizeVoiceLang(lang) === 'en'
+    const type = String(action?.type || '').trim().toLowerCase()
+
+    // Hard Member Isolation Firewall: shared family members NEVER see or touch admin relays!
+    if (member || ctx?.isMember) {
+      return {
+        executed: false,
+        blockedByPolicy: 'member_forbidden',
+        type,
+        dryRun,
+        overrideReply: isEn ? 'Blackboard controls are admin-only.' : '双机黑板管家仅限管理员使用。',
+      }
+    }
+
+    const relayEngine = this.hub?.nativeRelay || null
+    if (!relayEngine) {
+      return {
+        executed: false,
+        type,
+        dryRun,
+        overrideReply: isEn ? 'Blackboard engine is not active.' : '当前未启用双机黑板引擎。',
+      }
+    }
+
+    const relays = Array.isArray(ctx?.relays) ? ctx.relays : []
+    const topDecisionId = Array.isArray(ctx?.relayDecisions) ? (ctx.relayDecisions[0]?.relayId || '') : ''
+    const requestedId = String(action?.relayId || '').trim()
+    const targetCard =
+      (requestedId && relays.find(r => r.relayId === requestedId)) ||
+      (requestedId && relayEngine.store.get(requestedId) ? { relayId: requestedId, title: relayEngine.store.get(requestedId).title } : null) ||
+      (topDecisionId && relays.find(r => r.relayId === topDecisionId)) ||
+      relays.find(r => r.trafficLight === 'yellow') ||
+      relays[0] ||
+      null
+
+    if (type === 'relay_brief') {
+      const qa = await answerBlackboardQuestion({
+        relayEngine,
+        relayId: requestedId,
+        question: String(action?.prompt || userText || '').trim(),
+        voiceCopilot: null,
+        lang,
+        now: this.now(),
+      })
+      return {
+        executed: true,
+        dryRun,
+        type,
+        relayId: qa.relayId || '',
+        overrideReply: qa.answer,
+        relayDecision: qa.decision || null,
+      }
+    }
+
+    if (!targetCard?.relayId) {
+      return {
+        executed: false,
+        dryRun,
+        type,
+        overrideReply: isEn ? 'No active Blackboard relay task found.' : '当前没有找到正在运行的双机黑板任务。',
+      }
+    }
+
+    const relayId = targetCard.relayId
+    const relayObj = relayEngine.store.get(relayId)
+    const title = relayObj?.title || targetCard.title || relayId
+
+    // Hard L2 PIN Gate for voice-triggered Merge to main!
+    if (type === 'relay_settle') {
+      const settleAction = String(action?.settleAction || action?.action || '').trim().toLowerCase()
+      if (settleAction === 'merge') {
+        const mergeHostId = relayObj?.builder?.hostId || 'hub'
+        const mergeCode = `RELAY_MERGE:${relayId}`
+        const isLocked = this.pinStore.isApprovalLocked(mergeHostId, mergeCode)
+        if (l2Policy === 'screen_only' || isLocked) {
+          return {
+            executed: false,
+            blockedByPolicy: isLocked ? 'pin_locked' : 'screen_only',
+            riskLevel: 'L2',
+            type,
+            dryRun,
+            overrideReply: isLocked
+              ? (isEn
+                  ? `Voice merge for "${title}" is locked after 3 wrong PINs. Please confirm manually on your phone screen.`
+                  : `「${title}」的语音合并确认码已连续输错被锁定，请改在手机屏幕上手动点按确认合并。`)
+              : (isEn
+                  ? `Merging "${title}" to main is high-risk. Your safety policy requires tapping on your phone screen.`
+                  : `把「${title}」合并到主干属于关键高危操作，当前策略仅允许在手机屏幕手动点按确认。`),
+          }
+        }
+        const challenge = this.pinStore.issue(scopedSid, {
+          hostId: mergeHostId,
+          code: mergeCode,
+          agentId: relayId,
+          summary: isEn ? `merge Blackboard "${title}" to ${relayObj?.baseBranch || 'main'}` : `把黑板任务「${title}」合并到 ${relayObj?.baseBranch || 'main'}`,
+          reason: isEn ? 'Merging into main changes the primary branch' : '合并代码到主干分支属于关键高危操作',
+        })
+        return {
+          executed: false,
+          requiresPin: true,
+          riskLevel: 'L2',
+          type,
+          dryRun,
+          relayId,
+          pinChallenge: challenge,
+          overrideReply: isEn
+            ? `High-risk warning: about to merge "${title}" into ${relayObj?.baseBranch || 'main'}. Say PIN ${formatPinForSpeech(challenge.pin, 'en')} to confirm, or say cancel.`
+            : `高危操作预警：准备把「${title}」合并到 ${relayObj?.baseBranch || 'main'} 主干。请念出确认码 ${formatPinForSpeech(challenge.pin, 'zh')} 确认合并，或说取消。`,
+        }
+      }
+      if (!['archive', 'cleanup'].includes(settleAction)) {
+        return {
+          executed: false,
+          dryRun,
+          type,
+          overrideReply: isEn ? 'Please specify merge, archive, or cleanup.' : '请说明要合并到主干、归档，还是清理副本。',
+        }
+      }
+      if (dryRun) return { executed: false, dryRun: true, type, relayId, settleAction }
+      const res = await executeSecretaryDecision({
+        relayEngine,
+        hub: this.hub,
+        relayId,
+        action: settleAction,
+        source: 'voice_secretary',
+      })
+      return {
+        executed: Boolean(res?.ok),
+        dryRun: false,
+        type,
+        relayId,
+        outcome: res,
+        overrideReply: res?.ok
+          ? (isEn ? `Completed ${settleAction} for "${title}".` : (res.toast || `已完成「${title}」归档收尾。`))
+          : (res?.error || '归档收尾失败。'),
+      }
+    }
+
+    const actionMap = {
+      relay_confirm_scope: { action: 'confirm_scope', note: String(action?.prompt || action?.note || '').trim() },
+      relay_intervene: { action: 'intervene', note: String(action?.prompt || action?.note || '').trim() },
+      relay_extend: { action: 'extend', extraRounds: Number(action?.extraRounds) || 5, note: String(action?.prompt || action?.note || '').trim() },
+      relay_pause: { action: 'pause', note: String(action?.prompt || action?.note || '').trim() },
+      relay_resume: { action: 'resume', note: String(action?.prompt || action?.note || '').trim() },
+      relay_resolve_dispute: {
+        action: 'resolve_dispute',
+        side: String(action?.side || 'verifier').trim().toLowerCase(),
+        note: String(action?.prompt || action?.note || '').trim(),
+      },
+    }
+    const spec = actionMap[type]
+    if (!spec) return { executed: false, dryRun, type: 'none' }
+    if (dryRun) return { executed: false, dryRun: true, type, relayId, ...spec }
+
+    const res = await executeSecretaryDecision({
+      relayEngine,
+      hub: this.hub,
+      relayId,
+      ...spec,
+      source: 'voice_secretary',
+    })
+    return {
+      executed: Boolean(res?.ok),
+      dryRun: false,
+      type,
+      relayId,
+      outcome: res,
+      overrideReply: res?.ok
+        ? (res.toast || `已帮你处理黑板任务「${title}」。`)
+        : `黑板操作未执行：${res?.error || '请稍后重试'}`,
+    }
   },
 }

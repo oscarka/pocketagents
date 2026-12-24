@@ -2,10 +2,52 @@
  * Express-free HTTP route handler for PocketAgents Native Relay APIs (/api/relay/*).
  * Strictly invoked behind Hub's Owner/Admin authentication gate in hub/server.js.
  */
+import {
+  answerBlackboardQuestion,
+  buildBlackboardSecretaryBrief,
+  executeSecretaryDecision,
+} from './relay-secretary.js'
 
-export async function handleRelayApiRequest({ method, pathname, urlObj, body = {}, relayEngine }) {
+export async function handleRelayApiRequest({ method, pathname, urlObj, body = {}, relayEngine, voiceCopilot = null, hub = null }) {
   if (!relayEngine) {
     return { status: 503, json: { ok: false, error: 'Native relay engine not initialized' } }
+  }
+
+  // Super-Agent Blackboard Secretary endpoints (strictly behind Admin HUB_TOKEN)
+  if (method === 'GET' && pathname === '/api/relay/secretary/brief') {
+    const relayId = urlObj?.searchParams?.get('relayId') || ''
+    return {
+      status: 200,
+      json: buildBlackboardSecretaryBrief(relayEngine, { relayId }),
+    }
+  }
+  if (method === 'POST' && pathname === '/api/relay/secretary/ask') {
+    const out = await answerBlackboardQuestion({
+      relayEngine,
+      relayId: body?.relayId || '',
+      question: body?.question || body?.text || '',
+      voiceCopilot,
+      profileId: body?.profileId || '',
+      lang: body?.lang || 'zh',
+    })
+    return { status: out?.ok ? 200 : 400, json: out }
+  }
+  if (method === 'POST' && pathname === '/api/relay/secretary/decide') {
+    const out = await executeSecretaryDecision({
+      relayEngine,
+      hub: hub || relayEngine.hub,
+      relayId: body?.relayId || '',
+      action: body?.action || '',
+      side: body?.side || '',
+      note: body?.note || '',
+      extraRounds: body?.extraRounds,
+      confirmMerge: body?.confirmMerge === true,
+      approvalHostId: body?.approvalHostId || '',
+      approvalCode: body?.approvalCode || '',
+      approvalAgentId: body?.approvalAgentId || '',
+      source: body?.source || 'secretary_ui',
+    })
+    return { status: out?.ok ? 200 : 400, json: out }
   }
 
   if (method === 'GET' && pathname === '/api/relay/pair-plan') {
@@ -42,6 +84,12 @@ export async function handleRelayApiRequest({ method, pathname, urlObj, body = {
     const detail = relayEngine.getRelayDetail(relayId)
     if (!detail) return { status: 404, json: { ok: false, error: '找不到该双机闭环任务' } }
     return { status: 200, json: { ok: true, relay: detail } }
+  }
+
+  if (method === 'GET' && subAction === 'diagnostics') {
+    const diag = relayEngine.getRelayDiagnostics(relayId)
+    if (!diag) return { status: 404, json: { ok: false, error: '找不到该双机闭环任务' } }
+    return { status: 200, json: { ok: true, diagnostics: diag } }
   }
 
   if (method !== 'POST') {

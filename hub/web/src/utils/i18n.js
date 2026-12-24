@@ -2291,6 +2291,8 @@ const REGEX_ZH_TO_EN = [
   [/^⏭ 汇报最新进度 \((\d+) 审批 · (\d+) 运行中\)$/, '⏭ Briefing ($1 approvals · $2 running)'],
   [/^(\d+) 项待审批$/, '$1 pending approvals'],
   [/^(\d+) 个任务运行中$/, '$1 running'],
+  [/^🟡 (\d+) 个黑板待拍板$/, '🟡 $1 blackboard pending'],
+  [/^🔁 (\d+) 个双机黑板$/, '🔁 $1 blackboard active'],
   [/^就绪 · 后台常驻 · 常亮$/, 'Ready · Background · Awake'],
   [/^就绪 · 后台常驻$/, 'Ready · Background'],
   [/^就绪 · 常亮$/, 'Ready · Awake'],

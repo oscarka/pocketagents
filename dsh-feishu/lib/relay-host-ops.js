@@ -13,9 +13,35 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { findChromeBinary, findFfmpegBinary } from './relay-recorder.mjs'
 
 const execFileAsync = promisify(execFile)
+const RECORDER_SCRIPT_PATH = fileURLToPath(new URL('./relay-recorder.mjs', import.meta.url))
+
+export function detectRelayHostEnv() {
+  let chromeBin = ''
+  let ffmpegBin = ''
+  try {
+    chromeBin = findChromeBinary() || ''
+  } catch { }
+  try {
+    ffmpegBin = findFfmpegBinary() || ''
+  } catch { }
+  return {
+    chromeBin,
+    ffmpegBin,
+    recorderScriptPath: fs.existsSync(RECORDER_SCRIPT_PATH) ? RECORDER_SCRIPT_PATH : '',
+    nodeVersion: process.version || '',
+    platform: process.platform || '',
+  }
+}
+
+export function isIsolatedRelayWorkspacePath(candidatePath = '', homeDir = os.homedir()) {
+  const { worktreesRoot, workspacesRoot } = getAllowedRoots(homeDir)
+  return isPathStrictlyInside(candidatePath, worktreesRoot) || isPathStrictlyInside(candidatePath, workspacesRoot)
+}
 
 function sanitizeSlug(raw = '', fallback = 'repo') {
   const s = String(raw || '')
@@ -177,6 +203,7 @@ export async function relayPrepareWorktree({
       usedWorktree: false,
       worktreePath: cleanCwd,
       wasDirty: false,
+      hostEnv: detectRelayHostEnv(),
     }
   }
 
@@ -232,6 +259,8 @@ export async function relayPrepareWorktree({
       usedWorktree: true,
       worktreePath,
       repoRoot,
+      supportsHostGitPush: true,
+      hostEnv: detectRelayHostEnv(),
     }
   } catch (err) {
     return {
@@ -296,6 +325,7 @@ export async function relayPrepareVerifierWorkspace({
       ok: true,
       cwd: resolvedTarget,
       cloned: true,
+      hostEnv: detectRelayHostEnv(),
     }
   } catch (err) {
     const errText = `${err?.stderr || ''} ${err?.message || ''}`.trim()
@@ -315,6 +345,7 @@ export async function relayPrepareVerifierWorkspace({
           cwd: resolvedTarget,
           cloned: true,
           usedHttpsFallback: true,
+          hostEnv: detectRelayHostEnv(),
         }
       } catch {
         // Fall through to structured GIT_AUTH_REQUIRED error below
@@ -377,6 +408,77 @@ export async function relayCleanupWorkspace({
     return { ok: true, removed: cleanTarget, method: 'rm' }
   } catch (err) {
     return { ok: false, error: `清理目录失败：${err?.message || String(err)}` }
+  }
+}
+
+export async function relayPushBranch({
+  cwd = '',
+  branch = '',
+  homeDir = os.homedir(),
+} = {}) {
+  const cleanCwd = path.resolve(String(cwd || '').trim())
+  const cleanBranch = String(branch || '').trim()
+  if (!cleanCwd || !fs.existsSync(cleanCwd)) {
+    return { ok: false, code: 'CWD_MISSING', error: `推送目录不存在：${cwd}` }
+  }
+  if (!isSafeBranchName(cleanBranch)) {
+    return { ok: false, code: 'GIT_BRANCH_FORBIDDEN', error: `安全拦截：禁止后台推送主干或非法分支（${cleanBranch}）` }
+  }
+  // Confirm repo has origin remote and fetch HEAD sha
+  let repoRoot = ''
+  try {
+    const { stdout } = await runGit(['rev-parse', '--show-toplevel'], { cwd: cleanCwd, timeoutMs: 8000 })
+    repoRoot = String(stdout || '').trim()
+  } catch {
+    return { ok: false, code: 'NOT_A_GIT_REPO', error: '当前目录不是有效 Git 仓库，无法推送分支' }
+  }
+  // Safety: never push from outside an isolated worktree unless the checked-out branch explicitly matches cleanBranch
+  let headBranch = ''
+  let commitSha = ''
+  try {
+    const { stdout: bOut } = await runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: repoRoot, timeoutMs: 5000 })
+    headBranch = String(bOut || '').trim()
+    const { stdout: sOut } = await runGit(['rev-parse', '--short', 'HEAD'], { cwd: repoRoot, timeoutMs: 5000 })
+    commitSha = String(sOut || '').trim()
+  } catch {
+    headBranch = ''
+  }
+  if (headBranch && headBranch !== cleanBranch) {
+    return {
+      ok: false,
+      code: 'BRANCH_MISMATCH',
+      error: `当前检出分支（${headBranch}）与预期接力分支（${cleanBranch}）不一致，已拒绝推送`,
+    }
+  }
+  if (!isIsolatedRelayWorkspacePath(repoRoot, homeDir) && !headBranch) {
+    return {
+      ok: false,
+      code: 'UNSAFE_PUSH_DIR',
+      error: '非隔离目录且无法确认分支名，已拒绝后台推送',
+    }
+  }
+  try {
+    const { stderr } = await runGit(['push', '-u', 'origin', cleanBranch], {
+      cwd: repoRoot,
+      timeoutMs: 40_000,
+    })
+    const alreadyUpToDate = /everything up-to-date/i.test(String(stderr || ''))
+    return {
+      ok: true,
+      branch: cleanBranch,
+      commitSha,
+      alreadyUpToDate,
+    }
+  } catch (err) {
+    const errText = `${err?.stderr || ''} ${err?.message || ''}`.trim()
+    const isAuth = /(permission denied|authentication failed|could not read username|repository not found|host key verification failed|terminal prompts disabled)/i.test(errText)
+    return {
+      ok: false,
+      code: isAuth ? 'GIT_AUTH_REQUIRED' : 'GIT_PUSH_FAILED',
+      error: isAuth
+        ? '开发机缺少推送权限（请检查 SSH 密钥或 gh auth login）'
+        : `推送分支 ${cleanBranch} 失败：${errText.slice(0, 240)}`,
+    }
   }
 }
 

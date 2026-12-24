@@ -33,6 +33,60 @@ export const RELAY_STATUS = {
 export const AUTO_SETTLE_AFTER_MS = 24 * 60 * 60 * 1000
 export const MAX_STORED_RELAYS = 80
 export const MAX_TURNS_PER_RELAY = 60
+export const MAX_EVENTS_PER_RELAY = 160
+const MAX_ACTIVE_TURN_CREDIT_MS = 60 * 60 * 1000
+
+function createDefaultMetrics() {
+  return {
+    activeBuilderMs: 0,
+    activeVerifierMs: 0,
+    autoHealCount: 0,
+    streamAutoResumeCount: 0,
+    duplicateBlockedCount: 0,
+    hostGitPushCount: 0,
+    hostGitPushFailures: 0,
+    screenshotForwardCount: 0,
+    contextResetCount: 0,
+    pauseCount: 0,
+  }
+}
+
+export function formatDurationPlain(ms = 0) {
+  const safe = Math.max(0, Math.round(Number(ms) || 0))
+  if (safe < 1000) return '不足 1 秒'
+  const totalSec = Math.round(safe / 1000)
+  const hrs = Math.floor(totalSec / 3600)
+  const mins = Math.floor((totalSec % 3600) / 60)
+  const secs = totalSec % 60
+  if (hrs > 0) return mins > 0 ? `${hrs}小时${mins}分` : `${hrs}小时`
+  if (mins > 0) return secs > 0 ? `${mins}分${secs}秒` : `${mins}分钟`
+  return `${secs}秒`
+}
+
+function ensureRelayRuntimeFields(relay) {
+  if (!relay || typeof relay !== 'object') return relay
+  if (!Array.isArray(relay.events)) relay.events = []
+  if (!relay.metrics || typeof relay.metrics !== 'object') {
+    relay.metrics = createDefaultMetrics()
+  } else {
+    relay.metrics = { ...createDefaultMetrics(), ...relay.metrics }
+  }
+  if (!Array.isArray(relay.pendingHumanNotes)) relay.pendingHumanNotes = []
+  if (typeof relay.turnProtocolHealCount !== 'number') relay.turnProtocolHealCount = 0
+  if (typeof relay.turnStreamAutoResumeCount !== 'number') relay.turnStreamAutoResumeCount = 0
+  if (typeof relay.lastDispatchFingerprint !== 'string') relay.lastDispatchFingerprint = ''
+  if (typeof relay.lastDispatchedAt !== 'number') relay.lastDispatchedAt = 0
+  if (relay.builder && typeof relay.builder === 'object') {
+    if (!Array.isArray(relay.builder.sessionChain)) relay.builder.sessionChain = []
+    if (typeof relay.builder.turnCountInSession !== 'number') relay.builder.turnCountInSession = 0
+    if (typeof relay.builder.isGitRepo !== 'boolean') relay.builder.isGitRepo = true
+  }
+  if (relay.verifier && typeof relay.verifier === 'object') {
+    if (!Array.isArray(relay.verifier.sessionChain)) relay.verifier.sessionChain = []
+    if (typeof relay.verifier.turnCountInSession !== 'number') relay.verifier.turnCountInSession = 0
+  }
+  return relay
+}
 
 export class RelayGuardError extends Error {
   constructor(code, message, details = {}) {
@@ -122,7 +176,7 @@ export class NativeRelayStore {
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8'))
       const list = Array.isArray(parsed?.relays) ? parsed.relays : []
       for (const item of list) {
-        if (item?.id) this.relays.set(String(item.id), item)
+        if (item?.id) this.relays.set(String(item.id), ensureRelayRuntimeFields(item))
       }
     } catch {
       // Ignore corrupt file on startup
@@ -230,7 +284,11 @@ export class NativeRelayStore {
         cwd: String(builder.cwd || ''),
         worktreePath: String(builder.worktreePath || ''),
         usedWorktree: Boolean(builder.usedWorktree),
+        isGitRepo: builder.isGitRepo !== false,
         sessionId: String(builder.sessionId || ''),
+        sessionChain: [],
+        turnCountInSession: 0,
+        hostEnv: builder.hostEnv && typeof builder.hostEnv === 'object' ? { ...builder.hostEnv } : null,
         pendingTag: `[Relay:${id}:builder]`,
         prepared: Boolean(builder.prepared),
       },
@@ -243,6 +301,9 @@ export class NativeRelayStore {
         clonedPath: String(verifier.clonedPath || ''),
         autoClonePlanned: Boolean(verifier.autoClonePlanned),
         sessionId: String(verifier.sessionId || ''),
+        sessionChain: [],
+        turnCountInSession: 0,
+        hostEnv: verifier.hostEnv && typeof verifier.hostEnv === 'object' ? { ...verifier.hostEnv } : null,
         pendingTag: `[Relay:${id}:verifier]`,
         prepared: Boolean(verifier.prepared),
         verifyMode: String(verifier.verifyMode || 'auto'),
@@ -255,6 +316,13 @@ export class NativeRelayStore {
       },
       lockedPasses: [],
       silentGuards: [],
+      events: [],
+      metrics: createDefaultMetrics(),
+      pendingHumanNotes: [],
+      turnProtocolHealCount: 0,
+      turnStreamAutoResumeCount: 0,
+      lastDispatchFingerprint: '',
+      lastDispatchedAt: 0,
       dispute: null,
       pauseReason: '',
       pauseCode: '',
@@ -282,13 +350,165 @@ export class NativeRelayStore {
       updatedAt: ts,
     }
     this.relays.set(id, relay)
+    this.recordEvent(
+      id,
+      {
+        level: 'info',
+        code: 'RELAY_CREATED',
+        role: 'system',
+        round: 0,
+        message: `创建黑板任务（${relay.mode === 'same_host' ? '本机双开' : '双机协作'} · 上限 ${relay.maxRounds} 轮${relay.autoApproveSafeCommands ? ' · 隔离安全免审批' : ''}）`,
+      },
+      { persist: false },
+    )
     this._prune()
     this.persist()
     return relay
   }
 
   get(id) {
-    return this.relays.get(String(id || '').trim()) || null
+    const r = this.relays.get(String(id || '').trim()) || null
+    return r ? ensureRelayRuntimeFields(r) : null
+  }
+
+  recordEvent(
+    id,
+    { level = 'info', code = '', role = 'system', round = null, message = '', meta = null } = {},
+    { persist = true } = {},
+  ) {
+    const relay = this.get(id)
+    if (!relay) return null
+    const now = this.now()
+    const cleanLevel = ['info', 'warn', 'error', 'guard'].includes(level) ? level : 'info'
+    const entry = {
+      id: `ev-${now.toString(36)}-${randomBytes(2).toString('hex')}`,
+      ts: now,
+      level: cleanLevel,
+      code: String(code || 'EVENT').trim().toUpperCase().slice(0, 48),
+      role: String(role || 'system').trim().slice(0, 20),
+      round: typeof round === 'number' ? round : Number(relay.currentRound || 0),
+      message: String(message || '').trim().slice(0, 320),
+      ...(meta && typeof meta === 'object' ? { meta } : {}),
+    }
+    relay.events.push(entry)
+    if (relay.events.length > MAX_EVENTS_PER_RELAY) {
+      relay.events = relay.events.slice(-MAX_EVENTS_PER_RELAY)
+    }
+    relay.updatedAt = now
+    if (persist) this.persist()
+    return entry
+  }
+
+  incrementMetric(id, key, delta = 1, { persist = false } = {}) {
+    const relay = this.get(id)
+    if (!relay || !key) return 0
+    const cur = Number(relay.metrics?.[key] || 0)
+    const next = cur + Number(delta || 0)
+    relay.metrics[key] = next
+    if (persist) this.persist()
+    return next
+  }
+
+  addPendingHumanNote(id, text, { source = 'intervene', addedRounds = 0, persist = true } = {}) {
+    const relay = this.get(id)
+    const clean = String(text || '').trim().slice(0, 600)
+    if (!relay || !clean) return null
+    const now = this.now()
+    const recentDup = (relay.pendingHumanNotes || []).find(
+      n => n && n.text === clean && now - Number(n.at || 0) <= 5000,
+    )
+    if (!recentDup) {
+      relay.humanNotes.push({
+        text: clean,
+        ...(addedRounds > 0 ? { addedRounds } : {}),
+        at: now,
+      })
+      relay.pendingHumanNotes.push({
+        text: clean,
+        source: String(source || 'intervene'),
+        at: now,
+      })
+      if (relay.pendingHumanNotes.length > 8) {
+        relay.pendingHumanNotes = relay.pendingHumanNotes.slice(-8)
+      }
+      this.recordEvent(
+        id,
+        {
+          level: 'info',
+          code: 'BOSS_NOTE_QUEUED',
+          role: 'human',
+          message: `已登记老板最新指示（重派绝不丢失）：${clean.slice(0, 120)}`,
+        },
+        { persist: false },
+      )
+    }
+    relay.updatedAt = now
+    if (persist) this.persist()
+    return relay
+  }
+
+  getPendingHumanNoteText(relay) {
+    if (!relay) return ''
+    const list = Array.isArray(relay.pendingHumanNotes) ? relay.pendingHumanNotes : []
+    const texts = list.map(n => String(n?.text || '').trim()).filter(Boolean)
+    return texts.join('\n')
+  }
+
+  clearPendingHumanNotes(id, consumedByRole = '', { persist = false } = {}) {
+    const relay = this.get(id)
+    if (!relay || !Array.isArray(relay.pendingHumanNotes) || relay.pendingHumanNotes.length === 0) return false
+    const count = relay.pendingHumanNotes.length
+    relay.pendingHumanNotes = []
+    this.recordEvent(
+      id,
+      {
+        level: 'info',
+        code: 'BOSS_NOTE_CONSUMED',
+        role: consumedByRole || 'system',
+        message: `${consumedByRole === 'verifier' ? '验收机' : '开发机'}已完成本轮并消化 ${count} 条老板指示`,
+      },
+      { persist: false },
+    )
+    if (persist) this.persist()
+    return true
+  }
+
+  rotateRoleSession(id, role, { reason = '长对话自动换清爽新会话', nextSessionId = '' } = {}) {
+    const relay = this.get(id)
+    if (!relay) return null
+    const slot = role === 'verifier' ? relay.verifier : relay.builder
+    if (!slot) return null
+    const now = this.now()
+    if (slot.sessionId) {
+      slot.sessionChain.push({
+        sessionId: slot.sessionId,
+        hostId: slot.hostId,
+        harness: slot.harness,
+        model: slot.model || '',
+        turnsCompleted: Number(slot.turnCountInSession || 0),
+        archivedAt: now,
+        reason: String(reason || '').slice(0, 140),
+      })
+      if (slot.sessionChain.length > 12) {
+        slot.sessionChain = slot.sessionChain.slice(-12)
+      }
+    }
+    slot.sessionId = String(nextSessionId || '')
+    slot.turnCountInSession = 0
+    relay.metrics.contextResetCount = Number(relay.metrics.contextResetCount || 0) + 1
+    this.recordEvent(
+      id,
+      {
+        level: 'guard',
+        code: 'CONTEXT_RESET_HANDOFF',
+        role,
+        message: `${role === 'verifier' ? '验收机' : '开发机'}已自动切换为全新清爽会话接棒（保留分支、代码与已锁定通过项）：${reason}`,
+      },
+      { persist: false },
+    )
+    relay.updatedAt = now
+    this.persist()
+    return relay
   }
 
   listAll() {
@@ -363,15 +583,28 @@ export class NativeRelayStore {
       relay.contract.nonGoals = normalizeStringList(nonGoals)
     }
     if (String(note || '').trim()) {
-      relay.humanNotes.push({ text: String(note).trim().slice(0, 600), at: this.now() })
+      this.addPendingHumanNote(id, note, { source: 'confirm_scope', persist: false })
     }
     relay.contract.confirmed = true
     relay.status = RELAY_STATUS.ACTIVE
     relay.nextTurnRole = 'builder'
+    relay.turnProtocolHealCount = 0
+    relay.turnStreamAutoResumeCount = 0
     relay.activeTurnStartedAt = this.now()
     relay.lastActivityAt = this.now()
     relay.pauseReason = ''
     relay.pauseCode = ''
+    this.recordEvent(
+      id,
+      {
+        level: 'info',
+        code: 'SCOPE_CONFIRMED',
+        role: 'human',
+        round: 0,
+        message: `老板已确认改造范围（${relay.contract.acceptanceCriteria.length} 条验收标准，${relay.contract.nonGoals.length} 条不做清单）`,
+      },
+      { persist: false },
+    )
     relay.updatedAt = this.now()
     this.persist()
     return relay
@@ -418,9 +651,16 @@ export class NativeRelayStore {
     if (cleanSha) relay.lastCommitSha = cleanSha
 
     relay.currentRound += 1
-    relay.lastActivityAt = this.now()
+    const now = this.now()
+    const elapsedTurnMs = Math.max(0, Math.min(MAX_ACTIVE_TURN_CREDIT_MS, now - Number(relay.activeTurnStartedAt || now)))
+    relay.metrics.activeBuilderMs = Number(relay.metrics.activeBuilderMs || 0) + elapsedTurnMs
+    relay.builder.turnCountInSession = Number(relay.builder.turnCountInSession || 0) + 1
+    relay.turnProtocolHealCount = 0
+    relay.turnStreamAutoResumeCount = 0
+    this.clearPendingHumanNotes(id, 'builder', { persist: false })
+    relay.lastActivityAt = now
     relay.turns.push({
-      id: `trn-${this.now().toString(36)}-${randomBytes(2).toString('hex')}`,
+      id: `trn-${now.toString(36)}-${randomBytes(2).toString('hex')}`,
       round: relay.currentRound,
       role: 'builder',
       kind: 'handoff',
@@ -431,8 +671,21 @@ export class NativeRelayStore {
       changedFiles: normalizeStringList(changedFiles, 30, 160),
       buildStatus: String(buildStatus || '').trim().slice(0, 160),
       verificationHint: String(verificationHint || '').trim().slice(0, 320),
-      at: this.now(),
+      durationMs: elapsedTurnMs,
+      at: now,
     })
+    this.recordEvent(
+      id,
+      {
+        level: 'info',
+        code: 'HANDOFF_ACCEPTED',
+        role: 'builder',
+        round: relay.currentRound,
+        message: `第 ${relay.currentRound} 轮开发交棒成功（耗时 ${formatDurationPlain(elapsedTurnMs)}${cleanSha ? ` · ${cleanSha}` : ''}）：${String(summary || '').slice(0, 100)}`,
+        meta: { commitSha: cleanSha, durationMs: elapsedTurnMs },
+      },
+      { persist: false },
+    )
     if (relay.turns.length > MAX_TURNS_PER_RELAY) {
       relay.turns = relay.turns.slice(-MAX_TURNS_PER_RELAY)
     }
@@ -494,6 +747,17 @@ export class NativeRelayStore {
           at: this.now(),
         })
         if (relay.silentGuards.length > 20) relay.silentGuards = relay.silentGuards.slice(-20)
+        this.recordEvent(
+          id,
+          {
+            level: 'guard',
+            code: 'EVIDENCE_REQUIRED',
+            role: 'verifier',
+            round: relay.currentRound + 1,
+            message: msg,
+          },
+          { persist: false },
+        )
         relay.activeTurnStartedAt = this.now()
         relay.updatedAt = this.now()
         this.persist()
@@ -522,7 +786,14 @@ export class NativeRelayStore {
     }
 
     relay.currentRound += 1
-    relay.lastActivityAt = this.now()
+    const reviewNow = this.now()
+    const elapsedReviewMs = Math.max(0, Math.min(MAX_ACTIVE_TURN_CREDIT_MS, reviewNow - Number(relay.activeTurnStartedAt || reviewNow)))
+    relay.metrics.activeVerifierMs = Number(relay.metrics.activeVerifierMs || 0) + elapsedReviewMs
+    relay.verifier.turnCountInSession = Number(relay.verifier.turnCountInSession || 0) + 1
+    relay.turnProtocolHealCount = 0
+    relay.turnStreamAutoResumeCount = 0
+    this.clearPendingHumanNotes(id, 'verifier', { persist: false })
+    relay.lastActivityAt = reviewNow
 
     // Guard 2: P2-only cannot block -> auto-approve!
     let finalVerdict = rawVerdict === 'approve' ? 'approve' : 'request_changes'
@@ -598,6 +869,17 @@ export class NativeRelayStore {
       relay.pauseReason = autoApprovedReason
       relay.lastBlockingCount = 0
       relay.staleRejectStreak = 0
+      this.recordEvent(
+        id,
+        {
+          level: 'info',
+          code: autoApprovedReason ? 'P2_AUTO_APPROVED' : 'REVIEW_APPROVED',
+          role: 'verifier',
+          round: relay.currentRound,
+          message: autoApprovedReason || `第 ${relay.currentRound} 轮验收全部达标通过（本轮耗时 ${formatDurationPlain(elapsedReviewMs)}）`,
+        },
+        { persist: false },
+      )
       relay.updatedAt = this.now()
       this.persist()
       return {
@@ -638,6 +920,18 @@ export class NativeRelayStore {
 
     relay.nextTurnRole = 'builder'
     relay.activeTurnStartedAt = this.now()
+    this.recordEvent(
+      id,
+      {
+        level: 'warn',
+        code: 'REVIEW_REJECTED',
+        role: 'verifier',
+        round: relay.currentRound,
+        message: `第 ${relay.currentRound} 轮验收打回 ${blockingIssues.length} 项阻塞问题（耗时 ${formatDurationPlain(elapsedReviewMs)}，截图 ${normScreens.length} 张）`,
+        meta: { blockingCount: blockingIssues.length, screenshotsCount: normScreens.length },
+      },
+      { persist: false },
+    )
     relay.updatedAt = this.now()
     this.persist()
     return {
@@ -703,9 +997,11 @@ export class NativeRelayStore {
       relay.contract.nonGoals = normalizeStringList([...relay.contract.nonGoals, addNonGoal])
     }
     if (String(note || '').trim()) {
-      relay.humanNotes.push({ text: String(note).trim().slice(0, 600), addedRounds: add, at: this.now() })
+      this.addPendingHumanNote(id, note, { source: 'extend', addedRounds: add, persist: false })
     }
     relay.staleRejectStreak = 0
+    relay.turnProtocolHealCount = 0
+    relay.turnStreamAutoResumeCount = 0
     relay.pauseCode = ''
     relay.pauseReason = ''
     relay.pauseDetail = ''
@@ -716,6 +1012,16 @@ export class NativeRelayStore {
     if (relay.nextTurnRole !== 'builder' && relay.nextTurnRole !== 'verifier') {
       relay.nextTurnRole = 'builder'
     }
+    this.recordEvent(
+      id,
+      {
+        level: 'info',
+        code: 'ROUNDS_EXTENDED',
+        role: 'human',
+        message: `追加 ${add} 轮（上限提升至 ${relay.maxRounds} 轮）${String(note || '').trim() ? ` · 附带指示：${String(note).trim().slice(0, 80)}` : ''}`,
+      },
+      { persist: false },
+    )
     relay.activeTurnStartedAt = this.now()
     relay.lastActivityAt = this.now()
     relay.updatedAt = this.now()
@@ -731,6 +1037,17 @@ export class NativeRelayStore {
     relay.pauseReason = String(reason || '').slice(0, 320)
     relay.pauseDetail = String(detail || '').slice(0, 500)
     relay.waitingForHostId = String(waitingForHostId || '')
+    relay.metrics.pauseCount = Number(relay.metrics.pauseCount || 0) + 1
+    this.recordEvent(
+      id,
+      {
+        level: status === RELAY_STATUS.PAUSED_MANUAL ? 'info' : 'warn',
+        code: `PAUSED_${String(code || 'MANUAL').toUpperCase()}`.slice(0, 48),
+        role: relay.nextTurnRole || 'system',
+        message: String(reason || '已暂停').slice(0, 240),
+      },
+      { persist: false },
+    )
     relay.updatedAt = this.now()
     this.persist()
     return relay
@@ -800,6 +1117,84 @@ export class NativeRelayStore {
     this.relays.delete(id)
     this.persist()
     return true
+  }
+
+  getDiagnostics(id, now = this.now()) {
+    const relay = this.get(id)
+    if (!relay) return null
+    const endTs = relay.settledAt || relay.completedAt || now
+    const totalElapsedMs = Math.max(0, endTs - Number(relay.createdAt || endTs))
+    const m = relay.metrics || createDefaultMetrics()
+    const inFlightMs =
+      (relay.status === RELAY_STATUS.ACTIVE || relay.status === RELAY_STATUS.SCOPING)
+      && Number(relay.activeTurnStartedAt || 0) > 0
+        ? Math.max(0, Math.min(4 * 60 * 60 * 1000, now - Number(relay.activeTurnStartedAt)))
+        : 0
+    const activeBuilderMs = Math.max(0, Number(m.activeBuilderMs || 0)) + (relay.nextTurnRole !== 'verifier' ? inFlightMs : 0)
+    const activeVerifierMs = Math.max(0, Number(m.activeVerifierMs || 0)) + (relay.nextTurnRole === 'verifier' ? inFlightMs : 0)
+    const activeWorkMs = Math.min(totalElapsedMs || activeBuilderMs + activeVerifierMs, activeBuilderMs + activeVerifierMs)
+    const waitingOrIdleMs = Math.max(0, totalElapsedMs - activeWorkMs)
+    const events = Array.isArray(relay.events) ? relay.events : []
+    const summary = {
+      relayId: relay.id,
+      title: relay.title,
+      project: relay.project,
+      status: relay.status,
+      mode: relay.mode,
+      currentRound: relay.currentRound,
+      maxRounds: relay.maxRounds,
+      totalElapsedMs,
+      activeWorkMs,
+      activeBuilderMs,
+      activeVerifierMs,
+      waitingOrIdleMs,
+      autoHealCount: Number(m.autoHealCount || 0),
+      streamAutoResumeCount: Number(m.streamAutoResumeCount || 0),
+      duplicateBlockedCount: Number(m.duplicateBlockedCount || 0),
+      hostGitPushCount: Number(m.hostGitPushCount || 0),
+      hostGitPushFailures: Number(m.hostGitPushFailures || 0),
+      screenshotForwardCount: Number(m.screenshotForwardCount || 0),
+      contextResetCount: Number(m.contextResetCount || 0),
+      pauseCount: Number(m.pauseCount || 0),
+      silentGuardCount: (relay.silentGuards || []).length,
+      pendingHumanNotesCount: (relay.pendingHumanNotes || []).length,
+      builderSessionsCount: (relay.builder?.sessionChain?.length || 0) + (relay.builder?.sessionId ? 1 : 0),
+      verifierSessionsCount: (relay.verifier?.sessionChain?.length || 0) + (relay.verifier?.sessionId ? 1 : 0),
+      totalEvents: events.length,
+    }
+
+    const fmtTs = ts => {
+      try {
+        const d = new Date(ts)
+        if (Number.isNaN(d.getTime())) return String(ts || '')
+        const pad = n => String(n).padStart(2, '0')
+        const offMin = -d.getTimezoneOffset()
+        const sign = offMin >= 0 ? '+' : '-'
+        const offH = Math.floor(Math.abs(offMin) / 60)
+        const offM = Math.abs(offMin) % 60
+        const tz = offM ? `UTC${sign}${offH}:${pad(offM)}` : `UTC${sign}${offH}`
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${tz}`
+      } catch {
+        return String(ts || '')
+      }
+    }
+    const lines = [
+      `# 黑板黑匣子诊断报告 · ${relay.title}`,
+      `- 任务 ID：${relay.id} · 项目：${relay.project} · 状态：${relay.status}（${relay.currentRound}/${relay.maxRounds} 轮）`,
+      `- 协作双机：开发=${relay.builder?.hostName || relay.builder?.hostId}（${relay.builder?.harness}） ⇄ 验收=${relay.verifier?.hostName || relay.verifier?.hostId}（${relay.verifier?.harness}）`,
+      `- 耗时拆解：总耗时 ${formatDurationPlain(totalElapsedMs)} ｜ 实际干活 ${formatDurationPlain(activeWorkMs)}（开发 ${formatDurationPlain(activeBuilderMs)} + 验收 ${formatDurationPlain(activeVerifierMs)}）｜ 等待/暂停 ${formatDurationPlain(waitingOrIdleMs)}`,
+      `- 稳固护栏统计：防重复派发拦下 ${summary.duplicateBlockedCount} 次 · 0轮自愈 ${summary.autoHealCount} 次 · 断流自动续写 ${summary.streamAutoResumeCount} 次 · 后台代推 ${summary.hostGitPushCount} 次（失败 ${summary.hostGitPushFailures} 次）· 跨机传报错图 ${summary.screenshotForwardCount} 张 · 自动换清爽会话 ${summary.contextResetCount} 次 · 暂停 ${summary.pauseCount} 次`,
+      ...(relay.pauseReason ? [`- 最近暂停原因：[${relay.pauseCode || 'PAUSED'}] ${relay.pauseReason}`] : []),
+      '',
+      '## 关键事件时间线（最近 40 条）',
+      ...events.slice(-40).map(ev => `- [${fmtTs(ev.ts)}] [${ev.level.toUpperCase()}/${ev.code}] R${ev.round} (${ev.role}) ${ev.message}`),
+    ]
+
+    return {
+      summary,
+      events: events.slice(-80),
+      exportText: lines.join('\n'),
+    }
   }
 
   autoSettleExpired(now = this.now()) {

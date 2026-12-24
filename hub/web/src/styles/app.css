@@ -7116,8 +7116,10 @@
     .walk-status-strip {
       display: inline-flex;
       align-items: center;
+      flex-wrap: wrap;
+      max-width: 100%;
       align-self: flex-start;
-      gap: 7px;
+      gap: 6px;
       padding: 6px 12px;
       border-radius: 999px;
       background: var(--walk-pill-bg);

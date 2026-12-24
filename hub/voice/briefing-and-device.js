@@ -8,6 +8,7 @@ import {
   validateHumanApprovalExplanation,
 } from './approval-briefing.js'
 import { buildDynamicVoiceContext } from './context-and-router.js'
+import { buildBlackboardSecretaryBrief } from '../relay/relay-secretary.js'
 
 export const briefingAndDeviceMethods = {
   async explainApprovalForVoice(approval = null, { profileId = '', timeoutMs = 2800, lang = 'zh' } = {}) {
@@ -316,6 +317,46 @@ export const briefingAndDeviceMethods = {
           title: task.title,
         },
         expectReply: expectsDecision,
+      }
+    }
+
+    if (kind === 'relay_decision') {
+      if (member) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: isEn ? 'Blackboard briefings are admin-only.' : '黑板管家播报仅限管理员使用。',
+          latencyMs: this.now() - t0,
+        }
+      }
+      const brief = buildBlackboardSecretaryBrief(this.hub?.nativeRelay, { relayId: agentId || '', now: this.now() })
+      const top = brief.yellowDecisions?.[0] || null
+      if (!top) {
+        const calm = isEn
+          ? 'All Blackboard relays are running smoothly with no pending decisions.'
+          : brief.overviewText || '当前黑板任务一切平稳，没有需要你拍板的事项。'
+        return {
+          ok: true,
+          kind: 'relay_decision',
+          latencyMs: this.now() - t0,
+          spokenReply: calm,
+          spokenChunks: splitIntoProgressiveTtsChunks(calm),
+          expectReply: false,
+          relayBrief: brief,
+        }
+      }
+      const spokenReply = isEn
+        ? `Blackboard decision needed for ${sanitizeTextForVoiceBriefing(top.title, 36)}: ${sanitizeTextForVoiceBriefing(top.whyPlain || top.headline, 120)}`
+        : `黑板管家提醒，「${sanitizeTextForVoiceBriefing(top.title, 26)}」等你拍板：${sanitizeTextForVoiceBriefing(top.headline, 90)} ${sanitizeTextForVoiceBriefing(top.recommendation || '', 80)}`
+      return {
+        ok: true,
+        kind: 'relay_decision',
+        latencyMs: this.now() - t0,
+        spokenReply,
+        spokenChunks: splitIntoProgressiveTtsChunks(spokenReply),
+        expectReply: true,
+        relayDecision: top,
+        relayBrief: brief,
       }
     }
 

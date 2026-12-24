@@ -3612,6 +3612,8 @@ export function createHubServer({
           urlObj,
           body,
           relayEngine: nativeRelay,
+          voiceCopilot,
+          hub,
         })
       }
 

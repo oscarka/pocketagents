@@ -11,10 +11,12 @@ import { gzip } from 'node:zlib'
 const gzipAsync = promisify(gzip)
 import { checkAccessibilityPermission, getTurboNativeBinaryPath, TurboController } from '../../dsh-turbo/index.js'
 import {
+  isIsolatedRelayWorkspacePath,
   relayCheckGit,
   relayCleanupWorkspace,
   relayPrepareVerifierWorkspace,
   relayPrepareWorktree,
+  relayPushBranch,
   relayRecordUi,
 } from './relay-host-ops.js'
 import {
@@ -628,6 +630,7 @@ export class HubAgent {
     this.deletedAgyIds = new Set()
     this.pendingUserPrompts = new Map()
     this.sessionModelOverrides = new Map()
+    this.relaySafeSessions = new Map()
     this.sessionRefPathCache = new Map()
     this.lastStatsAt = 0
     this.lastAckedBridgeStateSig = ''
@@ -2580,6 +2583,7 @@ export class HubAgent {
         bridgeState.memberWorkspaces = {}
       }
       bridgeState.supportsMemberIsolation = true
+      bridgeState.supportsRelayHostPush = true
       const adminOnlyTasks = (bridgeState.tasks || []).filter(t => !t?.ownerMemberId)
       const adminOnlyApprovals = (bridgeState.approvals || []).filter(a => !a?.ownerMemberId)
       bridgeState.taskCount = adminOnlyTasks.length
@@ -2797,6 +2801,7 @@ export class HubAgent {
                     workspaces: outboundBridgeState.workspaces,
                     memberWorkspaces: outboundBridgeState.memberWorkspaces,
                     supportsMemberIsolation: Boolean(outboundBridgeState.supportsMemberIsolation),
+                    supportsRelayHostPush: Boolean(outboundBridgeState.supportsRelayHostPush),
                     modelCatalog: outboundBridgeState.modelCatalog,
                     antigravityPlugins: outboundBridgeState.antigravityPlugins,
                     pocketagentsPlugins: Array.isArray(outboundBridgeState.pocketagentsPlugins)
@@ -3213,9 +3218,50 @@ export class HubAgent {
     }
   }
 
+  registerRelaySafeSession(agentId = '', cmd = null, homeDir = undefined) {
+    const cleanId = String(agentId || '').trim()
+    if (!cleanId || !cmd || typeof cmd !== 'object') return false
+    if (cmd._sharedDesktopBypass || cmd.ownerMemberId) return false
+    if (!cmd.fromRelay || !cmd.relayAutoApproveSafe) return false
+    const root = String(cmd.relayWorktreeRoot || '').trim()
+    if (!root || !isIsolatedRelayWorkspacePath(root, homeDir)) return false
+    this.relaySafeSessions.set(cleanId, {
+      relayIsolatedRoot: root,
+      relayId: String(cmd.relayId || ''),
+      registeredAt: Date.now(),
+    })
+    while (this.relaySafeSessions.size > 64) {
+      const oldest = this.relaySafeSessions.keys().next().value
+      if (!oldest) break
+      this.relaySafeSessions.delete(oldest)
+    }
+    return true
+  }
+
   resolvePolicyStoreForSession(agentId = '', cwd = '') {
     const sharedOwner = this.memberIsolation?.getSharedSessionOwner?.(agentId, cwd) || null
     if (!sharedOwner) {
+      const cleanId = String(agentId || '').trim()
+      const relaySafe = cleanId ? this.relaySafeSessions?.get(cleanId) : null
+      if (relaySafe?.relayIsolatedRoot && this.permissionPolicyStore) {
+        const baseStore = this.permissionPolicyStore
+        const isolatedRoot = relaySafe.relayIsolatedRoot
+        return {
+          isMember: false,
+          disabled: false,
+          policyStore: {
+            evaluateApproval: (req = {}) =>
+              baseStore.evaluateApproval({
+                ...req,
+                relayIsolatedRoot: isolatedRoot,
+              }),
+            recordAutoApproval: (...args) => baseStore.recordAutoApproval?.(...args),
+            getPublicState: (...args) => baseStore.getPublicState?.(...args),
+          },
+          confinedWorkspaceRoot: '',
+          relayIsolatedRoot: isolatedRoot,
+        }
+      }
       return {
         isMember: false,
         disabled: false,
@@ -4442,6 +4488,9 @@ export class HubAgent {
           if (requestedModel && targetId) {
             this.sessionModelOverrides.set(targetId, requestedModel)
           }
+          if (targetId && cmd.fromRelay) {
+            this.registerRelaySafeSession(targetId, cmd)
+          }
 
           if (isAntigravityIdeSessionId(targetId)) {
             const sess = (this.cachedAgySessions || []).find(s => s.id === targetId)
@@ -4655,11 +4704,19 @@ export class HubAgent {
                 fetchImpl: this.fetch,
                 acpClient: this.agyAcpClient,
                 disableGuiFallback: Boolean(cmd._sharedDesktopBypass),
-                onSessionCreated: cmd._onSessionCreated || null,
+                onSessionCreated: cmd.fromRelay
+                  ? (createdId) => {
+                      if (createdId) this.registerRelaySafeSession(createdId, cmd)
+                      cmd._onSessionCreated?.(createdId)
+                    }
+                  : (cmd._onSessionCreated || null),
               },
             )
             if (agyRes?.agentId && requestedNewModel) {
               this.sessionModelOverrides.set(agyRes.agentId, requestedNewModel)
+            }
+            if (agyRes?.agentId && cmd.fromRelay) {
+              this.registerRelaySafeSession(agyRes.agentId, cmd)
             }
             return {
               ...agyRes,
@@ -4678,13 +4735,25 @@ export class HubAgent {
               model: requestedNewModel,
               imagePaths,
               execImpl: this.execImpl,
-              ...(cmd._onSessionCreated ? { onSessionCreated: cmd._onSessionCreated } : {}),
+              ...(cmd.fromRelay
+                ? {
+                    onSessionCreated: (createdId) => {
+                      if (createdId) this.registerRelaySafeSession(createdId, cmd)
+                      cmd._onSessionCreated?.(createdId)
+                    },
+                  }
+                : cmd._onSessionCreated
+                  ? { onSessionCreated: cmd._onSessionCreated }
+                  : {}),
             })
             this.logger?.log?.(
               `[dsh-feishu] ${extNewRes?.ok ? '✅' : '⚠️'} ${extAdapter.label || extAdapter.id} new_session result -> ok=${extNewRes?.ok} id=${extNewRes?.agentId || ''} msg=${extNewRes?.message || extNewRes?.error || ''}`,
             )
             if (extNewRes?.agentId && requestedNewModel) {
               this.sessionModelOverrides.set(extNewRes.agentId, requestedNewModel)
+            }
+            if (extNewRes?.agentId && cmd.fromRelay) {
+              this.registerRelaySafeSession(extNewRes.agentId, cmd)
             }
             return {
               ...extNewRes,
@@ -4708,10 +4777,16 @@ export class HubAgent {
             if (hlNewRes?.agentId && requestedNewModel) {
               this.sessionModelOverrides.set(hlNewRes.agentId, requestedNewModel)
             }
+            if (hlNewRes?.agentId && cmd.fromRelay) {
+              this.registerRelaySafeSession(hlNewRes.agentId, cmd)
+            }
             return {
               ...hlNewRes,
               ...(savedFiles.length > 0 ? { savedAttachments: savedFiles.map(f => ({ name: f.name, path: f.preferredPath })) } : {}),
             }
+          }
+          if (bridgeNewRes?.agentId && cmd.fromRelay) {
+            this.registerRelaySafeSession(bridgeNewRes.agentId, cmd)
           }
           return {
             ...bridgeNewRes,
@@ -5010,6 +5085,12 @@ export class HubAgent {
             targetPath: cmd.targetPath,
             repoCwd: cmd.repoCwd,
             kind: cmd.kind,
+          })
+        }
+        case 'relay_git_push': {
+          return await relayPushBranch({
+            cwd: cmd.cwd,
+            branch: cmd.branch,
           })
         }
         case 'relay_record_ui': {

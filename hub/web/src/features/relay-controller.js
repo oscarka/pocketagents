@@ -49,9 +49,25 @@ function ensureRelayI18nRegistered() {
     '收起': 'Collapse',
     '展开': 'Expand',
     '详情': 'Details',
+    '🧠 黑板大管家': '🧠 Blackboard Manager',
+    '🎙 语音问': '🎙 Ask by Voice',
+    '💡 管家建议': '💡 Manager Advice',
+    '🔍 卡在哪了？': '🔍 What’s Stuck?',
+    '✨ 目前成果？': '✨ Progress So Far?',
+    '🛡 护栏干了啥？': '🛡 Guard Actions?',
+    '问管家': 'Ask',
+    '查询中…': 'Checking…',
+    '⚡ 黑匣子直答': '⚡ Black-Box Direct',
+    '🧠 云端大脑总结': '🧠 Cloud Summary',
+    '📋 复制完整黑匣子诊断单': '📋 Copy Black-Box Report',
+    '展开排查 ▾': 'Inspect ▾',
+    '收起 ▴': 'Collapse ▴',
+    '管家拍板': 'Manager',
   });
   registerPatternZhToEn([
     [/^📜 接力轨迹（共 (\d+) 条）$/, '📜 Relay Timeline ($1 turns)'],
+    [/^🔍 运转黑匣子日志（(\d+) 条）$/, '🔍 Black-Box Diagnostics ($1 events)'],
+    [/^🟡 管家待拍板 · (.+)$/, '🟡 Needs Decision · $1'],
     [/^🛡 后台静默护栏已触发 (\d+) 次（不白烧轮次）$/, '🛡 Silent Guards Triggered $1x (No Rounds Wasted)'],
     [/^(\d+) \/ (\d+) 轮$/, 'Round $1 / $2'],
     [/^🎬 第 (\d+) 轮操作录屏$/, '🎬 Round $1 Operation Recording'],
@@ -120,7 +136,7 @@ export function createNativeRelayController(deps = {}) {
   let selectedVerifierHostId = '';
   let selectedMaxRounds = 10;
   let selectedStartMode = 'auto';
-  let autoApproveSafe = false;
+  let autoApproveSafe = true;
   let draftSourceChat = null;
   let lastPairPlan = null;
   let lastPairPlanKey = '';
@@ -134,6 +150,11 @@ export function createNativeRelayController(deps = {}) {
   let extendPreset = 10;
   let showGuardDetails = false;
   let showChangedFiles = false;
+  let showDiagnostics = false;
+  let showAllDiagEvents = false;
+  let secretaryAnswer = null; // { question, answer, mode, at }
+  let secretaryAsking = false;
+  let secretaryPendingConfirmId = '';
   let refreshInFlight = false;
   let lastRefreshAt = 0;
   let lastRefreshedSig = '';
@@ -413,6 +434,12 @@ export function createNativeRelayController(deps = {}) {
             <button type="button" class="nr-chip ${selectedStartMode === 'direct' ? 'selected' : ''}" onclick="selectRelayStartMode('direct')">直接开跑第 1 轮</button>
           </div>
         </div>
+        <div class="nr-adjust-row">
+          <div class="nr-adjust-label">🛡 隔离区半夜免打扰</div>
+          <div class="nr-adjust-chips">
+            <button type="button" class="nr-chip ${autoApproveSafe ? 'selected' : ''}" onclick="toggleRelayAutoApproveSafe()">${autoApproveSafe ? '✓ 已开启：隔离区常规测试免弹窗（删库/推主干仍拦截）' : '已关闭：每步命令均弹手机审批'}</button>
+          </div>
+        </div>
       </div>
     ` : '';
 
@@ -607,7 +634,8 @@ export function createNativeRelayController(deps = {}) {
             ? '待第 1 轮交棒后自动 clone 并新建验收对话'
             : '待第 1 轮交棒后自动唤醒';
 
-      const bSummary = bTask ? formatLiveSubSnippet(bTask, bFallback) : bFallback;
+      const staleDisputeBuilderOutput = bActive && bTask?.status !== 'running' && /分歧|裁决|dispute/i.test(String(bTask?.lastOutput || ''));
+      const bSummary = (bTask && !staleDisputeBuilderOutput) ? formatLiveSubSnippet(bTask, bFallback) : bFallback;
       const vSummary = vTask ? formatLiveSubSnippet(vTask, vFallback) : vFallback;
 
       const bHostLabel = shortOf(r.builder?.hostId, r.builder?.hostName, '开发机');
@@ -639,7 +667,9 @@ export function createNativeRelayController(deps = {}) {
             <div class="nr-group-meta">
               <span>📁 ${esc(r.project)}${esc(modeTag)}</span>
               <span>·</span>
-              <span class="nr-group-cta">${r.pendingApprovalCount > 0 ? `⚠️ ${r.pendingApprovalCount} 条待审批` : '进总览 & 看录屏 ›'}</span>
+              ${r.trafficLight === 'yellow' && r.yellowTag
+                ? `<span class="nr-group-yellow-pill">🟡 管家待拍板 · ${esc(r.yellowTag)}</span>`
+                : `<span class="nr-group-cta">${r.pendingApprovalCount > 0 ? `⚠️ ${r.pendingApprovalCount} 条待审批` : '进总览 & 看录屏 ›'}</span>`}
             </div>
           </div>
           ${pauseStripHtml}
@@ -757,6 +787,9 @@ export function createNativeRelayController(deps = {}) {
     lastRefreshedSig = '';
     lastRenderedStageSig = '';
     showChangedFiles = false;
+    secretaryAnswer = null;
+    secretaryAsking = false;
+    secretaryPendingConfirmId = '';
     deferredStageRefresh = false;
     updateChatReturnBanner();
     const stage = documentRef?.getElementById('relayFullscreen');
@@ -893,6 +926,148 @@ export function createNativeRelayController(deps = {}) {
   function toggleChangedFiles() {
     showChangedFiles = !showChangedFiles;
     renderRelayStage({ force: true });
+  }
+
+  function toggleDiagnostics() {
+    showDiagnostics = !showDiagnostics;
+    if (!showDiagnostics) showAllDiagEvents = false;
+    renderRelayStage({ force: true });
+  }
+
+  function toggleDiagnosticsAll() {
+    showAllDiagEvents = !showAllDiagEvents;
+    renderRelayStage({ force: true });
+  }
+
+  async function askRelaySecretary(presetQuestion = '') {
+    if (!activeRelayId || secretaryAsking) return;
+    const inputEl = documentRef?.getElementById('relaySecretaryInput');
+    const q = String(presetQuestion || inputEl?.value || '').trim();
+    if (!q) {
+      showToast('请先输入想问管家的问题，或点上方快捷问题');
+      return;
+    }
+    if (!presetQuestion && inputEl) inputEl.value = '';
+    secretaryAsking = true;
+    renderRelayStage({ force: true });
+    try {
+      const res = await apiJson('/api/relay/secretary/ask', {
+        method: 'POST',
+        body: JSON.stringify({
+          relayId: activeRelayId,
+          question: q,
+          lang: getLangPref() === 'en' ? 'en' : 'zh',
+        }),
+      });
+      if (res?.ok && res.answer) {
+        secretaryAnswer = {
+          question: q,
+          answer: res.answer,
+          mode: res.mode || 'deterministic',
+          at: Date.now(),
+        };
+      } else {
+        showToast('❌ 管家暂时没听清：' + (res?.error || '请重试'));
+      }
+    } catch (err) {
+      showToast('❌ 提问失败：' + (err?.message || '网络异常'));
+    } finally {
+      secretaryAsking = false;
+      renderRelayStage({ force: true });
+    }
+  }
+
+  async function runRelaySecretaryDecision(optionIndex = 0) {
+    if (!activeRelayId) return;
+    const sec = activeRelayDetail?.secretary || null;
+    const opts = Array.isArray(sec?.decision?.options) ? sec.decision.options : [];
+    const opt = opts[Number(optionIndex)] || null;
+    if (!opt) return;
+    if (opt.requiresConfirm && secretaryPendingConfirmId !== opt.id) {
+      secretaryPendingConfirmId = opt.id;
+      showToast('⚠️ 关键操作：请再点一次确认执行');
+      renderRelayStage({ force: true });
+      return;
+    }
+    secretaryPendingConfirmId = '';
+    try {
+      const res = await apiJson('/api/relay/secretary/decide', {
+        method: 'POST',
+        body: JSON.stringify({
+          relayId: activeRelayId,
+          action: opt.action,
+          ...(opt.payload || {}),
+          ...(opt.action === 'merge' ? { confirmMerge: true } : {}),
+          source: 'secretary_ui',
+        }),
+      });
+      if (res?.ok) {
+        secretaryAnswer = null;
+        if (res.relay) activeRelayDetail = res.relay;
+        showToast(res.toast || '✅ 管家已按你的决定执行');
+        await refreshActiveRelay({ force: true });
+        await fetchState();
+        renderAll();
+      } else {
+        showToast('❌ ' + (res?.error || '管家执行失败'));
+      }
+    } catch (err) {
+      showToast('❌ 执行失败：' + (err?.message || '网络异常'));
+    }
+  }
+
+  function openRelayVoiceSecretary() {
+    closeRelayStage();
+    if (typeof window !== 'undefined') {
+      if (typeof window.openWalkMode === 'function') {
+        window.openWalkMode();
+      } else if (typeof window.switchTab === 'function') {
+        window.switchTab('ai');
+      }
+    }
+  }
+
+  function formatDurationShort(ms = 0) {
+    const safe = Math.max(0, Math.round(Number(ms) || 0));
+    if (safe < 1000) return '<1秒';
+    const sec = Math.round(safe / 1000);
+    const hrs = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const remSec = sec % 60;
+    if (hrs > 0) return mins > 0 ? `${hrs}小时${mins}分` : `${hrs}小时`;
+    if (mins > 0) return remSec > 0 ? `${mins}分${remSec}秒` : `${mins}分`;
+    return `${remSec}秒`;
+  }
+
+  async function copyRelayDiagnostics() {
+    const r = activeRelayDetail;
+    const text = String(r?.diagnostics?.exportText || '').trim();
+    if (!text) {
+      showToast('暂无可复制的诊断日志');
+      return;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('📋 已复制黑匣子诊断报告');
+        return;
+      }
+    } catch { }
+    try {
+      if (documentRef) {
+        const ta = documentRef.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        documentRef.body.appendChild(ta);
+        ta.select();
+        documentRef.execCommand('copy');
+        ta.remove();
+        showToast('📋 已复制黑匣子诊断报告');
+      }
+    } catch {
+      showToast('复制失败，请手动展开查看');
+    }
   }
 
   function openRelayScreenshot(index = 0) {
@@ -1181,6 +1356,12 @@ export function createNativeRelayController(deps = {}) {
       liveApprovals.length,
       showGuardDetails ? 1 : 0,
       showChangedFiles ? 1 : 0,
+      showDiagnostics ? 1 : 0,
+      showAllDiagEvents ? 1 : 0,
+      secretaryAsking ? 1 : 0,
+      secretaryAnswer?.at || 0,
+      secretaryPendingConfirmId || '',
+      r.diagnostics?.summary?.totalEvents || 0,
       latestVideoObj?.videoPath || '',
       reportShots.length,
       r.cleanupStatus?.mergedToMain ? 1 : 0,
@@ -1240,8 +1421,74 @@ export function createNativeRelayController(deps = {}) {
 
     const blocks = [];
 
-    // 1. Live inline approval card (prevents strict-mode deadlock!)
-    if (liveApprovals.length > 0) {
+    // 0. Super-Agent Blackboard Manager Card (plain-Chinese digest + Yellow-Light 1-tap decision + instant Q&A)
+    const sec = r.secretary || null;
+    if (sec) {
+      const isYellowSec = sec.trafficLight === 'yellow';
+      const dec = sec.decision || null;
+      const decOpts = Array.isArray(dec?.options) ? dec.options : [];
+      blocks.push(`
+        <div class="nr-card nr-sec-card ${isYellowSec ? 'is-yellow' : 'is-green'}" data-nr-secretary-card="1">
+          <div class="nr-sec-head">
+            <div class="nr-sec-head-left">
+              <span class="nr-sec-title">🧠 黑板大管家</span>
+              <span class="nr-sec-pill ${isYellowSec ? 'is-yellow' : 'is-green'}">${esc(sec.badgeLabel || (isYellowSec ? '🟡 待拍板' : '🟢 自动巡航中'))}</span>
+            </div>
+            <button type="button" class="nr-sec-voice-btn" onclick="openRelayVoiceSecretary()">🎙 语音问</button>
+          </div>
+          <div class="nr-sec-headline">${esc(sec.headline || '')}</div>
+          ${dec ? `
+            <div class="nr-sec-advice">
+              ${(dec.kind === 'dispute' || dec.kind === 'live_approval') && dec.whyPlain ? `
+                <div class="nr-sec-claims">${esc(dec.whyPlain).replace(/\n/g, '<br>')}</div>
+              ` : ''}
+              <div class="nr-sec-advice-title">💡 管家建议</div>
+              <div class="nr-sec-advice-body">${esc(dec.recommendation || dec.whyPlain || '')}</div>
+              ${decOpts.length > 0 ? `
+                <div class="nr-btn-row nr-sec-dec-row">
+                  ${decOpts.map((opt, idx) => {
+                    const isArmed = opt.requiresConfirm && secretaryPendingConfirmId === opt.id;
+                    const isPrimaryFull = decOpts.length >= 3 && idx === 0;
+                    const cls = opt.tone === 'danger'
+                      ? 'danger'
+                      : opt.tone === 'primary'
+                        ? 'primary'
+                        : opt.tone === 'amber'
+                          ? 'amber'
+                          : opt.tone === 'teal'
+                            ? 'teal'
+                            : '';
+                    const armedLabel = opt.confirmLabel || `⚠️ 再点一次确认：${opt.label}`;
+                    return `<button type="button" class="nr-btn nr-sec-dec-btn ${isPrimaryFull || isArmed ? 'is-full' : ''} ${isArmed ? 'amber' : cls}" data-sec-opt="${esc(opt.id || String(idx))}" onclick="runRelaySecretaryDecision(${idx})">${esc(isArmed ? armedLabel : opt.label)}</button>`;
+                  }).join('')}
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+          <div class="nr-sec-chips">
+            <button type="button" class="nr-sec-chip" onclick="askRelaySecretary('现在卡在哪了？帮我查黑匣子')">🔍 卡在哪了？</button>
+            <button type="button" class="nr-sec-chip" onclick="askRelaySecretary('帮我总结目前成果和修了哪些坑')">✨ 目前成果？</button>
+            <button type="button" class="nr-sec-chip" onclick="askRelaySecretary('黑板护栏刚才都帮我干了啥？')">🛡 护栏干了啥？</button>
+          </div>
+          <div class="nr-sec-ask-row">
+            <input id="relaySecretaryInput" class="nr-sec-input" type="text" placeholder="问进度、分歧或黑匣子（只答不改代码）" onkeydown="if(event.key==='Enter'){event.preventDefault();askRelaySecretary();}" />
+            <button type="button" class="nr-sec-send-btn" onclick="askRelaySecretary()">${secretaryAsking ? '查询中…' : '问管家'}</button>
+          </div>
+          ${secretaryAnswer ? `
+            <div class="nr-sec-answer" data-nr-secretary-answer="1">
+              <div class="nr-sec-answer-q">
+                <span>你问：${esc(secretaryAnswer.question)}</span>
+                <span class="nr-sec-mode-tag">${secretaryAnswer.mode === 'cloud_grounded' ? '🧠 云端大脑总结' : '⚡ 黑匣子直答'}</span>
+              </div>
+              <div class="nr-sec-answer-body">${esc(secretaryAnswer.answer)}</div>
+            </div>
+          ` : ''}
+        </div>
+      `);
+    }
+
+    // 1. Live inline approval card (fallback only when Secretary card isn't already gating it)
+    if (liveApprovals.length > 0 && sec?.decision?.kind !== 'live_approval') {
       const ap = liveApprovals[0];
       const who = ap.role === 'verifier' ? '验收机' : '开发机';
       blocks.push(`
@@ -1277,8 +1524,8 @@ export function createNativeRelayController(deps = {}) {
       `);
     }
 
-    // 3. Dispute ruling card (two AIs disagree -> Boss 1-tap verdict)
-    if (r.status === 'PAUSED_DISPUTE' && r.dispute) {
+    // 3. Dispute ruling card (rendered as fallback only when Secretary card isn't already showing the dispute ruling)
+    if (r.status === 'PAUSED_DISPUTE' && r.dispute && sec?.decision?.kind !== 'dispute') {
       blocks.push(`
         <div class="nr-card dispute">
           <div style="font-size:14px;font-weight:800;color:#1e40af;">⚖️ 开发机与验收机有分歧，请你 1 秒拍板</div>
@@ -1508,13 +1755,13 @@ export function createNativeRelayController(deps = {}) {
       }
     }
 
-    // 8. Quiet collapsible guard log
+    // 8. Quiet collapsible guard log (0-round silent rescues)
     if (silentGuards.length > 0) {
       const lastG = silentGuards[silentGuards.length - 1];
       blocks.push(`
         <div class="nr-quiet-guard" onclick="toggleRelayGuardDetails()" style="cursor:pointer;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span>🛡 后台静默护栏已触发 ${silentGuards.length} 次（不白烧轮次）</span>
+            <span>🛡 后台静默自救 ${silentGuards.length} 次（0 轮次修复，未打扰你）</span>
             <span style="color:#2563eb;font-weight:700;">${showGuardDetails ? '收起' : '详情'}</span>
           </div>
           ${showGuardDetails
@@ -1538,6 +1785,119 @@ export function createNativeRelayController(deps = {}) {
               </div>
             `;
           }).join('')}
+        </div>
+      `);
+    }
+
+    // 10. Black-Box Diagnostics Drawer (always available for post-mortem inspection & one-tap copy)
+    const diag = r.diagnostics || null;
+    if (diag && diag.summary) {
+      const ds = diag.summary;
+      const diagEvents = Array.isArray(diag.events) ? diag.events : [];
+      const shieldCount =
+        (ds.duplicateBlockedCount || 0) +
+        (ds.autoHealCount || 0) +
+        (ds.streamAutoResumeCount || 0) +
+        (ds.hostGitPushCount || 0) +
+        (ds.screenshotForwardCount || 0) +
+        (ds.contextResetCount || 0);
+      const levelTone = lvl =>
+        lvl === 'error' ? 'err' : lvl === 'warn' ? 'warn' : lvl === 'guard' ? 'guard' : 'info';
+      const diagCodeLabelMap = {
+        RELAY_CREATED: '启动闭环',
+        WORKTREE_PREPARED: '隔离就绪',
+        SCOPE_CONFIRMED: '确认范围',
+        DISPATCH_SENT: '派发指令',
+        DISPATCH_SKIPPED_RUNNING: '防重拦截',
+        DISPATCH_DEDUPED: '防重去重',
+        DISPATCH_LOCKED_RACE: '并发拦截',
+        INTERVENE_QUEUED_WHILE_RUNNING: '插话排队',
+        EXTEND_RACE_DEDUPED: '并发合并',
+        BOSS_NOTE_QUEUED: '记下插话',
+        BOSS_NOTE_CONSUMED: '落实插话',
+        STREAM_CRASH_AUTO_RESUME: '断流续写',
+        PROTOCOL_SELF_HEAL: '0轮自愈',
+        AUTO_HEAL_AFTER_RETRY: '重试自愈',
+        HOST_GIT_PUSH_OK: '后台代推',
+        HOST_GIT_PUSH_FAILED: '代推失败',
+        HOST_GIT_PUSH_SKIPPED: '跳过代推',
+        HOST_GIT_PUSH_LEGACY_FALLBACK: '旧端兼容',
+        SCREENSHOTS_FORWARDED: '跨机传图',
+        SCREENSHOT_FORWARDED: '跨机传图',
+        CONTEXT_RESET_HANDOFF: '清爽换棒',
+        CONTEXT_RESET: '清爽换棒',
+        HANDOFF_ACCEPTED: '开发交棒',
+        REVIEW_REJECTED: '验收打回',
+        REVIEW_APPROVED: '验收通过',
+        EVIDENCE_REQUIRED: '证据补全',
+        EVIDENCE_REJECTED: '证据补全',
+        P2_CANNOT_BLOCK: '小瑕放行',
+        ROUNDS_EXTENDED: '追加续轮',
+        EXTENDED: '追加续轮',
+        PAUSED: '安全暂停',
+        MANUAL_PAUSE: '手动暂停',
+        HOST_OFFLINE: '电脑离线',
+        USER_TAKEOVER: '人工接管',
+        TURN_TIMEOUT: '本轮超时',
+        STREAM_INTERRUPTED: '连接中断',
+        QUOTA_EXCEEDED: '额度受限',
+        GIT_AUTH_REQUIRED: '缺少授权',
+        MISSING_HANDOFF: '缺交棒单',
+        MISSING_REVIEW: '缺验收单',
+        DISPUTE_OPENED: '分歧待裁',
+        DISPUTE_RESOLVED: '分歧已裁',
+        MERGED_TO_MAIN: '已并主干',
+        SETTLED: '已归档',
+        SECRETARY_DECISION_APPLIED: '管家拍板',
+      };
+      const formatDiagCode = code => diagCodeLabelMap[String(code || '').trim()] || String(code || '事件');
+      const fmtClock = ts => {
+        try {
+          const d = new Date(ts);
+          return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+        } catch {
+          return '';
+        }
+      };
+      blocks.push(`
+        <div class="nr-card nr-diag-card" data-nr-diag-card="1">
+          <button type="button" class="nr-diag-head" onclick="toggleRelayDiagnostics()">
+            <span class="nr-diag-head-title">🔍 运转黑匣子日志（${diagEvents.length} 条）</span>
+            <span class="nr-diag-head-toggle">${showDiagnostics ? '收起 ▴' : '展开排查 ▾'}</span>
+          </button>
+          <div class="nr-diag-strip">
+            <span>总耗时 <strong>${esc(formatDurationShort(ds.totalElapsedMs))}</strong></span>
+            <span>干活 <strong>${esc(formatDurationShort(ds.activeWorkMs))}</strong></span>
+            <span>等待 <strong>${esc(formatDurationShort(ds.waitingOrIdleMs))}</strong></span>
+            <span>全程护栏 <strong>${shieldCount}次</strong></span>
+          </div>
+          ${showDiagnostics ? `
+            <div class="nr-diag-metrics">
+              <div class="nr-diag-pill">防重派 <strong>${ds.duplicateBlockedCount || 0}</strong></div>
+              <div class="nr-diag-pill">0轮自愈 <strong>${ds.autoHealCount || 0}</strong></div>
+              <div class="nr-diag-pill">断流续写 <strong>${ds.streamAutoResumeCount || 0}</strong></div>
+              <div class="nr-diag-pill">后台代推 <strong>${ds.hostGitPushCount || 0}</strong></div>
+              <div class="nr-diag-pill">跨机传图 <strong>${ds.screenshotForwardCount || 0}</strong></div>
+              <div class="nr-diag-pill">清爽换棒 <strong>${ds.contextResetCount || 0}</strong></div>
+            </div>
+            <div class="nr-diag-events">
+              ${[...diagEvents].reverse().slice(0, showAllDiagEvents ? 40 : 8).map(ev => `
+                <div class="nr-diag-row">
+                  <span class="nr-diag-time">${esc(fmtClock(ev.ts))}</span>
+                  <span class="nr-diag-badge is-${levelTone(ev.level)}">${esc(formatDiagCode(ev.code))}</span>
+                  <span class="nr-diag-msg">${esc(ev.message)}</span>
+                </div>
+              `).join('') || '<div class="nr-diag-empty">暂无事件记录</div>'}
+            </div>
+            ${diagEvents.length > 8 ? `
+              <button type="button" class="nr-diag-more-btn" onclick="toggleRelayDiagnosticsAll()">
+                ${showAllDiagEvents ? '收起至最近 8 条 ▴' : `展开查看全部 ${diagEvents.length} 条记录 ▾`}
+              </button>
+            ` : ''}
+            <div class="nr-btn-row" style="margin-top:4px;">
+              <button type="button" class="nr-btn teal nr-diag-copy-btn" onclick="copyRelayDiagnostics()">📋 复制完整黑匣子诊断单</button>
+            </div>
+          ` : ''}
         </div>
       `);
     }
@@ -1827,6 +2187,12 @@ export function createNativeRelayController(deps = {}) {
     returnToRelayOverview,
     toggleGuardDetails,
     toggleChangedFiles,
+    toggleDiagnostics,
+    toggleDiagnosticsAll,
+    copyRelayDiagnostics,
+    askRelaySecretary,
+    runRelaySecretaryDecision,
+    openRelayVoiceSecretary,
     openRelayScreenshot,
     openRelayLivePreview,
     openRelayExtendSheet,
