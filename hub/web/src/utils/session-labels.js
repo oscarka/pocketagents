@@ -292,3 +292,74 @@ export function isHostLiveOnline(host) {
   if (!host || typeof host !== 'object') return false;
   return host.online !== false && host.activelyConnected !== false;
 }
+
+/**
+ * Determine whether a given AI harness can actually create new sessions on `host`:
+ * - `'ready'`: confirmed installed/live on the host
+ * - `'unavailable'`: confirmed NOT installed or cannot create sessions on this host
+ * - `'unknown'`: host did not report health metadata for this harness (e.g. legacy daemon or DSH CLI)
+ */
+export function getHostHarnessAvailability(host, harnessId = '', { isMember = false } = {}) {
+  const id = String(harnessId || '').trim().toLowerCase();
+  if (!host || !id) return 'unknown';
+  const bridge = host.bridgeState || {};
+
+  if (id === 'antigravity-ide') {
+    const agySt = bridge.antigravityStatus;
+    if (agySt && typeof agySt === 'object') {
+      if (agySt.hasLiveRpc || agySt.mode === 'connect-rpc' || agySt.mode === 'acp') {
+        return 'ready';
+      }
+      if (agySt.hasCli && agySt.cliAuthenticated !== false) {
+        return 'ready';
+      }
+      // Shared members cannot fall back to desktop GUI AppleScript injection
+      if (isMember) {
+        return 'unavailable';
+      }
+      if (agySt.hasDesktopApp || agySt.mode === 'desktop-only') {
+        return 'ready';
+      }
+      return 'unavailable';
+    }
+    const tasks = Array.isArray(bridge.tasks) ? bridge.tasks : [];
+    if (tasks.some(t => t?.harness === 'antigravity-ide')) return 'ready';
+    return 'unknown';
+  }
+
+  if (id === 'dsh') {
+    if (bridge.dshDesktopBridge?.active) return 'ready';
+    const tasks = Array.isArray(bridge.tasks) ? bridge.tasks : [];
+    if (tasks.some(t => t?.harness === 'dsh')) return 'ready';
+    return 'unknown';
+  }
+
+  const declared = Array.isArray(bridge.harnesses) ? bridge.harnesses : [];
+  const entry = declared.find(h => {
+    const hid = typeof h === 'string' ? h : (h?.id || h?.harness || '');
+    return String(hid).trim().toLowerCase() === id;
+  });
+  if (entry) {
+    if (typeof entry === 'string') return 'ready';
+    if (entry.capabilities && typeof entry.capabilities.canCreateSession === 'boolean') {
+      if (!entry.capabilities.canCreateSession) return 'unavailable';
+      if (id === 'workbuddy' && entry.hasBinary === false && entry.attachedDesktop === false) {
+        return 'unavailable';
+      }
+      return 'ready';
+    }
+    if (typeof entry.hasBinary === 'boolean') {
+      if (entry.hasBinary) return 'ready';
+      if (id === 'workbuddy' && entry.attachedDesktop === true) return 'ready';
+      return 'unavailable';
+    }
+    if (typeof entry.installed === 'boolean') {
+      return entry.installed ? 'ready' : 'unavailable';
+    }
+    return 'ready';
+  }
+
+  const tasks = Array.isArray(bridge.tasks) ? bridge.tasks : [];
+  if (tasks.some(t => t?.harness === id)) return 'ready';
+  return 'unknown';
+}

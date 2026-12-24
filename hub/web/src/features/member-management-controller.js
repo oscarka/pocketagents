@@ -1,6 +1,6 @@
 import { esc, escJsStr, escUriJsStr, formatTime } from '../utils/format.ts';
 import { renderQrCodeSvg } from '../utils/qrcode.js';
-import { isHostLiveOnline } from '../utils/session-labels.js';
+import { getHostHarnessAvailability, isHostLiveOnline } from '../utils/session-labels.js';
 import { applyLangToDom, registerExactZhToEn, registerPatternZhToEn } from '../utils/i18n.js';
 
 let memberI18nRegistered = false;
@@ -85,6 +85,7 @@ function ensureMemberI18nRegistered() {
     '收起 ▴': 'Hide ▴',
     '展开 ▾': 'Show ▾',
     '移除后对方立即下线，随时可恢复、把历史对话移交给你，或彻底清除不留残留。': 'Removed members lose access immediately. Restore anytime, transfer chats to Admin, or purge permanently.',
+    '(未安装)': '(Not installed)',
   });
   registerPatternZhToEn([
     [/^✏️ 编辑共享配置 · (.+)$/, '✏️ Edit Sharing · $1'],
@@ -115,6 +116,7 @@ function ensureMemberI18nRegistered() {
     [/^⏳ 有效期剩余 (\d+) 分 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1m $2s (one-time scan)'],
     [/^⏳ 有效期剩余 (\d+) 秒（一次性扫码有效）$/, '⏳ Expires in $1s (one-time scan)'],
     [/^每位成员使用同一个网址 \+ 专属密码\/扫码登录，仅可见你勾选的电脑与自己的对话，隐藏所有管理员设置；共 (\d+) 位成员（(\d+) 位启用中），当前可共享 (\d+) 台电脑。$/, 'Each member signs in on the same URL with their QR or password, seeing only assigned computers and their own chats ($1 members, $2 active, $3 shareable computers).'],
+    [/^⚠️ 所选电脑均未安装：(.+)（成员新建任务时将自动隐藏未安装工具）$/, (_, names) => `⚠️ Not installed on any selected computer: ${String(names || '').replace(/、/g, ', ')} (hidden automatically in member New Task sheet)`],
   ]);
 }
 
@@ -594,18 +596,36 @@ export function createMemberManagementController(deps = {}) {
 
         <div>
           <div class="form-label" style="margin-bottom:6px;">3. 允许使用的 AI 工具（可多选）</div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;">
-            ${HARNESS_CHOICES.map(ch => {
+          ${(() => {
+            const selectedHosts = hosts.filter(h => editorState.allowedHostIds.includes(h.hostId));
+            const unavailableSelected = [];
+            const chipsHtml = HARNESS_CHOICES.map(ch => {
               const sel = editorState.allowedHarnesses.includes(ch.id);
+              const allUnavailable =
+                selectedHosts.length > 0 &&
+                selectedHosts.every(h => getHostHarnessAvailability(h, ch.id, { isMember: true }) === 'unavailable');
+              if (sel && allUnavailable) unavailableSelected.push(ch.label);
+              const extraStyle = allUnavailable
+                ? (sel
+                  ? ' style="border-color:#d97706;background:var(--amber-soft);color:var(--text);"'
+                  : ' style="opacity:0.55;"')
+                : '';
+              const badgeHtml = allUnavailable
+                ? ' <span style="font-size:10.5px;opacity:0.85;">(未安装)</span>'
+                : '';
               return `
                 <button
                   type="button"
-                  class="context-chip ${sel ? 'selected' : ''}"
+                  class="context-chip ${sel ? 'selected' : ''}"${extraStyle}
                   onclick="toggleMemberEditorHarness('${escJsStr(ch.id)}')"
-                >${sel ? '✓ ' : ''}${esc(ch.label)}</button>
+                >${sel ? '✓ ' : ''}${esc(ch.label)}${badgeHtml}</button>
               `;
-            }).join('')}
-          </div>
+            }).join('');
+            const warnHtml = unavailableSelected.length > 0
+              ? `<div style="font-size:11.5px;color:#b45309;background:var(--amber-soft);padding:6px 9px;border-radius:8px;margin-top:6px;">⚠️ 所选电脑均未安装：${esc(unavailableSelected.join('、'))}（成员新建任务时将自动隐藏未安装工具）</div>`
+              : '';
+            return `<div style="display:flex;flex-wrap:wrap;gap:8px;">${chipsHtml}</div>${warnHtml}`;
+          })()}
           <div style="font-size:11px;color:var(--muted);margin-top:5px;">
             注：DSH / Claude / Codex 为独立沙箱隔离；Antigravity IDE 与 WorkBuddy 共用本机桌面端账号，仅在手机端按成员隔离对话与默认文件夹（适合家人共享）。
           </div>

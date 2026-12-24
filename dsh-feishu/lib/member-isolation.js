@@ -1020,11 +1020,27 @@ export class MemberIsolationManager {
         continue
       }
 
+      // Exempt harnesses explicitly granted to this member from Admin's personal `limit === 0` hide filter
+      const memberHarnessLimits = {
+        ...DEFAULT_SESSION_SYNC_POLICY.harnessLimits,
+        ...(syncPol.harnessLimits || {}),
+      }
+      for (const ah of spec.allowedHarnesses || ['dsh']) {
+        if (!(Number(memberHarnessLimits[ah]) > 0)) {
+          memberHarnessLimits[ah] = DEFAULT_SESSION_SYNC_POLICY.harnessLimits[ah] || 15
+        }
+      }
+      const memberSyncPol = {
+        ...syncPol,
+        harnessLimits: memberHarnessLimits,
+      }
+      const memberDshLimit = getSessionSyncHarnessLimit(memberSyncPol, 'dsh', 25)
+
       const hostPinnedMap = await readHostPinnedSessionsMap(ctx.dshHome).catch(() => ({}))
       const diskSessions = await loadDiskSessionsFromDshHome(ctx.dshHome, {
-        maxSessions: dshLimit,
-        importantExempt: Boolean(syncPol.pinnedExemptFromLimit),
-        maxInactiveDays: Number(syncPol.hideInactiveDays || 0),
+        maxSessions: memberDshLimit,
+        importantExempt: Boolean(memberSyncPol.pinnedExemptFromLimit),
+        maxInactiveDays: Number(memberSyncPol.hideInactiveDays || 0),
         now,
       }).catch(() => [])
 
@@ -1128,7 +1144,7 @@ export class MemberIsolationManager {
           const extList = await adapter.listSessions({
             dshHome: ctx.dshHome,
             now,
-            sessionSyncPolicy: syncPol,
+            sessionSyncPolicy: memberSyncPol,
             hostPinnedMap,
           })
           if (Array.isArray(extList)) {

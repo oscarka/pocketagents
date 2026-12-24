@@ -996,16 +996,37 @@ test('Group 6: Bundle size budget (<1050KB / <340KB gz), lazy chunks, snapshot-c
   assert.ok(files.some(f => f.includes('member-management-controller') && f.endsWith('.js')), 'member-management-controller must be code-split')
   assert.ok(files.some(f => f.includes('settings-panel') && f.endsWith('.js')), 'settings-panel must be code-split')
 
-  // 2. P1-11: snapshot-cache persists & restores role and currentMember
+  // 2. P1-11: snapshot-cache persists & restores role, currentMember, and host harness availability
   const snap = buildCachedHubStateSnapshot({
     role: 'member',
-    currentMember: { id: 'mem_1', name: '老婆', allowedHarnesses: ['dsh'], permissionMode: 'strict' },
+    currentMember: { id: 'mem_1', name: '老婆', allowedHarnesses: ['antigravity-ide', 'codex'], permissionMode: 'strict' },
     activeHostId: 'mac-mini',
-    hosts: [{ hostId: 'mac-mini', hostName: 'Mac mini', online: true, bridgeState: { tasks: [], approvals: [] } }],
+    hosts: [{
+      hostId: 'mac-mini',
+      hostName: 'Mac mini',
+      online: true,
+      bridgeState: {
+        tasks: [],
+        approvals: [],
+        supportsMemberIsolation: true,
+        antigravityStatus: { available: true, mode: 'connect-rpc', hasLiveRpc: true },
+        harnesses: [
+          { id: 'codex', installed: false, hasBinary: false, capabilities: { canCreateSession: false }, extraHeavyBlob: 'drop-me' },
+          { id: 'workbuddy', installed: true, hasBinary: true, capabilities: { canCreateSession: true } },
+        ],
+      },
+    }],
   })
   const restored = restoreCachedHubStateSnapshot(snap)
   assert.equal(restored.role, 'member')
   assert.equal(restored.currentMember.name, '老婆')
+  assert.equal(restored.hosts[0].bridgeState.supportsMemberIsolation, true)
+  assert.equal(restored.hosts[0].bridgeState.antigravityStatus?.available, true)
+  assert.equal(restored.hosts[0].bridgeState.harnesses.length, 2)
+  assert.equal(restored.hosts[0].bridgeState.harnesses[0].installed, false)
+  assert.equal(restored.hosts[0].bridgeState.harnesses[0].capabilities.canCreateSession, false)
+  assert.equal(restored.hosts[0].bridgeState.harnesses[0].extraHeavyBlob, undefined, 'snapshot cache must strip heavy extra harness fields')
+  assert.equal(restored.hosts[0].bridgeState.harnesses[1].installed, true)
 
   // 3. Real behavioral test of createMemberManagementController (emoji avatar, lanOrigins, no workbuddy, no plaintext password in onclick, submit guard)
   const fakeElements = {
@@ -2143,4 +2164,76 @@ test('v1.2.28 audit regressions: heartbeat race barriers, offline queued cmd rev
   await enCtrl.purgeMemberAction('mem_x1', 'Alice', 'alice-1')
   assert.equal(seenConfirms.length, 3)
   assert.ok(seenConfirms.every(m => !/[\u4e00-\u9fff]/.test(m)), `EN confirm dialogs must not contain Chinese: ${seenConfirms.join(' | ')}`)
+})
+
+test('Member sessions stay visible despite Admin sessionSyncPolicy limit=0 and member editor flags uninstalled harnesses', async () => {
+  const hub = new HubCore({ tokenSecret: 'adm-secret-sync-exempt' })
+  // Admin hides codex & claude from Admin's own view
+  hub.setSessionSyncPolicy({
+    harnessLimits: { 'antigravity-ide': 20, dsh: 5, workbuddy: 5, codex: 0, claude: 0, doubao: 0 },
+  })
+  const created = hub.createMember({
+    name: 'Family',
+    allowedHostIds: ['mac-mini'],
+    allowedHarnesses: ['codex', 'claude', 'antigravity-ide', 'workbuddy'],
+  })
+  assert.equal(created.ok, true)
+  const mem = hub.getActiveMember(created.member.id)
+
+  hub.handleHeartbeat({
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      agentVersion: '1.2.30',
+      supportsMemberIsolation: true,
+      tasks: [
+        { id: 'codex:admin-1', harness: 'codex', title: 'Admin Codex', status: 'idle', updatedAt: Date.now() - 1000 },
+        { id: `m_${mem.id}__codex:fam-1`, harness: 'codex', title: 'Family Codex', status: 'idle', ownerMemberId: mem.id, updatedAt: Date.now() - 500 },
+        { id: `m_${mem.id}__claude:fam-2`, harness: 'claude', title: 'Family Claude', status: 'idle', ownerMemberId: mem.id, updatedAt: Date.now() - 200 },
+      ],
+      approvals: [],
+    },
+  })
+
+  const adminTasks = hub.getFullState().hosts[0].bridgeState.tasks
+  assert.equal(adminTasks.some(t => t.id === 'codex:admin-1'), false, 'Admin personal limit=0 still hides Admin idle codex task')
+  const memberTasks = hub.getFullStateForMember(mem).hosts[0].bridgeState.tasks
+  assert.equal(memberTasks.some(t => t.id === `m_${mem.id}__codex:fam-1`), true, 'Member idle codex task must NOT be wiped by Admin limit=0')
+  assert.equal(memberTasks.some(t => t.id === `m_${mem.id}__claude:fam-2`), true, 'Member idle claude task must NOT be wiped by Admin limit=0')
+
+  const editorBody = { innerHTML: '' }
+  const editorTitle = { textContent: '' }
+  const editorCtrl = createMemberManagementController({
+    getHubState: () => ({
+      hosts: [{
+        hostId: 'mac-mini',
+        hostName: 'Mac mini',
+        online: true,
+        activelyConnected: true,
+        bridgeState: {
+          antigravityStatus: { mode: 'connect-rpc', hasLiveRpc: true },
+          harnesses: [
+            { id: 'codex', installed: false, hasBinary: false, capabilities: { canCreateSession: false } },
+            { id: 'workbuddy', installed: true, hasBinary: true, capabilities: { canCreateSession: true } },
+            { id: 'claude', installed: false, hasBinary: false, capabilities: { canCreateSession: false } },
+          ],
+        },
+      }],
+      members: [{
+        id: mem.id,
+        name: 'Family',
+        enabled: true,
+        allowedHostIds: ['mac-mini'],
+        allowedHarnesses: ['antigravity-ide', 'codex', 'claude'],
+        permissionMode: 'sandbox_auto',
+      }],
+    }),
+    documentRef: {
+      getElementById: id => (id === 'memberEditorBody' ? editorBody : id === 'memberEditorTitle' ? editorTitle : null),
+    },
+  })
+  editorCtrl.openMemberEditorSheet(mem.id)
+  assert.match(editorBody.innerHTML, /Codex.*\(未安装\)/, 'Member editor must mark uninstalled Codex')
+  assert.match(editorBody.innerHTML, /Claude Code.*\(未安装\)/, 'Member editor must mark uninstalled Claude')
+  assert.match(editorBody.innerHTML, /⚠️ 所选电脑均未安装：Claude Code、Codex/, 'Member editor must warn when checked tools are uninstalled')
 })

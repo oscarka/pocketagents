@@ -840,6 +840,7 @@ export async function executeAntigravityIdeAction(action, {
                   },
                 )
               }
+              invalidateLiveSummariesCache()
               return {
                 ok: true,
                 agentId: fullAgentId,
@@ -866,7 +867,10 @@ export async function executeAntigravityIdeAction(action, {
           imagePaths: action?.imagePaths,
           onSessionCreated,
         })
-        if (acpNewRes?.ok) return acpNewRes
+        if (acpNewRes?.ok) {
+          invalidateLiveSummariesCache()
+          return acpNewRes
+        }
         if (acpNewRes?.needsLogin) return acpNewRes
       } catch {
         // Fall through to legacy agentapi / AppleScript

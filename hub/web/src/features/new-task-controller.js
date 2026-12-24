@@ -6,6 +6,7 @@ import {
   renderHarnessBadgeHtml,
   formatCompactProjectLabel,
   buildShortHostNameMap,
+  getHostHarnessAvailability,
 } from '../utils/session-labels.js';
 
 export function inferHostHomeDir(host, projects = []) {
@@ -98,22 +99,41 @@ export function createNewTaskController(deps = {}) {
   let newTaskCreateFolderName = '';
   let newTaskCustomIsNew = false;
 
-  function inferPreferredHarnessForHost(host) {
-    if (!host) return 'dsh';
-    const found = new Set();
-    const declared = Array.isArray(host?.bridgeState?.harnesses) ? host.bridgeState.harnesses : [];
-    for (const h of declared) {
-      const id = typeof h === 'string' ? h : h?.id || h?.harness || '';
-      if (id) found.add(String(id));
+  function getMemberHarnessScope() {
+    const hubState = getHubState();
+    const isMemberMode = hubState?.role === 'member';
+    const memberInfo = isMemberMode ? (hubState.currentMember || {}) : null;
+    const allowedHarnesses = isMemberMode && Array.isArray(memberInfo?.allowedHarnesses) && memberInfo.allowedHarnesses.length > 0
+      ? memberInfo.allowedHarnesses
+      : isMemberMode
+        ? ['dsh']
+        : null;
+    return { isMemberMode, allowedHarnesses };
+  }
+
+  function inferPreferredHarnessForHost(host, opts = null) {
+    const scope = opts || getMemberHarnessScope();
+    const isMember = Boolean(scope?.isMemberMode ?? scope?.isMember);
+    const allowedHarnesses = Array.isArray(scope?.allowedHarnesses) ? scope.allowedHarnesses : null;
+    const prefOrder = ['antigravity-ide', 'codex', 'workbuddy', 'claude', 'dsh'];
+    const candidates = allowedHarnesses
+      ? prefOrder.filter(h => allowedHarnesses.includes(h))
+      : prefOrder;
+    const pool = candidates.length > 0 ? candidates : (allowedHarnesses || prefOrder);
+    if (!host) return pool[0] || 'dsh';
+    // Pass 1: strictly prefer harnesses confirmed ready/installed on this host
+    for (const pref of pool) {
+      if (getHostHarnessAvailability(host, pref, { isMember }) === 'ready') {
+        return pref;
+      }
     }
-    const tasks = Array.isArray(host?.bridgeState?.tasks) ? host.bridgeState.tasks : [];
-    for (const t of tasks) {
-      if (t?.harness) found.add(String(t.harness));
+    // Pass 2: fall back to harnesses whose status is unknown (never pick a confirmed-unavailable harness)
+    for (const pref of pool) {
+      if (getHostHarnessAvailability(host, pref, { isMember }) !== 'unavailable') {
+        return pref;
+      }
     }
-    for (const pref of ['antigravity-ide', 'codex', 'workbuddy', 'claude', 'dsh']) {
-      if (found.has(pref)) return pref;
-    }
-    return 'dsh';
+    return pool[0] || 'dsh';
   }
 
   function openNewTaskSheet() {
@@ -137,7 +157,7 @@ export function createNewTaskController(deps = {}) {
       }
     } catch { }
     if (!windowRef?.matchMedia?.('(max-width: 768px)')?.matches) {
-      setTimeout(() => documentRef?.getElementById('newTaskInput')?.focus(), 100);
+      setTimeout(() => documentRef?.getElementById('newTaskInput')?.focus?.(), 100);
     }
   }
 
@@ -165,14 +185,8 @@ export function createNewTaskController(deps = {}) {
       }).join('');
     }
 
-    const hubState = getHubState();
-    const isMemberMode = hubState?.role === 'member';
-    const memberInfo = isMemberMode ? (hubState.currentMember || {}) : null;
-    const allowedHarnesses = isMemberMode && Array.isArray(memberInfo?.allowedHarnesses) && memberInfo.allowedHarnesses.length > 0
-      ? memberInfo.allowedHarnesses
-      : isMemberMode
-        ? ['dsh']
-        : null;
+    const host = hosts.find(h => h.hostId === newTaskHostId);
+    const { isMemberMode, allowedHarnesses } = getMemberHarnessScope();
     const harnessChips = documentRef?.getElementById('newTaskHarnessChips');
     if (harnessChips) {
       const allHarnessOpts = [
@@ -182,20 +196,51 @@ export function createNewTaskController(deps = {}) {
         { id: 'claude', label: 'Claude' },
         { id: 'dsh', label: 'DSH' },
       ];
-      const harnessOpts = allowedHarnesses
+      const baseOpts = allowedHarnesses
         ? allHarnessOpts.filter(opt => allowedHarnesses.includes(opt.id))
         : allHarnessOpts;
-      if (harnessOpts.length > 0 && !harnessOpts.some(opt => opt.id === newTaskHarness)) {
-        newTaskHarness = harnessOpts[0].id;
+      const withAvail = baseOpts.map(opt => ({
+        ...opt,
+        availability: getHostHarnessAvailability(host, opt.id, { isMember: isMemberMode }),
+      }));
+      const usableOpts = withAvail.filter(opt => opt.availability !== 'unavailable');
+      const allUnavailableForMember = isMemberMode && withAvail.length > 0 && usableOpts.length === 0;
+      // For shared members, hide uninstalled tools whenever at least one allowed tool is usable
+      const harnessOpts = isMemberMode && usableOpts.length > 0 ? usableOpts : withAvail;
+      const curOpt = harnessOpts.find(opt => opt.id === newTaskHarness);
+      if (
+        harnessOpts.length > 0 &&
+        (!curOpt || (!newTaskHarnessUserPicked && curOpt.availability === 'unavailable' && usableOpts.length > 0))
+      ) {
+        newTaskHarness = inferPreferredHarnessForHost(host, { isMemberMode, allowedHarnesses });
+        if (!harnessOpts.some(opt => opt.id === newTaskHarness)) {
+          newTaskHarness = harnessOpts[0].id;
+        }
       }
-      harnessChips.innerHTML = harnessOpts.map(opt => `
-          <button type="button" class="context-chip ${opt.id === newTaskHarness ? 'selected' : ''}" onclick="selectNewTaskHarness('${opt.id}')">
-            ${renderHarnessBadgeHtml(opt.id, 'chip')} ${esc(opt.label)}
+      harnessChips.innerHTML = harnessOpts.map(opt => {
+        const isUnavailable = opt.availability === 'unavailable';
+        const isSel = opt.id === newTaskHarness;
+        const dimStyle = isUnavailable ? ' style="opacity:0.52;"' : '';
+        const titleAttr = isUnavailable ? ' title="当前电脑未检测到此工具"' : '';
+        const badgeSuffix = isUnavailable ? ' <span style="font-size:10.5px;opacity:0.85;">(未装)</span>' : '';
+        return `
+          <button type="button" class="context-chip ${isSel ? 'selected' : ''}"${dimStyle}${titleAttr} onclick="selectNewTaskHarness('${opt.id}')">
+            ${renderHarnessBadgeHtml(opt.id, 'chip')} ${esc(opt.label)}${badgeSuffix}
           </button>
-        `).join('');
+        `;
+      }).join('');
+      const harnessWarnEl = documentRef?.getElementById('newTaskHarnessWarn');
+      if (harnessWarnEl) {
+        if (allUnavailableForMember) {
+          harnessWarnEl.textContent = '⚠️ 所选电脑暂未安装你被授权的 AI 工具，请联系管理员调整共享配置';
+          harnessWarnEl.style.display = 'block';
+        } else {
+          harnessWarnEl.textContent = '';
+          harnessWarnEl.style.display = 'none';
+        }
+      }
     }
 
-    const host = hosts.find(h => h.hostId === newTaskHostId);
     const projects = getHostProjects(host);
     if (!newTaskCwd && projects[0]) {
       newTaskCwd = projects[0].cwd;
@@ -521,9 +566,15 @@ export function createNewTaskController(deps = {}) {
     newTaskCustomIsNew = false;
     newTaskBrowseDir = '';
     newTaskCreateParentDir = '';
-    if (!newTaskHarnessUserPicked) {
-      const host = (getHubState().hosts || []).find(h => h.hostId === id);
+    const host = (getHubState().hosts || []).find(h => h.hostId === id);
+    const { isMemberMode } = getMemberHarnessScope();
+    if (
+      !newTaskHarnessUserPicked ||
+      (host && getHostHarnessAvailability(host, newTaskHarness, { isMember: isMemberMode }) === 'unavailable')
+    ) {
       newTaskHarness = inferPreferredHarnessForHost(host);
+      newTaskHarnessUserPicked = false;
+      setNewTaskModel('');
     }
     renderNewTaskForm();
     syncRelayPairIfActive();
@@ -534,6 +585,21 @@ export function createNewTaskController(deps = {}) {
     newTaskHarnessUserPicked = true;
     setNewTaskModel('');
     renderNewTaskForm();
+    const hosts = getHubState().hosts || [];
+    const host = hosts.find(item => item.hostId === newTaskHostId);
+    const { isMemberMode } = getMemberHarnessScope();
+    if (host && getHostHarnessAvailability(host, h, { isMember: isMemberMode }) === 'unavailable') {
+      const label = h === 'antigravity-ide'
+        ? 'Antigravity IDE'
+        : h === 'codex'
+          ? 'Codex'
+          : h === 'workbuddy'
+            ? 'WorkBuddy'
+            : h === 'claude'
+              ? 'Claude'
+              : 'DSH';
+      showToast(`⚠️ 当前电脑未检测到 ${label}，发起任务可能会失败`);
+    }
     syncRelayPairIfActive();
   }
 
@@ -560,6 +626,46 @@ export function createNewTaskController(deps = {}) {
     }
   }
 
+  function restoreNewTaskDraftOnError(rawText, pendingAttachments) {
+    const inputEl = documentRef?.getElementById('newTaskInput');
+    if (inputEl && !inputEl.value.trim() && rawText) {
+      inputEl.value = rawText;
+    }
+    if (Array.isArray(pendingAttachments) && pendingAttachments.length > 0 && composerAttachments.newTask.length === 0) {
+      composerAttachments.newTask = pendingAttachments;
+      renderAttachmentStrip('newTask');
+    }
+    if (!documentRef?.body?.classList?.contains?.('mobile-chat-open')) {
+      renderNewTaskForm();
+      openSheet('newTaskSheet');
+    }
+  }
+
+  async function watchNewSessionResult({ cmdId, rawText, pendingAttachments } = {}) {
+    const cleanCmdId = String(cmdId || '').trim();
+    if (!cleanCmdId) return;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let data = null;
+      try {
+        const res = await apiFetch(`/api/commands/${encodeURIComponent(cleanCmdId)}?waitMs=10000`);
+        if (!res || !res.ok) return;
+        data = await res.json().catch(() => null);
+      } catch {
+        return;
+      }
+      if (!data?.ready || !data.result) continue;
+      if (data.result.ok === false) {
+        restoreNewTaskDraftOnError(rawText, pendingAttachments);
+        showToast('❌ 创建任务失败：' + (data.result.error || '电脑端执行失败，请切换其他 AI 工具重试'));
+        return;
+      }
+      void fetchState({ silent: true, forceFresh: true });
+      setTimeout(() => void fetchState({ silent: true, forceFresh: true }), 1200);
+      return;
+    }
+    void fetchState({ silent: true, forceFresh: true });
+  }
+
   async function submitNewTask() {
     if (isDictationActiveFor('newTaskInput')) {
       await flushVoiceInputBeforeSend('newTaskInput');
@@ -570,8 +676,14 @@ export function createNewTaskController(deps = {}) {
     const rawText = inputEl ? inputEl.value.trim() : '';
     const pendingAttachments = composerAttachments.newTask.slice();
     const hubState = getHubState();
+    const targetHost = (hubState.hosts || []).find(h => h.hostId === newTaskHostId) || null;
     if (!newTaskHostId || (hubState.hosts || []).length === 0) {
       showToast('⚠️ 请先接入一台电脑后再创建远程任务');
+      return;
+    }
+    const { isMemberMode } = getMemberHarnessScope();
+    if (isMemberMode && targetHost && getHostHarnessAvailability(targetHost, newTaskHarness, { isMember: true }) === 'unavailable') {
+      showToast('⚠️ 当前电脑未安装该 AI 工具，请切换其他可用工具再试');
       return;
     }
     if (!rawText && pendingAttachments.length === 0) {
@@ -651,18 +763,25 @@ export function createNewTaskController(deps = {}) {
       dispatchRes = { ok: false, error: err?.message || '网络请求失败' };
     }
     if (!dispatchRes || dispatchRes.ok === false) {
-      if (inputEl && !inputEl.value.trim() && rawText) {
-        inputEl.value = rawText;
-      }
-      if (pendingAttachments.length > 0 && composerAttachments.newTask.length === 0) {
-        composerAttachments.newTask = pendingAttachments;
-        renderAttachmentStrip('newTask');
-      }
-      openSheet('newTaskSheet');
+      restoreNewTaskDraftOnError(rawText, pendingAttachments);
       showToast('❌ 创建任务失败：' + (dispatchRes?.error || '请重试'));
       return;
     }
-    setTimeout(fetchState, 800);
+    if (dispatchRes.queued) {
+      showToast('⏳ 电脑当前离线，新任务已排队，上线后自动创建');
+      setTimeout(() => void fetchState({ silent: true }), 800);
+      return;
+    }
+    const dispatchedCmdId = String(dispatchRes?.command?.id || '').trim();
+    if (dispatchedCmdId) {
+      void watchNewSessionResult({
+        cmdId: dispatchedCmdId,
+        rawText,
+        pendingAttachments,
+      });
+    } else {
+      setTimeout(() => void fetchState({ silent: true }), 800);
+    }
   }
 
   return {

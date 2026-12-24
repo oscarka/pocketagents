@@ -69,6 +69,10 @@ export function Sheets() {
               <span class="context-row-label">⚡ 执行引擎</span>
               <div class="context-row-chips" id="newTaskHarnessChips"></div>
             </div>
+            <div
+              id="newTaskHarnessWarn"
+              style="display:none;margin-top:8px;padding:7px 10px;border-radius:9px;background:var(--amber-soft);color:#b45309;font-size:12px;line-height:1.45;"
+            ></div>
           </div>
 
           {/* 2. 项目文件夹单行横滑 + 浏览任意目录 + 新建工作区 */}

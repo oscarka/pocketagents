@@ -121,6 +121,106 @@ test('Wave 5 new-task-controller: path inference/join helpers and new_session co
   assert.equal(dispatched[0].payload.model, 'MODEL_PLACEHOLDER_M532')
 })
 
+test('Wave 5 new-task-controller: member prefers installed harness over uninstalled codex and surfaces async host error', async () => {
+  const chipsEl = { innerHTML: '' }
+  const inputEl = { value: '帮我写一份周末行程', focus() {} }
+  const openedSheets = []
+  const toasts = []
+  let fetchStateCalls = 0
+  const memberHost = {
+    hostId: 'mac-mini',
+    hostName: 'Mac mini',
+    bridgeState: {
+      tasks: [],
+      workspaces: [{ name: 'cc 的工作区', cwd: '/Users/demo/PocketAgents-Shared/cc' }],
+      antigravityStatus: { mode: 'connect-rpc', hasDesktopApp: true, hasLiveRpc: true, hasCli: true },
+      harnesses: [
+        { id: 'codex', installed: false, hasBinary: false, capabilities: { canCreateSession: false } },
+        { id: 'workbuddy', installed: true, hasBinary: true, capabilities: { canCreateSession: true } },
+        { id: 'claude', installed: false, hasBinary: false, capabilities: { canCreateSession: false } },
+      ],
+    },
+  }
+  const ctrl = createNewTaskController({
+    getHubState: () => ({
+      role: 'member',
+      currentMember: {
+        id: 'mem_cc',
+        allowedHarnesses: ['dsh', 'antigravity-ide', 'claude', 'workbuddy', 'codex'],
+      },
+      hosts: [memberHost],
+    }),
+    getCurrentHostId: () => 'mac-mini',
+    openSheet: id => openedSheets.push(id),
+    showToast: msg => toasts.push(msg),
+    fetchState: async () => { fetchStateCalls += 1; return { ok: true } },
+    dispatchHostCommand: async () => ({
+      ok: true,
+      queued: false,
+      command: { id: 'mcmd_mem_cc_cmd-1' },
+    }),
+    apiFetch: async url => {
+      assert.match(url, /\/api\/commands\/mcmd_mem_cc_cmd-1\?waitMs=/)
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          ready: true,
+          result: { ok: false, error: '当前电脑未检测到 codex CLI 可执行文件' },
+        }),
+      }
+    },
+    documentRef: {
+      body: { classList: { contains: () => false } },
+      getElementById: id => (id === 'newTaskHarnessChips' ? chipsEl : id === 'newTaskInput' ? inputEl : null),
+    },
+    windowRef: null,
+  })
+
+  ctrl.openNewTaskSheet()
+  assert.equal(ctrl.getNewTaskHarness(), 'antigravity-ide', 'Must prefer ready Antigravity IDE over uninstalled Codex when member has 0 tasks')
+  assert.match(chipsEl.innerHTML, /IDE/)
+  assert.match(chipsEl.innerHTML, /WorkBuddy/)
+  assert.doesNotMatch(chipsEl.innerHTML, /Codex/, 'Uninstalled Codex chip must be hidden for member when usable harnesses exist')
+  assert.doesNotMatch(chipsEl.innerHTML, /Claude/, 'Uninstalled Claude chip must be hidden for member when usable harnesses exist')
+
+  openedSheets.length = 0
+  await ctrl.submitNewTask()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(inputEl.value, '帮我写一份周末行程', 'Async host failure must restore user prompt text')
+  assert.ok(openedSheets.includes('newTaskSheet'), 'Async host failure must reopen newTaskSheet so user can retry')
+  assert.ok(
+    toasts.some(t => t.includes('当前电脑未检测到 codex CLI 可执行文件')),
+    `Async host failure must show concrete toast error, got: ${JSON.stringify(toasts)}`,
+  )
+  assert.equal(fetchStateCalls, 0)
+
+  // Admin switching from a host with Codex picked -> a host without Codex auto-switches to an installed engine
+  const airHost = {
+    hostId: 'mac-air',
+    hostName: 'MacBook Air',
+    bridgeState: {
+      tasks: [],
+      workspaces: [],
+      antigravityStatus: { mode: 'connect-rpc', hasLiveRpc: true },
+      harnesses: [{ id: 'codex', installed: true, hasBinary: true, capabilities: { canCreateSession: true } }],
+    },
+  }
+  const adminCtrl = createNewTaskController({
+    getHubState: () => ({ role: 'admin', hosts: [airHost, memberHost] }),
+    getCurrentHostId: () => 'mac-air',
+    openSheet: () => {},
+    showToast: () => {},
+    documentRef: { body: { classList: { contains: () => false } }, getElementById: () => null },
+    windowRef: null,
+  })
+  adminCtrl.openNewTaskSheet()
+  adminCtrl.selectNewTaskHarness('codex')
+  assert.equal(adminCtrl.getNewTaskHarness(), 'codex')
+  adminCtrl.selectNewTaskHost('mac-mini')
+  assert.equal(adminCtrl.getNewTaskHarness(), 'antigravity-ide', 'Switching host when picked harness is unavailable must auto-switch to ready harness')
+})
+
 test('Wave 5 session-actions, host-management, push-security, and overlay-router: core invariants', async () => {
   // 1) session-actions: jumpToSessionFiles calls openChat (never undefined openSession!)
   let openedChatId = ''

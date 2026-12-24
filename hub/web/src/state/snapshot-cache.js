@@ -17,6 +17,27 @@ export function buildCachedHubStateSnapshot(state, now = Date.now()) {
         workspaces: h.bridgeState.workspaces || [],
         approvals: Array.isArray(h.bridgeState.approvals) ? h.bridgeState.approvals : [],
         modelCatalog: h.bridgeState.modelCatalog || {},
+        ...(Array.isArray(h.bridgeState.harnesses)
+          ? {
+            harnesses: h.bridgeState.harnesses.map(item =>
+              typeof item === 'string'
+                ? item
+                : {
+                  id: item?.id || item?.harness || '',
+                  installed: Boolean(item?.installed),
+                  ...(typeof item?.hasBinary === 'boolean' ? { hasBinary: item.hasBinary } : {}),
+                  ...(typeof item?.attachedDesktop === 'boolean' ? { attachedDesktop: item.attachedDesktop } : {}),
+                  ...(item?.capabilities && typeof item.capabilities.canCreateSession === 'boolean'
+                    ? { capabilities: { canCreateSession: item.capabilities.canCreateSession } }
+                    : {}),
+                },
+            ),
+          }
+          : {}),
+        ...(h.bridgeState.antigravityStatus && typeof h.bridgeState.antigravityStatus === 'object'
+          ? { antigravityStatus: h.bridgeState.antigravityStatus }
+          : {}),
+        ...(h.bridgeState.supportsMemberIsolation ? { supportsMemberIsolation: true } : {}),
         turbo: h.bridgeState.turbo || null,
         systemTelemetry: h.bridgeState.systemTelemetry || null,
         tasks: (h.bridgeState.tasks || []).map((t, tIdx) => {

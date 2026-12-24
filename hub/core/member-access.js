@@ -1462,7 +1462,7 @@ export const memberAccessMethods = {
       const reconciledBridgeState = this.compactBridgeStateForWire(
         this.reconcileBridgeStateApprovals(host.hostId, filteredBridge, now),
         now,
-        { lite, activeSessionId: cleanActiveSessionId, isPrimaryHost: true, hostId: host.hostId },
+        { lite, activeSessionId: cleanActiveSessionId, isPrimaryHost: true, hostId: host.hostId, skipSessionSyncPolicy: true },
       )
       for (const t of reconciledBridgeState.tasks || []) {
         if (t?.id) visibleTaskIds.add(String(t.id))

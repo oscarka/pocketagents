@@ -999,7 +999,33 @@ export class HubAgent {
     const now = Date.now()
     const syncPol = this.sessionSyncPolicy || normalizeSessionSyncPolicy(DEFAULT_SESSION_SYNC_POLICY)
     const dshLimit = getSessionSyncHarnessLimit(syncPol, 'dsh', 25)
-    const agyLimit = getSessionSyncHarnessLimit(syncPol, 'antigravity-ide', this.config.maxAntigravitySessions || 25)
+    // Ensure shared desktop harnesses (`antigravity-ide`, `workbuddy`) remain scannable whenever
+    // an active assigned member is granted access, even if Admin set their own harness limit to 0.
+    let effectiveAgyLimit = getSessionSyncHarnessLimit(syncPol, 'antigravity-ide', this.config.maxAntigravitySessions || 25)
+    let effectiveExtSyncPol = syncPol
+    if (this.memberIsolation?.assignedMembers?.size > 0) {
+      let memberNeedsAgy = false
+      let memberNeedsWb = false
+      for (const spec of this.memberIsolation.assignedMembers.values()) {
+        if (!spec || !spec.enabled) continue
+        const list = Array.isArray(spec.allowedHarnesses) ? spec.allowedHarnesses : []
+        if (list.includes('antigravity-ide')) memberNeedsAgy = true
+        if (list.includes('workbuddy')) memberNeedsWb = true
+      }
+      if (memberNeedsAgy && !(effectiveAgyLimit > 0)) {
+        effectiveAgyLimit = DEFAULT_SESSION_SYNC_POLICY.harnessLimits['antigravity-ide'] || 25
+      }
+      if (memberNeedsWb && !(getSessionSyncHarnessLimit(syncPol, 'workbuddy', 20) > 0)) {
+        effectiveExtSyncPol = {
+          ...syncPol,
+          harnessLimits: {
+            ...(syncPol.harnessLimits || DEFAULT_SESSION_SYNC_POLICY.harnessLimits),
+            workbuddy: DEFAULT_SESSION_SYNC_POLICY.harnessLimits.workbuddy || 20,
+          },
+        }
+      }
+    }
+    const agyLimit = effectiveAgyLimit
     const hostPinnedMap = this.config?.dshHome
       ? await readHostPinnedSessionsMap(this.config.dshHome).catch(() => ({}))
       : {}
@@ -1033,7 +1059,7 @@ export class HubAgent {
           ? this.harnessRouter.listExternalSessions({
             dshHome: this.config.dshHome,
             now,
-            sessionSyncPolicy: syncPol,
+            sessionSyncPolicy: effectiveExtSyncPol,
             hostPinnedMap,
           })
           : Promise.resolve([]),

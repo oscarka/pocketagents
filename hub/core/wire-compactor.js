@@ -132,7 +132,7 @@ export const wireCompactorMethods = {
   compactBridgeStateForWire(
     bridgeState,
     now = this.now(),
-    { lite = false, activeSessionId = '', isPrimaryHost = true, hostId = '' } = {},
+    { lite = false, activeSessionId = '', isPrimaryHost = true, hostId = '', skipSessionSyncPolicy = false } = {},
   ) {
     if (!bridgeState || typeof bridgeState !== 'object') {
       return { tasks: [], approvals: [], workspaces: [] }
@@ -140,7 +140,7 @@ export const wireCompactorMethods = {
     const recentActiveCutoffMs = now - 60 * 60 * 1000
     const recentDayCutoffMs = now - 24 * 60 * 60 * 1000
     const unfilteredTasksArr = Array.isArray(bridgeState.tasks) ? bridgeState.tasks : []
-    const activeSyncPolicy = this.sessionSyncPolicy
+    const activeSyncPolicy = skipSessionSyncPolicy ? null : this.sessionSyncPolicy
     const rawTasksArr = activeSyncPolicy && Number(activeSyncPolicy.updatedAt) > 0
       ? filterTasksBySessionSyncPolicy(unfilteredTasksArr, activeSyncPolicy, {
         now,
