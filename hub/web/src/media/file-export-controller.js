@@ -25,6 +25,48 @@ import {
 
 export const EXPORT_TRAY_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M5 7l3 3 3-3M2.8 11.4v1.4A1.2 1.2 0 0 0 4 14h8a1.2 1.2 0 0 0 1.2-1.2v-1.4"/></svg>';
 
+export function buildMediaDownloadKey(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  if (s.startsWith('data:')) {
+    return `data:${s.length}:${s.slice(0, 48)}`;
+  }
+  const canonical = buildFileBlobCacheKey(s, { allowVideo: true });
+  if (canonical) {
+    return canonical.replace(/\u0000/g, '|');
+  }
+  try {
+    const base = typeof location !== 'undefined' && location?.origin ? location.origin : 'http://localhost';
+    const u = new URL(s, base);
+    u.searchParams.delete('mt');
+    u.searchParams.delete('token');
+    u.searchParams.delete('_r');
+    u.searchParams.delete('t');
+    u.searchParams.delete('download');
+    const qs = u.searchParams.toString();
+    return `${u.pathname}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return s;
+  }
+}
+
+export function formatDownloadEta(seconds, isEn = false) {
+  const sec = Math.max(0, Math.round(Number(seconds) || 0));
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) {
+    return isEn ? `~${sec}s left` : `剩余约 ${sec} 秒`;
+  }
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins < 60) {
+    if (rem === 0) return isEn ? `~${mins}m left` : `剩余约 ${mins} 分钟`;
+    return isEn ? `~${mins}m ${rem}s left` : `剩余约 ${mins} 分 ${rem} 秒`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return isEn ? `~${hrs}h ${remMins}m left` : `剩余约 ${hrs} 小时 ${remMins} 分`;
+}
+
 export function hasCompleteMemoryText(preview) {
   return Boolean(
     preview &&
@@ -39,6 +81,7 @@ export function createFileExportController(deps = {}) {
     isDemoMode = false,
     getHubState = () => ({}),
     getToken = () => '',
+    getLangPref = () => 'zh',
     getActiveSessionId = () => '',
     getFileProjectCwd = () => '',
     findSessionGlobal = () => null,
@@ -49,6 +92,7 @@ export function createFileExportController(deps = {}) {
     copyText = async () => false,
     showToast = () => {},
     fetchImpl = (...args) => globalThis.fetch(...args),
+    now = () => Date.now(),
     documentRef = typeof document !== 'undefined' ? document : null,
     navigatorRef = typeof navigator !== 'undefined' ? navigator : null,
     locationRef = typeof location !== 'undefined' ? location : null,
@@ -57,6 +101,10 @@ export function createFileExportController(deps = {}) {
   let activeFileExportCtx = null;
   let cachedPdfExporterMod = null;
   let pdfExporterLoadPromise = null;
+  const activeDownloads = new Map(); // dlKey -> DownloadTask
+  const readyShareEntries = new Map(); // dlKey -> { dlKey, file, fileName, size, mimeType }
+
+  const isEnLang = () => String(getLangPref?.() || '').toLowerCase() === 'en';
 
   function prewarmMarkdownPdfExporter() {
     if (cachedPdfExporterMod) return Promise.resolve(cachedPdfExporterMod);
@@ -92,6 +140,9 @@ export function createFileExportController(deps = {}) {
 
   function buildHeaderExportBtnHtml(hostId, preview, kind, dlUrl, mt, inDrawer) {
     if (!preview || kind === 'error' || kind === 'none') return '';
+    // Video previews already render a dedicated bottom Save/Share button that transforms in-place
+    // into the download progress bar & Tap-2 CTA, so omit the duplicate top-right download icon.
+    if (kind === 'video') return '';
     if (kind === 'text') {
       const label = inDrawer ? '' : '<span>导出/保存</span>';
       const titleText = isMarkdownFileName(preview.name || preview.relPath || '')
@@ -101,8 +152,378 @@ export function createFileExportController(deps = {}) {
     }
     const effectiveDl = dlUrl || (kind === 'image' ? imagePreviewSrc(preview, mt) : '');
     if (!effectiveDl) return '';
+    const dlKey = buildMediaDownloadKey(effectiveDl);
+    const knownBytes = Number(preview.size) > 0 ? Number(preview.size) : 0;
     const label = inDrawer ? '' : '<span>保存</span>';
-    return `<button type="button" class="icon-pill-btn file-export-trigger-btn${inDrawer ? ' is-compact-icon' : ''}" title="保存或分享原文件" aria-label="保存或分享原文件" onclick="downloadPreviewMedia('${escJsStr(effectiveDl)}', '${escJsStr(preview.name || 'download')}', this)">${EXPORT_TRAY_ICON_SVG}${label}</button>`;
+    return `<button type="button" class="icon-pill-btn file-export-trigger-btn${inDrawer ? ' is-compact-icon' : ''}" data-dsh-dl-key="${esc(dlKey)}" data-dl-bytes="${knownBytes}" title="保存或分享原文件" aria-label="保存或分享原文件" onclick="downloadPreviewMedia('${escJsStr(effectiveDl)}', '${escJsStr(preview.name || 'download')}', this)">${EXPORT_TRAY_ICON_SVG}${label}</button>`;
+  }
+
+  function formatCompactBytesShort(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '⏳';
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(1)}G`;
+    if (n >= 1024 * 1024) return `${Math.round(n / (1024 * 1024))}M`;
+    if (n >= 1024) return `${Math.round(n / 1024)}K`;
+    return `${n}B`;
+  }
+
+  function findDomElsByAttr(root, selector, attrName, matchValue) {
+    if (!root || typeof root.querySelectorAll !== 'function' || !matchValue) return [];
+    const out = [];
+    try {
+      const nodes = root.querySelectorAll(selector);
+      for (const el of nodes) {
+        if (el?.getAttribute?.(attrName) === matchValue) {
+          out.push(el);
+        }
+      }
+    } catch { }
+    return out;
+  }
+
+  function collectDownloadTriggerBtns(dlKey, extraBtns = null) {
+    const set = new Set();
+    if (extraBtns) {
+      for (const b of extraBtns) {
+        if (b) set.add(b);
+      }
+    }
+    if (dlKey && documentRef) {
+      for (const b of findDomElsByAttr(documentRef, '[data-dsh-dl-key]', 'data-dsh-dl-key', dlKey)) {
+        set.add(b);
+      }
+    }
+    return [...set];
+  }
+
+  function collectOrCreateProgressSlots(dlKey, triggerBtns = []) {
+    if (!dlKey || !documentRef) return [];
+    const slots = findDomElsByAttr(documentRef, '[data-dsh-download-slot]', 'data-dsh-download-slot', dlKey);
+    if (slots.length > 0) return slots;
+    // Fallback: if triggered from a dynamic button inside `.file-preview-body` without a preset slot,
+    // lazily create one inside that preview body so progress is always visible.
+    for (const btn of triggerBtns) {
+      const siblingBody = btn?.closest?.('.file-preview-header-bar')?.nextElementSibling;
+      const host = btn?.closest?.('.file-preview-audio-card, .file-preview-body')
+        || (siblingBody?.classList?.contains?.('file-preview-body') ? siblingBody : null);
+      if (host && typeof documentRef.createElement === 'function') {
+        const existing = findDomElsByAttr(host, '[data-dsh-download-slot]', 'data-dsh-download-slot', dlKey);
+        if (existing.length > 0) return existing;
+        const slot = documentRef.createElement('div');
+        slot.className = 'media-download-progress-slot';
+        slot.setAttribute('data-dsh-download-slot', dlKey);
+        host.appendChild(slot);
+        return [slot];
+      }
+    }
+    return [];
+  }
+
+  function renderProgressSlot(slot, state) {
+    if (!slot) return;
+    if (!state || state.phase === 'idle') {
+      slot.innerHTML = '';
+      if (slot.dataset) {
+        slot.dataset.renderPhase = '';
+        slot.dataset.active = '0';
+      }
+      slot.classList?.remove?.('is-visible');
+      return;
+    }
+
+    const en = isEnLang();
+    const dlKey = state.dlKey || '';
+    const phase = state.phase;
+    if (slot.dataset) slot.dataset.active = '1';
+    slot.classList?.add?.('is-visible');
+
+    if (phase === 'active') {
+      const hasTotal = state.totalBytes > 0;
+      const pct = hasTotal ? Math.max(0, Math.min(99, Math.round((state.received / state.totalBytes) * 100))) : 0;
+      const isPreparing = state.received <= 0;
+      const routeTag = state.transport === 'p2p'
+        ? (en ? '⚡ Direct P2P' : '⚡ P2P 直连')
+        : '';
+      const titleText = isPreparing
+        ? (en ? 'Preparing download…' : '正在连接并准备下载…')
+        : state.transport === 'p2p'
+          ? (en ? 'Direct downloading' : '正在直连下载')
+          : (en ? 'Downloading original' : '正在下载原文件');
+      const pctText = hasTotal
+        ? `${pct}%`
+        : (state.received > 0 ? formatBytes(state.received) : '…');
+      const metaParts = [];
+      if (hasTotal) {
+        metaParts.push(`${formatBytes(state.received)} / ${formatBytes(state.totalBytes)}`);
+      } else if (state.received > 0) {
+        metaParts.push(en ? `Downloaded ${formatBytes(state.received)}` : `已下载 ${formatBytes(state.received)}`);
+      }
+      if (state.speedBps > 1024) {
+        metaParts.push(`${formatBytes(state.speedBps)}/s`);
+      }
+      if (state.etaSec > 0) {
+        const etaLabel = formatDownloadEta(state.etaSec, en);
+        if (etaLabel) metaParts.push(etaLabel);
+      }
+      if (routeTag) metaParts.push(routeTag);
+      const metaText = metaParts.join(' · ') || (en ? 'Connecting to computer…' : '正在与电脑建立传输通道…');
+
+      if (slot.dataset?.renderPhase !== 'active') {
+        slot.innerHTML = `
+          <div class="media-download-progress-card is-active" role="status" aria-live="polite">
+            <div class="mdlp-head">
+              <div class="mdlp-title-wrap">
+                <span class="mdlp-title"></span>
+                <span class="mdlp-pct"></span>
+              </div>
+              <button type="button" class="mdlp-cancel-btn" onclick="cancelPreviewMediaDownload('${escJsStr(dlKey)}')">${en ? 'Cancel' : '取消'}</button>
+            </div>
+            <div class="mdlp-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="mdlp-fill"></div>
+            </div>
+            <div class="mdlp-meta"></div>
+          </div>
+        `;
+        if (slot.dataset) slot.dataset.renderPhase = 'active';
+      }
+      const titleEl = slot.querySelector?.('.mdlp-title');
+      const pctEl = slot.querySelector?.('.mdlp-pct');
+      const trackEl = slot.querySelector?.('.mdlp-track');
+      const fillEl = slot.querySelector?.('.mdlp-fill');
+      const metaEl = slot.querySelector?.('.mdlp-meta');
+      if (titleEl) titleEl.textContent = titleText;
+      if (pctEl) pctEl.textContent = pctText;
+      if (trackEl) trackEl.setAttribute('aria-valuenow', String(pct));
+      if (fillEl) {
+        fillEl.classList?.toggle?.('is-indeterminate', !hasTotal || isPreparing);
+        fillEl.style.width = hasTotal ? `${Math.max(isPreparing ? 4 : 2, pct)}%` : '35%';
+      }
+      if (metaEl) metaEl.textContent = metaText;
+      return;
+    }
+
+    if (phase === 'ready') {
+      const sizeStr = state.size > 0 ? ` (${formatBytes(state.size)})` : '';
+      const heading = en ? `Download ready${sizeStr}` : `下载完成${sizeStr}`;
+      const ctaText = en ? '📲 Tap to Save / Share' : '📲 点此保存到相册 / 文件';
+      if (slot.dataset?.renderPhase !== 'ready') {
+        slot.innerHTML = `
+          <div class="media-download-progress-card is-ready" role="status" aria-live="polite">
+            <div class="mdlp-head">
+              <div class="mdlp-title-wrap">
+                <span class="mdlp-title">✅ ${esc(heading)}</span>
+                <span class="mdlp-pct is-done">100%</span>
+              </div>
+              <button type="button" class="mdlp-dismiss-btn" aria-label="${en ? 'Dismiss' : '关闭'}" onclick="dismissReadyMediaShare('${escJsStr(dlKey)}')">✕</button>
+            </div>
+            <div class="mdlp-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+              <div class="mdlp-fill is-done" style="width:100%;"></div>
+            </div>
+            <button type="button" class="mdlp-ready-cta" onclick="triggerReadyMediaShare('${escJsStr(dlKey)}', this)">${esc(ctaText)}</button>
+          </div>
+        `;
+        if (slot.dataset) slot.dataset.renderPhase = 'ready';
+      }
+      return;
+    }
+
+    if (phase === 'done') {
+      const sizeStr = state.size > 0 ? ` · ${formatBytes(state.size)}` : '';
+      const label = en ? `Download complete${sizeStr}` : `下载完成${sizeStr}`;
+      if (slot.dataset?.renderPhase !== 'done') {
+        slot.innerHTML = `
+          <div class="media-download-progress-card is-done" role="status" aria-live="polite">
+            <div class="mdlp-head">
+              <div class="mdlp-title-wrap">
+                <span class="mdlp-title">✅ ${esc(label)}</span>
+                <span class="mdlp-pct is-done">100%</span>
+              </div>
+            </div>
+            <div class="mdlp-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+              <div class="mdlp-fill is-done" style="width:100%;"></div>
+            </div>
+          </div>
+        `;
+        if (slot.dataset) slot.dataset.renderPhase = 'done';
+      }
+    }
+  }
+
+  function applyBtnDownloadState(btnEl, state) {
+    if (!btnEl) return;
+    const en = isEnLang();
+    if (!state || state.phase === 'idle' || state.phase === 'done') {
+      btnEl.classList?.remove?.('is-downloading', 'is-ready-share');
+      if (!btnEl.__readyShareFile) {
+        restoreExportBtn(btnEl);
+      }
+      return;
+    }
+
+    if (state.phase === 'ready') {
+      if (state.file) btnEl.__readyShareFile = state.file;
+      btnEl.classList?.remove?.('is-downloading');
+      btnEl.classList?.add?.('is-ready-share');
+      markExportBtnReadyForSecondTap(btnEl, state.file || btnEl.__readyShareFile);
+      return;
+    }
+
+    if (state.phase === 'active') {
+      if (btnEl.__origHtml === undefined) {
+        btnEl.__origHtml = btnEl.innerHTML;
+      }
+      btnEl.dataset.downloading = '1';
+      btnEl.classList?.remove?.('is-ready-share');
+      btnEl.classList?.add?.('is-downloading');
+      const hasTotal = state.totalBytes > 0;
+      const pct = hasTotal ? Math.max(0, Math.min(99, Math.round((state.received / state.totalBytes) * 100))) : 0;
+      const isActionCard = btnEl.classList?.contains?.('file-export-action-btn');
+      const isCompact = btnEl.classList?.contains?.('is-compact-icon');
+      const longLabel = hasTotal
+        ? (state.transport === 'p2p'
+          ? (en ? `⚡ Direct ${pct}%…` : `⚡ 直连 ${pct}%…`)
+          : (en ? `⏳ Downloading ${pct}%…` : `⏳ 拉取中 ${pct}%…`))
+        : state.received > 0
+          ? (state.transport === 'p2p'
+            ? (en ? `⚡ Direct ${formatBytes(state.received)}…` : `⚡ 已直连拉取 ${formatBytes(state.received)}…`)
+            : (en ? `⏳ Downloaded ${formatBytes(state.received)}…` : `⏳ 已拉取 ${formatBytes(state.received)}…`))
+          : (en ? '⏳ Preparing…' : '⏳ 准备中…');
+
+      if (isActionCard) {
+        btnEl.disabled = true;
+        const titleEl = btnEl.querySelector?.('.file-export-action-title');
+        if (titleEl) {
+          if (titleEl.__origTitle === undefined) titleEl.__origTitle = titleEl.textContent || '';
+          titleEl.textContent = longLabel;
+        }
+        return;
+      }
+      if (isCompact) {
+        // Keep compact header pill single-line & crisp on 390px iPhone while showing live %!
+        btnEl.disabled = false;
+        btnEl.textContent = hasTotal
+          ? (state.received > 0 ? `${pct}%` : '0%')
+          : formatCompactBytesShort(state.received);
+        btnEl.setAttribute?.('aria-label', longLabel);
+        return;
+      }
+      btnEl.disabled = false;
+      btnEl.textContent = longLabel;
+    }
+  }
+
+  function syncDownloadKeyUi(dlKey, { force = false } = {}) {
+    if (!dlKey) return;
+    const task = activeDownloads.get(dlKey) || null;
+    const ready = !task ? (readyShareEntries.get(dlKey) || null) : null;
+    const t = now();
+    if (task && !force && task.lastRenderAt > 0 && t - task.lastRenderAt < 80) {
+      return;
+    }
+    if (task) task.lastRenderAt = t;
+
+    const triggerBtns = collectDownloadTriggerBtns(dlKey, task?.triggerBtns || null);
+    const slots = collectOrCreateProgressSlots(dlKey, triggerBtns);
+    const hasVisibleSlot = slots.length > 0;
+    const uiState = task
+      ? {
+          dlKey,
+          phase: task.phase,
+          received: task.received,
+          totalBytes: task.totalBytes,
+          speedBps: task.speedBps,
+          etaSec: task.etaSec,
+          transport: task.transport,
+          size: task.size || task.totalBytes || task.received,
+        }
+      : ready
+        ? {
+            dlKey,
+            phase: 'ready',
+            file: ready.file,
+            fileName: ready.fileName,
+            size: ready.size,
+          }
+        : { dlKey, phase: 'idle' };
+
+    const hideInlinePillForSlot = hasVisibleSlot && (uiState.phase === 'active' || uiState.phase === 'ready' || uiState.phase === 'done');
+    for (const btn of triggerBtns) {
+      applyBtnDownloadState(btn, uiState);
+      if (btn?.classList?.contains?.('media-toolbar-pill')) {
+        btn.classList?.toggle?.('is-hidden-by-progress-slot', hideInlinePillForSlot);
+      }
+    }
+    for (const slot of slots) {
+      renderProgressSlot(slot, uiState);
+    }
+  }
+
+  function syncDownloadProgressInContainer(container = null) {
+    const root = container || documentRef;
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const keys = new Set();
+    try {
+      for (const el of root.querySelectorAll('[data-dsh-download-slot]')) {
+        const k = el?.getAttribute?.('data-dsh-download-slot');
+        if (k) keys.add(k);
+      }
+      for (const el of root.querySelectorAll('[data-dsh-dl-key]')) {
+        const k = el?.getAttribute?.('data-dsh-dl-key');
+        if (k) keys.add(k);
+      }
+    } catch { }
+    for (const k of keys) {
+      if (activeDownloads.has(k) || readyShareEntries.has(k)) {
+        syncDownloadKeyUi(k, { force: true });
+      }
+    }
+  }
+
+  function cancelPreviewMediaDownload(dlKey = '') {
+    const key = String(dlKey || '').trim();
+    const task = activeDownloads.get(key);
+    if (!task) return false;
+    task.cancelled = true;
+    try { task.abortController?.abort?.(); } catch { }
+    return true;
+  }
+
+  function dismissReadyMediaShare(dlKey = '') {
+    const key = String(dlKey || '').trim();
+    const ready = readyShareEntries.get(key);
+    readyShareEntries.delete(key);
+    const btns = collectDownloadTriggerBtns(key);
+    for (const b of btns) {
+      if (b && b.__readyShareFile) delete b.__readyShareFile;
+    }
+    syncDownloadKeyUi(key, { force: true });
+    return Boolean(ready);
+  }
+
+  async function triggerReadyMediaShare(dlKey = '', btnEl = null) {
+    const key = String(dlKey || '').trim();
+    const ready = readyShareEntries.get(key);
+    if (!ready?.file) return false;
+    const targetBtn = btnEl || collectDownloadTriggerBtns(key)[0] || null;
+    if (navigatorRef && typeof navigatorRef.share === 'function') {
+      try {
+        await navigatorRef.share({ files: [ready.file], title: ready.fileName });
+        dismissReadyMediaShare(key);
+        return true;
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          dismissReadyMediaShare(key);
+          return true;
+        }
+      }
+    }
+    // Fallback to direct anchor save if native share fails on tap #2
+    const saved = await shareOrSaveBlob(ready.file, ready.fileName, {
+      mimeType: ready.mimeType || ready.file.type,
+      btnEl: targetBtn,
+    });
+    if (saved) dismissReadyMediaShare(key);
+    return saved;
   }
 
   function setExportBtnBusy(btnEl, busyText) {
@@ -132,6 +553,7 @@ export function createFileExportController(deps = {}) {
     if (!btnEl) return;
     btnEl.dataset.downloading = '0';
     btnEl.disabled = false;
+    btnEl.classList?.remove?.('is-downloading', 'is-ready-share');
     const isActionCard = btnEl.classList.contains('file-export-action-btn');
     if (isActionCard) {
       const titleEl = btnEl.querySelector('.file-export-action-title');
@@ -181,7 +603,7 @@ export function createFileExportController(deps = {}) {
   }
 
   // 统一文件导出核心：移动端优先系统原生分享/存文件面板（自动兼容 iOS MIME 校验），桌面端直接触发浏览器原文件下载
-  async function shareOrSaveBlob(blob, fileName = 'download', { mimeType = '', btnEl = null, successToast = '' } = {}) {
+  async function shareOrSaveBlob(blob, fileName = 'download', { mimeType = '', btnEl = null, successToast = '', downloadKey = '' } = {}) {
     if (!blob) return false;
     const safeName = String(fileName || 'download').split('/').filter(Boolean).pop() || 'download';
     const rawMime = String(mimeType || blob.type || guessExportMimeByName(safeName)).split(';')[0].trim() || 'application/octet-stream';
@@ -227,9 +649,22 @@ export function createFileExportController(deps = {}) {
             restoreExportBtn(btnEl);
             return true;
           }
-          if (shareErr?.name === 'NotAllowedError' && btnEl) {
-            markExportBtnReadyForSecondTap(btnEl, shareFile);
-            showToast('📲 文件已拉取完成，再点一次按钮即可存入相册或文件');
+          if (shareErr?.name === 'NotAllowedError' && (btnEl || downloadKey)) {
+            if (btnEl) markExportBtnReadyForSecondTap(btnEl, shareFile);
+            if (downloadKey) {
+              readyShareEntries.set(downloadKey, {
+                dlKey: downloadKey,
+                file: shareFile,
+                fileName: safeName,
+                size: typedBlob.size,
+                mimeType: finalMime,
+              });
+            }
+            showToast(
+              isEnLang()
+                ? '📲 Downloaded! Tap the button again to save or share'
+                : '📲 文件已拉取完成，再点一次按钮即可存入相册或文件'
+            );
             return false;
           }
         }
@@ -260,9 +695,17 @@ export function createFileExportController(deps = {}) {
   async function downloadPreviewMedia(dlUrl, fileName = 'download', btnEl = null) {
     if (!dlUrl) return;
     const safeName = String(fileName || 'download').split('/').filter(Boolean).pop() || 'download';
+    const dlKey = buildMediaDownloadKey(dlUrl);
 
     if (await tryInvokeCachedShareFile(btnEl, safeName)) {
+      if (dlKey) dismissReadyMediaShare(dlKey);
       return;
+    }
+
+    // Cross-button Tap #2 fast path: e.g. user started download from top icon, then tapped bottom Save pill
+    if (dlKey && readyShareEntries.has(dlKey)) {
+      const ok = await triggerReadyMediaShare(dlKey, btnEl);
+      if (ok) return;
     }
 
     // 0ms synchronous cache hit for PDF / Word / PPT / original images / non-video files already loaded
@@ -276,13 +719,62 @@ export function createFileExportController(deps = {}) {
           cached.mime && cached.mime !== 'application/octet-stream'
             ? cached.mime
             : guessedMime;
-        await shareOrSaveBlob(cached.blob, safeName, { mimeType: effectiveMime, btnEl });
+        await shareOrSaveBlob(cached.blob, safeName, { mimeType: effectiveMime, btnEl, downloadKey: dlKey });
+        if (dlKey && readyShareEntries.has(dlKey)) syncDownloadKeyUi(dlKey, { force: true });
+        return;
+      }
+    }
+
+    // Deduplicate concurrent clicks across top header icon & bottom Save pill for the same file
+    if (dlKey && activeDownloads.has(dlKey)) {
+      const existing = activeDownloads.get(dlKey);
+      if (existing.phase === 'done') {
+        if (existing.hideTimer) clearTimeout(existing.hideTimer);
+        activeDownloads.delete(dlKey);
+      } else {
+        if (btnEl) existing.triggerBtns.add(btnEl);
+        syncDownloadKeyUi(dlKey, { force: true });
+        const pct = existing.totalBytes > 0
+          ? Math.min(99, Math.round((existing.received / existing.totalBytes) * 100))
+          : 0;
+        const msg = existing.totalBytes > 0
+          ? (isEnLang() ? `⏳ Already downloading (${pct}%)…` : `⏳ 正在下载中（${pct}%），请稍候…`)
+          : (isEnLang() ? '⏳ Download already in progress…' : '⏳ 正在下载中，请稍候…');
+        showToast(msg);
         return;
       }
     }
 
     if (btnEl?.dataset?.downloading === '1') return;
-    setExportBtnBusy(btnEl, '⏳ 准备中…');
+
+    const abortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const hintedBytes = Number(btnEl?.dataset?.dlBytes || 0) || 0;
+    const startTs = now();
+    const task = {
+      dlKey,
+      fileName: safeName,
+      phase: 'active',
+      received: 0,
+      totalBytes: hintedBytes,
+      speedBps: 0,
+      etaSec: 0,
+      transport: 'http',
+      size: hintedBytes,
+      startedAt: startTs,
+      lastSampleAt: startTs,
+      lastSampleBytes: 0,
+      lastRenderAt: 0,
+      cancelled: false,
+      abortController,
+      triggerBtns: new Set(btnEl ? [btnEl] : []),
+    };
+
+    if (dlKey) {
+      activeDownloads.set(dlKey, task);
+      syncDownloadKeyUi(dlKey, { force: true });
+    } else {
+      setExportBtnBusy(btnEl, isEnLang() ? '⏳ Preparing…' : '⏳ 准备中…');
+    }
 
     let wakeLockSentinel = null;
     try {
@@ -291,19 +783,59 @@ export function createFileExportController(deps = {}) {
       }
     } catch { }
 
-    const updateProgressText = text => {
-      if (!btnEl) return;
-      if (btnEl.classList.contains('file-export-action-btn')) {
-        const titleEl = btnEl.querySelector('.file-export-action-title');
-        if (titleEl) titleEl.textContent = text;
-        return;
+    const recordProgress = (received, totalBytes = 0, { transport = '', force = false } = {}) => {
+      if (task.cancelled) return;
+      if (transport) task.transport = transport;
+      const cleanReceived = Math.max(0, Number(received) || 0);
+      const cleanTotal = Number(totalBytes) > 0 ? Number(totalBytes) : task.totalBytes;
+      task.received = cleanReceived;
+      if (cleanTotal > 0) task.totalBytes = cleanTotal;
+
+      const t = now();
+      const dtMs = t - task.lastSampleAt;
+      if (dtMs >= 250) {
+        const dBytes = Math.max(0, cleanReceived - task.lastSampleBytes);
+        const instantBps = (dBytes * 1000) / dtMs;
+        task.speedBps = task.speedBps > 0
+          ? (task.speedBps * 0.72 + instantBps * 0.28)
+          : instantBps;
+        task.lastSampleAt = t;
+        task.lastSampleBytes = cleanReceived;
       }
-      if (!btnEl.classList.contains('is-compact-icon')) {
-        btnEl.textContent = text;
+      const elapsedMs = t - task.startedAt;
+      if (task.totalBytes > cleanReceived && elapsedMs >= 1000 && task.speedBps >= 8 * 1024) {
+        task.etaSec = Math.ceil((task.totalBytes - cleanReceived) / task.speedBps);
+      } else if (task.totalBytes > 0 && cleanReceived >= task.totalBytes) {
+        task.etaSec = 0;
+      }
+
+      if (dlKey) {
+        syncDownloadKeyUi(dlKey, { force });
+      } else if (btnEl) {
+        const text = task.totalBytes > 0
+          ? `⏳ 拉取中 ${Math.min(99, Math.round((cleanReceived / task.totalBytes) * 100))}%…`
+          : `⏳ 已拉取 ${formatBytes(cleanReceived)}…`;
+        if (btnEl.classList.contains('file-export-action-btn')) {
+          const titleEl = btnEl.querySelector('.file-export-action-title');
+          if (titleEl) titleEl.textContent = text;
+        } else if (!btnEl.classList.contains('is-compact-icon')) {
+          btnEl.textContent = text;
+        }
       }
     };
 
+    const isAborted = () => Boolean(task.cancelled || abortController?.signal?.aborted);
+    const throwIfAborted = () => {
+      if (isAborted()) {
+        const err = new Error('Download cancelled');
+        err.name = 'AbortError';
+        throw err;
+      }
+    };
+
+    let completedNormally = false;
     try {
+      throwIfAborted();
       const token = getToken();
       const freshMt = getHubState()?.mediaTicket || '';
       let effectiveDlUrl = String(dlUrl || '');
@@ -328,13 +860,10 @@ export function createFileExportController(deps = {}) {
         const sharedOut = await fetchOrJoinCachedFileBlob(canonicalUrl, {
           fetchImpl,
           headers: baseAuthHeaders,
+          signal: abortController?.signal || null,
+          knownSize: task.totalBytes,
           onProgress: (received, totalBytes) => {
-            if (totalBytes > 0) {
-              const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-              updateProgressText(`⏳ 拉取中 ${pct}%…`);
-            } else if (received > 0) {
-              updateProgressText(`⏳ 已拉取 ${formatBytes(received)}…`);
-            }
+            recordProgress(received, totalBytes, { transport: 'http' });
           },
         });
         if (sharedOut?.blob) {
@@ -346,6 +875,7 @@ export function createFileExportController(deps = {}) {
         }
       }
 
+      throwIfAborted();
       const streamDesc = !blob && !isDataUrl ? parseStreamUrlDescriptor(effectiveDlUrl) : null;
       if (streamDesc) {
         const p2pOut = await fetchMediaViaWebRtc(effectiveDlUrl, {
@@ -356,25 +886,31 @@ export function createFileExportController(deps = {}) {
           raw: true,
           transcode: false,
           connectTimeoutMs: 1500,
+          signal: abortController?.signal || null,
           onProgress: ({ received, totalBytes }) => {
-            if (totalBytes > 0) {
-              const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-              updateProgressText(`⚡ 直连拉取 ${pct}%…`);
-            } else if (received > 0) {
-              updateProgressText(`⚡ 已直连拉取 ${formatBytes(received)}…`);
-            }
+            recordProgress(received, totalBytes, { transport: 'p2p' });
           },
         });
+        throwIfAborted();
         if (p2pOut?.ok && p2pOut.blob) {
           blob = p2pOut.blob;
           const p2pMime = (p2pOut.mime || '').split(';')[0].trim();
           if (p2pMime && p2pMime !== 'application/octet-stream') {
             mimeType = p2pMime;
           }
+        } else if (task.transport === 'p2p') {
+          // Reset progress if WebRTC P2P stalled mid-way before falling back to HTTP Range slices
+          task.transport = 'http';
+          task.received = 0;
+          task.speedBps = 0;
+          task.etaSec = 0;
+          task.lastSampleAt = now();
+          task.lastSampleBytes = 0;
         }
       }
 
       if (!blob) {
+        throwIfAborted();
         const baseAuthHeaders = token ? { authorization: `Bearer ${token}` } : {};
         const DOWNLOAD_SLICE_BYTES = 2 * 1024 * 1024;
         const parseContentRangeInfo = headerVal => {
@@ -382,39 +918,50 @@ export function createFileExportController(deps = {}) {
           if (!m) return null;
           return { start: Number(m[1]), end: Number(m[2]), total: Number(m[3]) };
         };
-        const updateBtnProgress = (received, totalBytes) => {
-          if (totalBytes > 0) {
-            const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-            updateProgressText(`⏳ 拉取中 ${pct}%…`);
-          } else {
-            updateProgressText(`⏳ 已拉取 ${formatBytes(received)}…`);
-          }
-        };
-        const fetchSliceBytesWithRetry = async (extraHeaders = {}, onDelta = null) => {
+        const fetchSliceBytesWithRetry = async (extraHeaders = {}, onDelta = null, onHeaders = null) => {
           let lastErr = null;
           for (let attempt = 0; attempt < 3; attempt += 1) {
+            throwIfAborted();
             let attemptAdded = 0;
             try {
+              const reqInit = isDataUrl
+                ? undefined
+                : {
+                    headers: { ...baseAuthHeaders, ...extraHeaders },
+                    ...(abortController ? { signal: abortController.signal } : {}),
+                  };
               const resp = isDataUrl
                 ? await fetchImpl(effectiveDlUrl)
-                : await fetchImpl(effectiveDlUrl, { headers: { ...baseAuthHeaders, ...extraHeaders } });
+                : await fetchImpl(effectiveDlUrl, reqInit);
+              throwIfAborted();
               if (!resp.ok) {
                 throw new Error(`HTTP ${resp.status}`);
               }
+              onHeaders?.(resp);
               const chunks = [];
               if (resp.body && typeof resp.body.getReader === 'function') {
                 const reader = resp.body.getReader();
-                while (true) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value) {
-                    chunks.push(value);
-                    attemptAdded += value.byteLength;
-                    onDelta?.(value.byteLength);
+                try {
+                  while (true) {
+                    throwIfAborted();
+                    const { done, value } = await reader.read();
+                    throwIfAborted();
+                    if (done) break;
+                    if (value) {
+                      chunks.push(value);
+                      attemptAdded += value.byteLength;
+                      onDelta?.(value.byteLength);
+                    }
                   }
+                } catch (readErr) {
+                  if (isAborted()) {
+                    try { await reader.cancel(); } catch { }
+                  }
+                  throw readErr;
                 }
               } else {
                 const u8 = new Uint8Array(await resp.arrayBuffer());
+                throwIfAborted();
                 chunks.push(u8);
                 attemptAdded += u8.byteLength;
                 onDelta?.(u8.byteLength);
@@ -422,6 +969,11 @@ export function createFileExportController(deps = {}) {
               return { resp, chunks };
             } catch (err) {
               if (attemptAdded > 0) onDelta?.(-attemptAdded);
+              if (isAborted() || err?.name === 'AbortError') {
+                const abortErr = new Error('Download cancelled');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+              }
               lastErr = err;
               if (attempt < 2) {
                 await new Promise(r => setTimeout(r, 450 * (attempt + 1)));
@@ -432,20 +984,33 @@ export function createFileExportController(deps = {}) {
         };
 
         let receivedBytes = 0;
-        let knownTotalBytes = 0;
+        let knownTotalBytes = task.totalBytes || 0;
         const firstExtraHeaders = !isDataUrl && streamDesc ? { Range: `bytes=0-${DOWNLOAD_SLICE_BYTES - 1}` } : {};
-        const firstSlice = await fetchSliceBytesWithRetry(firstExtraHeaders, delta => {
-          receivedBytes = Math.max(0, receivedBytes + delta);
-          updateBtnProgress(receivedBytes, knownTotalBytes);
-        });
+        const firstSlice = await fetchSliceBytesWithRetry(
+          firstExtraHeaders,
+          delta => {
+            receivedBytes = Math.max(0, receivedBytes + delta);
+            recordProgress(receivedBytes, knownTotalBytes, { transport: 'http' });
+          },
+          resp => {
+            // Read Content-Range / Content-Length immediately on response headers so the progress bar
+            // starts moving smoothly on the very first chunk of slice #1 instead of waiting for 2 MiB!
+            const earlyCr = resp.status === 206 ? parseContentRangeInfo(resp.headers?.get?.('content-range')) : null;
+            const earlyTotal = earlyCr?.total || Number(resp.headers?.get?.('content-length') || 0);
+            if (earlyTotal > 0) {
+              knownTotalBytes = earlyTotal;
+              recordProgress(receivedBytes, knownTotalBytes, { transport: 'http', force: true });
+            }
+          }
+        );
         const firstResp = firstSlice.resp;
-        const firstCr = firstResp.status === 206 ? parseContentRangeInfo(firstResp.headers.get('content-range')) : null;
-        knownTotalBytes = firstCr?.total || Number(firstResp.headers.get('content-length') || 0);
-        const respMime = (firstResp.headers.get('content-type') || '').split(';')[0].trim();
+        const firstCr = firstResp.status === 206 ? parseContentRangeInfo(firstResp.headers?.get?.('content-range')) : null;
+        knownTotalBytes = firstCr?.total || Number(firstResp.headers?.get?.('content-length') || 0) || knownTotalBytes;
+        const respMime = (firstResp.headers?.get?.('content-type') || '').split(';')[0].trim();
         if (respMime && respMime !== 'application/octet-stream') {
           mimeType = respMime;
         }
-        updateBtnProgress(receivedBytes, knownTotalBytes);
+        recordProgress(receivedBytes, knownTotalBytes, { transport: 'http', force: true });
 
         if (firstCr && firstCr.end + 1 < firstCr.total) {
           const ranges = [];
@@ -459,13 +1024,14 @@ export function createFileExportController(deps = {}) {
           const workerCount = Math.min(3, ranges.length);
           const workers = Array.from({ length: workerCount }, async () => {
             while (nextIdx < ranges.length) {
+              throwIfAborted();
               const myIdx = nextIdx++;
               const { start, end } = ranges[myIdx];
               const partOut = await fetchSliceBytesWithRetry(
                 { Range: `bytes=${start}-${end}` },
                 delta => {
                   receivedBytes = Math.max(0, receivedBytes + delta);
-                  updateBtnProgress(receivedBytes, knownTotalBytes);
+                  recordProgress(receivedBytes, knownTotalBytes, { transport: 'http' });
                 }
               );
               orderedPartChunks[myIdx + 1] = partOut.chunks;
@@ -482,14 +1048,48 @@ export function createFileExportController(deps = {}) {
         }
       }
 
-      await shareOrSaveBlob(blob, safeName, { mimeType, btnEl });
+      throwIfAborted();
+      if (blob) {
+        task.size = blob.size || task.totalBytes || task.received;
+        recordProgress(task.size, task.size, { force: true });
+      }
+      const savedDirectly = await shareOrSaveBlob(blob, safeName, {
+        mimeType,
+        btnEl,
+        downloadKey: dlKey,
+      });
+      completedNormally = Boolean(savedDirectly);
     } catch (err) {
-      showToast('❌ 保存失败：' + ((err && err.message) || String(err)));
+      if (isAborted() || err?.name === 'AbortError') {
+        showToast(isEnLang() ? 'Download cancelled' : '已取消下载');
+      } else {
+        showToast('❌ 保存失败：' + ((err && err.message) || String(err)));
+      }
     } finally {
       if (wakeLockSentinel) {
         try { await wakeLockSentinel.release(); } catch { }
       }
-      if (btnEl && !btnEl.__readyShareFile) {
+      if (dlKey) {
+        if (completedNormally && !readyShareEntries.has(dlKey) && documentRef) {
+          // Briefly show a satisfying 100% done state on the progress bar before fading out cleanly
+          task.phase = 'done';
+          syncDownloadKeyUi(dlKey, { force: true });
+          const doneTaskRef = task;
+          const hideTimer = setTimeout(() => {
+            if (activeDownloads.get(dlKey) === doneTaskRef) {
+              activeDownloads.delete(dlKey);
+              syncDownloadKeyUi(dlKey, { force: true });
+            }
+          }, 1600);
+          doneTaskRef.hideTimer = hideTimer;
+          if (typeof hideTimer?.unref === 'function') hideTimer.unref();
+        } else {
+          if (activeDownloads.get(dlKey) === task) {
+            activeDownloads.delete(dlKey);
+          }
+          syncDownloadKeyUi(dlKey, { force: true });
+        }
+      } else if (btnEl && !btnEl.__readyShareFile) {
         restoreExportBtn(btnEl);
       }
     }
@@ -866,6 +1466,7 @@ export function createFileExportController(deps = {}) {
 
   return {
     getActiveFileExportCtx: () => activeFileExportCtx,
+    buildMediaDownloadKey,
     resolvePreviewDownloadUrl,
     buildHeaderExportBtnHtml,
     setExportBtnBusy,
@@ -874,6 +1475,10 @@ export function createFileExportController(deps = {}) {
     tryInvokeCachedShareFile,
     shareOrSaveBlob,
     downloadPreviewMedia,
+    cancelPreviewMediaDownload,
+    triggerReadyMediaShare,
+    dismissReadyMediaShare,
+    syncDownloadProgressInContainer,
     resolveActiveExportPreview,
     hasCompleteMemoryText,
     resolveFullExportText,

@@ -1269,7 +1269,7 @@ export function createHubServer({
     }
 
     // Service Worker for iOS 16.4+ / Android Web Push lock-screen notifications & deep-link click routing
-    if (method === 'GET' && pathname === '/sw.js') {
+    if (readMethod === 'GET' && pathname === '/sw.js') {
       const swEtag = `W/"sw-${buildInfo.version || '0'}-${buildInfo.uiBuild || '0'}"`
       const inm = String(headers['if-none-match'] ?? headers['If-None-Match'] ?? '').trim()
       if (inm && inm === swEtag) {
@@ -1286,7 +1286,7 @@ export function createHubServer({
           'cache-control': 'no-cache',
           etag: swEtag,
         },
-        body: renderServiceWorkerJs(buildInfo),
+        body: method === 'HEAD' ? '' : renderServiceWorkerJs(buildInfo),
       }
     }
 
@@ -4839,6 +4839,15 @@ function renderServiceWorkerJs(buildInfo = {}) {
   return `// DSH Self-Hosted PWA, Instant App-Shell Cache & iOS 16.4+ Web Push Service Worker (${swBuildTag})
 const SHELL_CACHE = ${JSON.stringify(shellCacheName)};
 const SW_UI_BUILD = ${JSON.stringify(swBuildTag)};
+let _revalidateInFlight = null;
+
+function safeWaitUntil(event, promise) {
+  try {
+    if (event && typeof event.waitUntil === 'function' && promise) {
+      event.waitUntil(Promise.resolve(promise).catch(() => {}));
+    }
+  } catch {}
+}
 
 function extractBundleAssets(htmlText) {
   const urls = [];
@@ -4851,63 +4860,75 @@ function extractBundleAssets(htmlText) {
   return urls;
 }
 
-async function revalidateAppShell() {
-  try {
-    const cache = await caches.open(SHELL_CACHE);
-    const prevHtmlRes = await cache.match('/');
-    const prevAssets = prevHtmlRes ? extractBundleAssets(await prevHtmlRes.clone().text()) : [];
-
-    const freshRes = await fetch('/', { cache: 'no-store' });
-    if (!freshRes || !freshRes.ok) return null;
-    const htmlText = await freshRes.clone().text();
-    const nextAssets = extractBundleAssets(htmlText);
-
-    // Atomically pre-cache ALL new hashed JS/CSS bundles BEFORE updating '/' HTML
-    // so the cached HTML never points to an uncached bundle after an upgrade.
-    let allAssetsReady = true;
-    for (const assetUrl of nextAssets) {
-      const existing = await cache.match(assetUrl);
-      if (existing) continue;
-      const aRes = await fetch(assetUrl);
-      const cc = (aRes.headers.get('cache-control') || '').toLowerCase();
-      if (aRes.ok && !cc.includes('no-store')) {
-        await cache.put(assetUrl, aRes.clone());
-      } else {
-        allAssetsReady = false;
-      }
-    }
-
-    if (allAssetsReady && nextAssets.length > 0) {
+function revalidateAppShell() {
+  if (_revalidateInFlight) return _revalidateInFlight;
+  const run = (async () => {
+    try {
+      const freshRes = await fetch('/', { cache: 'no-store' });
+      if (!freshRes || !freshRes.ok) return null;
+      const htmlText = await freshRes.text();
       const shellHeaders = { 'content-type': 'text/html; charset=utf-8' };
       for (const hk of ['x-content-type-options', 'x-frame-options', 'referrer-policy', 'content-security-policy', 'strict-transport-security']) {
         const hv = freshRes.headers.get(hk);
         if (hv) shellHeaders[hk] = hv;
       }
-      await cache.put('/', new Response(htmlText, {
-        status: 200,
-        headers: shellHeaders,
-      }));
-      // Prune superseded hashed bundles (keep previous + current generation for open tabs)
-      const keepSet = new Set([...prevAssets, ...nextAssets]);
-      const keys = await cache.keys();
-      for (const reqKey of keys) {
-        try {
-          const u = new URL(reqKey.url);
-          if (u.pathname.startsWith('/assets/index-') && !keepSet.has(u.pathname)) {
-            await cache.delete(reqKey);
+
+      try {
+        const cache = await caches.open(SHELL_CACHE);
+        const prevHtmlRes = await cache.match('/');
+        const prevAssets = prevHtmlRes ? extractBundleAssets(await prevHtmlRes.clone().text()) : [];
+        const nextAssets = extractBundleAssets(htmlText);
+
+        // Atomically pre-cache ALL new hashed JS/CSS bundles BEFORE updating '/' HTML
+        // so the cached HTML never points to an uncached bundle after an upgrade.
+        let allAssetsReady = true;
+        for (const assetUrl of nextAssets) {
+          const existing = await cache.match(assetUrl);
+          if (existing) continue;
+          const aRes = await fetch(assetUrl);
+          const cc = (aRes.headers.get('cache-control') || '').toLowerCase();
+          if (aRes.ok && !cc.includes('no-store')) {
+            await cache.put(assetUrl, aRes.clone());
+          } else {
+            allAssetsReady = false;
           }
-        } catch {}
+        }
+
+        if (allAssetsReady && nextAssets.length > 0) {
+          await cache.put('/', new Response(htmlText, {
+            status: 200,
+            headers: shellHeaders,
+          }));
+          // Prune superseded hashed bundles (keep previous + current generation for open tabs)
+          const keepSet = new Set([...prevAssets, ...nextAssets]);
+          const keys = await cache.keys();
+          for (const reqKey of keys) {
+            try {
+              const u = new URL(reqKey.url);
+              if (u.pathname.startsWith('/assets/index-') && !keepSet.has(u.pathname)) {
+                await cache.delete(reqKey);
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+
+      return { htmlText, headers: shellHeaders };
+    } catch {
+      return null;
+    } finally {
+      if (_revalidateInFlight === run) {
+        _revalidateInFlight = null;
       }
     }
-    return freshRes;
-  } catch {
-    return null;
-  }
+  })();
+  _revalidateInFlight = run;
+  return run;
 }
 
 self.addEventListener('install', event => {
   self.skipWaiting();
-  event.waitUntil(revalidateAppShell());
+  safeWaitUntil(event, revalidateAppShell());
 });
 
 self.addEventListener('activate', event => {
@@ -4967,28 +4988,38 @@ self.addEventListener('fetch', event => {
 
   const isHtmlNav = req.mode === 'navigate' || p === '/' || p === '/index.html';
   if (isHtmlNav) {
-    // Explicit recovery reload (_r=...) bypasses local shell cache and re-syncs from network
+    // Explicit recovery reload (_r=...) bypasses local shell cache and re-syncs from network.
+    // Register waitUntil SYNCHRONOUSLY during fetch dispatch (iOS Safari/WebKit throws
+    // InvalidStateError if waitUntil is invoked inside .finally() or after await!).
     if (url.searchParams.has('_r')) {
-      event.respondWith(
-        fetch(req).finally(() => {
-          event.waitUntil(revalidateAppShell());
-        })
-      );
+      const netPromise = fetch(req).catch(async () => {
+        try {
+          const cache = await caches.open(SHELL_CACHE);
+          const cached = await cache.match('/');
+          if (cached) return cached;
+        } catch {}
+        return fetch('/');
+      });
+      safeWaitUntil(event, netPromise.then(() => revalidateAppShell(), () => {}));
+      event.respondWith(netPromise);
       return;
     }
+    const revalidateTask = revalidateAppShell();
+    safeWaitUntil(event, revalidateTask);
     event.respondWith(
       (async () => {
         try {
           const cache = await caches.open(SHELL_CACHE);
           const cachedHtml = await cache.match('/');
-          if (cachedHtml) {
-            event.waitUntil(revalidateAppShell());
-            return cachedHtml;
+          if (cachedHtml) return cachedHtml;
+        } catch {}
+        try {
+          const fresh = await revalidateTask;
+          if (fresh && fresh.htmlText) {
+            return new Response(fresh.htmlText, { status: 200, headers: fresh.headers });
           }
         } catch {}
-        const netRes = await fetch(req);
-        event.waitUntil(revalidateAppShell());
-        return netRes;
+        return fetch(req);
       })()
     );
     return;

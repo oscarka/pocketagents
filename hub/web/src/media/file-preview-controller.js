@@ -37,6 +37,7 @@ import { getHostProjects } from '../state/session-store.js';
 import { teardownMediaElementsIn } from '../utils/hlsPlayer.js';
 import { hydrateMermaidDiagramsIn } from '../utils/mermaidRenderer.js';
 import { describeVideoPreviewStatus, resolveEffectiveVideoQuality } from './video-playback.js';
+import { buildMediaDownloadKey } from './file-export-controller.js';
 
 export const FILES_CARD_STATE_KEY = 'dsh_files_card_state_v1';
 
@@ -451,6 +452,8 @@ export function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
   const bodyMinHeight = inDrawer ? 'min-height:300px;' : 'min-height:calc(100% - 44px);';
   const extBadge = String(preview.ext || (preview.name || '').split('.').pop() || 'AUDIO').replace(/^\./, '').toUpperCase();
   const sizeText = preview.size > 0 ? `${extBadge} · ${formatBytes(preview.size)} · 流式在线播放` : `${extBadge} · 流式在线播放`;
+  const dlKey = dlUrl ? buildMediaDownloadKey(dlUrl) : '';
+  const dlBytes = Number(preview?.size || 0);
   return `<div class="file-preview-body" style="padding:24px 16px;background:#0f172a;color:#cbd5e1;${bodyMinHeight}display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
         <div class="file-preview-audio-card">
           <div class="file-preview-audio-art" aria-hidden="true">
@@ -470,8 +473,9 @@ export function buildPreviewAudioBodyHtml(preview, mt, dlUrl, inDrawer) {
             <button type="button" class="audio-speed-btn" onclick="setPreviewAudioRate(this, 2)">2.0x</button>
           </div>
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
-            ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'audio.mp3')}', this)">⬇️ 保存/分享音频</button>` : ''}
+            ${dlUrl ? `<button type="button" class="media-toolbar-pill" data-dsh-dl-key="${esc(dlKey)}" data-dl-bytes="${dlBytes}" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'audio.mp3')}', this)">⬇️ 保存/分享音频</button>` : ''}
           </div>
+          ${dlKey ? `<div class="media-download-progress-slot" data-dsh-download-slot="${esc(dlKey)}"></div>` : ''}
         </div>
       </div>`;
 }
@@ -528,9 +532,10 @@ export function buildPreviewImageBodyHtml(preview, hostId, inDrawer, mt, dlUrl, 
         <div class="file-preview-meta-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;font-size:12px;color:#94a3b8;">
           <span class="img-preview-size-label">${esc(sizeText)} · 双指缩放 / 点图全屏 / 长按保存</span>
           <button type="button" class="media-toolbar-pill" onclick="openImageLightboxFromPreview('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">⛶ 全屏大图</button>
-          <button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl || imgSrc)}', '${escJsStr(preview.name || 'image.png')}', this)">⬇️ 保存图片</button>
+          <button type="button" class="media-toolbar-pill" data-dsh-dl-key="${esc(buildMediaDownloadKey(dlUrl || imgSrc))}" data-dl-bytes="${Number(preview?.size || 0)}" onclick="downloadPreviewMedia('${escJsStr(dlUrl || imgSrc)}', '${escJsStr(preview.name || 'image.png')}', this)">⬇️ 保存图片</button>
           ${canToggleOrigImg ? `<button type="button" class="media-toolbar-pill" onclick="toggleOriginalPreviewImage('${escJsStr(hostId)}', ${inDrawer ? 'true' : 'false'})">${preview._origImage ? '⚡ 切回智能省流图' : '🔍 查看无损原图'}</button>` : ''}
         </div>
+        <div class="media-download-progress-slot" data-dsh-download-slot="${esc(buildMediaDownloadKey(dlUrl || imgSrc))}"></div>
       </div>`;
 }
 
@@ -561,6 +566,7 @@ export function createFilePreviewController(deps = {}) {
     dispatchHostCommand = async () => ({ ok: false }),
     resolvePreviewDownloadUrl = () => '',
     buildHeaderExportBtnHtml = () => '',
+    syncDownloadProgressInContainer = () => {},
     renderDocPreviewSpeechControlsHtml = () => '',
     toggleSpeakDocPreview = () => {},
     stopDocPreviewSpeechIfActive = () => {},
@@ -1303,6 +1309,8 @@ export function createFilePreviewController(deps = {}) {
         !/\.(svg|gif)$/i.test(preview.name || '') &&
         (!preview.size || preview.size > 120 * 1024);
       const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, found.session?.cwd || '', found.session?.id || '');
+      const dlKey = dlUrl ? buildMediaDownloadKey(dlUrl) : '';
+      const dlBytes = Number(preview.size || 0);
       const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, true);
       const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
       const htmlFitMode = (windowRef && windowRef.__dshHtmlFitMode === 'actual') ? 'actual' : 'fit';
@@ -1328,8 +1336,9 @@ export function createFilePreviewController(deps = {}) {
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
                  ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, true)}
-                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
+                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" data-dsh-dl-key="${esc(dlKey)}" data-dl-bytes="${dlBytes}" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
                </div>
+               ${dlKey ? `<div class="media-download-progress-slot" data-dsh-download-slot="${esc(dlKey)}"></div>` : ''}
              </div>`
         : kind === 'image'
           ? buildPreviewImageBodyHtml(preview, host.hostId, true, mt, dlUrl, canToggleOrigImg)
@@ -1344,7 +1353,8 @@ export function createFilePreviewController(deps = {}) {
                    <div style="font-size:32px;">📦</div>
                    <div style="font-size:14px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
                    <div style="font-size:12.5px;">二进制文件（${esc(formatBytes(preview.size))}），不支持直接文本预览</div>
-                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
+                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" data-dsh-dl-key="${esc(dlKey)}" data-dl-bytes="${dlBytes}" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
+                   ${dlKey ? `<div class="media-download-progress-slot" data-dsh-download-slot="${esc(dlKey)}"></div>` : ''}
                  </div>`
             : (isHtml && !rawHtmlMode)
               ? `<div class="file-preview-body html-sandbox-preview${isAgyHtml ? ' is-agy-ui' : ''}" style="padding:0;background:${htmlBg};">
@@ -1395,6 +1405,7 @@ export function createFilePreviewController(deps = {}) {
       } else if (kind === 'docx' || kind === 'pptx') {
         void mountPreviewOfficeViewer(body);
       }
+      syncDownloadProgressInContainer(body);
       if (pendingDrawerScrollRestore && pendingDrawerScrollRestore.relPath === preview.relPath) {
         const targetTop = pendingDrawerScrollRestore.scrollTop;
         pendingDrawerScrollRestore = null;
@@ -2206,6 +2217,8 @@ export function createFilePreviewController(deps = {}) {
         !/\.(svg|gif)$/i.test(preview.name || '') &&
         (!preview.size || preview.size > 120 * 1024);
       const dlUrl = resolvePreviewDownloadUrl(host.hostId, preview, mt, fileProjectCwd || firstSession?.cwd || '', agentId || '');
+      const dlKey = dlUrl ? buildMediaDownloadKey(dlUrl) : '';
+      const dlBytes = Number(preview.size || 0);
       const headerExportBtnHtml = buildHeaderExportBtnHtml(host.hostId, preview, kind, dlUrl, mt, false);
       const videoMetaUi = kind === 'video' ? describeVideoPreviewStatus(preview) : null;
       const htmlFitMode = (windowRef && windowRef.__dshHtmlFitMode === 'actual') ? 'actual' : 'fit';
@@ -2231,8 +2244,9 @@ export function createFilePreviewController(deps = {}) {
                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
                  <span data-dsh-video-status="1" style="font-size:12px;color:#94a3b8;">🎬 ${esc(formatBytes(preview.size))} · ${esc(videoMetaUi.badge)}</span>
                  ${buildVideoQualityControlsHtml(host.hostId, videoMetaUi, false)}
-                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
+                 ${dlUrl ? `<button type="button" class="media-toolbar-pill" data-dsh-dl-key="${esc(dlKey)}" data-dl-bytes="${dlBytes}" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'video.mp4')}', this)">⬇️ 保存/分享视频</button>` : ''}
                </div>
+               ${dlKey ? `<div class="media-download-progress-slot" data-dsh-download-slot="${esc(dlKey)}"></div>` : ''}
              </div>`
         : kind === 'image'
           ? buildPreviewImageBodyHtml(preview, host.hostId, false, mt, dlUrl, canToggleOrigImg)
@@ -2247,7 +2261,8 @@ export function createFilePreviewController(deps = {}) {
                    <div style="font-size:36px;">📦</div>
                    <div style="font-size:14.5px;font-weight:600;color:#e2e8f0;">${esc(preview.name)}</div>
                    <div style="font-size:13px;">二进制文件（${esc(formatBytes(preview.size))}），不支持直接文本预览</div>
-                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
+                   ${dlUrl ? `<button type="button" class="media-toolbar-pill" data-dsh-dl-key="${esc(dlKey)}" data-dl-bytes="${dlBytes}" onclick="downloadPreviewMedia('${escJsStr(dlUrl)}', '${escJsStr(preview.name || 'file')}', this)">⬇️ 保存/分享文件</button>` : ''}
+                   ${dlKey ? `<div class="media-download-progress-slot" data-dsh-download-slot="${esc(dlKey)}"></div>` : ''}
                  </div>`
             : (isHtml && !rawHtmlMode)
               ? `<div class="file-preview-body html-sandbox-preview${isAgyHtml ? ' is-agy-ui' : ''}" style="padding:0;background:${htmlBg};min-height:calc(100% - 44px);">
@@ -2301,6 +2316,7 @@ export function createFilePreviewController(deps = {}) {
       } else if (kind === 'docx' || kind === 'pptx') {
         void mountPreviewOfficeViewer(container);
       }
+      syncDownloadProgressInContainer(container);
       if (pendingMainScrollRestore && pendingMainScrollRestore.relPath === preview.relPath) {
         const targetTop = pendingMainScrollRestore.scrollTop;
         pendingMainScrollRestore = null;

@@ -15,6 +15,7 @@ import {
 } from '../utils/filePreview.ts';
 import { fetchMediaViaWebRtc } from '../utils/webrtcMedia.js';
 import { applyLangToDom } from '../utils/i18n.js';
+import { buildMediaDownloadKey } from './file-export-controller.js';
 
 export function resolveEffectiveVideoQuality(preview) {
   if (preview?._rawVideo) return 'raw';
@@ -576,17 +577,28 @@ export function createVideoPlaybackController(deps = {}) {
         dlHref = `${u.pathname}?${u.searchParams.toString()}`;
       }
     } catch { }
+    const hasExistingDlBtn = Boolean(parent.querySelector?.('[data-dsh-dl-key]'));
     const tip = documentRef.createElement('div');
     tip.dataset.dshErrorTip = '1';
     tip.style.cssText = 'font-size:12px;color:#fca5a5;text-align:center;padding:6px 10px;line-height:1.5;';
-    tip.textContent = '⚠️ 当前网络波动未能完成在线加载，可点下方高速分片下载到本地观看';
+    tip.textContent = hasExistingDlBtn
+      ? (getLangPref() === 'en'
+        ? '⚠️ Streaming interrupted by network — tap Save/Share Video above to download locally'
+        : '⚠️ 当前网络波动未能完成在线加载，可点上方「保存/分享视频」高速分片下载到本地观看')
+      : (getLangPref() === 'en'
+        ? '⚠️ Streaming interrupted by network — download below for local playback'
+        : '⚠️ 当前网络波动未能完成在线加载，可点下方高速分片下载到本地观看');
     parent.appendChild(tip);
-    if (dlHref && !parent.querySelector('[data-dsh-fallback-dl]')) {
+    if (dlHref && !hasExistingDlBtn && !parent.querySelector('[data-dsh-fallback-dl]')) {
       const btn = documentRef.createElement('button');
       btn.type = 'button';
       btn.className = 'media-toolbar-pill';
       btn.dataset.dshFallbackDl = '1';
-      btn.textContent = '⬇️ 保存原视频到本地播放';
+      const fallbackKey = buildMediaDownloadKey(dlHref);
+      if (fallbackKey) btn.setAttribute('data-dsh-dl-key', fallbackKey);
+      const vidBytes = Number(videoEl.dataset?.videoBytes || 0);
+      if (vidBytes > 0) btn.dataset.dlBytes = String(vidBytes);
+      btn.textContent = getLangPref() === 'en' ? '⬇️ Save Original Video' : '⬇️ 保存原视频到本地播放';
       btn.onclick = ev => {
         ev.stopPropagation();
         void downloadPreviewMedia(dlHref, dlName, btn);
