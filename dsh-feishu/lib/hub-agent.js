@@ -236,7 +236,7 @@ export function computeBridgeMetaSig(bridgeState = {}) {
     ? bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
     : ''
   const paPluginsSig = Array.isArray(bridgeState.pocketagentsPlugins)
-    ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
+    ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}:${(p.prerequisiteChecks || []).map(c => `${c.id}=${c.ok ? 1 : 0}`).join(',')}`).join('|')
     : ''
   const agySt = bridgeState.antigravityStatus
   const agyStatusSig = agySt
@@ -2091,7 +2091,7 @@ export class HubAgent {
       ? bridgeState.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
       : ''
     const paPluginsSig = Array.isArray(bridgeState.pocketagentsPlugins)
-      ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
+      ? bridgeState.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}:${(p.prerequisiteChecks || []).map(c => `${c.id}=${c.ok ? 1 : 0}`).join(',')}`).join('|')
       : ''
     const agySt = bridgeState.antigravityStatus
     const agyStatusSig = agySt

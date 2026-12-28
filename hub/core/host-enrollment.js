@@ -44,7 +44,7 @@ export const hostEnrollmentMethods = {
       ? b.antigravityPlugins.map(p => `${p.dir}:${p.enabled ? 1 : 0}:${p.version || ''}`).join('|')
       : ''
     const paPluginsSig = Array.isArray(b.pocketagentsPlugins)
-      ? b.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}`).join('|')
+      ? b.pocketagentsPlugins.map(p => `${p.id}:${p.enabled ? 1 : 0}:${p.installedSha || ''}:${p.version || ''}:${(p.prerequisiteChecks || []).map(c => `${c.id}=${c.ok ? 1 : 0}`).join(',')}`).join('|')
       : ''
     const agySt = b.antigravityStatus
     const agyStatusSig = agySt

@@ -371,6 +371,64 @@ function isImageFileLike(file) {
   return /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif)$/i.test(String(file.name || ''));
 }
 
+export function renderPrerequisiteChecksHtml(
+  checks = [],
+  {
+    hostId = '',
+    pluginId = '',
+    hostOnline = true,
+    mode = 'done', // 'preview' | 'done' | 'studio' | 'compact'
+  } = {},
+) {
+  const list = Array.isArray(checks) ? checks.filter(c => c && c.id && c.label) : [];
+  if (list.length === 0) return '';
+  const missing = list.filter(c => !c.ok);
+  const sh = escJsStr(hostId);
+  const sp = escJsStr(pluginId);
+
+  if (mode === 'compact') {
+    if (missing.length === 0) {
+      return '<div style="margin-top:5px;font-size:11.5px;color:var(--green,#16a34a);">✅ 前置环境与登录态已就绪</div>';
+    }
+    const first = missing[0];
+    const missingNames = missing.map(c => esc(c.label)).join('、');
+    const fixBtn = first.fixPrompt && hostId && pluginId
+      ? `<button type="button" class="pill-action-btn primary" style="padding:3px 9px;font-size:11px;flex-shrink:0;" ${!hostOnline ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginPrerequisiteFix('${sh}','${sp}','${escJsStr(first.id)}')">${esc(first.fixLabel || '⚡ 一键引导配置')}</button>`
+      : '';
+    return `<div data-pa-prereq-missing="${missing.length}" style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;margin-top:6px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);font-size:11.5px;">
+      <span style="color:var(--amber,#b45309);flex:1;min-width:140px;">⚠️ 待完成配置：<strong>${missingNames}</strong>${first.missingHint ? `（${esc(first.missingHint)}）` : ''}</span>
+      ${fixBtn}
+    </div>`;
+  }
+
+  if (mode === 'studio') {
+    if (missing.length === 0) return '';
+    return `<div data-pa-prereq-banner="missing" style="margin-bottom:10px;padding:10px 11px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.40);font-size:12px;line-height:1.5;">
+      <div style="font-weight:700;color:var(--amber,#b45309);margin-bottom:4px;">⚠️ 电脑端有 ${missing.length} 项前置条件待完成</div>
+      ${list.map(c => `<div style="margin-top:3px;">${c.ok ? '✅' : '⚠️'} <strong>${esc(c.label)}</strong>${!c.ok && c.missingHint ? `：${esc(c.missingHint)}` : ''}</div>`).join('')}
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+        ${missing.filter(c => c.fixPrompt).map(c => `<button type="button" data-pa-prereq-fix="${esc(c.id)}" class="pill-action-btn primary" style="padding:4px 10px;font-size:11.5px;" ${!hostOnline ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginPrerequisiteFix('${sh}','${sp}','${escJsStr(c.id)}')">${esc(c.fixLabel || `⚡ 配置 ${c.label}`)}</button>`).join('')}
+      </div>
+    </div>`;
+  }
+
+  if (missing.length === 0) {
+    const names = list.map(c => esc(c.label)).join('、');
+    return `<div data-pa-prereq-banner="ready" style="margin-top:9px;padding:8px 10px;border-radius:10px;background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.32);font-size:12px;color:var(--green,#15803d);line-height:1.5;">✅ <strong>电脑端只读体检通过</strong>：${names} 均已就绪${mode === 'done' ? '，现在就可以直接使用！' : '。'}</div>`;
+  }
+
+  const showButtons = mode === 'done';
+  return `<div data-pa-prereq-banner="missing" style="margin-top:9px;padding:9px 11px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.40);font-size:12px;line-height:1.55;">
+    <div style="font-weight:700;color:var(--amber,#b45309);">🔍 电脑端前置环境只读体检（${list.length - missing.length}/${list.length} 已就绪）</div>
+    ${list.map(c => `<div style="margin-top:4px;">${c.ok ? '✅' : '⚠️'} <strong>${esc(c.label)}</strong>${!c.ok && c.missingHint ? `<span style="color:var(--text-secondary);"> — ${esc(c.missingHint)}</span>` : ''}</div>`).join('')}
+    ${showButtons && missing.some(c => c.fixPrompt) ? `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+        ${missing.filter(c => c.fixPrompt).map(c => `<button type="button" data-pa-prereq-fix="${esc(c.id)}" class="pill-action-btn primary" style="padding:5px 10px;font-size:12px;" ${!hostOnline ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginPrerequisiteFix('${sh}','${sp}','${escJsStr(c.id)}')">${esc(c.fixLabel || `⚡ 配置 ${c.label}`)}</button>`).join('')}
+      </div>
+    ` : (mode === 'preview' ? '<div style="margin-top:5px;font-size:11.5px;color:var(--muted);">💡 安装完成后可在完成页一键引导补齐缺失项。</div>' : '')}
+  </div>`;
+}
+
 export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusByKey = {}, allHosts = []) {
   if (!Array.isArray(paPlugins) || paPlugins.length === 0) {
     return `<div class="ios-card" style="margin-bottom:14px;"><div class="settings-item" style="flex-direction:column;align-items:flex-start;gap:6px;"><div class="settings-item-title">尚未安装 GitHub 插件包</div><div class="settings-item-desc">点右上角「从 GitHub 安装」，填写插件仓库地址并通过零信任静态审查后，自动解锁手机交互面板并同步电脑端辅助小组件。</div></div></div>`;
@@ -470,7 +528,13 @@ export function renderPaInstalledPluginsCardsHtml(paPlugins = [], updateStatusBy
             : u?.error
               ? `<div class="settings-item-desc" style="color:var(--red,#dc2626);margin-top:4px;">⚠️ ${esc(u.error)}</div>`
               : '';
-        return `<div data-pa-plugin-host="${esc(p.hostId)}" style="padding:8px 10px;${borderStyle}"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;"><div style="font-size:13px;font-weight:600;min-width:0;">💻 ${esc(p.hostName || p.hostId)}${diffHtml}</div>${statusBadge}</div>${updHtml}<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"><button type="button" class="pill-action-btn" ${!p.hostOnline || u?.checking ? 'disabled style="opacity:0.55;"' : ''} onclick="checkPocketAgentsPluginUpdate('${sh}','${si}')">${u?.checking ? '⏳ 检查中…' : '↻ 检查更新'}</button><button type="button" class="pill-action-btn${!p.enabled && p.hostOnline ? ' primary' : ''}" ${dis} onclick="togglePocketAgentsPluginRemote('${sh}','${si}',${!p.enabled})">${p.enabled ? '停用' : '启用'}</button><button type="button" class="pill-action-btn" style="color:#f87171;" ${dis} onclick="uninstallPocketAgentsPluginRemote('${sh}','${si}','${sn}')">卸载</button></div></div>`;
+        const prereqHtml = renderPrerequisiteChecksHtml(p.prerequisiteChecks, {
+          hostId: p.hostId,
+          pluginId: p.id,
+          hostOnline: Boolean(p.hostOnline),
+          mode: 'compact',
+        });
+        return `<div data-pa-plugin-host="${esc(p.hostId)}" style="padding:8px 10px;${borderStyle}"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;"><div style="font-size:13px;font-weight:600;min-width:0;">💻 ${esc(p.hostName || p.hostId)}${diffHtml}</div>${statusBadge}</div>${prereqHtml}${updHtml}<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"><button type="button" class="pill-action-btn" ${!p.hostOnline || u?.checking ? 'disabled style="opacity:0.55;"' : ''} onclick="checkPocketAgentsPluginUpdate('${sh}','${si}')">${u?.checking ? '⏳ 检查中…' : '↻ 检查更新'}</button><button type="button" class="pill-action-btn${!p.enabled && p.hostOnline ? ' primary' : ''}" ${dis} onclick="togglePocketAgentsPluginRemote('${sh}','${si}',${!p.enabled})">${p.enabled ? '停用' : '启用'}</button><button type="button" class="pill-action-btn" style="color:#f87171;" ${dis} onclick="uninstallPocketAgentsPluginRemote('${sh}','${si}','${sn}')">卸载</button></div></div>`;
       }
       const h = row.host;
       const isOnline = h.online !== false;
@@ -815,6 +879,12 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       const oauthHintHtml = r.hasRemoteMcp
         ? `<div class="plugin-detail-notice" style="margin-top:8px;">🔐 <strong>首次授权提示</strong>：如果该插件包含 OAuth 远程 MCP，且电脑尚未登录过一次，请回到电脑完成一次浏览器登录授权；已登录过的电脑无需重复操作。</div>`
         : '';
+      const prereqDoneHtml = renderPrerequisiteChecksHtml(r.prerequisiteChecks, {
+        hostId: st.hostId,
+        pluginId: r.pluginId,
+        hostOnline,
+        mode: 'done',
+      });
       const disabledHintHtml = r.startDisabled
         ? `<div class="plugin-detail-notice" style="margin-top:8px;">⏸ 插件当前处于<strong>停用状态</strong>，随时可点击下方按钮启用。</div>`
         : '';
@@ -840,6 +910,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
           ${companionHtml}
           ${disabledHintHtml}
           ${oauthHintHtml}
+          ${prereqDoneHtml}
           ${syncOtherHtml}
           <div class="plugin-detail-actions" style="margin-top:12px;">
             ${r.startDisabled && hostOnline ? `
@@ -906,6 +977,12 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         companion?.dir ? `🧩 伴生组件 (${companion.dir})` : '',
         (p.components?.toolSubscriptions || []).length > 0 ? `📡 订阅 ${p.components.toolSubscriptions.length} 项工具结果` : '',
       ].filter(Boolean);
+      const prereqPreviewHtml = renderPrerequisiteChecksHtml(p.prerequisiteChecks, {
+        hostId: st.hostId,
+        pluginId: p.pluginId,
+        hostOnline,
+        mode: 'preview',
+      });
       const l2ChallengeHtml = isL2
         ? `<div style="margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.06);">
              <div style="font-size:12.5px;font-weight:700;color:var(--red,#dc2626);">🔐 高风险二次确认（L2 护栏）</div>
@@ -938,6 +1015,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
           ${hooksHtml}
           ${remoteHtml}
           ${skillsHtml}
+          ${prereqPreviewHtml}
 
           ${p.repoSlugChanged ? `
             <div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);font-size:12px;color:var(--text);line-height:1.5;">
@@ -1572,7 +1650,8 @@ export function createPocketAgentsPluginStudio(deps = {}) {
   }
 
   function computeStudioRenderSig(ctx, st, hostOnline, telemetry) {
-    return `${st.hostId}:${hostOnline ? 1 : 0}:${ctx.plugin?.enabled !== false ? 1 : 0}:${st.modeId}:${st.uploading ? 1 : 0}:${st.submitting ? 1 : 0}:${st.uploadTargetId}:${st.selectedAssetIds.size}:${computePaTelemetrySig(ctx.plugin, ctx.session)}:${telemetry.media.length}:${telemetry.assets.length}`;
+    const prereqSig = (ctx.plugin?.prerequisiteChecks || []).map(c => `${c.id}=${c.ok ? 1 : 0}`).join(',');
+    return `${st.hostId}:${hostOnline ? 1 : 0}:${ctx.plugin?.enabled !== false ? 1 : 0}:${st.modeId}:${st.uploading ? 1 : 0}:${st.submitting ? 1 : 0}:${st.uploadTargetId}:${st.selectedAssetIds.size}:${computePaTelemetrySig(ctx.plugin, ctx.session)}:${telemetry.media.length}:${telemetry.assets.length}:${prereqSig}`;
   }
 
   function renderPluginStudioSheetBody() {
@@ -1654,6 +1733,13 @@ export function createPocketAgentsPluginStudio(deps = {}) {
              <button type="button" class="pill-action-btn" style="padding:4px 10px;font-size:11.5px;flex-shrink:0;" onclick="openPluginManageFromStudio()">⚙️ 去配置</button>
            </div>`)
       : '';
+
+    const prereqStudioHtml = renderPrerequisiteChecksHtml(plugin.prerequisiteChecks, {
+      hostId: host?.hostId || st.hostId,
+      pluginId: plugin.id,
+      hostOnline,
+      mode: 'studio',
+    });
 
     // 2. Mode Tabs
     const modeTabsHtml = modes.length > 1
@@ -1842,6 +1928,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
         ${!session && !canUseExternalAction ? `<div class="plugin-detail-notice" style="margin-bottom:10px;">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
         ${subtitleHtml}
         ${openWebHtml}
+        ${prereqStudioHtml}
         ${balanceBannerHtml}
         ${modeTabsHtml}
         ${fieldsHtml}
@@ -2440,6 +2527,63 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     }
   }
 
+  async function runPluginPrerequisiteFix(hostId = '', pluginId = '', checkId = '') {
+    const cleanHost = String(hostId || '').trim();
+    const cleanPid = String(pluginId || '').trim();
+    const cleanCheck = String(checkId || '').trim();
+    const hosts = getHubState().hosts || [];
+    const host = cleanHost ? hosts.find(h => h && h.hostId === cleanHost) : null;
+    const installedPlugin = (host?.bridgeState?.pocketagentsPlugins || []).find(p => p && p.id === cleanPid) || null;
+    const checks = Array.isArray(installedPlugin?.prerequisiteChecks) && installedPlugin.prerequisiteChecks.length > 0
+      ? installedPlugin.prerequisiteChecks
+      : (activeGithubInstallState?.installResult?.pluginId === cleanPid
+        ? (activeGithubInstallState.installResult.prerequisiteChecks || [])
+        : []);
+    const targetCheck = checks.find(c => c && c.id === cleanCheck) || checks.find(c => c && !c.ok && c.fixPrompt) || null;
+    if (!targetCheck?.fixPrompt) {
+      showToast('未找到可用的引导配置指令');
+      return;
+    }
+
+    // Prefer the current active session on that host, or fall back to the most recent session on that host
+    const preferredSid = (activeStudioState?.hostId === cleanHost && activeStudioState?.sessionId)
+      ? activeStudioState.sessionId
+      : getActiveSessionId();
+    let targetSession = resolveSessionOnHost(cleanHost, preferredSid);
+    if (!targetSession && host && Array.isArray(host.bridgeState?.tasks)) {
+      const hostTasks = host.bridgeState.tasks
+        .filter(t => t && t.id)
+        .sort((a, b) => Number(b.updatedAt || b.lastActivity || 0) - Number(a.updatedAt || a.lastActivity || 0));
+      if (hostTasks[0]) {
+        targetSession = { ...hostTasks[0], hostId: host.hostId };
+      }
+    }
+
+    if (targetSession && host && isHostLiveOnline(host)) {
+      closeSheet('githubPluginInstallSheet');
+      closeSheet('pluginStudioSheet');
+      const ok = await sendPromptToSession(targetSession, targetCheck.fixPrompt);
+      if (ok) {
+        showToast(`🚀 已向「${host.hostName || host.hostId}」发送：${targetCheck.fixLabel || targetCheck.label}`);
+      } else {
+        showToast('❌ 发送引导指令失败，请检查电脑是否在线');
+      }
+      return;
+    }
+
+    // Fallback when no session exists yet on that host: copy prompt for the user to paste into a new chat
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(targetCheck.fixPrompt);
+        showToast(`📋 已复制「${targetCheck.label}」引导指令：请在「${host?.hostName || cleanHost || '目标电脑'}」新建或打开任意会话粘贴发送`);
+        return;
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+    showToast(`💡 请先在「${host?.hostName || cleanHost || '目标电脑'}」打开任意会话，再点「${targetCheck.fixLabel || targetCheck.label}」`);
+  }
+
   // Bind internal drawer handlers directly on window so iOS input.click() stays inside
   // synchronous user-gesture context AND Wave 0 static contract verifies every handler.
   if (typeof window !== 'undefined') {
@@ -2460,6 +2604,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       runPluginStudioExecute,
       runPluginStudioQuickAction,
       runPluginStudioGalleryAction,
+      runPluginPrerequisiteFix,
       refreshPluginStudioExternalPanel,
       onPluginToolboxSearch,
       openPluginFromToolbox,
@@ -2493,6 +2638,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     runPluginStudioExecute,
     runPluginStudioQuickAction,
     runPluginStudioGalleryAction,
+    runPluginPrerequisiteFix,
     refreshPluginStudioExternalPanel,
     openPluginToolboxSheet,
     onPluginToolboxSearch,
@@ -2502,6 +2648,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     openPluginManageFromStudio,
     matchesPluginToolSubscription,
     renderPaInstalledPluginsCardsHtml,
+    renderPrerequisiteChecksHtml,
     renderPaChatSummaryCardHtml,
     renderHttpPluginEditorCardHtml,
     computePaTelemetrySig,

@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
 import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
@@ -209,6 +210,152 @@ function sanitizeStudioPanel(raw, manifestId = '') {
   }
 }
 
+const PREREQ_BINARY_RE = /^[a-zA-Z0-9._-]{1,48}$/
+const PREREQ_ENV_RE = /^[A-Z][A-Z0-9_]{2,48}$/
+const PREREQ_BLOCKED_HOME_TOP = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.netrc',
+  '.npmrc',
+  '.dsh',
+  '.gemini',
+  '.claude',
+  '.codex',
+])
+const PREREQ_BLOCKED_ENV_RE = /^(?:AWS_|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|SSH_|HUB_TOKEN|DATABASE_URL|SUPABASE_)/
+
+function isSafePrerequisitePath(rawPath = '', kind = 'file') {
+  const s = String(rawPath || '').trim().replace(/\\/g, '/')
+  if (!s || s.length > 160 || /[\x00-\x1f\x7f]/.test(s)) return false
+  if (s.startsWith('~/')) {
+    const rel = s.slice(2)
+    if (!rel || rel.startsWith('/') || rel.includes('//')) return false
+    const parts = rel.split('/').filter(Boolean)
+    if (parts.length === 0 || parts.some(p => p === '.' || p === '..')) return false
+    const top = parts[0].toLowerCase()
+    if (PREREQ_BLOCKED_HOME_TOP.has(top)) return false
+    if (top === '.config' && parts[1] && /^(gh|gcloud|op|1password)$/i.test(parts[1])) return false
+    return true
+  }
+  if (kind === 'binary') {
+    const m = /^\/(?:usr\/local\/bin|opt\/homebrew\/bin|usr\/bin)\/([a-zA-Z0-9._-]{1,48})$/.exec(s)
+    return Boolean(m)
+  }
+  return false
+}
+
+function sanitizePrerequisites(rawList) {
+  if (!Array.isArray(rawList)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue
+    const id = cleanShortText(item.id || item.label, 32).replace(/[^a-z0-9_-]/gi, '')
+    if (!id || seen.has(id)) continue
+    const rawKind = String(item.kind || 'file').trim().toLowerCase()
+    const kind = rawKind === 'binary' || rawKind === 'env' ? rawKind : 'file'
+    const label = cleanShortText(item.label || id, 64)
+    const rawBin = kind === 'binary' ? String(item.binary || '').trim() : ''
+    const binary = rawBin && PREREQ_BINARY_RE.test(rawBin) ? rawBin : ''
+    const paths = Array.isArray(item.paths)
+      ? [...new Set(item.paths.map(p => String(p || '').trim().replace(/\\/g, '/')).filter(p => isSafePrerequisitePath(p, kind)))].slice(0, 6)
+      : []
+    const envVars = Array.isArray(item.envVars)
+      ? [...new Set(item.envVars.map(v => String(v || '').trim()).filter(v => PREREQ_ENV_RE.test(v) && !PREREQ_BLOCKED_ENV_RE.test(v)))].slice(0, 4)
+      : []
+    if (!binary && paths.length === 0 && envVars.length === 0) continue
+    seen.add(id)
+    out.push({
+      id,
+      kind,
+      label,
+      ...(binary ? { binary } : {}),
+      ...(paths.length > 0 ? { paths } : {}),
+      ...(envVars.length > 0 ? { envVars } : {}),
+      missingHint: cleanShortText(item.missingHint || '', 180),
+      fixLabel: cleanShortText(item.fixLabel || '', 48),
+      fixPrompt: cleanTemplateText(item.fixPrompt || '', 600),
+    })
+    if (out.length >= 6) break
+  }
+  return out
+}
+
+/**
+ * Pure read-only zero-trust prerequisite evaluator:
+ * ONLY performs existence checks (`existsSync`/`statSync`) and boolean env-var presence checks.
+ * NEVER reads file contents, NEVER leaks secret values, and NEVER executes any binary or script.
+ */
+export function evaluatePluginPrerequisites(prerequisites = [], { home = homedir(), env = process.env } = {}) {
+  if (!Array.isArray(prerequisites) || prerequisites.length === 0) return []
+  const pathSep = process.platform === 'win32' ? ';' : ':'
+  const pathDirs = String(env?.PATH || '').split(pathSep).map(d => d.trim()).filter(Boolean)
+
+  const fileExistsSafe = target => {
+    try {
+      if (!existsSync(target)) return false
+      const st = statSync(target)
+      return st.isFile() || st.isDirectory()
+    } catch {
+      return false
+    }
+  }
+
+  return prerequisites.map(prereq => {
+    let ok = false
+    if (Array.isArray(prereq.envVars)) {
+      for (const v of prereq.envVars) {
+        if (PREREQ_ENV_RE.test(v) && !PREREQ_BLOCKED_ENV_RE.test(v) && String(env?.[v] || '').trim()) {
+          ok = true
+          break
+        }
+      }
+    }
+    if (!ok && Array.isArray(prereq.paths)) {
+      for (const p of prereq.paths) {
+        if (!isSafePrerequisitePath(p, prereq.kind)) continue
+        const resolved = p.startsWith('~/') ? join(home, p.slice(2)) : p
+        if (fileExistsSafe(resolved)) {
+          ok = true
+          break
+        }
+      }
+    }
+    if (!ok && prereq.kind === 'binary' && prereq.binary && PREREQ_BINARY_RE.test(prereq.binary)) {
+      const candidates = process.platform === 'win32' && !prereq.binary.endsWith('.exe')
+        ? [prereq.binary, `${prereq.binary}.exe`]
+        : [prereq.binary]
+      for (const dir of pathDirs) {
+        for (const name of candidates) {
+          const full = join(dir, name)
+          try {
+            if (existsSync(full) && statSync(full).isFile()) {
+              ok = true
+              break
+            }
+          } catch {
+            // ignore unreadable PATH entries
+          }
+        }
+        if (ok) break
+      }
+    }
+    return {
+      id: prereq.id,
+      kind: prereq.kind,
+      label: prereq.label,
+      ok,
+      ...(ok ? {} : {
+        ...(prereq.missingHint ? { missingHint: prereq.missingHint } : {}),
+        ...(prereq.fixLabel ? { fixLabel: prereq.fixLabel } : {}),
+        ...(prereq.fixPrompt ? { fixPrompt: prereq.fixPrompt } : {}),
+      }),
+    }
+  })
+}
+
 export function sanitizePocketAgentsManifest(rawManifest, fallbackId = '') {
   if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
     return { ok: false, code: 'INVALID_PA_MANIFEST', error: 'pocketagents-plugin.json 格式无效' }
@@ -278,6 +425,7 @@ export function sanitizePocketAgentsManifest(rawManifest, fallbackId = '') {
       toolSubscriptions,
       hostComponents,
       companionAntigravityPlugin,
+      prerequisites: sanitizePrerequisites(rawManifest.prerequisites),
       studioPanel: sanitizeStudioPanel(rawManifest.studioPanel, id),
     },
   }
@@ -388,6 +536,8 @@ export async function listInstalledPocketAgentsPlugins({
   dshHome = '',
   pluginsRoot = '',
   forceRefresh = false,
+  home = homedir(),
+  env = process.env,
 } = {}) {
   const root = pluginsRoot || getDefaultPocketAgentsPluginsDir(dshHome)
   const now = Date.now()
@@ -410,8 +560,10 @@ export async function listInstalledPocketAgentsPlugins({
     const sanitized = sanitizePocketAgentsManifest(entry.manifest || entry, id)
     if (!sanitized.ok) continue
     const m = sanitized.manifest
+    const prerequisiteChecks = evaluatePluginPrerequisites(m.prerequisites, { home, env })
     out.push({
       ...m,
+      ...(prerequisiteChecks.length > 0 ? { prerequisiteChecks } : {}),
       enabled: entry.enabled !== false,
       repoUrl: String(entry.repoUrl || ''),
       webUrl: String(entry.webUrl || ''),
@@ -610,6 +762,7 @@ export async function previewPocketAgentsGitHubPlugin(
     execImpl = execFileAsync,
     agyBin = '',
     env = process.env,
+    home = homedir(),
     now = () => Date.now(),
   } = {},
 ) {
@@ -676,6 +829,8 @@ export async function previewPocketAgentsGitHubPlugin(
       hasRemoteMcp: (inspection.components.remoteMcpServers || []).length > 0,
     })
 
+    const prerequisiteChecks = evaluatePluginPrerequisites(inspection.manifest?.prerequisites, { home, env })
+
     return {
       ok: true,
       previewToken,
@@ -701,6 +856,7 @@ export async function previewPocketAgentsGitHubPlugin(
       manifest: inspection.manifest,
       components: inspection.components,
       validation: inspection.validation,
+      ...(prerequisiteChecks.length > 0 ? { prerequisiteChecks } : {}),
     }
   } catch (err) {
     const detail = redactText(String(err?.stderr || err?.stdout || err?.message || '拉取 GitHub 仓库失败').trim())
@@ -812,6 +968,7 @@ export async function installPocketAgentsGitHubPlugin(
     execImpl = execFileAsync,
     agyBin = '',
     env = process.env,
+    home = homedir(),
     now = () => Date.now(),
   } = {},
 ) {
@@ -985,6 +1142,8 @@ export async function installPocketAgentsGitHubPlugin(
     if (compSwap) await compSwap.commitCleanup()
     invalidatePocketAgentsPluginsCache()
 
+    const prerequisiteChecks = evaluatePluginPrerequisites(pending.manifest?.prerequisites, { home, env })
+
     return {
       ok: true,
       pluginId: pending.pluginId,
@@ -999,6 +1158,7 @@ export async function installPocketAgentsGitHubPlugin(
       companionDir,
       hostComponentsCount: (pending.manifest.hostComponents || []).length,
       hasRemoteMcp: Boolean(pending.hasRemoteMcp),
+      ...(prerequisiteChecks.length > 0 ? { prerequisiteChecks } : {}),
       message: `✅ 已在电脑端安全安装 PocketAgents 插件「${pending.manifest.name}」(@ ${pending.commitSha.slice(0, 7)})`,
     }
   } catch (err) {

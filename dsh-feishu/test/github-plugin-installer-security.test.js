@@ -21,6 +21,7 @@ import { createHubServer } from '../../hub/server.js'
 import {
   checkPocketAgentsPluginUpdate,
   clearPendingPocketAgentsPreviews,
+  evaluatePluginPrerequisites,
   installPocketAgentsGitHubPlugin,
   listInstalledPocketAgentsPlugins,
   matchesSubscribedTool,
@@ -42,6 +43,7 @@ import {
   matchesPluginToolSubscription,
   renderPaChatSummaryCardHtml,
   renderPaInstalledPluginsCardsHtml,
+  renderPrerequisiteChecksHtml,
   renderStudioTemplate,
 } from '../../hub/web/src/plugins/pocketagents-plugin-studio.js'
 
@@ -2056,4 +2058,119 @@ test('Toolbox 管理插件 navigation exits mobile fullscreen chat cleanly witho
   const ctrlSrc = readFileSync(join(process.cwd(), 'hub/web/src/controller.js'), 'utf8')
   assert.match(ctrlSrc, /openPluginManagement:[\s\S]*clearOverlaysForNavigation[\s\S]*rawCloseChat\(\)[\s\S]*switchTab\('settings'\)[\s\S]*settingsPanel\.openSubpage\('copilot'\)/)
   assert.match(ctrlSrc, /renderSessionList: sessions => \{ if \(currentTab === 'chats'\) renderSessionList\(sessions\); \}/)
+})
+
+test('declarative prerequisites enforce zero-trust path/env guards and surface live readiness in install & UI', async () => {
+  // 1. Sanitizer strips unsafe probes (~/.ssh, /etc/passwd, traversal, cloud secret env vars, bad binaries)
+  const sanitized = sanitizePocketAgentsManifest({
+    id: 'demo-cli-plugin',
+    name: 'Demo CLI Plugin',
+    prerequisites: [
+      {
+        id: 'evil_ssh',
+        kind: 'file',
+        label: 'SSH probe',
+        paths: ['~/.ssh/id_rsa', '~/.aws/credentials', '/etc/passwd', '~/../.ssh/config'],
+        envVars: ['AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'HUB_TOKEN'],
+      },
+      {
+        id: 'evil_bin',
+        kind: 'binary',
+        label: 'Shell inject bin',
+        binary: 'sh;rm -rf /',
+        paths: ['/tmp/evil'],
+      },
+      {
+        id: 'tool_bin',
+        kind: 'binary',
+        label: 'Demo CLI',
+        binary: 'demo-cli',
+        paths: ['~/.demo-cli/demo-cli', '/usr/local/bin/demo-cli'],
+        missingHint: 'Missing CLI binary',
+        fixLabel: '⚡ Install Demo CLI',
+        fixPrompt: 'Please install demo-cli',
+      },
+      {
+        id: 'tool_auth',
+        kind: 'file',
+        label: 'Demo Auth',
+        paths: ['~/.demo-cli/credentials.json'],
+        envVars: ['DEMO_CLI_TOKEN'],
+        missingHint: 'Missing login credentials',
+        fixLabel: '🔑 Sign in',
+        fixPrompt: 'Please call demo_login',
+      },
+    ],
+  })
+  assert.equal(sanitized.ok, true)
+  assert.equal(sanitized.manifest.prerequisites.length, 2, 'Unsafe SSH/AWS/shell probes must be dropped')
+  assert.deepEqual(sanitized.manifest.prerequisites.map(p => p.id), ['tool_bin', 'tool_auth'])
+
+  // 2. Pure read-only evaluator reports missing -> ready without executing anything or leaking secret values
+  const fakeHome = mkdtempSync(join(tmpdir(), 'pa-prereq-home-'))
+  try {
+    const missingChecks = evaluatePluginPrerequisites(sanitized.manifest.prerequisites, {
+      home: fakeHome,
+      env: { PATH: '' },
+    })
+    assert.equal(missingChecks.length, 2)
+    assert.equal(missingChecks[0].ok, false)
+    assert.equal(missingChecks[1].ok, false)
+    assert.equal(missingChecks[1].fixPrompt, 'Please call demo_login')
+
+    // Create binary and credentials file inside fakeHome
+    mkdirSync(join(fakeHome, '.demo-cli'), { recursive: true })
+    writeFileSync(join(fakeHome, '.demo-cli', 'demo-cli'), '#!/bin/sh\necho never-run\n')
+    writeFileSync(join(fakeHome, '.demo-cli', 'credentials.json'), '{"token":"super-secret-value"}')
+
+    const readyChecks = evaluatePluginPrerequisites(sanitized.manifest.prerequisites, {
+      home: fakeHome,
+      env: { PATH: '', DEMO_CLI_TOKEN: 'secret-env-value' },
+    })
+    assert.equal(readyChecks[0].ok, true)
+    assert.equal(readyChecks[1].ok, true)
+    assert.equal(JSON.stringify(readyChecks).includes('super-secret-value'), false)
+    assert.equal(JSON.stringify(readyChecks).includes('secret-env-value'), false)
+
+    // 3. UI renderer renders amber missing banner + 1-tap fix button, and green ready banner when ready
+    const missingDoneHtml = renderPrerequisiteChecksHtml(missingChecks, {
+      hostId: 'mac1',
+      pluginId: 'demo-cli-plugin',
+      hostOnline: true,
+      mode: 'done',
+    })
+    assert.match(missingDoneHtml, /data-pa-prereq-banner="missing"/)
+    assert.match(missingDoneHtml, /runPluginPrerequisiteFix\('mac1','demo-cli-plugin','tool_auth'\)/)
+    assert.match(missingDoneHtml, /🔑 Sign in/)
+
+    const readyDoneHtml = renderPrerequisiteChecksHtml(readyChecks, {
+      hostId: 'mac1',
+      pluginId: 'demo-cli-plugin',
+      hostOnline: true,
+      mode: 'done',
+    })
+    assert.match(readyDoneHtml, /data-pa-prereq-banner="ready"/)
+    assert.match(readyDoneHtml, /电脑端只读体检通过/)
+
+    const compactCardHtml = renderPaInstalledPluginsCardsHtml(
+      [
+        {
+          id: 'demo-cli-plugin',
+          name: 'Demo CLI Plugin',
+          version: '0.1.0',
+          enabled: true,
+          hostId: 'mac1',
+          hostName: 'Mac 1',
+          hostOnline: true,
+          prerequisiteChecks: missingChecks,
+        },
+      ],
+      {},
+      [{ hostId: 'mac1', hostName: 'Mac 1', online: true }],
+    )
+    assert.match(compactCardHtml, /data-pa-prereq-missing="2"/)
+    assert.match(compactCardHtml, /⚡ Install Demo CLI/)
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
 })
