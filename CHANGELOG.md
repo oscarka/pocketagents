@@ -2,6 +2,29 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.31] - 2026-12-28
+
+### Added
+
+- **超级大脑黑板管家（Blackboard Manager）与多机闭环 Wave 1–2 加固**（`hub/relay/`、`hub/web/src/features/relay-controller.js`）：
+  - 新增双机闭环 Wave 2 超级管家与随行语音（Walk Mode）深度集成，支持黑盒诊断与全流程移动端体验优化；
+  - 闭环解决 8 项专项审计问题：严格工具隔离、断流恢复竞态、语音多选护栏、合并后再延长、宿主机推送重试、管家 UI 完善与全量英文 i18n。
+- **插件安装期零信任前置依赖检查与一键修复**（`hub/web/`、`dsh-feishu/lib/`）：
+  - 远程安装 GitHub 插件时自动检测所需本机 CLI 与授权登录前置条件，并提供手机端一键修复/引导闭环；
+  - 同步推出全新官方创作插件 **LibTV Studio**（[`oscarka/pocketagents-plugin-libtv`](https://github.com/oscarka/pocketagents-plugin-libtv)），支持手机端模型/参数选型、素材上传与 LibTV CLI 零依赖 MCP 桥接。
+- **统一视频下载进度条与防重复点击 / 随时取消体验**（`hub/web/src/media/file-export-controller.js`）：
+  - 整合顶部/底部下载入口与统一实时进度卡，下载期间自动暂停预览 `<video>` 释放上传通道，支持防重复点击去重、一键取消中止在途分片与 iOS Safari Service Worker 热重载修复。
+
+### Fixed
+
+- **WebRTC P2P 大视频稳流加固与断流无缝 HTTP 断点续传**（`dsh-feishu/lib/webrtc-p2p.js`、`dsh-feishu/lib/hub-agent.js`、`hub/web/src/utils/webrtcMedia.js`、`hub/web/src/media/file-export-controller.js`）：
+  - 宿主机 SCTP 拥塞窗口收敛为 `64 KiB` 起步、`256 KiB` 封顶 + 加性增长，单帧降至 `16 KiB` 并加微节流防打爆 UDP 队列；完整实现 RFC 4960 SACK Gap Ack Block 标记、精准 `inFlightBytes` 统计、快速重传与指数退避 RTO，补充 `ABORT`/`SHUTDOWN` 诊断日志；
+  - 手机端对 iOS 短暂 `disconnected` 给予 **4 秒 ICE 恢复宽限期**；若 P2P 仍在中途断流，自动保留已收到的有序前缀字节并无缝通过 HTTP `Range` 从断点续传剩余部分（进度不再归零重下），服务端忽略 `Range` 返回 `200` 时自动安全丢弃前缀防重复拼接；
+  - 修复 `fs-tunnel` 下载上传槽位被后台 HLS 挤占死锁停在 `0%` 的问题（下载请求优先入队 + `<= 4 MiB` 小分片 `20s` 断流快败自愈），并将客户端 HTTP 分片并发从 3 对齐至 2（匹配宿主机并发上限）。
+- **家庭/团队共享成员体验修复**（`dsh-feishu/lib/hub-agent.js`、`dsh-feishu/lib/member-isolation.js`、`dsh-feishu/lib/workspace-ops.js`）：
+  - 允许共享成员查看自己会话生成的 Antigravity `brain/<conv-uuid>/*.md` 文档产物（继续严禁 `.system_generated/` 与跨成员目录越界）；
+  - 新建会话自动跳过未安装工具、正确回显异步 `new_session` 错误，并豁免成员会话不受管理员全局同步条数上限裁切。
+
 ## [1.2.30] - 2026-12-23
 
 ### Fixed

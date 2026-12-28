@@ -267,6 +267,7 @@ HUB_TOKEN="自定义一个安全密码" \
 | 分类 | 插件名（手机端） | GitHub 仓库 | 核心能力 |
 | :--- | :--- | :--- | :--- |
 | 🎨 **创作与媒体** | **🎬 TapNow Studio** | [`oscarka/pocketagents-plugin-tapnow`](https://github.com/oscarka/pocketagents-plugin-tapnow) | 手机端 Tapies 余额与核价对比、视频/出图参数选型、图片与 MP4 素材直传入库，同步电脑端官方 MCP 与隔离 Chrome 上传器 |
+| 🎨 **创作与媒体** | **🎥 LibTV Studio** | [`oscarka/pocketagents-plugin-libtv`](https://github.com/oscarka/pocketagents-plugin-libtv) | 手机端 LibTV Studio 模型/参数/素材/图库抽屉、零依赖 LibTV CLI MCP 桥接、原生图片/MP4/音频直传与 Seedance 2.6/2.5 + Kling 4.5 创作流 |
 | 🤝 **多机协作与编排** | **🔁 多机接力** | [`oscarka/pocketagents-plugin-relay`](https://github.com/oscarka/pocketagents-plugin-relay) | 跨电脑 Builder ↔ Verifier 自动接力闭环、6 道防空转硬边界、SQLite 协作黑板 MCP 与无人值守无头 Chrome 录屏审校 |
 
 ---
@@ -277,6 +278,23 @@ HUB_TOKEN="自定义一个安全密码" \
 > 💡 按**自然日**折叠汇总，每条内保留完整子版本号；逐版本详细变更请见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 <details open>
+<summary><strong><code>2026-12-22 – 2026-12-28 · v1.2.22 – v1.2.31</code> — WebRTC P2P 稳流与断流无缝 HTTP 续传、黑板大管家、插件零信任前置检查 + LibTV Studio、5G 点推送秒醒与家人共享全能力闭环</strong></summary>
+
+- **WebRTC P2P 大视频稳流、断流无缝 HTTP 断点续传与统一下载体验（`v1.2.31`）**：
+  - 宿主机 SCTP 拥塞窗口收敛至 `64–256 KiB` 并完整实现 RFC 4960 Gap Ack Block 标记、快速重传与 `16 KiB` 微节流，手机端增加 4 秒 iOS ICE 断闪宽限期，大幅降低大视频中途断流概率；
+  - 新增 **P2P 断流 → HTTP `Range` 无缝断点续传**（保留已收前缀字节不再回零重下）、统一视频下载进度卡与随时取消/防重点击体验、宿主机下载槽位优先与 `20s` 小分片卡死快败自愈，并将前端并发与宿主机槽位 1:1 对齐。
+- **黑板超级管家、插件前置依赖一键修复、LibTV Studio 与共享成员体验完善（`v1.2.31`）**：
+  - 上线 **双机闭环 Wave 1–2 超级黑板管家**并接入随行语音（Walk Mode），闭环修复 8 项审计缺陷（工具隔离、断流竞态、语音多选护栏、完整英文 i18n 等）；
+  - 新增 **GitHub 插件安装期零信任前置检查与一键修复**，推出全新官方创作插件 **[`oscarka/pocketagents-plugin-libtv`](https://github.com/oscarka/pocketagents-plugin-libtv)**；支持共享成员安全查看本人 Antigravity brain `.md` 文档产物并豁免管理员同步条数限制。
+- **5G 点推送秒醒破黑洞与零丢态同步（`v1.2.23`, `v1.2.29 – v1.2.30`）**：
+  - 唤醒请求切换 `[4s, 7s, 15s]` 阶梯短超时（实测 5G 半开黑洞恢复从 `20.36s` 降至 `4.36s`），新增 iOS 后台态点推送宽限期、`serverBootId` 重启防吞机制与 Hub 重启后长回复秒级全量自愈。
+- **家人/团队共享全面覆盖 Antigravity / WorkBuddy / 云端 AI 语音与归档回收站（`v1.2.22`, `v1.2.24 – v1.2.28`）**：
+  - 共享成员现已支持勾选开放 **Antigravity IDE**、**WorkBuddy**、管理员云端 AI 语音 / 底部 AI 语音球及 iOS 锁屏/Siri 快捷审批，全链路严格按成员命名空间与工作区隔离；
+  - 新增 **已移除成员软删除归档回收站**（一键恢复、无损移交历史对话给管理员、彻底清除与历史孤儿会话认领），并完成两轮纵深安全审计封堵（POSIX 命令解析隔离、Windows `.cmd` 防注入、实时语音毫秒强断与清除墓碑防诈尸）。
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-21 – 2026-12-22 · v1.2.16 – v1.2.21</code> — Windows 10/11 与华为丝滑上手、阿里云百炼 Qwen 语音全家桶、飞书一键引导、DSH v0.3 审批与全仓安全/瘦身大加固</strong></summary>
 
 - **全仓安全隔离、语音听写、Windows 适配与包体积大瘦身（`v1.2.21`）**：

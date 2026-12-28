@@ -267,6 +267,7 @@ Install any official plugin right from your phone under **Settings → Extension
 | Category | Plugin | Repository | What It Adds |
 | :--- | :--- | :--- | :--- |
 | 🎨 **Creative &amp; Media** | **🎬 TapNow Studio** | [`oscarka/pocketagents-plugin-tapnow`](https://github.com/oscarka/pocketagents-plugin-tapnow) | Real-time Tapies balance vs. cost drawer, video/image model selectors, mobile photo &amp; MP4 library upload, official TapNow MCP, and isolated Chrome MP4 uploader |
+| 🎨 **Creative &amp; Media** | **🎥 LibTV Studio** | [`oscarka/pocketagents-plugin-libtv`](https://github.com/oscarka/pocketagents-plugin-libtv) | Mobile LibTV Studio parameter/asset/gallery drawer, zero-dependency LibTV CLI MCP bridge, native image/MP4/audio upload, and Seedance 2.6/2.5 + Kling 4.5 workflows |
 | 🤝 **Multi-Host Workflow** | **🔁 Multi-Host Relay** | [`oscarka/pocketagents-plugin-relay`](https://github.com/oscarka/pocketagents-plugin-relay) | Cross-computer Builder ↔ Verifier auto-relay loop with 6 hard anti-spin boundaries, SQLite blackboard MCP, and unattended Headless Chrome `recording.mp4` UI review |
 
 ---
@@ -277,6 +278,23 @@ Install any official plugin right from your phone under **Settings → Extension
 > 💡 Grouped **one drawer per day** with every exact version tag preserved inside; see [`CHANGELOG.md`](CHANGELOG.md) for granular per-release notes.
 
 <details open>
+<summary><strong><code>2026-12-22 – 2026-12-28 · v1.2.22 – v1.2.31</code> — WebRTC P2P SCTP Stabilization &amp; Seamless HTTP Resume, Super-Agent Blackboard Manager, Zero-Trust Plugin Prerequisite Checks + LibTV Studio, 5G Push-Tap Wake Recovery &amp; Full Shared-Member Antigravity/Voice Archive</strong></summary>
+
+- **WebRTC P2P Stabilization, Seamless P2P → HTTP Byte-Offset Resume &amp; Download UX (`v1.2.31`)**:
+  - Stabilized large-file P2P transfers with bounded SCTP congestion control (`64–256 KiB`), RFC 4960 SACK Gap Ack Block tracking &amp; fast retransmit, `16 KiB` paced frames, and a 4s iOS ICE recovery grace period.
+  - Added **seamless P2P → HTTP `Range` resume** (keeping received prefix bytes instead of restarting at 0%), unified video download progress/cancel UX, `fs-tunnel` download slot priority + `20s` slice stall fast-fail, and 2-worker HTTP concurrency aligned with host upload slots.
+- **Blackboard Manager, Plugin Prerequisite Checks, LibTV Studio &amp; Shared-Member Fixes (`v1.2.31`)**:
+  - Shipped **Super-Agent Blackboard Manager** (Wave 1–2 hardening + Walk Mode voice integration + 8 audit fixes including harness isolation, stream-resume race, and EN i18n).
+  - Added **zero-trust install-time plugin prerequisite checks &amp; 1-tap fix UX**, launched the official **[`oscarka/pocketagents-plugin-libtv`](https://github.com/oscarka/pocketagents-plugin-libtv)** plugin, and allowed shared members to preview their own Antigravity brain `.md` artifacts safely while exempting member chats from admin sync caps.
+- **5G Push-Tap Wake Recovery &amp; Zero-Stall Resync (`v1.2.23`, `v1.2.29 – v1.2.30`)**:
+  - Added `[4s, 7s, 15s]` wake timeout ladders to break 5G half-open blackhole sockets (`20.36s` → `4.36s`), iOS hidden-state push-tap wake grace, `serverBootId` Hub-restart sync guards, and instant post-restart full-reply recovery.
+- **Family/Team Sharing for Antigravity, WorkBuddy &amp; Cloud AI Voice + Soft-Delete Archive (`v1.2.22`, `v1.2.24 – v1.2.28`)**:
+  - Extended shared members to **Antigravity IDE**, **WorkBuddy**, shared cloud AI Voice / AI Command Orb, and iOS Siri/lock-screen quick approvals with strict workspace &amp; session isolation.
+  - Added soft-delete **Member Archive** (1-tap Restore / Transfer History to Admin / Permanent Purge + orphan session claim) and closed two deep security &amp; isolation audit rounds (POSIX command confinement, Windows `.cmd` escaping, real-time WS revocation, and race-free purge tombstones).
+
+</details>
+
+<details>
 <summary><strong><code>2026-12-21 – 2026-12-22 · v1.2.16 – v1.2.21</code> — Full Windows 10/11 &amp; Huawei Onboarding, Alibaba DashScope Qwen-TTS/ASR, Automated Feishu Bot Bootstrap, DSH v0.3 Approvals &amp; Full-Repo Security/Bundle Hardening</strong></summary>
 
 - **Full-Repo Security, Voice, Windows &amp; Bundle Hardening (`v1.2.21`)**:
