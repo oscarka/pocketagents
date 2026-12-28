@@ -7,6 +7,7 @@ import { HubCore } from '../../hub/hub-core.js'
 import { createHubServer } from '../../hub/server.js'
 import { resolveConfig } from '../lib/config.js'
 import { HubAgent } from '../lib/hub-agent.js'
+import { WebRtcPeerSession } from '../lib/webrtc-p2p.js'
 import { prepareWorkspaceFileStream, readWorkspaceFileFastMeta } from '../lib/workspace-ops.js'
 
 test('Plan 1: Safari video Range requests cap at 1MiB initial + 2MiB subsequent slices (preventing 16MiB Cloud Run 504s)', async () => {
@@ -247,4 +248,75 @@ test('Plan 1 + Plan 2: 720p preview=1 stream, fs_abort upload cancellation, and 
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('WebRtcPeerSession SCTP SACK handles Gap Ack Blocks, accurate inFlightBytes, fast retransmit, cwnd cap, and RTO skip', () => {
+  const peer = new WebRtcPeerSession({
+    id: 'test-sctp-peer',
+    offerInfo: { iceUfrag: 'u', icePwd: 'p', sctpPort: 5000, candidates: [] },
+    identity: { certDer: Buffer.alloc(1), privateKeyPem: '', fingerprint: '00' },
+    enablePublicStun: false,
+  })
+  const resentChunks = []
+  peer.sendSctpChunks = chunks => {
+    for (const c of chunks) resentChunks.push(c)
+  }
+
+  // Seed 5 unacked TSNs: 100 (acked), 101 (lost), 102..104 (received out-of-order in Gap Ack Block)
+  const t0 = Date.now() - 500
+  for (let tsn = 100; tsn <= 104; tsn += 1) {
+    peer.unackedByTsn.set(tsn, {
+      tsn,
+      chunkBuf: Buffer.from([tsn]),
+      byteLen: 1160,
+      sentAt: t0,
+      missCount: 0,
+      sacked: false,
+      rtoMs: 220,
+    })
+  }
+  peer.inFlightBytes = 5 * 1160
+  peer.cwnd = 128 * 1024
+
+  // Build SACK: cumAck=100, aRwnd=262144, numGapBlocks=1, gap=[+2..+4] (TSNs 102..104)
+  const buildSack = (cumAck, gapPairs = []) => {
+    const buf = Buffer.alloc(12 + gapPairs.length * 4)
+    buf.writeUInt32BE(cumAck >>> 0, 0)
+    buf.writeUInt32BE(256 * 1024, 4)
+    buf.writeUInt16BE(gapPairs.length, 8)
+    buf.writeUInt16BE(0, 10)
+    for (let i = 0; i < gapPairs.length; i += 1) {
+      buf.writeUInt16BE(gapPairs[i][0], 12 + i * 4)
+      buf.writeUInt16BE(gapPairs[i][1], 12 + i * 4 + 2)
+    }
+    return buf
+  }
+
+  // 1st & 2nd SACK with gap [102..104]: TSN 100 removed, 102..104 marked sacked, inFlightBytes == 1160 (only TSN 101!)
+  peer.handleSctpSack(buildSack(100, [[2, 4]]))
+  assert.equal(peer.unackedByTsn.has(100), false)
+  assert.equal(peer.unackedByTsn.get(101).sacked, false)
+  assert.equal(peer.unackedByTsn.get(102).sacked, true)
+  assert.equal(peer.unackedByTsn.get(104).sacked, true)
+  assert.equal(peer.inFlightBytes, 1160, 'sacked out-of-order TSNs must not inflate inFlightBytes')
+  assert.equal(resentChunks.length, 0, 'must wait for 3 gap misses before fast retransmit')
+
+  peer.handleSctpSack(buildSack(100, [[2, 4]]))
+  assert.equal(resentChunks.length, 0)
+
+  // 3rd SACK triggers fast retransmit ONLY for missing TSN 101 and halves cwnd
+  peer.handleSctpSack(buildSack(100, [[2, 4]]))
+  assert.equal(resentChunks.length, 1, 'must fast-retransmit missing TSN 101 on 3rd miss')
+  assert.equal(resentChunks[0][0], 101)
+  assert.equal(peer.cwnd, 64 * 1024, 'fast retransmit must halve cwnd')
+
+  // Clean cumulative SACK clears all TSNs and keeps cwnd bounded by maxCwnd (256 KiB)
+  peer.cwnd = 250 * 1024
+  peer.ssthresh = 256 * 1024
+  peer.handleSctpSack(buildSack(104, []))
+  assert.equal(peer.unackedByTsn.size, 0)
+  assert.equal(peer.inFlightBytes, 0)
+  assert.ok(peer.cwnd <= peer.maxCwnd, `cwnd (${peer.cwnd}) must stay <= maxCwnd (${peer.maxCwnd})`)
+
+  peer.close()
 })

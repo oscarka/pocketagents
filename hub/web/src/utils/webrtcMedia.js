@@ -53,6 +53,10 @@ function closePoolEntry(hostId, entry) {
     clearTimeout(entry.idleTimer);
     entry.idleTimer = null;
   }
+  if (entry.disconnectTimer) {
+    clearTimeout(entry.disconnectTimer);
+    entry.disconnectTimer = null;
+  }
   if (channelPool.get(hostId) === entry) {
     channelPool.delete(hostId);
   }
@@ -168,8 +172,27 @@ async function getOrConnectWebRtcChannel(
     dc.onclose = () => closePoolEntry(hostId, entry);
     pc.onconnectionstatechange = () => {
       const st = pc.connectionState;
-      if (st === 'failed' || st === 'closed' || st === 'disconnected') {
+      if (st === 'connected') {
+        if (entry.disconnectTimer) {
+          clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = null;
+        }
+        return;
+      }
+      if (st === 'failed' || st === 'closed') {
         closePoolEntry(hostId, entry);
+        return;
+      }
+      if (st === 'disconnected') {
+        // Give ICE 4s to recover from brief iOS Wi-Fi/5G blips instead of instantly killing mid-transfer
+        if (!entry.disconnectTimer) {
+          entry.disconnectTimer = setTimeout(() => {
+            entry.disconnectTimer = null;
+            if (!entry.closed && pc.connectionState !== 'connected') {
+              closePoolEntry(hostId, entry);
+            }
+          }, 4000);
+        }
       }
     };
 
@@ -276,7 +299,8 @@ export async function fetchMediaViaWebRtc(
     transcode = undefined,
     maxBytes = 0,
     connectTimeoutMs = 1600,
-    stallTimeoutMs = 12_000,
+    stallTimeoutMs = 15_000,
+    allowPartial = false,
     onProgress = null,
     signal = null,
   } = {}
@@ -328,6 +352,18 @@ export async function fetchMediaViaWebRtc(
         try {
           entry.dc.send(JSON.stringify({ op: 'cancel', reqId }));
         } catch {}
+      }
+      if (!result && allowPartial && !signal?.aborted && received > 0 && chunks.length > 0) {
+        resolve({
+          ok: false,
+          partial: true,
+          chunks,
+          received,
+          totalBytes,
+          mime: metaInfo?.mime || '',
+          name: metaInfo?.name || '',
+        });
+        return;
       }
       resolve(result);
     };

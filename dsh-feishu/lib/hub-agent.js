@@ -1665,6 +1665,11 @@ export class HubAgent {
       this.webrtcServer = new WebRtcMediaServer({
         enablePublicStun: this.fetch === globalThis.fetch,
         onStreamRequest: (req, ctx = {}) => this.handleWebRtcStreamRequest(req, ctx),
+        onDebug: msg => {
+          if (/alert|closed by peer|shutdown|rejected/i.test(String(msg || ''))) {
+            this.logger?.warn?.(`dsh-feishu: webrtc-p2p: ${msg}`)
+          }
+        },
       })
     }
     return this.webrtcServer
@@ -2025,7 +2030,13 @@ export class HubAgent {
           baseUploadTimeout,
           Math.min(180_000, Math.ceil(byteLen / (64 * 1024)) * 1000 + 30_000),
         )
-        const stallTimeoutMs = Math.max(500, Number(this.fsUploadStallTimeoutMs) || 35_000)
+        const configuredStall = Number(this.fsUploadStallTimeoutMs) || 35_000
+        // Fail fast (20s) on small <=4 MiB download slices so mobile resumes promptly on proxy hiccups,
+        // while keeping longer grace for large >4 MiB HLS segments (respecting small test overrides too).
+        const stallTimeoutMs = Math.max(
+          500,
+          byteLen > 0 && byteLen <= 4 * 1024 * 1024 ? Math.min(configuredStall, 20_000) : configuredStall,
+        )
         let hardTimer = null
         let stallTimer = null
         let timedOutReason = ''

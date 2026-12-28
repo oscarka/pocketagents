@@ -372,3 +372,181 @@ test('onSmartVideoError never appends a duplicate bottom Save button when previe
   assert.equal(appended[0].dataset.dshErrorTip, '1')
   assert.match(appended[0].textContent, /保存\/分享视频/)
 })
+
+test('P2P mid-transfer drop at 75% seamlessly resumes remaining byte range over HTTP without resetting to 0%', async () => {
+  const dlUrl = '/api/hosts/mac-1/fs/stream?path=hero_58mb.mp4&cwd=%2Frepo&download=1&mt=t1'
+  const dlKey = buildMediaDownloadKey(dlUrl)
+  const totalBytes = 4 * 1024 * 1024 // 4 MiB total
+  const p2pBytes = 3 * 1024 * 1024 // P2P drops at 75% (3 MiB)
+  const tailBytes = totalBytes - p2pBytes // Remaining 1 MiB fetched over HTTP Range
+
+  // Fill prefix and tail with deterministic distinct patterns so we can assert byte-exact assembly
+  const prefixChunk = new Uint8Array(p2pBytes)
+  prefixChunk.fill(0xaa)
+  const tailChunk = new Uint8Array(tailBytes)
+  tailChunk.fill(0x55)
+
+  const bottomBtn = makeMockEl('button', {
+    classes: ['media-toolbar-pill'],
+    attrs: { 'data-dsh-dl-key': dlKey },
+    innerHTML: '⬇️ 保存/分享视频',
+  })
+  bottomBtn.dataset.dlBytes = String(totalBytes)
+  const { slot, pctEl } = makeMockSlot(dlKey)
+  const doc = {
+    querySelectorAll(sel) {
+      if (sel === '[data-dsh-dl-key]') return [bottomBtn]
+      if (sel === '[data-dsh-download-slot]') return [slot]
+      return []
+    },
+  }
+
+  const seenRanges = []
+  const pctHistory = []
+  const origSetText = Object.getOwnPropertyDescriptor(pctEl, 'textContent')
+  let pctVal = ''
+  Object.defineProperty(pctEl, 'textContent', {
+    get: () => pctVal,
+    set: v => {
+      pctVal = String(v)
+      pctHistory.push(pctVal)
+    },
+    configurable: true,
+  })
+
+  let sharedFile = null
+  const mockP2p = async ({ onProgress }) => {
+    onProgress?.(p2pBytes, totalBytes)
+    return {
+      ok: false,
+      partial: true,
+      chunks: [prefixChunk],
+      received: p2pBytes,
+      totalBytes,
+      mime: 'video/mp4',
+      name: 'hero_58mb.mp4',
+    }
+  }
+  const mockFetch = async (_url, init) => {
+    const range = init?.headers?.Range || ''
+    seenRanges.push(range)
+    assert.equal(range, `bytes=${p2pBytes}-${totalBytes - 1}`, 'HTTP resume must request ONLY remaining bytes, never byte 0')
+    return {
+      ok: true,
+      status: 206,
+      headers: {
+        get(k) {
+          const lk = k.toLowerCase()
+          if (lk === 'content-range') return `bytes ${p2pBytes}-${totalBytes - 1}/${totalBytes}`
+          if (lk === 'content-type') return 'video/mp4'
+          return null
+        },
+      },
+      body: makeReadableStreamFromChunks([tailChunk]),
+    }
+  }
+
+  const ctrl = createFileExportController({
+    getHubState: () => ({ mediaTicket: 't2' }),
+    getToken: () => 'tok-1',
+    fetchImpl: mockFetch,
+    fetchMediaViaWebRtcImpl: mockP2p,
+    documentRef: doc,
+    locationRef: { origin: 'https://harness.agentrun.vip' },
+    navigatorRef: {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X)',
+      canShare: () => true,
+      share: async payload => {
+        sharedFile = payload?.files?.[0] || null
+      },
+    },
+  })
+
+  await ctrl.downloadPreviewMedia(dlUrl, 'hero_58mb.mp4', bottomBtn)
+
+  assert.deepEqual(seenRanges, [`bytes=${p2pBytes}-${totalBytes - 1}`])
+  const idx75 = pctHistory.indexOf('75%')
+  assert.ok(idx75 >= 0, `must preserve 75% progress when switching from P2P to HTTP (history: ${pctHistory.join(', ')})`)
+  const after75 = pctHistory.slice(idx75)
+  assert.ok(
+    after75.every(p => parseInt(p, 10) >= 75),
+    `progress must never regress after P2P delivered 75% (after75: ${after75.join(', ')})`,
+  )
+  assert.ok(sharedFile, 'assembled video File must be passed to navigator.share')
+  assert.equal(sharedFile.size, totalBytes, 'assembled File must equal full 4 MiB')
+  const assembled = new Uint8Array(await sharedFile.arrayBuffer())
+  assert.equal(assembled[0], 0xaa)
+  assert.equal(assembled[p2pBytes - 1], 0xaa)
+  assert.equal(assembled[p2pBytes], 0x55)
+  assert.equal(assembled[totalBytes - 1], 0x55)
+  if (origSetText) Object.defineProperty(pctEl, 'textContent', origSetText)
+})
+
+test('P2P partial resume safely discards prefix if HTTP server ignores Range and returns 200 full body', async () => {
+  const dlUrl = '/api/hosts/mac-1/fs/stream?path=fallback_200.mp4&cwd=%2Frepo&download=1&mt=t1'
+  const dlKey = buildMediaDownloadKey(dlUrl)
+  const totalBytes = 1024 * 1024
+  const p2pBytes = 512 * 1024
+  const prefixChunk = new Uint8Array(p2pBytes).fill(0x11)
+  const fullBody = new Uint8Array(totalBytes).fill(0x22)
+
+  const bottomBtn = makeMockEl('button', {
+    classes: ['media-toolbar-pill'],
+    attrs: { 'data-dsh-dl-key': dlKey },
+    innerHTML: '⬇️ 保存/分享视频',
+  })
+  const { slot } = makeMockSlot(dlKey)
+  const doc = {
+    querySelectorAll(sel) {
+      if (sel === '[data-dsh-dl-key]') return [bottomBtn]
+      if (sel === '[data-dsh-download-slot]') return [slot]
+      return []
+    },
+  }
+
+  let sharedFile = null
+  const ctrl = createFileExportController({
+    getHubState: () => ({ mediaTicket: 't2' }),
+    getToken: () => 'tok-1',
+    fetchMediaViaWebRtcImpl: async ({ onProgress }) => {
+      onProgress?.(p2pBytes, totalBytes)
+      return {
+        ok: false,
+        partial: true,
+        chunks: [prefixChunk],
+        received: p2pBytes,
+        totalBytes,
+        mime: 'video/mp4',
+      }
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: {
+        get(k) {
+          const lk = k.toLowerCase()
+          if (lk === 'content-length') return String(totalBytes)
+          if (lk === 'content-type') return 'video/mp4'
+          return null
+        },
+      },
+      body: makeReadableStreamFromChunks([fullBody]),
+    }),
+    documentRef: doc,
+    locationRef: { origin: 'https://harness.agentrun.vip' },
+    navigatorRef: {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X)',
+      canShare: () => true,
+      share: async payload => {
+        sharedFile = payload?.files?.[0] || null
+      },
+    },
+  })
+
+  await ctrl.downloadPreviewMedia(dlUrl, 'fallback_200.mp4', bottomBtn)
+  assert.ok(sharedFile)
+  assert.equal(sharedFile.size, totalBytes, 'must NOT double-concatenate when server returns HTTP 200')
+  const bytes = new Uint8Array(await sharedFile.arrayBuffer())
+  assert.equal(bytes[0], 0x22)
+  assert.equal(bytes[totalBytes - 1], 0x22)
+})

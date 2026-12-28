@@ -92,6 +92,7 @@ export function createFileExportController(deps = {}) {
     copyText = async () => false,
     showToast = () => {},
     fetchImpl = (...args) => globalThis.fetch(...args),
+    fetchMediaViaWebRtcImpl = fetchMediaViaWebRtc,
     now = () => Date.now(),
     documentRef = typeof document !== 'undefined' ? document : null,
     navigatorRef = typeof navigator !== 'undefined' ? navigator : null,
@@ -888,8 +889,11 @@ export function createFileExportController(deps = {}) {
 
       throwIfAborted();
       const streamDesc = !blob && !isDataUrl ? parseStreamUrlDescriptor(effectiveDlUrl) : null;
+      let resumedPrefixChunks = null;
+      let resumedReceived = 0;
+      let resumedTotal = 0;
       if (streamDesc) {
-        const p2pOut = await fetchMediaViaWebRtc(effectiveDlUrl, {
+        const p2pOut = await fetchMediaViaWebRtcImpl(effectiveDlUrl, {
           token,
           mediaTicket: freshMt || streamDesc.mt,
           download: true,
@@ -897,6 +901,8 @@ export function createFileExportController(deps = {}) {
           raw: true,
           transcode: false,
           connectTimeoutMs: 1500,
+          stallTimeoutMs: 15_000,
+          allowPartial: true,
           signal: abortController?.signal || null,
           onProgress: ({ received, totalBytes }) => {
             recordProgress(received, totalBytes, { transport: 'p2p' });
@@ -909,8 +915,30 @@ export function createFileExportController(deps = {}) {
           if (p2pMime && p2pMime !== 'application/octet-stream') {
             mimeType = p2pMime;
           }
+        } else if (
+          p2pOut?.partial &&
+          Array.isArray(p2pOut.chunks) &&
+          p2pOut.chunks.length > 0 &&
+          Number(p2pOut.received) > 0 &&
+          Number(p2pOut.totalBytes) > Number(p2pOut.received)
+        ) {
+          // Seamless P2P -> HTTP byte-offset resume! Preserve all contiguous ordered bytes already
+          // received over WebRTC DataChannel (e.g. 80% / 47 MB) and fetch ONLY the remaining tail!
+          resumedPrefixChunks = p2pOut.chunks;
+          resumedReceived = Number(p2pOut.received);
+          resumedTotal = Number(p2pOut.totalBytes);
+          const p2pMime = (p2pOut.mime || '').split(';')[0].trim();
+          if (p2pMime && p2pMime !== 'application/octet-stream') {
+            mimeType = p2pMime;
+          }
+          task.transport = 'http';
+          task.speedBps = 0;
+          task.etaSec = 0;
+          task.lastSampleAt = now();
+          task.lastSampleBytes = resumedReceived;
+          recordProgress(resumedReceived, resumedTotal, { transport: 'http', force: true });
         } else if (task.transport === 'p2p') {
-          // Reset progress if WebRTC P2P stalled mid-way before falling back to HTTP Range slices
+          // Reset progress only if P2P failed before yielding a valid resumable byte prefix
           task.transport = 'http';
           task.received = 0;
           task.speedBps = 0;
@@ -929,10 +957,10 @@ export function createFileExportController(deps = {}) {
           if (!m) return null;
           return { start: Number(m[1]), end: Number(m[2]), total: Number(m[3]) };
         };
-        const SLICE_STALL_TIMEOUT_MS = 35_000;
+        const SLICE_STALL_TIMEOUT_MS = 28_000;
         const fetchSliceBytesWithRetry = async (extraHeaders = {}, onDelta = null, onHeaders = null) => {
           let lastErr = null;
-          for (let attempt = 0; attempt < 3; attempt += 1) {
+          for (let attempt = 0; attempt < 4; attempt += 1) {
             throwIfAborted();
             let attemptAdded = 0;
             const attemptCtrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1012,7 +1040,7 @@ export function createFileExportController(deps = {}) {
                 throw abortErr;
               }
               lastErr = timedOut ? new Error('下载分片超时，正在重试…') : err;
-              if (attempt < 2) {
+              if (attempt < 3) {
                 await new Promise(r => setTimeout(r, 450 * (attempt + 1)));
               }
             } finally {
@@ -1025,19 +1053,36 @@ export function createFileExportController(deps = {}) {
           throw lastErr || new Error('分片拉取失败');
         };
 
-        let receivedBytes = 0;
-        let knownTotalBytes = task.totalBytes || 0;
-        const firstExtraHeaders = !isDataUrl && streamDesc ? { Range: `bytes=0-${DOWNLOAD_SLICE_BYTES - 1}` } : {};
+        let receivedBytes = resumedReceived;
+        let knownTotalBytes = resumedTotal || task.totalBytes || 0;
+        const firstSliceStart = resumedPrefixChunks ? resumedReceived : 0;
+        const firstSliceEnd = resumedTotal > 0
+          ? Math.min(resumedTotal - 1, firstSliceStart + DOWNLOAD_SLICE_BYTES - 1)
+          : (DOWNLOAD_SLICE_BYTES - 1);
+        const firstExtraHeaders = !isDataUrl && streamDesc
+          ? { Range: `bytes=${firstSliceStart}-${firstSliceEnd}` }
+          : {};
         const firstSlice = await fetchSliceBytesWithRetry(
           firstExtraHeaders,
           delta => {
-            receivedBytes = Math.max(0, receivedBytes + delta);
+            receivedBytes = Math.max(resumedReceived, receivedBytes + delta);
             recordProgress(receivedBytes, knownTotalBytes, { transport: 'http' });
           },
           resp => {
             // Read Content-Range / Content-Length immediately on response headers so the progress bar
             // starts moving smoothly on the very first chunk of slice #1 instead of waiting for 2 MiB!
             const earlyCr = resp.status === 206 ? parseContentRangeInfo(resp.headers?.get?.('content-range')) : null;
+            if (
+              resumedPrefixChunks &&
+              (!earlyCr || earlyCr.start !== resumedReceived || (resumedTotal > 0 && earlyCr.total !== resumedTotal))
+            ) {
+              // Server ignored Range (e.g. returned 200 full body) — discard partial prefix before reading body
+              resumedPrefixChunks = null;
+              resumedReceived = 0;
+              receivedBytes = 0;
+              task.lastSampleBytes = 0;
+              task.lastSampleAt = now();
+            }
             const earlyTotal = earlyCr?.total || Number(resp.headers?.get?.('content-length') || 0);
             if (earlyTotal > 0) {
               knownTotalBytes = earlyTotal;
@@ -1047,6 +1092,17 @@ export function createFileExportController(deps = {}) {
         );
         const firstResp = firstSlice.resp;
         const firstCr = firstResp.status === 206 ? parseContentRangeInfo(firstResp.headers?.get?.('content-range')) : null;
+        // Guard against server ignoring Range header (status 200 full body) when resuming from P2P prefix
+        const canConcatWithPrefix = Boolean(
+          resumedPrefixChunks &&
+          firstCr &&
+          firstCr.start === resumedReceived &&
+          firstCr.total === resumedTotal
+        );
+        if (resumedPrefixChunks && !canConcatWithPrefix) {
+          resumedPrefixChunks = null;
+          resumedReceived = 0;
+        }
         knownTotalBytes = firstCr?.total || Number(firstResp.headers?.get?.('content-length') || 0) || knownTotalBytes;
         const respMime = (firstResp.headers?.get?.('content-type') || '').split(';')[0].trim();
         if (respMime && respMime !== 'application/octet-stream') {
@@ -1063,7 +1119,8 @@ export function createFileExportController(deps = {}) {
           const orderedPartChunks = new Array(ranges.length + 1);
           orderedPartChunks[0] = firstSlice.chunks;
           let nextIdx = 0;
-          const workerCount = Math.min(3, ranges.length);
+          // Align concurrency to host's maxConcurrentFsUploads (= 2) so slice #3 never sits queued burning its timeout
+          const workerCount = Math.min(2, ranges.length);
           const workers = Array.from({ length: workerCount }, async () => {
             while (nextIdx < ranges.length) {
               throwIfAborted();
@@ -1072,7 +1129,7 @@ export function createFileExportController(deps = {}) {
               const partOut = await fetchSliceBytesWithRetry(
                 { Range: `bytes=${start}-${end}` },
                 delta => {
-                  receivedBytes = Math.max(0, receivedBytes + delta);
+                  receivedBytes = Math.max(resumedReceived, receivedBytes + delta);
                   recordProgress(receivedBytes, knownTotalBytes, { transport: 'http' });
                 }
               );
@@ -1080,13 +1137,16 @@ export function createFileExportController(deps = {}) {
             }
           });
           await Promise.all(workers);
-          const flatChunks = [];
+          const flatChunks = canConcatWithPrefix ? [...resumedPrefixChunks] : [];
           for (const group of orderedPartChunks) {
             if (Array.isArray(group)) flatChunks.push(...group);
           }
           blob = new Blob(flatChunks, { type: mimeType });
         } else {
-          blob = new Blob(firstSlice.chunks, { type: mimeType });
+          const finalChunks = canConcatWithPrefix
+            ? [...resumedPrefixChunks, ...firstSlice.chunks]
+            : firstSlice.chunks;
+          blob = new Blob(finalChunks, { type: mimeType });
         }
       }
 

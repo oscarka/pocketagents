@@ -484,7 +484,7 @@ function tsnLte(a, b) {
   return a === b || tsnLt(a, b)
 }
 
-class WebRtcPeerSession {
+export class WebRtcPeerSession {
   constructor({ id, offerInfo, identity, onStreamRequest, onClose, onDebug, enablePublicStun = true }) {
     this.id = id
     this.offerInfo = offerInfo
@@ -533,9 +533,11 @@ class WebRtcPeerSession {
     this.peerTsnInitialized = false
     this.peerOutOfOrderTsns = new Set()
     this.peerRwnd = 256 * 1024
-    this.cwnd = 128 * 1024
+    this.cwnd = 64 * 1024
+    this.ssthresh = 128 * 1024
+    this.maxCwnd = 256 * 1024
     this.inFlightBytes = 0
-    this.unackedByTsn = new Map() // tsn -> { tsn, chunkBuf, byteLen, sentAt, missCount }
+    this.unackedByTsn = new Map() // tsn -> { tsn, chunkBuf, byteLen, sentAt, missCount, sacked, rtoMs }
     this.outboundSeqByStream = new Map()
     this.inboundReassemblyByStream = new Map()
     this.drainWaiters = []
@@ -1224,8 +1226,16 @@ class WebRtcPeerSession {
       } else if (cType === 3) {
         // SACK
         this.handleSctpSack(cVal)
-      } else if (cType === 14) {
-        // SHUTDOWN_COMPLETE / ABORT
+      } else if (cType === 6 || cType === 14) {
+        // ABORT / SHUTDOWN_COMPLETE
+        this.onDebug?.(`SCTP closed by peer chunk type=${cType}`)
+        this.close()
+        return
+      } else if (cType === 7) {
+        // SHUTDOWN -> reply SHUTDOWN-ACK and close
+        responseChunks.push(this.buildSctpChunk(8, 0, Buffer.alloc(0)))
+        this.sendSctpChunks(responseChunks)
+        this.onDebug?.('SCTP graceful SHUTDOWN from peer')
         this.close()
         return
       }
@@ -1298,14 +1308,15 @@ class WebRtcPeerSession {
         this.unackedByTsn.delete(tsn)
       }
     }
-    if (ackedBytes > 0) {
-      this.inFlightBytes = Math.max(0, this.inFlightBytes - ackedBytes)
-      this.cwnd = Math.min(1024 * 1024, this.cwnd + ackedBytes)
-    }
 
-    // Fast retransmit on gap ack blocks
+    // Parse Gap Ack Blocks: every SACK carries the full set of currently received
+    // out-of-order ranges above cumAck (RFC 4960), so reset `sacked` first to handle
+    // peer reneging cleanly and mark all in-gap TSNs before computing liveInFlight.
+    for (const entry of this.unackedByTsn.values()) {
+      entry.sacked = false
+    }
+    const gapRanges = []
     if (numGapBlocks > 0 && sackVal.length >= 12 + numGapBlocks * 4) {
-      const gapRanges = []
       for (let i = 0; i < numGapBlocks; i += 1) {
         const gStart = (cumAck + sackVal.readUInt16BE(12 + i * 4)) >>> 0
         const gEnd = (cumAck + sackVal.readUInt16BE(12 + i * 4 + 2)) >>> 0
@@ -1313,23 +1324,46 @@ class WebRtcPeerSession {
       }
       const highestSacked = gapRanges[gapRanges.length - 1][1]
       const toRetransmit = []
+      const now = Date.now()
       for (const [tsn, entry] of this.unackedByTsn.entries()) {
-        if (!tsnLt(tsn, highestSacked)) continue
+        if (!tsnLt(tsn, highestSacked) && tsn !== highestSacked) continue
         const inGap = gapRanges.some(([gs, ge]) => tsnLte(gs, tsn) && tsnLte(tsn, ge))
-        if (!inGap) {
+        if (inGap) {
+          entry.sacked = true
+          entry.missCount = 0
+        } else if (tsnLt(tsn, highestSacked)) {
           entry.missCount += 1
-          if (entry.missCount >= 3) {
+          if (entry.missCount >= 3 && now - entry.sentAt >= 40 && toRetransmit.length < 6) {
             entry.missCount = 0
-            entry.sentAt = Date.now()
+            entry.sentAt = now
             toRetransmit.push(entry.chunkBuf)
-            if (toRetransmit.length >= 8) break
           }
         }
       }
       if (toRetransmit.length > 0) {
+        this.ssthresh = Math.max(32 * 1024, this.cwnd >>> 1)
+        this.cwnd = this.ssthresh
         for (const c of toRetransmit) {
           this.sendSctpChunks([c])
         }
+      }
+    }
+
+    // Recompute exact unsacked inFlightBytes from map to prevent any drift or deadlock
+    let liveInFlight = 0
+    for (const entry of this.unackedByTsn.values()) {
+      if (!entry.sacked) liveInFlight += entry.byteLen
+    }
+    this.inFlightBytes = liveInFlight
+
+    if (ackedBytes > 0 && gapRanges.length === 0) {
+      const cap = Math.max(64 * 1024, Number(this.maxCwnd) || 256 * 1024)
+      if (this.cwnd < this.ssthresh) {
+        // Controlled slow-start (cap growth per SACK to avoid UDP burst drops)
+        this.cwnd = Math.min(cap, this.cwnd + Math.min(ackedBytes, 16 * 1024))
+      } else {
+        // Additive congestion avoidance
+        this.cwnd = Math.min(cap, this.cwnd + 2320)
       }
     }
 
@@ -1351,14 +1385,18 @@ class WebRtcPeerSession {
       const now = Date.now()
       let resent = 0
       for (const entry of this.unackedByTsn.values()) {
-        if (now - entry.sentAt >= 180) {
+        if (entry.sacked) continue
+        const waitMs = Number(entry.rtoMs) || 220
+        if (now - entry.sentAt >= waitMs) {
           entry.sentAt = now
+          entry.rtoMs = Math.min(2000, Math.round(waitMs * 1.6))
           this.sendSctpChunks([entry.chunkBuf])
           resent += 1
-          if (resent >= 6) break
+          if (resent >= 4) break
         }
       }
       if (resent > 0) {
+        this.ssthresh = Math.max(32 * 1024, this.cwnd >>> 1)
         this.cwnd = Math.max(32 * 1024, this.cwnd >>> 1)
       }
     }, 90)
@@ -1427,6 +1465,8 @@ class WebRtcPeerSession {
       byteLen: sliceBuf.length + 16,
       sentAt: Date.now(),
       missCount: 0,
+      sacked: false,
+      rtoMs: 220,
     })
     this.inFlightBytes += sliceBuf.length + 16
     this.ensureRtoTimer()
@@ -1487,26 +1527,32 @@ class WebRtcPeerSession {
         contentRange: prep.contentRange || '',
       })
 
-      const FRAME_PAYLOAD = 32 * 1024 // 32 KiB app frame (splits into ~28 SCTP MTU packets)
+      const FRAME_PAYLOAD = 16 * 1024 // 16 KiB app frame (~14 SCTP packets; smoother UDP pacing without kernel ENOBUFS drops)
       const reqIdBytes = Buffer.from(reqId, 'utf8')
       const frameHdr = Buffer.allocUnsafe(2 + reqIdBytes.length)
       frameHdr[0] = 0x01 // data frame magic
       frameHdr[1] = reqIdBytes.length
       reqIdBytes.copy(frameHdr, 2)
+      const paceTick = () => new Promise(r => setImmediate(r))
 
       if (prep.buffer) {
         let pos = 0
+        let burst = 0
         while (pos < prep.buffer.length && !state.aborted && !this.closed) {
           await this.waitForSendWindow()
+          if (state.aborted || this.closed) break
           const slice = prep.buffer.subarray(pos, Math.min(prep.buffer.length, pos + FRAME_PAYLOAD))
           this.sendDataMessage(streamId, 53, Buffer.concat([frameHdr, slice]))
           pos += slice.length
+          burst += 1
+          if (burst % 2 === 0) await paceTick()
         }
       } else if (filePath && totalSendBytes > 0) {
         const fh = await open(filePath, 'r')
         try {
           const readBuf = Buffer.allocUnsafe(FRAME_PAYLOAD)
           let offset = start
+          let burst = 0
           const limit = end + 1
           while (offset < limit && !state.aborted && !this.closed) {
             await this.waitForSendWindow()
@@ -1517,6 +1563,8 @@ class WebRtcPeerSession {
             offset += bytesRead
             const payload = Buffer.concat([frameHdr, readBuf.subarray(0, bytesRead)])
             this.sendDataMessage(streamId, 53, payload)
+            burst += 1
+            if (burst % 2 === 0) await paceTick()
           }
         } finally {
           await fh.close().catch(() => {})
