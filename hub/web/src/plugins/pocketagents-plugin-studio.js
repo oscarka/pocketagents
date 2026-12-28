@@ -174,6 +174,7 @@ const PA_STUDIO_V2_CSS = `
 .pas-top-seg-btn{height:32px;border:none;border-radius:8.5px;background:transparent;color:var(--muted);font-size:13px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:5px;cursor:pointer;transition:background .15s,color .15s,box-shadow .15s}
 .pas-top-seg-btn.is-active{background:var(--surface);color:var(--text);font-weight:700;box-shadow:0 1px 3px rgba(15,23,42,.1)}
 .pas-count-pill{font-size:11px;font-weight:700;padding:1px 6px;border-radius:99px;background:rgba(37,99,235,.12);color:var(--primary)}
+.pas-popover-mask{position:absolute;inset:0;z-index:24;background:transparent}
 .pas-popover{position:absolute;top:4px;right:15px;width:210px;background:rgba(255,255,255,.97);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:14px;border:1px solid rgba(15,23,42,.09);box-shadow:0 14px 36px rgba(15,23,42,.18);z-index:25;overflow:hidden}
 .pas-popover-item{width:100%;border:none;border-top:1px solid var(--hairline);background:transparent;padding:11px 14px;display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;color:var(--text);text-align:left;cursor:pointer}
 .pas-popover-item:first-child{border-top:none}
@@ -501,7 +502,22 @@ export function extractStudioTelemetry(plugin, session) {
 
     if (r.project_url) latestProjectUrl = r.project_url;
     if (r.project_id) latestProjectId = String(r.project_id);
-    if (r.project_name) latestProjectName = String(r.project_name);
+    if (r.project_name) {
+      latestProjectName = String(r.project_name);
+    } else if (r.project_id && r.title && /create_project|read_project|project/i.test(String(ev.tool || r.tool || ''))) {
+      latestProjectName = String(r.title);
+      const pid = String(r.project_id).trim();
+      if (pid && !projectMap.has(pid)) {
+        projectMap.set(pid, {
+          projectId: pid,
+          name: String(r.title),
+          coverUrl: '',
+          projectUrl: String(r.project_url || ''),
+          nodeCount: Number(r.count || r.total || 0) || 0,
+          updatedAt: Number(ev.at || 0) || 0,
+        });
+      }
+    }
     if (Array.isArray(r.projects)) {
       for (const pr of r.projects) {
         if (!pr || typeof pr !== 'object') continue;
@@ -586,8 +602,25 @@ export function extractStudioTelemetry(plugin, session) {
     }
 
     if (Array.isArray(r.items)) {
+      const isProjectsListTool = /list_projects|list_visual_projects/i.test(String(ev.tool || r.tool || ''));
       for (const it of r.items) {
         if (!it || typeof it !== 'object') continue;
+        const itemTypeLower = String(it.type || it.media_type || '').toLowerCase();
+        // Route project-list items cleanly into projectMap (never pollute reference assets or canvas nodes!)
+        if (itemTypeLower === 'project' || isProjectsListTool) {
+          const pid = String(it.project_id || it.uuid || it.asset_id || it.node_id || it.id || '').trim();
+          if (pid) {
+            projectMap.set(pid, {
+              projectId: pid,
+              name: String(it.name || it.title || pid),
+              coverUrl: String(it.cover_url || it.thumbnail_url || it.thumb_url || ''),
+              projectUrl: String(it.project_url || (typeof it.path === 'string' && /^https?:\/\//i.test(it.path) ? it.path : '') || ''),
+              nodeCount: Number(it.node_count || 0) || 0,
+              updatedAt: Number(it.updated_at || ev.at || 0) || 0,
+            });
+          }
+          continue;
+        }
         const pluralUrls = Array.isArray(it.media_urls) ? it.media_urls.filter(Boolean) : [];
         const urls = pluralUrls.length > 0
           ? pluralUrls
@@ -1939,6 +1972,14 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       const fromArgs = latestArgs && latestArgs[f.key] !== undefined ? latestArgs[f.key] : undefined;
       if (f.type === 'toggle') {
         values[f.key] = fromArgs !== undefined ? Boolean(fromArgs) : Boolean(f.default);
+      } else if (f.type === 'select' && Array.isArray(f.options) && f.options.length > 0) {
+        // Only inherit fromArgs if it actually exists in this mode's option list (prevents e.g. image
+        // model "Lib Image 2.6 Pro" or "2K" from leaking into Video mode as an unmatched value).
+        const candidate = fromArgs !== undefined ? String(fromArgs) : '';
+        const matchedOpt = candidate
+          ? f.options.find(o => String(o.value) === candidate || String(o.value).toLowerCase() === candidate.toLowerCase())
+          : null;
+        values[f.key] = matchedOpt ? String(matchedOpt.value) : String(f.default ?? f.options[0]?.value ?? '');
       } else if (f.type !== 'session_select') {
         values[f.key] = fromArgs !== undefined ? String(fromArgs) : String(f.default ?? '');
       }
@@ -2179,7 +2220,7 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       : '';
 
     const popoverHtml = st.menuOpen && quickActions.length > 0
-      ? `<div class="pas-popover" data-pa-studio-menu="1">
+      ? `<div class="pas-popover-mask" onclick="togglePluginStudioMenu()"></div><div class="pas-popover" data-pa-studio-menu="1">
            ${quickActions.map((qa, idx) => `<button type="button" class="pas-popover-item" data-studio-submit-btn="1" ${!hostOnline || !session || st.submitting ? 'disabled' : ''} onclick="runPluginStudioQuickAction(${idx})"><span>${esc(stripLeadingEmoji(qa.label))}</span></button>`).join('')}
          </div>`
       : '';

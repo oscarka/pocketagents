@@ -69,7 +69,32 @@ export function createGoalCopilotUi(deps) {
   let isAddingNewPlugin = false
   let justGeneratedToken = null // { pluginId, token }
   const paUpdateStatusByKey = {}
-  const dismissedPaCardSigByKey = {}
+  const DISMISSED_CARDS_KEY = 'dsh_dismissed_plugin_cards_v1'
+  let dismissedPaCardSigByKey = {}
+  let dismissedHttpPanelSigByKey = {}
+  try {
+    const saved = typeof localStorage !== 'undefined' && JSON.parse(localStorage.getItem(DISMISSED_CARDS_KEY) || 'null')
+    if (saved && typeof saved === 'object') {
+      if (saved.pa && typeof saved.pa === 'object') dismissedPaCardSigByKey = saved.pa
+      if (saved.http && typeof saved.http === 'object') dismissedHttpPanelSigByKey = saved.http
+    }
+  } catch { }
+  const saveDismissedCards = () => {
+    try {
+      if (typeof localStorage === 'undefined') return
+      const pruneMap = m => {
+        const ks = Object.keys(m)
+        if (ks.length > 200) ks.slice(0, ks.length - 200).forEach(k => delete m[k])
+      }
+      pruneMap(dismissedPaCardSigByKey)
+      pruneMap(dismissedHttpPanelSigByKey)
+      localStorage.setItem(DISMISSED_CARDS_KEY, JSON.stringify({ pa: dismissedPaCardSigByKey, http: dismissedHttpPanelSigByKey }))
+    } catch { }
+  }
+  const computeHttpPanelSig = pnl => {
+    if (!pnl || typeof pnl !== 'object') return ''
+    return `${Number(pnl.updatedAt || pnl.at || 0)}:${String(pnl.title || '').slice(0, 48)}:${String(pnl.badge || '').slice(0, 32)}:${String(pnl.body || '').slice(0, 80)}`
+  }
   const selectedChatCardIdBySessionKey = {}
   const lastNewestCardSigBySessionKey = {}
   const MUTED_KEY = 'dsh_session_muted_plugins_v1'
@@ -469,6 +494,8 @@ export function createGoalCopilotUi(deps) {
         const pid = String(pnl?.pluginId || getEnabledPlugins()[0]?.id || 'default')
         if (isMutedForSession(session, pid)) continue
         const pKey = makePluginKey(pid, session.hostId, session.id)
+        const pnlSig = computeHttpPanelSig(pnl)
+        if (pnlSig && dismissedHttpPanelSigByKey[pKey] && dismissedHttpPanelSigByKey[pKey] === pnlSig) continue
         if (!streamingByKey[pKey]?.active) {
           panelByKey[pKey] = { ...pnl, pluginId: pid }
         }
@@ -509,8 +536,14 @@ export function createGoalCopilotUi(deps) {
       return
     }
     const pluginId = resolvePluginIdForSession(session, requestedPluginId)
-    if (event === 'manual_trigger') unmuteForSession(session, pluginId)
     const pKey = makePluginKey(pluginId, session.hostId, session.id)
+    if (event === 'manual_trigger') {
+      unmuteForSession(session, pluginId)
+      if (dismissedHttpPanelSigByKey[pKey]) {
+        delete dismissedHttpPanelSigByKey[pKey]
+        saveDismissedCards()
+      }
+    }
     if (activeAbortByKey[pKey]) {
       try { activeAbortByKey[pKey].abort() } catch { }
     }
@@ -734,6 +767,15 @@ export function createGoalCopilotUi(deps) {
 
   function renderPaStudioSummaryCardHtml(plugin, session) {
     if (!Array.isArray(session?.pluginToolEvents) || !session.pluginToolEvents.length) return ''
+    // Quiet-by-default chat UX: opening a conversation should NOT pop up a floating Studio banner
+    // above the composer — the green active dot on the `🧩 插件 (N)` button is the clean on-demand entry.
+    // Only show a chat summary card when the plugin explicitly opts in (`autoShowChatCard: true`) OR
+    // when its paired external HTTP control panel (`externalPluginId === plugin.id`) is actively open.
+    const wantsAutoCard = plugin?.studioPanel?.autoShowChatCard === true
+    const hasLinkedHttp = Boolean(plugin?.id && plugin?.studioPanel?.externalPluginId === plugin.id)
+    const linkedPKey = hasLinkedHttp ? makePluginKey(plugin.id, session.hostId, session.id) : ''
+    const linkedHttpOpen = Boolean(linkedPKey && (panelByKey[linkedPKey] || streamingByKey[linkedPKey]?.active))
+    if (!wantsAutoCard && !linkedHttpOpen) return ''
     const matchedEvs = getMatchingPaToolEvents(plugin, session)
     if (isMutedForSession(session, plugin.id, matchedEvs.length)) return ''
     const studio = deps.getPluginStudioSync?.()
@@ -1080,6 +1122,7 @@ export function createGoalCopilotUi(deps) {
       const sig = studio.computePaTelemetrySig(plugin, s)
       if (sig) {
         dismissedPaCardSigByKey[`${s.hostId || ''}:${s.id || ''}:${plugin.id}`] = sig
+        saveDismissedCards()
       }
       renderForActiveSession(s)
     }
@@ -1118,6 +1161,12 @@ export function createGoalCopilotUi(deps) {
       if (!s) return
       const pid = resolvePluginIdForSession(s, pluginId)
       const pKey = makePluginKey(pid, s.hostId, s.id)
+      const curPanel = panelByKey[pKey]
+      const sig = computeHttpPanelSig(curPanel)
+      if (sig) {
+        dismissedHttpPanelSigByKey[pKey] = sig
+        saveDismissedCards()
+      }
       panelByKey[pKey] = null
       streamingByKey[pKey] = null
       inlineInputByKey[pKey] = null

@@ -554,6 +554,9 @@ export const persistenceAndFileMethods = {
             const {
               items: _i,
               folders: _f,
+              projects: _pr,
+              canvas_nodes: _cn,
+              groups: _gr,
               summary: _s,
               notice: _n,
               message: _m,

@@ -1012,7 +1012,7 @@ export function createOverlayRouter(deps = {}) {
           !onChromeHandle &&
           event.target &&
           typeof event.target.closest === 'function' &&
-          event.target.closest('img, video, iframe, pre, code, .file-preview-body')
+          (event.target.closest('img, video, iframe, pre, code, .file-preview-body') || event.target.closest('textarea, input, select'))
         ) {
           tracking = false;
           decided = false;

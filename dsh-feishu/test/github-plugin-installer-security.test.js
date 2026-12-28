@@ -2371,3 +2371,142 @@ test('Studio v2: Canvas Inspector, Switcher, mediaTypes-filtered Gallery, Model 
   await studio.switchPluginStudioCanvas('proj-beta-2', '武侠短片第 2 集')
   assert.equal(sentPrompts.at(-1), 'switch proj-beta-2 武侠短片第 2 集')
 })
+
+test('Studio v2 live-data regressions: project items never pollute assets/nodes and image args never leak into video mode', () => {
+  const plugin = {
+    id: 'libtv',
+    name: 'LibTV Studio',
+    enabled: true,
+    toolSubscriptions: ['libtv*'],
+    studioPanel: {
+      title: 'LibTV 创作工作台',
+      showBalanceBanner: false,
+      supportsCanvas: true,
+      modes: [
+        {
+          id: 'video',
+          label: '生成视频',
+          fields: [
+            {
+              key: 'model',
+              label: '视频模型',
+              type: 'select',
+              default: 'Seedance 2.6 Flash',
+              options: [
+                { value: 'Seedance 2.6 Flash', label: 'Seedance 2.6 Flash' },
+                { value: 'Seedance 2.6', label: 'Seedance 2.6' },
+              ],
+            },
+            {
+              key: 'resolution',
+              label: '清晰度',
+              type: 'select',
+              default: '720p',
+              options: [
+                { value: '480p', label: '480p' },
+                { value: '720p', label: '720p' },
+                { value: '1080p', label: '1080p' },
+              ],
+            },
+          ],
+          executePromptTemplate: 'vid {model} {resolution}',
+        },
+        {
+          id: 'image',
+          label: '生成图片',
+          fields: [
+            {
+              key: 'model',
+              label: '出图模型',
+              type: 'select',
+              default: 'Lib Image 2.6 Fast',
+              options: [
+                { value: 'Lib Image 2.6 Pro', label: 'Lib Image 2.6 Pro' },
+                { value: 'Lib Image 2.6 Fast', label: 'Lib Image 2.6 Fast' },
+              ],
+            },
+            {
+              key: 'resolution',
+              label: '分辨率',
+              type: 'select',
+              default: '1K',
+              options: [
+                { value: '1K', label: '1K' },
+                { value: '2K', label: '2K' },
+              ],
+            },
+          ],
+          executePromptTemplate: 'img {model} {resolution}',
+        },
+      ],
+    },
+  }
+  const session = {
+    id: 'conv-live',
+    hostId: 'mac1',
+    pluginToolEvents: [
+      {
+        server: 'libtv_libtv_cli',
+        tool: 'libtv_list_projects',
+        at: 1000,
+        result: {
+          ok: true,
+          items: [
+            { asset_id: 'proj-old-1', name: '高手在巷EP.02', type: 'project', thumbnail_url: 'https://cdn.example/c.jpg', path: 'https://www.liblib.tv/canvas?projectId=proj-old-1' },
+          ],
+        },
+      },
+      {
+        server: 'libtv_libtv_cli',
+        tool: 'libtv_create_project',
+        at: 1100,
+        result: {
+          ok: true,
+          project_id: 'proj-new-2',
+          title: '雨夜测试画布',
+          project_url: 'https://www.liblib.tv/canvas?projectId=proj-new-2',
+        },
+      },
+      {
+        server: 'libtv_libtv_cli',
+        tool: 'libtv_create_image',
+        at: 1200,
+        args: { model: 'Lib Image 2.6 Pro', resolution: '2K', prompt: '江南古巷' },
+        result: {
+          ok: true,
+          project_id: 'proj-new-2',
+          items: [{ node_id: 'i-1', name: '古巷剑客', type: 'image', status: 'succeeded', media_url: 'https://cdn.example/1.png' }],
+        },
+      },
+    ],
+  }
+
+  const t = extractStudioTelemetry(plugin, session)
+  assert.equal(t.latestProjectName, '雨夜测试画布')
+  assert.equal(t.projects.length, 2, 'project items from list_projects and create_project must populate projects[]')
+  assert.equal(t.assets.length, 0, 'type=project items must NEVER pollute reference assets[]')
+  assert.equal(t.canvasNodes.length, 1, 'type=project items must NEVER pollute canvasNodes[]')
+  assert.equal(t.canvasNodes[0].nodeId, 'i-1')
+
+  const bodyEl = { innerHTML: '', querySelectorAll: () => [] }
+  const sheetEl = { classList: { contains: () => true } }
+  const studio = createPocketAgentsPluginStudio({
+    getHubState: () => ({
+      hosts: [{ hostId: 'mac1', hostName: 'Mac 1', online: true, lastSeen: Date.now(), bridgeState: { pocketagentsPlugins: [plugin], tasks: [session] } }],
+    }),
+    getActiveSessionId: () => session.id,
+    findSessionGlobal: () => ({ session }),
+    documentRef: { getElementById: id => ({ pluginStudioBody: bodyEl, pluginStudioSheet: sheetEl }[id] || null) },
+  })
+
+  // Video mode MUST fall back to valid defaults instead of displaying mismatched image model/resolution
+  studio.openPluginStudioSheet('mac1', 'libtv', session.id)
+  assert.match(bodyEl.innerHTML, /Seedance 2\.6 Flash/)
+  assert.doesNotMatch(bodyEl.innerHTML, /Lib Image 2\.6 Pro/)
+  assert.match(bodyEl.innerHTML, /class="pas-seg-item is-active"[^>]*>720p</)
+
+  // Switching to Image mode DOES restore the valid matching image args cleanly
+  studio.onPluginStudioModeChange('image')
+  assert.match(bodyEl.innerHTML, /Lib Image 2\.6 Pro/)
+  assert.match(bodyEl.innerHTML, /class="pas-seg-item is-active"[^>]*>2K</)
+})

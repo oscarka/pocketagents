@@ -1211,4 +1211,120 @@ test('External Plugin Protocol v1.1: multi-plugin slots, restricted reverse disp
       globalThis.localStorage = origLS
     }
   })
+
+  await t.test('Quiet-on-open UX: standalone Studio plugins do not auto-pop chat card on conversation open, and HTTP card dismissal persists across reload', async () => {
+    const { createGoalCopilotUi } = await import('../../hub/web/src/copilot/goal-copilot-ui.js')
+    const origFetch = globalThis.fetch
+    const origDoc = globalThis.document
+    const origWin = globalThis.window
+    const origLS = globalThis.localStorage
+    try {
+      const store = new Map()
+      globalThis.localStorage = {
+        getItem: k => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)) },
+        removeItem: k => { store.delete(k) },
+      }
+      const makeEl = () => ({
+        style: { display: 'none' },
+        dataset: {},
+        innerHTML: '',
+        textContent: '',
+        title: '',
+        childElementCount: 0,
+        classList: { set: new Set(), toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c) } },
+      })
+      const els = {
+        chatCopilotBtn: makeEl(),
+        chatCopilotExtraBtns: makeEl(),
+        copilotReviewCard: makeEl(),
+      }
+      globalThis.document = { getElementById: id => els[id] || null }
+      globalThis.window = {}
+
+      const session = {
+        id: 'sess-libtv-quiet',
+        hostId: 'mac-1',
+        project: 'demo',
+        status: 'idle',
+        pluginToolEvents: [
+          { server: 'libtv_libtv_cli', tool: 'libtv_create_image', at: Date.now() - 60000, result: { ok: true } },
+        ],
+      }
+      const libtvPlugin = {
+        id: 'libtv',
+        name: 'LibTV Studio',
+        shortLabel: '📺 LibTV',
+        icon: '📺',
+        enabled: true,
+        toolSubscriptions: ['libtv*'],
+        studioPanel: { title: 'LibTV 创作工作台', showBalanceBanner: false, supportsCanvas: true, modes: [] },
+      }
+      const httpPanel = { pluginId: 'review-bot', title: 'Review Card', badge: 'Ready', body: 'Check diff', updatedAt: 1700000000000 }
+      globalThis.fetch = async url => {
+        if (url === '/api/copilot/config') {
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              config: { enabled: true, anyEnabled: true },
+              plugins: [{ id: 'review-bot', enabled: true, name: 'Review Bot', pluginUrl: 'http://127.0.0.1:8789', scope: {} }],
+            }),
+          }
+        }
+        if (url.startsWith('/api/copilot/health')) {
+          return { ok: true, json: async () => ({ ok: true, connected: true, detail: { name: 'Review Bot' } }) }
+        }
+        if (url.startsWith('/api/copilot/panel/stream')) {
+          return { ok: true, headers: { get: () => 'application/json' }, json: async () => ({ ok: true, panel: httpPanel }) }
+        }
+        if (url.startsWith('/api/copilot/panel')) {
+          return { ok: true, json: async () => ({ ok: true, enabled: true, panels: [httpPanel] }) }
+        }
+        throw new Error(`Unexpected fetch ${url}`)
+      }
+
+      const makeUi = () => createGoalCopilotUi({
+        getToken: () => 'tok',
+        getActiveSession: () => session,
+        getPluginStudioSync: () => ({
+          renderPaChatSummaryCardHtml: () => '<div data-pa-plugin-card="libtv">LibTV Card</div>',
+          computePaTelemetrySig: () => 'libtv-sig',
+          matchesPluginToolSubscription: () => true,
+        }),
+        getHubState: () => ({
+          hosts: [{ hostId: 'mac-1', hostName: 'Mac 1', online: true, bridgeState: { pocketagentsPlugins: [libtvPlugin], tasks: [session] } }],
+        }),
+      })
+
+      const ui1 = makeUi()
+      await ui1.refreshConfig({ probeHealth: false })
+      ui1.renderForActiveSession(session)
+
+      // 1. Opening a conversation with historical LibTV events keeps #copilotReviewCard hidden while keeping active badge on toolbar button
+      assert.equal(els.copilotReviewCard.style.display, 'none')
+      assert.doesNotMatch(els.copilotReviewCard.innerHTML, /LibTV Card/)
+      assert.match(els.chatCopilotBtn.innerHTML, /#10b981[\s\S]*🧩 插件[\s\S]*\(1\)/)
+
+      // 2. Dismissing an HTTP external plugin card persists across a fresh UI reload
+      await ui1.syncSessionPanel(session)
+      assert.match(els.copilotReviewCard.innerHTML, /Review Card/)
+      globalThis.window.copilotDismissCard('review-bot')
+      assert.equal(els.copilotReviewCard.style.display, 'none')
+
+      const ui2 = makeUi()
+      await ui2.refreshConfig({ probeHealth: false })
+      await ui2.syncSessionPanel(session)
+      assert.equal(els.copilotReviewCard.style.display, 'none', 'dismissed HTTP card must stay dismissed after page reload')
+
+      // 3. Explicit manual trigger clears the persisted dismissal and re-opens the card
+      await ui2.refreshPanel('review-bot', session)
+      assert.match(els.copilotReviewCard.innerHTML, /Review Card/)
+    } finally {
+      globalThis.fetch = origFetch
+      globalThis.document = origDoc
+      globalThis.window = origWin
+      globalThis.localStorage = origLS
+    }
+  })
 })

@@ -208,6 +208,7 @@ function sanitizeStudioPanel(raw, manifestId = '') {
     supportsAssetLibrary: raw.supportsAssetLibrary !== false,
     supportsAttachmentUpload: raw.supportsAttachmentUpload !== false,
     ...(raw.supportsCanvas ? { supportsCanvas: true } : {}),
+    ...(raw.autoShowChatCard === true ? { autoShowChatCard: true } : {}),
     ...(canvasRefreshPrompt ? { canvasRefreshPrompt } : {}),
     ...(canvasListPrompt ? { canvasListPrompt } : {}),
     ...(canvasSwitchPromptTemplate ? { canvasSwitchPromptTemplate } : {}),
