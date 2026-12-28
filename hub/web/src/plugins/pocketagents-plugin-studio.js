@@ -85,13 +85,264 @@ registerExactZhToEn({
   '🟢 已启用': '🟢 Enabled',
   '⏸ 已停用': '⏸ Disabled',
   '⚪ 离线': '⚪ Offline',
+  '创作': 'Create',
+  '画布': 'Canvas',
+  '作品库': 'Gallery',
+  '网页画布': 'Web Canvas',
+  '参考素材': 'Reference Assets',
+  '上传素材': 'Upload',
+  '传图 / MP4 / 音频': 'Image / MP4 / Audio',
+  '画面描述 / 提示词': 'Prompt / Instructions',
+  '清空': 'Clear',
+  '设为参考': 'Use as Ref',
+  '✓ 已作参考': '✓ Referenced',
+  '复用参数去创作': 'Reuse in Create',
+  '刷新完整画布': 'Refresh Canvas',
+  '在官方网页打开': 'Open Web Canvas',
+  '返回当前画布节点': 'Back to Canvas Nodes',
+  '刷新列表': 'Refresh',
+  '新建空白画布': 'New Blank Canvas',
+  '创建并自动绑定到当前对话目录': 'Creates and binds to current workspace',
+  '新建': 'Create',
+  '切换': 'Switch',
+  '全部': 'All',
+  '文本/剧本': 'Text / Script',
+  '音频': 'Audio',
+  '未分组': 'Ungrouped',
+  '原图': 'Full',
+  '原片': 'Open',
+  '节点 ID': 'Node ID',
+  '下游已连线': 'Downstream',
+  '模型与参数': 'Model & Params',
+  '生成中': 'Running',
+  '已完成': 'Done',
+  '待执行': 'Ready',
+  '失败': 'Failed',
+  '暂无已同步画布节点，点下方「刷新完整画布」立即拉取。': 'No canvas nodes synced yet. Tap "Refresh Canvas" below.',
+  '暂无生成作品，可在「创作」页发起生成或点下方刷新画布。': 'No generated media yet. Create one or refresh the canvas.',
+  '暂无画布列表，点右上角「刷新列表」从账号同步。': 'No canvases loaded yet. Tap "Refresh" to load your canvases.',
+  '核对参数': 'Check Params',
+  '确认生成视频': 'Generate Video',
+  '确认生成图片': 'Generate Image',
 });
 
 registerPatternZhToEn([
   [/^已装 (\d+)\/(\d+) 台$/, '$1/$2 Macs'],
+  [/^已选 (\d+)$/, '$1 selected'],
+  [/^(\d+) 节点$/, '$1 nodes'],
   [/^💻 还有 (\d+) 台电脑未装此插件，点此一键同步：$/, '💻 Not installed on $1 other computer(s) — sync in 1 tap:'],
   [/^⚡ 同步到 (.+)$/, '⚡ Sync to $1'],
 ]);
+
+const PAS_ICONS = {
+  more: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>',
+  film: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 9l5 3-5 3V9z"/></svg>',
+  image: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>',
+  chevron: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>',
+  chevronDown: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
+  audio: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
+  upload: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+  spark: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>',
+  ext: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+  folder: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  doc: '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
+  link: '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>',
+  refresh: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+  plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+};
+
+const PA_STUDIO_V2_CSS = `
+#pluginStudioSheet .pa-studio-panel{padding:0;background:#f2f4f8;border-radius:24px 24px 0 0;max-height:min(91dvh,calc(100dvh - var(--safe-top,0px) - 12px));height:min(88dvh,780px);display:flex;flex-direction:column;overflow:hidden;position:relative}
+.pa-studio-chrome{flex-shrink:0;padding:8px 15px 6px;background:rgba(242,244,248,.96);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);z-index:6}
+.pa-studio-handle{margin:0 auto 9px}
+.pa-studio-topbar{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.pa-studio-brand{display:flex;align-items:center;gap:9px;min-width:0;flex:1}
+.pa-studio-brand-icon{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:0 2px 6px rgba(37,99,235,.24)}
+.pa-studio-title{font-size:16px;font-weight:750;color:var(--text);letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pa-studio-topbar-actions{display:inline-flex;align-items:center;gap:7px;flex-shrink:0}
+.pa-studio-icon-btn{width:32px;height:32px;border-radius:999px;border:none;background:rgba(15,23,42,.075);color:var(--text-secondary);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s,color .15s}
+.pa-studio-icon-btn.is-active{background:var(--primary);color:#fff}
+.pa-studio-body-shell{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;position:relative}
+.pas-subheader{flex-shrink:0;padding:2px 15px 10px;background:rgba(242,244,248,.96);border-bottom:1px solid rgba(15,23,42,.07);display:flex;flex-direction:column;gap:8px;z-index:5}
+.pas-canvas-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px 5px 10px;border-radius:11px;background:var(--surface);border:1px solid rgba(15,23,42,.07)}
+.pas-canvas-bar.is-open{border-color:rgba(37,99,235,.42);box-shadow:0 0 0 2px rgba(37,99,235,.12)}
+.pas-canvas-trigger{flex:1;min-width:0;border:none;background:transparent;padding:4px 2px;display:flex;align-items:center;gap:6px;text-align:left;cursor:pointer;color:var(--text)}
+.pas-canvas-name{font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-canvas-meta{font-size:11px;color:var(--muted);flex-shrink:0}
+.pas-web-link{display:inline-flex;align-items:center;gap:3px;height:28px;padding:0 9px;border-radius:7.5px;background:var(--primary-soft);color:var(--primary-hover);font-size:11.5px;font-weight:700;text-decoration:none;flex-shrink:0}
+.pas-top-seg{display:grid;grid-template-columns:repeat(var(--pas-tabs,2),minmax(0,1fr));gap:3px;padding:3px;border-radius:11px;background:rgba(15,23,42,.065)}
+.pas-top-seg-btn{height:32px;border:none;border-radius:8.5px;background:transparent;color:var(--muted);font-size:13px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:5px;cursor:pointer;transition:background .15s,color .15s,box-shadow .15s}
+.pas-top-seg-btn.is-active{background:var(--surface);color:var(--text);font-weight:700;box-shadow:0 1px 3px rgba(15,23,42,.1)}
+.pas-count-pill{font-size:11px;font-weight:700;padding:1px 6px;border-radius:99px;background:rgba(37,99,235,.12);color:var(--primary)}
+.pas-popover{position:absolute;top:4px;right:15px;width:210px;background:rgba(255,255,255,.97);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:14px;border:1px solid rgba(15,23,42,.09);box-shadow:0 14px 36px rgba(15,23,42,.18);z-index:25;overflow:hidden}
+.pas-popover-item{width:100%;border:none;border-top:1px solid var(--hairline);background:transparent;padding:11px 14px;display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;color:var(--text);text-align:left;cursor:pointer}
+.pas-popover-item:first-child{border-top:none}
+.pas-popover-item:active{background:var(--subtle)}
+.pas-popover-item:disabled{opacity:.48;cursor:not-allowed}
+.pas-scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding:12px 15px 18px;display:flex;flex-direction:column;gap:10px}
+.pas-card{background:var(--surface);border-radius:16px;border:1px solid rgba(15,23,42,.06);box-shadow:0 1px 2px rgba(15,23,42,.03);overflow:hidden;flex-shrink:0}
+.pas-row-divider{border-top:1px solid var(--hairline)}
+.pas-mode-bar{display:grid;grid-template-columns:repeat(var(--pas-modes,2),minmax(0,1fr));gap:6px;padding:9px 11px;background:rgba(248,250,252,.72)}
+.pas-mode-btn{height:36px;border-radius:10px;border:1px solid transparent;background:transparent;color:var(--muted);font-size:13px;font-weight:650;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer}
+.pas-mode-btn.is-active{background:var(--primary-soft);color:var(--primary-hover);border-color:rgba(37,99,235,.25);font-weight:700}
+.pas-model-row{width:100%;border:none;background:transparent;padding:11px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left}
+.pas-field-k{font-size:12.5px;font-weight:650;color:var(--muted);flex-shrink:0}
+.pas-model-val{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.pas-model-stack{min-width:0;text-align:right}
+.pas-model-name{font-size:14px;font-weight:700;color:var(--text);line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-model-tag{font-size:11px;font-weight:500;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-picker-list{border-top:1px solid var(--hairline)}
+.pas-picker-opt{width:100%;border:none;border-top:1px solid var(--hairline);background:transparent;padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;cursor:pointer}
+.pas-picker-opt:first-child{border-top:none}
+.pas-picker-opt.is-selected{background:var(--primary-soft)}
+.pas-picker-title{font-size:13.5px;font-weight:650;color:var(--text)}
+.pas-picker-sub{font-size:11.5px;color:var(--muted);margin-top:2px}
+.pas-check-dot{width:20px;height:20px;border-radius:50%;background:var(--primary);color:#fff;font-size:11px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.pas-param-block{padding:10px 13px;display:flex;flex-direction:column;gap:9px}
+.pas-param-line{display:flex;align-items:center;gap:10px}
+.pas-param-label{width:50px;font-size:12px;font-weight:650;color:var(--muted);flex-shrink:0}
+.pas-seg-group{flex:1;min-width:0;display:grid;grid-template-columns:repeat(var(--pas-cols,4),minmax(0,1fr));gap:3px;padding:2.5px;border-radius:9px;background:var(--subtle)}
+.pas-seg-item{height:31px;border:none;border-radius:7px;background:transparent;color:var(--text-secondary);font-size:12px;font-weight:600;padding:0 2px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pas-seg-item.is-active{background:var(--surface);color:var(--primary);font-weight:700;box-shadow:0 1px 2px rgba(15,23,42,.09)}
+.pas-field-wrap{padding:10px 13px;display:flex;flex-direction:column;gap:5px}
+.pas-input,.pas-select,.pas-textarea{width:100%;box-sizing:border-box;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13.5px;font-family:inherit;padding:9px 11px}
+.pas-textarea{resize:vertical;line-height:1.5;min-height:78px}
+.pas-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;cursor:pointer}
+.pas-toggle-label{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;color:var(--text)}
+.pas-switch{position:relative;display:inline-block;width:44px;height:26px;flex-shrink:0}
+.pas-switch input{opacity:0;width:0;height:0;position:absolute}
+.pas-switch-track{position:absolute;inset:0;border-radius:999px;background:#cbd5e1;transition:background .18s}
+.pas-switch-track::after{content:"";position:absolute;top:2px;left:2px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .18s}
+.pas-switch input:checked+.pas-switch-track{background:#34c759}
+.pas-switch input:checked+.pas-switch-track::after{transform:translateX(18px)}
+.pas-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 13px 8px}
+.pas-card-title{font-size:12.5px;font-weight:700;color:var(--text-secondary)}
+.pas-mini-btn{border:none;background:var(--primary-soft);color:var(--primary);font-size:12px;font-weight:650;padding:5px 10px;border-radius:99px;display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.pas-text-btn{border:none;background:transparent;color:var(--muted);font-size:12px;font-weight:600;padding:3px 6px;cursor:pointer}
+.pas-asset-strip{display:flex;gap:9px;padding:0 13px 12px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.pas-asset-tile{position:relative;width:116px;height:76px;border-radius:11px;overflow:hidden;border:1.5px solid var(--border);background:#0f172a;padding:0;flex-shrink:0;cursor:pointer;text-align:left}
+.pas-asset-tile.is-picked{border:2px solid var(--primary);box-shadow:0 2px 8px rgba(37,99,235,.22)}
+.pas-asset-tile img{width:100%;height:100%;object-fit:cover;display:block}
+.pas-asset-fallback{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;color:#cbd5e1;font-size:11px;padding:6px}
+.pas-asset-badge{position:absolute;top:5px;left:5px;width:18px;height:18px;border-radius:50%;background:rgba(15,23,42,.65);color:#fff;font-size:10px;font-weight:800;display:inline-flex;align-items:center;justify-content:center}
+.pas-asset-tile.is-picked .pas-asset-badge{background:var(--primary)}
+.pas-asset-scrim{position:absolute;left:0;right:0;bottom:0;padding:10px 6px 4px;background:linear-gradient(transparent,rgba(15,23,42,.84));color:#fff;font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pas-asset-add{width:104px;height:76px;border-radius:11px;border:1.5px dashed var(--border);background:var(--surface-2);color:var(--muted);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:11px;font-weight:600;flex-shrink:0;cursor:pointer}
+.pas-upload-box{padding:10px 13px 12px;border-top:1px solid var(--hairline);display:flex;flex-direction:column;gap:8px;background:var(--surface-2)}
+.pas-upload-row{display:flex;gap:7px;align-items:center}
+.pas-upload-submit{height:38px;padding:0 13px;border-radius:10px;border:none;background:var(--primary);color:#fff;font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;gap:5px;flex-shrink:0;cursor:pointer}
+.pas-upload-submit:disabled{opacity:.5;cursor:not-allowed}
+.pas-filter-row{display:flex;gap:6px;overflow-x:auto;flex-shrink:0;padding-bottom:2px}
+.pas-f-chip{height:29px;padding:0 11px;border-radius:99px;border:none;background:rgba(15,23,42,.075);color:var(--text-secondary);font-size:12px;font-weight:650;flex-shrink:0;cursor:pointer}
+.pas-f-chip.is-active{background:var(--text);color:var(--surface)}
+.pas-group-head{display:flex;align-items:center;justify-content:space-between;font-size:11.5px;font-weight:700;color:var(--muted);padding:2px 4px 0}
+.pas-node-row{width:100%;border:none;border-top:1px solid var(--hairline);background:transparent;padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer}
+.pas-node-row:first-child{border-top:none}
+.pas-node-row.is-open{background:var(--primary-soft)}
+.pas-node-thumb{width:50px;height:50px;border-radius:10px;overflow:hidden;background:#0f172a;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#94a3b8}
+.pas-node-thumb.is-doc{background:var(--primary-soft);color:var(--primary)}
+.pas-node-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.pas-node-info{flex:1;min-width:0}
+.pas-node-top{display:flex;align-items:center;gap:6px}
+.pas-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:#94a3b8}
+.pas-dot.is-ok{background:var(--green)}
+.pas-dot.is-run{background:var(--amber)}
+.pas-dot.is-err{background:var(--red)}
+.pas-node-title{font-size:13px;font-weight:700;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-node-sub{font-size:11.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-edge-tag{display:inline-flex;align-items:center;gap:3px;margin-top:4px;padding:2px 6px;border-radius:5px;background:var(--subtle);color:var(--text-secondary);font-size:10.5px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-node-detail{background:var(--surface-2);border-top:1px solid var(--border);padding:10px 12px 12px;display:flex;flex-direction:column;gap:8px}
+.pas-kv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.pas-kv{background:var(--surface);border:1px solid var(--hairline);border-radius:9px;padding:6px 8px}
+.pas-kv-k{font-size:10.5px;color:var(--muted);font-weight:600}
+.pas-kv-v{font-size:12px;color:var(--text);font-weight:700;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pas-prompt-box{background:var(--surface);border:1px solid var(--hairline);border-radius:10px;padding:8px 10px;font-size:12px;line-height:1.5;color:var(--text-secondary);word-break:break-word}
+.pas-action-grid{display:flex;gap:6px;flex-wrap:wrap}
+.pas-sub-btn{flex:1;min-width:72px;height:34px;padding:0 9px;border-radius:9px;border:none;background:var(--subtle);color:var(--text-secondary);font-size:12px;font-weight:650;display:inline-flex;align-items:center;justify-content:center;gap:4px;text-decoration:none;cursor:pointer}
+.pas-sub-btn.is-accent{background:var(--primary-soft);color:var(--primary-hover)}
+.pas-sub-btn:disabled{opacity:.5;cursor:not-allowed}
+.pas-media-frame{position:relative;width:100%;background:#0f172a;overflow:hidden}
+.pas-media-frame img{width:100%;max-height:224px;object-fit:cover;display:block}
+.pas-media-frame video{width:100%;aspect-ratio:16/9;max-height:230px;object-fit:contain;display:block;background:#0f172a}
+.pas-media-badge{position:absolute;top:9px;left:9px;padding:3px 8px;border-radius:99px;background:rgba(15,23,42,.72);color:#f8fafc;font-size:11px;font-weight:650}
+.pas-media-ext{position:absolute;top:9px;right:9px;width:30px;height:30px;border-radius:99px;background:rgba(15,23,42,.68);color:#fff;display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+.pas-media-meta{padding:10px 13px 8px}
+.pas-media-actions{padding:0 11px 11px;display:flex;gap:6px;flex-wrap:wrap}
+.pas-empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:13px;line-height:1.55}
+.pas-proj-row{display:flex;align-items:center;gap:11px;padding:11px 12px;border-top:1px solid var(--hairline)}
+.pas-proj-row:first-child{border-top:none}
+.pas-proj-row.is-current{background:var(--primary-soft)}
+.pas-proj-cover{width:64px;height:46px;border-radius:9px;overflow:hidden;background:var(--subtle);color:var(--muted);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.pas-proj-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.pas-footer{flex-shrink:0;background:rgba(255,255,255,.94);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-top:1px solid rgba(15,23,42,.08);padding:10px 15px calc(14px + var(--safe-bottom,0px));display:flex;gap:9px;align-items:center;z-index:6}
+.pas-btn-secondary{height:44px;padding:0 15px;border-radius:12px;border:none;background:var(--subtle);color:var(--text-secondary);font-size:13.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:5px;flex-shrink:0;cursor:pointer}
+.pas-btn-primary{flex:1;height:44px;padding:0 16px;border-radius:12px;border:none;background:linear-gradient(180deg,#2563eb,#1d4ed8);color:#fff;font-size:14.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:6px;box-shadow:0 4px 12px rgba(37,99,235,.28);cursor:pointer;text-decoration:none}
+.pas-btn-secondary:disabled,.pas-btn-primary:disabled{opacity:.48;cursor:not-allowed;box-shadow:none}
+:root[data-theme="dark"] #pluginStudioSheet .pa-studio-panel{background:#0b1120}
+:root[data-theme="dark"] .pa-studio-chrome,:root[data-theme="dark"] .pas-subheader{background:rgba(11,17,32,.96);border-color:rgba(148,163,184,.14)}
+:root[data-theme="dark"] .pa-studio-icon-btn{background:rgba(148,163,184,.14);color:#cbd5e1}
+:root[data-theme="dark"] .pas-top-seg{background:rgba(148,163,184,.14)}
+:root[data-theme="dark"] .pas-top-seg-btn.is-active{background:#1e293b;color:#f8fafc}
+:root[data-theme="dark"] .pas-card{background:#131c2e;border-color:rgba(148,163,184,.13);box-shadow:none}
+:root[data-theme="dark"] .pas-mode-bar{background:rgba(15,23,42,.55)}
+:root[data-theme="dark"] .pas-canvas-bar{background:#131c2e;border-color:rgba(148,163,184,.15)}
+:root[data-theme="dark"] .pas-popover{background:rgba(19,28,46,.97);border-color:rgba(148,163,184,.18)}
+:root[data-theme="dark"] .pas-footer{background:rgba(15,23,42,.94);border-color:rgba(148,163,184,.14)}
+:root[data-theme="dark"] .pas-seg-group{background:#0b1120}
+:root[data-theme="dark"] .pas-seg-item.is-active{background:#1e293b;color:#60a5fa}
+:root[data-theme="dark"] .pas-f-chip{background:rgba(148,163,184,.14)}
+:root[data-theme="dark"] .pas-switch-track{background:#334155}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]) #pluginStudioSheet .pa-studio-panel{background:#0b1120}
+  :root:not([data-theme="light"]) .pa-studio-chrome,:root:not([data-theme="light"]) .pas-subheader{background:rgba(11,17,32,.96);border-color:rgba(148,163,184,.14)}
+  :root:not([data-theme="light"]) .pa-studio-icon-btn{background:rgba(148,163,184,.14);color:#cbd5e1}
+  :root:not([data-theme="light"]) .pas-top-seg{background:rgba(148,163,184,.14)}
+  :root:not([data-theme="light"]) .pas-top-seg-btn.is-active{background:#1e293b;color:#f8fafc}
+  :root:not([data-theme="light"]) .pas-card{background:#131c2e;border-color:rgba(148,163,184,.13);box-shadow:none}
+  :root:not([data-theme="light"]) .pas-mode-bar{background:rgba(15,23,42,.55)}
+  :root:not([data-theme="light"]) .pas-canvas-bar{background:#131c2e;border-color:rgba(148,163,184,.15)}
+  :root:not([data-theme="light"]) .pas-popover{background:rgba(19,28,46,.97);border-color:rgba(148,163,184,.18)}
+  :root:not([data-theme="light"]) .pas-footer{background:rgba(15,23,42,.94);border-color:rgba(148,163,184,.14)}
+  :root:not([data-theme="light"]) .pas-seg-group{background:#0b1120}
+  :root:not([data-theme="light"]) .pas-seg-item.is-active{background:#1e293b;color:#60a5fa}
+  :root:not([data-theme="light"]) .pas-f-chip{background:rgba(148,163,184,.14)}
+  :root:not([data-theme="light"]) .pas-switch-track{background:#334155}
+}
+@media (pointer:coarse) and (max-width:768px){
+  .pas-input,.pas-select,.pas-textarea{font-size:max(16px,1em)!important}
+}
+`;
+
+function ensureStudioStylesInjected(docRef) {
+  if (!docRef || typeof docRef.getElementById !== 'function' || typeof docRef.createElement !== 'function') return;
+  if (docRef.getElementById('paStudioV2Styles')) return;
+  const styleEl = docRef.createElement('style');
+  styleEl.id = 'paStudioV2Styles';
+  styleEl.textContent = PA_STUDIO_V2_CSS;
+  (docRef.head || docRef.documentElement)?.appendChild?.(styleEl);
+}
+
+function stripLeadingEmoji(str = '') {
+  return String(str || '').replace(/^(?:[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D]+\s*)+/u, '').trim() || String(str || '').trim();
+}
+
+function parseOptionParts(opt = {}) {
+  const rawLabel = String(opt?.label ?? opt?.value ?? '').trim();
+  if (opt?.desc) {
+    return { title: stripLeadingEmoji(rawLabel), desc: String(opt.desc).trim() };
+  }
+  const m = rawLabel.match(/^([^（(]+?)\s*[（(]([^）)]+)[）)]\s*$/);
+  if (m) {
+    return { title: stripLeadingEmoji(m[1].trim()), desc: m[2].trim() };
+  }
+  return { title: stripLeadingEmoji(rawLabel), desc: '' };
+}
+
+function isLongSelectField(field) {
+  if (!field || field.type !== 'select' || !Array.isArray(field.options) || field.options.length === 0) return false;
+  if (field.key === 'model' || field.options.length > 5) return true;
+  return field.options.some(o => Boolean(o?.desc) || String(o?.label || '').length > 10);
+}
 
 const MAX_STUDIO_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -186,6 +437,8 @@ export function extractStudioTelemetry(plugin, session) {
   const assetMap = new Map();
   const mediaList = [];
   let latestProjectUrl = '';
+  let latestProjectId = '';
+  let latestProjectName = '';
   let latestStatus = '';
   let latestTaskId = '';
   let latestNextAction = '';
@@ -198,6 +451,9 @@ export function extractStudioTelemetry(plugin, session) {
   let latestVerdict = '';
   let latestVideoOk = false;
   let latestScreenshotCount = 0;
+  const projectMap = new Map();
+  const canvasNodeMap = new Map();
+  let latestGroups = [];
 
   for (const ev of matched) {
     const r = ev.result && typeof ev.result === 'object' ? ev.result : {};
@@ -244,6 +500,65 @@ export function extractStudioTelemetry(plugin, session) {
     }
 
     if (r.project_url) latestProjectUrl = r.project_url;
+    if (r.project_id) latestProjectId = String(r.project_id);
+    if (r.project_name) latestProjectName = String(r.project_name);
+    if (Array.isArray(r.projects)) {
+      for (const pr of r.projects) {
+        if (!pr || typeof pr !== 'object') continue;
+        const pid = String(pr.project_id || pr.uuid || pr.id || '').trim();
+        if (!pid) continue;
+        projectMap.set(pid, {
+          projectId: pid,
+          name: String(pr.name || pr.title || pid),
+          coverUrl: String(pr.cover_url || pr.coverUrl || ''),
+          projectUrl: String(pr.project_url || pr.url || ''),
+          nodeCount: Number(pr.node_count || 0) || 0,
+          updatedAt: Number(pr.updated_at || 0) || 0,
+        });
+      }
+    }
+    if (Array.isArray(r.groups) && r.groups.length > 0) {
+      latestGroups = r.groups.filter(g => g && typeof g === 'object').map(g => ({
+        groupId: String(g.group_id || g.name || ''),
+        name: String(g.name || g.group_id || ''),
+        count: Number(g.count || 0) || 0,
+      }));
+    }
+    if (Array.isArray(r.canvas_nodes)) {
+      // Latest full canvas read replaces prior node list for the same project so deleted nodes vanish cleanly
+      if (r.project_id && r.tool && /read_project/i.test(r.tool)) {
+        for (const [k, existing] of canvasNodeMap.entries()) {
+          if (!existing.projectId || existing.projectId === String(r.project_id)) {
+            canvasNodeMap.delete(k);
+          }
+        }
+      }
+      for (const nd of r.canvas_nodes) {
+        if (!nd || typeof nd !== 'object') continue;
+        const nid = String(nd.node_id || nd.id || '').trim();
+        if (!nid) continue;
+        canvasNodeMap.set(nid, {
+          nodeId: nid,
+          name: String(nd.name || nd.title || nid),
+          type: String(nd.type || nd.media_type || 'asset').toLowerCase(),
+          status: String(nd.status || 'ready').toLowerCase(),
+          group: String(nd.group || ''),
+          model: String(nd.model || ''),
+          prompt: String(nd.prompt || ''),
+          resolution: String(nd.resolution || ''),
+          aspectRatio: String(nd.aspect_ratio || ''),
+          duration: Number(nd.duration || 0) || 0,
+          width: Number(nd.width || 0) || 0,
+          height: Number(nd.height || 0) || 0,
+          mediaUrl: String(nd.media_url || ''),
+          thumbUrl: String(nd.thumbnail_url || (String(nd.type || '').toLowerCase() === 'image' ? nd.media_url || '' : '')),
+          projectId: String(nd.project_id || r.project_id || latestProjectId || ''),
+          upstream: Array.isArray(nd.upstream) ? nd.upstream.map(String) : [],
+          downstream: Array.isArray(nd.downstream) ? nd.downstream.map(String) : [],
+          at: ev.at || 0,
+        });
+      }
+    }
     if (r.status) latestStatus = r.status;
     if (r.task_id) latestTaskId = r.task_id;
     if (r.next_action) latestNextAction = r.next_action;
@@ -300,6 +615,14 @@ export function extractStudioTelemetry(plugin, session) {
               thumbUrl: thumb || (mediaType !== 'video' && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(url) ? url : ''),
               width,
               height,
+              group: String(it.group || ''),
+              model: String(it.model || a.model || ''),
+              prompt: String(it.prompt || a.prompt || ''),
+              resolution: String(it.resolution || a.resolution || ''),
+              aspectRatio: String(it.aspect_ratio || a.aspect_ratio || ''),
+              duration: Number(it.duration || a.duration || 0) || 0,
+              upstream: Array.isArray(it.upstream) ? it.upstream.map(String) : [],
+              downstream: Array.isArray(it.downstream) ? it.downstream.map(String) : [],
               projectId: r.project_id || a.project_id || '',
               taskId: r.task_id || latestTaskId || '',
               at: ev.at || 0,
@@ -312,6 +635,7 @@ export function extractStudioTelemetry(plugin, session) {
               id: aid,
               name: it.name || it.title || aid,
               type: it.type || it.media_type || 'asset',
+              group: String(it.group || ''),
               thumb,
               width,
               height,
@@ -327,14 +651,75 @@ export function extractStudioTelemetry(plugin, session) {
   for (const m of mediaList) {
     mediaByUrl.set(m.mediaUrl, m);
   }
+  const finalMedia = [...mediaByUrl.values()].slice(-8).reverse();
+  const finalAssets = [...assetMap.values()].slice(-16).reverse();
+
+  // Merge generated media & assets into canvasNodes if they aren't already present,
+  // so the Canvas tab is populated immediately even before a dedicated full-canvas read.
+  for (const m of finalMedia) {
+    if (m.nodeId && !canvasNodeMap.has(m.nodeId)) {
+      canvasNodeMap.set(m.nodeId, {
+        nodeId: m.nodeId,
+        name: m.name,
+        type: String(m.type || 'asset').toLowerCase(),
+        status: String(m.status || 'succeeded').toLowerCase(),
+        group: m.group || '',
+        model: m.model || '',
+        prompt: m.prompt || '',
+        resolution: m.resolution || '',
+        aspectRatio: m.aspectRatio || '',
+        duration: m.duration || 0,
+        width: m.width || 0,
+        height: m.height || 0,
+        mediaUrl: m.mediaUrl || '',
+        thumbUrl: m.thumbUrl || '',
+        projectId: m.projectId || latestProjectId || '',
+        upstream: Array.isArray(m.upstream) ? m.upstream : [],
+        downstream: Array.isArray(m.downstream) ? m.downstream : [],
+        at: m.at || 0,
+      });
+    }
+  }
+  for (const a of finalAssets) {
+    if (a.id && !canvasNodeMap.has(a.id)) {
+      canvasNodeMap.set(a.id, {
+        nodeId: a.id,
+        name: a.name,
+        type: String(a.type || 'asset').toLowerCase(),
+        status: 'succeeded',
+        group: a.group || '',
+        model: '',
+        prompt: '',
+        resolution: '',
+        aspectRatio: '',
+        duration: 0,
+        width: a.width || 0,
+        height: a.height || 0,
+        mediaUrl: '',
+        thumbUrl: a.thumb || '',
+        projectId: latestProjectId || '',
+        upstream: [],
+        downstream: [],
+        at: 0,
+      });
+    }
+  }
+  if (!latestProjectName && latestProjectId && projectMap.has(latestProjectId)) {
+    latestProjectName = projectMap.get(latestProjectId).name;
+  }
 
   return {
     matchedCount: matched.length,
     balance,
     quote,
     latestArgs: quote?.params && Object.keys(quote.params).length > 0 ? quote.params : latestArgs,
-    assets: [...assetMap.values()].slice(-16).reverse(),
-    media: [...mediaByUrl.values()].slice(-8).reverse(),
+    assets: finalAssets,
+    media: finalMedia,
+    projects: [...projectMap.values()].slice(0, 12),
+    canvasNodes: [...canvasNodeMap.values()].slice(0, 32),
+    groups: latestGroups,
+    latestProjectId,
+    latestProjectName,
     latestProjectUrl,
     latestStatus,
     latestTaskId,
@@ -1619,6 +2004,14 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       pickingFile: false,
       uploading: false,
       submitting: false,
+      activeTab: sameOpen ? (activeStudioState.activeTab || 'create') : 'create',
+      menuOpen: false,
+      openPickerFieldKey: '',
+      uploadExpanded: false,
+      canvasSwitcherOpen: false,
+      canvasFilter: sameOpen ? (activeStudioState.canvasFilter || 'all') : 'all',
+      expandedNodeId: sameOpen ? (activeStudioState.expandedNodeId || '') : '',
+      newCanvasName: '',
     };
 
     lastStudioRenderSig = '';
@@ -1651,18 +2044,44 @@ export function createPocketAgentsPluginStudio(deps = {}) {
 
   function computeStudioRenderSig(ctx, st, hostOnline, telemetry) {
     const prereqSig = (ctx.plugin?.prerequisiteChecks || []).map(c => `${c.id}=${c.ok ? 1 : 0}`).join(',');
-    return `${st.hostId}:${hostOnline ? 1 : 0}:${ctx.plugin?.enabled !== false ? 1 : 0}:${st.modeId}:${st.uploading ? 1 : 0}:${st.submitting ? 1 : 0}:${st.uploadTargetId}:${st.selectedAssetIds.size}:${computePaTelemetrySig(ctx.plugin, ctx.session)}:${telemetry.media.length}:${telemetry.assets.length}:${prereqSig}`;
+    return [
+      st.hostId,
+      hostOnline ? 1 : 0,
+      ctx.plugin?.enabled !== false ? 1 : 0,
+      st.modeId,
+      st.activeTab || 'create',
+      st.menuOpen ? 1 : 0,
+      st.openPickerFieldKey || '',
+      st.uploadExpanded ? 1 : 0,
+      st.canvasSwitcherOpen ? 1 : 0,
+      st.canvasFilter || 'all',
+      st.expandedNodeId || '',
+      st.uploading ? 1 : 0,
+      st.submitting ? 1 : 0,
+      st.uploadTargetId,
+      st.selectedAssetIds.size,
+      computePaTelemetrySig(ctx.plugin, ctx.session),
+      telemetry.media.length,
+      telemetry.assets.length,
+      telemetry.canvasNodes.length,
+      telemetry.projects.length,
+      telemetry.latestProjectId || '',
+      prereqSig,
+    ].join(':');
   }
 
   function renderPluginStudioSheetBody() {
+    ensureStudioStylesInjected(documentRef);
     const bodyEl = documentRef?.getElementById('pluginStudioBody');
     const titleEl = documentRef?.getElementById('pluginStudioTitle');
+    const topActionsEl = documentRef?.getElementById('pluginStudioTopActions');
     if (!bodyEl || !activeStudioState) return;
     ensureStudioFocusOutFlushBound();
     deferredStudioRender = false;
     const ctx = getActiveStudioContext();
     if (!ctx?.plugin || !ctx.plugin.studioPanel || ctx.plugin.enabled === false) {
-      bodyEl.innerHTML = `<div class="plugin-detail-card"><div class="plugin-detail-notice">插件已停用或未同步配置。</div></div>`;
+      if (topActionsEl) topActionsEl.innerHTML = '';
+      bodyEl.innerHTML = `<div class="pas-scroll"><div class="pas-card"><div class="pas-empty">插件已停用或未同步配置。</div></div></div>`;
       applyLangSafe(bodyEl, getLangPref());
       return;
     }
@@ -1698,19 +2117,77 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const activeUploadTarget = uploadTargets.find(t => t.id === st.uploadTargetId) || uploadTargets[0] || null;
     const quickActions = Array.isArray(panel.quickActions) ? panel.quickActions : [];
     const galleryActions = Array.isArray(panel.galleryActions) ? panel.galleryActions : [];
+    const hasCanvasFeature = Boolean(
+      panel.supportsCanvas
+      || telemetry.canvasNodes.length > 0
+      || telemetry.projects.length > 0
+      || telemetry.latestProjectUrl,
+    );
+    const hasGalleryTab = Boolean(
+      hasCanvasFeature
+      || telemetry.media.length > 0
+      || galleryActions.length > 0
+      || uploadTargets.length > 0,
+    );
+    const showTabs = hasCanvasFeature || hasGalleryTab;
+    const activeTab = !showTabs
+      ? 'create'
+      : (st.activeTab === 'canvas' && hasCanvasFeature)
+        ? 'canvas'
+        : (st.activeTab === 'gallery' && hasGalleryTab)
+          ? 'gallery'
+          : 'create';
 
     if (titleEl) {
-      titleEl.textContent = `${plugin.icon || '🎛️'} ${panel.title || plugin.name}`;
+      titleEl.textContent = stripLeadingEmoji(panel.title || plugin.name);
       applyLangSafe(titleEl, getLangPref());
     }
+    if (topActionsEl) {
+      topActionsEl.innerHTML = quickActions.length > 0
+        ? `<button type="button" class="pa-studio-icon-btn ${st.menuOpen ? 'is-active' : ''}" aria-label="More actions" onclick="togglePluginStudioMenu()">${PAS_ICONS.more}</button>`
+        : '';
+    }
 
-    // 1. Live Balance & Cost Comparison Mount (only when plugin uses billing/balance banner)
+    const safeProjectWebUrl = telemetry.latestProjectUrl ? safeExternalHref(telemetry.latestProjectUrl) : '';
+    const canvasLabel = telemetry.latestProjectName
+      || (telemetry.latestProjectId ? `画布 ${telemetry.latestProjectId.slice(0, 8)}` : '当前画布');
+    const canvasCount = telemetry.canvasNodes.length;
+
+    // Top sticky subheader: Active Canvas Bar (when plugin uses canvas/projects) + Segmented Tabs
+    const canvasBarHtml = hasCanvasFeature
+      ? `<div class="pas-canvas-bar ${st.canvasSwitcherOpen ? 'is-open' : ''}">
+           <button type="button" class="pas-canvas-trigger" onclick="togglePluginStudioCanvasSwitcher()">
+             ${PAS_ICONS.folder}
+             <span class="pas-canvas-name">${esc(canvasLabel)}</span>
+             <span class="pas-canvas-meta">${canvasCount > 0 ? `· ${canvasCount} 节点 ` : ''}${st.canvasSwitcherOpen ? '▴' : '▾'}</span>
+           </button>
+           ${safeProjectWebUrl ? `<a href="${esc(safeProjectWebUrl)}" target="_blank" rel="noopener noreferrer" class="pas-web-link">网页画布 ${PAS_ICONS.ext}</a>` : ''}
+         </div>`
+      : '';
+
+    const tabCount = hasCanvasFeature ? 3 : 2;
+    const tabsHtml = showTabs
+      ? `<div class="pas-top-seg" style="--pas-tabs:${tabCount};">
+           <button type="button" class="pas-top-seg-btn ${activeTab === 'create' && !st.canvasSwitcherOpen ? 'is-active' : ''}" onclick="setPluginStudioTab('create')">创作</button>
+           ${hasCanvasFeature ? `<button type="button" class="pas-top-seg-btn ${activeTab === 'canvas' || st.canvasSwitcherOpen ? 'is-active' : ''}" onclick="setPluginStudioTab('canvas')">画布${canvasCount > 0 ? `<span class="pas-count-pill">${canvasCount}</span>` : ''}</button>` : ''}
+           <button type="button" class="pas-top-seg-btn ${activeTab === 'gallery' && !st.canvasSwitcherOpen ? 'is-active' : ''}" onclick="setPluginStudioTab('gallery')">作品库${telemetry.media.length > 0 ? `<span class="pas-count-pill">${telemetry.media.length}</span>` : ''}</button>
+         </div>`
+      : '';
+
+    const subheaderHtml = (canvasBarHtml || tabsHtml)
+      ? `<div class="pas-subheader">${canvasBarHtml}${tabsHtml}</div>`
+      : '';
+
+    const popoverHtml = st.menuOpen && quickActions.length > 0
+      ? `<div class="pas-popover" data-pa-studio-menu="1">
+           ${quickActions.map((qa, idx) => `<button type="button" class="pas-popover-item" data-studio-submit-btn="1" ${!hostOnline || !session || st.submitting ? 'disabled' : ''} onclick="runPluginStudioQuickAction(${idx})"><span>${esc(stripLeadingEmoji(qa.label))}</span></button>`).join('')}
+         </div>`
+      : '';
+
+    // Shared banners (external plugin banner, prerequisite warnings, billing balance banner)
     const showBalance = panel.showBalanceBanner !== false;
     const balanceBannerHtml = showBalance
-      ? `<div id="pluginStudioBalanceMount" style="margin-bottom:10px;">${renderBalanceBannerInnerHtml(telemetry, panel)}</div>`
-      : '';
-    const subtitleHtml = panel.subtitle
-      ? `<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">${esc(panel.subtitle)}</div>`
+      ? `<div id="pluginStudioBalanceMount">${renderBalanceBannerInnerHtml(telemetry, panel)}</div>`
       : '';
     const expectsExternal = Boolean(panel.externalPluginId && panel.externalPluginId === plugin.id);
     const extConnected = Boolean(extPlugin?.enabled && extPlugin.connected !== false);
@@ -1721,19 +2198,18 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const canRecallPanel = Boolean(extConnected && sessionAllowedForExt && typeof refreshExternalPluginPanel === 'function');
     const openWebHtml = expectsExternal
       ? (extConnected
-        ? `<div data-pa-ext-banner="connected" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.32);">
-             <span style="font-size:11.5px;font-weight:650;color:var(--green,#15803d);">🟢 外部服务已连接</span>
+        ? `<div data-pa-ext-banner="connected" class="pas-card" style="padding:9px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:rgba(16,185,129,0.10);border-color:rgba(16,185,129,0.30);">
+             <span style="font-size:12px;font-weight:700;color:var(--green,#15803d);">🟢 外部服务已连接</span>
              <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
-               ${canRecallPanel ? `<button type="button" class="pill-action-btn" style="padding:4px 10px;font-size:11.5px;" onclick="refreshPluginStudioExternalPanel()">📡 召回控制面板</button>` : ''}
-               ${safeExtWebUrl && panel.openWebLabel ? `<a href="${esc(safeExtWebUrl)}" target="_blank" rel="noopener noreferrer" class="pill-action-btn" style="padding:4px 10px;font-size:11.5px;text-decoration:none;">${esc(panel.openWebLabel)}</a>` : ''}
+               ${canRecallPanel ? `<button type="button" class="pas-mini-btn" onclick="refreshPluginStudioExternalPanel()">📡 召回控制面板</button>` : ''}
+               ${safeExtWebUrl && panel.openWebLabel ? `<a href="${esc(safeExtWebUrl)}" target="_blank" rel="noopener noreferrer" class="pas-mini-btn" style="text-decoration:none;">${esc(panel.openWebLabel)}</a>` : ''}
              </div>
            </div>`
-        : `<div data-pa-ext-banner="disconnected" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.40);">
-             <span style="font-size:11.5px;font-weight:600;color:var(--amber,#b45309);flex:1;min-width:160px;">${!extPlugin ? '⚠️ 未配置外部接力服务（当前仅单机对话模式，不会自动跨电脑切换）' : !extPlugin.enabled ? '⚠️ 外部接力服务已停用（当前仅单机对话模式，不会自动跨电脑切换）' : '🟡 外部接力服务暂未连通（当前仅单机对话模式，不会自动跨电脑切换）'}</span>
-             <button type="button" class="pill-action-btn" style="padding:4px 10px;font-size:11.5px;flex-shrink:0;" onclick="openPluginManageFromStudio()">⚙️ 去配置</button>
+        : `<div data-pa-ext-banner="disconnected" class="pas-card" style="padding:9px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:rgba(245,158,11,0.11);border-color:rgba(245,158,11,0.36);">
+             <span style="font-size:12px;font-weight:600;color:var(--amber,#b45309);flex:1;min-width:160px;">${!extPlugin ? '⚠️ 未配置外部接力服务（当前仅单机对话模式，不会自动跨电脑切换）' : !extPlugin.enabled ? '⚠️ 外部接力服务已停用（当前仅单机对话模式，不会自动跨电脑切换）' : '🟡 外部接力服务暂未连通（当前仅单机对话模式，不会自动跨电脑切换）'}</span>
+             <button type="button" class="pas-mini-btn" onclick="openPluginManageFromStudio()">⚙️ 去配置</button>
            </div>`)
       : '';
-
     const prereqStudioHtml = renderPrerequisiteChecksHtml(plugin.prerequisiteChecks, {
       hostId: host?.hostId || st.hostId,
       pluginId: plugin.id,
@@ -1741,211 +2217,421 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       mode: 'studio',
     });
 
-    // 2. Mode Tabs
-    const modeTabsHtml = modes.length > 1
-      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-           ${modes.map(m => `<button type="button" class="pill-action-btn ${m.id === activeMode?.id ? 'primary' : ''}" onclick="onPluginStudioModeChange('${escJsStr(m.id)}')">${esc(m.label)}</button>`).join('')}
-         </div>`
-      : '';
-
-    // 3. Dynamic Parameter Controls
-    const fieldsHtml = activeMode && activeMode.fields.length > 0
-      ? `<div style="display:flex;flex-direction:column;gap:9px;margin-bottom:10px;">
-           ${activeMode.fields.map(f => {
-             const curVal = fieldValues[f.key];
-             if (f.type === 'session_select') {
-               return `
-                 <div>
-                   <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
-                   <select onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;">
-                     ${selectableSessions.length > 0
-                       ? selectableSessions.map(s => `<option value="${esc(s.value)}" ${String(curVal ?? '') === s.value ? 'selected' : ''}>${esc(s.label)}</option>`).join('')
-                       : '<option value="">（当前无匹配会话）</option>'}
-                   </select>
-                 </div>
-               `;
-             }
-             if (f.type === 'toggle') {
-               const checked = Boolean(curVal);
-               return `
-                 <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));font-size:12.5px;cursor:pointer;">
-                   <span style="font-weight:600;color:var(--text);">${esc(f.label)}</span>
-                   <input type="checkbox" ${checked ? 'checked' : ''} onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.checked)" style="width:18px;height:18px;" />
-                 </label>
-               `;
-             }
-             if (f.type === 'select' && Array.isArray(f.options) && f.options.length > 0) {
-               if (f.options.length <= 5) {
-                 return `
-                   <div>
-                     <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
-                     <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                       ${f.options.map(opt => {
-                         const active = String(curVal ?? '') === String(opt.value);
-                         return `<button type="button" class="pill-action-btn ${active ? 'primary' : ''}" style="padding:5px 10px;font-size:12px;" onclick="onPluginStudioFieldChange('${escJsStr(f.key)}', '${escJsStr(opt.value)}')">${esc(opt.label)}</button>`;
-                       }).join('')}
-                     </div>
-                   </div>
-                 `;
-               }
-               return `
-                 <div>
-                   <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
-                   <select onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;">
-                     ${f.options.map(opt => `<option value="${esc(opt.value)}" ${String(curVal ?? '') === String(opt.value) ? 'selected' : ''}>${esc(opt.label)}</option>`).join('')}
-                   </select>
-                 </div>
-               `;
-             }
-             return `
-               <div>
-                 <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(f.label)}</div>
-                 <input type="${f.type === 'number' ? 'number' : 'text'}" value="${esc(curVal ?? '')}" oninput="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;" />
-               </div>
-             `;
-           }).join('')}
-         </div>`
-      : '';
-
-    // 4. Reference Assets (2-column visual thumbnail cards; honest metadata card when upstream omits thumbs)
-    const assetsHtml = panel.supportsAssetLibrary !== false && telemetry.assets.length > 0
-      ? `<div style="margin-bottom:10px;">
-           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:6px;">🖼️ 本会话已同步素材（点选附加为参考，已选 ${st.selectedAssetIds.size}）</div>
-           <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
-             ${telemetry.assets.map(a => {
-               const picked = st.selectedAssetIds.has(a.id);
-               const safeThumb = a.thumb ? safeExternalHref(a.thumb) : '';
-               const isVideoAsset = String(a.type || '').toLowerCase() === 'video' || /\.(mp4|mov|webm|m4v)$/i.test(a.name || '');
-               const typeLabel = isVideoAsset ? '视频' : String(a.type || '').toLowerCase() === 'image' ? '图片' : '素材';
-               const dimText = a.width && a.height ? `${a.width}×${a.height}` : '';
-               const subLine = [dimText, a.path ? a.path.split('/').slice(-2).join('/') : ''].filter(Boolean).join(' · ');
-               const mediaBox = safeThumb
-                 ? `<img src="${esc(safeThumb)}" alt="${esc(a.name)}" loading="lazy" style="width:100%;height:78px;object-fit:cover;display:block;background:#0f172a;" />`
-                 : `<div style="width:100%;height:78px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;background:linear-gradient(135deg,rgba(30,41,59,0.92),rgba(15,23,42,0.96));color:#cbd5e1;padding:6px;box-sizing:border-box;">
-                      <span style="font-size:22px;line-height:1;">${isVideoAsset ? '🎞️' : '🖼️'}</span>
-                      <span style="font-size:10px;opacity:0.82;">${dimText ? esc(dimText) : '云端素材（无缩略图）'}</span>
-                    </div>`;
-               return `<button type="button" data-pa-asset-card="${esc(a.id)}" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')" style="position:relative;display:flex;flex-direction:column;padding:0;overflow:hidden;border-radius:10px;border:${picked ? '2px solid var(--primary,#2563eb)' : '1px solid var(--hairline)'};background:var(--surface-2,rgba(128,128,128,0.08));text-align:left;cursor:pointer;box-shadow:${picked ? '0 0 0 2px rgba(37,99,235,0.18)' : 'none'};">
-                 <div style="position:relative;width:100%;overflow:hidden;">
-                   ${mediaBox}
-                   <span style="position:absolute;top:5px;left:5px;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:700;background:${picked ? 'var(--primary,#2563eb)' : 'rgba(15,23,42,0.68)'};color:#fff;">${picked ? '✓ 已选' : '○'}</span>
-                   <span style="position:absolute;top:5px;right:5px;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:650;background:rgba(15,23,42,0.72);color:#e2e8f0;">${typeLabel}</span>
-                 </div>
-                 <div style="padding:6px 8px;width:100%;box-sizing:border-box;">
-                   <div style="font-size:11.5px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(a.name)}</div>
-                   ${subLine ? `<div style="font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;">${esc(subLine)}</div>` : ''}
-                 </div>
-               </button>`;
-             }).join('')}
-           </div>
-         </div>`
-      : '';
-
-    const uploadHtml = uploadTargets.length > 0
-      ? `<div style="padding:10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));margin-bottom:10px;">
-           <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px;">📤 手机直传素材（同步到电脑并交由 AI 调用对应上传组件）</div>
-           ${uploadTargets.length > 1 ? `
-             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px;">
-               ${uploadTargets.map(t => `<button type="button" class="pill-action-btn ${t.id === activeUploadTarget?.id ? 'primary' : ''}" style="padding:4px 9px;font-size:11.5px;" onclick="selectPluginStudioUploadTarget('${escJsStr(t.id)}')">${esc(t.label)}</button>`).join('')}
-             </div>
-           ` : ''}
-           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-             <input type="text" value="${esc(st.uploadFolder || '')}" placeholder="目标文件夹（如 Others）" oninput="onPluginStudioUploadFolderChange(this.value)" style="flex:1;min-width:120px;padding:7px 9px;border-radius:8px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:12px;" />
-             <input type="file" id="pluginStudioFileInput" accept="${esc(activeUploadTarget?.accept || 'image/*')}" style="display:none;" onchange="onPluginStudioFileSelected(this)" />
-             <button type="button" class="pill-action-btn primary" ${!hostOnline || !session || st.uploading || st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="triggerPluginStudioFilePicker()">
-               ${st.uploading ? '⏳ 上传中…' : '📎 选择文件上传'}
-             </button>
-           </div>
-         </div>`
-      : '';
-
-    // 5. Prompt Editor
-    const promptLabelText = panel.promptLabel || '✍️ 提示词 / 任务说明（可微调）';
-    const promptPlaceholderText = panel.promptPlaceholder || '输入画面描述、运镜或任务要求…';
-    const promptHtml = `
-      <div style="margin-bottom:10px;">
-        <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:4px;">${esc(promptLabelText)}</div>
-        <textarea rows="3" placeholder="${esc(promptPlaceholderText)}" oninput="onPluginStudioPromptChange(this.value)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid var(--hairline);background:var(--bg);color:var(--text);font-size:13px;resize:vertical;">${esc(st.prompt || '')}</textarea>
-      </div>
-    `;
-
-    // 6. Recent Generated Media Gallery (16:9 inline video player + full-width image previews!)
-    const galleryHtml = telemetry.media.length > 0
-      ? `<div style="margin-bottom:10px;">
-           <div style="font-size:11.5px;font-weight:650;color:var(--muted);margin-bottom:6px;">🎬 最近生成结果 (${telemetry.media.length})</div>
-           <div style="display:flex;flex-direction:column;gap:9px;">
-             ${telemetry.media.slice(0, 4).map((m, idx) => {
-               const safeUrl = safeExternalHref(m.mediaUrl);
-               const safeThumb = m.thumbUrl ? safeExternalHref(m.thumbUrl) : '';
-               const isVideo = String(m.type || '').toLowerCase() === 'video' || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(m.mediaUrl || '');
-               let visualPreviewHtml = '';
-               if (isVideo && safeUrl) {
-                 visualPreviewHtml = `<video controls playsinline webkit-playsinline preload="metadata" ${safeThumb ? `poster="${esc(safeThumb)}"` : ''} src="${esc(safeUrl)}" style="width:100%;aspect-ratio:16/9;max-height:220px;border-radius:8px;background:#0f172a;object-fit:contain;display:block;margin-bottom:7px;"></video>`;
-               } else if (safeThumb || safeUrl) {
-                 const imgSrc = safeThumb || safeUrl;
-                 const imgTag = `<img src="${esc(imgSrc)}" alt="${esc(m.name)}" loading="lazy" style="width:100%;max-height:210px;border-radius:8px;object-fit:cover;display:block;background:#0f172a;margin-bottom:7px;" />`;
-                 visualPreviewHtml = safeUrl
-                   ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" style="display:block;">${imgTag}</a>`
-                   : imgTag;
-               }
-               return `
-                 <div data-pa-media-card="${idx}" style="padding:9px 10px;border-radius:11px;border:1px solid var(--hairline);background:var(--surface-2,rgba(128,128,128,0.08));">
-                   ${visualPreviewHtml}
-                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                     <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                       <span style="font-size:12px;font-weight:650;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isVideo ? '🎞️' : '🖼️'} ${esc(m.name)}</span>
-                     </div>
-                     ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="pill-action-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;flex-shrink:0;">查看原片 ↗</a>` : ''}
-                   </div>
-                   ${galleryActions.length > 0 ? `
-                     <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:7px;">
-                       ${galleryActions.map((act, aIdx) => `<button type="button" data-studio-submit-btn="1" class="pill-action-btn" style="padding:4px 9px;font-size:11px;" ${st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(act.label)}</button>`).join('')}
-                     </div>
-                   ` : ''}
-                 </div>
-               `;
-             }).join('')}
-           </div>
-         </div>`
-      : '';
-
-    // 7. Quick Actions & Main Footer
-    const quickHtml = quickActions.length > 0
-      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-           ${quickActions.map((qa, idx) => `<button type="button" data-studio-submit-btn="1" class="pill-action-btn" style="padding:5px 10px;font-size:12px;" ${!hostOnline || !session || st.submitting ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuickAction(${idx})">${esc(qa.label)}</button>`).join('')}
-         </div>`
-      : '';
-
     const canUseExternalAction = Boolean(activeMode?.actionId && extConnected && typeof executeExternalPluginAction === 'function');
     const isFallbackPromptMode = Boolean(expectsExternal && activeMode?.actionId && !extConnected);
     const disabledExec = (!canUseExternalAction && (!hostOnline || !session)) || st.submitting || st.uploading;
-    const quoteBtnLabel = activeMode?.quoteLabel || '💰 先算费用与查余额';
-    const execBtnLabel = isFallbackPromptMode
-      ? '💬 仅在当前对话发给 AI（未连跨机服务）'
-      : (activeMode?.executeLabel || '✅ 确认参数并执行');
-    bodyEl.innerHTML = `
-      <div class="plugin-detail-card">
-        ${!session && !canUseExternalAction ? `<div class="plugin-detail-notice" style="margin-bottom:10px;">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
-        ${subtitleHtml}
+
+    // ==================== VIEW 0: CANVAS SWITCHER ====================
+    let scrollInnerHtml = '';
+    let footerInnerHtml = '';
+
+    if (st.canvasSwitcherOpen && hasCanvasFeature) {
+      const canListProjects = Boolean(panel.canvasListPrompt || quickActions.some(q => /list_projects|画布/i.test(q.prompt || q.label || '')));
+      const canCreateCanvas = Boolean(panel.canvasCreatePromptTemplate);
+      scrollInnerHtml = `
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:2px 4px;">
+          <span style="font-size:12px;font-weight:700;color:var(--muted);">切换画布${telemetry.projects.length > 0 ? `（共 ${telemetry.projects.length} 张）` : ''}</span>
+          ${canListProjects ? `<button type="button" class="pas-mini-btn" data-studio-submit-btn="1" ${disabledExec ? 'disabled' : ''} onclick="refreshPluginStudioProjectList()">${PAS_ICONS.refresh} 刷新列表</button>` : ''}
+        </div>
+        <div class="pas-card">
+          ${telemetry.projects.length > 0 ? telemetry.projects.map(pr => {
+            const isCur = Boolean(telemetry.latestProjectId && pr.projectId === telemetry.latestProjectId);
+            const safeCover = pr.coverUrl ? safeExternalHref(pr.coverUrl) : '';
+            return `
+              <div class="pas-proj-row ${isCur ? 'is-current' : ''}">
+                <div class="pas-proj-cover">${safeCover ? `<img src="${esc(safeCover)}" alt="${esc(pr.name)}" loading="lazy" />` : PAS_ICONS.folder}</div>
+                <div class="pas-node-info">
+                  <div class="pas-node-title">${esc(pr.name)}</div>
+                  <div class="pas-node-sub">${isCur ? '当前已绑定 · ' : ''}${esc(pr.projectId.slice(0, 8))}${pr.nodeCount > 0 ? ` · ${pr.nodeCount} 节点` : ''}</div>
+                </div>
+                ${isCur
+                  ? `<span class="pas-check-dot">✓</span>`
+                  : `<button type="button" class="pas-mini-btn" data-studio-submit-btn="1" ${disabledExec ? 'disabled' : ''} onclick="switchPluginStudioCanvas('${escJsStr(pr.projectId)}', '${escJsStr(pr.name)}')">切换</button>`}
+              </div>
+            `;
+          }).join('') : `<div class="pas-empty">暂无画布列表，点右上角「刷新列表」从账号同步。</div>`}
+        </div>
+        ${canCreateCanvas ? `
+          <div class="pas-card">
+            <div class="pas-card-head">
+              <div>
+                <div class="pas-card-title">新建空白画布</div>
+                <div style="font-size:11px;color:var(--muted);margin-top:2px;">创建并自动绑定到当前对话目录</div>
+              </div>
+            </div>
+            <div class="pas-upload-box" style="border-top:none;padding-top:0;background:transparent;">
+              <div class="pas-upload-row">
+                <input type="text" class="pas-input" value="${esc(st.newCanvasName || '')}" placeholder="输入新画布名称" oninput="onPluginStudioNewCanvasNameChange(this.value)" />
+                <button type="button" class="pas-upload-submit" data-studio-submit-btn="1" ${disabledExec ? 'disabled' : ''} onclick="createPluginStudioCanvas()">${PAS_ICONS.plus} 新建</button>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+      `;
+      footerInnerHtml = `<button type="button" class="pas-btn-secondary" style="flex:1;" onclick="togglePluginStudioCanvasSwitcher()">返回当前画布节点</button>`;
+    } else if (activeTab === 'canvas' && hasCanvasFeature) {
+      // ==================== VIEW 1: FULL CANVAS INSPECTOR TAB ====================
+      const allNodes = telemetry.canvasNodes;
+      const countOf = fn => allNodes.filter(fn).length;
+      const isTextLike = t => t === 'text' || t === 'script' || t === 'storyboard';
+      const filteredNodes = allNodes.filter(n => {
+        if (st.canvasFilter === 'video') return n.type === 'video';
+        if (st.canvasFilter === 'image') return n.type === 'image';
+        if (st.canvasFilter === 'text') return isTextLike(n.type);
+        if (st.canvasFilter === 'audio') return n.type === 'audio';
+        return true;
+      });
+      // Group nodes cleanly while preserving order
+      const buckets = new Map();
+      for (const n of filteredNodes) {
+        const gKey = n.group || '未分组';
+        if (!buckets.has(gKey)) buckets.set(gKey, []);
+        buckets.get(gKey).push(n);
+      }
+
+      const filtersHtml = `
+        <div class="pas-filter-row">
+          <button type="button" class="pas-f-chip ${st.canvasFilter === 'all' ? 'is-active' : ''}" onclick="setPluginStudioCanvasFilter('all')">全部 ${allNodes.length}</button>
+          ${countOf(n => n.type === 'video') > 0 ? `<button type="button" class="pas-f-chip ${st.canvasFilter === 'video' ? 'is-active' : ''}" onclick="setPluginStudioCanvasFilter('video')">视频 ${countOf(n => n.type === 'video')}</button>` : ''}
+          ${countOf(n => n.type === 'image') > 0 ? `<button type="button" class="pas-f-chip ${st.canvasFilter === 'image' ? 'is-active' : ''}" onclick="setPluginStudioCanvasFilter('image')">图片 ${countOf(n => n.type === 'image')}</button>` : ''}
+          ${countOf(n => isTextLike(n.type)) > 0 ? `<button type="button" class="pas-f-chip ${st.canvasFilter === 'text' ? 'is-active' : ''}" onclick="setPluginStudioCanvasFilter('text')">文本/剧本 ${countOf(n => isTextLike(n.type))}</button>` : ''}
+          ${countOf(n => n.type === 'audio') > 0 ? `<button type="button" class="pas-f-chip ${st.canvasFilter === 'audio' ? 'is-active' : ''}" onclick="setPluginStudioCanvasFilter('audio')">音频 ${countOf(n => n.type === 'audio')}</button>` : ''}
+        </div>
+      `;
+
+      const groupsHtml = filteredNodes.length > 0
+        ? [...buckets.entries()].map(([gName, nodes]) => `
+            <div class="pas-group-head">
+              <span>${gName === '未分组' ? '未分组节点' : `分组 · ${esc(gName)}`}</span>
+              <span>${nodes.length} 节点</span>
+            </div>
+            <div class="pas-card">
+              ${nodes.map(nd => {
+                const isOpen = st.expandedNodeId === nd.nodeId;
+                const safeThumb = nd.thumbUrl ? safeExternalHref(nd.thumbUrl) : '';
+                const safeMedia = nd.mediaUrl ? safeExternalHref(nd.mediaUrl) : '';
+                const statusClass = nd.status === 'running' ? 'is-run' : nd.status === 'failed' || nd.status === 'timeout' ? 'is-err' : 'is-ok';
+                const statusText = nd.status === 'running' ? '生成中' : nd.status === 'failed' ? '失败' : nd.status === 'succeeded' ? '已完成' : '待执行';
+                const dims = nd.width && nd.height ? `${nd.width}×${nd.height}` : '';
+                const subParts = [
+                  nd.model || (isTextLike(nd.type) ? '文本/分镜节点' : nd.type === 'video' ? '视频节点' : nd.type === 'image' ? '图片节点' : '资源节点'),
+                  nd.resolution || dims,
+                  nd.aspectRatio,
+                  nd.duration > 0 ? `${nd.duration}s` : '',
+                  nd.status === 'running' ? statusText : '',
+                ].filter(Boolean);
+                const thumbHtml = safeThumb
+                  ? `<div class="pas-node-thumb"><img src="${esc(safeThumb)}" alt="${esc(nd.name)}" loading="lazy" /></div>`
+                  : `<div class="pas-node-thumb ${isTextLike(nd.type) ? 'is-doc' : ''}">${nd.type === 'video' ? PAS_ICONS.film : isTextLike(nd.type) ? PAS_ICONS.doc : nd.type === 'audio' ? PAS_ICONS.audio : PAS_ICONS.image}</div>`;
+                const isRef = st.selectedAssetIds.has(nd.nodeId);
+                return `
+                  <button type="button" class="pas-node-row ${isOpen ? 'is-open' : ''}" data-pa-canvas-node="${esc(nd.nodeId)}" onclick="togglePluginStudioCanvasNode('${escJsStr(nd.nodeId)}')">
+                    ${thumbHtml}
+                    <div class="pas-node-info">
+                      <div class="pas-node-top">
+                        <span class="pas-dot ${statusClass}"></span>
+                        <span class="pas-node-title">${esc(nd.name)}</span>
+                      </div>
+                      <div class="pas-node-sub">${esc(subParts.join(' · '))}</div>
+                      ${nd.upstream.length > 0 ? `<div class="pas-edge-tag">${PAS_ICONS.link} 上游：${esc(nd.upstream.join('、'))}</div>` : ''}
+                    </div>
+                    <span style="color:var(--muted);flex-shrink:0;">${isOpen ? PAS_ICONS.chevronDown : PAS_ICONS.chevron}</span>
+                  </button>
+                  ${isOpen ? `
+                    <div class="pas-node-detail">
+                      <div class="pas-kv-grid">
+                        <div class="pas-kv"><div class="pas-kv-k">节点 ID</div><div class="pas-kv-v">${esc(nd.nodeId)}</div></div>
+                        <div class="pas-kv"><div class="pas-kv-k">${nd.downstream.length > 0 ? '下游已连线' : '状态'}</div><div class="pas-kv-v">${esc(nd.downstream.length > 0 ? nd.downstream.join('、') : statusText)}</div></div>
+                      </div>
+                      ${nd.prompt ? `<div class="pas-prompt-box"><strong style="color:var(--text);">提示词：</strong>${esc(nd.prompt)}</div>` : ''}
+                      <div class="pas-action-grid">
+                        ${(nd.prompt || nd.model) ? `<button type="button" class="pas-sub-btn is-accent" onclick="reusePluginStudioCanvasNode('${escJsStr(nd.nodeId)}')">复用参数去创作</button>` : ''}
+                        ${(nd.type === 'image' || nd.type === 'video' || nd.type === 'audio') ? `<button type="button" class="pas-sub-btn ${isRef ? 'is-accent' : ''}" onclick="togglePluginStudioAsset('${escJsStr(nd.nodeId)}')">${isRef ? '✓ 已作参考' : '设为参考'}</button>` : ''}
+                        ${safeMedia ? `<a href="${esc(safeMedia)}" target="_blank" rel="noopener noreferrer" class="pas-sub-btn">${nd.type === 'video' ? '原片' : '原图'} ${PAS_ICONS.ext}</a>` : ''}
+                      </div>
+                    </div>
+                  ` : ''}
+                `;
+              }).join('')}
+            </div>
+          `).join('')
+        : `<div class="pas-card"><div class="pas-empty">暂无已同步画布节点，点下方「刷新完整画布」立即拉取。</div></div>`;
+
+      scrollInnerHtml = `${prereqStudioHtml}${filtersHtml}${groupsHtml}`;
+      footerInnerHtml = `
+        <button type="button" class="pas-btn-secondary" style="${safeProjectWebUrl ? '' : 'flex:1;'}" data-studio-submit-btn="1" ${disabledExec ? 'disabled' : ''} onclick="refreshPluginStudioCanvas()">${PAS_ICONS.refresh} 刷新完整画布</button>
+        ${safeProjectWebUrl ? `<a href="${esc(safeProjectWebUrl)}" target="_blank" rel="noopener noreferrer" class="pas-btn-primary">在官方网页打开 ${PAS_ICONS.ext}</a>` : ''}
+      `;
+    } else if (activeTab === 'gallery' && hasGalleryTab) {
+      // ==================== VIEW 2: MEDIA GALLERY TAB ====================
+      const cardsHtml = telemetry.media.length > 0
+        ? telemetry.media.slice(0, 8).map((m, idx) => {
+            const safeUrl = safeExternalHref(m.mediaUrl);
+            const safeThumb = m.thumbUrl ? safeExternalHref(m.thumbUrl) : '';
+            const isVideo = String(m.type || '').toLowerCase() === 'video' || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(m.mediaUrl || '');
+            const mediaKind = isVideo ? 'video' : (String(m.type || '').toLowerCase() === 'audio' ? 'audio' : 'image');
+            const dims = m.width && m.height ? `${m.width}×${m.height}` : '';
+            const badgeText = [isVideo ? '视频' : mediaKind === 'audio' ? '音频' : '图片', m.resolution || dims, m.duration > 0 ? `${m.duration}s` : ''].filter(Boolean).join(' · ');
+            const subLine = [m.model, m.aspectRatio, m.group].filter(Boolean).join(' · ');
+            const isRef = Boolean(m.nodeId && st.selectedAssetIds.has(m.nodeId));
+            // Filter galleryActions strictly by mediaTypes so images NEVER show video-only buttons!
+            const matchingActions = galleryActions
+              .map((act, aIdx) => ({ act, aIdx }))
+              .filter(({ act }) => !Array.isArray(act.mediaTypes) || act.mediaTypes.length === 0 || act.mediaTypes.includes(mediaKind));
+
+            let mediaFrameHtml = '';
+            if (isVideo && safeUrl) {
+              mediaFrameHtml = `
+                <div class="pas-media-frame">
+                  <video controls playsinline webkit-playsinline preload="metadata" ${safeThumb ? `poster="${esc(safeThumb)}"` : ''} src="${esc(safeUrl)}"></video>
+                  ${badgeText ? `<span class="pas-media-badge">${esc(badgeText)}</span>` : ''}
+                  <a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="pas-media-ext" aria-label="Open media">${PAS_ICONS.ext}</a>
+                </div>`;
+            } else if (safeThumb || safeUrl) {
+              const imgSrc = safeThumb || safeUrl;
+              const imgTag = `<img src="${esc(imgSrc)}" alt="${esc(m.name)}" loading="lazy" />`;
+              mediaFrameHtml = `
+                <div class="pas-media-frame">
+                  ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" style="display:block;">${imgTag}</a>` : imgTag}
+                  ${badgeText ? `<span class="pas-media-badge">${esc(badgeText)}</span>` : ''}
+                  ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="pas-media-ext" aria-label="Open media">${PAS_ICONS.ext}</a>` : ''}
+                </div>`;
+            }
+            return `
+              <div class="pas-card" data-pa-media-card="${idx}">
+                ${mediaFrameHtml}
+                <div class="pas-media-meta">
+                  <div class="pas-node-title">${esc(m.name)}</div>
+                  ${subLine ? `<div class="pas-node-sub">${esc(subLine)}</div>` : ''}
+                </div>
+                <div class="pas-media-actions">
+                  ${m.nodeId ? `<button type="button" class="pas-sub-btn ${isRef ? 'is-accent' : ''}" onclick="togglePluginStudioAsset('${escJsStr(m.nodeId)}')">${isRef ? '✓ 已作参考' : '设为参考'}</button>` : ''}
+                  ${matchingActions.map(({ act, aIdx }, pos) => `<button type="button" data-studio-submit-btn="1" class="pas-sub-btn ${pos === 0 && isVideo ? 'is-accent' : ''}" ${st.submitting ? 'disabled' : ''} onclick="runPluginStudioGalleryAction(${aIdx}, ${idx})">${esc(stripLeadingEmoji(act.label))}</button>`).join('')}
+                </div>
+              </div>
+            `;
+          }).join('')
+        : `<div class="pas-card"><div class="pas-empty">暂无生成作品，可在「创作」页发起生成或点下方刷新画布。</div></div>`;
+
+      scrollInnerHtml = `${prereqStudioHtml}${cardsHtml}`;
+      footerInnerHtml = `<button type="button" class="pas-btn-secondary" style="flex:1;" data-studio-submit-btn="1" ${disabledExec ? 'disabled' : ''} onclick="refreshPluginStudioCanvas()">${PAS_ICONS.refresh} 刷新画布最新成片</button>`;
+    } else {
+      // ==================== VIEW 3: CREATE TAB (CLEAN 1-SCREEN STUDIO) ====================
+      const activeFields = activeMode?.fields || [];
+      const longSelectFields = activeFields.filter(isLongSelectField);
+      const shortSelectFields = activeFields.filter(f => f.type === 'select' && !isLongSelectField(f));
+      const toggleFields = activeFields.filter(f => f.type === 'toggle');
+      const otherFields = activeFields.filter(f => f.type !== 'select' && f.type !== 'toggle');
+
+      // Card 1: Mode Switcher + Long Selectors (e.g., Model Picker Row)
+      const modeBarHtml = modes.length > 1
+        ? `<div class="pas-mode-bar" style="--pas-modes:${Math.min(3, modes.length)};">
+             ${modes.map(m => {
+               const active = m.id === activeMode?.id;
+               const mIcon = /video|视频/i.test(`${m.id} ${m.label}`) ? PAS_ICONS.film : /image|图/i.test(`${m.id} ${m.label}`) ? PAS_ICONS.image : '';
+               return `<button type="button" class="pas-mode-btn ${active ? 'is-active' : ''}" onclick="onPluginStudioModeChange('${escJsStr(m.id)}')">${mIcon}<span>${esc(stripLeadingEmoji(m.label))}</span></button>`;
+             }).join('')}
+           </div>`
+        : '';
+
+      const longSelectHtml = longSelectFields.map((f, idx) => {
+        const curVal = String(fieldValues[f.key] ?? '');
+        const curOpt = (f.options || []).find(o => String(o.value) === curVal) || f.options?.[0] || { value: curVal, label: curVal };
+        const parts = parseOptionParts(curOpt);
+        const isPickerOpen = st.openPickerFieldKey === f.key;
+        const needsDivider = modes.length > 1 || idx > 0;
+        return `
+          <div class="${needsDivider ? 'pas-row-divider' : ''}">
+            <button type="button" class="pas-model-row" data-pa-picker-row="${esc(f.key)}" onclick="togglePluginStudioModelPicker('${escJsStr(f.key)}')">
+              <span class="pas-field-k">${esc(stripLeadingEmoji(f.label))}</span>
+              <span class="pas-model-val">
+                <span class="pas-model-stack">
+                  <div class="pas-model-name">${esc(parts.title)}</div>
+                  ${parts.desc ? `<div class="pas-model-tag">${esc(parts.desc)}</div>` : ''}
+                </span>
+                <span style="color:var(--muted);flex-shrink:0;">${isPickerOpen ? PAS_ICONS.chevronDown : PAS_ICONS.chevron}</span>
+              </span>
+            </button>
+            ${isPickerOpen ? `
+              <div class="pas-picker-list">
+                ${(f.options || []).map(opt => {
+                  const optParts = parseOptionParts(opt);
+                  const selected = String(opt.value) === curVal;
+                  return `
+                    <button type="button" class="pas-picker-opt ${selected ? 'is-selected' : ''}" onclick="selectPluginStudioPickerOption('${escJsStr(f.key)}', '${escJsStr(opt.value)}')">
+                      <div style="min-width:0;flex:1;">
+                        <div class="pas-picker-title">${esc(optParts.title)}</div>
+                        ${optParts.desc ? `<div class="pas-picker-sub">${esc(optParts.desc)}</div>` : ''}
+                      </div>
+                      ${selected ? `<span class="pas-check-dot">✓</span>` : ''}
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
+          </div>
+        `;
+      }).join('');
+
+      const card1Html = (modeBarHtml || longSelectHtml)
+        ? `<div class="pas-card">${modeBarHtml}${longSelectHtml}</div>`
+        : '';
+
+      // Card 2: Compact Segmented Parameters + iOS Toggle Switches + Session/Text Inputs
+      const shortSelectHtml = shortSelectFields.length > 0
+        ? `<div class="pas-param-block">
+             ${shortSelectFields.map(f => {
+               const curVal = String(fieldValues[f.key] ?? '');
+               const cols = Math.max(2, Math.min(5, (f.options || []).length));
+               return `
+                 <div class="pas-param-line">
+                   <span class="pas-param-label">${esc(stripLeadingEmoji(f.label))}</span>
+                   <div class="pas-seg-group" style="--pas-cols:${cols};">
+                     ${(f.options || []).map(opt => {
+                       const active = String(opt.value) === curVal;
+                       const shortTxt = parseOptionParts(opt).title;
+                       return `<button type="button" class="pas-seg-item ${active ? 'is-active' : ''}" onclick="onPluginStudioFieldChange('${escJsStr(f.key)}', '${escJsStr(opt.value)}')">${esc(shortTxt)}</button>`;
+                     }).join('')}
+                   </div>
+                 </div>
+               `;
+             }).join('')}
+           </div>`
+        : '';
+
+      const otherFieldsHtml = otherFields.map((f, idx) => {
+        const curVal = fieldValues[f.key];
+        const divider = shortSelectFields.length > 0 || idx > 0 ? 'pas-row-divider' : '';
+        if (f.type === 'session_select') {
+          return `
+            <div class="pas-field-wrap ${divider}">
+              <span class="pas-field-k">${esc(f.label)}</span>
+              <select class="pas-select" onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)">
+                ${selectableSessions.length > 0
+                  ? selectableSessions.map(s => `<option value="${esc(s.value)}" ${String(curVal ?? '') === s.value ? 'selected' : ''}>${esc(s.label)}</option>`).join('')
+                  : '<option value="">（当前无匹配会话）</option>'}
+              </select>
+            </div>
+          `;
+        }
+        return `
+          <div class="pas-field-wrap ${divider}">
+            <span class="pas-field-k">${esc(f.label)}</span>
+            <input class="pas-input" type="${f.type === 'number' ? 'number' : 'text'}" value="${esc(curVal ?? '')}" oninput="onPluginStudioFieldChange('${escJsStr(f.key)}', this.value)" />
+          </div>
+        `;
+      }).join('');
+
+      const togglesHtml = toggleFields.map((f, idx) => {
+        const checked = Boolean(fieldValues[f.key]);
+        const divider = shortSelectFields.length > 0 || otherFields.length > 0 || idx > 0 ? 'pas-row-divider' : '';
+        return `
+          <label class="pas-toggle-row ${divider}">
+            <span class="pas-toggle-label">${/audio|sound|音/i.test(`${f.key} ${f.label}`) ? PAS_ICONS.audio : ''}<span>${esc(stripLeadingEmoji(f.label))}</span></span>
+            <span class="pas-switch">
+              <input type="checkbox" ${checked ? 'checked' : ''} onchange="onPluginStudioFieldChange('${escJsStr(f.key)}', this.checked)" />
+              <span class="pas-switch-track"></span>
+            </span>
+          </label>
+        `;
+      }).join('');
+
+      const card2Html = (shortSelectHtml || otherFieldsHtml || togglesHtml)
+        ? `<div class="pas-card">${shortSelectHtml}${otherFieldsHtml}${togglesHtml}</div>`
+        : '';
+
+      // Card 3: Reference Assets Strip + On-Demand Upload Drawer
+      const showAssetsCard = (panel.supportsAssetLibrary !== false && telemetry.assets.length > 0) || uploadTargets.length > 0;
+      const assetsCardHtml = showAssetsCard
+        ? `<div class="pas-card">
+             <div class="pas-card-head">
+               <div style="display:flex;align-items:center;gap:6px;">
+                 <span class="pas-card-title">参考素材</span>
+                 ${st.selectedAssetIds.size > 0 ? `<span class="pas-count-pill">已选 ${st.selectedAssetIds.size}</span>` : ''}
+               </div>
+               ${uploadTargets.length > 0 ? `<button type="button" class="pas-mini-btn" onclick="togglePluginStudioUploadDrawer()">${PAS_ICONS.upload} 上传素材</button>` : ''}
+             </div>
+             <div class="pas-asset-strip">
+               ${telemetry.assets.map(a => {
+                 const picked = st.selectedAssetIds.has(a.id);
+                 const safeThumb = a.thumb ? safeExternalHref(a.thumb) : '';
+                 const isVideoAsset = String(a.type || '').toLowerCase() === 'video' || /\.(mp4|mov|webm|m4v)$/i.test(a.name || '');
+                 const dimText = a.width && a.height ? `${a.width}×${a.height}` : '';
+                 return `
+                   <button type="button" class="pas-asset-tile ${picked ? 'is-picked' : ''}" data-pa-asset-card="${esc(a.id)}" onclick="togglePluginStudioAsset('${escJsStr(a.id)}')">
+                     ${safeThumb ? `<img src="${esc(safeThumb)}" alt="${esc(a.name)}" loading="lazy" />` : `<div class="pas-asset-fallback">${isVideoAsset ? PAS_ICONS.film : PAS_ICONS.image}<span>${dimText ? esc(dimText) : (isVideoAsset ? '视频' : '图片')}</span></div>`}
+                     <span class="pas-asset-badge">${picked ? '✓' : '○'}</span>
+                     <span class="pas-asset-scrim">${esc(a.name)}</span>
+                   </button>
+                 `;
+               }).join('')}
+               ${uploadTargets.length > 0 ? `
+                 <button type="button" class="pas-asset-add" onclick="togglePluginStudioUploadDrawer()">
+                   ${PAS_ICONS.upload}
+                   <span>传图 / MP4 / 音频</span>
+                 </button>
+               ` : ''}
+             </div>
+             ${uploadTargets.length > 0 && st.uploadExpanded ? `
+               <div class="pas-upload-box">
+                 ${uploadTargets.length > 1 ? `
+                   <div class="pas-seg-group" style="--pas-cols:${Math.min(4, uploadTargets.length)};">
+                     ${uploadTargets.map(t => `<button type="button" class="pas-seg-item ${t.id === activeUploadTarget?.id ? 'is-active' : ''}" onclick="selectPluginStudioUploadTarget('${escJsStr(t.id)}')">${esc(stripLeadingEmoji(t.label))}</button>`).join('')}
+                   </div>
+                 ` : ''}
+                 <div class="pas-upload-row">
+                   <input type="text" class="pas-input" value="${esc(st.uploadFolder || '')}" placeholder="分组（如 参考素材）" oninput="onPluginStudioUploadFolderChange(this.value)" />
+                   <input type="file" id="pluginStudioFileInput" accept="${esc(activeUploadTarget?.accept || 'image/*')}" style="display:none;" onchange="onPluginStudioFileSelected(this)" />
+                   <button type="button" class="pas-upload-submit" ${!hostOnline || !session || st.uploading || st.submitting ? 'disabled' : ''} onclick="triggerPluginStudioFilePicker()">
+                     ${st.uploading ? '⏳ 上传中…' : `${PAS_ICONS.upload} 选文件`}
+                   </button>
+                 </div>
+               </div>
+             ` : (uploadTargets.length > 0 ? `<input type="file" id="pluginStudioFileInput" accept="${esc(activeUploadTarget?.accept || 'image/*')}" style="display:none;" onchange="onPluginStudioFileSelected(this)" />` : '')}
+           </div>`
+        : '';
+
+      // Card 4: Clean Prompt Editor
+      const promptLabelText = stripLeadingEmoji(panel.promptLabel || '画面描述 / 提示词');
+      const promptPlaceholderText = panel.promptPlaceholder || '输入画面描述、运镜或任务要求…';
+      const promptCardHtml = `
+        <div class="pas-card">
+          <div class="pas-card-head">
+            <span class="pas-card-title">${esc(promptLabelText)}</span>
+            ${st.prompt ? `<button type="button" class="pas-text-btn" onclick="clearPluginStudioPrompt()">清空</button>` : ''}
+          </div>
+          <div style="padding:0 13px 12px;">
+            <textarea class="pas-textarea" rows="3" placeholder="${esc(promptPlaceholderText)}" oninput="onPluginStudioPromptChange(this.value)">${esc(st.prompt || '')}</textarea>
+          </div>
+        </div>
+      `;
+
+      scrollInnerHtml = `
+        ${!session && !canUseExternalAction ? `<div class="pas-card" style="padding:10px 12px;font-size:12px;color:var(--muted);">💡 请先打开一个对话会话，再从面板直接发送指令执行。</div>` : ''}
         ${openWebHtml}
         ${prereqStudioHtml}
         ${balanceBannerHtml}
-        ${modeTabsHtml}
-        ${fieldsHtml}
-        ${assetsHtml}
-        ${uploadHtml}
-        ${promptHtml}
-        ${galleryHtml}
-        ${quickHtml}
-        <div class="plugin-detail-actions" style="margin-top:6px;">
-          ${activeMode?.quotePromptTemplate ? `
-            <button type="button" data-studio-submit-btn="1" class="pill-action-btn" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioQuote()">${st.submitting ? '⏳ 发送中…' : esc(quoteBtnLabel)}</button>
-          ` : ''}
-          ${(activeMode?.executePromptTemplate || canUseExternalAction) ? `
-            <button type="button" data-studio-submit-btn="1" class="pill-action-btn primary" ${disabledExec ? 'disabled style="opacity:0.5;"' : ''} onclick="runPluginStudioExecute()">${st.submitting ? '⏳ 发送中…' : esc(execBtnLabel)}</button>
-          ` : ''}
-        </div>
-      </div>
+        ${card1Html}
+        ${card2Html}
+        ${assetsCardHtml}
+        ${promptCardHtml}
+      `;
+
+      const quoteBtnLabel = activeMode?.quoteLabel ? stripLeadingEmoji(activeMode.quoteLabel) : '核对参数';
+      const execBtnLabel = isFallbackPromptMode
+        ? '仅在当前对话发给 AI（未连跨机服务）'
+        : (activeMode?.executeLabel || '确认执行');
+      footerInnerHtml = `
+        ${activeMode?.quotePromptTemplate ? `<button type="button" data-studio-submit-btn="1" class="pas-btn-secondary" ${disabledExec ? 'disabled' : ''} onclick="runPluginStudioQuote()">${st.submitting ? '⏳ 发送中…' : esc(quoteBtnLabel)}</button>` : ''}
+        ${(activeMode?.executePromptTemplate || canUseExternalAction) ? `<button type="button" data-studio-submit-btn="1" class="pas-btn-primary" ${disabledExec ? 'disabled' : ''} onclick="runPluginStudioExecute()">${st.submitting ? '⏳ 发送中…' : `${PAS_ICONS.spark}<span>${esc(execBtnLabel)}</span>`}</button>` : ''}
+      `;
+    }
+
+    bodyEl.innerHTML = `
+      ${subheaderHtml}
+      ${popoverHtml}
+      <div class="pas-scroll">${scrollInnerHtml}</div>
+      ${footerInnerHtml ? `<div class="pas-footer">${footerInnerHtml}</div>` : ''}
     `;
     applyLangSafe(bodyEl, getLangPref());
   }
@@ -2004,11 +2690,174 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     const target = modes.find(m => m.id === modeId);
     if (!target) return;
     activeStudioState.modeId = target.id;
+    activeStudioState.openPickerFieldKey = '';
+    activeStudioState.menuOpen = false;
     if (!activeStudioState.valuesByMode[target.id]) {
       const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
       activeStudioState.valuesByMode[target.id] = initModeValues(target, telemetry.latestArgs, resolveOwnExternalPlugin(ctx.plugin), ctx.session);
     }
     renderPluginStudioSheetBody();
+  }
+
+  function setPluginStudioTab(tab) {
+    if (!activeStudioState) return;
+    activeStudioState.activeTab = tab === 'canvas' || tab === 'gallery' ? tab : 'create';
+    activeStudioState.canvasSwitcherOpen = false;
+    activeStudioState.menuOpen = false;
+    activeStudioState.openPickerFieldKey = '';
+    renderPluginStudioSheetBody();
+  }
+
+  function togglePluginStudioMenu() {
+    if (!activeStudioState) return;
+    activeStudioState.menuOpen = !activeStudioState.menuOpen;
+    renderPluginStudioSheetBody();
+  }
+
+  function togglePluginStudioModelPicker(fieldKey) {
+    if (!activeStudioState) return;
+    activeStudioState.openPickerFieldKey = activeStudioState.openPickerFieldKey === fieldKey ? '' : String(fieldKey || '');
+    activeStudioState.menuOpen = false;
+    renderPluginStudioSheetBody();
+  }
+
+  function selectPluginStudioPickerOption(fieldKey, value) {
+    if (!activeStudioState) return;
+    const mid = activeStudioState.modeId;
+    if (!activeStudioState.valuesByMode[mid]) activeStudioState.valuesByMode[mid] = {};
+    activeStudioState.valuesByMode[mid][fieldKey] = value;
+    activeStudioState.openPickerFieldKey = '';
+    renderPluginStudioSheetBody();
+  }
+
+  function togglePluginStudioUploadDrawer() {
+    if (!activeStudioState) return;
+    activeStudioState.uploadExpanded = !activeStudioState.uploadExpanded;
+    activeStudioState.menuOpen = false;
+    renderPluginStudioSheetBody();
+  }
+
+  function clearPluginStudioPrompt() {
+    if (!activeStudioState) return;
+    activeStudioState.prompt = '';
+    renderPluginStudioSheetBody();
+  }
+
+  function togglePluginStudioCanvasSwitcher() {
+    if (!activeStudioState) return;
+    activeStudioState.canvasSwitcherOpen = !activeStudioState.canvasSwitcherOpen;
+    activeStudioState.menuOpen = false;
+    renderPluginStudioSheetBody();
+  }
+
+  function setPluginStudioCanvasFilter(filter) {
+    if (!activeStudioState) return;
+    activeStudioState.canvasFilter = ['all', 'video', 'image', 'text', 'audio'].includes(filter) ? filter : 'all';
+    renderPluginStudioSheetBody();
+  }
+
+  function togglePluginStudioCanvasNode(nodeId) {
+    if (!activeStudioState) return;
+    const clean = String(nodeId || '');
+    activeStudioState.expandedNodeId = activeStudioState.expandedNodeId === clean ? '' : clean;
+    renderPluginStudioSheetBody();
+  }
+
+  function reusePluginStudioCanvasNode(nodeId) {
+    if (!activeStudioState) return;
+    const ctx = getActiveStudioContext();
+    if (!ctx?.plugin || !ctx.session) return;
+    const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
+    const node = telemetry.canvasNodes.find(n => n.nodeId === nodeId);
+    if (!node) return;
+    const modes = ctx.plugin.studioPanel?.modes || [];
+    const targetMode = (node.type === 'image' && modes.find(m => /image|图/i.test(`${m.id} ${m.label}`)))
+      || (node.type === 'video' && modes.find(m => /video|视频/i.test(`${m.id} ${m.label}`)))
+      || modes.find(m => m.id === activeStudioState.modeId)
+      || modes[0];
+    if (targetMode) {
+      activeStudioState.modeId = targetMode.id;
+      if (!activeStudioState.valuesByMode[targetMode.id]) {
+        activeStudioState.valuesByMode[targetMode.id] = initModeValues(targetMode, telemetry.latestArgs, resolveOwnExternalPlugin(ctx.plugin), ctx.session);
+      }
+      const vals = activeStudioState.valuesByMode[targetMode.id];
+      const setIfSupported = (key, candidate) => {
+        if (!candidate) return;
+        const field = (targetMode.fields || []).find(f => f.key === key);
+        if (!field) return;
+        if (field.type === 'select' && Array.isArray(field.options) && field.options.length > 0) {
+          const hit = field.options.find(o => String(o.value).toLowerCase() === String(candidate).toLowerCase() || String(o.label).toLowerCase() === String(candidate).toLowerCase());
+          if (hit) vals[key] = hit.value;
+        } else {
+          vals[key] = String(candidate);
+        }
+      };
+      setIfSupported('model', node.model);
+      setIfSupported('resolution', node.resolution);
+      setIfSupported('aspect_ratio', node.aspectRatio);
+      if (node.duration > 0) setIfSupported('duration', String(node.duration));
+    }
+    if (node.prompt) activeStudioState.prompt = node.prompt;
+    activeStudioState.activeTab = 'create';
+    activeStudioState.canvasSwitcherOpen = false;
+    activeStudioState.openPickerFieldKey = '';
+    renderPluginStudioSheetBody();
+    showToast(`已复用「${node.name}」的参数到创作台`);
+  }
+
+  function onPluginStudioNewCanvasNameChange(val) {
+    if (!activeStudioState) return;
+    activeStudioState.newCanvasName = String(val ?? '');
+  }
+
+  async function refreshPluginStudioCanvas() {
+    const ctx = getActiveStudioContext();
+    const panel = ctx?.plugin?.studioPanel;
+    if (!panel) return;
+    const telemetry = extractStudioTelemetry(ctx.plugin, ctx.session);
+    const tpl = panel.canvasRefreshPrompt
+      || (panel.quickActions || []).find(q => /read_project|画布|成片/i.test(`${q.id} ${q.label} ${q.prompt}`))?.prompt
+      || '';
+    if (!tpl) {
+      showToast('该插件未配置画布刷新指令');
+      return;
+    }
+    const text = renderStudioTemplate(tpl, {
+      project_id: telemetry.latestProjectId || '',
+      project_name: telemetry.latestProjectName || '',
+    });
+    await sendStudioPrompt(text, '🔄 已发送刷新完整画布指令');
+  }
+
+  async function refreshPluginStudioProjectList() {
+    const ctx = getActiveStudioContext();
+    const panel = ctx?.plugin?.studioPanel;
+    if (!panel) return;
+    const tpl = panel.canvasListPrompt
+      || (panel.quickActions || []).find(q => /list_projects|账号与画布/i.test(`${q.id} ${q.label} ${q.prompt}`))?.prompt
+      || '';
+    if (!tpl) return;
+    await sendStudioPrompt(tpl, '📂 已发送获取画布列表指令');
+  }
+
+  async function switchPluginStudioCanvas(projectId, projectName = '') {
+    const ctx = getActiveStudioContext();
+    const panel = ctx?.plugin?.studioPanel;
+    if (!panel?.canvasSwitchPromptTemplate || !projectId) return;
+    const text = renderStudioTemplate(panel.canvasSwitchPromptTemplate, {
+      project_id: String(projectId),
+      project_name: String(projectName || projectId),
+    });
+    await sendStudioPrompt(text, `📂 正在切换到画布「${projectName || projectId}」`);
+  }
+
+  async function createPluginStudioCanvas() {
+    const ctx = getActiveStudioContext();
+    const panel = ctx?.plugin?.studioPanel;
+    const name = String(activeStudioState?.newCanvasName || '').trim() || `新画布 ${new Date().toISOString().slice(5, 16).replace('T', ' ')}`;
+    if (!panel?.canvasCreatePromptTemplate) return;
+    const text = renderStudioTemplate(panel.canvasCreatePromptTemplate, { name });
+    await sendStudioPrompt(text, `✨ 正在新建画布「${name}」`);
   }
 
   function onPluginStudioFieldChange(key, value) {
@@ -2606,6 +3455,21 @@ export function createPocketAgentsPluginStudio(deps = {}) {
       runPluginStudioGalleryAction,
       runPluginPrerequisiteFix,
       refreshPluginStudioExternalPanel,
+      setPluginStudioTab,
+      togglePluginStudioMenu,
+      togglePluginStudioModelPicker,
+      selectPluginStudioPickerOption,
+      togglePluginStudioUploadDrawer,
+      clearPluginStudioPrompt,
+      togglePluginStudioCanvasSwitcher,
+      setPluginStudioCanvasFilter,
+      togglePluginStudioCanvasNode,
+      reusePluginStudioCanvasNode,
+      onPluginStudioNewCanvasNameChange,
+      refreshPluginStudioCanvas,
+      refreshPluginStudioProjectList,
+      switchPluginStudioCanvas,
+      createPluginStudioCanvas,
       onPluginToolboxSearch,
       openPluginFromToolbox,
       deactivatePluginFromToolbox,
@@ -2640,6 +3504,21 @@ export function createPocketAgentsPluginStudio(deps = {}) {
     runPluginStudioGalleryAction,
     runPluginPrerequisiteFix,
     refreshPluginStudioExternalPanel,
+    setPluginStudioTab,
+    togglePluginStudioMenu,
+    togglePluginStudioModelPicker,
+    selectPluginStudioPickerOption,
+    togglePluginStudioUploadDrawer,
+    clearPluginStudioPrompt,
+    togglePluginStudioCanvasSwitcher,
+    setPluginStudioCanvasFilter,
+    togglePluginStudioCanvasNode,
+    reusePluginStudioCanvasNode,
+    onPluginStudioNewCanvasNameChange,
+    refreshPluginStudioCanvas,
+    refreshPluginStudioProjectList,
+    switchPluginStudioCanvas,
+    createPluginStudioCanvas,
     openPluginToolboxSheet,
     onPluginToolboxSearch,
     openPluginFromToolbox,

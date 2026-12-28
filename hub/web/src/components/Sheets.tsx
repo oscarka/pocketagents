@@ -597,21 +597,32 @@ export function Sheets() {
         </div>
       </div>
 
-      {/* 抽屉：插件声明式交互参数与素材工作台（按需懒加载） */}
-      <div class="sheet-backdrop" id="pluginStudioSheet" onClick={closeIfBackdrop('pluginStudioSheet')}>
-        <div class="sheet-panel">
-          <div class="sheet-handle"></div>
-          <div class="sheet-title" style="margin-bottom:10px;">
-            <span id="pluginStudioTitle">🎛️ 插件交互面板</span>
-            <button
-              type="button"
-              style="border:none;background:transparent;color:var(--muted);font-size:18px;cursor:pointer;padding:4px 8px;"
-              onClick={() => (window as any).closeSheet?.('pluginStudioSheet')}
-            >
-              ✕
-            </button>
+      {/* 抽屉：插件声明式交互参数与素材工作台（Studio v2，按需懒加载） */}
+      <div class="sheet-backdrop pa-studio-sheet" id="pluginStudioSheet" onClick={closeIfBackdrop('pluginStudioSheet')}>
+        <div class="sheet-panel pa-studio-panel">
+          <div class="pa-studio-chrome">
+            <div class="sheet-handle pa-studio-handle"></div>
+            <div class="pa-studio-topbar">
+              <div class="pa-studio-brand">
+                <span class="pa-studio-brand-icon" id="pluginStudioBrandIcon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/></svg>
+                </span>
+                <span class="pa-studio-title" id="pluginStudioTitle">插件交互面板</span>
+              </div>
+              <div class="pa-studio-topbar-actions">
+                <span id="pluginStudioTopActions"></span>
+                <button
+                  type="button"
+                  class="pa-studio-icon-btn"
+                  aria-label="Close"
+                  onClick={() => (window as any).closeSheet?.('pluginStudioSheet')}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+            </div>
           </div>
-          <div id="pluginStudioBody"></div>
+          <div id="pluginStudioBody" class="pa-studio-body-shell"></div>
         </div>
       </div>
 

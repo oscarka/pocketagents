@@ -130,7 +130,7 @@ function compactMcpResultPayload(rawText) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
   const out = {}
   for (const k of [
-    'status', 'tool', 'unit', 'project_id', 'project_url', 'image_id', 'top_up_url', 'task_id', 'next_action',
+    'status', 'tool', 'unit', 'project_id', 'project_name', 'project_url', 'image_id', 'top_up_url', 'task_id', 'next_action',
     'topic_id', 'title', 'summary', 'notice', 'message', 'verdict', 'error', 'next_turn_role', 'git_branch',
   ]) {
     if (typeof obj[k] === 'string' && obj[k].trim()) {
@@ -223,6 +223,14 @@ function compactMcpResultPayload(rawText) {
           ...(it.type ? { type: String(it.type).slice(0, 32) } : {}),
           ...(it.media_type ? { media_type: String(it.media_type).slice(0, 32) } : {}),
           ...(it.status ? { status: String(it.status).slice(0, 32) } : {}),
+          ...(it.group ? { group: redactText(String(it.group)).slice(0, 64) } : {}),
+          ...(it.model ? { model: redactText(String(it.model)).slice(0, 64) } : {}),
+          ...(it.prompt ? { prompt: redactText(String(it.prompt)).slice(0, 420) } : {}),
+          ...(it.resolution ? { resolution: String(it.resolution).slice(0, 24) } : {}),
+          ...(it.aspect_ratio ? { aspect_ratio: String(it.aspect_ratio).slice(0, 24) } : {}),
+          ...(typeof it.duration === 'number' && Number.isFinite(it.duration) && it.duration > 0 ? { duration: Math.round(it.duration) } : {}),
+          ...(Array.isArray(it.upstream) && it.upstream.length > 0 ? { upstream: it.upstream.map(u => redactText(String(u || '')).slice(0, 64)).filter(Boolean).slice(0, 6) } : {}),
+          ...(Array.isArray(it.downstream) && it.downstream.length > 0 ? { downstream: it.downstream.map(u => redactText(String(u || '')).slice(0, 64)).filter(Boolean).slice(0, 6) } : {}),
           ...(it.path ? { path: redactText(String(it.path)).slice(0, 140) } : {}),
           ...(typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0 ? { width: Math.round(it.width) } : {}),
           ...(typeof it.height === 'number' && Number.isFinite(it.height) && it.height > 0 ? { height: Math.round(it.height) } : {}),
@@ -246,6 +254,66 @@ function compactMcpResultPayload(rawText) {
       }))
       .filter(fl => Object.keys(fl).length > 0)
     if (compactedFolders.length > 0) out.folders = compactedFolders
+  }
+  if (Array.isArray(obj.projects) && obj.projects.length > 0) {
+    const compactedProjects = obj.projects
+      .filter(pr => pr && typeof pr === 'object' && (pr.project_id || pr.uuid || pr.id))
+      .slice(0, 12)
+      .map(pr => {
+        const pid = String(pr.project_id || pr.uuid || pr.id).trim().slice(0, 80)
+        const cover = pr.cover_url || pr.coverUrl ? redactSafeUrl(pr.cover_url || pr.coverUrl) : ''
+        const purl = pr.project_url || pr.url ? redactSafeUrl(pr.project_url || pr.url) : ''
+        return {
+          project_id: redactText(pid),
+          name: redactText(String(pr.name || pr.title || pid)).slice(0, 100),
+          ...(cover ? { cover_url: cover } : {}),
+          ...(purl ? { project_url: purl } : {}),
+          ...(typeof pr.node_count === 'number' && Number.isFinite(pr.node_count) && pr.node_count >= 0 ? { node_count: Math.round(pr.node_count) } : {}),
+          ...(typeof pr.updated_at === 'number' && Number.isFinite(pr.updated_at) && pr.updated_at > 0 ? { updated_at: Math.round(pr.updated_at) } : {}),
+        }
+      })
+    if (compactedProjects.length > 0) out.projects = compactedProjects
+  }
+  if (Array.isArray(obj.groups) && obj.groups.length > 0) {
+    const compactedGroups = obj.groups
+      .filter(gr => gr && typeof gr === 'object' && (gr.group_id || gr.name))
+      .slice(0, 12)
+      .map(gr => ({
+        ...(gr.group_id ? { group_id: redactText(String(gr.group_id)).slice(0, 80) } : {}),
+        ...(gr.name ? { name: redactText(String(gr.name)).slice(0, 80) } : {}),
+        ...(typeof gr.count === 'number' && Number.isFinite(gr.count) && gr.count >= 0 ? { count: Math.round(gr.count) } : {}),
+      }))
+    if (compactedGroups.length > 0) out.groups = compactedGroups
+  }
+  if (Array.isArray(obj.canvas_nodes) && obj.canvas_nodes.length > 0) {
+    const compactedNodes = obj.canvas_nodes
+      .filter(nd => nd && typeof nd === 'object' && (nd.node_id || nd.id))
+      .slice(0, 32)
+      .map(nd => {
+        const nid = redactText(String(nd.node_id || nd.id)).slice(0, 80)
+        const murl = nd.media_url ? redactSafeUrl(nd.media_url) : ''
+        const turl = nd.thumbnail_url ? redactSafeUrl(nd.thumbnail_url) : ''
+        return {
+          node_id: nid,
+          name: redactText(String(nd.name || nd.title || nid)).slice(0, 100),
+          type: String(nd.type || nd.media_type || 'asset').slice(0, 24),
+          ...(nd.status ? { status: String(nd.status).slice(0, 24) } : {}),
+          ...(nd.group ? { group: redactText(String(nd.group)).slice(0, 64) } : {}),
+          ...(nd.model ? { model: redactText(String(nd.model)).slice(0, 64) } : {}),
+          ...(nd.prompt ? { prompt: redactText(String(nd.prompt)).slice(0, 420) } : {}),
+          ...(nd.resolution ? { resolution: String(nd.resolution).slice(0, 24) } : {}),
+          ...(nd.aspect_ratio ? { aspect_ratio: String(nd.aspect_ratio).slice(0, 24) } : {}),
+          ...(typeof nd.duration === 'number' && Number.isFinite(nd.duration) && nd.duration > 0 ? { duration: Math.round(nd.duration) } : {}),
+          ...(typeof nd.width === 'number' && Number.isFinite(nd.width) && nd.width > 0 ? { width: Math.round(nd.width) } : {}),
+          ...(typeof nd.height === 'number' && Number.isFinite(nd.height) && nd.height > 0 ? { height: Math.round(nd.height) } : {}),
+          ...(murl ? { media_url: murl } : {}),
+          ...(turl ? { thumbnail_url: turl } : {}),
+          ...(nd.project_id ? { project_id: redactText(String(nd.project_id)).slice(0, 80) } : {}),
+          ...(Array.isArray(nd.upstream) && nd.upstream.length > 0 ? { upstream: nd.upstream.map(u => redactText(String(u || '')).slice(0, 64)).filter(Boolean).slice(0, 6) } : {}),
+          ...(Array.isArray(nd.downstream) && nd.downstream.length > 0 ? { downstream: nd.downstream.map(u => redactText(String(u || '')).slice(0, 64)).filter(Boolean).slice(0, 6) } : {}),
+        }
+      })
+    if (compactedNodes.length > 0) out.canvas_nodes = compactedNodes
   }
   if (Object.keys(out).length === 0) return null
   return out

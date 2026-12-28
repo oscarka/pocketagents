@@ -91,7 +91,8 @@ function sanitizeStudioField(raw) {
         if (opt && typeof opt === 'object') {
           const v = cleanShortText(opt.value, 64)
           const l = cleanShortText(opt.label || v, 80)
-          return v ? { value: v, label: l } : null
+          const d = cleanShortText(opt.desc || opt.description || '', 96)
+          return v ? { value: v, label: l, ...(d ? { desc: d } : {}) } : null
         }
         return null
       })
@@ -177,7 +178,10 @@ function sanitizeStudioPanel(raw, manifestId = '') {
         const label = cleanShortText(a.label || id, 48)
         const promptTemplate = cleanTemplateText(a.promptTemplate || '', 600)
         if (!id || !label || !promptTemplate) return null
-        return { id, label, promptTemplate }
+        const mediaTypes = Array.isArray(a.mediaTypes)
+          ? [...new Set(a.mediaTypes.map(t => cleanShortText(t, 16).toLowerCase()).filter(t => ['video', 'image', 'audio', 'text', 'asset'].includes(t)))].slice(0, 6)
+          : []
+        return { id, label, promptTemplate, ...(mediaTypes.length > 0 ? { mediaTypes } : {}) }
       })
       .filter(Boolean)
       .slice(0, 6)
@@ -191,6 +195,10 @@ function sanitizeStudioPanel(raw, manifestId = '') {
   const openWebLabel = cleanShortText(raw.openWebLabel || '', 48)
   const promptLabel = cleanShortText(raw.promptLabel || '', 80)
   const promptPlaceholder = cleanShortText(raw.promptPlaceholder || '', 160)
+  const canvasRefreshPrompt = cleanTemplateText(raw.canvasRefreshPrompt || '', 600)
+  const canvasListPrompt = cleanTemplateText(raw.canvasListPrompt || '', 600)
+  const canvasSwitchPromptTemplate = cleanTemplateText(raw.canvasSwitchPromptTemplate || '', 600)
+  const canvasCreatePromptTemplate = cleanTemplateText(raw.canvasCreatePromptTemplate || '', 600)
   return {
     title: cleanShortText(raw.title || '插件工作台', 64),
     subtitle: cleanShortText(raw.subtitle || '', 120),
@@ -199,6 +207,11 @@ function sanitizeStudioPanel(raw, manifestId = '') {
     currencyUnit: cleanShortText(raw.currencyUnit || 'Credits', 24),
     supportsAssetLibrary: raw.supportsAssetLibrary !== false,
     supportsAttachmentUpload: raw.supportsAttachmentUpload !== false,
+    ...(raw.supportsCanvas ? { supportsCanvas: true } : {}),
+    ...(canvasRefreshPrompt ? { canvasRefreshPrompt } : {}),
+    ...(canvasListPrompt ? { canvasListPrompt } : {}),
+    ...(canvasSwitchPromptTemplate ? { canvasSwitchPromptTemplate } : {}),
+    ...(canvasCreatePromptTemplate ? { canvasCreatePromptTemplate } : {}),
     ...(externalPluginId ? { externalPluginId } : {}),
     ...(openWebLabel ? { openWebLabel } : {}),
     ...(promptLabel ? { promptLabel } : {}),

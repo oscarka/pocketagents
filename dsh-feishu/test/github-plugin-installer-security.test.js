@@ -1503,7 +1503,9 @@ test('Round-3 fixes: Studio defers then flushes new media on focusout, renders v
   assert.match(bodyEl.innerHTML, /data-pa-asset-card="a1"/, 'visual asset card rendered after focusout')
   assert.match(bodyEl.innerHTML, /data-pa-asset-card="a2"/, 'metadata-only video asset card rendered after focusout')
   assert.match(bodyEl.innerHTML, /1280×720/, 'dimensions displayed on metadata asset card')
-  assert.match(bodyEl.innerHTML, /<video controls playsinline/, '16:9 inline video player rendered for generated clip')
+  assert.match(bodyEl.innerHTML, /作品库<span class="pas-count-pill">1<\/span>/, 'gallery tab badge reflects newly arrived video after focusout')
+  studio.setPluginStudioTab('gallery')
+  assert.match(bodyEl.innerHTML, /<video controls playsinline/, '16:9 inline video player rendered in Gallery tab for generated clip')
   assert.match(bodyEl.innerHTML, /poster="https:\/\/cdn\.example\.com\/poster\.jpg"/, 'video poster wired')
 
   // In-chat summary card also includes thumbnail preview
@@ -2173,4 +2175,199 @@ test('declarative prerequisites enforce zero-trust path/env guards and surface l
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
   }
+})
+
+test('Studio v2: Canvas Inspector, Switcher, mediaTypes-filtered Gallery, Model Picker Row & node parameter reuse', async () => {
+  const sanitized = sanitizePocketAgentsManifest({
+    schemaVersion: 1,
+    id: 'libtv',
+    name: 'LibTV Studio',
+    toolSubscriptions: ['libtv*'],
+    studioPanel: {
+      title: 'LibTV 创作工作台',
+      showBalanceBanner: false,
+      supportsCanvas: true,
+      canvasRefreshPrompt: 'refresh {project_id}',
+      canvasListPrompt: 'list projects',
+      canvasSwitchPromptTemplate: 'switch {project_id} {project_name}',
+      canvasCreatePromptTemplate: 'create {name}',
+      modes: [
+        {
+          id: 'video',
+          label: '生成视频',
+          quoteLabel: '核对参数',
+          executeLabel: '确认生成视频',
+          fields: [
+            {
+              key: 'model',
+              label: '视频模型',
+              type: 'select',
+              default: 'Seedance 2.6 Flash',
+              options: [
+                { value: 'Seedance 2.6 Flash', label: 'Seedance 2.6 Flash', desc: '480p/1080p 快出' },
+                { value: 'Seedance 2.6', label: 'Seedance 2.6', desc: '旗舰 4K' },
+              ],
+            },
+            {
+              key: 'resolution',
+              label: '清晰度',
+              type: 'select',
+              default: '720p',
+              options: [{ value: '480p', label: '480p' }, { value: '720p', label: '720p' }, { value: '1080p', label: '1080p' }],
+            },
+            { key: 'generate_audio', label: '生成原生配乐与音效', type: 'toggle', default: true },
+          ],
+          quotePromptTemplate: 'quote {model} {resolution}',
+          executePromptTemplate: 'exec {model} {resolution} {prompt}',
+        },
+        {
+          id: 'image',
+          label: '生成图片',
+          executeLabel: '确认生成图片',
+          fields: [
+            {
+              key: 'model',
+              label: '出图模型',
+              type: 'select',
+              default: 'Lib Image 2.6 Pro',
+              options: [{ value: 'Lib Image 2.6 Pro', label: 'Lib Image 2.6 Pro', desc: '旗舰' }],
+            },
+          ],
+          executePromptTemplate: 'img {model} {prompt}',
+        },
+      ],
+      galleryActions: [
+        { id: 'final_1080p', label: '升 1080p', mediaTypes: ['video'], promptTemplate: 'final {node_id}' },
+        { id: 'download', label: '下载原片', mediaTypes: ['video', 'image'], promptTemplate: 'dl {node_id}' },
+      ],
+    },
+  })
+  assert.equal(sanitized.ok, true)
+  assert.equal(sanitized.manifest.studioPanel.supportsCanvas, true)
+  assert.equal(sanitized.manifest.studioPanel.modes[0].fields[0].options[0].desc, '480p/1080p 快出')
+  assert.deepEqual(sanitized.manifest.studioPanel.galleryActions[0].mediaTypes, ['video'])
+
+  // 1. Transcript parser preserves canvas_nodes, groups, projects, project_name, and upstream/downstream
+  const rawJsonl = [
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      tool_calls: [{ name: 'mcp_libtv_list_projects', args: '{}' }],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 2,
+      content: JSON.stringify({
+        ok: true,
+        tool: 'libtv_list_projects',
+        project_id: 'proj-alpha-1',
+        project_name: '雨夜古巷测试画布',
+        project_url: 'https://www.liblib.tv/project/proj-alpha-1',
+        projects: [
+          { project_id: 'proj-alpha-1', name: '雨夜古巷测试画布', node_count: 3 },
+          { project_id: 'proj-beta-2', name: '武侠短片第 2 集', node_count: 8 },
+        ],
+      }),
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      tool_calls: [{ name: 'mcp_libtv_read_project', args: JSON.stringify({ project_id: 'proj-alpha-1' }) }],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      step_index: 4,
+      content: JSON.stringify({
+        ok: true,
+        tool: 'libtv_read_project',
+        status: 'succeeded',
+        project_id: 'proj-alpha-1',
+        project_name: '雨夜古巷测试画布',
+        project_url: 'https://www.liblib.tv/project/proj-alpha-1',
+        groups: [{ group_id: 'g1', name: '第一幕', count: 2 }],
+        canvas_nodes: [
+          { node_id: 't-1', name: '分镜脚本', type: 'text', status: 'succeeded', group: '第一幕', prompt: '第一镜：雨夜古巷' },
+          { node_id: 'i-1', name: '雨夜古巷剑客', type: 'image', status: 'succeeded', group: '第一幕', model: 'Lib Image 2.6 Pro', prompt: '江南雨夜剑客静帧', width: 2048, height: 1152, media_url: 'https://cdn.example/hero.png', thumbnail_url: 'https://cdn.example/hero.png', upstream: ['分镜脚本'], downstream: ['拔剑镜头'] },
+          { node_id: 'v-1', name: '拔剑镜头', type: 'video', status: 'succeeded', group: '第一幕', model: 'Seedance 2.6 Flash', resolution: '720p', duration: 5, media_url: 'https://cdn.example/shot.mp4', upstream: ['雨夜古巷剑客'] },
+        ],
+        items: [
+          { node_id: 'i-1', name: '雨夜古巷剑客', type: 'image', status: 'succeeded', media_url: 'https://cdn.example/hero.png', thumbnail_url: 'https://cdn.example/hero.png', width: 2048, height: 1152 },
+          { node_id: 'v-1', name: '拔剑镜头', type: 'video', status: 'succeeded', media_url: 'https://cdn.example/shot.mp4', duration: 5 },
+        ],
+      }),
+    }),
+  ].join('\n')
+
+  const parsed = parseAntigravityTranscript(rawJsonl, 'conv-canvas-v2')
+  assert.equal(parsed.pluginToolEvents.length, 2)
+  assert.equal(parsed.pluginToolEvents[1].result.canvas_nodes.length, 3)
+  assert.equal(parsed.pluginToolEvents[1].result.groups[0].name, '第一幕')
+
+  const session = { id: 'conv-canvas-v2', hostId: 'mac1', pluginToolEvents: parsed.pluginToolEvents }
+  const bodyEl = { innerHTML: '', querySelectorAll: () => [] }
+  const titleEl = { textContent: '' }
+  const topActionsEl = { innerHTML: '' }
+  const sheetEl = { classList: { contains: () => true } }
+  const sentPrompts = []
+  const studio = createPocketAgentsPluginStudio({
+    getHubState: () => ({
+      hosts: [{
+        hostId: 'mac1',
+        hostName: 'Mac 1',
+        online: true,
+        lastSeen: Date.now(),
+        bridgeState: {
+          pocketagentsPlugins: [{ ...sanitized.manifest, enabled: true }],
+          tasks: [session],
+        },
+      }],
+    }),
+    getActiveSessionId: () => session.id,
+    findSessionGlobal: () => ({ session }),
+    sendPromptToSession: async (_s, text) => { sentPrompts.push(text); return true },
+    documentRef: {
+      getElementById: id => ({
+        pluginStudioBody: bodyEl,
+        pluginStudioTitle: titleEl,
+        pluginStudioTopActions: topActionsEl,
+        pluginStudioSheet: sheetEl,
+      }[id] || null),
+    },
+  })
+
+  // 2. Create tab: shows active canvas bar + 3 tabs + compact model selector row + iOS switch + sticky CTA
+  studio.openPluginStudioSheet('mac1', 'libtv', session.id)
+  assert.match(bodyEl.innerHTML, /雨夜古巷测试画布/)
+  assert.match(bodyEl.innerHTML, /网页画布/)
+  assert.match(bodyEl.innerHTML, /data-pa-picker-row="model"/)
+  assert.match(bodyEl.innerHTML, /pas-switch-track/)
+  assert.match(bodyEl.innerHTML, /确认生成视频/)
+
+  // 3. Gallery tab: image card MUST NOT show video-only `升 1080p`, video card MUST show `升 1080p`
+  studio.setPluginStudioTab('gallery')
+  const mediaCards = bodyEl.innerHTML.split('data-pa-media-card=').slice(1)
+  assert.equal(mediaCards.length, 2)
+  const imageCardHtml = mediaCards.find(c => c.includes('雨夜古巷剑客'))
+  const videoCardHtml = mediaCards.find(c => c.includes('拔剑镜头'))
+  assert.ok(imageCardHtml && videoCardHtml)
+  assert.doesNotMatch(imageCardHtml, /升 1080p/, 'image gallery card must hide video-only upgrade buttons')
+  assert.match(imageCardHtml, /下载原片/)
+  assert.match(videoCardHtml, /升 1080p/, 'video gallery card must show video upgrade buttons')
+
+  // 4. Canvas tab: renders grouped nodes (text + image + video), expands prompt/links, and reuses params into Create tab
+  studio.setPluginStudioTab('canvas')
+  assert.match(bodyEl.innerHTML, /分组 · 第一幕/)
+  assert.match(bodyEl.innerHTML, /分镜脚本/)
+  studio.togglePluginStudioCanvasNode('i-1')
+  assert.match(bodyEl.innerHTML, /江南雨夜剑客静帧/)
+  assert.match(bodyEl.innerHTML, /拔剑镜头/)
+  studio.reusePluginStudioCanvasNode('i-1')
+  assert.match(bodyEl.innerHTML, /确认生成图片/, 'reusing image node must switch Create tab to image mode')
+  assert.match(bodyEl.innerHTML, /江南雨夜剑客静帧/, 'reusing node must prefill prompt')
+
+  // 5. Canvas switcher dispatches canvasSwitchPromptTemplate
+  studio.togglePluginStudioCanvasSwitcher()
+  assert.match(bodyEl.innerHTML, /武侠短片第 2 集/)
+  await studio.switchPluginStudioCanvas('proj-beta-2', '武侠短片第 2 集')
+  assert.equal(sentPrompts.at(-1), 'switch proj-beta-2 武侠短片第 2 集')
 })

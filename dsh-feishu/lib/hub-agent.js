@@ -122,6 +122,9 @@ function compactColdPluginToolEvents(events) {
     const {
       items: _omitItems,
       folders: _omitFolders,
+      projects: _omitProjects,
+      canvas_nodes: _omitCanvasNodes,
+      groups: _omitGroups,
       summary: _omitSummary,
       notice: _omitNotice,
       message: _omitMessage,
@@ -224,7 +227,7 @@ export function computeSingleTaskSig(t) {
   const last = tr.at(-1)
   const pte = Array.isArray(t.pluginToolEvents) ? t.pluginToolEvents : []
   const lastPte = pte.at(-1)
-  const pteSig = `${pte.length}:${lastPte?.at || ''}:${lastPte?.tool || ''}:${lastPte?.result?.status || ''}:${Array.isArray(lastPte?.result?.items) ? lastPte.result.items.length : 0}:${lastPte?.result?.topic?.status || ''}:${lastPte?.result?.topic?.current_round ?? ''}:${lastPte?.result?.verdict || ''}:${lastPte?.result?.video?.ok ? 1 : 0}:${lastPte?.result?.screenshot_count || 0}`
+  const pteSig = `${pte.length}:${lastPte?.at || ''}:${lastPte?.tool || ''}:${lastPte?.result?.status || ''}:${Array.isArray(lastPte?.result?.items) ? lastPte.result.items.length : 0}:${Array.isArray(lastPte?.result?.canvas_nodes) ? lastPte.result.canvas_nodes.length : 0}:${Array.isArray(lastPte?.result?.projects) ? lastPte.result.projects.length : 0}:${lastPte?.result?.topic?.status || ''}:${lastPte?.result?.topic?.current_round ?? ''}:${lastPte?.result?.verdict || ''}:${lastPte?.result?.video?.ok ? 1 : 0}:${lastPte?.result?.screenshot_count || 0}`
   return `${t.id}:${t.ownerMemberId || ''}:${t.title || ''}:${t.pinned ? 1 : 0}:${t.status || ''}:${t.turnState || ''}:${t.sessionRev || ''}:${(t.lastOutput || '').slice(0, 120)}:${(t.lastError || '').slice(0, 80)}:${t.runningSummary || ''}:${tr.length}:${last?.role || ''}:${(last?.text || '').length}:${(last?.text || '').slice(-40)}:${(last?.thinking || '').length}:${(last?.tools || []).length}:${(t.changedFiles || []).length}:${(t.artifacts || []).length}:${pteSig}:${t.model || ''}:${t.pendingApproval?.code || ''}:${t.pendingApproval?.kind || ''}:${Array.isArray(t.pendingApproval?.questions) ? t.pendingApproval.questions.length : 0}`
 }
 
