@@ -460,3 +460,111 @@ test('HubAgent caps concurrent binary fs-tunnel uploads to prevent starving hear
   assert.equal(completed, 4, 'aborted queued upload must bail out cleanly without running')
   agent.stop()
 })
+
+test('HubAgent prioritizes download=true ahead of background HLS segments and recovers from stalled fs-tunnel uploads with 502 fast-fail', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-fs-tunnel-prio-'))
+  const sampleFile = join(root, 'clip.mp4')
+  await writeFile(sampleFile, Buffer.alloc(128 * 1024, 0x42))
+  const postedStatuses = []
+  let stallFirstUpload = true
+
+  try {
+    const cfg = resolveConfig({
+      appId: 'cli_prio',
+      allowedOpenIds: ['ou_prio'],
+      hubUrl: 'http://hub.local',
+      hubToken: 'tok',
+      hostId: 'mac-prio',
+      hostName: 'Prio Mac',
+      defaultWorkspace: root,
+      enableAntigravityIde: false,
+      enableExternalHarnesses: false,
+    })
+    const agent = new HubAgent({
+      config: cfg,
+      bridge: { setHubAgent() {}, getSnapshotState: () => ({ tasks: [], approvals: [], workspaces: [root] }), agents: { list: () => [], get: () => undefined } },
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url)
+        if (u.includes('/api/fs-tunnel/') && init.headers?.['x-fs-meta']) {
+          if (stallFirstUpload) {
+            stallFirstUpload = false
+            // Simulate a hung TCP socket that never consumes body until aborted by stall watchdog
+            return new Promise((_, reject) => {
+              init.signal?.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')), { once: true })
+            })
+          }
+          // Drain stream cleanly on healthy upload
+          if (init.body && typeof init.body.getReader === 'function') {
+            const reader = init.body.getReader()
+            while (true) {
+              const { done } = await reader.read()
+              if (done) break
+            }
+          }
+          postedStatuses.push({ kind: 'binary', url: u })
+          return { ok: true, status: 200, json: async () => ({ ok: true }) }
+        }
+        if (u.includes('/api/fs-tunnel/') && typeof init.body === 'string') {
+          const parsed = JSON.parse(init.body)
+          postedStatuses.push({ kind: 'meta', status: parsed?.meta?.status, error: parsed?.meta?.error })
+          return { ok: true, status: 200, json: async () => ({ ok: true }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    })
+    agent.maxConcurrentFsUploads = 1
+    agent.fsUploadStallTimeoutMs = 550
+    agent.fsUploadTimeoutMs = 1500
+
+    // 1. Verify priority ordering: download (prio 2) jumps ahead of queued HLS (prio 0)
+    const order = []
+    const hold1 = await agent.acquireFsUploadSlot('hold', { priority: 0 })
+    assert.equal(hold1, true)
+    const pHls = agent.acquireFsUploadSlot('hls-q', { priority: 0 }).then(ok => {
+      if (ok) {
+        order.push('hls-q')
+        agent.releaseFsUploadSlot()
+      }
+    })
+    const pDl = agent.acquireFsUploadSlot('dl-q', { priority: 2 }).then(ok => {
+      if (ok) {
+        order.push('dl-q')
+        agent.releaseFsUploadSlot()
+      }
+    })
+    agent.releaseFsUploadSlot()
+    await Promise.all([pHls, pDl])
+    assert.deepEqual(order, ['dl-q', 'hls-q'], 'explicit download must jump ahead of queued HLS segment')
+
+    // 2. Verify stalled upload times out via stall watchdog, reports 502 to Hub, and releases slot cleanly
+    await agent.handleFastFsRequest({
+      reqId: 'req-stall-1',
+      op: 'stream',
+      path: 'clip.mp4',
+      cwd: root,
+      download: true,
+      rangeHeader: 'bytes=0-65535',
+    })
+    assert.equal(agent.activeFsUploadSlots, 0, 'upload slot MUST be released after stalled upload aborts')
+    assert.ok(
+      postedStatuses.some(p => p.kind === 'meta' && p.status === 502),
+      'stalled binary upload must fast-fail with 502 meta back to Hub instead of hanging 60s silently',
+    )
+
+    // 3. Subsequent download succeeds immediately because slot was not leaked
+    await agent.handleFastFsRequest({
+      reqId: 'req-ok-2',
+      op: 'stream',
+      path: 'clip.mp4',
+      cwd: root,
+      download: true,
+      rangeHeader: 'bytes=0-65535',
+    })
+    assert.equal(agent.activeFsUploadSlots, 0)
+    assert.ok(postedStatuses.some(p => p.kind === 'binary' && p.url.includes('req-ok-2')))
+    agent.stop()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

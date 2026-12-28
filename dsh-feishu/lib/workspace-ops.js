@@ -3055,6 +3055,7 @@ async function resolveWorkspaceOrArtifactFile(
   relPath = '',
   {
     extraRoots = [],
+    memberArtifactRoots = [],
     sessionReferencedFiles = null,
     isStream = false,
     strictRootDenied = false,
@@ -3115,16 +3116,42 @@ async function resolveWorkspaceOrArtifactFile(
         builtinTempResolved.push(await resolveRealRoot(br))
       }
     }
+    const memberArtifactResolved = []
+    if (strictWorkspaceOnly && Array.isArray(memberArtifactRoots) && memberArtifactRoots.length > 0) {
+      for (const mr of memberArtifactRoots) {
+        if (!mr || isOverbroadWorkspaceRoot(mr, { homeRoot })) continue
+        memberArtifactResolved.push(await resolveRealRoot(mr))
+      }
+    }
     const allowedArtifactRoots = [
       root && !isOverbroadWorkspaceRoot(root, { homeRoot }) ? root : '',
       ...extraResolved,
       ...builtinTempResolved,
     ].filter(Boolean)
     let matchedRoot = null
+    let matchedViaMemberArtifactRoot = false
     for (const ar of allowedArtifactRoots) {
       if (ar && (candidateReal === ar || candidateReal.startsWith(ar + sep))) {
         matchedRoot = ar
         break
+      }
+    }
+    if (!matchedRoot && memberArtifactResolved.length > 0) {
+      for (const mr of memberArtifactResolved) {
+        if (mr && candidateReal.startsWith(mr + sep)) {
+          const relInside = relative(mr, candidateReal).replace(/\\/g, '/')
+          // Strictly forbid hidden dotfiles / `.system_generated` logs inside member-owned brain artifact dirs
+          if (!relInside || relInside.startsWith('..') || /(?:^|\/)\.[^/]+/.test(relInside)) {
+            return {
+              ok: false,
+              status: 403,
+              error: '安全策略拦截：禁止访问会话内部隐藏目录或系统日志文件',
+            }
+          }
+          matchedRoot = mr
+          matchedViaMemberArtifactRoot = true
+          break
+        }
       }
     }
     if (!matchedRoot && !strictWorkspaceOnly) {
@@ -3176,6 +3203,13 @@ async function resolveWorkspaceOrArtifactFile(
     }
     if (matchedRoot) {
       realFile = await resolveSafeTarget(matchedRoot, candidateReal)
+      if (matchedViaMemberArtifactRoot && isSensitiveHostPath(realFile, { isStream, homeRoot })) {
+        return {
+          ok: false,
+          status: 403,
+          error: '安全策略拦截：禁止远程读取敏感凭证或系统密钥文件',
+        }
+      }
     } else if (!strictWorkspaceOnly && root && !isOverbroadWorkspaceRoot(root, { homeRoot })) {
       // Check if an antigravity brain fallback inside workspace root matches (handled below if stat fails),
       // otherwise explicitly reject disallowed external absolute paths with 403.
@@ -3203,7 +3237,8 @@ async function resolveWorkspaceOrArtifactFile(
     try {
       realFile = await resolveSafeTarget(root, targetFile)
     } catch (directErr) {
-      if (!strictWorkspaceOnly && !scopedTicket && String(directErr?.message || '') === '文件或目录不存在') {
+      if (!scopedTicket && String(directErr?.message || '') === '文件或目录不存在') {
+        // Safe for strictWorkspaceOnly too: findRelativeFileInWorkspaceSubdirs strictly confines hits inside `root`.
         const subHit = await findRelativeFileInWorkspaceSubdirs(root, rawRel, {
           sessionReferencedFiles,
           isStream,
@@ -3212,6 +3247,35 @@ async function resolveWorkspaceOrArtifactFile(
         if (subHit) {
           realFile = subHit.realFile
           returnRelPath = subHit.relPath
+        } else if (
+          strictWorkspaceOnly &&
+          Array.isArray(memberArtifactRoots) &&
+          memberArtifactRoots.length > 0 &&
+          !/(?:^|\/)\.[^/]+/.test(rawRel.replace(/\\/g, '/'))
+        ) {
+          // Fallback to member's own Antigravity conversation artifact directory for bare artifact links (e.g. `plan.md`)
+          let artHit = ''
+          for (const mr of memberArtifactRoots) {
+            if (!mr || isOverbroadWorkspaceRoot(mr, { homeRoot })) continue
+            try {
+              const mrReal = await resolveRealRoot(mr)
+              const safeArt = await resolveSafeTarget(mrReal, resolve(mrReal, rawRel))
+              if (isSensitiveHostPath(safeArt, { isStream, homeRoot })) continue
+              const st = await stat(safeArt)
+              if (st.isFile()) {
+                artHit = safeArt
+                break
+              }
+            } catch {
+              // continue checking next owned brain root
+            }
+          }
+          if (artHit) {
+            realFile = artHit
+            returnRelPath = artHit
+          } else {
+            throw directErr
+          }
         } else {
           throw directErr
         }
@@ -4138,14 +4202,16 @@ export function parseHttpByteRange(rangeHeader, totalSize, maxChunkBytes = DEFAU
 export async function readWorkspaceFileFastMeta(
   workspaceRoot,
   relPath = '',
-  { extraRoots = [], sessionReferencedFiles = null, strictRootDenied = false, strictWorkspaceOnly = false, execImpl = execFileAsync } = {},
+  { extraRoots = [], memberArtifactRoots = [], sessionReferencedFiles = null, strictRootDenied = false, strictWorkspaceOnly = false, scopedTicket = false, execImpl = execFileAsync } = {},
 ) {
   try {
     const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
       extraRoots,
+      memberArtifactRoots,
       sessionReferencedFiles,
       strictRootDenied,
       strictWorkspaceOnly,
+      scopedTicket,
     })
     if (!resolved.ok) return resolved
     const { realFile, info, returnRelPath, ext, name } = resolved
@@ -4246,6 +4312,7 @@ export async function prepareWorkspaceFileStream(
     skipChunkCap = false,
     dshHome = '',
     extraRoots = [],
+    memberArtifactRoots = [],
     sessionReferencedFiles = null,
     strictRootDenied = false,
     strictWorkspaceOnly = false,
@@ -4257,6 +4324,7 @@ export async function prepareWorkspaceFileStream(
 ) {
   const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
     extraRoots,
+    memberArtifactRoots,
     sessionReferencedFiles,
     strictRootDenied,
     strictWorkspaceOnly,
@@ -4642,6 +4710,7 @@ export async function prepareWorkspaceHlsRequest(
     quality = '',
     dshHome = '',
     extraRoots = [],
+    memberArtifactRoots = [],
     sessionReferencedFiles = null,
     strictRootDenied = false,
     strictWorkspaceOnly = false,
@@ -4654,6 +4723,7 @@ export async function prepareWorkspaceHlsRequest(
   try {
     const resolved = await resolveWorkspaceOrArtifactFile(workspaceRoot, relPath, {
       extraRoots,
+      memberArtifactRoots,
       sessionReferencedFiles,
       strictRootDenied,
       strictWorkspaceOnly,

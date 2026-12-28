@@ -851,6 +851,17 @@ export function createFileExportController(deps = {}) {
       let blob = null;
       let mimeType = guessExportMimeByName(safeName);
 
+      // Pause any active preview <video> when starting an explicit original download so
+      // background HLS segment fetches (e.g. 13-20 MiB raw .ts chunks) do not compete with
+      // the download for the host's 2 concurrent fs-tunnel upload slots.
+      if (documentRef && typeof documentRef.querySelectorAll === 'function' && /\.(mp4|m4v|mov|webm|ogv|mkv|avi)$/i.test(safeName)) {
+        try {
+          for (const vid of documentRef.querySelectorAll('video.file-preview-video')) {
+            if (vid && !vid.paused) vid.pause();
+          }
+        } catch { }
+      }
+
       // Non-video original files (PDF / Word / PPT / images / docs / archives):
       // Share & coalesce the exact same single canonical GET as preview (no duplicate download,
       // hits both client in-flight coalescer AND Hub RAM cache + browser HTTP cache).
@@ -918,17 +929,41 @@ export function createFileExportController(deps = {}) {
           if (!m) return null;
           return { start: Number(m[1]), end: Number(m[2]), total: Number(m[3]) };
         };
+        const SLICE_STALL_TIMEOUT_MS = 35_000;
         const fetchSliceBytesWithRetry = async (extraHeaders = {}, onDelta = null, onHeaders = null) => {
           let lastErr = null;
           for (let attempt = 0; attempt < 3; attempt += 1) {
             throwIfAborted();
             let attemptAdded = 0;
+            const attemptCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+            let timedOut = false;
+            let stallTimer = null;
+            const armStallTimer = () => {
+              if (!attemptCtrl) return;
+              if (stallTimer) clearTimeout(stallTimer);
+              stallTimer = setTimeout(() => {
+                timedOut = true;
+                try { attemptCtrl.abort(); } catch { }
+              }, SLICE_STALL_TIMEOUT_MS);
+              stallTimer.unref?.();
+            };
+            const onOuterAbort = () => {
+              try { attemptCtrl?.abort(); } catch { }
+            };
+            if (abortController?.signal && attemptCtrl) {
+              if (abortController.signal.aborted) {
+                attemptCtrl.abort();
+              } else {
+                abortController.signal.addEventListener('abort', onOuterAbort, { once: true });
+              }
+            }
             try {
+              armStallTimer();
               const reqInit = isDataUrl
                 ? undefined
                 : {
                     headers: { ...baseAuthHeaders, ...extraHeaders },
-                    ...(abortController ? { signal: abortController.signal } : {}),
+                    ...(attemptCtrl ? { signal: attemptCtrl.signal } : (abortController ? { signal: abortController.signal } : {})),
                   };
               const resp = isDataUrl
                 ? await fetchImpl(effectiveDlUrl)
@@ -937,6 +972,7 @@ export function createFileExportController(deps = {}) {
               if (!resp.ok) {
                 throw new Error(`HTTP ${resp.status}`);
               }
+              armStallTimer();
               onHeaders?.(resp);
               const chunks = [];
               if (resp.body && typeof resp.body.getReader === 'function') {
@@ -948,13 +984,14 @@ export function createFileExportController(deps = {}) {
                     throwIfAborted();
                     if (done) break;
                     if (value) {
+                      armStallTimer();
                       chunks.push(value);
                       attemptAdded += value.byteLength;
                       onDelta?.(value.byteLength);
                     }
                   }
                 } catch (readErr) {
-                  if (isAborted()) {
+                  if (isAborted() || timedOut) {
                     try { await reader.cancel(); } catch { }
                   }
                   throw readErr;
@@ -969,14 +1006,19 @@ export function createFileExportController(deps = {}) {
               return { resp, chunks };
             } catch (err) {
               if (attemptAdded > 0) onDelta?.(-attemptAdded);
-              if (isAborted() || err?.name === 'AbortError') {
+              if (isAborted() || (!timedOut && err?.name === 'AbortError')) {
                 const abortErr = new Error('Download cancelled');
                 abortErr.name = 'AbortError';
                 throw abortErr;
               }
-              lastErr = err;
+              lastErr = timedOut ? new Error('下载分片超时，正在重试…') : err;
               if (attempt < 2) {
                 await new Promise(r => setTimeout(r, 450 * (attempt + 1)));
+              }
+            } finally {
+              if (stallTimer) clearTimeout(stallTimer);
+              if (abortController?.signal && attemptCtrl) {
+                try { abortController.signal.removeEventListener('abort', onOuterAbort); } catch { }
               }
             }
           }

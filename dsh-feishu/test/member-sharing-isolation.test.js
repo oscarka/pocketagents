@@ -344,6 +344,204 @@ test('Group 1: Full-chain Hub -> dispatchFastFsRequest -> HubAgent /fs/* isolati
   }
 })
 
+test('Group 1b: Member can read own Antigravity brain .md artifacts and workspace subdir .md links, while admin/other-member brain dirs, .system_generated, and symlinks stay 403', async () => {
+  const rootTmp = mkdtempSync(join(tmpdir(), 'pa-member-md-art-'))
+  try {
+    const baseDshHome = join(rootTmp, 'host-dsh')
+    const sharedRoot = join(rootTmp, 'shared-root')
+    const adminWs = join(rootTmp, 'admin-ws')
+    const brainBase = join(rootTmp, 'fake-agy-brain')
+    const wifeUuid = '11111111-2222-4333-8444-555555555555'
+    const adminUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const otherUuid = '99999999-8888-4777-8666-555555555555'
+    const transferredUuid = '77777777-6666-4555-8444-333333333333'
+
+    mkdirSync(baseDshHome, { recursive: true })
+    mkdirSync(adminWs, { recursive: true })
+    writeFileSync(join(adminWs, 'admin-only.md'), '# ADMIN SECRET')
+
+    for (const u of [wifeUuid, adminUuid, otherUuid, transferredUuid]) {
+      mkdirSync(join(brainBase, u, '.system_generated', 'logs'), { recursive: true })
+    }
+    const wifeArtifactPath = join(brainBase, wifeUuid, 'storyboard_plan.md')
+    const wifeSystemLogPath = join(brainBase, wifeUuid, '.system_generated', 'logs', 'transcript.jsonl')
+    const adminArtifactPath = join(brainBase, adminUuid, 'admin_plan.md')
+    const otherArtifactPath = join(brainBase, otherUuid, 'other_plan.md')
+    const transferredArtifactPath = join(brainBase, transferredUuid, 'transferred_plan.md')
+
+    writeFileSync(wifeArtifactPath, '# Wife Antigravity Plan\nOK_WIFE_ARTIFACT')
+    writeFileSync(wifeSystemLogPath, '{"secret":"internal_transcript"}')
+    writeFileSync(adminArtifactPath, '# Admin Plan\nTOP_SECRET_ADMIN')
+    writeFileSync(otherArtifactPath, '# Other Member Plan\nOTHER_MEMBER_SECRET')
+    writeFileSync(transferredArtifactPath, '# Transferred Plan\nADMIN_NOW')
+    symlinkSync(join(adminWs, 'admin-only.md'), join(brainBase, wifeUuid, 'sneaky-link.md'))
+
+    const { hub, dispatchRequest, req } = makeHubHarness()
+    seedTwoHosts(hub)
+
+    const createWife = await req('POST', '/api/members', {
+      body: { name: 'Wife', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh', 'antigravity-ide'], permissionMode: 'sandbox_auto' },
+    })
+    assert.equal(createWife.status, 200)
+    const wife = createWife.json.member
+    const wifeToken = (await req('POST', '/api/auth/verify', {
+      token: wife.accessPassword,
+      body: { deviceId: 'wife-md-phone' },
+    })).json.deviceToken
+
+    const createOther = await req('POST', '/api/members', {
+      body: { name: 'Brother', allowedHostIds: ['mac-mini'], allowedHarnesses: ['dsh', 'antigravity-ide'], permissionMode: 'sandbox_auto' },
+    })
+    assert.equal(createOther.status, 200)
+    const brother = createOther.json.member
+
+    const agent = new HubAgent({
+      config: {
+        hubUrl: 'http://127.0.0.1:9999',
+        hubToken: ADMIN_TOKEN,
+        hostId: 'mac-mini',
+        hostName: '客厅 Mac mini',
+        dshHome: baseDshHome,
+        defaultWorkspace: adminWs,
+        sharedWorkspacesRoot: sharedRoot,
+        antigravityBrainDirs: [brainBase],
+        enableExternalHarnesses: false,
+        enabledHarnesses: ['dsh'],
+      },
+      bridge: {
+        collectState: () => ({ tasks: [], approvals: [], workspaces: [adminWs] }),
+        getSnapshotState: () => ({ tasks: [], approvals: [], workspaces: [adminWs] }),
+      },
+      fetchImpl: async (url, init = {}) => {
+        const parsedUrl = new URL(String(url))
+        const headers = Object.fromEntries(
+          Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), v]),
+        )
+        let body = {}
+        let rawBuffer = null
+        if (Buffer.isBuffer(init.body) || init.body instanceof Uint8Array) {
+          rawBuffer = Buffer.from(init.body)
+        } else if (typeof init.body === 'string' && init.body) {
+          try { body = JSON.parse(init.body) } catch { rawBuffer = Buffer.from(init.body, 'utf8') }
+        }
+        const out = await dispatchRequest({
+          method: init.method || 'GET',
+          url: `${parsedUrl.pathname}${parsedUrl.search}`,
+          headers,
+          body,
+          rawBuffer,
+          remoteAddress: '127.0.0.1',
+        })
+        return {
+          ok: out.status >= 200 && out.status < 300,
+          status: out.status,
+          json: async () => out.json || {},
+          text: async () => out.body || JSON.stringify(out.json || {}),
+        }
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    })
+
+    agent.memberIsolation.syncAssignedMembers(hub.getAssignedMembersForHost('mac-mini'))
+    const wifeWs = agent.memberIsolation.getMemberWorkspaceRoot(wife.id, wife.workspaceFolderName)
+    mkdirSync(join(wifeWs, '分镜手册'), { recursive: true })
+    writeFileSync(join(wifeWs, '分镜手册', '脚本总表.md'), '# 分镜总表\nSUBDIR_MD_OK')
+
+    // Register owned Antigravity sessions on host & Hub
+    const wifeSessId = `agy-ide:${wifeUuid}`
+    const brotherSessId = `agy-ide:${otherUuid}`
+    const transferredSessId = `agy-ide:${transferredUuid}`
+    assert.equal(
+      agent.memberIsolation.registerSharedSessionOwner(wifeSessId, {
+        ownerMemberId: wife.id,
+        memberSlug: wife.workspaceFolderName,
+        workspaceRoot: wifeWs,
+        harness: 'antigravity-ide',
+      }),
+      true,
+    )
+    assert.equal(
+      agent.memberIsolation.registerSharedSessionOwner(brotherSessId, {
+        ownerMemberId: brother.id,
+        memberSlug: brother.workspaceFolderName,
+        workspaceRoot: agent.memberIsolation.getMemberWorkspaceRoot(brother.id, brother.workspaceFolderName),
+        harness: 'antigravity-ide',
+      }),
+      true,
+    )
+    assert.equal(
+      agent.memberIsolation.registerSharedSessionOwner(transferredSessId, {
+        ownerMemberId: wife.id,
+        memberSlug: wife.workspaceFolderName,
+        workspaceRoot: wifeWs,
+        harness: 'antigravity-ide',
+      }),
+      true,
+    )
+    agent.memberIsolation.sharedSessionOwners.set(transferredSessId, {
+      ownerMemberId: '',
+      transferredToAdmin: true,
+      transferredFromMemberId: wife.id,
+      harness: 'antigravity-ide',
+    })
+    hub.sessionOwners.set(`mac-mini:${wifeSessId}`, wife.id)
+
+    const unsubFs = hub.onHostFsRequest((hostId, fsReq) => {
+      if (hostId === 'mac-mini') void agent.handleFastFsRequest(fsReq)
+    })
+
+    try {
+      // 1. Member CAN read her own Antigravity brain .md artifact by absolute path
+      const ownArtRead = await req(
+        'GET',
+        `/api/hosts/mac-mini/fs/read?path=${encodeURIComponent(wifeArtifactPath)}&agentId=${encodeURIComponent(wifeSessId)}`,
+        { token: wifeToken },
+      )
+      assert.equal(ownArtRead.status, 200, `Expected 200 reading own brain artifact, got ${ownArtRead.status}: ${JSON.stringify(ownArtRead.json)}`)
+      assert.match(ownArtRead.json.content, /OK_WIFE_ARTIFACT/)
+
+      // 2. Member CAN also read bare artifact filename (`storyboard_plan.md`) and workspace subdir relative `.md` (`脚本总表.md`)
+      const bareArtRead = await req(
+        'GET',
+        `/api/hosts/mac-mini/fs/read?path=${encodeURIComponent('storyboard_plan.md')}&agentId=${encodeURIComponent(wifeSessId)}`,
+        { token: wifeToken },
+      )
+      assert.equal(bareArtRead.status, 200)
+      assert.match(bareArtRead.json.content, /OK_WIFE_ARTIFACT/)
+
+      const subdirMdRead = await req(
+        'GET',
+        `/api/hosts/mac-mini/fs/read?path=${encodeURIComponent('脚本总表.md')}&agentId=${encodeURIComponent(wifeSessId)}`,
+        { token: wifeToken },
+      )
+      assert.equal(subdirMdRead.status, 200)
+      assert.match(subdirMdRead.json.content, /SUBDIR_MD_OK/)
+
+      // 3. Member MUST still get 403 for admin brain dir, brother's brain dir, transferred session brain dir,
+      // `.system_generated` internal logs inside her own brain dir, and symlinks escaping her brain dir!
+      for (const forbidden of [
+        adminArtifactPath,
+        otherArtifactPath,
+        transferredArtifactPath,
+        wifeSystemLogPath,
+        join(brainBase, wifeUuid, 'sneaky-link.md'),
+      ]) {
+        const res = await req(
+          'GET',
+          `/api/hosts/mac-mini/fs/read?path=${encodeURIComponent(forbidden)}&agentId=${encodeURIComponent(wifeSessId)}`,
+          { token: wifeToken },
+        )
+        assert.equal(res.status, 403, `Expected 403 reading forbidden brain path ${forbidden}, got ${res.status}`)
+      }
+    } finally {
+      unsubFs()
+      agent.stop()
+    }
+  } finally {
+    rmSync(rootTmp, { recursive: true, force: true })
+  }
+})
+
 // ==================== GROUP 2: Old Host Without Isolation -> 409 ====================
 
 test('Group 2: Old host without supportsMemberIsolation === true returns 409 HOST_ISOLATION_UNSUPPORTED across commands and /fs/*', async () => {

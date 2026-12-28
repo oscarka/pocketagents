@@ -502,6 +502,7 @@ export class HubAgent {
     this.memberIsolation = memberIsolation || new MemberIsolationManager({
       baseDshHome: this.config?.dshHome,
       sharedWorkspacesRoot: this.config?.sharedWorkspacesRoot || '',
+      antigravityBrainDirs: this.config?.antigravityBrainDirs,
       execImpl: this.execImpl,
       fetchImpl: this.fetch,
       logger: this.logger,
@@ -662,6 +663,9 @@ export class HubAgent {
     this.maxConcurrentFsUploads = 2
     this.activeFsUploadSlots = 0
     this.fsUploadSlotWaiters = []
+    this.fsUploadTimeoutMs = 90_000
+    this.fsUploadStallTimeoutMs = 35_000
+    this.fsUploadSlotWaitTimeoutMs = 45_000
     this.webrtcServer = null
     this.prewarmedArtifactMtimes = new Map()
     this.identity = null
@@ -895,6 +899,7 @@ export class HubAgent {
     this.inflightFsUploads.clear()
     while (this.fsUploadSlotWaiters.length > 0) {
       const waiter = this.fsUploadSlotWaiters.shift()
+      if (waiter?.timer) clearTimeout(waiter.timer)
       try {
         waiter?.resolve?.(false)
       } catch { }
@@ -1675,6 +1680,11 @@ export class HubAgent {
       if (!memCwd.ok) {
         return { ok: false, status: 403, error: memCwd.error || '无权访问该目录' }
       }
+      const memberArtifactRoots = this.memberIsolation.resolveMemberOwnedAntigravityBrainRoots(
+        lockedMemberId,
+        lockedAgentId,
+        this.config?.antigravityBrainDirs,
+      )
       return prepareWorkspaceFileStream(memCwd.rootCwd, String(req.path || ''), {
         rangeHeader: String(req.rangeHeader || ''),
         thumb: Boolean(req.thumb),
@@ -1685,6 +1695,7 @@ export class HubAgent {
         skipChunkCap: true,
         dshHome: memCwd.ctx?.dshHome || '',
         extraRoots: [],
+        memberArtifactRoots,
         sessionReferencedFiles: new Set(),
         strictRootDenied: true,
         strictWorkspaceOnly: true,
@@ -1730,6 +1741,7 @@ export class HubAgent {
     for (let i = this.fsUploadSlotWaiters.length - 1; i >= 0; i -= 1) {
       if (this.fsUploadSlotWaiters[i]?.reqId === cleanId) {
         const [waiter] = this.fsUploadSlotWaiters.splice(i, 1)
+        if (waiter?.timer) clearTimeout(waiter.timer)
         try {
           waiter?.resolve?.(false)
         } catch { }
@@ -1737,15 +1749,35 @@ export class HubAgent {
     }
   }
 
-  async acquireFsUploadSlot(reqId) {
+  async acquireFsUploadSlot(reqId, { priority = 0, waitTimeoutMs = this.fsUploadSlotWaitTimeoutMs } = {}) {
     if (this.disposed || this.abortedFsReqIds.has(reqId)) return false
     const limit = Math.max(1, Number(this.maxConcurrentFsUploads) || 2)
     if (this.activeFsUploadSlots < limit) {
       this.activeFsUploadSlots += 1
       return true
     }
+    const prio = Number(priority) || 0
     return new Promise(resolve => {
-      this.fsUploadSlotWaiters.push({ reqId, resolve })
+      const waiter = { reqId, priority: prio, resolve, timer: null }
+      const timeoutMs = Number(waitTimeoutMs) || 0
+      if (timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          const idx = this.fsUploadSlotWaiters.indexOf(waiter)
+          if (idx >= 0) this.fsUploadSlotWaiters.splice(idx, 1)
+          try {
+            resolve(false)
+          } catch { }
+        }, timeoutMs)
+        waiter.timer.unref?.()
+      }
+      // Insert ahead of lower-priority waiters so explicit user downloads (`priority=2`)
+      // jump ahead of large background HLS segment prefetches (`priority=0`).
+      const insertAt = this.fsUploadSlotWaiters.findIndex(w => (w?.priority || 0) < prio)
+      if (insertAt >= 0) {
+        this.fsUploadSlotWaiters.splice(insertAt, 0, waiter)
+      } else {
+        this.fsUploadSlotWaiters.push(waiter)
+      }
     })
   }
 
@@ -1753,6 +1785,7 @@ export class HubAgent {
     while (this.fsUploadSlotWaiters.length > 0) {
       const next = this.fsUploadSlotWaiters.shift()
       if (!next) continue
+      if (next.timer) clearTimeout(next.timer)
       if (this.disposed || this.abortedFsReqIds.has(next.reqId)) {
         try {
           next.resolve(false)
@@ -1852,6 +1885,13 @@ export class HubAgent {
       }
 
       const extraRoots = ownerMemberId ? [] : this.resolveExtraArtifactRoots()
+      const memberArtifactRoots = ownerMemberId
+        ? this.memberIsolation.resolveMemberOwnedAntigravityBrainRoots(
+            ownerMemberId,
+            fsReq.agentId || '',
+            this.config?.antigravityBrainDirs,
+          )
+        : []
       const sessionReferencedFiles = ownerMemberId ? new Set() : await this.collectSessionReferencedFiles(fsReq.agentId || '')
       const effectiveFsDshHome = ownerMemberId ? memberDshHomeForFs : (this.config?.dshHome || '')
       const strictWorkspaceOnly = Boolean(ownerMemberId)
@@ -1860,6 +1900,7 @@ export class HubAgent {
       if (op === 'read') {
         const readMeta = await readWorkspaceFileFastMeta(rootCwd, String(fsReq.path || ''), {
           extraRoots,
+          memberArtifactRoots,
           sessionReferencedFiles,
           strictRootDenied,
           strictWorkspaceOnly,
@@ -1888,6 +1929,7 @@ export class HubAgent {
           quality: String(fsReq.quality || ''),
           dshHome: effectiveFsDshHome,
           extraRoots,
+          memberArtifactRoots,
           sessionReferencedFiles,
           strictRootDenied,
           strictWorkspaceOnly,
@@ -1918,6 +1960,7 @@ export class HubAgent {
             quality: String(fsReq.quality || ''),
             dshHome: effectiveFsDshHome,
             extraRoots,
+            memberArtifactRoots,
             sessionReferencedFiles,
             strictRootDenied,
             strictWorkspaceOnly,
@@ -1934,6 +1977,7 @@ export class HubAgent {
             raw: Boolean(fsReq.raw),
             dshHome: effectiveFsDshHome,
             extraRoots,
+            memberArtifactRoots,
             sessionReferencedFiles,
             strictRootDenied,
             strictWorkspaceOnly,
@@ -1951,15 +1995,68 @@ export class HubAgent {
         'utf8',
       ).toString('base64url')
       if (typeof createBodyStream === 'function' && Number(metaRest.byteLength) > 0) {
-        const acquired = await this.acquireFsUploadSlot(reqId)
+        const uploadPriority = fsReq.download ? 2 : (op === 'hls_segment' ? 0 : 1)
+        const acquired = await this.acquireFsUploadSlot(reqId, { priority: uploadPriority })
         if (!acquired || this.disposed || this.abortedFsReqIds.has(reqId)) {
-          if (acquired) this.releaseFsUploadSlot()
+          if (acquired) {
+            this.releaseFsUploadSlot()
+          } else if (!this.disposed && !this.abortedFsReqIds.has(reqId)) {
+            await this.fetch(targetUrl, {
+              method: 'POST',
+              headers: this.headers(),
+              body: JSON.stringify({
+                meta: {
+                  ok: false,
+                  status: 503,
+                  hostId: this.config.hostId,
+                  error: '电脑端文件传输队列繁忙，请稍后重试',
+                },
+              }),
+            }).catch(() => {})
+          }
           return
         }
         const nodeStream = createBodyStream()
         const abortController = new AbortController()
         this.inflightFsUploads.set(reqId, { abortController, nodeStream })
+        const byteLen = Number(metaRest.byteLength) || 0
+        const baseUploadTimeout = Math.max(1_000, Number(this.fsUploadTimeoutMs) || 90_000)
+        const hardTimeoutMs = Math.max(
+          baseUploadTimeout,
+          Math.min(180_000, Math.ceil(byteLen / (64 * 1024)) * 1000 + 30_000),
+        )
+        const stallTimeoutMs = Math.max(500, Number(this.fsUploadStallTimeoutMs) || 35_000)
+        let hardTimer = null
+        let stallTimer = null
+        let timedOutReason = ''
+        const resetStallTimer = () => {
+          if (stallTimer) clearTimeout(stallTimer)
+          stallTimer = setTimeout(() => {
+            timedOutReason = `fs-tunnel upload stalled (${Math.round(stallTimeoutMs / 1000)}s)`
+            try { abortController.abort(new Error(timedOutReason)) } catch { }
+            try { nodeStream.destroy?.() } catch { }
+          }, stallTimeoutMs)
+          stallTimer.unref?.()
+        }
+        hardTimer = setTimeout(() => {
+          timedOutReason = `fs-tunnel upload timeout (${Math.round(hardTimeoutMs / 1000)}s)`
+          try { abortController.abort(new Error(timedOutReason)) } catch { }
+          try { nodeStream.destroy?.() } catch { }
+        }, hardTimeoutMs)
+        hardTimer.unref?.()
+        resetStallTimer()
         try {
+          const webStream = Readable.toWeb(nodeStream)
+          const trackedBody = typeof TransformStream === 'function'
+            ? webStream.pipeThrough(
+                new TransformStream({
+                  transform(chunk, controller) {
+                    resetStallTimer()
+                    controller.enqueue(chunk)
+                  },
+                }),
+              )
+            : webStream
           await this.fetch(targetUrl, {
             method: 'POST',
             headers: this.headers({
@@ -1967,13 +2064,42 @@ export class HubAgent {
               'content-length': String(metaRest.byteLength),
               'x-fs-meta': metaHeader,
             }),
-            body: Readable.toWeb(nodeStream),
+            body: trackedBody,
             duplex: 'half',
             signal: abortController.signal,
           })
-        } catch {
+        } catch (uploadErr) {
           nodeStream.destroy?.()
+          if (!this.disposed && !this.abortedFsReqIds.has(reqId)) {
+            const errMsg = timedOutReason || safeError(uploadErr)
+            this.logger?.warn?.(`dsh-feishu: fs-tunnel upload failed (${reqId}): ${errMsg}`)
+            // Notify Hub promptly so mobile clients retry immediately instead of stalling 60s at 0%
+            const errAc = new AbortController()
+            const errTimer = setTimeout(() => errAc.abort(), 5_000)
+            errTimer.unref?.()
+            try {
+              await this.fetch(targetUrl, {
+                method: 'POST',
+                headers: this.headers(),
+                body: JSON.stringify({
+                  meta: {
+                    ok: false,
+                    status: 502,
+                    hostId: this.config.hostId,
+                    error: `电脑端文件流上传中断：${errMsg}`,
+                  },
+                }),
+                signal: errAc.signal,
+              })
+            } catch {
+              // ignore secondary error reporting failure
+            } finally {
+              clearTimeout(errTimer)
+            }
+          }
         } finally {
+          if (hardTimer) clearTimeout(hardTimer)
+          if (stallTimer) clearTimeout(stallTimer)
           this.inflightFsUploads.delete(reqId)
           this.releaseFsUploadSlot()
         }

@@ -281,11 +281,14 @@ test('cancelPreviewMediaDownload aborts in-flight slices cleanly and restores al
     innerHTML: '⬇️ 保存/分享视频',
   })
   const { slot } = makeMockSlot(dlKey)
+  let videoPausedCount = 0
+  const playingVideo = { paused: false, pause() { this.paused = true; videoPausedCount += 1 } }
 
   const doc = {
     querySelectorAll(sel) {
       if (sel === '[data-dsh-dl-key]') return [headerBtn, bottomBtn]
       if (sel === '[data-dsh-download-slot]') return [slot]
+      if (sel === 'video.file-preview-video') return [playingVideo]
       return []
     },
   }
@@ -314,6 +317,7 @@ test('cancelPreviewMediaDownload aborts in-flight slices cleanly and restores al
 
   const dlPromise = ctrl.downloadPreviewMedia(dlUrl, 'big_render.mp4', headerBtn)
   await new Promise(r => setTimeout(r, 15))
+  assert.equal(videoPausedCount, 1, 'starting video download must pause active preview <video> so HLS does not starve upload slots')
   assert.ok(capturedSignal, 'fetchImpl must receive AbortSignal')
   assert.equal(capturedSignal.aborted, false)
 

@@ -303,6 +303,7 @@ export class MemberIsolationManager {
   constructor({
     baseDshHome = '',
     sharedWorkspacesRoot = '',
+    antigravityBrainDirs = null,
     execImpl = null,
     fetchImpl = globalThis.fetch,
     logger = null,
@@ -317,6 +318,9 @@ export class MemberIsolationManager {
       : this.baseDshHome === defaultHostDshHome
         ? resolve(join(homedir(), 'PocketAgents-Shared'))
         : resolve(join(this.baseDshHome, 'shared-workspaces'))
+    this.antigravityBrainDirs = Array.isArray(antigravityBrainDirs)
+      ? antigravityBrainDirs.filter(Boolean)
+      : null
     this.execImpl = execImpl
     this.fetch = fetchImpl
     this.logger = logger
@@ -968,6 +972,96 @@ export class MemberIsolationManager {
       ctx,
       error: '安全策略拦截：共享成员仅可访问自己的专属工作区目录（禁止越界或符号链接逃逸）',
     }
+  }
+
+  /**
+   * Resolve Antigravity per-conversation brain directories strictly owned by `memberId`.
+   * Security invariant:
+   * - ONLY includes UUIDs explicitly recorded in `this.sharedSessionOwners` for `memberId`
+   *   (with `!deleted && !transferredToAdmin`), so admin or other members' brain dirs are NEVER exposed.
+   * - Verifies realpath confinement inside each brain base dir to block symlink escapes.
+   */
+  resolveMemberOwnedAntigravityBrainRoots(memberId = '', preferredAgentId = '', brainBaseDirs = null) {
+    const cleanMember = String(memberId ?? '').trim()
+    if (!isSafeMemberId(cleanMember)) return []
+    const spec = this.assignedMembers.get(cleanMember)
+    if (spec && spec.enabled === false) return []
+
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    const extractAgyUuid = sid => {
+      const s = String(sid || '').trim()
+      const m = /^(?:agy-ide|agy|antigravity-ide):(.+)$/i.exec(s)
+      const uuid = m ? m[1].trim() : ''
+      return UUID_RE.test(uuid) ? uuid : ''
+    }
+
+    const ownedUuids = []
+    const seenUuids = new Set()
+    const cleanPreferred = String(preferredAgentId || '').trim()
+    if (cleanPreferred) {
+      const prefMeta = this.sharedSessionOwners.get(cleanPreferred)
+      if (
+        prefMeta &&
+        prefMeta.ownerMemberId === cleanMember &&
+        !prefMeta.deleted &&
+        !prefMeta.transferredToAdmin
+      ) {
+        const prefUuid = extractAgyUuid(cleanPreferred)
+        if (prefUuid) {
+          seenUuids.add(prefUuid.toLowerCase())
+          ownedUuids.push(prefUuid)
+        }
+      }
+    }
+
+    for (const [sid, meta] of this.sharedSessionOwners.entries()) {
+      if (!meta || meta.ownerMemberId !== cleanMember || meta.deleted || meta.transferredToAdmin) continue
+      const uuid = extractAgyUuid(sid)
+      if (!uuid) continue
+      const low = uuid.toLowerCase()
+      if (seenUuids.has(low)) continue
+      seenUuids.add(low)
+      ownedUuids.push(uuid)
+    }
+
+    if (ownedUuids.length === 0) return []
+
+    const candidateBases = [
+      ...(Array.isArray(brainBaseDirs) ? brainBaseDirs : []),
+      ...(Array.isArray(this.antigravityBrainDirs) ? this.antigravityBrainDirs : []),
+      join(homedir(), '.gemini', 'antigravity', 'brain'),
+      join(homedir(), '.gemini', 'antigravity-ide', 'brain'),
+    ].filter(Boolean)
+
+    const uniqueRealBases = []
+    const seenBases = new Set()
+    for (const b of candidateBases) {
+      try {
+        const absBase = resolve(String(b))
+        if (!existsSync(absBase)) continue
+        const realBase = realpathSync(absBase)
+        if (seenBases.has(realBase)) continue
+        seenBases.add(realBase)
+        uniqueRealBases.push(realBase)
+      } catch {
+        // ignore inaccessible base dir
+      }
+    }
+
+    const out = []
+    const seenRoots = new Set()
+    for (const uuid of ownedUuids) {
+      for (const realBase of uniqueRealBases) {
+        const cand = join(realBase, uuid)
+        if (!existsSync(cand)) continue
+        const safeReal = resolveSafeRealpathInside(realBase, cand)
+        if (safeReal && safeReal !== realBase && !seenRoots.has(safeReal)) {
+          seenRoots.add(safeReal)
+          out.push(safeReal)
+        }
+      }
+    }
+    return out
   }
 
   _assertUploadsDirSafe(realWorkspaceRoot) {
@@ -1763,8 +1857,13 @@ export class MemberIsolationManager {
       case 'read_file': {
         const cwdCheck = this.resolveConfinedWorkspaceCwd(memberId, cmd.cwd || '', memberSlug)
         if (!cwdCheck.ok) return { ok: false, ownerMemberId: memberId, error: cwdCheck.error }
+        const memberArtifactRoots = this.resolveMemberOwnedAntigravityBrainRoots(
+          memberId,
+          cmd.agentId || '',
+        )
         const out = await readWorkspaceFile(cwdCheck.rootCwd, String(cmd.relPath ?? cmd.path ?? ''), {
           extraRoots: [],
+          memberArtifactRoots,
           sessionReferencedFiles: new Set(),
           strictRootDenied: true,
           strictWorkspaceOnly: true,
