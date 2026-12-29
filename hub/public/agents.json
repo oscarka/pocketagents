@@ -1,0 +1,51 @@
+{
+  "name": "pocketagents",
+  "displayName": "PocketAgents",
+  "version": "1.2.32",
+  "license": "MIT",
+  "summary": "100% self-hosted mobile remote control & human-in-the-loop MCP server for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH), and WorkBuddy.",
+  "repository": "https://github.com/oscarka/pocketagents",
+  "npm": "https://www.npmjs.com/package/pocketagents",
+  "liveDemo": "https://pocketagents.agentrun.vip/?demo=1",
+  "llmsTxt": "/llms.txt",
+  "llmsFullTxt": "/llms-full.txt",
+  "compareUrl": "/compare",
+  "supportedAgents": [
+    "claude-code",
+    "openai-codex",
+    "antigravity-ide",
+    "deepseek-harness",
+    "workbuddy"
+  ],
+  "quickstartCommands": {
+    "preflightJson": "npx pocketagents setup --json",
+    "localLanQr": "npx pocketagents",
+    "fixedRailwayHttps": "npx pocketagents setup --railway",
+    "feishuHuaweiPush": "npx pocketagents feishu bootstrap",
+    "mcpServer": "npx -y pocketagents mcp"
+  },
+  "mcp": {
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "pocketagents",
+      "mcp"
+    ],
+    "registryName": "io.github.oscarka/pocketagents",
+    "tools": [
+      "pocketagents_status",
+      "ask_human_on_phone",
+      "notify_phone",
+      "send_preview_to_phone",
+      "relay_to_host"
+    ]
+  },
+  "skills": [
+    "afk-phone-notifications",
+    "mobile-approve-coding-agents",
+    "multi-mac-agent-relay",
+    "pocketagents",
+    "self-hosted-agent-voice"
+  ]
+}
