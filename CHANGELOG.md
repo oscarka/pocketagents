@@ -2,6 +2,15 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.33] - 2026-12-29
+
+### Added
+
+- **Official MCP Registry 全自动 OIDC 上架与 `mcpName` 归属权校验**（`package.json`、`server.json`、`.github/workflows/publish-npm.yml`、`scripts/sync-agent-distribution.mjs`）：
+  - 在 `package.json` 补齐 `mcpName: "io.github.oscarka/pocketagents"` 并通过 Official MCP Registry 实时 `validate` 校验；
+  - 将 `mcp-publisher wait-for-npm` + `login github-oidc` + `publish` 接入 npm 发布流水线，以后每次打 Tag 发版自动同步上架 Official MCP Registry；
+  - 静态同步 `llms.txt`、`llms-full.txt`、`.well-known/mcp.json`、`agents.json`、`compare.html`、`robots.txt` 至 `hub/web/public/`，确保物理隔离的公开体验域名 `pocketagents.agentrun.vip` 原生支持 AI 爬虫零阻断发现。
+
 ## [1.2.32] - 2026-12-29
 
 ### Added

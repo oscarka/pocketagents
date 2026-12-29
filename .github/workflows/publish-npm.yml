@@ -116,3 +116,32 @@ jobs:
           fi
           rm -f "${PUB_LOG}"
           exit 1
+
+  publish-mcp-registry:
+    name: Publish server.json to Official MCP Registry (OIDC)
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install official mcp-publisher CLI
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
+          chmod +x ./mcp-publisher
+
+      - name: Validate server.json against Official MCP Registry
+        run: ./mcp-publisher validate
+
+      - name: Wait for npm package propagation
+        run: ./mcp-publisher wait-for-npm --timeout 15m
+
+      - name: Authenticate via GitHub OIDC & publish to Official MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing --retry-timeout 6m

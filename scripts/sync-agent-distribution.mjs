@@ -240,6 +240,12 @@ export function runDistributionSync({ write = false } = {}) {
   // 7. Mirror pure-static Agent-Discovery files into hub/web/public/ so static-only demo domains
   //    (e.g. pocketagents.agentrun.vip, physically isolated from the private Hub backend) serve 200 OK!
   const serverManifest = readJson('server.json')
+  if (pkg.mcpName !== serverManifest?.name) {
+    issues.push(`package.json mcpName (${pkg.mcpName || 'missing'}) must match server.json name (${serverManifest?.name})`)
+  }
+  if (String(serverManifest?.description || '').length > 100) {
+    issues.push(`server.json description must be <= 100 chars (got ${String(serverManifest?.description || '').length})`)
+  }
   const staticDiscoveryJson =
     JSON.stringify(
       {

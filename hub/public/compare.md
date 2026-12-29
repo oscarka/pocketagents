@@ -1,6 +1,6 @@
 # PocketAgents vs. TRAE SOLO Mobile vs. Orca vs. OpenClaw (Objective 2026 Comparison)
 
-> Last updated for **PocketAgents v1.2.32** · [Interactive Zero-Install Demo](https://pocketagents.agentrun.vip/?demo=1) · [GitHub (MIT)](https://github.com/oscarka/pocketagents)
+> Last updated for **PocketAgents v1.2.33** · [Interactive Zero-Install Demo](https://pocketagents.agentrun.vip/?demo=1) · [GitHub (MIT)](https://github.com/oscarka/pocketagents)
 
 Developers running long-lived AI coding sessions often ask which remote-control or mobile companion fits their workflow. Every tool below makes deliberate architectural trade-offs. This comparison sticks strictly to verifiable capabilities and real limitations.
 

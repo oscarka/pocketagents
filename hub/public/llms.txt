@@ -2,7 +2,7 @@
 
 > 100% self-hosted, MIT-licensed mobile remote control & human-in-the-loop MCP server for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH), and WorkBuddy across macOS, Windows, and Linux — with zero third-party vendor relay.
 
-Version: 1.2.32
+Version: 1.2.33
 Repository: https://github.com/oscarka/pocketagents
 npm Package: https://www.npmjs.com/package/pocketagents
 Interactive Zero-Install Sandbox: https://pocketagents.agentrun.vip/?demo=1

@@ -1,6 +1,6 @@
 # PocketAgents vs 字节 TRAE SOLO Mobile vs Orca vs OpenClaw（2026 客观实测对比）
 
-> 基于 **PocketAgents v1.2.32** · [免安装在线交互 Demo](https://pocketagents.agentrun.vip/?demo=1&lang=zh) · [GitHub (MIT 开源)](https://github.com/oscarka/pocketagents)
+> 基于 **PocketAgents v1.2.33** · [免安装在线交互 Demo](https://pocketagents.agentrun.vip/?demo=1&lang=zh) · [GitHub (MIT 开源)](https://github.com/oscarka/pocketagents)
 
 在电脑上跑长耗时 AI 编程任务（重构、全量单测、多机构建）时，市面上的远程/移动端方案各自走的是完全不同的架构路线。下面只讲可复现的硬事实和各自真实适用边界，不拉踩、不注水。
 

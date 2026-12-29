@@ -1,7 +1,7 @@
 {
   "name": "pocketagents",
   "displayName": "PocketAgents",
-  "version": "1.2.32",
+  "version": "1.2.33",
   "license": "MIT",
   "summary": "100% self-hosted mobile remote control & human-in-the-loop MCP server for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH), and WorkBuddy.",
   "repository": "https://github.com/oscarka/pocketagents",

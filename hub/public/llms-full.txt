@@ -1,6 +1,6 @@
 # PocketAgents — Full Machine-Readable Technical Reference (`llms-full.txt`)
 
-Version: 1.2.32
+Version: 1.2.33
 License: MIT
 Repository: https://github.com/oscarka/pocketagents
 npm: https://www.npmjs.com/package/pocketagents
