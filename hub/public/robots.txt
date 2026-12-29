@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Allow: /llms.txt
+Allow: /llms-full.txt
+Allow: /.well-known/mcp.json
+Allow: /agents.json
+Allow: /compare
+Allow: /compare.md
+Disallow: /api/

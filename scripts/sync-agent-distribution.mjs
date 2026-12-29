@@ -282,8 +282,22 @@ export function runDistributionSync({ write = false } = {}) {
       2,
     ) + '\n'
 
+  const staticRobotsTxt = [
+    'User-agent: *',
+    'Allow: /',
+    'Allow: /llms.txt',
+    'Allow: /llms-full.txt',
+    'Allow: /.well-known/mcp.json',
+    'Allow: /agents.json',
+    'Allow: /compare',
+    'Allow: /compare.md',
+    'Disallow: /api/',
+    '',
+  ].join('\n')
+
   const staticCompareHtml = buildStaticCompareHtml(expectedVersion)
   const staticTargets = [
+    { rel: 'hub/web/public/robots.txt', content: staticRobotsTxt },
     { rel: 'hub/web/public/llms.txt', content: readFileSync(join(REPO_ROOT, 'llms.txt'), 'utf8') },
     { rel: 'hub/web/public/llms-full.txt', content: readFileSync(join(REPO_ROOT, 'llms-full.txt'), 'utf8') },
     { rel: 'hub/web/public/compare.md', content: readFileSync(join(REPO_ROOT, 'docs/compare.md'), 'utf8') },
