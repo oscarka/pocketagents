@@ -1,0 +1,103 @@
+# PocketAgents — Full Machine-Readable Technical Reference (`llms-full.txt`)
+
+Version: 1.2.32
+License: MIT
+Repository: https://github.com/oscarka/pocketagents
+npm: https://www.npmjs.com/package/pocketagents
+Live Zero-Install Demo: https://pocketagents.agentrun.vip/?demo=1
+MCP Discovery JSON: https://pocketagents.agentrun.vip/.well-known/mcp.json
+Comparison Matrix: https://pocketagents.agentrun.vip/compare
+
+---
+
+## 1. Executive Summary
+
+PocketAgents is an open-source, 100% self-hosted mobile control console and human-in-the-loop MCP server for local AI coding agents. It unifies **Claude Code**, **OpenAI Codex**, **Antigravity IDE**, **DeepSeek Harness (DSH)**, and **Tencent WorkBuddy** across **macOS, Windows, Linux, NAS, and Raspberry Pi** into a single mobile-first PWA and optional bidirectional Feishu Bot — with **zero third-party cloud relay**.
+
+Unlike proprietary big-tech companions (such as ByteDance TRAE SOLO Mobile, which is closed-source and locked to the TRAE IDE and ByteDance cloud accounts), PocketAgents is agent-neutral, MIT-licensed, and runs entirely on infrastructure you control.
+
+---
+
+## 2. Architecture & Security Model
+
+```
+Phone PWA (iOS / Android / Huawei)  <-- HTTPS / SSE / WebRTC P2P -->  Self-Hosted Hub (LAN / Railway / VPS / Docker)
+                                                                              ^
+                                                                              | Outbound HTTPS (no public IP needed)
+                                                                      Enrolled Hosts (Mac mini / MacBook / Windows / Linux)
+                                                                              |
+                                                                Local AI Agents (Claude Code, Codex, Antigravity, DSH, WorkBuddy)
+```
+
+Core security invariants:
+- **Zero Vendor Relay**: Conversations, code diffs, approvals, and files stay between your machines and your own Hub.
+- **Scoped Host Credentials (`hst_...`)**: Each enrolled computer receives an isolated per-host token; compromising one host cannot read or dispatch commands to other hosts or access master admin settings.
+- **Zero-Trust Phone Approval Gate**: Optional device-login approval requires a trusted phone to approve every newly signing-in device or host.
+- **Client-Side E2EE Conversation Sharing (`/share/:id#k=...`)**: Encrypted in the browser or MCP client with AES-256-GCM; the decryption key lives only in the URL `#k=` fragment and is never transmitted to the server.
+- **Secret-Safe CLI**: Voice and Feishu CLI commands accept secrets only via environment variables (`--api-key-env`) or stdin (`--api-key-stdin`), never via command-line argv flags, and persist credentials with `chmod 0600`.
+- **3-Layer Approval Policy + 3-Digit PIN Guard**: High-risk destructive commands can require an explicit spoken/typed 3-digit confirmation PIN before execution.
+
+---
+
+## 3. CLI Reference (`npx pocketagents`)
+
+| Command | Purpose |
+| :--- | :--- |
+| `npx pocketagents` | Start local LAN Hub, auto-discover AI sessions, install Claude approval hook, print terminal QR code (5s, $0). |
+| `npx pocketagents setup --json` | Read-only preflight returning OS, active mode (`unconfigured` / `local` / `cloud`), daemon health, hooks, and Feishu status. |
+| `npx pocketagents setup --railway` | Guided fixed-domain HTTPS deployment on Railway (4G/5G + mobile mic + lock-screen Web Push). |
+| `npx pocketagents setup --url <https://hub> --code <ABCD-1234>` | 1-command cross-platform (Windows/macOS/Linux) host enrollment + background daemon setup. |
+| `npx pocketagents mcp` | Start the zero-dependency JSON-RPC 2.0 stdio MCP server. |
+| `npx pocketagents status --json` | Read-only status inspection for active Hub, daemon, hooks, and configured voice providers. |
+| `npx pocketagents voice setup --provider <dashscope\|gemini\|volcengine_voice> --api-key-env <VAR>` | Secret-safe BYOK voice setup with live STT/TTS verification. |
+| `npx pocketagents feishu bootstrap` | 1-scan automated Feishu Bot creator + WebSocket long-connection verifier (best lock-screen channel on Huawei/Android). |
+| `npx pocketagents --install-claude-hook` | Install or refresh Claude Code `PermissionRequest` hook in `~/.claude/settings.json`. |
+
+---
+
+## 4. MCP Server Reference (`npx -y pocketagents mcp`)
+
+Transport: `stdio` (JSON-RPC 2.0, supports both newline-delimited JSON and `Content-Length` framing). Zero external npm dependencies.
+
+### Tools
+1. **`pocketagents_status`**: Read-only preflight returning mode, Hub reachability, daemon/watcher status, Claude hook status, Feishu readiness, and online hosts (when admin token is configured). Never returns tokens or secrets.
+2. **`ask_human_on_phone`**: Pushes an Allow/Deny approval card or structured 2–6 option multiple-choice decision card to the user's phone via the active PocketAgents approval bridge and waits up to `timeoutSeconds` (default 180s, range 5–600s). Returns `{ ok, approved, optionIndex, answers, message, elapsedMs }` or `{ ok: false, setupRequired: true }` if no watcher is running.
+3. **`notify_phone`**: Sends an immediate lock-screen push alert via `POST <hubUrl>/api/mcp/notify` (broadcasts concurrently to W3C Web Push and native iOS APNs, rate-limited at 20/min per caller).
+4. **`send_preview_to_phone`**: Encrypts Markdown text or a safe local file (<= 512 KB, refuses `.env`/`.pem`/`.key` files) client-side with AES-256-GCM, publishes it to `POST <hubUrl>/api/shares`, returns `<hubUrl>/share/<id>#k=<key>`, and optionally sends a mobile push notification with that deep link.
+5. **`relay_to_host`**: Lists enrolled computers (`action: "list_hosts"`) or dispatches a prompt / new session (`action: "send_prompt"`) to another online machine (enforces admin token scope; cleanly reports `hostTokenLimited` for host-scoped `hst_...` tokens).
+
+### Resources & Prompts
+- Resources: `pocketagents://llms`, `pocketagents://compare`, `pocketagents://quickstart`
+- Prompts: `setup_mobile_approval`, `afk_watch_and_notify`
+
+---
+
+## 5. Modular Agent Skills (`skills/`)
+
+Install all skills in one command via `npx skills add oscarka/pocketagents` or Claude Code / Codex plugin marketplaces:
+- `pocketagents`: Full 4-gate onboarding & troubleshooting router.
+- `mobile-approve-coding-agents`: Approve Claude Code, Codex, Antigravity, and DSH commands from iPhone/Android while AFK.
+- `afk-phone-notifications`: Lock-screen completion & stall alerts for iPhone (Web Push/APNs) and Huawei/Android (Feishu Bot).
+- `multi-mac-agent-relay`: Unified multi-computer session control and cross-host task handoff across Mac, Windows, and Linux.
+- `self-hosted-agent-voice`: BYOK Hold-to-Talk, TTS conclusion playback, and Walk Mode voice steering without vendor lock-in.
+
+---
+
+## 6. Objective Comparison Summary
+
+| Dimension | PocketAgents (MIT) | ByteDance TRAE SOLO Mobile | Orca (`stablyai/orca`) | OpenClaw |
+| :--- | :--- | :--- | :--- | :--- |
+| Open Source & Self-Hosted | Yes (MIT, zero vendor relay) | No (proprietary ByteDance cloud) | Yes (desktop app) | Yes (self-hosted gateway) |
+| Supported Coding Agents | Claude Code, Codex, Antigravity IDE, DSH, WorkBuddy (5 harnesses) | TRAE SOLO only | Claude Code, Codex, Gemini CLI | Agent-agnostic gateway |
+| Primary Surface | Mobile-first PWA + Swipe Approvals + Voice + E2EE Share | Companion mobile app for TRAE | Desktop parallel git-worktree IDE | Messaging apps (Telegram/Slack/WhatsApp) |
+| Zero-Install Live Demo | Yes (`https://pocketagents.agentrun.vip/?demo=1`) | No (account + app required) | No | No |
+| Native MCP Human-in-the-Loop | Yes (`npx -y pocketagents mcp`, 5 tools) | No | No | Custom skills/webhooks |
+| Huawei / No-FCM Lock-Screen Push | Yes (1-scan Feishu bidirectional bot) | App push (proprietary) | Limited | Via chat platform apps |
+| Voice Steering (BYOK) | Yes (DashScope, Gemini, Volcengine, OpenAI, Ollama) | Proprietary built-in voice | No | Plugin-dependent |
+| Local Media & P2P File Preview | Yes (Markdown, PDF, HTML sandbox, WebRTC P2P + HLS video) | Unified diff only | Desktop native | Basic file links |
+
+Where competitors shine:
+- Choose **TRAE SOLO Mobile** if you already live exclusively inside ByteDance's TRAE IDE and prefer a managed vendor cloud sandbox.
+- Choose **Orca** if you primarily work at your desktop and want a multi-worktree desktop IDE UI.
+- Choose **OpenClaw** if you want a general-purpose autonomous assistant living primarily inside Telegram/WhatsApp/Slack.
+- Choose **PocketAgents** if you run **Claude Code, Codex, Antigravity, or DSH on your own machines** and want a **neutral, MIT self-hosted phone console + MCP human-in-the-loop layer** with zero vendor relay.

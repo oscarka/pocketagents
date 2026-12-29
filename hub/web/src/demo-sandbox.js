@@ -911,10 +911,28 @@ export function createDemoSandbox({ getHubState, setHubState, getLang, onStateMu
     );
   }
 
+  function copyAgentInstallPrompt() {
+    const promptText =
+      getLang() === 'zh'
+        ? '帮我接入 PocketAgents，让我离开电脑时能用手机审批命令和接收任务完成通知。请先只读执行 `npx pocketagents setup --json`，向我讲清楚局域网 5 秒体验和 Railway 固定公网 HTTPS 的区别，等我选好再继续。'
+        : 'Help me set up PocketAgents so I can approve commands and receive completion alerts from my phone. First run `npx pocketagents setup --json` (read-only), then explain Local LAN vs. fixed Railway HTTPS and wait for my choice before starting any server.';
+    try {
+      if (navigator?.clipboard?.writeText) {
+        void navigator.clipboard.writeText(promptText);
+      }
+    } catch { }
+    showToast(
+      getLang() === 'zh'
+        ? '🤖 已复制 Agent 安装口令！直接发给你的 Claude Code / Codex / Antigravity'
+        : '🤖 Copied Agent-First prompt — paste it into Claude Code, Codex, or Antigravity!',
+    );
+  }
+
   return {
     handleApiFetch,
     reset,
     copyNpxCommand,
+    copyAgentInstallPrompt,
     repoUrl: DEMO_REPO_URL,
     npxCmd: DEMO_NPX_CMD,
   };

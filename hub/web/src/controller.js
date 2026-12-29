@@ -2977,6 +2977,7 @@ export function initHubController() {
     buildShortHostNameMap,
     stripRedundantProjectPrefix,
     demoCopyNpx: () => demoSandbox?.copyNpxCommand?.(),
+    demoCopyAgentPrompt: () => demoSandbox?.copyAgentInstallPrompt?.(),
     demoResetSandbox: () => demoSandbox?.reset?.(),
     openAntigravityRevertSheet,
     confirmAntigravityRevert,

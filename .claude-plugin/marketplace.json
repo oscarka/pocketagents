@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "Self-hosted mobile remote control for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH), and WorkBuddy.",
-    "version": "1.2.31"
+    "version": "1.2.32"
   },
   "plugins": [
     {
       "name": "pocketagents",
       "source": "./",
       "description": "Control Claude Code, OpenAI Codex, Antigravity IDE, DSH & WorkBuddy from your phone with swipe approvals, voice input, and zero vendor relay.",
-      "version": "1.2.31",
+      "version": "1.2.32",
       "author": {
         "name": "oscarka"
       },
@@ -25,6 +25,9 @@
         "mobile",
         "remote-control",
         "approvals",
+        "mcp",
+        "human-in-the-loop",
+        "phone-notifications",
         "self-hosted"
       ]
     }

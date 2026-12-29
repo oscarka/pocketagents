@@ -24,6 +24,18 @@ npx pocketagents
   </p>
 
   <p align="center">
+    <strong>🤖 更省事：直接把下面这句话发给你的 AI Agent（Claude Code / Codex / Antigravity / Cursor），让它替你装好：</strong>
+  </p>
+
+```text
+帮我接入 PocketAgents，让我离开电脑时能用手机审批命令和接收任务完成通知。请先只读执行 `npx pocketagents setup --json`，向我讲清楚局域网 5 秒体验和 Railway 固定公网 HTTPS 的区别，等我选好再继续。
+```
+
+  <p align="center">
+    <sub>🔌 <strong>原生 MCP 手机在环工具：</strong>给任何支持 MCP 的 Agent 接入 <code>npx -y pocketagents mcp</code>，即可解锁 <code>ask_human_on_phone</code>（手机拍板）、<code>notify_phone</code>（锁屏提醒）、<code>send_preview_to_phone</code>（加密报告直达手机）与 <code>relay_to_host</code>（多机接力） · <a href="./docs/compare.zh-CN.md">与 TRAE SOLO Mobile / Orca / OpenClaw 客观对比</a> · <a href="./llms.txt">llms.txt</a></sub>
+  </p>
+
+  <p align="center">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
     <a href="https://www.npmjs.com/package/pocketagents"><img src="https://img.shields.io/badge/npm-pocketagents-cb3837?logo=npm&logoColor=white" alt="npm package" /></a>
     <img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E7%94%B5%E8%84%91-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20NAS%20%7C%20%E6%A0%91%E8%8E%93%E6%B4%BE-0f766e" alt="支持平台" />
@@ -32,7 +44,7 @@ npx pocketagents
   </p>
 
   <p align="center">
-    <a href="./README.md">🇺🇸 English</a> · <strong>🇨🇳 简体中文</strong> · <a href="https://pocketagents.agentrun.vip/?demo=1&amp;lang=zh">✨ 在线 Demo</a> · <a href="./firmware/folotoy-passport/README.zh_CN.md">🪪 FoloToy 随身硬件</a> · <a href="#三步快速上手">4G/5G 跨网部署</a> · <a href="#支持的-ai-编程工具">支持工具</a> · <a href="#ai-能力架构与-beta-功能说明">AI 与 Beta 说明</a> · <a href="#最近版本更新记录">版本更新</a> · <a href="#常见问题">常见问题</a>
+    <a href="./README.md">🇺🇸 English</a> · <strong>🇨🇳 简体中文</strong> · <a href="https://pocketagents.agentrun.vip/?demo=1&amp;lang=zh">✨ 在线 Demo</a> · <a href="./docs/compare.zh-CN.md">⚖️ 竞品对比</a> · <a href="./llms.txt">🤖 llms.txt</a> · <a href="./firmware/folotoy-passport/README.zh_CN.md">🪪 FoloToy 随身硬件</a> · <a href="#三步快速上手">4G/5G 跨网部署</a> · <a href="#支持的-ai-编程工具">支持工具</a> · <a href="#ai-能力架构与-beta-功能说明">AI 与 Beta 说明</a> · <a href="#最近版本更新记录">版本更新</a> · <a href="#常见问题">常见问题</a>
   </p>
 </div>
 

@@ -231,6 +231,11 @@ const DEVICE_SETUP_HTML_PATH = join(__dirname, 'device-setup.html')
 const PACKAGE_JSON_PATH = join(__dirname, '..', 'package.json')
 const CONNECT_SCRIPT_PATH = join(__dirname, '..', 'connect-host.sh')
 const CONNECT_PS1_SCRIPT_PATH = join(__dirname, '..', 'connect-host.ps1')
+const LLMS_TXT_PATH = join(__dirname, '..', 'llms.txt')
+const LLMS_FULL_TXT_PATH = join(__dirname, '..', 'llms-full.txt')
+const SERVER_JSON_PATH = join(__dirname, '..', 'server.json')
+const COMPARE_MD_PATH = join(__dirname, '..', 'docs', 'compare.md')
+const COMPARE_ZH_MD_PATH = join(__dirname, '..', 'docs', 'compare.zh-CN.md')
 const MAX_BODY_BYTES = 50 * 1024 * 1024 // 50 MiB for snapshot uploads
 
 function getRouteMaxBodyBytes(pathname = '') {
@@ -616,6 +621,7 @@ export function createHubServer({
   const apiAuthFailBuckets = new Map()
   const API_AUTH_FAIL_WINDOW_MS = 60_000
   const API_AUTH_MAX_FAILS = 30
+  const mcpNotifyRateBuckets = new Map()
   let activeAdminSseCount = 0
   let activeTotalMemberSseCount = 0
   const activeMemberSseCounts = new Map()
@@ -1290,6 +1296,137 @@ export function createHubServer({
       }
     }
 
+    // Agent-Native Discovery Endpoints (llms.txt, llms-full.txt, /.well-known/mcp.json, /compare, /robots.txt)
+    if (readMethod === 'GET' && (pathname === '/llms.txt' || pathname === '/llms-full.txt')) {
+      const targetPath = pathname === '/llms.txt' ? LLMS_TXT_PATH : LLMS_FULL_TXT_PATH
+      try {
+        const text = await readFile(targetPath, 'utf8')
+        return {
+          status: 200,
+          headers: {
+            'content-type': 'text/plain; charset=utf-8',
+            'cache-control': 'public, max-age=3600',
+          },
+          body: method === 'HEAD' ? '' : text,
+        }
+      } catch {
+        return {
+          status: 404,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+          body: `${pathname} not found`,
+        }
+      }
+    }
+
+    if (readMethod === 'GET' && (pathname === '/.well-known/mcp.json' || pathname === '/agents.json')) {
+      let serverManifest = null
+      try {
+        serverManifest = JSON.parse(await readFile(SERVER_JSON_PATH, 'utf8'))
+      } catch {
+        serverManifest = null
+      }
+      const discoveryDoc = {
+        name: 'pocketagents',
+        displayName: 'PocketAgents',
+        version: buildInfo.version || serverManifest?.version || '1.2.31',
+        license: 'MIT',
+        summary:
+          '100% self-hosted mobile remote control & human-in-the-loop MCP server for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH), and WorkBuddy.',
+        repository: 'https://github.com/oscarka/pocketagents',
+        npm: 'https://www.npmjs.com/package/pocketagents',
+        liveDemo: 'https://pocketagents.agentrun.vip/?demo=1',
+        llmsTxt: '/llms.txt',
+        llmsFullTxt: '/llms-full.txt',
+        compareUrl: '/compare',
+        supportedAgents: ['claude-code', 'openai-codex', 'antigravity-ide', 'deepseek-harness', 'workbuddy'],
+        quickstartCommands: {
+          preflightJson: 'npx pocketagents setup --json',
+          localLanQr: 'npx pocketagents',
+          fixedRailwayHttps: 'npx pocketagents setup --railway',
+          feishuHuaweiPush: 'npx pocketagents feishu bootstrap',
+          mcpServer: 'npx -y pocketagents mcp',
+        },
+        mcp: {
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', 'pocketagents', 'mcp'],
+          registryName: serverManifest?.name || 'io.github.oscarka/pocketagents',
+          tools: [
+            'pocketagents_status',
+            'ask_human_on_phone',
+            'notify_phone',
+            'send_preview_to_phone',
+            'relay_to_host',
+          ],
+        },
+        skills: [
+          'pocketagents',
+          'mobile-approve-coding-agents',
+          'afk-phone-notifications',
+          'multi-mac-agent-relay',
+          'self-hosted-agent-voice',
+        ],
+      }
+      return {
+        status: 200,
+        headers: { 'cache-control': 'public, max-age=3600' },
+        json: discoveryDoc,
+      }
+    }
+
+    if (readMethod === 'GET' && pathname === '/robots.txt') {
+      return {
+        status: 200,
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'public, max-age=3600',
+        },
+        body: method === 'HEAD'
+          ? ''
+          : [
+              'User-agent: *',
+              'Allow: /',
+              'Allow: /llms.txt',
+              'Allow: /llms-full.txt',
+              'Allow: /.well-known/mcp.json',
+              'Allow: /compare',
+              'Disallow: /api/',
+              '',
+            ].join('\n'),
+      }
+    }
+
+    if (readMethod === 'GET' && (pathname === '/compare' || pathname === '/compare/' || pathname === '/compare.md')) {
+      const langParam = String(urlObj.searchParams.get('lang') || '').trim().toLowerCase()
+      const acceptLang = String(headers['accept-language'] ?? headers['Accept-Language'] ?? '').toLowerCase()
+      const isZh = langParam === 'zh' || (langParam !== 'en' && acceptLang.includes('zh'))
+      if (pathname === '/compare.md') {
+        try {
+          const md = await readFile(isZh ? COMPARE_ZH_MD_PATH : COMPARE_MD_PATH, 'utf8')
+          return {
+            status: 200,
+            headers: {
+              'content-type': 'text/markdown; charset=utf-8',
+              'cache-control': 'public, max-age=3600',
+            },
+            body: method === 'HEAD' ? '' : md,
+          }
+        } catch {
+          return { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' }, body: 'compare.md not found' }
+        }
+      }
+      return {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'public, max-age=3600',
+          'content-security-policy':
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        },
+        body: method === 'HEAD' ? '' : renderComparePageHtml({ isZh, version: buildInfo.version || '1.2.31' }),
+      }
+    }
+
     // Standalone E2EE Encrypted Conversation Share & Replay Page (replaces go.dshtui.com/c/:id)
     const sharePageMatch = /^\/(?:share|c)\/([^/]+)$/.exec(pathname)
     if (method === 'GET' && sharePageMatch) {
@@ -1813,6 +1950,7 @@ export function createHubServer({
 
       const isSharedHostEndpoint =
         (method === 'POST' && pathname === '/api/shares') ||
+        (method === 'POST' && pathname === '/api/mcp/notify') ||
         (method === 'POST' && pathname === '/api/snapshots') ||
         (method === 'GET' && /^\/api\/snapshots\/([^/]+)\/download$/.test(pathname)) ||
         (method === 'POST' && /^\/api\/hosts\/([^/]+)\/activate$/.test(pathname)) ||
@@ -3879,6 +4017,51 @@ export function createHubServer({
         return { status: 200, json: hub.getTurnCredentials(ttlOverride) }
       }
 
+      // Host/Admin-authenticated MCP phone notification endpoint (never callable by members or unauthenticated callers)
+      if (method === 'POST' && pathname === '/api/mcp/notify') {
+        const callerKey = sharedAuth.isAdmin ? 'admin' : `host:${sharedAuth.authHostId}`
+        const nowMs = Date.now()
+        const bucket = mcpNotifyRateBuckets.get(callerKey) || []
+        const recent = bucket.filter(ts => nowMs - ts < 60_000)
+        if (recent.length >= 20) {
+          mcpNotifyRateBuckets.set(callerKey, recent)
+          return {
+            status: 429,
+            json: { ok: false, error: 'MCP notification rate limit exceeded (max 20/min)' },
+          }
+        }
+        recent.push(nowMs)
+        mcpNotifyRateBuckets.set(callerKey, recent)
+
+        const rawTitle = String(body?.title || '').trim().slice(0, 120)
+        const rawBody = String(body?.body || '').trim().slice(0, 500)
+        if (!rawTitle || !rawBody) {
+          return { status: 400, json: { ok: false, error: 'title and body are required' } }
+        }
+        const severity = String(body?.severity || 'info').trim().toLowerCase()
+        const prefixMap = { success: '✅ ', warning: '⚠️ ', error: '🚨 ', info: '' }
+        const prefix = prefixMap[severity] || ''
+        const title = prefix && !rawTitle.startsWith(prefix.trim()) ? `${prefix}${rawTitle}`.slice(0, 120) : rawTitle
+        const rawUrl = String(body?.url || '/').trim()
+        const safeUrl = rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl.slice(0, 260) : '/'
+        const targetHostId = sharedAuth.isAdmin
+          ? String(body?.hostId || hub.activeHostId || '').trim().slice(0, 64)
+          : sharedAuth.authHostId
+        const outcome = await hub.broadcastWebPush({
+          title,
+          body: rawBody,
+          tag: String(body?.tag || `mcp-notify-${targetHostId || 'hub'}`).slice(0, 64),
+          badgeCount: 1,
+          data: {
+            type: 'mcp_notify',
+            severity,
+            hostId: targetHostId,
+            url: safeUrl,
+          },
+        })
+        return { status: 200, json: outcome }
+      }
+
       // Self-hosted E2EE Conversation Share API (replaces go.dshtui.com/api/shares)
       if (method === 'POST' && pathname === '/api/shares') {
         const safeShareBody = sharedAuth.isAdmin
@@ -5298,6 +5481,55 @@ function renderShareReplayHtml(share) {
       color: var(--primary);
       border: 1px solid #bfdbfe;
     }
+    .pa-footer {
+      margin-top: 28px;
+      background: linear-gradient(135deg, #ffffff 0%, #eff6ff 100%);
+      border: 1px solid #bfdbfe;
+      border-radius: 18px;
+      padding: 18px 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      box-shadow: 0 4px 18px -6px rgba(37, 99, 235, 0.14);
+    }
+    .pa-footer-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      margin: 0 0 4px 0;
+    }
+    .pa-footer-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin: 0;
+    }
+    .pa-footer-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .pa-link-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--text);
+    }
+    .pa-link-btn.primary {
+      background: var(--primary);
+      border-color: transparent;
+      color: #ffffff;
+    }
   </style>
 </head>
 <body>
@@ -5314,6 +5546,17 @@ function renderShareReplayHtml(share) {
       </div>
     </div>
     <div id="stream"></div>
+    <footer class="pa-footer" aria-label="PocketAgents attribution">
+      <div>
+        <p class="pa-footer-title">📱 由 PocketAgents 开源自托管手机控制台生成</p>
+        <p class="pa-footer-sub">零第三方中继，一台手机管好 Claude Code · Codex · Antigravity · DSH · WorkBuddy，并内置 MCP 手机审批工具。</p>
+      </div>
+      <div class="pa-footer-actions">
+        <a class="pa-link-btn primary" href="https://pocketagents.agentrun.vip/?demo=1" target="_blank" rel="noopener noreferrer">✨ 3 秒免登录体验 Demo</a>
+        <button class="pa-link-btn" id="paCopyPromptBtn" type="button" onclick="copyAgentInstallPrompt()">🤖 复制发给你的 Agent 安装</button>
+        <a class="pa-link-btn" href="https://github.com/oscarka/pocketagents" target="_blank" rel="noopener noreferrer">⭐ GitHub (MIT)</a>
+      </div>
+    </footer>
   </div>
   <script>
     const SHARE = ${safeMeta};
@@ -5398,7 +5641,149 @@ function renderShareReplayHtml(share) {
       }, 450);
     }
 
+    function copyAgentInstallPrompt() {
+      const promptText = '帮我接入 PocketAgents，让我离开电脑时能用手机审批命令和接收完成通知。请先只读执行 \`npx pocketagents setup --json\`，向我讲清楚局域网 5 秒体验和 Railway 固定公网 HTTPS 的区别，等我选好再继续。';
+      const btn = document.getElementById('paCopyPromptBtn');
+      const done = () => {
+        if (btn) {
+          btn.textContent = '✅ 已复制！粘贴发给你的 AI Agent';
+          setTimeout(() => { btn.textContent = '🤖 复制发给你的 Agent 安装'; }, 2800);
+        }
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(promptText).then(done).catch(done);
+      } else {
+        done();
+      }
+    }
+
     decryptShare();
+  </script>
+</body>
+</html>`
+}
+
+function renderComparePageHtml({ isZh = false, version = '1.2.31' } = {}) {
+  const safeVer = String(version || '1.2.31').replace(/[<>&"]/g, '')
+  const promptText = isZh
+    ? '帮我接入 PocketAgents，让我离开电脑时能用手机审批命令和接收任务完成通知。请先只读执行 `npx pocketagents setup --json`，向我讲清楚局域网 5 秒体验和 Railway 固定公网 HTTPS 的区别，等我选好再继续。'
+    : 'Help me set up PocketAgents so I can approve commands and receive completion alerts from my phone. First run `npx pocketagents setup --json` (read-only), then explain Local LAN vs. fixed Railway HTTPS and wait for my choice before starting any server.'
+  const escapedPromptJs = JSON.stringify(promptText).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')
+  const rows = isZh
+    ? [
+        ['开源与自托管', '✅ MIT 开源 · 100% 自托管（零第三方云中转）', '❌ 闭源 · 绑定字节云账号', '✅ 开源桌面端应用', '✅ 开源自托管网关'],
+        ['跨 Agent 工具支持', '✅ 5 合 1：Claude Code / Codex / Antigravity / DSH / WorkBuddy', '❌ 仅限 TRAE SOLO 内部', '⚠️ Claude Code / Codex / Gemini CLI', '✅ 通用网关'],
+        ['原生 MCP 手机工具', '✅ 内置 `npx -y pocketagents mcp`（审批/推锁屏/加密预览/多机接力）', '❌ 无中立 MCP 暴露', '❌ 无中立 MCP 暴露', '⚠️ 需自建插件'],
+        ['华为 / 国行安卓锁屏通知', '✅ 1 次扫码建飞书双向机器人 + iOS Web Push/APNs', '✅ 官方原生 App 推送', '❌ 未针对无 FCM 手机适配', '⚠️ 依赖聊天 App 通知'],
+        ['手机语音遥控 (BYOK)', '✅ 自由自带 Key（百炼 / Gemini / 火山豆包 / OpenAI）+ 边走边听', '⚠️ 闭源内置语音', '❌ 无', '⚠️ 依赖社区插件'],
+        ['免安装在线体验', '✅ 3 秒免登录真机交互沙盒 (?demo=1)', '❌ 需装 App 并注册', '❌ 需装桌面端', '❌ 需自行部署'],
+      ]
+    : [
+        ['Open Source & Self-Hosted', '✅ MIT · 100% self-hosted (zero vendor relay)', '❌ Closed-source · ByteDance cloud', '✅ Open-source desktop app', '✅ Open-source gateway'],
+        ['Multi-Agent Support', '✅ 5 harnesses: Claude Code, Codex, Antigravity, DSH, WorkBuddy', '❌ TRAE SOLO only', '⚠️ Claude Code, Codex, Gemini CLI', '✅ Agent-agnostic'],
+        ['Native MCP Phone Tools', '✅ Built-in `npx -y pocketagents mcp` (5 human-in-the-loop tools)', '❌ No neutral MCP', '❌ No neutral MCP', '⚠️ Custom plugins'],
+        ['Huawei / No-FCM Push', '✅ 1-scan Feishu Bot + iOS Web Push / APNs', '✅ Proprietary app push', '❌ Not tailored for no-FCM', '⚠️ Via IM platform apps'],
+        ['BYOK Mobile Voice', '✅ DashScope, Gemini, Volcengine, OpenAI, Ollama + Walk Mode', '⚠️ Proprietary voice', '❌ None', '⚠️ Community plugins'],
+        ['Zero-Install Sandbox', '✅ Instant interactive demo (?demo=1)', '❌ Account + app required', '❌ Desktop install required', '❌ Gateway setup required'],
+      ]
+  const rowHtml = rows
+    .map(
+      r =>
+        `<tr><td><strong>${r[0]}</strong></td><td class="pa-col">${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td></tr>`,
+    )
+    .join('')
+  return `<!DOCTYPE html>
+<html lang="${isZh ? 'zh-CN' : 'en'}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${isZh ? 'PocketAgents vs TRAE SOLO Mobile vs Orca vs OpenClaw 客观对比' : 'PocketAgents vs TRAE SOLO Mobile vs Orca vs OpenClaw (2026 Comparison)'}</title>
+  <meta name="description" content="${isZh ? 'PocketAgents 与字节 TRAE SOLO Mobile、Orca、OpenClaw 的开源自托管、跨 Agent 支持、MCP 手机审批与锁屏推送客观实测对比。' : 'Objective architectural comparison of PocketAgents (MIT self-hosted mobile console & MCP server) vs ByteDance TRAE SOLO Mobile, Orca, and OpenClaw.'}" />
+  <link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs.txt" />
+  <link rel="alternate" type="application/json" href="/.well-known/mcp.json" title="PocketAgents MCP" />
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif; background: #f8fafc; color: #0f172a; padding: 28px 16px 56px; line-height: 1.6; }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 18px; padding: 22px 24px; margin-bottom: 18px; box-shadow: 0 4px 20px -6px rgba(15,23,42,.07); }
+    .pill { display: inline-block; font-size: 12px; font-weight: 700; padding: 4px 12px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+    h1 { margin: 12px 0 8px; font-size: 24px; letter-spacing: -0.02em; }
+    .sub { color: #475569; font-size: 14px; margin: 0 0 16px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; font-size: 13px; font-weight: 600; padding: 9px 15px; border-radius: 10px; border: 1px solid #cbd5e1; background: #fff; color: #0f172a; cursor: pointer; }
+    .btn.primary { background: #2563eb; border-color: transparent; color: #fff; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 680px; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+    th { background: #f8fafc; font-weight: 700; color: #334155; }
+    .pa-col { background: #f0f9ff; font-weight: 600; color: #0f172a; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 12px; overflow-x: auto; font-size: 13px; margin: 10px 0 0; }
+    .links { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: #475569; }
+    .links a { color: #2563eb; text-decoration: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span class="pill">PocketAgents v${safeVer} · MIT Self-Hosted</span>
+        <a class="btn" href="/compare?lang=${isZh ? 'en' : 'zh'}">${isZh ? '🌐 English' : '🌐 简体中文'}</a>
+      </div>
+      <h1>${isZh ? 'PocketAgents vs 字节 TRAE SOLO Mobile vs Orca vs OpenClaw' : 'PocketAgents vs ByteDance TRAE SOLO Mobile vs Orca vs OpenClaw'}</h1>
+      <p class="sub">${isZh ? '专注可复现的架构事实与真实适用边界：PocketAgents 是中立的 MIT 开源自托管手机控制面 + MCP 人类在环工具层。' : 'Verifiable architectural comparison: PocketAgents is the neutral, MIT self-hosted phone control plane & MCP human-in-the-loop layer for local AI coding agents.'}</p>
+      <div class="actions">
+        <a class="btn primary" href="/?demo=1${isZh ? '&lang=zh' : '&lang=en'}">${isZh ? '✨ 3 秒免登录体验 Demo' : '✨ Try Zero-Install Live Demo'}</a>
+        <button class="btn" id="copyAgentBtn" type="button" onclick="copyPrompt()">${isZh ? '🤖 复制一句话发给你的 Agent 自动装' : '🤖 Copy 1-Line Prompt for Your Agent'}</button>
+        <a class="btn" href="https://github.com/oscarka/pocketagents" target="_blank" rel="noopener noreferrer">⭐ GitHub</a>
+      </div>
+    </div>
+
+    <div class="card table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>${isZh ? '对比维度' : 'Dimension'}</th>
+            <th class="pa-col">PocketAgents (MIT)</th>
+            <th>TRAE SOLO Mobile</th>
+            <th>Orca</th>
+            <th>OpenClaw</th>
+          </tr>
+        </thead>
+        <tbody>${rowHtml}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:17px;">${isZh ? '🔌 1 行配置给任何 AI Agent 装上「手机手脚」 (MCP)' : '🔌 Give Any AI Agent Phone Approvals & Alerts in 1 Config (MCP)'}</h2>
+      <pre>{
+  "mcpServers": {
+    "pocketagents": {
+      "command": "npx",
+      "args": ["-y", "pocketagents", "mcp"]
+    }
+  }
+}</pre>
+      <div class="links" style="margin-top:14px;">
+        <a href="/llms.txt">/llms.txt</a>
+        <a href="/llms-full.txt">/llms-full.txt</a>
+        <a href="/.well-known/mcp.json">/.well-known/mcp.json</a>
+        <a href="/compare.md?lang=${isZh ? 'zh' : 'en'}">/compare.md</a>
+      </div>
+    </div>
+  </div>
+  <script>
+    const AGENT_PROMPT = ${escapedPromptJs};
+    function copyPrompt() {
+      const btn = document.getElementById('copyAgentBtn');
+      const ok = () => {
+        if (btn) {
+          btn.textContent = ${JSON.stringify(isZh ? '✅ 已复制！粘贴发给 Claude Code / Codex / Antigravity' : '✅ Copied! Paste into Claude Code / Codex / Antigravity')};
+        }
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(AGENT_PROMPT).then(ok).catch(ok);
+      } else { ok(); }
+    }
   </script>
 </body>
 </html>`

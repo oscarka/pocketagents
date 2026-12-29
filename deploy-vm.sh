@@ -63,6 +63,7 @@ done
 
 COPYFILE_DISABLE=1 tar --no-xattrs --exclude='.DS_Store' -czf "${TMP_TAR}" \
   package.json icon.svg connect-host.sh connect-host.ps1 \
+  llms.txt llms-full.txt server.json docs/compare.md docs/compare.zh-CN.md \
   hub/*.js hub/*.html hub/public ${TAR_HUB_DIRS[@]+"${TAR_HUB_DIRS[@]}"}
 
 REMOTE_CMD="sudo mkdir -p '${REMOTE_DIR}' && \

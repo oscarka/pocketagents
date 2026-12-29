@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.oscarka/pocketagents",
+  "title": "PocketAgents — Mobile Approvals, Phone Alerts & Multi-Host Relay",
+  "description": "100% self-hosted human-in-the-loop MCP server connecting Claude Code, Codex, Antigravity IDE, Cursor & DSH to your phone for 1-tap approvals, lock-screen alerts, E2EE report previews, and multi-host relay.",
+  "repository": {
+    "url": "https://github.com/oscarka/pocketagents",
+    "source": "github"
+  },
+  "websiteUrl": "https://pocketagents.agentrun.vip/?demo=1",
+  "version": "1.2.32",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "pocketagents",
+      "version": "1.2.32",
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the PocketAgents stdio MCP server"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "POCKETAGENTS_HUB_URL",
+          "description": "Optional self-hosted PocketAgents Hub URL (auto-detected from ~/.dsh/feishu.env or local Hub when omitted).",
+          "required": false,
+          "isSecret": false
+        },
+        {
+          "name": "POCKETAGENTS_HUB_TOKEN",
+          "description": "Optional Hub admin or host token (auto-detected from ~/.dsh when omitted).",
+          "required": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

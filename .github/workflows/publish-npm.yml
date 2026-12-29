@@ -43,8 +43,9 @@ jobs:
           npm install --no-audit --no-fund
           npm --prefix dsh-feishu install --no-audit --no-fund
 
-      - name: Run tests & build frontend
+      - name: Run tests, verify distribution manifests & build frontend
         run: |
+          npm run check:distribution
           node --test --test-concurrency=4 dsh-feishu/test/*.test.js
           npm run build
           test -f hub/public/index.html

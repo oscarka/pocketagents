@@ -5,6 +5,8 @@ WORKDIR /app
 COPY package.json ./
 COPY connect-host.sh ./
 COPY connect-host.ps1 ./
+COPY llms.txt llms-full.txt server.json ./
+COPY docs/compare.md docs/compare.zh-CN.md ./docs/
 COPY hub ./hub
 
 RUN mkdir -p /data \

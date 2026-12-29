@@ -22,5 +22,7 @@ dsh-hub-state*.json
 voice-vault.enc.json
 .voice-vault.key
 dsh-feishu/test
-docs
+docs/*
+!docs/compare.md
+!docs/compare.zh-CN.md
 promo-video

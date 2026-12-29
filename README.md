@@ -24,6 +24,18 @@ npx pocketagents
   </p>
 
   <p align="center">
+    <strong>🤖 Or let your AI Agent install &amp; wire it for you (paste into Claude Code / Codex / Antigravity / Cursor):</strong>
+  </p>
+
+```text
+Help me set up PocketAgents so I can approve commands and receive completion alerts from my phone. First run `npx pocketagents setup --json` (read-only), then explain Local LAN vs. fixed Railway HTTPS and wait for my choice before starting any server.
+```
+
+  <p align="center">
+    <sub>🔌 <strong>Native MCP Server (Human-in-the-Loop Phone Tools):</strong> Add <code>npx -y pocketagents mcp</code> to any MCP client to unlock <code>ask_human_on_phone</code>, <code>notify_phone</code>, <code>send_preview_to_phone</code> &amp; <code>relay_to_host</code> · <a href="./docs/compare.md">Compare vs. TRAE SOLO Mobile / Orca / OpenClaw</a> · <a href="./llms.txt">llms.txt</a></sub>
+  </p>
+
+  <p align="center">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
     <a href="https://www.npmjs.com/package/pocketagents"><img src="https://img.shields.io/badge/npm-pocketagents-cb3837?logo=npm&logoColor=white" alt="npm package" /></a>
     <img src="https://img.shields.io/badge/Host-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20NAS%20%7C%20Raspberry%20Pi-0f766e" alt="Supported Platforms" />
@@ -32,7 +44,7 @@ npx pocketagents
   </p>
 
   <p align="center">
-    <strong>🇺🇸 English</strong> · <a href="./README.zh-CN.md">🇨🇳 简体中文</a> · <a href="https://pocketagents.agentrun.vip/?demo=1&amp;lang=en">✨ Live Demo</a> · <a href="./firmware/folotoy-passport/README.md">🪪 FoloToy Hardware</a> · <a href="#get-started-in-3-steps">24/7 Cloud Setup</a> · <a href="#supported-ai-coding-tools">Supported Tools</a> · <a href="#ai-capabilities-and-beta-features">AI &amp; Beta</a> · <a href="#whats-new">What's New</a> · <a href="#faq">FAQ</a>
+    <strong>🇺🇸 English</strong> · <a href="./README.zh-CN.md">🇨🇳 简体中文</a> · <a href="https://pocketagents.agentrun.vip/?demo=1&amp;lang=en">✨ Live Demo</a> · <a href="./docs/compare.md">⚖️ Compare</a> · <a href="./llms.txt">🤖 llms.txt</a> · <a href="./firmware/folotoy-passport/README.md">🪪 FoloToy Hardware</a> · <a href="#get-started-in-3-steps">24/7 Cloud Setup</a> · <a href="#supported-ai-coding-tools">Supported Tools</a> · <a href="#ai-capabilities-and-beta-features">AI &amp; Beta</a> · <a href="#whats-new">What's New</a> · <a href="#faq">FAQ</a>
   </p>
 </div>
 

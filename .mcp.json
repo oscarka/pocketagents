@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pocketagents": {
+      "command": "npx",
+      "args": ["-y", "pocketagents", "mcp"]
+    }
+  }
+}

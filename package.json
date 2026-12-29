@@ -1,6 +1,6 @@
 {
   "name": "pocketagents",
-  "version": "1.2.31",
+  "version": "1.2.32",
   "type": "module",
   "license": "MIT",
   "description": "PocketAgents — Self-hosted mobile remote control for Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness (DSH) & WorkBuddy. Swipe approvals, voice input, multi-host hub & terminal QR.",
@@ -10,6 +10,7 @@
   "bin": {
     "pocketagents": "scripts/cli.mjs",
     "pocketagent": "scripts/cli.mjs",
+    "pocketagents-mcp": "scripts/mcp.mjs",
     "dsh-remote": "scripts/cli.mjs"
   },
   "exports": {
@@ -24,7 +25,15 @@
     "cordis.patch.yml",
     "icon.svg",
     "plugin.json",
+    "server.json",
+    "smithery.yaml",
+    ".mcp.json",
+    "llms.txt",
+    "llms-full.txt",
     "assets/logo.svg",
+    "docs/compare.md",
+    "docs/compare.zh-CN.md",
+    "docs/AGENT_DISTRIBUTION.md",
     "skills/**/*",
     ".claude-plugin/**/*",
     ".codex-plugin/**/*",
@@ -51,6 +60,7 @@
     "hub/*.html",
     "hub/public/**/*",
     "scripts/cli.mjs",
+    "scripts/mcp.mjs",
     "scripts/register-dsh-desktop-bridge.mjs",
     "connect-host.sh",
     "connect-host.ps1",
@@ -67,6 +77,12 @@
   "keywords": [
     "pocketagents",
     "pocketagent",
+    "mcp",
+    "mcp-server",
+    "human-in-the-loop",
+    "mobile-approval",
+    "agent-skills",
+    "self-hosted",
     "claude-code",
     "codex",
     "antigravity",
@@ -101,7 +117,10 @@
     "build": "vite build",
     "start": "node hub/server.js",
     "deploy": "bash ./deploy-vm.sh",
-    "test": "node --test --test-concurrency=4 dsh-feishu/test/*.test.js"
+    "test": "node --test --test-concurrency=4 dsh-feishu/test/*.test.js",
+    "sync:distribution": "node scripts/sync-agent-distribution.mjs --write",
+    "check:distribution": "node scripts/sync-agent-distribution.mjs --check",
+    "geo:audit": "node scripts/geo-radar.mjs --audit-local"
   },
   "devDependencies": {
     "docx-preview": "^0.4.1",

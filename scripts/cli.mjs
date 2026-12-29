@@ -42,6 +42,7 @@ import {
   runStatusCommand,
   runVoiceCommand,
 } from '../dsh-feishu/lib/cli-setup.js'
+import { runPocketAgentsMcpServer } from '../dsh-feishu/lib/mcp-server.js'
 import { listWorkspaceFiles, readWorkspaceFile } from '../dsh-feishu/lib/workspace-ops.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -128,6 +129,7 @@ Control Claude Code, OpenAI Codex, Antigravity IDE, DeepSeek Harness & WorkBuddy
 
 Usage:
   npx pocketagents [options]
+  npx pocketagents mcp
   npx pocketagents setup [--railway | --url <https://hub> --code <ABCD-1234>]
   npx pocketagents status [--json]
   npx pocketagents voice <status|setup> [options]
@@ -148,6 +150,7 @@ Options:
   -h, --help                  Show this help
 
 Subcommands:
+  mcp                         Start the zero-dependency stdio MCP server (ask_human_on_phone, notify_phone, send_preview_to_phone, relay_to_host)
   setup                       All-in-one preflight, Railway guide, and 1-command host enrollment (Win/Mac/Linux)
   status                      Inspect active local/cloud Hub, daemon, hooks & voice summary (read-only)
   voice status                Show configured voice providers & active Chat/Walk targets
@@ -193,6 +196,9 @@ function summarizeDiscoveredSessions(hubAgent) {
 
 export async function runCli(argv = process.argv.slice(2)) {
   const firstCmd = String(argv[0] || '').trim().toLowerCase()
+  if (firstCmd === 'mcp') {
+    return await runPocketAgentsMcpServer()
+  }
   if (firstCmd === 'setup') {
     return await runSetupCommand(argv.slice(1))
   }

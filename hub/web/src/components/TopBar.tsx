@@ -146,6 +146,14 @@ export function TopBar() {
           <button
             type="button"
             class="demo-pill-btn demo-pill-primary"
+            onClick={() => (window as any).demoCopyAgentPrompt?.()}
+            title="Copy 1-line prompt for your AI Agent to install PocketAgents"
+          >
+            🤖 Agent
+          </button>
+          <button
+            type="button"
+            class="demo-pill-btn"
             onClick={() => (window as any).demoCopyNpx?.()}
             title="Copy npx pocketagents"
           >

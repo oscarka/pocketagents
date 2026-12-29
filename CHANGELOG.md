@@ -2,6 +2,22 @@
 
 本项目的重要变更都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.2.32] - 2026-12-29
+
+### Added
+
+- **零依赖手机在环 MCP Server（`npx -y pocketagents mcp` / `pocketagents-mcp`）**（`dsh-feishu/lib/mcp-server.js`、`scripts/mcp.mjs`、`hub/server.js`）：
+  - 原生暴露 5 个 Agent 人类在环工具：`pocketagents_status`、`ask_human_on_phone`（手机一键审批与多选决策）、`notify_phone`（iOS Web Push + APNs 并发锁屏通知，支持 Admin 与 `hst_` 主机令牌及每分钟 20 条限流）、`send_preview_to_phone`（客户端 AES-256-GCM 端到端加密回放链接并可选推送手机，自动拦截 `.env`/`.key` 敏感文件）、`relay_to_host`（多机状态查询与跨主机派发）；
+  - 随包提供 Official MCP Registry `server.json`、`smithery.yaml`、`.mcp.json`，并将 MCP 配置接入 `.claude-plugin/plugin.json`。
+- **Agent 原生发现与 GEO 基础设施**（`llms.txt`、`llms-full.txt`、`docs/compare*.md`、`hub/server.js`、`hub/web/`）：
+  - Hub 公网新增 `GET /llms.txt`、`GET /llms-full.txt`、`GET /.well-known/mcp.json`（及 `/agents.json`）、中英自适应客观实测对比页 `GET /compare`（及 `/compare.md`）与 `GET /robots.txt`；
+  - 端到端加密分享回放页 `/share/:id` 新增零追踪 PocketAgents 引流尾标（3 秒免登录 Demo + 一键复制 Agent 安装口令 + GitHub MIT）；`?demo=1` 沙盒条与双语 README 顶部新增「复制发给你的 Agent 自动装」快捷入口。
+- **高频痛点词 Skill 矩阵与自动分发防漂移流水线**（`skills/`、`scripts/sync-agent-distribution.mjs`、`scripts/geo-radar.mjs`、`docs/AGENT_DISTRIBUTION.md`）：
+  - 新增 4 个按真实痛点命名的模块化 Skill（`mobile-approve-coding-agents`、`afk-phone-notifications`、`multi-mac-agent-relay`、`self-hosted-agent-voice`）并自动与 Codex 嵌套插件保持字节级镜像同步；
+  - 新增 `npm run sync:distribution`、`npm run check:distribution`（接入 npm 发布 CI）、`npm run geo:audit` 双语 20 题 GEO 雷达脚本与全网目录上架手册。
+- **Studio v2 移动端重构与静默对话修复**（`hub/web/`、`hub/core/`）：
+  - 升级通用创作插件 Studio v2 苹果风沉浸式画廊/画布检查器/项目切换器与多类型媒体过滤，并修复打开聊天时插件卡自动弹出的干扰问题。
+
 ## [1.2.31] - 2026-12-28
 
 ### Added
